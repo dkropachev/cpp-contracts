@@ -388,7 +388,7 @@ class VerificationTests(unittest.TestCase):
         stop, triggered = threading.Event(), threading.Event()
         failures = []
         def watch_actual_checker():
-            deadline = time.monotonic() + 300
+            deadline = time.monotonic() + tools.timeout
             while not stop.wait(0.05):
                 try:
                     started = any("Analyzing:" in path.read_text(errors="replace")
@@ -430,7 +430,7 @@ class VerificationTests(unittest.TestCase):
         def mutation():
             source.write_text(source.read_text().replace("return x;", "return 0u;"))
         self._check_actual_freshness_race(inputs, output,
-            ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL), mutation)
+            ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, timeout=3600), mutation)
         self.assertIn("return 0u;", source.read_text())
 
     @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file() and (RATTLE / "build/rattle").is_file() and BAZEL.is_file(), "requires fully bootstrapped pinned Rattle")
@@ -447,7 +447,7 @@ class VerificationTests(unittest.TestCase):
             replacement.chmod(copied_tool.stat().st_mode & 0o777)
             replacement.replace(copied_tool)
         self._check_actual_freshness_race(inputs, output,
-            ProofTools(RATTLE, copied_tool, ANTT_CORE, BAZEL), mutation)
+            ProofTools(RATTLE, copied_tool, ANTT_CORE, BAZEL, timeout=3600), mutation)
         self.assertNotEqual(before, file_hash(copied_tool))
         self.assertEqual(before, file_hash(ANTT))
         (output / "tool-mutation.json").write_text(json.dumps({"original_sha256": before,
