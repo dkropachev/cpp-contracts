@@ -50,6 +50,9 @@ def smoke(args, lock, image):
             report = dict(initial)
         report.update(status="tool-error", error=str(error))
         report.pop("environment_cache_key", None)
+        for profile in report.get("profile_results", []):
+            if profile.get("status") == "running":
+                profile.update(status="tool-error", error=str(error))
         publish(report_path, report)
 
     try:

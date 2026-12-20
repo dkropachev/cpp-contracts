@@ -163,7 +163,7 @@ def main():
         if not args.extraction_only:
             if digest(ROOT / "toolchain.lock.json") != digest("/opt/cpp-contracts/toolchain.lock.json"):
                 raise RuntimeError("Image's embedded lock differs from requested lock; rebuild")
-            revision = subprocess.check_output(["git", "-C", "/opt/rattle", "rev-parse", "HEAD"], text=True, timeout=60).strip()
+            revision = subprocess.check_output(["git", "-c", "safe.directory=/opt/rattle", "-C", "/opt/rattle", "rev-parse", "HEAD"], text=True, timeout=60).strip()
             if revision != lock["rattle"]["revision"] or revision != lock["antt"]["revision"]:
                 raise RuntimeError("Rattle/AnTT source revision differs from lock")
         clang = subprocess.check_output(["clang++", "--version"], text=True, timeout=60)

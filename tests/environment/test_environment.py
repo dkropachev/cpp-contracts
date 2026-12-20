@@ -106,6 +106,7 @@ class EvidenceTests(unittest.TestCase):
                 # Simulate the independent container writer completing during host cleanup.
                 saved = json.loads((path / "environment-report.json").read_text())
                 self.assertEqual(saved["status"], "running")
+                saved["profile_results"][0]["status"] = "running"
                 saved.update(status="passed", environment_cache_key="late-success")
                 receipt.write_text(json.dumps(saved))
                 return subprocess.CompletedProcess(command, 0, "removed", "")
@@ -117,6 +118,7 @@ class EvidenceTests(unittest.TestCase):
             saved = json.loads((path / "environment-report.json").read_text())
             self.assertEqual(saved["status"], "tool-error")
             self.assertNotIn("environment_cache_key", saved)
+            self.assertEqual(saved["profile_results"][0]["status"], "tool-error")
             # Further independent receipt publication still cannot alter the current report.
             receipt.write_text('{"status":"passed"}')
             self.assertEqual(json.loads((path / "environment-report.json").read_text())["status"], "tool-error")
