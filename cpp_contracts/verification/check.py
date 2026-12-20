@@ -40,11 +40,14 @@ def implementation_identity():
     return {"component": "cpp_contracts.verification", "files": files, "fingerprint": digest(files)}
 
 
-def snapshot(directory):
+def snapshot(directory, *, proof_scope="full"):
     """Only inputs; Bazel links/outputs and private checker caches are excluded."""
     directory = Path(directory)
     prefixes = [directory / name for name in ("src", "specs", "proofs", "antt/src", "specification")]
-    paths = [directory / name for name in ("BUILD.bazel", "MODULE.bazel", "antt/antt-project.json")]
+    paths = [directory / "antt/antt-project.json"]
+    for name in ("BUILD.bazel", "MODULE.bazel"):
+        if proof_scope == "full" or (directory / name).exists():
+            paths.append(directory / name)
     for prefix in prefixes:
         paths.extend(p for p in prefix.rglob("*") if p.is_file())
     return {str(p.relative_to(directory)): file_hash(p) for p in sorted(set(paths))}
@@ -112,14 +115,20 @@ class ProofTools:
         if checks["elaboration"]["status"] == "checked":
             checks["kernels"] = invoke([self.antt_core, "--kernel", "both", "--allow-native-ext", "nat",
                 "--show", "counterevidence.checked_counterexample", cache], project, project / "antt-core.log", timeout=self.timeout)
+            if checks["kernels"]["status"] == "checked":
+                text = (project / "antt-core.log").read_text()
+                if '"counterevidence.checked_counterexample"' not in text or "axioms: none" not in text:
+                    checks["kernels"].update(status="tool-error", reason="missing exact counterexample or no-axioms receipt")
         if before != {str(path): file_hash(path) for path in paths}:
             raise VerificationError("counterexample inputs changed during checking")
-        return {"status": "checked" if all(c["status"] == "checked" for c in checks.values()) else "unproved", "checks": checks,
+        statuses = {check["status"] for check in checks.values()}
+        status = "tool-error" if "tool-error" in statuses else "unproved" if "unproved" in statuses else "checked"
+        return {"status": status, "checks": checks,
                 "generated_inputs": before}
 
     def check(self, project, *, manifest=None, proof_scope="full"):
         project = Path(project).resolve()
-        before = snapshot(project)
+        before = snapshot(project, proof_scope=proof_scope)
         cache = project / "proof-cache"
         cache.mkdir()  # fresh, private: never use a previous accepted theorem
         antt = invoke([self.antt, "check", "src"], project / "antt", project / "antt.log",
@@ -146,7 +155,7 @@ class ProofTools:
                 project, project / "rattle.log", timeout=self.timeout)
         else:
             checks["ir_to_rattle_mir"] = {"status": "unproved", "reason": "source-contract assessment only; MIR was not checked"}
-        if before != snapshot(project):
+        if before != snapshot(project, proof_scope=proof_scope):
             raise VerificationError("generated inputs changed during proof checking")
         output = project / "bazel-bin/checked"
         theorem = project / "bazel-bin/checked.theorem"
@@ -170,6 +179,7 @@ def provenance(ir, profile, function, contract, contracts, tools, *, strategy=No
             "backend": implementation_identity(), "external_assumptions": function["assumptions"]}
     if strategy is not None:
         data["strategy"] = strategy_identity(strategy)
+        data["external_assumptions"] = sorted(set(data["external_assumptions"]) | set(data["strategy"]["external_assumptions"]))
     return {**data, "fingerprint": digest(data)}
 
 
@@ -228,8 +238,8 @@ def verify(source_root, compilation_database, profiles, toolchain_lock, output_d
         "proof_scope": proof_scope, "trusted_components": [
         *ir["trusted_components"], "selected strategy IR reification and declared semantics",
         "Rattle source-to-MIR frontend", "AnTT elaborator and both kernels", "installed proof binaries and build drivers"],
-        "external_assumptions": sorted({assumption for profile in ir["profiles"] for function in profile["functions"]
-                                        for assumption in function["assumptions"]}),
+        "external_assumptions": sorted(set(strategy_before["external_assumptions"]) | {
+            assumption for profile in ir["profiles"] for function in profile["functions"] for assumption in function["assumptions"]}),
         "progress": "no bounded-safety, termination or eventual-completion claims are inferred",
         "inputs_fingerprint": inputs_fingerprint, "strategy": strategy_before, "profiles": []}
     for profile in ir["profiles"]:
@@ -256,12 +266,18 @@ def verify(source_root, compilation_database, profiles, toolchain_lock, output_d
                 continue
             project = directory / binding["fingerprint"]
             try:
-                manifest = strategy.generate(ir, profile["id"], function["id"], contract, contracts,
-                                             project, tools.rattle_root, tools.antt_root)
+                generator = strategy.generate
+                if proof_scope == "source-contracts":
+                    generator = getattr(strategy, "generate_source_contracts", generator)
+                if not callable(generator):
+                    raise VerificationError("selected strategy has no generator for this proof scope")
+                manifest = generator(ir, profile["id"], function["id"], contract, contracts,
+                                     project, tools.rattle_root, tools.antt_root)
                 validate_manifest(manifest, semantics=ir["semantics"], project=project,
+                                  proof_scope=proof_scope,
                                   input_fingerprint=verification_input_fingerprint(
                                       ir, profile["id"], function["id"], contract, contracts))
-                if set(manifest.files) != set(snapshot(project)):
+                if set(manifest.files) != set(snapshot(project, proof_scope=proof_scope)):
                     raise VerificationError("manifest does not enumerate the generated proof inputs")
                 if digest({"ir": ir, "contracts": contracts}) != inputs_fingerprint:
                     raise VerificationError("generator modified its actual source inputs")
@@ -272,7 +288,7 @@ def verify(source_root, compilation_database, profiles, toolchain_lock, output_d
             (project / "manifest.json").write_text(json.dumps(asdict(manifest), indent=2) + "\n")
             item["manifest"] = asdict(manifest)
             item.update(tools.check(project, manifest=manifest, proof_scope=proof_scope))
-            if item["outcome"] == "proved" and function["assumptions"]:
+            if item["outcome"] == "proved" and binding["external_assumptions"]:
                 item["outcome"] = "conditional"
             witness = (counterexamples or {}).get(function["id"])
             if witness is not None and item["outcome"] == "unproved" and item["checks"]["ir_to_rattle_mir"]["status"] == "checked":
@@ -289,7 +305,7 @@ def verify(source_root, compilation_database, profiles, toolchain_lock, output_d
                 if evidence["status"] == "checked":
                     item["outcome"] = "violated"
             item["obligations"] = {"source_contract": str(project / "antt/src/Lib.antt"),
-                                   "ir_to_rattle_mir": str(project / "src/main.rt")}
+                                   "ir_to_rattle_mir": str(project / "src/main.rt") if (project / "src/main.rt").is_file() else None}
     current_ir, current_contracts, _ = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
     if (digest({"ir": current_ir, "contracts": current_contracts}) != inputs_fingerprint
             or identity != tools.identity(lock, proof_scope=proof_scope) or implementation_identity() != backend_before
