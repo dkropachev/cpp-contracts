@@ -3,7 +3,11 @@
 from .check import assess, require_current_artifacts
 from .entry import EntryConfig, ObservableScalarStrategy
 from .closure import kernel_cache_closure
-from .elf import elf_parser_goal, reify_elf, scalar_body_goal
+from .elf import (
+    elf_parser_goal, raw_instruction_goal, reify_elf, scalar_abi_goal,
+    scalar_body_goal, scalar_cpu_goal, scalar_fragment_sources, scalar_object_goal)
 
 __all__ = ["assess", "require_current_artifacts", "EntryConfig", "ObservableScalarStrategy",
-           "kernel_cache_closure", "elf_parser_goal", "reify_elf", "scalar_body_goal"]
+           "kernel_cache_closure", "elf_parser_goal", "raw_instruction_goal", "reify_elf",
+           "scalar_abi_goal", "scalar_body_goal", "scalar_cpu_goal", "scalar_fragment_sources",
+           "scalar_object_goal"]

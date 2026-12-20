@@ -168,3 +168,227 @@ from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
     source += f"model_encoded =\n    sym (ap (λ bytes. bytes ++ bytes_of (to_inst Ret))\n      (encode-eq (MovAbs Rax {result}) omega (λ impossible. absurd (cc only impossible))))\n    ∙ sym (ap (λ bytes. encode (MovAbs Rax {result}) ++ bytes)\n      (encode-eq Ret tt (λ impossible. absurd (cc only impossible))))\n    ∙ encoded\n"
     source += f"\npub returns : (state : Core)\n    → (execute Ret 0 0 (execute (MovAbs Rax {result}) 0 0 state)).register Rax ≡ {result}\nreturns state = refl\n"
     return source
+
+
+def raw_instruction_goal(model, *, symbol="checked::main", result=42):
+    """Recognize the two actual instructions in a literal-backed RX image.
+
+    Other image fields remain explicit parameters. Relating this RX view at a
+    load address to Linux's actual process image is a separate loader theorem.
+    A ``HasInst`` value recognizes an instruction; it supplies no ABI/``HasBody``
+    or MIR-refinement result and makes no assertion about ``ret`` stack safety.
+    """
+    scalar_body_goal(model, symbol=symbol, result=result)
+    body = next(item for item in model["symbols"] if item["name"] == symbol)
+    segments = [item for item in model["segments"] if item["executable"]
+        and item["addr"] <= body["address"]
+        and body["address"] + 6 <= item["addr"] + item["fileSize"]]
+    if len(segments) != 1:
+        raise BackendError("raw instruction view requires one file-backed executable segment")
+    segment = segments[0]
+    pc = body["address"]
+    if pc + 6 >= 2**47:
+        raise BackendError("the restricted instruction view exceeds canonical user addresses")
+    source = """from RattleGenerated.Prelude use ThisTarget
+mod Raw {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.artifact_elf.specs.Elf {𝓁} use elf_bytes
+from Rattle.assembler.specs.Encoding use encode, constant, head, opcode_bytes, rex_prefix
+from Rattle.assembler.specs.Instructions use MovAbs, Rax, Ret
+from Rattle.assembler_theory.specs.Lemmas.Text use has_inst
+from Rattle.assembler_theory.specs.Translation use to_inst
+from Rattle.object.specs.Code use little_endian
+from Rattle.x86_processor.specs.Instruction use Host
+from Rattle.x86_processor.specs.Lemmas.Execute use HasInst, runs_baseline
+from RattleFunction.Processor use Image
+from RattleLanguage.Bytes use range, in_range
+from native.List use get_or, length
+from std.Bool use cond, true
+from std.List use List, [], ◌∷◌, ◌++◌
+from std.Option use none, some
+from std.Path use refl, ◌≡◌
+
+"""
+    source += "abbrev pub literal_image : Image → Image\nliteral_image other = record other {\n"
+    source += f"  code = range {segment['addr']} {segment['fileSize']};\n"
+    source += f"  bytes = λ address. cond (in_range (range {segment['addr']} {segment['fileSize']}) address)\n"
+    source += f"    (some (get_or elf_bytes ({segment['offset']} + address - {segment['addr']}) 0)) none;\n}}\n"
+    unfold = "unfolding encode constant head opcode_bytes rex_prefix little_endian\n"
+    for name, instruction, start, size in (("move", f"(MovAbs Rax {result})", pc, 5), ("ret", "Ret", pc + 5, 1)):
+        source += f"\n{name}_bytes : (other : Image) (j : ℕ) → j < {size}\n"
+        source += f"    → ((literal_image other).bytes ({start} + j) ≡ some (get_or (encode {instruction}) j 0))\n"
+        source += f"      × (in_range (literal_image other).code ({start} + j) ≡ true)\n"
+        source += f"      × get_or (encode {instruction}) j 0 < 256\n" + unfold
+        pattern = "zero"
+        for index in range(size):
+            source += f"{name}_bytes other ({pattern}) _ = (refl, refl, omega)\n"
+            pattern = f"suc ({pattern})"
+        remainder = "j"
+        for _ in range(size):
+            remainder = f"suc ({remainder})"
+        source += f"{name}_bytes other ({remainder}) impossible = absurd omega\n"
+        source += f"\npub {name}_has_inst : (host : Host) (other : Image)\n"
+        source += f"    → HasInst host (literal_image other) {start} (to_inst {instruction}) {start + size}\n" + unfold
+        source += f"{name}_has_inst host other = has_inst host (literal_image other) {start} {instruction}\n"
+        source += "    " + ("omega" if name == "move" else "tt")
+        source += " (λ impossible. absurd (cc only impossible)) (λ impossible. absurd (cc only impossible))\n"
+        source += f"    (runs_baseline host (to_inst {instruction}) refl refl) omega ({name}_bytes other)\n"
+    return source
+
+
+def scalar_abi_goal(*, result=42):
+    """Construct the pinned no-argument/u8 ABI return predicate.
+
+    Its state is the two recognized instructions' abstract state. CPU-step,
+    caller/stack safety, and original MIR function agreement are separate goals.
+    The result encoding is the actual upstream ``Encodes`` relation, not an
+    assumed scalar representation predicate supplied by a caller.
+    """
+    if type(result) is not int or not 0 <= result < 256:
+        raise BackendError("the selected main ABI result must fit unsigned8")
+    source = """from RattleGenerated.Prelude use ThisTarget
+mod Abi {𝓁} ⦃this_target : ThisTarget⦄ where
+from Rattle.assembler.specs.Instructions use MovAbs, Rax, Rsp, Ret
+from Rattle.assembler.specs.Machine use Core, execute, load
+from Rattle.x64_refinement.specs.Convention use HasReturned, Signature, in_word
+from Rattle.x64_refinement.specs.Internal.Frame use Shapes, signature_for
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_int
+from RattleFunction.Agreement use Encodes
+from RattleFunction.Processor use Setting
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use Ty, u8
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Provenance, int
+from RattleMemory.Memory use Memory
+from std.List use []
+from std.Path use refl, ◌≡◌
+
+abbrev pub signature : Signature
+signature = record { parameters = []; result = in_word }
+
+pub main_signature : (shapes : Shapes) → signature_for shapes [] (Ty.int u8) ≡ signature
+main_signature _ = refl
+
+abbrev pub after : Core → Core
+"""
+    source += f"after start = execute Ret 0 0 (execute (MovAbs Rax {result}) 0 0 start)\n"
+    source += "\npub returned : (setting : Setting)\n"
+    source += "    → setting.program.declarations.target ≡ x86_64\n"
+    source += "    → (Describes : Provenance → Type 0) (memory : Memory) (start : Core)\n"
+    source += f"    → HasReturned setting signature start (Encodes Describes memory) (int u8 (pos {result}))\n"
+    source += "        (load 8 (start.register Rsp) start.bytes) (after start)\n"
+    source += "returned setting target Describes memory start = record {\n"
+    source += f"  has_result = (holds_int setting.program.declarations target Describes memory u8 (pos {result}) {result}).1 (refl, refl);\n"
+    source += "  is_back = (refl, refl);\n  keeps_registers = refl;\n}\n"
+    return source
+
+
+def scalar_cpu_goal(model, *, symbol="checked::main", result=42):
+    """Connect the literal instructions to the real pinned x86 CPU step rule.
+
+    Byte/word invariants, the caller CPU state, readable stack and canonical
+    return address are explicit semantic premises. No feature-extension premise
+    or successful native execution stands in for instruction correctness.
+    """
+    scalar_abi_goal(result=result)
+    raw_instruction_goal(model, symbol=symbol, result=result)
+    body = next(item for item in model["symbols"] if item["name"] == symbol)
+    source = (Path(__file__).parent / "proofs" / "ScalarCpu.antt").read_text()
+    for marker, value in (("PC", body["address"]), ("NEXT", body["address"] + 5),
+                          ("END", body["address"] + 6), ("RESULT", result)):
+        source = source.replace(f"@{marker}@", str(value))
+    return source
+
+
+def scalar_object_goal(model, *, function_id, symbol="checked::main", result=42):
+    """Construct the structural HasBody witness for reified literal code.
+
+    The name/interface remain parameters: an exact decoded MIR/header binding
+    must supply them. This candidate object is not an exported compiler object,
+    and HasBody alone supplies no IsPiece/source-refinement or load/link proof.
+    """
+    scalar_body_goal(model, symbol=symbol, result=result)
+    if type(function_id) is not int or not 0 <= function_id < 2**64:
+        raise BackendError("the function symbol must be an unsigned64 identifier")
+    return """from RattleGenerated.Prelude use ThisTarget
+mod Object {𝓁} ⦃this_target : ThisTarget⦄ where
+from Rattle.artifact_elf.specs.Body {𝓁} use body_bytes, from_literal_elf
+from Rattle.artifact_elf.specs.Elf {𝓁} use elf_bytes
+from Rattle.base.specs.Text use Bytes, Text
+from Rattle.codegen.specs.Internal.Definitions use HasBody
+from Rattle.object.specs.Code use Code
+from Rattle.object.specs.Object use Definition
+from Rattle.object.types use contents-Contents as Forms, symbol-Symbol as Symbols
+from native.List use drop, take
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none
+from std.Path use refl, sym, ◌≡◌
+
+abbrev pub code : Code
+code = record { bytes = body_bytes; relocations = [] }
+
+abbrev pub label_code : Code
+label_code = record { bytes = []; relocations = [] }
+
+abbrev pub body : Text → Bytes → Definition
+body name interface = record {
+  declaration = record { symbol = Symbols.Function @ID@; name = name; interface = interface };
+  contents = Forms.Code code;
+}
+
+abbrev pub label : Text → Bytes → Definition
+label name interface = record {
+  declaration = record { symbol = Symbols.Thunk @ID@; name = name; interface = interface };
+  contents = Forms.Code label_code;
+}
+
+abbrev pub definitions : Text → Bytes → List Definition
+definitions name interface = [ label name interface, body name interface ]
+
+pub has_body : (name : Text) (interface : Bytes)
+    → HasBody @ID@ none code (definitions name interface)
+has_body name interface = record {
+  body = record {
+    it = body name interface;
+    is_listed = inr (inl refl);
+    has_symbol = refl;
+    has_contents = refl;
+  };
+  label = record {
+    it = label name interface;
+    code = label_code;
+    comes_before = inl (refl, refl);
+    has_symbol = refl;
+    is_empty = (refl, refl);
+  };
+}
+
+pub bytes_are_literal : code.bytes ≡ take 6 (drop @OFFSET@ elf_bytes)
+bytes_are_literal = sym from_literal_elf
+""".replace("@ID@", str(function_id)).replace("@OFFSET@", str(next(
+        item["offset"] for item in model["symbols"] if item["name"] == symbol)))
+
+
+def scalar_fragment_sources(path, *, function_id, symbol="checked::main", result=42):
+    """Emit all explicit module inputs for the restricted scalar fragment.
+
+    This is an untrusted source generator, not a checked verdict. The output
+    includes the whole ELF, fixed result, real CPU/ABI rules and structural
+    candidate object. Runtime, MIR/header, IsPiece and load/link joins remain.
+    """
+    scalar_abi_goal(result=result)
+    model, elf_source = elf_parser_goal(path)
+    sources = {
+        "Elf.antt": elf_source,
+        "Body.antt": scalar_body_goal(model, symbol=symbol, result=result),
+        "Raw.antt": raw_instruction_goal(model, symbol=symbol, result=result),
+        "Abi.antt": scalar_abi_goal(result=result),
+        "Cpu.antt": scalar_cpu_goal(model, symbol=symbol, result=result),
+        "Object.antt": scalar_object_goal(model, function_id=function_id, symbol=symbol, result=result),
+    }
+    sources["Lib.antt"] = (
+        "from RattleGenerated.Prelude use ThisTarget\n"
+        "mod specs {𝓁} ⦃this_target : ThisTarget⦄ where\n"
+        + "".join(f"pub mod {Path(name).stem}\n" for name in sources))
+    return model, sources

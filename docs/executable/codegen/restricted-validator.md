@@ -28,13 +28,47 @@ sequence. All four local body roots were checked by both kernels, with no
 axioms in their transitive censuses; the whole command retains the same global
 axiom-guard failure. The actual single-byte immediate mutation from 42 to 41
 was rejected by the elaborator at `Body.encoded`, with the expected result
-fixed at 42. No mutated executable was run. These components do not certify an ABI call, stack safety, raw x86 execution,
+fixed at 42. No mutated executable was run. These body roots alone do not certify an ABI call, stack safety, raw x86 execution,
 `HasBody`, `IsPiece`, Linux process execution, or compiler preservation.
 
-The next required relations are concrete ABI and instruction execution,
+The remaining whole-program relations include
 `WhenLoaded (HasProgram ...)`, the actual runtime fragments and linked objects,
 and `IsLinkOf`/`IsLinked`. The complete 9,381,708-byte MIR must also decode to
 the exact limits, selected main and 14 crate codes of `Program.theorem`.
 A conditional constructor keeps the backend premise explicit; it cannot
 supply these missing witnesses. Full dev/O3 acceptance and issue 16 remain
 unproved. No invalid executable is run to test a negative.
+
+`raw_instruction_goal` now produces baseline raw-x86 `HasInst` roots for
+both literal instructions. `scalar_cpu_goal` connects those recognitions to
+actual `x86_processor.Instruction.Step` using the pinned `Execute.executes`
+and `assembler_theory` semantics. Its `Cpu.execute_return` composes both
+steps, identifies the returned program counter and proves the upstream
+`HasReturned` predicate for unsigned8 value42, including preserved registers.
+It requires a sound starting CPU state, a readable return-address stack slot
+and a canonical return address. The literal RX view is at its stated address;
+its other image fields remain parameters. No feature-extension axiom,
+assumed instruction-result predicate or native run supplies the CPU result.
+Both kernels checked this named root: 24,871 dependencies, 12,804 items using
+native answers, no transitive axioms. The complete command still exited1 at
+the global loaded `ac`/`lem` guard. The genuine semantic negative that also
+clobbers callee-saved `Rbx` was rejected at `HasReturned.keeps_registers`, while
+keeping result register `Rax` at42. No negative executable was run.
+
+`scalar_object_goal` builds a candidate `HasBody` using the six literal bytes
+and an adjacent empty thunk label. Function ID is explicit. Name and interface
+remain parameters and must be bound to the actual decoded MIR/header; an
+empty or guessed signature is never supplied as the compiler's interface.
+`HasBody` is a structural definition predicate; it does not assert the
+`IsPiece`/origin semantic relation. The candidate object is reconstructed by
+the validator, not exported from the installed compiler.
+
+`scalar_fragment_sources` emits the full ELF and every required module,
+including the CPU bridge, in one explicit source mapping. It returns source
+text, never a proof verdict. The actual CPU fixture was checked in
+`build/literal-scalar-cpu-return-7702-v6`. Earlier runner failures are retained.
+A mistaken output path overwrote the own ABI-v2 generated cache; that cache is
+explicitly invalid/stale, and its earlier raw logs are historical evidence.
+The new CPU fixture uses a fresh output; subsequent runners enforce resolved
+output ownership and absence before elaboration. The pinned model inputs and
+original DEV source, MIR and ELF were unchanged.
