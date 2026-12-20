@@ -4,8 +4,11 @@ import copy
 import hashlib
 from pathlib import Path
 
-from cpp_contracts.inventory import inventory, SourceContext, canonical_identity, function_cursors
-from cpp_contracts.inventory.extract import digest
+from cpp_contracts.inventory import (inventory, SourceContext, canonical_identity, function_cursors,
+                                     selected_definition_cursors, InventoryError)
+from cpp_contracts.inventory import native_roles
+from cpp_contracts.inventory.native_replay import _snapshot, NativeReplayError
+from cpp_contracts.inventory.extract import digest, _function, _definition_selection, FUNCTION_KINDS
 
 from .clang import IRClang
 from .identity import implementation_identity
@@ -19,6 +22,16 @@ class Unsupported(IRError):
 
 
 class Lowerer:
+    @staticmethod
+    def accepts_declaration(clang, cursor, entry):
+        """Opt-in extension boundary; the scalar core requires a native body."""
+        return False
+
+    def lower_native(self, native_definition, *, owner_type):
+        """Explicit extension boundary; the core supplies no native-body semantics."""
+        raise Unsupported("native lifecycle body requires an explicit extension rule",
+                          native_definition["pattern"]["source"])
+
     def __init__(self, clang, tu, source, entry, allocation_replacements=False):
         self.clang, self.tu, self.source, self.entry = clang, tu, source, entry
         self.counter = 0
@@ -28,6 +41,7 @@ class Lowerer:
         # Filled by the shared extractor before lower(), never inferred from a
         # function entry merged across observing translation units.
         self.source_context = None
+        self.native_lifecycle_definitions = ()
 
     def fail(self, cursor, reason):
         raise Unsupported(reason, self.source.extent(self.clang, cursor))
@@ -423,20 +437,98 @@ def _extension_configuration(extension):
     return lowerer, semantics, version, implementation, validator, [name]
 
 
-def current_implementation(*, extension=None):
+def _selected_implementation(implementation, selected_definitions):
+    try:
+        _definition_selection(selected_definitions)
+    except InventoryError as error:
+        raise IRError(str(error)) from error
+    if not selected_definitions:
+        return implementation
+    result = {**copy.deepcopy(implementation), "selected_definitions": list(selected_definitions)}
+    result["fingerprint"] = digest(result)
+    return result
+
+
+def _lifecycle_implementation(implementation, owners):
+    from .native_lifecycle import lifecycle_selection, lifecycle_producer_identity
+    lifecycle_selection(owners)
+    if not owners:
+        return implementation
+    result = {**copy.deepcopy(implementation), "native_lifecycle_owners": list(owners),
+              "native_lifecycle_producer": lifecycle_producer_identity()}
+    result["fingerprint"] = digest(result)
+    return result
+
+
+def current_implementation(*, extension=None, selected_definitions=(), native_lifecycle_owners=()):
     """Return the exact installed identity used by extraction and evidence joins."""
-    return _extension_configuration(extension)[3]
+    from .native_lifecycle import lifecycle_selection
+    implementation = _selected_implementation(_extension_configuration(extension)[3], selected_definitions)
+    lifecycle_selection(native_lifecycle_owners)
+    if not set(native_lifecycle_owners) <= set(selected_definitions):
+        raise IRError("native lifecycle owners must be explicitly selected definitions")
+    return _lifecycle_implementation(implementation, native_lifecycle_owners)
+
+
+def _lower_native_definition(lowerer_class, clang, tu, source, compilation_context,
+                             descriptor, owner_type, profile, lifecycle_descriptors):
+    """Assemble ordinary IR bookkeeping without manufacturing a CAPI callable."""
+    identifier = descriptor["id"]
+    entry = {"id": identifier, "native_lifecycle_definition": copy.deepcopy(descriptor)}
+    lowerer = lowerer_class(clang, tu, source, entry)
+    lowerer.source_context = copy.deepcopy(compilation_context)
+    lowerer.native_lifecycle_definitions = copy.deepcopy(lifecycle_descriptors)
+    try:
+        if descriptor["unsupported_kinds"] or descriptor["unresolved_references"]:
+            raise Unsupported("native lifecycle body contains unsupported kinds or unresolved declarations",
+                              descriptor["pattern"]["source"])
+        parameters, result_type, body = lowerer.lower_native(copy.deepcopy(descriptor), owner_type=owner_type)
+        observation = {"parameters": parameters, "result_type": result_type, "body": body,
+                       "extraction_status": "extracted", "unsupported": []}
+    except Unsupported as error:
+        observation = {"parameters": [], "result_type": None, "body": None,
+                       "extraction_status": "unsupported", "unsupported": [{"reason": error.reason, "source": error.source}]}
+    location = descriptor["pattern"]["source"]["begin"]
+    function = {"id": identifier, "usr": descriptor["source_usr"],
+                "qualified_name": descriptor["owner"]["cpp"] + "::" + descriptor["native_name"],
+                "canonical_signature": descriptor["type"]["qualType"], "owner": location,
+                "source_fingerprint": digest({key: descriptor[key] for key in (
+                    "id", "pattern", "body", "fields", "callees", "type")}),
+                "dependency_fingerprint": digest({"context": compilation_context, "producer": descriptor["producer"]}),
+                "source_references": [{"id": callee["id"], "usr": callee["usr"],
+                    "location": callee["location"], "external": bool(source.exclusion(callee["location"]["file"]))}
+                    for callee in descriptor["callees"]],
+                "observing_contexts": [compilation_context["context"]],
+                "observable_outcomes": ["normal", "terminate", "undefined", "incomplete"]
+                    + ([] if descriptor["noexcept"] else ["exception"])
+                    + (["erroneous"] if profile["id"].startswith("c++26-") else []),
+                "noexcept": descriptor["noexcept"], **observation,
+                "native_lifecycle_definition": copy.deepcopy(descriptor),
+                "obligations": [{"kind": "source-correspondence", "status": "unproved", "source": descriptor["pattern"]["source"]}],
+                "assumptions": []}
+    function["obligations"] += [{"kind": "defined-behavior", "status": "unproved", "node": node["id"],
+        "requires": node["requires"], "source": node["source"]} for node in walk_nodes(function["body"]) if node.get("requires")]
+    return function
 
 
 def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, selected_profiles=None,
                include_prefixes=(".",), exclude_prefixes=(), parse_excluded_translation_units=False,
-               library=None, extension=None):
+               library=None, extension=None, selected_definitions=(), native_lifecycle_owners=(),
+               native_lifecycle_receipts=None):
     """Inventory then extract actual AST bodies under the exact same build inputs.
 
     Failed profiles publish no bodies. Failed functions publish no partial body.
     All internal functions remain unproved; extraction never introduces axioms.
     """
     lowerer_class, semantics, schema_version, implementation, validator, extension_trust = _extension_configuration(extension)
+    # Configuration validation does not depend on any profile/TU being examined.
+    implementation = _lifecycle_implementation(
+        _selected_implementation(implementation, selected_definitions), native_lifecycle_owners)
+    if not set(native_lifecycle_owners) <= set(selected_definitions):
+        raise IRError("native lifecycle owners must be explicitly selected definitions")
+    if ((native_lifecycle_owners or native_lifecycle_receipts is not None)
+            and (type(native_lifecycle_receipts) is not list or native_lifecycle_receipts)):
+        raise IRError("native lifecycle extraction requires an empty receipt list outside semantic IR")
     source_root = Path(source_root).resolve()
     inputs = inventory(source_root, compilation_database, profiles, toolchain_lock,
                        selected_profiles=selected_profiles, include_prefixes=include_prefixes,
@@ -450,6 +542,10 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
               "scope": inputs["scope"],
               "trusted_components": ["pinned Clang parser/type checker", "cpp-contracts AST extractor", semantics, *extension_trust],
               "external_assumptions": [], "profiles": []}
+    if selected_definitions:
+        report["selected_definitions"] = list(selected_definitions)
+    if native_lifecycle_owners:
+        report["native_lifecycle_owners"] = list(native_lifecycle_owners)
     clang = IRClang(library)
     for profile in inputs["profiles"]:
         result = {"id": profile["id"], "status": profile["status"], "reason": profile["reason"], "functions": []}
@@ -459,6 +555,12 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
         result["status"] = "extracted"
         result["input_fingerprint"] = profile["input_fingerprint"]
         entries = {entry["id"]: entry for entry in profile["functions"]}
+        supporting_entries, supporting_records, supporting_inputs = {}, {}, {}
+        native_functions = {}
+        if native_lifecycle_owners:
+            result["native_supporting_definitions"] = []
+        if selected_definitions:
+            result["supporting_definitions"] = []
         allocation_replacements = any(entry["qualified_name"] in {"operator new", "operator delete"}
                                       for entry in entries.values())
         observations = {}
@@ -476,6 +578,7 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                     raise IRError("inventory evidence has no unique working directory")
                 directory = directories[0]
                 source = SourceContext(source_root, include_prefixes, directory, exclude_prefixes)
+                source.native_role_backend = inputs["toolchain"]["native_role_backend"]
                 context = evidence["context"]
                 with clang.parse(filename, arguments) as tu:
                     if any(item["severity"] >= 3 for item in tu.diagnostics()):
@@ -485,28 +588,115 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                                      for path in tu.includes()), key=lambda item: item["path"])
                     if actual != evidence["dependencies"]:
                         raise IRError("source/build inputs changed between inventory and IR parse")
+                    if evidence.get("native_roles", {}).get("kind") == "native-associated-roles":
+                        try:
+                            tu._native_role_facts = native_roles.capture(clang, tu, source)
+                        except native_roles.NativeReplayError as error:
+                            raise IRError(str(error)) from error
+                    actual_roles = getattr(tu, "native_role_receipt", {"status": "not-needed; no role-sensitive declarations"})
+                    if actual_roles != evidence.get("native_roles"):
+                        raise IRError("native source-role evidence changed between inventory and IR parse")
 
-                    for cursor, _is_lambda in function_cursors(clang, tu, source):
+                    supporting = selected_definition_cursors(clang, tu, source, selected_definitions)
+                    if supporting:
+                        _snapshot(clang, tu, source, evidence["dependencies"], 64 * 1024 * 1024)
+                    for cursor, record in supporting:
+                        identity = record["id"]
+                        if identity in entries:
+                            raise IRError("supporting definition duplicates first-party inventory identity")
+                        if identity in supporting_records and supporting_records[identity] != record:
+                            raise IRError("selected native instantiation differs across compilation contexts")
+                        supporting_records[identity] = record
+                        entry = _function(clang, cursor, source, [])
+                        entry["annotation_required"] = False
+                        entry["selected_definition"] = copy.deepcopy(record)
+                        entry["owner"] = record["location"]
+                        entry["source_fingerprint"] = digest({"selection": record, "buffer": hashlib.sha256(
+                            clang.file_contents(tu.handle, source.absolute(record["location"]["file"]))).hexdigest()})
+                        pending = list(clang.children(cursor))
+                        while pending:
+                            node = pending.pop()
+                            if clang.kind(node) in {"CallExpr", "DeclRefExpr", "MemberRefExpr"}:
+                                target = clang.getCursorReferenced(node)
+                                if clang.kind(target) in FUNCTION_KINDS:
+                                    target_id, usr, _ = canonical_identity(clang, target, source)
+                                    ref = {"id": target_id, "usr": usr,
+                                           "location": source.location(clang.location(clang.getCursorLocation(node))),
+                                           "external": bool(source.exclusion(clang.location(clang.getCursorLocation(target))["file"]))}
+                                    if ref not in entry["references"]:
+                                        entry["references"].append(ref)
+                            pending.extend(clang.children(node))
+                        previous = supporting_entries.get(identity)
+                        if previous is not None and any(previous[key] != entry[key] for key in (
+                                "canonical_signature", "parameters", "result_type", "qualifiers", "references")):
+                            raise IRError("selected definition facts differ across compilation contexts")
+                        supporting_inputs.setdefault(identity, []).append({"context": context, "evidence": digest(evidence)})
+                        entry["dependency_fingerprint"] = digest({"profile": profile["input_fingerprint"],
+                            "toolchain": inputs["toolchain"], "contexts": sorted(supporting_inputs[identity],
+                                                                                key=lambda item: item["context"])})
+                        if previous is None:
+                            supporting_entries[identity] = entry
+                        else:
+                            previous["dependency_fingerprint"] = entry["dependency_fingerprint"]
+                    compilation_context = {
+                        "profile_id": profile["id"], "context": context,
+                        "translation_unit": evidence["file"], "working_directory": directory,
+                        "arguments": list(arguments), "dependencies": copy.deepcopy(evidence["dependencies"]),
+                        "native_roles": copy.deepcopy(evidence["native_roles"]),
+                        "toolchain": copy.deepcopy(inputs["toolchain"]),
+                        "profile_input_fingerprint": profile["input_fingerprint"],
+                        "source_revision": inputs["source_revision"], "source_dirty": inputs["source_dirty"]}
+                    if selected_definitions:
+                        compilation_context["selected_definitions"] = list(selected_definitions)
+                    lifecycle_descriptors = ()
+                    if native_lifecycle_owners:
+                        compilation_context["native_lifecycle_owners"] = list(native_lifecycle_owners)
+                        from .native_lifecycle import capture_lifecycle_definitions
+                        definitions = capture_lifecycle_definitions(clang, tu, source, compilation_context,
+                                                                   owners=native_lifecycle_owners)
+                        lifecycle_descriptors = tuple(item.descriptor for item in definitions)
+                        if definitions:
+                            # One inspectable full capture per observing context,
+                            # with every stable definition binding in its seal.
+                            native_lifecycle_receipts.append(copy.deepcopy(definitions[0].capture_receipt))
+                        for definition in definitions:
+                            descriptor = definition.descriptor
+                            native_function = _lower_native_definition(lowerer_class, clang, tu, source,
+                                compilation_context, descriptor, definition.owner_type, profile, lifecycle_descriptors)
+                            identity = native_function["id"]
+                            if identity in entries or identity in supporting_entries or identity in native_functions:
+                                raise IRError("duplicate or multiple-context native supporting definition")
+                            native_functions[identity] = native_function
+                    for cursor, _is_lambda in [*function_cursors(clang, tu, source),
+                                               *((cursor, False) for cursor, _ in supporting)]:
                         identity, _, _ = canonical_identity(clang, cursor, source)
-                        entry = entries.get(identity)
-                        if entry and clang.isCursorDefinition(cursor):
+                        entry = entries.get(identity) or supporting_entries.get(identity)
+                        admitted = bool(clang.isCursorDefinition(cursor))
+                        if entry and not admitted:
+                            admitted = lowerer_class.accepts_declaration(clang, cursor, entry)
+                            if type(admitted) is not bool:
+                                raise IRError("declaration admission hook must return a boolean")
+                        if entry and admitted:
                             try:
                                 lowerer = lowerer_class(clang, tu, source, entry, allocation_replacements)
-                                lowerer.source_context = {
-                                    "profile_id": profile["id"], "context": context,
-                                    "translation_unit": evidence["file"], "working_directory": directory,
-                                    "arguments": list(arguments), "dependencies": copy.deepcopy(evidence["dependencies"]),
-                                    "toolchain": copy.deepcopy(inputs["toolchain"]),
-                                    "profile_input_fingerprint": profile["input_fingerprint"],
-                                    "source_revision": inputs["source_revision"], "source_dirty": inputs["source_dirty"]}
+                                lowerer.source_context = copy.deepcopy(compilation_context)
+                                lowerer.native_lifecycle_definitions = copy.deepcopy(lifecycle_descriptors)
                                 parameters, result_type, body = lowerer.lower(cursor)
                                 observation = {"parameters": parameters, "result_type": result_type, "body": body,
                                                "extraction_status": "extracted", "unsupported": []}
                             except Unsupported as error:
                                 observation = {"parameters": [], "result_type": None, "body": None,
                                                "extraction_status": "unsupported", "unsupported": [{"reason": error.reason, "source": error.source}]}
+                            if native_lifecycle_owners:
+                                observation["native_lifecycle_inputs"] = [{"id": item["id"], "fingerprint": item["fingerprint"]}
+                                                                         for item in lifecycle_descriptors]
                             observations.setdefault(identity, []).append((context, observation))
-            for identity, entry in entries.items():
+                    actual_roles = getattr(tu, "native_role_receipt", {"status": "not-needed; no role-sensitive declarations"})
+                    if actual_roles != evidence.get("native_roles"):
+                        raise IRError("native source-role evidence changed between inventory and IR parse")
+                    if supporting:
+                        _snapshot(clang, tu, source, evidence["dependencies"], 64 * 1024 * 1024)
+            for identity, entry in {**entries, **supporting_entries}.items():
                 items = observations.get(identity, [])
                 if not items:
                     selected = {"parameters": [], "result_type": None, "body": None,
@@ -537,17 +727,33 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                     function["assumptions"].append(assumption)
                     if assumption not in report["external_assumptions"]:
                         report["external_assumptions"].append(assumption)
-                result["functions"].append(function)
-            _link(result["functions"])
-            for function in result["functions"]:
+                if identity in supporting_entries:
+                    function["selected_definition"] = copy.deepcopy(supporting_records[identity])
+                    result["supporting_definitions"].append(function)
+                else:
+                    result["functions"].append(function)
+            if native_lifecycle_owners:
+                result["native_supporting_definitions"] = list(native_functions.values())
+            combined = [*result["functions"], *result.get("supporting_definitions", []),
+                        *result.get("native_supporting_definitions", [])]
+            _link(combined)
+            for function in combined:
                 function["ir_fingerprint"] = digest({"semantics": semantics, "profile": profile["id"],
                                                      "implementation": report["implementation"]["fingerprint"],
                                                      "toolchain": report["toolchain"], "input_fingerprint": profile["input_fingerprint"],
                                                      "source_revision": report["source_revision"], "function": function})
         except Unsupported as error:
             result.update(status="unsupported", reason=str(error), functions=[])
-        except (IRError, OSError, RuntimeError) as error:
+            if selected_definitions:
+                result["supporting_definitions"] = []
+            if native_lifecycle_owners:
+                result["native_supporting_definitions"] = []
+        except (IRError, InventoryError, NativeReplayError, OSError, RuntimeError) as error:
             result.update(status="tool-error", reason=str(error), functions=[])
+            if selected_definitions:
+                result["supporting_definitions"] = []
+            if native_lifecycle_owners:
+                result["native_supporting_definitions"] = []
     if validator(report) is not report:
         raise IRError("extension validator must return the validated report")
     return report
