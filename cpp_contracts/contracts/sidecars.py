@@ -332,7 +332,8 @@ def check_function(identifier, annotations, location, item, metadata, profile_id
                 if not separator or not anchor.isdecimal() or int(anchor) >= len(function["loops"]):
                     raise ContractError("loop-invariant needs original AST loop ordinal: N : predicate", expression_location)
                 loop = function["loops"][int(anchor)]
-            expression = parse_expression(text, expression_symbols, records, models, phase=kind, location=expression_location, readonly_types=metadata["readonly_types"])
+            expression = parse_expression(text, expression_symbols, records, models, phase=kind, location=expression_location,
+                                          readonly_types=metadata["readonly_types"], result_category=function["result_category"])
             if kind in {"requires", "ensures", "throws", "loop-invariant"} and expression["type"]["kind"] != "bool":
                 raise ContractError(kind + " must have boolean type", expression_location)
             if kind == "modifies" and (not expression.get("lvalue") or expression.get("readonly") or expression["op"] not in {"field", "index", "symbol"}):

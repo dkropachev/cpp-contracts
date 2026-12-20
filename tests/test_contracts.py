@@ -350,6 +350,62 @@ struct Convertible { explicit operator bool() const noexcept { return true; } };
         path.write_text(path.read_text().replace("modifies writable[0]", "modifies fixed[0]"))
         self.assertIn("invalid-predicate", self.errors(lint(self.report)))
 
+    def test_result_receivers_preserve_original_return_reference_category(self):
+        header = self.root / "api.hh"
+        header.write_text(header.read_text() + """
+namespace sample {
+inline Counter& acquire(Counter& value) { return value; }
+inline Counter&& acquire_move(Counter& value) { return static_cast<Counter&&>(value); }
+inline Counter acquire_copy(Counter value) { return value; }
+inline const Counter& acquire_const(const Counter& value) { return value; }
+}
+""")
+        self.rescan()
+        getters = [e for e in self.entries if e["qualified_name"] == "sample::Counter::get"]
+        for entry in getters:
+            self.pure(entry)
+        for name, expected in (("acquire", 1), ("acquire_move", 2), ("acquire_copy", 2), ("acquire_const", 1)):
+            self.annotate(self.entry("sample::" + name), f"//@ requires true\n//@ ensures result.get() == {expected}\n//@ throws false\n//@ modifies nothing")
+        result = lint(self.report)
+        self.assertEqual(result["status"], "passed", result["diagnostics"])
+        for name, ref in (("acquire", "&"), ("acquire_move", "&&"), ("acquire_copy", "&&"), ("acquire_const", "&")):
+            target = self.entry("sample::" + name)["id"]
+            contract = next(c for c in result["contracts"] if c["target_id"] == target)
+            call = contract["predicates"]["ensures"][0]["left"]["value"]
+            self.assertEqual(call["dependency"], next(e["id"] for e in getters if e["qualifiers"]["ref"] == ref))
+            self.assertEqual(call["self"]["lvalue"], ref == "&")
+
+    def test_purity_permission_does_not_change_original_overload_selection(self):
+        header = self.root / "api.hh"
+        header.write_text(header.read_text().replace("    Counter copy() const", "    int observe() { return 4; }\n    int observe() const { return 5; }\n    Counter copy() const"))
+        self.rescan()
+        observers = [e for e in self.entries if e["qualified_name"] == "sample::Counter::observe"]
+        const = next(e for e in observers if e["qualifiers"]["const"])
+        mutable = next(e for e in observers if not e["qualifiers"]["const"])
+        self.pure(const)
+        entry = self.entry("sample::Counter::enter")
+        self.annotate(entry, "//@ requires true\n//@ ensures self.observe() == 5\n//@ throws false\n//@ modifies nothing")
+        self.assertIn("invalid-predicate", self.errors(lint(self.report)))
+        self.pure(mutable)
+        path = self.root / (entry["owner"]["file"] + ".contracts.hpp")
+        path.write_text(path.read_text().replace("self.observe() == 5", "self.observe() == 4"))
+        result = lint(self.report)
+        self.assertEqual(result["status"], "passed", result["diagnostics"])
+        contract = next(c for c in result["contracts"] if c["target_id"] == entry["id"])
+        self.assertEqual(contract["predicates"]["ensures"][0]["left"]["value"]["dependency"], mutable["id"])
+        getters = [e for e in self.entries if e["qualified_name"] == "sample::Counter::get"]
+        self.pure(next(e for e in getters if e["qualifiers"]["ref"] == "&"))
+        self.pure(self.entry("sample::Counter::copy"))
+        path.write_text(path.read_text().replace("self.observe() == 4", "self.copy().get() == 1"))
+        self.assertIn("invalid-predicate", self.errors(lint(self.report)))
+        rvalue = next(e for e in getters if e["qualifiers"]["ref"] == "&&")
+        self.pure(rvalue)
+        path.write_text(path.read_text().replace("self.copy().get() == 1", "self.copy().get() == 2"))
+        result = lint(self.report)
+        self.assertEqual(result["status"], "passed", result["diagnostics"])
+        contract = next(c for c in result["contracts"] if c["target_id"] == entry["id"])
+        self.assertEqual(contract["predicates"]["ensures"][0]["left"]["value"]["dependency"], rvalue["id"])
+
     def test_handwritten_proof_symlink_cannot_escape_adjacent_directory(self):
         entry = self.entry("sample::Counter::enter")
         self.annotate(entry, "//@ requires true\n//@ ensures true\n//@ throws false\n//@ modifies nothing\n//@ proof linked.antt")

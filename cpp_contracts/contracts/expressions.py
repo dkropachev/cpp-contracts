@@ -24,11 +24,12 @@ def same(left, right):
 
 
 class Parser:
-    def __init__(self, text, symbols, records, models=None, *, phase="ensures", domain="mathematical", location=None, readonly_types=()):
+    def __init__(self, text, symbols, records, models=None, *, phase="ensures", domain="mathematical", location=None, readonly_types=(), result_category="rvalue"):
         self.text, self.symbols, self.records = text, symbols, records
         self.models, self.phase, self.domain = models or {}, phase, domain
         self.location = location or {}
         self.readonly_types = frozenset(readonly_types)
+        self.result_category = result_category
         self.tokens, offset = [], 0
         while offset < len(text):
             if not text[offset:].strip():
@@ -165,7 +166,7 @@ class Parser:
                 raise ExpressionError("result exists only in a normal postcondition outside old()")
             if token == "exception" and self.snapshot:
                 raise ExpressionError("exception does not exist in the entry snapshot")
-            node = self.node("symbol", self.symbols[token], name=token, lvalue=token != "result",
+            node = self.node("symbol", self.symbols[token], name=token, lvalue=token != "result" or self.result_category == "lvalue",
                              readonly=self.readonly(self.symbols[token]))
         else:
             raise ExpressionError(f"unknown symbol {token!r}")
@@ -258,7 +259,7 @@ class Parser:
     def member_call(self, base, record, name):
         args = self.arguments()
         readonly, lvalue = bool(base.get("readonly")), bool(base.get("lvalue"))
-        candidates = [m for m in record["methods"].get(name, []) if m.get("pure") and
+        candidates = [m for m in record["methods"].get(name, []) if
                       (not readonly or m["qualifiers"]["const"]) and
                       (m["qualifiers"]["ref"] != "&&" or not lvalue) and
                       (m["qualifiers"]["ref"] != "&" or lvalue or m["qualifiers"]["const"]) and
@@ -267,7 +268,7 @@ class Parser:
             candidates = [m for m in candidates if not m["qualifiers"]["const"]]
         if not lvalue and any(m["qualifiers"]["ref"] == "&&" for m in candidates):
             candidates = [m for m in candidates if m["qualifiers"]["ref"] == "&&"]
-        if len(candidates) != 1:
+        if len(candidates) != 1 or not candidates[0].get("pure"):
             raise ExpressionError(f"member {name!r} needs one explicitly declared pure source model")
         return self.model_call(name, candidates[0], args) | {"self": base}
 

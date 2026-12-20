@@ -7,9 +7,9 @@ import re
 
 from cpp_contracts.inventory import SourceContext, canonical_identity, driver_identity, function_cursors
 from cpp_contracts.inventory.clang import Clang, String, Type
+from cpp_contracts.inventory.extract import FUNCTION_KINDS
 
 
-FUNCTIONS = {"FunctionDecl", "CXXMethod", "CXXConstructor", "CXXDestructor", "CXXConversion", "FunctionTemplate"}
 RECORDS = {"StructDecl", "ClassDecl", "UnionDecl", "ClassTemplate", "ClassTemplatePartialSpecialization"}
 
 
@@ -116,7 +116,7 @@ def source_types(report, library=None):
             # Rethrow has no operand and supplies no new exception type.
             for operand in clang.children(cursor):
                 type_data(clang.getCursorType(operand))
-        if not only_records and kind in FUNCTIONS and not source.exclusion(clang.location(location)["file"]):
+        if not only_records and not source.exclusion(clang.location(location)["file"]):
             identifier, _, _ = canonical_identity(clang, cursor, source)
             if identifier in entries:
                 entry = entries[identifier]
@@ -135,7 +135,7 @@ def source_types(report, library=None):
                     if entry["qualifiers"]["const"]:
                         symbols["self"] = {**self_type, "cpp": "const " + self_type.get("cpp", "self")}
                         readonly_types.add(symbols["self"]["cpp"])
-                data = {"symbols": symbols, "parameters": parameters, "result": result, "self": self_type,
+                data = {"symbols": symbols, "parameters": parameters, "result": result, "result_category": result_category, "self": self_type,
                         "source": entry["owner"], "loops": []}
                 # Definition names and body own the contract, even after an
                 # earlier declaration was visited in this translation unit.
@@ -148,7 +148,7 @@ def source_types(report, library=None):
                     if not any(m["target_id"] == identifier for m in methods):
                         methods.append(method)
                 def loops(child):
-                    if child is not cursor and clang.kind(child) in FUNCTIONS | {"LambdaExpr"}:
+                    if child is not cursor and clang.kind(child) in FUNCTION_KINDS | {"LambdaExpr"}:
                         return
                     if clang.kind(child) in {"ForStmt", "WhileStmt", "DoStmt", "CXXForRangeStmt"}:
                         data["loops"].append(source.location(clang.location(clang.getCursorLocation(child))))
