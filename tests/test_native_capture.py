@@ -80,6 +80,10 @@ class NativeCaptureTests(unittest.TestCase):
         self.assertTrue({item["target_id"] for item in joined} <= canonical)
         for name in ("capture_coroutine", "overloaded", "macro_first", "macro_second"):
             ids = {item["id"] for item in result["declarations"] if item["name"] == name}
+            expected = {function["id"] for function in profile["functions"]
+                        if function["qualified_name"] == name}
+            self.assertEqual(len(expected), 2 if name == "overloaded" else 1)
+            self.assertEqual(ids, expected)
             self.assertEqual(ids, {join["target_id"] for join in joined if join["target_id"] in ids})
         overloads = [item for item in result["declarations"] if item["name"] == "overloaded"]
         self.assertEqual(len({item["id"] for item in overloads}), 2)
@@ -182,6 +186,30 @@ class NativeCaptureTests(unittest.TestCase):
         profile, evidence = capture(root)
         self.assertEqual(profile["status"], "tool-error", profile)
         self.assertIn("ambiguous", profile["reason"])
+        self.assertEqual(evidence, [])
+
+    def test_explicit_template_source_definitions_require_matching_type_evidence(self):
+        root = self.fixture("template<class T> T identity(T x) { return x; }\nint capture_target() { return 1; }\n")
+        profile, evidence = capture(root)
+        self.assertEqual(profile["status"], "extracted", profile)
+        template = next(function for function in profile["functions"] if function["qualified_name"] == "identity")
+        self.assertIn(template["id"], {join["target_id"] for join in evidence[0]["declaration_joins"]
+                                       if join["status"] == "joined"})
+
+        def changed(arguments, **options):
+            output, diagnostic = _run(arguments, **options)
+            if "-ast-dump=json" in arguments:
+                ast = json.loads(output)
+                for node in native_nodes(ast):
+                    if node["kind"] == "FunctionDecl" and node.get("name") == "identity":
+                        node["type"] = {"qualType": "float ()"}
+                output = json.dumps(ast).encode()
+            return output, diagnostic
+
+        with patch("cpp_contracts.ir.native._run", side_effect=changed):
+            profile, evidence = capture(root)
+        self.assertEqual(profile["status"], "tool-error", profile)
+        self.assertIn("source declarations", profile["reason"])
         self.assertEqual(evidence, [])
 
     def test_absent_or_stale_compiler_receipts_cannot_be_upgraded_by_version(self):
