@@ -21,6 +21,7 @@ def main():
     parser.add_argument("--profile", action="append", dest="selected_profiles")
     parser.add_argument("--include-prefix", action="append", dest="include_prefixes")
     parser.add_argument("--exclude-prefix", action="append", dest="exclude_prefixes", default=[])
+    parser.add_argument("--parse-excluded-translation-units", action="store_true")
     parser.add_argument("--libclang", dest="library")
     parser.add_argument("--output", type=Path, required=True)
     arguments = vars(parser.parse_args())
