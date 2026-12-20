@@ -65,8 +65,11 @@ class Lowerer:
         c = self.clang
         if any(c.kind(child).endswith("Attr") for child in c.children(cursor)):
             self.fail(cursor, "variable/parameter attribute requires an explicit semantic rule")
-        location = self.source.location(c.location(c.getCursorLocation(cursor)))
-        key = (location["file"], location["offset"])
+        # Expansion locations are provenance, not declaration identities: one
+        # macro invocation can introduce several parameters or shadowed locals.
+        # Canonical cursor data stays internal to this translation-unit lifetime.
+        canonical = c.getCanonicalCursor(cursor)
+        key = (canonical.kind, canonical.xdata, *canonical.data)
         if key not in self.variables:
             self.variables[key] = {"id": self.entry["id"] + "/v" + str(len(self.variables)),
                                    "name": c.string(c.getCursorSpelling(cursor)),
@@ -391,6 +394,11 @@ def _extension_configuration(extension):
     implementation = {"extractor": name, "semantics": semantics, "core": core, "extension": extension_identity}
     implementation["fingerprint"] = digest({"implementation": implementation, "schema_version": version})
     return lowerer, semantics, version, implementation, validator, [name]
+
+
+def current_implementation(*, extension=None):
+    """Return the exact installed identity used by extraction and evidence joins."""
+    return _extension_configuration(extension)[3]
 
 
 def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, selected_profiles=None,
