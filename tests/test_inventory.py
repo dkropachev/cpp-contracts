@@ -56,6 +56,10 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(names.count("sample::identity"), 3)
             self.assertEqual(names.count("sample::constrained"), 2)
             self.assertEqual(names.count("sample::member_constraint"), 2)
+            self.assertEqual(names.count("sample::concept_pick"), 2)
+            self.assertEqual(names.count("sample::sized_pick"), 2)
+            self.assertEqual(names.count("sample::abbreviated_pick"), 2)
+            self.assertEqual(names.count("sample::macro_pick"), 2)
             self.assertEqual(names.count("sample::Box::get"), 2)
             overloads = [entry for entry in entries if entry["qualified_name"] == "sample::overloaded"]
             for entry in overloads:
@@ -66,11 +70,13 @@ class InventoryTests(unittest.TestCase):
             int_overload = next(entry for entry in overloads if entry["signature"] == "int (int)")
             self.assertEqual(int_overload["parameters"][0]["name"], "definition_name")
             lambdas = [entry for entry in entries if entry["kind"] == "LambdaCallOperator"]
-            self.assertEqual(len(lambdas), 8)
-            self.assertEqual(len({entry["id"] for entry in lambdas}), 8)
+            self.assertEqual(len(lambdas), 9)
+            self.assertEqual(len({entry["id"] for entry in lambdas}), 9)
             self.assertTrue(any(entry["template_parameters"] for entry in lambdas))
             self.assertTrue(any(not entry["parameters"] for entry in lambdas))
             self.assertTrue(any(entry["classification"] == "deleted" for entry in entries))
+            for name in ("sample::prohibited", "sample::macro_prohibited"):
+                self.assertEqual(next(entry for entry in entries if entry["qualified_name"] == name)["classification"], "deleted")
             self.assertEqual(sum(entry["classification"] == "defaulted" for entry in entries), 2)
             self.assertFalse(any("ImplicitOnly::" in name for name in names))
             other = next(entry for entry in entries if entry["qualified_name"] == "sample::other")
@@ -250,6 +256,51 @@ class InventoryTests(unittest.TestCase):
                 for cursor, is_lambda in function_cursors(clang, tu, source):
                     found.add(canonical_identity(clang, cursor, source)[0])
         self.assertEqual(found, {entry["id"] for entry in profile["functions"]})
+
+    def test_generated_wrapper_tus_parse_in_scope_headers_without_annotations(self):
+        generated = self.root / "build/checkheaders/api.hh.cc"
+        generated.parent.mkdir(parents=True)
+        generated.write_text('#include "api.hh"\nint generated_wrapper() { return 0; }\n')
+        self.commands = [{"directory": str(self.root), "file": str(generated),
+                          "arguments": ["clang++", "-Iinclude", "-c", str(generated)]}]
+        self.write_commands()
+        self.assertEqual(self.selected()["status"], "unexamined")
+        profile = self.selected(parse_excluded_translation_units=True)
+        self.assertEqual(profile["status"], "inventoried", profile)
+        self.assertTrue(any(entry["qualified_name"] == "sample::concept_pick" for entry in profile["functions"]))
+        self.assertFalse(any(entry["qualified_name"] == "generated_wrapper" for entry in profile["functions"]))
+        self.assertEqual(profile["translation_units"][0]["translation_unit_annotation_exclusion"], "tests-apps-vendored-generated")
+
+    def test_free_defaulted_comparison_and_deletion_come_from_own_declarations(self):
+        source = self.root / "src/classification.cc"
+        source.write_text('''
+struct Equal { int value; friend bool operator==(const Equal&, const Equal&) = default; };
+void forbidden(int) = delete;
+const char* body_text(const char* text = "= delete") {
+    struct Local { Local() = default; Local(const Local&) = delete; };
+    return "= default";
+}
+''')
+        self.commands = [{"directory": str(self.root), "file": str(source), "arguments": ["clang++", "-c", str(source)]}]
+        self.write_commands()
+        profile = self.selected()
+        self.assertEqual(profile["status"], "inventoried", profile)
+        names = self.by_name(profile)
+        self.assertEqual(names["operator=="]["classification"], "defaulted")
+        self.assertEqual(names["operator=="]["ownership"], "definition")
+        self.assertEqual(names["forbidden"]["classification"], "deleted")
+        self.assertEqual(names["forbidden"]["ownership"], "definition")
+        self.assertEqual(names["body_text"]["classification"], "definition")
+
+    def test_cpp26_deleted_function_reason(self):
+        source = self.root / "src/reason.cc"
+        source.write_text('void unavailable(int) = delete("use another overload");\n')
+        self.commands = [{"directory": str(self.root), "file": str(source), "arguments": ["clang++", "-c", str(source)]}]
+        self.write_commands()
+        report = self.run_inventory(selected_profiles=["c++26-dev"])
+        profile = next(item for item in report["profiles"] if item["id"] == "c++26-dev")
+        self.assertEqual(profile["status"], "inventoried", profile)
+        self.assertEqual(profile["functions"][0]["classification"], "deleted")
 
     def test_valid_json_malformed_input_shapes_and_quoting_return_input_error(self):
         profile_file, database = self.root / "profiles.json", self.root / "commands.json"

@@ -5,6 +5,7 @@ from functools import lru_cache
 import json
 import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 
@@ -104,11 +105,6 @@ def _constraint_key(clang, cursor, source):
         extent = clang.getRange(clang.getRangeStart(extent), clang.getRangeStart(clang.getCursorExtent(body)))
     begin = clang.location(clang.getRangeStart(extent))
     end = clang.location(clang.getRangeEnd(extent))
-    if begin["file"] and begin["file"] == end["file"]:
-        head = clang.file_contents(clang.Cursor_getTranslationUnit(cursor), begin["file"])[begin["offset"]:end["offset"]]
-        if b"requires" not in head:
-            source.constraint_cache[cache_key] = []
-            return []
     tokens = clang.tokens(cursor, extent, annotate=True)
     if clang.kind(cursor) in {"ClassTemplate", "ClassTemplatePartialSpecialization"}:
         name_offset = clang.location(clang.getCursorLocation(cursor))["offset"]
@@ -124,9 +120,6 @@ def _constraint_key(clang, cursor, source):
                        if token["spelling"] == ":" and clang.kind(token["cursor"]) == "CXXConstructor"), len(tokens))
         tokens = tokens[:cutoff]
     spellings = [token["spelling"] for token in tokens]
-    if "requires" not in spellings:
-        source.constraint_cache[cache_key] = []
-        return []
     def key(declaration):
         canonical = clang.getCanonicalCursor(declaration)
         return (canonical.kind, canonical.xdata, *canonical.data)
@@ -149,12 +142,53 @@ def _constraint_key(clang, cursor, source):
     while parent.kind and clang.kind(parent) not in {"TranslationUnit", "InvalidFile", "NoDeclFound"}:
         collect(clang.children(parent), "$C" + str(depth) + ".")
         parent, depth = clang.getCursorSemanticParent(parent), depth + 1
-    result = []
-    for token in tokens[spellings.index("requires"):]:
+    def normalize(token):
         referenced = clang.getCursorReferenced(token["cursor"])
         # Replace only AST-bound parameter occurrences. A dependent member with
         # the same text as its base parameter is a different identifier role.
-        result.append(bindings.get(key(referenced), token["spelling"]))
+        return bindings.get(key(referenced), token["spelling"])
+
+    result = []
+    if "requires" in spellings:
+        result.append({"kind": "requires", "tokens": [normalize(token) for token in tokens[spellings.index("requires"):]]})
+    else:
+        macro_expression = any(clang.kind(child) not in PARAMETER_KINDS | {"ParmDecl", "CompoundStmt", "CXXTryStmt"}
+                               and clang.location(clang.getCursorLocation(child), spelling=True)
+                               != clang.location(clang.getCursorLocation(child)) for child in children)
+        printed = clang.declaration(cursor) if macro_expression else ""
+        if re.search(r"\brequires\b", printed):
+            # Macro expansion can conceal the keyword from physical tokens.
+            # The semantic AST printer expands it while suppressing bodies and
+            # constructor/default-argument initializers.
+            result.append({"kind": "expanded-declaration", "declaration": source.normalize(printed)})
+    for child in children:
+        if clang.kind(child) not in PARAMETER_KINDS | {"ParmDecl"}:
+            continue
+        concept_refs = []
+        parameter_extent = source.extent(clang, child)
+        bound_offset = clang.location(clang.getCursorLocation(child))["offset"]
+
+        def concepts(node):
+            location = source.location(clang.location(clang.getCursorLocation(node)))
+            if location["file"] == parameter_extent["begin"]["file"] and not (
+                    parameter_extent["begin"]["offset"] <= location["offset"] <= bound_offset):
+                return
+            referenced = clang.getCursorReferenced(node)
+            if clang.kind(referenced) == "ConceptDecl":
+                usr = clang.string(clang.getCursorUSR(clang.getCanonicalCursor(referenced)))
+                if usr not in concept_refs:
+                    concept_refs.append(usr)
+            for nested in clang.children(node):
+                concepts(nested)
+
+        concepts(child)
+        if concept_refs:
+            constraint_tokens = clang.tokens(child, annotate=True)
+            # Source before the bound name contains the concept and its args,
+            # but not the parameter name or its default initializer.
+            head_tokens = [token for token in constraint_tokens if token["location"]["offset"] < bound_offset]
+            result.append({"kind": "type-constraint", "concepts": concept_refs,
+                           "tokens": [normalize(token) for token in head_tokens]})
     source.constraint_cache[cache_key] = result
     return result
 
@@ -177,17 +211,28 @@ def _contexts(clang, cursor, source):
     return list(reversed(contexts))
 
 
-def _identity(clang, cursor, source):
-    canonical = clang.getCanonicalCursor(cursor)
-    specialized = clang.getSpecializedCursorTemplate(canonical)
-    if specialized.kind and clang.kind(specialized) not in {"InvalidFile", "NoDeclFound"}:
+def _source_pattern(clang, cursor, source):
+    seen = set()
+    while (cursor.kind, cursor.xdata, *cursor.data) not in seen:
+        seen.add((cursor.kind, cursor.xdata, *cursor.data))
+        canonical = clang.getCanonicalCursor(cursor)
+        specialized = clang.getSpecializedCursorTemplate(canonical)
+        if not specialized.kind or clang.kind(specialized) in {"InvalidFile", "NoDeclFound"}:
+            break
         location = source.location(clang.location(clang.getCursorLocation(canonical)))
         origin = source.location(clang.location(clang.getCursorLocation(specialized)))
         # An implicitly instantiated callable lives at its template definition.
         # An explicit specialization has its own source declaration and remains
         # a separate contract owner.
         if location == origin:
-            canonical = clang.getCanonicalCursor(specialized)
+            cursor = specialized
+        else:
+            break
+    return cursor
+
+
+def _identity(clang, cursor, source):
+    canonical = clang.getCanonicalCursor(_source_pattern(clang, cursor, source))
     usr = source.normalize(clang.string(clang.getCursorUSR(canonical)))
     if not usr:
         raise InventoryError("function cursor has no canonical Clang USR")
@@ -229,16 +274,21 @@ def _function(clang, cursor, source, macros, is_lambda=False):
                                         "name": clang.string(clang.getCursorSpelling(child)),
                                         "extent": source.extent(clang, child)})
     qualified = "::".join([item["name"] or "(anonymous)" for item in contexts] + [name])
-    if clang.CXXMethod_isDeleted(cursor):
+    # The public deleted predicate applies only to CXXMethodDecl. Clang's
+    # semantic declaration printer also retains deletion of a free function,
+    # including deletion introduced by a macro or a C++26 diagnostic reason.
+    printed = clang.declaration(cursor)
+    deleted_free = bool(re.search(r'= delete(?:\("(?:\\.|[^"\\])*"\))?$', printed))
+    if clang.CXXMethod_isDeleted(cursor) or deleted_free:
         classification = "deleted"
-    elif clang.CXXMethod_isDefaulted(cursor):
+    elif clang.CXXMethod_isDefaulted(cursor) or printed.endswith("= default"):
         classification = "defaulted"
     else:
         classification = "definition" if clang.isCursorDefinition(cursor) else "declaration-only"
     # Physical ranges preserve redeclaration ownership even when spelling and
     # expansion locations differ for a macro-generated declaration.
     declaration = {"location": location, "spelling_location": spelling, "extent": extent,
-                   "is_definition": bool(clang.isCursorDefinition(cursor)),
+                   "is_definition": bool(clang.isCursorDefinition(cursor)) or classification in {"defaulted", "deleted"},
                    "classification": classification}
     provenance = [macro for macro in macros if macro["expansion"]["file"] == location["file"]
                   and macro["begin"] <= location["offset"] <= macro["end"]]
@@ -281,10 +331,17 @@ def _merge(entries, incoming):
 def _source_nodes(clang, tu, source):
     """Yield actual source AST nodes with their callable owner and lambda flag."""
     root = clang.getTranslationUnitCursor(tu.handle)
-    visited_lambdas = set()
+    visited_lambdas, visited_functions = set(), set()
 
     def walk(cursor, owner=None, is_lambda=False):
         kind = clang.kind(cursor)
+        if kind in FUNCTION_KINDS:
+            cursor = _source_pattern(clang, cursor, source)
+            kind = clang.kind(cursor)
+            cursor_key = (cursor.kind, cursor.xdata, *cursor.data)
+            if cursor_key in visited_functions:
+                return
+            visited_functions.add(cursor_key)
         location = clang.getCursorLocation(cursor)
         physical = clang.location(location)
         if clang.Location_isInSystemHeader(location):
@@ -459,7 +516,7 @@ def _finish(entries, dependencies, source):
 
 
 def inventory(source_root, compilation_database, profiles, toolchain_lock, *, selected_profiles=None,
-              include_prefixes=(".",), exclude_prefixes=(), library=None):
+              include_prefixes=(".",), exclude_prefixes=(), parse_excluded_translation_units=False, library=None):
     """Return a JSON-compatible report. Failed profiles never expose partial entries.
 
     Unselected declared profiles remain explicit ``unexamined`` results. Source
@@ -516,6 +573,7 @@ def inventory(source_root, compilation_database, profiles, toolchain_lock, *, se
                             "resource_directory": _resource_directory(driver), "lock_fingerprint": digest(lock)},
               "profile_definitions": profile_data,
               "scope": {"include_prefixes": list(include_prefixes), "exclude_prefixes": list(exclude_prefixes),
+                        "parse_excluded_translation_units": parse_excluded_translation_units,
                         "whole_library_status": "unexamined; only supplied translation units and their includes are inventoried",
                         "excluded_path_components": sorted(EXCLUDED_PARTS),
                         "compiler_implicit_functions": "excluded by libclang declaration traversal; lambda call operators recovered explicitly"},
@@ -534,7 +592,7 @@ def inventory(source_root, compilation_database, profiles, toolchain_lock, *, se
                                                              profile_data["target"], profile_data["cpu"])
                 tu_source = Source(source.root, include_prefixes, directory, exclude_prefixes)
                 exclusion = source.exclusion(filename)
-                if exclusion:
+                if exclusion and not parse_excluded_translation_units:
                     result["translation_units"].append({"file": source.path(filename), "status": "excluded", "reason": exclusion})
                     continue
                 name = source.path(filename)
@@ -544,7 +602,7 @@ def inventory(source_root, compilation_database, profiles, toolchain_lock, *, se
                 with clang.parse(filename, arguments) as tu:
                     diagnostics = [{**item, "location": tu_source.location(item["location"])} for item in tu.diagnostics()]
                     evidence = {"file": name, "context": context, "arguments": arguments,
-                                "diagnostics": diagnostics, "status": "parsed"}
+                                "diagnostics": diagnostics, "status": "parsed", "translation_unit_annotation_exclusion": exclusion}
                     result["translation_units"].append(evidence)
                     if any(item["severity"] >= 3 for item in diagnostics):
                         result.update(status="unsupported", reason="Clang rejected a translation unit; no partial inventory")

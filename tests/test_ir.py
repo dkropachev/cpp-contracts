@@ -24,6 +24,7 @@ ENVIRONMENT = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", Path(__file__).pa
 
 
 def run(*arguments, **options):
+    options.setdefault("timeout", 60)
     return subprocess.run(arguments, text=True, capture_output=True, check=True, **options)
 
 
@@ -43,6 +44,7 @@ class IRTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temporary = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.temporary.cleanup)
         cls.root = Path(cls.temporary.name)
         prepare(cls.root)
         run("git", "init", "-q", str(cls.root))
@@ -66,10 +68,6 @@ class IRTests(unittest.TestCase):
         run(os.environ.get("CLANGXX", "clang++"), "-std=c++23", "-O1", "-g", "-fsanitize=address,undefined",
             "-fno-sanitize-recover=all", "-fno-omit-frame-pointer", str(cls.root / "src/cases.cc"),
             str(cls.root / "driver.cc"), "-o", str(cls.sanitized))
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.temporary.cleanup()
 
     def functions(self, profile=None):
         selected = profile or self.report["profiles"][0]
@@ -145,7 +143,7 @@ class IRTests(unittest.TestCase):
                 self.assertEqual(trace["outcome"]["kind"], "undefined", trace)
                 self.assertEqual(trace["outcome"]["source"]["begin"]["file"], "src/cases.cc")
                 padded = arguments + [0] * (2 - len(arguments))
-                result = subprocess.run([str(self.sanitized), name, *map(str, padded)], capture_output=True, text=True)
+                result = subprocess.run([str(self.sanitized), name, *map(str, padded)], capture_output=True, text=True, timeout=30)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(diagnostic, result.stderr)
 
@@ -174,7 +172,7 @@ class IRTests(unittest.TestCase):
 
     def test_noexcept_and_progress_are_distinct_outcomes(self):
         self.assertEqual(self.trace("noexcept_escape", [-1])["outcome"]["kind"], "terminate")
-        native = subprocess.run([str(self.native["c++23-dev"]), "noexcept_escape", "-1", "0"], capture_output=True, text=True)
+        native = subprocess.run([str(self.native["c++23-dev"]), "noexcept_escape", "-1", "0"], capture_output=True, text=True, timeout=30)
         self.assertNotEqual(native.returncode, 0)
         self.assertIn("terminate", native.stderr)
         bounded = self.trace("recursive", [10000], step_limit=80)
@@ -198,7 +196,7 @@ class IRTests(unittest.TestCase):
         self.assertTrue(functions["internal_call"]["dependencies"])
         self.assertEqual(self.trace("missing_outer", [1])["outcome"]["kind"], "incomplete")
         self.assertEqual(self.trace("unsupported_outer", [1])["outcome"]["kind"], "incomplete")
-        for name in ("nontrivial_lifetime", "arrays", "floating", "unspecified_effects", "computed_noexcept", "uninitialized_friendly", "thread_storage", "cast_aliasing"):
+        for name in ("nontrivial_lifetime", "arrays", "floating", "unspecified_effects", "computed_noexcept", "uninitialized_friendly", "thread_storage", "cast_aliasing", "parameter_attribute"):
             self.assertEqual(functions[name]["extraction_status"], "unsupported", functions[name])
             self.assertIsNone(functions[name]["body"])
             self.assertTrue(functions[name]["unsupported"][0]["reason"])
@@ -216,6 +214,49 @@ class IRTests(unittest.TestCase):
             self.assertEqual(caller["closure_status"], "incomplete")
             self.assertEqual(caller["dependencies"][0]["status"], "assumption-required")
             self.assertFalse(caller["dependencies"][0]["used_as_axiom"])
+
+    def test_shared_cursor_discovery_keeps_hidden_and_generic_lambda_definitions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepare(root)
+            (root / "src/cases.cc").write_text("""
+int lambdas(int x) {
+    auto nested = [inner = [](int n) { return n + 1; }](int n) { return inner(n); };
+    auto generic = [](auto n) { return n; };
+    return generic(nested(x));
+}
+""")
+            source = inventory(root, root / "compile_commands.json", ENVIRONMENT / "profiles.json",
+                               ENVIRONMENT / "toolchain.lock.json", include_prefixes=["src"],
+                               selected_profiles=["c++23-dev"])
+            report = extract(root, selected_profiles=["c++23-dev"])
+            functions = report["profiles"][0]["functions"]
+            self.assertEqual({function["id"] for function in functions},
+                             {entry["id"] for entry in source["profiles"][0]["functions"]})
+            lambdas = [entry for entry in source["profiles"][0]["functions"] if entry["kind"] == "LambdaCallOperator"]
+            self.assertEqual(len(lambdas), 3)
+            for entry in lambdas:
+                function = next(function for function in functions if function["id"] == entry["id"])
+                self.assertEqual(function["extraction_status"], "unsupported")
+                self.assertTrue(function["observing_contexts"])
+                self.assertIn("member/template", function["unsupported"][0]["reason"])
+
+    def test_excluded_wrapper_translation_unit_requires_explicit_opt_in(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepare(root)
+            (root / "src/api.hh").write_text("inline int header_function(int x) { return x + 1; }\n")
+            (root / "build").mkdir()
+            (root / "build/wrapper.cc").write_text('#include "../src/api.hh"\nint wrapper() { return header_function(3); }\n')
+            (root / "compile_commands.json").write_text(json.dumps([
+                {"directory": str(root), "file": "build/wrapper.cc", "arguments": ["clang++", "-c", "build/wrapper.cc"]}]))
+            excluded = extract(root, selected_profiles=["c++23-dev"])
+            self.assertEqual(excluded["profiles"][0]["status"], "unexamined")
+            report = extract(root, selected_profiles=["c++23-dev"], parse_excluded_translation_units=True)
+            functions = report["profiles"][0]["functions"]
+            self.assertEqual([function["qualified_name"] for function in functions], ["header_function"])
+            self.assertEqual(functions[0]["extraction_status"], "extracted")
+            self.assertEqual(execute(report, "c++23-dev", functions[0]["id"], [3])["outcome"], {"kind": "normal", "value": 4})
 
     def test_source_edit_invalidates_same_revision_and_identity(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -306,12 +347,13 @@ class IRTests(unittest.TestCase):
             self.assertEqual(sum(profile["status"] == "unexamined" for profile in report["profiles"]), 5)
             database = root / "compile_commands.json"
             commands = json.loads(database.read_text())
-            commands[0]["arguments"].append("-fwrapv")
-            database.write_text(json.dumps(commands))
-            report = extract(root, selected_profiles=["c++23-dev"])
-            self.assertEqual(report["profiles"][0]["status"], "unsupported")
-            self.assertEqual(report["profiles"][0]["functions"], [])
-            commands[0]["arguments"].pop()
+            for flag in ("-fwrapv", "-ftrivial-auto-var-init=zero"):
+                commands[0]["arguments"].append(flag)
+                database.write_text(json.dumps(commands))
+                report = extract(root, selected_profiles=["c++23-dev"])
+                self.assertEqual(report["profiles"][0]["status"], "unsupported")
+                self.assertEqual(report["profiles"][0]["functions"], [])
+                commands[0]["arguments"].pop()
             database.write_text(json.dumps(commands))
             (root / "src/cases.cc").write_text("int malformed( {\n")
             report = extract(root, selected_profiles=["c++23-dev"])
@@ -347,15 +389,15 @@ class IRTests(unittest.TestCase):
                        "--profiles", str(ENVIRONMENT / "profiles.json"),
                        "--toolchain-lock", str(ENVIRONMENT / "toolchain.lock.json"),
                        "--profile", "c++23-dev", "--output", str(output)]
-            result = subprocess.run(command, capture_output=True, text=True)
+            result = subprocess.run(command, capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(output.read_text())["profiles"][0]["functions"][0]["proof_status"], "unproved")
             source.write_text("int malformed( {\n")
-            result = subprocess.run(command, capture_output=True, text=True)
+            result = subprocess.run(command, capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertEqual(json.loads(output.read_text())["profiles"][0]["functions"], [])
             command[command.index("--toolchain-lock") + 1] = str(root / "missing-lock.json")
-            result = subprocess.run(command, capture_output=True, text=True)
+            result = subprocess.run(command, capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 2)
             self.assertFalse(output.exists())
 

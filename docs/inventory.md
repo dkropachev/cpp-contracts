@@ -27,6 +27,7 @@ python3 -m cpp_contracts.inventory \
   --profiles environment/profiles.json \
   --toolchain-lock environment/toolchain.lock.json \
   --include-prefix include --include-prefix src \
+  --parse-excluded-translation-units \
   --output build/inventory.json
 ```
 
@@ -34,6 +35,10 @@ Run from this checkout, or put it on `PYTHONPATH`. An optional repeated
 `--profile c++23-dev` selects profiles; all other declared profiles remain
 explicitly `unexamined`. Additional generated/vendor locations can be excluded
 with repeated root-relative `--exclude-prefix` arguments.
+`--parse-excluded-translation-units` explicitly permits generated/test wrapper
+translation units, such as CMake header-check probes, to expose their included
+library headers. Functions in excluded paths still never require annotations.
+Without this option, excluded wrapper translation units remain unexamined.
 
 Exit code 0 means selected profiles were inventoried or explicitly unexamined;
 it is not a whole-library coverage claim. Code 1 means a selected profile is
@@ -80,9 +85,11 @@ Exception-specification values follow Clang's `CXCursor_ExceptionSpecificationKi
 the cursor has no applicable function exception specification. The full signature
 retains its source-level function type.
 
-Identities combine canonical Clang USRs with canonical types and normalized
-canonical constraint tokens. Clang's USRs alone collide for some dependent
-member-pointer overloads and omit associated constraints. Anonymous contexts
+Identities combine canonical Clang USRs with canonical types and associated
+constraint records. Records retain AST-bound `requires` tokens, concept
+identities/type-constraint arguments and expanded AST declarations for clauses
+whose keywords are concealed by macros. Clang's USRs alone collide for some
+dependent member-pointer overloads and omit associated constraints. Anonymous contexts
 also need a root-relative source anchor because distinct lambdas can have the
 same USR. Internal-linkage functions include their relative source path. Named
 overloads survive body edits and checkout relocation; moving an anonymous
@@ -94,7 +101,9 @@ and retain their own identity.
 Ordinary libclang traversal omits compiler-generated implicit functions.
 Lambda call operators are recovered from the actual closure declaration; this
 also exposes generic and zero-parameter lambdas. Explicit defaulted and deleted
-functions remain annotation entries. Implicit constructors referenced by code
+functions, including free/friend comparison definitions, remain annotation entries.
+Deletion/defaulting is read from method predicates or Clang's semantic declaration
+printer, with implementation bodies and initializers suppressed. Implicit constructors referenced by code
 can appear as unresolved dependencies without becoming annotation entries or
 trusted axioms.
 
@@ -127,7 +136,8 @@ evidence. `source_revision` and function names are insufficient cache keys.
 
 `cpp_contracts.inventory.inventory(source_root, compilation_database, profiles,
 toolchain_lock, *, selected_profiles=None, include_prefixes=(".",),
-exclude_prefixes=(), library=None)` returns the report as Python data.
+exclude_prefixes=(), parse_excluded_translation_units=False, library=None)` returns
+the report as Python data.
 `SourceContext`, `canonical_identity` and `compilation_arguments` expose the same
 identity/path/command handling for downstream extraction. `Clang.parse(path,
 arguments)` is a context manager; cursors, types and locations must not outlive
