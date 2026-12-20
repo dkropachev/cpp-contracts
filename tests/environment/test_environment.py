@@ -155,6 +155,36 @@ class EvidenceTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "received 2"):
                 runner.run([sys.executable, "-c", "raise SystemExit(2)"], path, "tool-error", expected=1)
 
+    def test_malformed_setup_never_publishes_null_report(self):
+        for malformed in ["modes", "lock", "receipt"]:
+            with self.subTest(malformed=malformed), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory)
+                (path / "environment").mkdir()
+                profiles = json.loads((ROOT / "environment/profiles.json").read_text())
+                if malformed == "modes":
+                    profiles["modes"] = None
+                (path / "environment/profiles.json").write_text(json.dumps(profiles))
+                lock = {"base_image": "test", "platform": "linux/amd64"}
+                if malformed == "lock":
+                    del lock["base_image"]
+                args = SimpleNamespace(output=path, extraction_only=True, seastar=None)
+
+                def docker(command, **kwargs):
+                    if command[1] == "run":
+                        (path / command[command.index("--report-name") + 1]).write_text("null")
+                        return subprocess.CompletedProcess(command, 0)
+                    return subprocess.CompletedProcess(command, 1, "", "Error response from daemon: No such container: test")
+
+                with patch.object(cli, "ROOT", path), \
+                        patch.object(cli.subprocess, "check_output", return_value="test"), \
+                        patch.object(cli.subprocess, "run", side_effect=docker):
+                    with self.assertRaises((TypeError, KeyError, RuntimeError)):
+                        cli.smoke(args, lock, "test")
+                saved = json.loads((path / "environment-report.json").read_text())
+                self.assertIsInstance(saved, dict)
+                self.assertEqual(saved["status"], "tool-error")
+                self.assertNotIn("environment_cache_key", saved)
+
     def test_success_exit_required_and_failure_output_preserved(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)

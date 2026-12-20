@@ -56,8 +56,9 @@ command logs are in `build/environment/run-uzroa_y_/` for this invocation.
 These local artifacts are ignored by Git. The build log and generated
 report are evidence of this run, not a promise of byte-identical future
 Docker images. See [README.md](README.md) for the trusted components and
-recreation commands. Eleven evidence-runner regression tests also passed,
+recreation commands. Twelve evidence-runner regression tests also passed,
 including Docker timeouts, stale-result invalidation, partial-profile
 failure publication, late container receipts after cancellation, and prompt
-Docker cleanup errors. An additional actual forced-stop check confirmed
+Docker cleanup errors, and malformed setup or receipt shapes. An additional
+actual forced-stop check confirmed
 that command logs stayed readable and owned by the host user.

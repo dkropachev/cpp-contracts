@@ -48,6 +48,8 @@ def smoke(args, lock, image):
             report = json.loads((receipt if receipt.exists() else report_path).read_text())
         except (OSError, ValueError):
             report = dict(initial)
+        if not isinstance(report, dict):
+            report = dict(initial)
         report.update(status="tool-error", error=str(error))
         report.pop("environment_cache_key", None)
         for profile in report.get("profile_results", []):
@@ -89,9 +91,9 @@ def smoke(args, lock, image):
             raise RuntimeError(f"Container smoke exited {result.returncode}")
         completed_report = json.loads(receipt.read_text())
         expected_status = "partial" if args.extraction_only else "passed"
-        if completed_report.get("status") != expected_status:
+        if not isinstance(completed_report, dict) or completed_report.get("status") != expected_status:
             raise RuntimeError("Container did not produce the expected completed smoke receipt")
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+    except (Exception, KeyboardInterrupt) as error:
         failure = error
         raise
     finally:
