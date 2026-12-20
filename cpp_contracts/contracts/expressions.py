@@ -151,6 +151,8 @@ class Parser:
         elif token in self.symbols:
             if token == "result" and (self.phase not in {"ensures"} or self.snapshot):
                 raise ExpressionError("result exists only in a normal postcondition outside old()")
+            if token == "exception" and self.snapshot:
+                raise ExpressionError("exception does not exist in the entry snapshot")
             node = self.node("symbol", self.symbols[token], name=token, lvalue=token != "result",
                              readonly=self.symbols[token].get("cpp", "").startswith("const "))
         else:
@@ -247,5 +249,10 @@ class Parser:
 def parse_expression(text, symbols, records, models=None, **options):
     try:
         return Parser(text, symbols, records, models, **options).parse()
+    except ExpressionError as exception:
+        exception.source = options.get("location")
+        raise
     except RecursionError as exception:
-        raise ExpressionError("expression nesting exceeds supported limit") from exception
+        error = ExpressionError("expression nesting exceeds supported limit")
+        error.source = options.get("location")
+        raise error from exception

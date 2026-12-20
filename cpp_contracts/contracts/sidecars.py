@@ -12,7 +12,9 @@ from .source import SourceError, parameter_name, source_types
 
 
 class ContractError(ValueError):
-    pass
+    def __init__(self, message, source=None):
+        super().__init__(message)
+        self.source = source
 
 
 def digest(value):
@@ -228,7 +230,8 @@ def lint(report, *, library=None):
                 seen_types.add(key)
                 type_contracts.append(item)
         except (ContractError, ExpressionError, KeyError, TypeError, ValueError, OSError) as exception:
-            error("invalid-predicate", str(exception), location["file"], location["line"])
+            position = getattr(exception, "source", None) or location
+            error("invalid-predicate", str(exception), position["file"], position["line"])
     for identifier, annotations, block, location in parsed:
         try:
             if identifier != "type":
@@ -240,7 +243,8 @@ def lint(report, *, library=None):
                         type_models = next((t["models"] for t in type_contracts if t["profile_id"] == profile_id and t["type_id"] == self_.get("id")), {})
                     contracts.append(check_function(identifier, annotations, location, item, metadata[profile_id], profile_id, type_models))
         except (ContractError, ExpressionError, KeyError, TypeError, ValueError, OSError) as exception:
-            error("invalid-predicate", str(exception), location["file"], location["line"], identifier)
+            position = getattr(exception, "source", None) or location
+            error("invalid-predicate", str(exception), position["file"], position["line"], identifier)
     return {"schema_version": 1, "kind": "contract-lint", "status": "failed" if diagnostics else "passed",
             "diagnostics": diagnostics, "contracts": contracts, "types": type_contracts,
             "toolchain_fingerprint": report["toolchain"]["lock_fingerprint"],
@@ -304,7 +308,7 @@ def check_function(identifier, annotations, location, item, metadata, profile_id
                 exception_name, text = text.split(" : ", 1)
                 candidates = [r for r in records.values() if r["cpp"] == exception_name]
                 if len(candidates) != 1:
-                    raise ContractError("exception outcome needs one named original AST record type")
+                    raise ContractError("exception outcome needs one named original AST record type", expression_location)
                 exception_type = {"kind": "record", "id": candidates[0]["id"], "cpp": candidates[0]["cpp"]}
                 expression_symbols = {**symbols, "exception": exception_type}
             if kind == "modifies" and text == "nothing":
@@ -314,15 +318,15 @@ def check_function(identifier, annotations, location, item, metadata, profile_id
             if kind == "loop-invariant":
                 anchor, separator, text = text.partition(" : ")
                 if not separator or not anchor.isdecimal() or int(anchor) >= len(function["loops"]):
-                    raise ContractError("loop-invariant needs original AST loop ordinal: N : predicate")
+                    raise ContractError("loop-invariant needs original AST loop ordinal: N : predicate", expression_location)
                 loop = function["loops"][int(anchor)]
             expression = parse_expression(text, expression_symbols, records, models, phase=kind, location=expression_location)
             if kind in {"requires", "ensures", "throws", "loop-invariant"} and expression["type"]["kind"] != "bool":
-                raise ContractError(kind + " must have boolean type")
+                raise ContractError(kind + " must have boolean type", expression_location)
             if kind == "modifies" and (not expression.get("lvalue") or expression.get("readonly") or expression["op"] not in {"field", "index", "symbol"}):
-                raise ContractError("modifies requires an original parameter, field or indexed footprint")
+                raise ContractError("modifies requires an original parameter, field or indexed footprint", expression_location)
             if kind == "ghost" and expression["type"] != RESOURCE:
-                raise ContractError("ghost requires owns(object) or borrowed(object)")
+                raise ContractError("ghost requires owns(object) or borrowed(object)", expression_location)
             if loop:
                 expression["loop_source"] = loop
             if exception_type:
