@@ -1,0 +1,145 @@
+{
+  "baseline": {
+    "ref": "refs/heads/experiments/cpp-contracts",
+    "repository": "dkropachev/seastar",
+    "sha": "ae7e346cdbf94d3419bd960a61cb07619673160f"
+  },
+  "build_profiles": [
+    {
+      "architecture": "x86_64",
+      "cxx_standard": "c++23",
+      "mode": "dev",
+      "os": "linux",
+      "status": "unexamined"
+    },
+    {
+      "architecture": "x86_64",
+      "cxx_standard": "c++23",
+      "mode": "debug",
+      "os": "linux",
+      "status": "unexamined"
+    },
+    {
+      "architecture": "x86_64",
+      "cxx_standard": "c++23",
+      "mode": "release",
+      "os": "linux",
+      "status": "unexamined"
+    },
+    {
+      "architecture": "x86_64",
+      "cxx_standard": "c++26",
+      "mode": "dev",
+      "os": "linux",
+      "status": "unexamined"
+    },
+    {
+      "architecture": "x86_64",
+      "cxx_standard": "c++26",
+      "mode": "debug",
+      "os": "linux",
+      "status": "unexamined"
+    },
+    {
+      "architecture": "x86_64",
+      "cxx_standard": "c++26",
+      "mode": "release",
+      "os": "linux",
+      "status": "unexamined"
+    }
+  ],
+  "build_status": "not-run",
+  "comparison": {
+    "fork_input_is_ancestor": true,
+    "fork_only_commits": 0,
+    "upstream_only_commits": 783
+  },
+  "comparison_environment": {
+    "architecture": "x86_64",
+    "git": "2.56.0",
+    "os": "Linux"
+  },
+  "fork": {
+    "input_sha": "f55dc7ebed59b725ee31a8186ef23a2bbcf4ef7d",
+    "ref": "refs/heads/master",
+    "repository": "dkropachev/seastar"
+  },
+  "fork_heads_after": {
+    "refs/heads/codex/issue738-owned-queues": "682d621c7e6cec09a3c38339cb4adcba2689fce2",
+    "refs/heads/experiments/cpp-contracts": "ae7e346cdbf94d3419bd960a61cb07619673160f",
+    "refs/heads/fix-cooking-validate-recipe": "e2de64608c01fbec7ded28c2446c2622a5a9dca1",
+    "refs/heads/fix/aligned-large-allocation-overflow-3467": "a98cce3f2f95c7a7aec01313fbec14415369d4d2",
+    "refs/heads/fix/dns-cares-socket-monitor-drain": "d1f2fc6a475b8a5d34bd26bfc8449609752bbd23",
+    "refs/heads/fix/http-response-line-unknown-status-3468": "8691914abc9005db03ec94ac6f53a38a5ae427de",
+    "refs/heads/fix/issue-3872-small": "2f44ab34f4b08655643c968555492f37c861bc59",
+    "refs/heads/fix/issue-3874-small": "170b757c36554356e8b8d79fd48d646080ec4da6",
+    "refs/heads/fix/issue-3876-small": "ce1f5d9752de198a6d7ab7f6d331f5e1dda954c6",
+    "refs/heads/fix/issue-3879-small": "c16891603170b8eedec259d4e0bbf346eee55bf7",
+    "refs/heads/fix/issue-3883-small": "50723bbe9e09cfec95014d10596a13eaf2531176",
+    "refs/heads/fix/issue-3888-small": "d6a09b5118baef0564768d3b2565d2f7de432d6b",
+    "refs/heads/fix/issue-3889-small": "615b89d6cbedd4de2004de8400b20ff9800be31e",
+    "refs/heads/fix/issue-3892-small": "5dc99aba61713cf491312131e0dbcea813d8e000",
+    "refs/heads/fix/issue-3896-small": "6e6e423a942af29dccfb9d39bf07aab11634ffd4",
+    "refs/heads/fix/issue-3898-small": "75d140138b0629fa43f9da4ffac47e5d33d5b151",
+    "refs/heads/fix/issue-3927-small": "0ae7b0779ee77d17347f4fbb7eee142dd6db764c",
+    "refs/heads/fix/issue-3929-small": "83eafe59e6f84278947ac4b8d2384bf59606dd5e",
+    "refs/heads/fix/issue-3936-small": "a32bbae1c6586032cd527f9c07e74644c0ab53bb",
+    "refs/heads/fix/issue-3938-small": "39eafbf148fafadef76537a52f591a474c4f0dbf",
+    "refs/heads/fix/issue-3940-small": "0d8329c5e196952acf6537cf9304a6c7ed148349",
+    "refs/heads/fix/issue-3948-small": "66b8dabdf754f5e3395ee57830a2107812886d18",
+    "refs/heads/fix/large-aligned-allocation-alignment": "897be5656165a9234191cf4d0add456d7e195407",
+    "refs/heads/master": "ae7e346cdbf94d3419bd960a61cb07619673160f",
+    "refs/heads/master-port": "ec69eba96f79b2afad532e86b0459333b6797df8",
+    "refs/heads/seastar-17.05-branch": "4a3118c6278ed8a510b1b9ca090469405c4188f3",
+    "refs/heads/seastar-18.08-branch": "7dea64159e2b4a27a740e15d76665e7fccd1d689",
+    "refs/heads/seastar-19.06-branch": "aa46d84646b381da03dd9126015292686bd078da",
+    "refs/heads/seastar-20.05-branch": "59f7b32d892191bfae336afcdf6a6d4bd236c183",
+    "refs/heads/unified-port": "47386d35a7589e0b1673b09ae6944213197477bd",
+    "refs/heads/unified-port-config": "3884c658db206fb384849bbe6c185f0c6a2dcfae"
+  },
+  "fork_heads_before": {
+    "refs/heads/codex/issue738-owned-queues": "682d621c7e6cec09a3c38339cb4adcba2689fce2",
+    "refs/heads/fix-cooking-validate-recipe": "e2de64608c01fbec7ded28c2446c2622a5a9dca1",
+    "refs/heads/fix/aligned-large-allocation-overflow-3467": "a98cce3f2f95c7a7aec01313fbec14415369d4d2",
+    "refs/heads/fix/dns-cares-socket-monitor-drain": "d1f2fc6a475b8a5d34bd26bfc8449609752bbd23",
+    "refs/heads/fix/http-response-line-unknown-status-3468": "8691914abc9005db03ec94ac6f53a38a5ae427de",
+    "refs/heads/fix/issue-3872-small": "2f44ab34f4b08655643c968555492f37c861bc59",
+    "refs/heads/fix/issue-3874-small": "170b757c36554356e8b8d79fd48d646080ec4da6",
+    "refs/heads/fix/issue-3876-small": "ce1f5d9752de198a6d7ab7f6d331f5e1dda954c6",
+    "refs/heads/fix/issue-3879-small": "c16891603170b8eedec259d4e0bbf346eee55bf7",
+    "refs/heads/fix/issue-3883-small": "50723bbe9e09cfec95014d10596a13eaf2531176",
+    "refs/heads/fix/issue-3888-small": "d6a09b5118baef0564768d3b2565d2f7de432d6b",
+    "refs/heads/fix/issue-3889-small": "615b89d6cbedd4de2004de8400b20ff9800be31e",
+    "refs/heads/fix/issue-3892-small": "5dc99aba61713cf491312131e0dbcea813d8e000",
+    "refs/heads/fix/issue-3896-small": "6e6e423a942af29dccfb9d39bf07aab11634ffd4",
+    "refs/heads/fix/issue-3898-small": "75d140138b0629fa43f9da4ffac47e5d33d5b151",
+    "refs/heads/fix/issue-3927-small": "0ae7b0779ee77d17347f4fbb7eee142dd6db764c",
+    "refs/heads/fix/issue-3929-small": "83eafe59e6f84278947ac4b8d2384bf59606dd5e",
+    "refs/heads/fix/issue-3936-small": "a32bbae1c6586032cd527f9c07e74644c0ab53bb",
+    "refs/heads/fix/issue-3938-small": "39eafbf148fafadef76537a52f591a474c4f0dbf",
+    "refs/heads/fix/issue-3940-small": "0d8329c5e196952acf6537cf9304a6c7ed148349",
+    "refs/heads/fix/issue-3948-small": "66b8dabdf754f5e3395ee57830a2107812886d18",
+    "refs/heads/fix/large-aligned-allocation-alignment": "897be5656165a9234191cf4d0add456d7e195407",
+    "refs/heads/master": "f55dc7ebed59b725ee31a8186ef23a2bbcf4ef7d",
+    "refs/heads/master-port": "ec69eba96f79b2afad532e86b0459333b6797df8",
+    "refs/heads/seastar-17.05-branch": "4a3118c6278ed8a510b1b9ca090469405c4188f3",
+    "refs/heads/seastar-18.08-branch": "7dea64159e2b4a27a740e15d76665e7fccd1d689",
+    "refs/heads/seastar-19.06-branch": "aa46d84646b381da03dd9126015292686bd078da",
+    "refs/heads/seastar-20.05-branch": "59f7b32d892191bfae336afcdf6a6d4bd236c183",
+    "refs/heads/unified-port": "47386d35a7589e0b1673b09ae6944213197477bd",
+    "refs/heads/unified-port-config": "3884c658db206fb384849bbe6c185f0c6a2dcfae"
+  },
+  "recorded_at_utc": "2026-12-20T08:29:45Z",
+  "schema_version": 1,
+  "synchronization": {
+    "merge_resolutions": [],
+    "method": "fast-forward",
+    "push": "git push --atomic origin refs/remotes/upstream/master:refs/heads/master refs/remotes/upstream/master:refs/heads/experiments/cpp-contracts"
+  },
+  "upstream": {
+    "ref": "refs/heads/master",
+    "repository": "scylladb/seastar",
+    "sha": "ae7e346cdbf94d3419bd960a61cb07619673160f"
+  },
+  "verification_status": "not-run"
+}
