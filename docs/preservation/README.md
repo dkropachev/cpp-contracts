@@ -65,7 +65,10 @@ AST observations, IR, and semantic/implementation identities. Hashes bind these
 inputs; the theorem is the semantic check. `require_current_inputs` rejects
 source, contract, dependency, compiler/flags/profile, model, implementation,
 checker, generated-theorem or log changes. It checks freshness only and is not
-an independent proof verifier. Artifacts must remain immutable; publication and
+an independent proof verifier. The installed verification package and contract
+implementation identity is checked as well as the preservation package and
+generated model copies, both during assessment and on a later freshness check.
+Artifacts must remain immutable; publication and
 the digest/checking implementation remain trusted.
 
 The trusted base explicitly includes Clang parsing/type checking, low-level AST
@@ -112,6 +115,9 @@ source-declaration/allocation-site bijection; the generator rejects ambiguous,
 missing or non-injective mappings and requires coverage of every IR source
 object and allocation. Internal interpreter temporaries are not observable
 source objects. Dead/uninitialized values are not claimed to be readable.
+Root parameter value cells are additionally related after cleanup because the
+installed contract model retains them as postcondition observations. This does
+not assert that a dead C++ object can be read by the executing source program.
 Cleanup, allocation failure, exception storage failure, handler dispatch and
 noexcept outcomes are retained rather than collapsed into a normal return.
 

@@ -411,7 +411,9 @@ def state_relation(source, ir_model, pairs, ast_state, ir_state):
         else:
             relation = f"eqb ({ast_state} {a}) ({ir_state} {b})"
         valid = f"(not (eqb ({ast_state} {a + 1}) 0) && not (eqb ({ast_state} {a + 2}) 0) && not (eqb ({ast_state} {a + 3}) 0))"
-        claims.append(f"((not {valid}) || ({relation}))")
+        # Root parameters remain observable in the installed contract model's
+        # postconditions, even after their source lifetime/storage has ended.
+        claims.append(f"({relation})" if pair["kind"] == "parameter" else f"((not {valid}) || ({relation}))")
     return "(" + " && ".join(claims) + ")"
 
 

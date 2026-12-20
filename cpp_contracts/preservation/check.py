@@ -6,7 +6,8 @@ from pathlib import Path
 import subprocess
 
 from cpp_contracts.inventory.extract import digest
-from cpp_contracts.verification.check import file_hash, invoke, provenance, source_inputs, VerificationError
+from cpp_contracts.verification.check import (file_hash, invoke, provenance, source_inputs, VerificationError,
+                                            implementation_identity as verification_identity)
 
 from .ast import capture
 from .generate import generate, Unsupported
@@ -88,11 +89,13 @@ def _assess(source_root, compilation_database, profiles, toolchain_lock, output_
     ast = capture(source_root, compilation_database, profiles, toolchain_lock, **options)
     lock = json.loads(Path(toolchain_lock).read_text())
     tool_identity, implementation = tools.identity(lock), implementation_identity(semantics=semantics)
+    verification = verification_identity()
     input_fingerprint = digest({"ir": ir, "contracts": contracts, "ast": ast})
     for name, value in (("ir", ir), ("contracts", contracts), ("ast", ast)):
         (directory / ("input-" + name + ".json")).write_text(json.dumps(value, indent=2) + "\n")
     report = {"schema_version": 1, "kind": "preservation-development-assessment", "outcome": "unproved",
               "semantics": semantics, "implementation": implementation, "tools": tool_identity,
+              "verification_implementation": verification,
               "inputs_fingerprint": input_fingerprint, "profiles": [],
               "trusted_bridges": ["Clang parsing/type checking and actual AST capture", "restricted C++ AST-model adequacy",
                                   "verification-IR reification and declared verification semantics", "AnTT elaborator/kernels/native Nat",
@@ -141,7 +144,8 @@ def _assess(source_root, compilation_database, profiles, toolchain_lock, output_
     current_ir, current_contracts, _ = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
     current_ast = capture(source_root, compilation_database, profiles, toolchain_lock, **options)
     if (digest({"ir": current_ir, "contracts": current_contracts, "ast": current_ast}) != input_fingerprint
-            or tools.identity(lock) != tool_identity or implementation_identity(semantics=semantics) != implementation):
+            or tools.identity(lock) != tool_identity or implementation_identity(semantics=semantics) != implementation
+            or verification_identity() != verification):
         raise VerificationError("source/contract/profile/model/implementation/checker changed during preservation checking")
     if any(f["outcome"] == "tool-error" for p in report["profiles"] for f in p["functions"]):
         report["outcome"] = "tool-error"
@@ -178,7 +182,8 @@ def require_current_inputs(report, source_root, compilation_database, profiles, 
     ast = capture(source_root, compilation_database, profiles, toolchain_lock, **options)
     lock = json.loads(Path(toolchain_lock).read_text())
     if (digest({"ir": ir, "contracts": contracts, "ast": ast}) != report["inputs_fingerprint"]
-            or implementation_identity(semantics=report["semantics"]) != report["implementation"] or tools.identity(lock) != report["tools"]):
+            or implementation_identity(semantics=report["semantics"]) != report["implementation"] or tools.identity(lock) != report["tools"]
+            or verification_identity() != report.get("verification_implementation")):
         raise VerificationError("preservation assessment inputs are stale")
     for profile in report["profiles"]:
         for function in profile["functions"]:

@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 import tempfile
 import unittest
 
@@ -156,3 +158,33 @@ class PreservationTests(unittest.TestCase):
             self.tools.check(relation["project"])
         with self.assertRaises(FileExistsError):
             assess(*self.inputs, self.assessment, self.tools, **self.options)
+
+    def test_installed_verification_model_and_serializer_changes_invalidate(self):
+        installed = self.directory / "isolated-installation"
+        repository = Path(__file__).parents[1]
+        shutil.copytree(repository / "cpp_contracts", installed / "cpp_contracts", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(repository / "docs", installed / "docs")
+        script = """import json,pathlib,sys
+from cpp_contracts.preservation.check import AnTTTools,require_current_inputs
+from cpp_contracts.verification.check import VerificationError
+root=pathlib.Path.cwd()
+report=json.loads(pathlib.Path(sys.argv[1]).read_text())
+inputs=sys.argv[2:6]
+tools=AnTTTools(*map(pathlib.Path,sys.argv[6:9]))
+options=json.loads(sys.argv[9])
+assert require_current_inputs(report,*inputs,tools,**options)
+for name in ['Scalar.antt','generate.py']:
+ path=root/'cpp_contracts/verification'/name
+ original=path.read_bytes()
+ try:
+  path.write_bytes(original+b'\\n')
+  try: require_current_inputs(report,*inputs,tools,**options)
+  except VerificationError: pass
+  else: raise AssertionError('installed '+name+' change was accepted')
+ finally: path.write_bytes(original)
+ assert require_current_inputs(report,*inputs,tools,**options)
+"""
+        process = subprocess.run([sys.executable, "-c", script, str(self.assessment / "report.json"),
+            *map(str, self.inputs), str(self.tools.antt_root), str(ANTT), str(ANTT_CORE), json.dumps(self.options)], cwd=installed,
+            env={**os.environ, "PYTHONPATH": str(installed)}, capture_output=True, text=True, timeout=120)
+        self.assertEqual(process.returncode, 0, process.stdout + process.stderr)

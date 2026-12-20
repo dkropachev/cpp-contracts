@@ -11,18 +11,19 @@ from cpp_contracts.contracts import scaffold
 from cpp_contracts.contracts.sidecars import stub
 from cpp_contracts.inventory import inventory
 from cpp_contracts.ir.schema import walk_nodes
+from cpp_contracts.lifetime import extension
 from cpp_contracts.preservation.check import AnTTTools, assess_stateful, require_current_inputs
 from cpp_contracts.preservation.state import generate_state
 from cpp_contracts.preservation.strategy import StateCorrespondenceStrategy
 from cpp_contracts.verification import ProofTools, assess_source_contracts
 from cpp_contracts.verification.generate import Unsupported as BackendUnsupported
-from cpp_contracts.verification.check import VerificationError
+from cpp_contracts.verification.check import VerificationError, source_inputs
 
 ENVIRONMENT = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", Path(__file__).parents[1] / "environment"))
 RATTLE_SOURCE = Path(os.environ.get("RATTLE_SOURCE", "/opt/rattle/rattle"))
 ANTT = Path(os.environ.get("ANTT", "/usr/local/bin/antt"))
 CORE = Path(os.environ.get("ANTT_CORE", "/usr/local/bin/antt-core"))
-POSITIVE = {"local_assignment", "heap_roundtrip", "heap_branch", "escaping", "caught", "nonthrowing", "heap_catch", "heap_wide", "catch_any"}
+POSITIVE = {"parameter_assignment", "local_assignment", "heap_roundtrip", "heap_branch", "escaping", "caught", "nonthrowing", "heap_catch", "heap_wide", "catch_any"}
 
 
 @unittest.skipUnless(ANTT.is_file() and CORE.is_file(), "requires actual pinned AnTT and both kernels")
@@ -146,6 +147,54 @@ class StatePreservationTests(unittest.TestCase):
         self.assertEqual(checked["outcome"], "unproved")
         self.assertEqual(checked["checks"]["source_contract"]["exit_code"], 1)
         self.assertIn("ast_to_ir_context_0", (project / "antt.log").read_text())
+
+    def test_wrong_postcondition_observable_parameter_value_fails_relation(self):
+        ir = copy.deepcopy(self.ir)
+        profile = ir["profiles"][0]
+        function = next(f for f in profile["functions"] if f["qualified_name"].endswith("::parameter_assignment"))
+        observation = next(o for o in self.ast["profiles"][0]["observations"] if o["target_id"] == function["id"])
+        contract = next(c for c in self.contracts["contracts"] if c["target_id"] == function["id"])
+        assignment = next(n for n in walk_nodes(function["body"]) if n["op"] == "assign")
+        self.assertEqual(assignment["value"]["value"], 1)
+        assignment["value"]["value"] = 2
+        project = self.directory / "wrong-parameter-poststate"
+        generate_state(observation, ir, profile, function, contract, self.contracts, project, self.tools.antt_root)
+        checked = self.tools.check(project)
+        (project / "receipt.json").write_text(json.dumps(checked, indent=2))
+        self.assertEqual(checked["status"], "unproved", checked)
+        self.assertEqual(checked["checks"]["elaboration"]["exit_code"], 1)
+
+        # The installed contract model observes the retained parameter value.
+        # A deliberately false actual sidecar can hold for the wrong IR, but
+        # its source-only proof must not replace the AST correspondence.
+        sidecar = self.root / "state.cc.contracts.hpp"
+        original = sidecar.read_text()
+        blocks = original.split("\n\n")
+        matches = [i for i, block in enumerate(blocks) if "//@ target preservation_state::parameter_assignment(" in block]
+        self.assertEqual(len(matches), 1)
+        blocks[matches[0]] = blocks[matches[0]].replace("//@ ensures true", "//@ ensures x == 2")
+        try:
+            sidecar.write_text("\n\n".join(blocks))
+            changed_ir, contracts, joined = source_inputs(*self.inputs, extension=extension(), **self.options)
+            function = next(f for f in changed_ir["profiles"][0]["functions"] if f["qualified_name"].endswith("::parameter_assignment"))
+            next(n for n in walk_nodes(function["body"]) if n["op"] == "assign")["value"]["value"] = 2
+            contract = joined["c++23-dev", function["id"]]
+            strategy = StateCorrespondenceStrategy(*self.inputs, **self.options)
+            tools = ProofTools(RATTLE_SOURCE, ANTT, CORE, Path("/not-used"), timeout=120)
+            arguments = (changed_ir, "c++23-dev", function["id"], contract, contracts)
+            project = self.directory / "wrong-parameter-contract-only"
+            manifest = strategy.delegate.generate_source_contracts(*arguments, project, RATTLE_SOURCE, self.tools.antt_root)
+            receipt = tools.check(project, manifest=manifest, proof_scope="source-contracts")
+            (project / "receipt.json").write_text(json.dumps(receipt, indent=2))
+            self.assertEqual(receipt["checks"]["source_contract_kernel"]["status"], "checked", receipt)
+            project = self.directory / "wrong-parameter-shared-source"
+            manifest = strategy.generate_source_contracts(*arguments, project, RATTLE_SOURCE, self.tools.antt_root)
+            receipt = tools.check(project, manifest=manifest, proof_scope="source-contracts")
+            (project / "receipt.json").write_text(json.dumps(receipt, indent=2))
+            self.assertEqual(receipt["checks"]["source_contract"]["exit_code"], 1, receipt)
+            self.assertIn("ast_to_ir_context_0", (project / "antt.log").read_text())
+        finally:
+            sidecar.write_text(original)
 
     def test_state_model_and_actual_source_changes_invalidate_component_inputs(self):
         source = self.root / "state.cc"

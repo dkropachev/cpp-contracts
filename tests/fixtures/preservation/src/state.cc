@@ -1,4 +1,5 @@
 namespace preservation_state {
+unsigned parameter_assignment(unsigned x) { x = 1u; return 0u; }
 unsigned local_assignment(unsigned x) { unsigned y = x; y = y + 1u; return y; }
 unsigned heap_roundtrip(unsigned x) { unsigned* p = new unsigned(x); unsigned y = *p; delete p; return y; }
 unsigned heap_branch(unsigned x) {
