@@ -8,7 +8,7 @@ import re
 from .expressions import BOOL, RESOURCE, ExpressionError, parse_expression
 from cpp_contracts.inventory import SourceContext
 
-from .source import SourceError, parameter_name, source_types
+from .source import SourceError, parameter_names, source_types
 
 
 class ContractError(ValueError):
@@ -49,8 +49,8 @@ def stub(entry):
     if any(c["kind"] in {"ClassDecl", "StructDecl", "UnionDecl", "ClassTemplate", "ClassTemplatePartialSpecialization"} for c in entry["contexts"]) and not entry["qualifiers"]["static"]:
         owner = "::".join(c["display_name"] for c in entry["contexts"])
         parameters.append(("const " if entry["qualifiers"]["const"] else "") + spelling(owner) + "& self")
-    for index, parameter in enumerate(entry["parameters"]):
-        parameters.append(spelling(parameter["type"]) + " " + parameter_name(parameter, index))
+    for name, parameter in zip(parameter_names(entry["parameters"]), entry["parameters"]):
+        parameters.append(spelling(parameter["type"]) + " " + name)
     result = "void" if entry["kind"] in {"CXXConstructor", "CXXDestructor"} or not entry["result_type"] else spelling(entry["result_type"])
     name = "contract_" + entry["id"].split(":")[-1][:20]
     exception = " noexcept" if entry["qualifiers"]["exception_specification"] in {1, 4, 9} else ""
@@ -58,8 +58,12 @@ def stub(entry):
 
 
 def entries_by_id(report):
-    if report.get("schema_version") != 1 or report.get("kind") != "source-inventory":
+    if not isinstance(report, dict) or report.get("schema_version") != 1 or report.get("kind") != "source-inventory":
         raise ContractError("requires schema-1 source-inventory report")
+    if not isinstance(report.get("profiles"), list) or any(not isinstance(p, dict) for p in report["profiles"]):
+        raise ContractError("inventory profiles must be an array of objects")
+    if not isinstance(report.get("source_root"), str) or not isinstance(report.get("scope"), dict) or not isinstance(report.get("toolchain"), dict):
+        raise ContractError("inventory requires source_root, scope and toolchain metadata")
     if any(p["status"] in {"unsupported", "tool-error"} for p in report["profiles"]):
         raise ContractError("cannot bind a failed source inventory")
     entries = {}
@@ -126,7 +130,7 @@ def blocks(path):
     index = 0
     while index < len(lines):
         line = lines[index]
-        match = re.fullmatch(r"\s*//@\s?(.*)", line)
+        match = re.fullmatch(r"\s*//@(.*)", line)
         if match:
             text = match[1]
             if text.startswith("    ") and annotations:
@@ -153,6 +157,9 @@ def lint(report, *, library=None):
     entries = entries_by_id(report)
     root = Path(report["source_root"]).resolve()
     diagnostics, contracts, type_contracts, parsed, seen = [], [], [], [], set()
+    common = {"schema_version": 1, "kind": "contract-lint", "source_root": str(root),
+              "toolchain_fingerprint": report["toolchain"]["lock_fingerprint"],
+              "profiles": [{"id": p["id"], "status": p["status"], "input_fingerprint": p.get("input_fingerprint")} for p in report["profiles"]]}
 
     def error(code, message, file, line=1, target=None):
         diagnostics.append({"code": code, "message": message, "source": {"file": file, "line": line, "column": 1}, "target_id": target})
@@ -160,8 +167,8 @@ def lint(report, *, library=None):
     try:
         metadata = source_types(report, library)
     except (SourceError, OSError, RuntimeError) as exception:
-        error("stale-inventory", str(exception), "<inventory>")
-        return {"schema_version": 1, "kind": "contract-lint", "status": "failed", "diagnostics": diagnostics, "contracts": [], "types": []}
+        error("stale-inventory" if isinstance(exception, SourceError) else "tool-error", str(exception), "<inventory>")
+        return {**common, "status": "failed", "diagnostics": diagnostics, "contracts": [], "types": []}
     scope = SourceContext(root, report["scope"]["include_prefixes"], exclude_prefixes=report["scope"].get("exclude_prefixes", ()))
     files = {path for path in root.rglob("*.contracts.hpp") if not scope.exclusion(str(path)[:-len(".contracts.hpp")])}
     for path in sorted(files):
@@ -245,10 +252,8 @@ def lint(report, *, library=None):
         except (ContractError, ExpressionError, KeyError, TypeError, ValueError, OSError) as exception:
             position = getattr(exception, "source", None) or location
             error("invalid-predicate", str(exception), position["file"], position["line"], identifier)
-    return {"schema_version": 1, "kind": "contract-lint", "status": "failed" if diagnostics else "passed",
+    return {**common, "status": "failed" if diagnostics else "passed",
             "diagnostics": diagnostics, "contracts": contracts, "types": type_contracts,
-            "toolchain_fingerprint": report["toolchain"]["lock_fingerprint"],
-            "profiles": [{"id": p["id"], "status": p["status"], "input_fingerprint": p.get("input_fingerprint")} for p in report["profiles"]],
             "limits": ["annotation typing is not proof", "source model calls require unproved correspondence", "only inventoried profiles and translation units examined"]}
 
 
@@ -259,27 +264,27 @@ def single(annotations, name, default=None):
     return values[0][0] if values else default
 
 
-def models_for(annotations, symbols, records, location):
-    models = {}
-    for kind in ("model", "antt"):
-        for text, line in annotations.get(kind, []):
-            match = re.fullmatch(r"([A-Za-z_]\w*)\(([^()]*)\)\s*->\s*(bool|integer)(?:\s*=\s*(.*))?", text)
-            if not match:
-                raise ContractError("model syntax: name(symbol, ...) -> bool|integer = expression; AnTT declarations omit the body")
-            name, params, result, body = match.groups()
-            names = [p.strip() for p in params.split(",")] if params.strip() else []
-            if name in models or any(n not in symbols for n in names):
-                raise ContractError("duplicate model or unknown model parameter")
-            type_ = BOOL if result == "bool" else {"kind": "mathematical-integer"}
-            if kind == "model" and body is None or kind == "antt" and body is not None:
-                raise ContractError("pure models require typed definitions; named AnTT predicates declare an external proof obligation")
-            model = {"parameters": [symbols[n] for n in names], "result": type_, "antt": kind == "antt", "source": {**location, "line": line}}
-            if body is not None:
-                expression = parse_expression(body, {n: symbols[n] for n in names}, records, models, phase="model", location=model["source"])
-                if expression["type"]["kind"] != type_["kind"]:
-                    raise ContractError("model body has wrong result type")
-                model["definition"] = expression
-            models[name] = model
+def models_for(annotations, symbols, records, location, existing=None):
+    models = dict(existing or {})
+    declarations = sorted((line, kind, text) for kind in ("model", "antt") for text, line in annotations.get(kind, []))
+    for line, kind, text in declarations:
+        match = re.fullmatch(r"([A-Za-z_]\w*)\(([^()]*)\)\s*->\s*(bool|integer)(?:\s*=\s*(.*))?", text)
+        if not match:
+            raise ContractError("model syntax: name(symbol, ...) -> bool|integer = expression; AnTT declarations omit the body")
+        name, params, result, body = match.groups()
+        names = [p.strip() for p in params.split(",")] if params.strip() else []
+        if name in models or any(n not in symbols for n in names):
+            raise ContractError("duplicate model or unknown model parameter")
+        type_ = BOOL if result == "bool" else {"kind": "mathematical-integer"}
+        if kind == "model" and body is None or kind == "antt" and body is not None:
+            raise ContractError("pure models require typed definitions; named AnTT predicates declare an external proof obligation")
+        model = {"parameters": [symbols[n] for n in names], "result": type_, "antt": kind == "antt", "source": {**location, "line": line}}
+        if body is not None:
+            expression = parse_expression(body, {n: symbols[n] for n in names}, records, models, phase="model", location=model["source"])
+            if expression["type"]["kind"] != type_["kind"]:
+                raise ContractError("model body has wrong result type")
+            model["definition"] = expression
+        models[name] = model
     return models
 
 
@@ -297,19 +302,25 @@ def check_function(identifier, annotations, location, item, metadata, profile_id
         raise ContractError("ready contracts must state requires, ensures, throws and modifies explicitly")
     function = metadata["functions"][identifier]
     symbols, records = function["symbols"], metadata["records"]
-    models = {**type_models, **models_for(annotations, symbols, records, location)}
+    models = models_for(annotations, symbols, records, location, type_models)
     predicates = {key: [] for key in ("requires", "ensures", "throws", "modifies", "loop-invariant", "ghost")}
     for kind in predicates:
         for text, line in annotations.get(kind, []):
             expression_location = {**location, "line": line}
             exception_type = None
             expression_symbols = symbols
-            if kind == "throws" and " : " in text:
-                exception_name, text = text.split(" : ", 1)
+            exceptional = re.fullmatch(r"\s*([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*(?:\s+[A-Za-z_]\w*)*)\s*:(?!:)\s*(.*)", text) if kind == "throws" else None
+            if exceptional:
+                exception_name, text = exceptional.groups()
+                exception_name = " ".join(exception_name.split())
                 candidates = [r for r in records.values() if r["cpp"] == exception_name]
-                if len(candidates) != 1:
-                    raise ContractError("exception outcome needs one named original AST record type", expression_location)
-                exception_type = {"kind": "record", "id": candidates[0]["id"], "cpp": candidates[0]["cpp"]}
+                scalar = metadata["scalar_types"].get(exception_name)
+                if len(candidates) == 1 and scalar is None:
+                    exception_type = {"kind": "record", "id": candidates[0]["id"], "cpp": candidates[0]["cpp"]}
+                elif not candidates and scalar is not None:
+                    exception_type = scalar
+                else:
+                    raise ContractError("exception outcome needs one original AST record or observed canonical integer/bool type", expression_location)
                 expression_symbols = {**symbols, "exception": exception_type}
             if kind == "modifies" and text == "nothing":
                 predicates[kind].append({"op": "empty-footprint", "source": expression_location})
@@ -371,7 +382,7 @@ def check_type(annotations, block, location, metadata):
                 if expression["type"]["kind"] != ("bool" if kind == "invariant" else "ownership-resource"):
                     raise ContractError("incorrect type invariant/ghost predicate type")
                 predicates[kind].append(expression)
-        results.append({"type_id": record["id"], "profile_id": profile_id, "source": record["location"],
+        results.append({"type_id": record["id"], "usr": record["usr"], "profile_id": profile_id, "source": record["location"],
                         "predicates": predicates, "models": models, "proof": proof_path(single(annotations, "proof"), location, profile["source_root"]),
                         "contract_fingerprint": digest(annotations), "proof_status": "unproved"})
     if not results:

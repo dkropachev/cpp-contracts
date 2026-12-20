@@ -9,12 +9,31 @@ from cpp_contracts.inventory import SourceContext, canonical_identity, function_
 from cpp_contracts.inventory.clang import Clang, String, Type
 
 
-FUNCTIONS = {"FunctionDecl", "CXXMethod", "CXXConstructor", "CXXDestructor", "ConversionFunction", "FunctionTemplate"}
+FUNCTIONS = {"FunctionDecl", "CXXMethod", "CXXConstructor", "CXXDestructor", "CXXConversion", "FunctionTemplate"}
 RECORDS = {"StructDecl", "ClassDecl", "UnionDecl", "ClassTemplate", "ClassTemplatePartialSpecialization"}
 
 
 class SourceError(ValueError):
     pass
+
+
+def canonical_record_identity(clang, type_, source):
+    """Return the existing contract record ID, canonical declaration USR and C++ spelling.
+
+    The type and its declaration must belong to a live translation unit. Aliases
+    and top-level cv qualifiers denote the same record; specializations retain
+    their canonical declaration identity and spelling. Non-records are rejected.
+    """
+    type_ = clang.getCanonicalType(type_)
+    declaration = clang.getTypeDeclaration(type_)
+    definition = clang.getCursorDefinition(declaration)
+    if clang.kind(definition) not in {"InvalidFile", "NoDeclFound"}:
+        declaration = definition
+    if clang.kind(declaration) not in RECORDS:
+        raise SourceError("canonical record identity requires an original record type")
+    spelling = re.sub(r"^(?:(?:const|volatile)\s+)+", "", source.normalize(clang.string(clang.getTypeSpelling(type_))))
+    usr = source.normalize(clang.string(clang.getCursorUSR(declaration)))
+    return {"id": hashlib.sha256((usr + "|" + spelling).encode()).hexdigest(), "usr": usr, "cpp": spelling}
 
 
 def source_types(report, library=None):
@@ -28,19 +47,16 @@ def source_types(report, library=None):
     clang._bind("getArrayElementType", Type, Type)
     clang._bind("getArraySize", C.c_longlong, Type)
     clang._bind("Type_getSizeOf", C.c_longlong, Type)
-    records, functions = {}, {}
+    records, functions, scalar_types = {}, {}, {}
     source = SourceContext(root, report["scope"]["include_prefixes"], exclude_prefixes=report["scope"].get("exclude_prefixes", ()))
 
-    def record_declaration(type_):
-        declaration = clang.getTypeDeclaration(type_)
-        definition = clang.getCursorDefinition(declaration)
-        return definition if clang.kind(definition) not in {"InvalidFile", "NoDeclFound"} else declaration
-
-    def record_id(type_):
-        declaration = record_declaration(type_)
-        spelling = re.sub(r"^(?:(?:const|volatile)\s+)+", "", source.normalize(clang.string(clang.getTypeSpelling(type_))))
-        usr = source.normalize(clang.string(clang.getCursorUSR(declaration)))
-        return hashlib.sha256((usr + "|" + spelling).encode()).hexdigest()
+    def remember_scalar(type_):
+        spelling = re.sub(r"^(?:(?:const|volatile)\s+)+", "", type_["cpp"])
+        unqualified = {**type_, "cpp": spelling}
+        if spelling in scalar_types and scalar_types[spelling] != unqualified:
+            raise SourceError("inconsistent original scalar type across translation units: " + spelling)
+        scalar_types[spelling] = unqualified
+        return type_
 
     def type_data(type_):
         type_ = clang.getCanonicalType(type_)
@@ -49,14 +65,14 @@ def source_types(report, library=None):
         if kind == "Void":
             return {"kind": "void"}
         if kind == "Bool":
-            return {"kind": "bool", "bits": 1, "signed": False, "cpp": cpp}
+            return remember_scalar({"kind": "bool", "bits": 1, "signed": False, "cpp": cpp})
         if kind in {"Char_S", "SChar", "Short", "Int", "Long", "LongLong", "Int128",
                     "Char_U", "UChar", "UShort", "UInt", "ULong", "ULongLong", "UInt128", "WChar", "Char16", "Char32"}:
             size = clang.Type_getSizeOf(type_)
             if size <= 0:
                 raise SourceError(f"unknown integer width: {cpp}")
-            return {"kind": "integer", "bits": size * 8,
-                    "signed": kind in {"Char_S", "SChar", "Short", "Int", "Long", "LongLong", "Int128", "WChar"}, "cpp": cpp}
+            return remember_scalar({"kind": "integer", "bits": size * 8,
+                                    "signed": kind in {"Char_S", "SChar", "Short", "Int", "Long", "LongLong", "Int128", "WChar"}, "cpp": cpp})
         if kind in {"LValueReference", "RValueReference"}:
             return type_data(clang.getPointeeType(type_))
         if kind == "Pointer":
@@ -64,11 +80,14 @@ def source_types(report, library=None):
         if kind in {"ConstantArray", "IncompleteArray"}:
             return {"kind": "array", "pointee": type_data(clang.getArrayElementType(type_)), "size": clang.getArraySize(type_), "cpp": cpp}
         if kind == "Record":
-            identifier = record_id(type_)
-            record_cpp = re.sub(r"^(?:(?:const|volatile)\s+)+", "", cpp)
-            declaration = record_declaration(type_)
+            identity = canonical_record_identity(clang, type_, source)
+            identifier = identity["id"]
+            declaration = clang.getTypeDeclaration(type_)
+            definition = clang.getCursorDefinition(declaration)
+            if clang.kind(definition) not in {"InvalidFile", "NoDeclFound"}:
+                declaration = definition
             if identifier not in records:
-                records[identifier] = {"id": identifier, "cpp": record_cpp, "fields": {}, "methods": {},
+                records[identifier] = {**identity, "fields": {}, "methods": {},
                                        "location": source.location(clang.location(clang.getCursorLocation(declaration)))}
                 for child in ([] if source.exclusion(clang.location(clang.getCursorLocation(declaration))["file"]) else clang.children(declaration)):
                     if clang.kind(child) == "FieldDecl":
@@ -84,13 +103,18 @@ def source_types(report, library=None):
         kind = clang.kind(cursor)
         if kind in RECORDS and not source.exclusion(clang.location(location)["file"]) and clang.isCursorDefinition(cursor):
             type_data(clang.getCursorType(cursor))
+        if kind == "CXXThrowExpr" and not source.exclusion(clang.location(location)["file"]):
+            # Native operand types include C++ conversions before throwing.
+            # Rethrow has no operand and supplies no new exception type.
+            for operand in clang.children(cursor):
+                type_data(clang.getCursorType(operand))
         if not only_records and kind in FUNCTIONS and not source.exclusion(clang.location(location)["file"]):
             identifier, _, _ = canonical_identity(clang, cursor, source)
             if identifier in entries:
                 entry = entries[identifier]
                 parameters = [type_data(clang.getCursorType(c)) for c in clang.children(cursor) if clang.kind(c) == "ParmDecl"]
                 result = type_data(clang.getCursorResultType(cursor))
-                symbols = {parameter_name(p, i): t for i, (p, t) in enumerate(zip(entry["parameters"], parameters))}
+                symbols = dict(zip(parameter_names(entry["parameters"]), parameters))
                 if result["kind"] != "void":
                     symbols["result"] = result
                 parent = clang.getCursorSemanticParent(cursor)
@@ -107,7 +131,8 @@ def source_types(report, library=None):
                 if identifier not in functions or clang.isCursorDefinition(cursor):
                     functions[identifier] = data
                 if self_type and self_type["kind"] == "record":
-                    method = {"target_id": identifier, "parameters": parameters, "result": result, "pure": False}
+                    method = {"target_id": identifier, "parameters": parameters, "result": result,
+                              "qualifiers": entry["qualifiers"], "pure": False}
                     methods = records[self_type["id"]]["methods"].setdefault(clang.string(clang.getCursorSpelling(cursor)), [])
                     if not any(m["target_id"] == identifier for m in methods):
                         methods.append(method)
@@ -128,7 +153,7 @@ def source_types(report, library=None):
     for profile in report["profiles"]:
         if profile["status"] != "inventoried":
             continue
-        functions, records = {}, {}
+        functions, records, scalar_types = {}, {}, {}
         entries = {entry["id"]: entry for entry in profile["functions"]}
         for command in profile["translation_units"]:
             if command["status"] != "parsed":
@@ -137,6 +162,8 @@ def source_types(report, library=None):
             with clang.parse(root / command["file"], command["arguments"]) as tu:
                 if any(d["severity"] >= 3 for d in tu.diagnostics()):
                     raise SourceError("original source no longer parses; regenerate inventory")
+                if {source.path(path) for path in tu.includes()} != {d["path"] for d in command["dependencies"]}:
+                    raise SourceError("stale inventory include closure; regenerate inventory")
                 for dependency in command["dependencies"]:
                     content = clang.file_contents(tu.handle, root / dependency["path"])
                     if hashlib.sha256(content).hexdigest() != dependency["sha256"]:
@@ -147,10 +174,20 @@ def source_types(report, library=None):
         missing = entries.keys() - functions.keys()
         if missing:
             raise SourceError("original AST binding missing: " + ", ".join(sorted(missing)))
-        results[profile["id"]] = {"functions": functions, "records": records, "source_root": str(root)}
+        results[profile["id"]] = {"functions": functions, "records": records, "scalar_types": scalar_types, "source_root": str(root)}
     return results
 
 
-def parameter_name(parameter, index):
-    name = parameter["name"] or f"arg{index}"
-    return f"arg{index}_{name}" if name in {"self", "result", "exception"} else name
+def parameter_names(parameters):
+    """Preserve valid source names and allocate collision-free synthetic names."""
+    reserved = {"self", "result", "exception"}
+    original = {p["name"] for p in parameters if p["name"] and p["name"] not in reserved}
+    result = []
+    for index, parameter in enumerate(parameters):
+        name = parameter["name"]
+        if not name or name in reserved:
+            name = f"arg{index}" + ("_" + name if name else "")
+            while name in original or name in result or name in reserved:
+                name += "_"
+        result.append(name)
+    return result
