@@ -1,0 +1,34 @@
+{
+  "kind": "selected-backend-assumption-inventory",
+  "upstream_revision": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+  "source": "rattle/compiler/backend/refinement/DETAILS.md",
+  "scope": "summary only; retained upstream source is the full statement",
+  "trusted_components": [
+    "Clang/extraction and source semantic bridges until separately checked",
+    "AnTT kernels and explicitly enabled native nat/list/char/string extensions",
+    "Rattle MIR semantics, contract logic and theorem statements",
+    "x86-64/Linux model and its unproved correspondence to its tested Lean twin",
+    "compiler/proof driver and exact build invocation/artifact capture"
+  ],
+  "environment": [
+    "x86-64-v3 processor and Linux AVX support; extra AVX-512 requires its exact additional conditions",
+    "Linux behaves as version 6.18 intends; processor, hypervisor and kernel satisfy the model",
+    "identified executable bytes remain unchanged during execution; no uprobe",
+    "launch, memory mapping, file descriptor, signal, seccomp and vDSO conditions in the full upstream statement",
+    "program avoids the model's excluded process-memory, device and proc/sys interfaces",
+    "model's newly mapped memory condition and restart-input argument have explicitly unproved bridges"
+  ],
+  "limits": [
+    "stack/table overflow may occur at any call and can satisfy the backend theorem",
+    "Linux may refuse memory and threads; resource bounds are totals over the run",
+    "fatal signals may kill the process; main's postcondition does not cover a killed process",
+    "system-call traces do not establish effects on the outside world",
+    "no time bound"
+  ],
+  "progress_premises": [
+    "fair scheduling and no starvation",
+    "the exact required system calls eventually reply under the main/process claim",
+    "environment/world keeps the full model conditions; bounded safety is insufficient"
+  ],
+  "foreign_boundary": "ordinary C++ ABI, glibc, foreign objects and C++ unwinding are outside the selected closed-program theorem"
+}
