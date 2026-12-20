@@ -76,14 +76,24 @@ Function records contain:
 | `macro_provenance` | Macro expansion and definition locations for generated function declarations. |
 | `references` | Referenced function identities and call/reference locations; `external` marks symbols outside the annotation scope. This is not permission to assume their contracts. |
 | `translation_units` | Observing compile-command contexts, retaining distinct flags for the same source file. |
+| `implicit_defaulted_exception`, `type_observations` | Whether an implicit defaulted exception specification was normalized to its unevaluated source declaration; raw function types and exception-specification values for each observing TU context. |
 | `source_fingerprint`, `dependency_fingerprint` | Conservative source and transitive-input hashes. |
 | `profile_visibility` | Visible/absent for inventoried profiles; otherwise the profile's explicit status. |
 
 Exception-specification values follow Clang's `CXCursor_ExceptionSpecificationKind`:
 0 none, 1 dynamic-empty, 2 dynamic, 3 MS-any, 4 basic `noexcept`, 5 computed
 `noexcept`, 6 unevaluated, 7 uninstantiated, 8 unparsed and 9 no-throw; -1 means
-the cursor has no applicable function exception specification. The full signature
-retains its source-level function type.
+the cursor has no applicable function exception specification. Clang may lazily
+evaluate a defaulted function's implicit exception specification when used.
+For directly spelled `= default` declarations without an explicit exception
+specification or overlapping macro expansion, the source signature omits that
+inferred suffix and the source exception classification remains 6. Raw evaluated
+signatures and classifications remain in `type_observations`, with their TU
+contexts. Contradictory evaluated results reject the profile. Explicit and
+macro-obscured exception specifications retain strict type/qualifier checks;
+different types for the same defaulted source declaration reject the profile.
+`source_function_type(clang, cursor, source)` exposes these normalized source
+spellings to downstream AST consumers; native types retain their evaluated state.
 
 Identities combine canonical Clang USRs with canonical types and associated
 constraint records. Records retain AST-bound `requires` tokens, concept

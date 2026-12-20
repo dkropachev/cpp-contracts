@@ -24,6 +24,12 @@ class InventoryError(ValueError):
     """Invalid inventory input or an ambiguous canonical identity."""
 
 
+class _Entries(dict):
+    def __init__(self):
+        super().__init__()
+        self.defaulted_declarations = {}
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -34,6 +40,10 @@ class Source:
         self.working_directory = Path(working_directory or self.root)
         self.constraint_cache = {}
         self.constraint_epoch = None
+        self.type_cache = {}
+        self.type_epoch = None
+        self.type_macros = {}
+        self.type_macros_loaded = False
         self.prefixes = [Path(prefix) for prefix in include_prefixes]
         self.excludes = [Path(prefix) for prefix in exclude_prefixes]
         if not self.prefixes or any(prefix.is_absolute() or ".." in prefix.parts for prefix in [*self.prefixes, *self.excludes]):
@@ -240,8 +250,8 @@ def _identity(clang, cursor, source):
     anchors = [item["anonymous_anchor"] for item in contexts if "anonymous_anchor" in item]
     # Clang USRs also collide for certain dependent member-pointer overloads.
     # Canonical type spelling retains their const/ref/type distinctions.
-    canonical_type = clang.getCanonicalType(clang.getCursorType(canonical))
-    key = {"usr": usr, "canonical_type": source.normalize(clang.string(clang.getTypeSpelling(canonical_type))),
+    type_information = _source_type(clang, canonical, source)
+    key = {"usr": usr, "canonical_type": type_information["canonical_signature"],
            "constraints": _constraint_key(clang, canonical, source),
            "template_constraints": [item["constraints"] for item in contexts if "constraints" in item],
            "anonymous_contexts": anchors}
@@ -249,6 +259,64 @@ def _identity(clang, cursor, source):
         location = source.location(clang.location(clang.getCursorLocation(canonical)))
         key["internal_source"] = location["file"]
     return "clang:" + digest(key), usr, contexts
+
+
+def _source_type(clang, cursor, source):
+    """Keep directly spelled defaulted declarations independent of lazy inference.
+
+    Clang evaluates an implicit special-member exception specification on use.
+    Source tokens and preprocessing ranges establish that no explicit exception
+    specification was supplied; macro-obscured declarations remain strict.
+    """
+    unit = clang.Cursor_getTranslationUnit(cursor)
+    epoch = clang._unit_epochs[unit]
+    if source.type_epoch != epoch:
+        source.type_cache.clear()
+        source.type_macros.clear()
+        source.type_macros_loaded = False
+        source.type_epoch = epoch
+    key = (cursor.kind, cursor.xdata, *cursor.data)
+    if key in source.type_cache:
+        return source.type_cache[key]
+    type_ = clang.getCursorType(cursor)
+    signature = source.normalize(clang.string(clang.getTypeSpelling(type_)))
+    canonical = source.normalize(clang.string(clang.getTypeSpelling(clang.getCanonicalType(type_))))
+    specification = clang.getCursorExceptionSpecificationType(cursor)
+    implicit = False
+    if specification in {4, 5, 6, 7} and (clang.CXXMethod_isDefaulted(cursor)
+                                          or clang.declaration(cursor).endswith("= default")):
+        tokens = [token["spelling"] for token in clang.tokens(cursor)]
+        extent = source.extent(clang, cursor)
+        begin, end = extent["begin"], extent["end"]
+        filename = begin["file"]
+        if not source.type_macros_loaded:
+            for node in clang.children(clang.getTranslationUnitCursor(unit)):
+                if clang.kind(node) == "macro expansion":
+                    expansion = source.extent(clang, node)
+                    source.type_macros.setdefault(expansion["begin"]["file"], []).append(
+                        (expansion["begin"]["offset"], expansion["end"]["offset"]))
+            source.type_macros_loaded = True
+        macro_overlap = any(left < end["offset"] and right >= begin["offset"]
+                            for left, right in source.type_macros.get(filename, []))
+        implicit = (tokens[-2:] == ["=", "default"] and "noexcept" not in tokens
+                    and "throw" not in tokens and not macro_overlap)
+    if implicit:
+        for suffix in (" noexcept", " noexcept(false)", " noexcept(true)"):
+            signature = signature.removesuffix(suffix)
+            canonical = canonical.removesuffix(suffix)
+    result = {"signature": signature, "canonical_signature": canonical,
+              "implicit_defaulted_exception": implicit}
+    source.type_cache[key] = result
+    return result
+
+
+def source_function_type(clang, cursor, source):
+    """Return source-level type spellings, excluding lazy defaulted inference.
+
+    The cursor must belong to a live translation unit. Raw evaluated types stay
+    available through the native API and report ``type_observations`` records.
+    """
+    return dict(_source_type(clang, _source_pattern(clang, cursor, source), source))
 
 
 def _function(clang, cursor, source, macros, is_lambda=False):
@@ -259,6 +327,7 @@ def _function(clang, cursor, source, macros, is_lambda=False):
     spelling = source.location(clang.location(clang.getCursorLocation(cursor), spelling=True))
     extent = source.extent(clang, cursor)
     type_ = clang.getCursorType(cursor)
+    source_type = _source_type(clang, cursor, source)
     parameters = []
     template_parameters = []
     for child in clang.children(cursor):
@@ -295,8 +364,8 @@ def _function(clang, cursor, source, macros, is_lambda=False):
     return {"id": identifier, "usr": usr, "kind": "LambdaCallOperator" if is_lambda else kind,
             "qualified_name": source.normalize(qualified),
             "display_name": source.normalize(clang.string(clang.getCursorDisplayName(cursor))),
-            "signature": source.normalize(clang.string(clang.getTypeSpelling(type_))),
-            "canonical_signature": source.normalize(clang.string(clang.getTypeSpelling(clang.getCanonicalType(type_)))),
+            "signature": source_type["signature"],
+            "canonical_signature": source_type["canonical_signature"],
             "result_type": source.normalize(clang.string(clang.getTypeSpelling(clang.getCursorResultType(cursor)))),
             "parameters": parameters, "template_parameters": template_parameters,
             "template_context": [item for item in contexts if item["kind"] in TEMPLATE_KINDS],
@@ -304,21 +373,38 @@ def _function(clang, cursor, source, macros, is_lambda=False):
             "qualifiers": {"const": bool(clang.CXXMethod_isConst(cursor)),
                            "static": bool(clang.CXXMethod_isStatic(cursor)),
                            "ref": {0: "none", 1: "&", 2: "&&"}[clang.Type_getCXXRefQualifier(type_)],
-                           "exception_specification": clang.getCursorExceptionSpecificationType(cursor)},
+                           "exception_specification": (6 if source_type["implicit_defaulted_exception"]
+                                                       else clang.getCursorExceptionSpecificationType(cursor))},
+            "implicit_defaulted_exception": source_type["implicit_defaulted_exception"],
+            "type_observations": [{"signature": source.normalize(clang.string(clang.getTypeSpelling(type_))),
+                                   "canonical_signature": source.normalize(clang.string(clang.getTypeSpelling(clang.getCanonicalType(type_)))),
+                                   "exception_specification": clang.getCursorExceptionSpecificationType(cursor)}],
             "access": {0: "none", 1: "public", 2: "protected", 3: "private"}[clang.getCXXAccessSpecifier(cursor)],
             "annotation_required": True, "declarations": [declaration],
             "macro_provenance": provenance, "references": []}
 
 
 def _merge(entries, incoming):
+    if incoming["classification"] == "defaulted":
+        for declaration in incoming["declarations"]:
+            location = declaration["location"]
+            key = (incoming["usr"], incoming["kind"], location["file"], location["offset"])
+            previous_id = entries.defaulted_declarations.setdefault(key, incoming["id"])
+            if previous_id != incoming["id"]:
+                raise InventoryError(f"conflicting defaulted declaration type {incoming['usr']}")
     previous = entries.get(incoming["id"])
     if previous is None:
         entries[incoming["id"]] = incoming
         return
-    for key in ("qualified_name", "canonical_signature", "kind", "qualifiers"):
+    for key in ("qualified_name", "canonical_signature", "kind", "qualifiers", "implicit_defaulted_exception"):
         if previous[key] != incoming[key]:
             raise InventoryError(f"conflicting canonical identity {incoming['usr']}: {key}")
-    for key in ("declarations", "macro_provenance", "references", "translation_units"):
+    if incoming["implicit_defaulted_exception"]:
+        evaluated = {item["canonical_signature"] for item in [*previous["type_observations"], *incoming["type_observations"]]
+                     if item["exception_specification"] not in {6, 7, 8}}
+        if len(evaluated) > 1:
+            raise InventoryError(f"conflicting inferred exception specification {incoming['usr']}")
+    for key in ("declarations", "macro_provenance", "references", "translation_units", "type_observations"):
         for item in incoming[key]:
             if item not in previous[key]:
                 previous[key].append(item)
@@ -401,7 +487,7 @@ def function_cursors(clang, tu, source):
 
 def _extract(clang, tu, source, translation_unit):
     root = clang.getTranslationUnitCursor(tu.handle)
-    macros, entries, excluded, owners = [], {}, {}, {}
+    macros, entries, excluded, owners = [], _Entries(), {}, {}
     for cursor in clang.children(root):
         if clang.kind(cursor) == "macro expansion":
             location = clang.location(clang.getCursorLocation(cursor))
@@ -423,6 +509,8 @@ def _extract(clang, tu, source, translation_unit):
                 continue
             entry = _function(clang, cursor, source, macros, is_lambda)
             entry["translation_units"] = [translation_unit]
+            for observation in entry["type_observations"]:
+                observation["translation_unit"] = translation_unit
             _merge(entries, entry)
             owners[(cursor.kind, cursor.xdata, *cursor.data)] = entries[entry["id"]]
         elif owner is not None and kind in {"CallExpr", "DeclRefExpr", "MemberRefExpr"}:
@@ -584,7 +672,7 @@ def inventory(source_root, compilation_database, profiles, toolchain_lock, *, se
         report["profiles"].append(result)
         if profile_id not in selected:
             continue
-        entries, dependencies = {}, {}
+        entries, dependencies = _Entries(), {}
         result.update(status="inventoried", reason=None)
         try:
             for command in commands:
