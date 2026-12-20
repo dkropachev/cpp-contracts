@@ -21,6 +21,8 @@ from .backend import (BackendConfig, DEFAULT_BACKEND, LEGACY_BUILD_FILE, RATTLE_
                       backend_identity, rattle_build_file, rattle_module_file, validate_verdict_action_graph)
 from .strategy import (ScalarStrategy, select_backend, strategy_identity,
                        verification_input_fingerprint)
+from .resources import (BuildResources, DEFAULT_BUILD_RESOURCES, build_resource_arguments,
+                        build_resource_settings)
 
 
 class VerificationError(ValueError):
@@ -63,8 +65,15 @@ def invoke(arguments, cwd, log, *, timeout, environment=None, stderr_log=None):
     with ExitStack() as stack:
         output = stack.enter_context(Path(log).open("wb"))
         error = stack.enter_context(Path(stderr_log).open("wb")) if stderr_log else subprocess.STDOUT
-        process = subprocess.Popen(list(map(str, arguments)), cwd=cwd, env=env, stdout=output,
-                                   stderr=error, start_new_session=True)
+        try:
+            process = subprocess.Popen(list(map(str, arguments)), cwd=cwd, env=env, stdout=output,
+                                       stderr=error, start_new_session=True)
+        except OSError as failure:
+            output.write((str(failure) + "\n").encode())
+            output.flush()
+            return {"status": "tool-error", "reason": "checker could not start", "errno": failure.errno,
+                    "exit_code": None, "log": str(log), "log_sha256": file_hash(log),
+                    "command": list(map(str, arguments)), "cwd": str(cwd)}
         try:
             code = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -72,6 +81,15 @@ def invoke(arguments, cwd, log, *, timeout, environment=None, stderr_log=None):
             process.wait()
             return {"status": "unproved", "reason": "checker time limit", "exit_code": None,
                     "log": str(log), "log_sha256": file_hash(log), "command": list(map(str, arguments)), "cwd": str(cwd)}
+        except BaseException:
+            # The checker has its own session, so terminal interruption of the
+            # caller does not terminate it or its descendants.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            raise
     return {"status": "checked" if code == 0 else "unproved" if code in {1, 3} else "tool-error",
             "exit_code": code, "log": str(log), "log_sha256": file_hash(log), "command": list(map(str, arguments)), "cwd": str(cwd)}
 
@@ -84,6 +102,7 @@ class ProofTools:
     bazel: Path
     timeout: int = 1800
     backend: BackendConfig = DEFAULT_BACKEND
+    build_resources: BuildResources = DEFAULT_BUILD_RESOURCES
 
     @property
     def antt_root(self):
@@ -91,6 +110,7 @@ class ProofTools:
 
     def identity(self, lock, *, proof_scope="full"):
         config = backend_identity(self.backend)
+        resources = build_resource_settings(self.build_resources)
         repository = self.rattle_root.parent
         git = ["git", "-c", "safe.directory=" + str(repository.resolve()), "-C", str(repository)]
         revision = subprocess.run([*git, "rev-parse", "HEAD"],
@@ -110,6 +130,7 @@ class ProofTools:
                    if path.is_file() and path.suffix in {".antt", ".json"}}
         return {"repository_revision": revision, "repository_dirty": False, "proof_scope": proof_scope,
                 "backend": config,
+                **({"build_resources": resources} if self.build_resources != DEFAULT_BUILD_RESOURCES else {}),
                 "backend_rules": {name: file_hash(self.rattle_root / name) for name in
                                   ("bazel/rules.bzl", "bazel/proofs.bzl", "compiler/backend/build/src/lib.rt")},
                 "antt_library": library,
@@ -141,6 +162,7 @@ class ProofTools:
     def check(self, project, *, manifest=None, proof_scope="full"):
         project = Path(project).resolve()
         config = backend_identity(self.backend)
+        resources = build_resource_settings(self.build_resources)
         if manifest is not None and manifest.backend != self.backend:
             raise VerificationError("generated manifest and concrete proof driver select different backends")
         build = project / "BUILD.bazel"
@@ -179,7 +201,8 @@ class ProofTools:
         if proof_scope == "full":
             checks["ir_to_rattle_mir"] = invoke(
                 [self.bazel, "--batch", "--ignore_all_rc_files", "--output_user_root=" + str(project / "bazel-output"),
-                 "build", "--repo_contents_cache=", "--define=checked=off", "--jobs=2", "--local_resources=memory=12000", "//:checked"],
+                 "build", "--repo_contents_cache=", "--define=checked=off",
+                 *build_resource_arguments(self.build_resources), "//:checked"],
                 project, project / "rattle.log", timeout=self.timeout)
         else:
             checks["ir_to_rattle_mir"] = {"status": "unproved", "reason": "source-contract assessment only; MIR was not checked"}
@@ -226,7 +249,8 @@ class ProofTools:
             checks["ir_to_rattle_mir"]["retained_artifacts"] = receipts
         statuses = {c["status"] for c in checks.values()}
         outcome = "tool-error" if "tool-error" in statuses else "unproved" if "unproved" in statuses else "proved"
-        return {"outcome": outcome, "checks": checks, "generated_inputs": before, "backend": config}
+        return {"outcome": outcome, "checks": checks, "generated_inputs": before, "backend": config,
+                **({"build_resources": resources} if self.build_resources != DEFAULT_BUILD_RESOURCES else {})}
 
 
 def provenance(ir, profile, function, contract, contracts, tools, *, strategy=None):
@@ -244,13 +268,16 @@ def provenance(ir, profile, function, contract, contracts, tools, *, strategy=No
     return {**data, "fingerprint": digest(data)}
 
 
-def source_inputs(source_root, compilation_database, profiles, toolchain_lock, *, extension=None, **options):
+def source_inputs(source_root, compilation_database, profiles, toolchain_lock, *, extension=None,
+                  selected_definitions=None, **options):
+    selection = {} if selected_definitions is None else {"selected_definitions": selected_definitions}
+    expected_implementation = current_implementation(extension=extension, **selection)
     original = inventory(source_root, compilation_database, profiles, toolchain_lock, **options)
     contracts = lint(original, library=options.get("library"))
     if contracts["status"] != "passed":
         raise VerificationError("contract lint failed: " + json.dumps(contracts["diagnostics"]))
-    ir = extract_ir(source_root, compilation_database, profiles, toolchain_lock, extension=extension, **options)
-    expected_implementation = current_implementation(extension=extension)
+    ir = extract_ir(source_root, compilation_database, profiles, toolchain_lock,
+                    extension=extension, **selection, **options)
     if ir["implementation"] != expected_implementation:
         raise VerificationError("extractor implementation changed")
     joined = {(entry["profile_id"], entry["target_id"]): entry for entry in contracts["contracts"]}
@@ -264,7 +291,7 @@ def source_inputs(source_root, compilation_database, profiles, toolchain_lock, *
 
 def verify(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, *,
            selected_profiles=None, include_prefixes=(".",), exclude_prefixes=(), library=None, counterexamples=None,
-           parse_excluded_translation_units=False, strategy=None, proof_scope="full"):
+           parse_excluded_translation_units=False, strategy=None, proof_scope="full", selected_definitions=None):
     """Extract actual current C++ and check generated obligations with real tools.
 
     No API accepts a handwritten Rattle program as evidence for original source.
@@ -286,7 +313,7 @@ def verify(source_root, compilation_database, profiles, toolchain_lock, output_d
     options = {"selected_profiles": selected_profiles, "include_prefixes": include_prefixes,
                "exclude_prefixes": exclude_prefixes, "library": library,
                "parse_excluded_translation_units": parse_excluded_translation_units,
-               "extension": getattr(strategy, "extension", None)}
+               "extension": getattr(strategy, "extension", None), "selected_definitions": selected_definitions}
     ir, contracts, joined = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
     if ir["semantics"] != strategy.semantics or ir["schema_version"] != strategy.schema_version:
         raise VerificationError("verification strategy does not match the extracted IR dialect")
@@ -303,6 +330,8 @@ def verify(source_root, compilation_database, profiles, toolchain_lock, output_d
             assumption for profile in ir["profiles"] for function in profile["functions"] for assumption in function["assumptions"]}),
         "progress": "no bounded-safety, termination or eventual-completion claims are inferred",
         "inputs_fingerprint": inputs_fingerprint, "strategy": strategy_before, "backend": identity["backend"], "profiles": []}
+    if "selected_definitions" in ir:
+        report["selected_definitions"] = ir["selected_definitions"]
     for profile in ir["profiles"]:
         result = {"id": profile["id"], "status": "checked" if profile["status"] == "extracted" else profile["status"], "reason": profile["reason"], "functions": []}
         report["profiles"].append(result)
@@ -356,15 +385,15 @@ def verify(source_root, compilation_database, profiles, toolchain_lock, output_d
                 counterexample_generator = getattr(strategy, "generate_counterexample", None)
                 if not callable(counterexample_generator):
                     item["counterevidence"] = {"status": "unproved", "reason": "strategy has no counterexample generator"}
-                    continue
-                evidence_project = counterexample_generator(ir, profile["id"], function["id"], contract, contracts,
-                                                            project, witness, tools.antt_root)
-                evidence = tools.check_counterexample(evidence_project)
-                if item["generated_inputs"] != snapshot(project):
-                    raise VerificationError("generated IR/program changed during counterexample checking")
-                item["counterevidence"] = {"arguments": witness, **evidence}
-                if evidence["status"] == "checked":
-                    item["outcome"] = "violated"
+                else:
+                    evidence_project = counterexample_generator(ir, profile["id"], function["id"], contract, contracts,
+                                                                project, witness, tools.antt_root)
+                    evidence = tools.check_counterexample(evidence_project)
+                    if item["generated_inputs"] != snapshot(project):
+                        raise VerificationError("generated IR/program changed during counterexample checking")
+                    item["counterevidence"] = {"arguments": witness, **evidence}
+                    if evidence["status"] == "checked":
+                        item["outcome"] = "violated"
             item["obligations"] = {"source_contract": str(project / "antt/src/Lib.antt"),
                                    "ir_to_rattle_mir": str(project / "src/main.rt") if (project / "src/main.rt").is_file() else None}
             (project / "result.json").write_text(json.dumps(item, indent=2) + "\n")

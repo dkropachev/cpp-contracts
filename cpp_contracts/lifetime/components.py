@@ -89,7 +89,8 @@ def generate_component(ir,profile_id,function_id,contract,contracts,directory,an
         'loop_invariants':json.loads(json.dumps(contract['predicates']['loop-invariant']))}
     algebra_files=selected.algebra_files() if selected else {'Lifetime.antt':Path(__file__).with_name('Lifetime.antt').read_bytes()}
     operations=', '.join(selected.operations) if selected else OPERATIONS
-    options={'validator':selected.validate,'implementation':selected.current_implementation} if selected else {}
+    options={'validator':selected.validate,'implementation':lambda:selected.current_implementation(
+        selected_definitions=tuple(ir.get('selected_definitions',[])))} if selected else {}
     model=(selected.Reifier if selected else Reify)(ir,profile_id,function_id,contracts,context=context,**options)
     function=model.root
     if contracts.get('status')!='passed' or contract.get('status')!='ready':raise Unsupported('contract lint/annotation state is not ready')

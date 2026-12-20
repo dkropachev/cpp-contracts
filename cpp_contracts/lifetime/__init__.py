@@ -13,10 +13,10 @@ def extension():
     return Extension
 
 
-def current_implementation():
+def current_implementation(*, selected_definitions=()):
     # Use the core's combination algorithm, so core changes cannot be omitted.
     from cpp_contracts.ir import current_implementation as core_implementation
-    return core_implementation(extension=extension())
+    return core_implementation(extension=extension(), selected_definitions=selected_definitions)
 
 
 def extract_lifetime(*arguments, **options):

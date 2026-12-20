@@ -85,6 +85,13 @@ Source, dependency, macro, compile-option, profile and toolchain changes require
 fresh inventory and reviewed bindings. Diagnostics carry sidecar or original
 source locations.
 
+Revalidation also checks the native role backend's query/frontend/helper receipts
+and replays each TU's exact native role evidence, including separately hashed
+driver-only availability dependencies. Missing legacy receipts or changed role
+facts require a fresh inventory and reviewed bindings. Existing handwritten
+clauses remain unchanged when bindings are refreshed; matching IDs alone do not
+authorize a stale binding.
+
 ## Annotation language
 
 A completed function states all four boundary clauses explicitly:
