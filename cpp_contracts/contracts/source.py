@@ -1,0 +1,150 @@
+"""Recover specification types from the original AST, including private fields."""
+
+import ctypes as C
+import hashlib
+from pathlib import Path
+import re
+
+from cpp_contracts.inventory import SourceContext, canonical_identity
+from cpp_contracts.inventory.clang import Clang, String, Type
+
+
+FUNCTIONS = {"FunctionDecl", "CXXMethod", "CXXConstructor", "CXXDestructor", "ConversionFunction", "FunctionTemplate"}
+RECORDS = {"StructDecl", "ClassDecl", "UnionDecl", "ClassTemplate", "ClassTemplatePartialSpecialization"}
+
+
+class SourceError(ValueError):
+    pass
+
+
+def source_types(report, library=None):
+    """Return Python values only; no cursor/type outlives its owning TU."""
+    root = Path(report["source_root"]).resolve()
+    clang = Clang(library)
+    if clang.string(clang.getClangVersion()) != report["toolchain"]["libclang"]:
+        raise SourceError("libclang differs from inventoried toolchain")
+    clang._bind("getTypeKindSpelling", String, C.c_uint)
+    clang._bind("getPointeeType", Type, Type)
+    clang._bind("getArrayElementType", Type, Type)
+    clang._bind("getArraySize", C.c_longlong, Type)
+    clang._bind("Type_getSizeOf", C.c_longlong, Type)
+    records, functions = {}, {}
+    source = SourceContext(root, report["scope"]["include_prefixes"], exclude_prefixes=report["scope"].get("exclude_prefixes", ()))
+
+    def record_id(type_):
+        declaration = clang.getTypeDeclaration(type_)
+        spelling = re.sub(r"^(?:(?:const|volatile)\s+)+", "", source.normalize(clang.string(clang.getTypeSpelling(type_))))
+        usr = source.normalize(clang.string(clang.getCursorUSR(declaration)))
+        return hashlib.sha256((usr + "|" + spelling).encode()).hexdigest()
+
+    def type_data(type_):
+        type_ = clang.getCanonicalType(type_)
+        kind = clang.string(clang.getTypeKindSpelling(type_.kind))
+        cpp = source.normalize(clang.string(clang.getTypeSpelling(type_)))
+        if kind == "Void":
+            return {"kind": "void"}
+        if kind == "Bool":
+            return {"kind": "bool", "bits": 1, "signed": False, "cpp": cpp}
+        if kind in {"Char_S", "SChar", "Short", "Int", "Long", "LongLong", "Int128",
+                    "Char_U", "UChar", "UShort", "UInt", "ULong", "ULongLong", "UInt128", "WChar", "Char16", "Char32"}:
+            size = clang.Type_getSizeOf(type_)
+            if size <= 0:
+                raise SourceError(f"unknown integer width: {cpp}")
+            return {"kind": "integer", "bits": size * 8,
+                    "signed": kind in {"Char_S", "SChar", "Short", "Int", "Long", "LongLong", "Int128", "WChar"}, "cpp": cpp}
+        if kind in {"LValueReference", "RValueReference"}:
+            return type_data(clang.getPointeeType(type_))
+        if kind == "Pointer":
+            return {"kind": "pointer", "bits": clang.Type_getSizeOf(type_) * 8, "pointee": type_data(clang.getPointeeType(type_)), "cpp": cpp}
+        if kind in {"ConstantArray", "IncompleteArray"}:
+            return {"kind": "array", "pointee": type_data(clang.getArrayElementType(type_)), "size": clang.getArraySize(type_), "cpp": cpp}
+        if kind == "Record":
+            identifier = record_id(type_)
+            record_cpp = re.sub(r"^(?:(?:const|volatile)\s+)+", "", cpp)
+            declaration = clang.getTypeDeclaration(type_)
+            if identifier not in records:
+                records[identifier] = {"id": identifier, "cpp": record_cpp, "fields": {}, "methods": {},
+                                       "location": source.location(clang.location(clang.getCursorLocation(declaration)))}
+                for child in ([] if source.exclusion(clang.location(clang.getCursorLocation(declaration))["file"]) else clang.children(declaration)):
+                    if clang.kind(child) == "FieldDecl":
+                        name = clang.string(clang.getCursorSpelling(child))
+                        records[identifier]["fields"][name] = type_data(clang.getCursorType(child))
+            return {"kind": "record", "id": identifier, "cpp": cpp}
+        return {"kind": "symbolic", "cpp": cpp, "reason": "dependent or unsupported original C++ type"}
+
+    def visit(cursor, entries):
+        location = clang.getCursorLocation(cursor)
+        if clang.Location_isInSystemHeader(location):
+            return
+        kind = clang.kind(cursor)
+        if kind in FUNCTIONS and not source.exclusion(clang.location(location)["file"]):
+            identifier, _, _ = canonical_identity(clang, cursor, source)
+            if identifier in entries:
+                entry = entries[identifier]
+                parameters = [type_data(clang.getCursorType(c)) for c in clang.children(cursor) if clang.kind(c) == "ParmDecl"]
+                result = type_data(clang.getCursorResultType(cursor))
+                symbols = {parameter_name(p, i): t for i, (p, t) in enumerate(zip(entry["parameters"], parameters))}
+                if result["kind"] != "void":
+                    symbols["result"] = result
+                parent = clang.getCursorSemanticParent(cursor)
+                self_type = None
+                if clang.kind(parent) in RECORDS and not entry["qualifiers"]["static"]:
+                    self_type = type_data(clang.getCursorType(parent))
+                    symbols["self"] = self_type
+                    if entry["qualifiers"]["const"]:
+                        symbols["self"] = {**self_type, "cpp": "const " + self_type.get("cpp", "self")}
+                data = {"symbols": symbols, "parameters": parameters, "result": result, "self": self_type,
+                        "source": entry["owner"], "loops": []}
+                # Definition names and body own the contract, even after an
+                # earlier declaration was visited in this translation unit.
+                if identifier not in functions or clang.isCursorDefinition(cursor):
+                    functions[identifier] = data
+                if self_type and self_type["kind"] == "record":
+                    method = {"target_id": identifier, "parameters": parameters, "result": result, "pure": False}
+                    methods = records[self_type["id"]]["methods"].setdefault(clang.string(clang.getCursorSpelling(cursor)), [])
+                    if not any(m["target_id"] == identifier for m in methods):
+                        methods.append(method)
+                def loops(child):
+                    if clang.kind(child) in {"ForStmt", "WhileStmt", "DoStmt", "CXXForRangeStmt"}:
+                        data["loops"].append(source.location(clang.location(clang.getCursorLocation(child))))
+                    for nested in clang.children(child):
+                        loops(nested)
+                loops(cursor)
+        if kind == "LambdaExpr":
+            declaration = clang.getTypeDeclaration(clang.getCursorType(cursor))
+            for child in clang.children(declaration):
+                if clang.kind(child) in FUNCTIONS:
+                    visit(child, entries)
+            return
+        for child in clang.children(cursor):
+            if clang.kind(child) not in {"macro definition", "macro expansion", "inclusion directive"}:
+                visit(child, entries)
+
+    results = {}
+    for profile in report["profiles"]:
+        if profile["status"] != "inventoried":
+            continue
+        functions, records = {}, {}
+        entries = {entry["id"]: entry for entry in profile["functions"]}
+        for command in profile["translation_units"]:
+            if command["status"] != "parsed":
+                continue
+            source.constraint_cache.clear()
+            with clang.parse(root / command["file"], command["arguments"]) as tu:
+                if any(d["severity"] >= 3 for d in tu.diagnostics()):
+                    raise SourceError("original source no longer parses; regenerate inventory")
+                for dependency in command["dependencies"]:
+                    content = clang.file_contents(tu.handle, root / dependency["path"])
+                    if hashlib.sha256(content).hexdigest() != dependency["sha256"]:
+                        raise SourceError(f"stale inventory input: {dependency['path']}")
+                visit(clang.getTranslationUnitCursor(tu.handle), entries)
+        missing = entries.keys() - functions.keys()
+        if missing:
+            raise SourceError("original AST binding missing: " + ", ".join(sorted(missing)))
+        results[profile["id"]] = {"functions": functions, "records": records, "source_root": str(root)}
+    return results
+
+
+def parameter_name(parameter, index):
+    name = parameter["name"] or f"arg{index}"
+    return f"arg{index}_{name}" if name in {"self", "result", "exception"} else name
