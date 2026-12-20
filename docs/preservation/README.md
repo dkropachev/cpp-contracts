@@ -130,6 +130,14 @@ noexcept termination, ordinary finite internal calls, explicit records and recur
 constructors, move constructors, methods, destructors, default member
 initializers and reverse completed-object cleanup on normal and exceptional
 paths. Each call body comes from its original canonical source definition.
+The v4 source model additionally executes explicit free helpers returning their
+sole same-record reference parameter. Original helper effects and throws run
+before the caller's move construction or member access. The source declaration,
+return operand, exact record type and canonical call context determine the
+alias; no helper name or unproved identity axiom supplies it. Multiple effectful
+arguments remain unsupported because their permitted evaluation orders need
+another rule. Bodyless compiler builtins and unavailable template definitions
+do not inherit this explicit-body rule.
 Recursion, virtual/implicit/defaulted members, bases,
 temporaries, arrays and placement allocation remain pending. The stateful
 entry point keeps loops unsupported; the explicit loop entry point below also
@@ -138,7 +146,7 @@ representatives plus `zero_argument_cleanup` remain checked alongside six
 additional nested-record representatives.
 
 Every static allocation-failure and exception-storage choice is explicit.
-The v3 relation quantifies **all natural environmental values**, with zero
+The v4 relation quantifies **all natural environmental values**, with zero
 meaning success and every successor meaning failure. This is the exact public
 IR interpreter domain and includes every u64 environment argument of the
 generated MIR contract. The generic checked `ast_failure_nonzero` lemma supports

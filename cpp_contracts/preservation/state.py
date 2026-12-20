@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .generate import Unsupported, position, unsigned
 
-SEMANTICS = "cpp-contracts.ast-state.v3"
+SEMANTICS = "cpp-contracts.ast-state.v4"
 
 
 def source_ranges(inputs):

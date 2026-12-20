@@ -27,7 +27,7 @@ class StateCorrespondenceStrategy:
     semantics = LifetimeStrategy.semantics
     schema_version = LifetimeStrategy.schema_version
     extension = LifetimeStrategy.extension
-    external_assumptions = (*LifetimeStrategy.external_assumptions, "restricted-cpp-ast-state-model-v3")
+    external_assumptions = (*LifetimeStrategy.external_assumptions, "restricted-cpp-ast-state-model-v4")
 
     def __init__(self, source_root, compilation_database, profiles, toolchain_lock, *,
                  selected_profiles=None, include_prefixes=(".",), exclude_prefixes=(),
