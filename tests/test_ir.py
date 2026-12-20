@@ -24,6 +24,7 @@ ENVIRONMENT = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", Path(__file__).pa
 
 
 def run(*arguments, **options):
+    options.setdefault("timeout", 60)
     return subprocess.run(arguments, text=True, capture_output=True, check=True, **options)
 
 
@@ -43,6 +44,7 @@ class IRTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temporary = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.temporary.cleanup)
         cls.root = Path(cls.temporary.name)
         prepare(cls.root)
         run("git", "init", "-q", str(cls.root))
@@ -66,10 +68,6 @@ class IRTests(unittest.TestCase):
         run(os.environ.get("CLANGXX", "clang++"), "-std=c++23", "-O1", "-g", "-fsanitize=address,undefined",
             "-fno-sanitize-recover=all", "-fno-omit-frame-pointer", str(cls.root / "src/cases.cc"),
             str(cls.root / "driver.cc"), "-o", str(cls.sanitized))
-
-    @classmethod
-    def tearDownClass(cls):
-        cls.temporary.cleanup()
 
     def functions(self, profile=None):
         selected = profile or self.report["profiles"][0]
@@ -145,7 +143,7 @@ class IRTests(unittest.TestCase):
                 self.assertEqual(trace["outcome"]["kind"], "undefined", trace)
                 self.assertEqual(trace["outcome"]["source"]["begin"]["file"], "src/cases.cc")
                 padded = arguments + [0] * (2 - len(arguments))
-                result = subprocess.run([str(self.sanitized), name, *map(str, padded)], capture_output=True, text=True)
+                result = subprocess.run([str(self.sanitized), name, *map(str, padded)], capture_output=True, text=True, timeout=30)
                 self.assertNotEqual(result.returncode, 0)
                 self.assertIn(diagnostic, result.stderr)
 
@@ -174,7 +172,7 @@ class IRTests(unittest.TestCase):
 
     def test_noexcept_and_progress_are_distinct_outcomes(self):
         self.assertEqual(self.trace("noexcept_escape", [-1])["outcome"]["kind"], "terminate")
-        native = subprocess.run([str(self.native["c++23-dev"]), "noexcept_escape", "-1", "0"], capture_output=True, text=True)
+        native = subprocess.run([str(self.native["c++23-dev"]), "noexcept_escape", "-1", "0"], capture_output=True, text=True, timeout=30)
         self.assertNotEqual(native.returncode, 0)
         self.assertIn("terminate", native.stderr)
         bounded = self.trace("recursive", [10000], step_limit=80)
@@ -391,15 +389,15 @@ int lambdas(int x) {
                        "--profiles", str(ENVIRONMENT / "profiles.json"),
                        "--toolchain-lock", str(ENVIRONMENT / "toolchain.lock.json"),
                        "--profile", "c++23-dev", "--output", str(output)]
-            result = subprocess.run(command, capture_output=True, text=True)
+            result = subprocess.run(command, capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(output.read_text())["profiles"][0]["functions"][0]["proof_status"], "unproved")
             source.write_text("int malformed( {\n")
-            result = subprocess.run(command, capture_output=True, text=True)
+            result = subprocess.run(command, capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 1, result.stderr)
             self.assertEqual(json.loads(output.read_text())["profiles"][0]["functions"], [])
             command[command.index("--toolchain-lock") + 1] = str(root / "missing-lock.json")
-            result = subprocess.run(command, capture_output=True, text=True)
+            result = subprocess.run(command, capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 2)
             self.assertFalse(output.exists())
 
