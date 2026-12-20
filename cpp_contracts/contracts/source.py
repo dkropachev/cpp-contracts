@@ -5,7 +5,7 @@ import hashlib
 from pathlib import Path
 import re
 
-from cpp_contracts.inventory import SourceContext, canonical_identity
+from cpp_contracts.inventory import SourceContext, canonical_identity, function_cursors
 from cpp_contracts.inventory.clang import Clang, String, Type
 
 
@@ -31,8 +31,13 @@ def source_types(report, library=None):
     records, functions = {}, {}
     source = SourceContext(root, report["scope"]["include_prefixes"], exclude_prefixes=report["scope"].get("exclude_prefixes", ()))
 
-    def record_id(type_):
+    def record_declaration(type_):
         declaration = clang.getTypeDeclaration(type_)
+        definition = clang.getCursorDefinition(declaration)
+        return definition if clang.kind(definition) not in {"InvalidFile", "NoDeclFound"} else declaration
+
+    def record_id(type_):
+        declaration = record_declaration(type_)
         spelling = re.sub(r"^(?:(?:const|volatile)\s+)+", "", source.normalize(clang.string(clang.getTypeSpelling(type_))))
         usr = source.normalize(clang.string(clang.getCursorUSR(declaration)))
         return hashlib.sha256((usr + "|" + spelling).encode()).hexdigest()
@@ -61,7 +66,7 @@ def source_types(report, library=None):
         if kind == "Record":
             identifier = record_id(type_)
             record_cpp = re.sub(r"^(?:(?:const|volatile)\s+)+", "", cpp)
-            declaration = clang.getTypeDeclaration(type_)
+            declaration = record_declaration(type_)
             if identifier not in records:
                 records[identifier] = {"id": identifier, "cpp": record_cpp, "fields": {}, "methods": {},
                                        "location": source.location(clang.location(clang.getCursorLocation(declaration)))}
@@ -72,12 +77,14 @@ def source_types(report, library=None):
             return {"kind": "record", "id": identifier, "cpp": cpp}
         return {"kind": "symbolic", "cpp": cpp, "reason": "dependent or unsupported original C++ type"}
 
-    def visit(cursor, entries):
+    def visit(cursor, entries, *, only_records=False):
         location = clang.getCursorLocation(cursor)
         if clang.Location_isInSystemHeader(location):
             return
         kind = clang.kind(cursor)
-        if kind in FUNCTIONS and not source.exclusion(clang.location(location)["file"]):
+        if kind in RECORDS and not source.exclusion(clang.location(location)["file"]) and clang.isCursorDefinition(cursor):
+            type_data(clang.getCursorType(cursor))
+        if not only_records and kind in FUNCTIONS and not source.exclusion(clang.location(location)["file"]):
             identifier, _, _ = canonical_identity(clang, cursor, source)
             if identifier in entries:
                 entry = entries[identifier]
@@ -105,20 +112,17 @@ def source_types(report, library=None):
                     if not any(m["target_id"] == identifier for m in methods):
                         methods.append(method)
                 def loops(child):
+                    if child is not cursor and clang.kind(child) in FUNCTIONS | {"LambdaExpr"}:
+                        return
                     if clang.kind(child) in {"ForStmt", "WhileStmt", "DoStmt", "CXXForRangeStmt"}:
                         data["loops"].append(source.location(clang.location(clang.getCursorLocation(child))))
                     for nested in clang.children(child):
                         loops(nested)
                 loops(cursor)
-        if kind == "LambdaExpr":
-            declaration = clang.getTypeDeclaration(clang.getCursorType(cursor))
-            for child in clang.children(declaration):
-                if clang.kind(child) in FUNCTIONS:
-                    visit(child, entries)
-            return
-        for child in clang.children(cursor):
-            if clang.kind(child) not in {"macro definition", "macro expansion", "inclusion directive"}:
-                visit(child, entries)
+        if only_records:
+            for child in clang.children(cursor):
+                if clang.kind(child) not in {"macro definition", "macro expansion", "inclusion directive"}:
+                    visit(child, entries, only_records=True)
 
     results = {}
     for profile in report["profiles"]:
@@ -137,7 +141,9 @@ def source_types(report, library=None):
                     content = clang.file_contents(tu.handle, root / dependency["path"])
                     if hashlib.sha256(content).hexdigest() != dependency["sha256"]:
                         raise SourceError(f"stale inventory input: {dependency['path']}")
-                visit(clang.getTranslationUnitCursor(tu.handle), entries)
+                visit(clang.getTranslationUnitCursor(tu.handle), entries, only_records=True)
+                for cursor, _ in function_cursors(clang, tu, source):
+                    visit(cursor, entries)
         missing = entries.keys() - functions.keys()
         if missing:
             raise SourceError("original AST binding missing: " + ", ".join(sorted(missing)))
