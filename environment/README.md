@@ -53,8 +53,13 @@ per-command output in a new run directory. These generated files are not
 committed. Each invocation first replaces any previous successful report
 with a running state. Failure, timeout or interruption produces no current
 successful environment evidence. A killed process can leave `running`,
-which is not a passing result. Commands have local deadlines; the wrapper
-removes its own container when it exits.
+which is not a passing result. Smoke subprocesses have local deadlines,
+including Docker preflight, a three-hour outer execution limit, and a
+30-second cleanup limit. The wrapper attempts to remove its own container
+on exit and reports failed communication with Docker. Image builds have a
+24-hour limit. Each declared extraction profile has an individual status;
+a failed profile retains earlier evidence and leaves later profiles
+explicitly unexamined.
 
 The six profiles in `profiles.json` combine C++23/C++26 with dev, debug and
 release compilation flags. These are standalone extraction profiles,

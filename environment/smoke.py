@@ -27,6 +27,19 @@ def write_report(path, report):
     temporary.replace(path)
 
 
+def restore_output_owner(directory, report_path):
+    """Let the invoking host user read, replace and remove container output."""
+    if os.getuid() != 0:
+        return
+    owner = int(os.environ.get("CPP_CONTRACTS_OUTPUT_UID", "0"))
+    group = int(os.environ.get("CPP_CONTRACTS_OUTPUT_GID", "0"))
+    for current, directories, files in os.walk(directory, followlinks=False):
+        for name in [*directories, *files]:
+            os.chown(Path(current) / name, owner, group, follow_symlinks=False)
+    os.chown(directory, owner, group)
+    os.chown(report_path, owner, group)
+
+
 def run(command, directory, label, *, cwd=None, env=None, timeout=60, expected=0):
     """Preserve output even on failure; refusal must have its exact expected status."""
     stdout = directory / f"{label}.stdout"
@@ -41,43 +54,63 @@ def run(command, directory, label, *, cwd=None, env=None, timeout=60, expected=0
 
 
 def walk(node):
+    if not isinstance(node, dict) or not isinstance(node.get("inner", []), list):
+        raise ValueError("Unexpected Clang AST node shape")
     yield node
     for child in node.get("inner", []):
         yield from walk(child)
 
 
-def extract(directory, profiles, seastar):
-    checks = []
+def profile_results(profiles):
+    return [{"dialect": dialect, "mode": mode, "status": "unexamined",
+             "flags": flags, "full_library_status": "unexamined"}
+            for dialect in profiles["dialects"] for mode, flags in profiles["modes"].items()]
+
+
+def extract_profile(directory, profiles, seastar, profile):
     fixture = ROOT / "extraction.cpp"
-    for dialect in profiles["dialects"]:
-        for mode, flags in profiles["modes"].items():
-            label = f"{dialect}-{mode}"
-            command = ["clang++", f"--target={profiles['target']}", f"-march={profiles['cpu']}",
-                       f"-std={dialect}", *flags, "-fsyntax-only", "-Xclang", "-ast-dump=json"]
-            evidence = run([*command, str(fixture)], directory, label)
-            tree = json.loads(Path(evidence["stdout"]).read_text())
-            nodes = list(walk(tree))
-            names = {node.get("name") for node in nodes}
-            if not {"bounded_increment", "increment", "choose", "operator()"}.issubset(names):
-                raise RuntimeError(f"{label}: incomplete AST fixture")
-            evidence.update(dialect=dialect, mode=mode, source_sha256=digest(fixture),
-                            full_library_status="unexamined")
-            if seastar:
-                # Filter output to gate::try_enter, but parse the real header and dependencies.
-                gate = seastar / "include/seastar/core/gate.hh"
-                source = directory / f"{label}-gate.cpp"
-                source.write_text('#include <seastar/core/gate.hh>\n')
-                gate_command = [*command, *profiles["seastar_header_flags"],
-                                "-I" + str(seastar / "include"),
-                                "-Xclang", "-ast-dump-filter=seastar::gate::try_enter", str(source)]
-                gate_evidence = run(gate_command, directory, f"{label}-gate")
-                gate_tree = json.loads(Path(gate_evidence["stdout"]).read_text())
-                if gate_tree.get("kind") != "CXXMethodDecl" or gate_tree.get("name") != "try_enter":
-                    raise RuntimeError(f"{label}: gate::try_enter absent from AST")
-                gate_evidence["header_sha256"] = digest(gate)
-                evidence["seastar_header"] = gate_evidence
-            checks.append(evidence)
-    return checks
+    dialect, mode, flags = profile["dialect"], profile["mode"], profile["flags"]
+    label = f"{dialect}-{mode}"
+    command = ["clang++", f"--target={profiles['target']}", f"-march={profiles['cpu']}",
+               f"-std={dialect}", *flags, "-fsyntax-only", "-Xclang", "-ast-dump=json"]
+    evidence = run([*command, str(fixture)], directory, label)
+    tree = json.loads(Path(evidence["stdout"]).read_text())
+    nodes = list(walk(tree))
+    names = {node.get("name") for node in nodes}
+    if not {"bounded_increment", "increment", "choose", "operator()"}.issubset(names):
+        raise RuntimeError(f"{label}: incomplete AST fixture")
+    evidence.update(dialect=dialect, mode=mode, source_sha256=digest(fixture),
+                    full_library_status="unexamined", seastar_header_status="unexamined")
+    if seastar:
+        # Filter output to gate::try_enter, but parse the real header and dependencies.
+        gate = seastar / "include/seastar/core/gate.hh"
+        source = directory / f"{label}-gate.cpp"
+        source.write_text('#include <seastar/core/gate.hh>\n')
+        gate_command = [*command, *profiles["seastar_header_flags"],
+                        "-I" + str(seastar / "include"),
+                        "-Xclang", "-ast-dump-filter=seastar::gate::try_enter", str(source)]
+        gate_evidence = run(gate_command, directory, f"{label}-gate")
+        gate_tree = json.loads(Path(gate_evidence["stdout"]).read_text())
+        if not isinstance(gate_tree, dict) or gate_tree.get("kind") != "CXXMethodDecl" or gate_tree.get("name") != "try_enter":
+            raise RuntimeError(f"{label}: gate::try_enter absent from AST")
+        gate_evidence["header_sha256"] = digest(gate)
+        evidence.update(seastar_header=gate_evidence, seastar_header_status="passed")
+    return evidence
+
+
+def extract(directory, profiles, seastar, report, report_path):
+    for profile in report["profile_results"]:
+        profile["status"] = "running"
+        write_report(report_path, report)
+        try:
+            evidence = extract_profile(directory, profiles, seastar, profile)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+            profile.update(status="tool-error", error=str(error))
+            write_report(report_path, report)
+            raise
+        report["checks"].append(evidence)
+        profile["status"] = "passed"
+        write_report(report_path, report)
 
 
 def proof_smokes(directory):
@@ -129,20 +162,22 @@ def main():
     try:
         lock = json.loads((ROOT / "toolchain.lock.json").read_bytes())
         profiles = json.loads((ROOT / "profiles.json").read_bytes())
+        report["profiles"] = profiles
+        report["profile_results"] = profile_results(profiles)
+        write_report(report_path, report)
         if platform.system() != "Linux" or platform.machine() != "x86_64":
             report["status"] = "unsupported"
             raise RuntimeError("Only Linux x86-64 is declared")
         if not args.extraction_only:
             if digest(ROOT / "toolchain.lock.json") != digest("/opt/cpp-contracts/toolchain.lock.json"):
                 raise RuntimeError("Image's embedded lock differs from requested lock; rebuild")
-            revision = subprocess.check_output(["git", "-C", "/opt/rattle", "rev-parse", "HEAD"], text=True).strip()
+            revision = subprocess.check_output(["git", "-C", "/opt/rattle", "rev-parse", "HEAD"], text=True, timeout=60).strip()
             if revision != lock["rattle"]["revision"] or revision != lock["antt"]["revision"]:
                 raise RuntimeError("Rattle/AnTT source revision differs from lock")
-        clang = subprocess.check_output(["clang++", "--version"], text=True)
+        clang = subprocess.check_output(["clang++", "--version"], text=True, timeout=60)
         if f"clang version {lock['clang_version']} " not in clang or platform.python_version() != lock["python_version"]:
             raise RuntimeError("Clang/Python versions differ from lock")
         report["toolchain"] = lock
-        report["profiles"] = profiles
         report["observed_versions"] = {"clang": clang, "python": sys.version}
         report["input_sha256"] = {name: digest(ROOT / name) for name in
                                   ["toolchain.lock.json", "Dockerfile", "profiles.json", "extraction.cpp", "smoke.py"]}
@@ -150,7 +185,7 @@ def main():
             baseline = json.loads((ROOT.parent / "docs/baselines/seastar.json").read_text())
             if args.seastar_revision != baseline["baseline"]["sha"]:
                 raise RuntimeError("Seastar checkout differs from recorded synchronized baseline")
-        report["checks"] = extract(directory, profiles, args.seastar)
+        extract(directory, profiles, args.seastar, report, report_path)
         if args.extraction_only:
             report["proof_tools"] = "unexamined"
             report["status"] = "partial"
@@ -169,6 +204,7 @@ def main():
         report["error"] = str(error)
     finally:
         write_report(report_path, report)
+        restore_output_owner(directory, report_path)
     print(json.dumps({"status": report["status"], "report": str(report_path)}))
     return 0 if report["status"] in {"passed", "partial"} else 2
 
