@@ -87,6 +87,9 @@ Moving replay logic into a helper therefore does not hide it from invalidation.
 The native diagnostic format is restricted to Clang 22.1.8 and bounded in time and
 output size. Unexpected, truncated, unresolved or ambiguous evidence fails the
 profile; it cannot supply an empty successful constraint key.
+Native command failures identify their capture phase, configured execution
+budget and executable. A timeout remains a failed profile; it does not establish
+source coverage or successful role extraction.
 Repeated physical source anchors are retained in the native facts. An owner
 actually needed for a callable identity must have an unambiguous role join;
 unrelated external declarations do not establish a global location-uniqueness rule.

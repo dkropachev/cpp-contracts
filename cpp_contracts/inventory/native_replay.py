@@ -24,12 +24,13 @@ def _hash(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def _run(arguments, *, directory, timeout, limit, stderr_limit=65536):
+def _run(arguments, *, directory, timeout, limit, stderr_limit=65536, phase="native AST capture"):
     """Bound both output streams and kill the entire owned process group."""
     process = subprocess.Popen(arguments, cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                start_new_session=True)
     streams = {process.stdout: bytearray(), process.stderr: bytearray()}
     deadline = time.monotonic() + timeout
+    context = f"limit={timeout:g}s; executable={Path(arguments[0]).name}"
     try:
         with selectors.DefaultSelector() as selector:
             for stream in streams:
@@ -37,7 +38,7 @@ def _run(arguments, *, directory, timeout, limit, stderr_limit=65536):
             while selector.get_map():
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise NativeReplayError("native AST capture exceeded its execution bound")
+                    raise NativeReplayError(f"{phase} exceeded its execution bound ({context})")
                 for key, _ in selector.select(min(remaining, 1)):
                     chunk = os.read(key.fd, 65536)
                     if not chunk:
@@ -46,14 +47,14 @@ def _run(arguments, *, directory, timeout, limit, stderr_limit=65536):
                     streams[key.fileobj].extend(chunk)
                     bound = limit if key.fileobj is process.stdout else stderr_limit
                     if len(streams[key.fileobj]) > bound:
-                        raise NativeReplayError("native AST capture exceeded its output bound")
+                        raise NativeReplayError(f"{phase} exceeded its output bound ({context})")
             try:
                 code = process.wait(timeout=max(0.001, deadline - time.monotonic()))
             except subprocess.TimeoutExpired as error:
-                raise NativeReplayError("native AST capture exceeded its execution bound") from error
+                raise NativeReplayError(f"{phase} exceeded its execution bound ({context})") from error
         output, diagnostic = bytes(streams[process.stdout]), bytes(streams[process.stderr])
         if code:
-            raise NativeReplayError("native AST capture driver failed: " + diagnostic.decode("utf-8", errors="replace")[:2000])
+            raise NativeReplayError(f"{phase} driver failed ({context}): " + diagnostic.decode("utf-8", errors="replace")[:2000])
         return output, diagnostic.decode("utf-8", errors="replace")
     finally:
         # The group also covers a child surviving after its parent's pipes close.

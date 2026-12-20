@@ -112,10 +112,12 @@ def backend_identity():
     if executable is None:
         raise NativeRoleError("native constraint roles require pinned clang-query")
     query = file_identity(executable)
-    version, _ = replay._run([query["path"], "--version"], directory="/", timeout=15, limit=16384)
+    version, _ = replay._run([query["path"], "--version"], directory="/", timeout=15, limit=16384,
+                             phase="native role frontend identity")
     if "LLVM version 22.1.8" not in [line.strip() for line in version.decode().splitlines()]:
         raise NativeRoleError("native constraint role transport requires Clang 22.1.8")
-    linked, _ = replay._run(["ldd", query["path"]], directory="/", timeout=15, limit=65536)
+    linked, _ = replay._run(["ldd", query["path"]], directory="/", timeout=15, limit=65536,
+                            phase="native role runtime dependency identity")
     libraries = []
     for line in linked.decode().splitlines():
         line = line.strip()
@@ -163,7 +165,7 @@ def _semantic_read_guard(clang, tu, source, buffers, arguments, driver, timeout,
                 output, raw = replay._run([driver["path"], *arguments, "-ivfsoverlay", str(overlay),
                                           *SEMANTIC_READ_GUARD["flags"], str(filename)],
                                          directory=source.working_directory, timeout=timeout, limit=65536,
-                                         stderr_limit=max_bytes)
+                                         stderr_limit=max_bytes, phase="native role semantic-read lexer")
                 if output:
                     raise NativeRoleError("native semantic-read lexer emitted unexpected stdout")
                 # Hash tokens have fixed spellings: multiline literal/comment
@@ -216,7 +218,8 @@ def capture(clang, tu, source, *, timeout=120, max_bytes=128 * 1024 * 1024):
         native_dependencies = root / "dependencies.d"
         replay._run([driver["path"], *arguments, "-ivfsoverlay", str(overlay), "-fsyntax-only", "-MD", "-MF", str(native_dependencies),
                      "-MT", "cpp-contracts-native-ast", str(filename)],
-                    directory=source.working_directory, timeout=timeout, limit=65536)
+                    directory=source.working_directory, timeout=timeout, limit=65536,
+                    phase="native role dependency discovery")
         if not native_dependencies.is_file() or native_dependencies.stat().st_size > max_bytes:
             raise NativeRoleError("native availability dependency evidence is missing or exceeds its bound")
         paths = replay._dependency_paths(native_dependencies.read_text())
@@ -243,7 +246,8 @@ def capture(clang, tu, source, *, timeout=120, max_bytes=128 * 1024 * 1024):
         dependency_file = root / "dependencies.d"
         replay._run([driver["path"], *frozen, "-fsyntax-only", "-MD", "-MF", str(dependency_file),
                      "-MT", "cpp-contracts-native-ast", str(filename)],
-                    directory=source.working_directory, timeout=timeout, limit=65536)
+                    directory=source.working_directory, timeout=timeout, limit=65536,
+                    phase="native role closed dependency replay")
         if not dependency_file.is_file() or dependency_file.stat().st_size > max_bytes:
             raise NativeRoleError("native role dependency evidence is missing or exceeds its bound")
         dependencies = {str(source.absolute(path)) for path in replay._dependency_paths(dependency_file.read_text())}
@@ -251,7 +255,8 @@ def capture(clang, tu, source, *, timeout=120, max_bytes=128 * 1024 * 1024):
             raise NativeRoleError("native role driver closure differs from frozen parsed/availability files")
         command = [backend["executable"]["path"], *[arg for query in QUERIES for arg in ("-c", query)],
                    str(filename), "--", *frozen, *TRANSPORT_FLAGS]
-        output, diagnostic = replay._run(command, directory=source.working_directory, timeout=timeout, limit=max_bytes)
+        output, diagnostic = replay._run(command, directory=source.working_directory, timeout=timeout, limit=max_bytes,
+                                         phase="native associated-role query")
         if diagnostic:
             raise NativeRoleError("native role transport emitted diagnostics: " + diagnostic[:2000])
         evidence = parse_transport(output.decode())

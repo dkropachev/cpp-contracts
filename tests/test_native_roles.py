@@ -3,6 +3,7 @@
 import copy
 import json
 from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -123,6 +124,12 @@ inline std::shared_ptr<int> empty() { return {}; }
             self.assertEqual(report["profiles"][0]["functions"][0]["id"], changed["profiles"][0]["functions"][0]["id"])
 
     def test_transport_rejects_truncation_and_missing_native_owners(self):
+        with self.assertRaises(native_roles.NativeReplayError) as rejected:
+            native_roles.replay._run([sys.executable, "-c", "import time; time.sleep(10)"], directory=self.root,
+                                     timeout=0.02, limit=1024, phase="native role diagnostic fixture")
+        self.assertIn("native role diagnostic fixture exceeded its execution bound", str(rejected.exception))
+        self.assertIn("limit=0.02s", str(rejected.exception))
+        self.assertIn("executable=" + Path(sys.executable).name, str(rejected.exception))
         self.source.write_text("template<class T> requires(sizeof(T)>0) int f(T) { return 0; }\n")
         clang, source = Clang(), SourceContext(self.root, (".",))
         run = native_roles.replay._run
