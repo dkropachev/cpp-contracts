@@ -1,0 +1,333 @@
+"""Invoke real proof tools and bind their verdicts to fresh source extraction."""
+
+from dataclasses import asdict, dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+
+import cpp_contracts.contracts as contracts_package
+from cpp_contracts.contracts import lint
+from cpp_contracts.inventory import inventory
+from cpp_contracts.inventory.extract import digest
+from cpp_contracts.ir import current_implementation, extract_ir
+
+from .generate import Unsupported
+from .strategy import (ScalarStrategy, strategy_identity, validate_manifest,
+                       verification_input_fingerprint)
+
+
+class VerificationError(ValueError):
+    pass
+
+
+def file_hash(path):
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def implementation_identity():
+    directory = Path(__file__).parent
+    files = {}
+    for package, package_directory in (("verification", directory), ("contracts", Path(contracts_package.__file__).parent)):
+        files.update({package + "/" + p.name: file_hash(p) for p in sorted(package_directory.iterdir()) if p.suffix in {".py", ".antt"}})
+    documentation = directory.parents[1] / "docs/verification"
+    paths = [directory.parents[1] / "docs/contracts.md", *sorted(documentation.glob("*.md"))]
+    for path in paths:
+        name = str(path.relative_to(directory.parents[1]))
+        files[name] = file_hash(path) if path.is_file() else "not-packaged"
+    return {"component": "cpp_contracts.verification", "files": files, "fingerprint": digest(files)}
+
+
+def snapshot(directory, *, proof_scope="full"):
+    """Only inputs; Bazel links/outputs and private checker caches are excluded."""
+    directory = Path(directory)
+    prefixes = [directory / name for name in ("src", "specs", "proofs", "antt/src", "specification")]
+    paths = [directory / "antt/antt-project.json"]
+    for name in ("BUILD.bazel", "MODULE.bazel"):
+        if proof_scope == "full" or (directory / name).exists():
+            paths.append(directory / name)
+    for prefix in prefixes:
+        paths.extend(p for p in prefix.rglob("*") if p.is_file())
+    return {str(p.relative_to(directory)): file_hash(p) for p in sorted(set(paths))}
+
+
+def invoke(arguments, cwd, log, *, timeout, environment=None):
+    """No shell, no inherited proof cache, and no orphan after a time limit."""
+    env = {**os.environ, **(environment or {})}
+    with Path(log).open("wb") as output:
+        process = subprocess.Popen(list(map(str, arguments)), cwd=cwd, env=env, stdout=output,
+                                   stderr=subprocess.STDOUT, start_new_session=True)
+        try:
+            code = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+            return {"status": "unproved", "reason": "checker time limit", "exit_code": None,
+                    "log": str(log), "log_sha256": file_hash(log), "command": list(map(str, arguments)), "cwd": str(cwd)}
+    return {"status": "checked" if code == 0 else "unproved" if code in {1, 3} else "tool-error",
+            "exit_code": code, "log": str(log), "log_sha256": file_hash(log), "command": list(map(str, arguments)), "cwd": str(cwd)}
+
+
+@dataclass(frozen=True)
+class ProofTools:
+    rattle_root: Path
+    antt: Path
+    antt_core: Path
+    bazel: Path
+    timeout: int = 1800
+
+    @property
+    def antt_root(self):
+        return self.rattle_root.parent / "antt"
+
+    def identity(self, lock, *, proof_scope="full"):
+        repository = self.rattle_root.parent
+        revision = subprocess.run(["git", "-C", str(repository), "rev-parse", "HEAD"],
+                                  text=True, capture_output=True, check=True).stdout.strip()
+        dirty = subprocess.run(["git", "-C", str(repository), "status", "--porcelain", "--untracked-files=no"],
+                               text=True, capture_output=True, check=True).stdout
+        if revision != lock["rattle"]["revision"] or revision != lock["antt"]["revision"] or dirty:
+            raise VerificationError("proof repository must be clean and match the pinned Rattle/AnTT revision")
+        binaries = {"antt": self.antt, "antt-core": self.antt_core}
+        if proof_scope == "full":
+            binaries.update(rattle=self.rattle_root / "build/rattle", bazel=self.bazel)
+        identities = {name: {"file": str(path.resolve()), "sha256": file_hash(path)} for name, path in binaries.items()}
+        if proof_scope == "full" and identities["bazel"]["sha256"] != lock["bazel"]["sha256"]:
+            raise VerificationError("Bazel binary does not match the pinned toolchain lock")
+        library = {str(path.relative_to(self.antt_root)): file_hash(path)
+                   for path in sorted((self.antt_root / "lib").rglob("*"))
+                   if path.is_file() and path.suffix in {".antt", ".json"}}
+        return {"repository_revision": revision, "repository_dirty": False, "proof_scope": proof_scope,
+                "antt_library": library,
+                "binaries": identities, "rust_toolchain": lock["rust_toolchain"],
+                "trust": "pinned repository, installed checker binaries, Rust build and Bazel driver"}
+
+    def check_counterexample(self, project):
+        project = Path(project).resolve()
+        paths = (project / "src/Lib.antt", project / "antt-project.json")
+        before = {str(path): file_hash(path) for path in paths}
+        cache = project / "proof-cache"
+        cache.mkdir()
+        checks = {"elaboration": invoke([self.antt, "check", "src"], project, project / "antt.log",
+                  timeout=self.timeout, environment={"ANTT_CACHE_DIR": str(cache)})}
+        if checks["elaboration"]["status"] == "checked":
+            checks["kernels"] = invoke([self.antt_core, "--kernel", "both", "--allow-native-ext", "nat",
+                "--show", "counterevidence.checked_counterexample", cache], project, project / "antt-core.log", timeout=self.timeout)
+            if checks["kernels"]["status"] == "checked":
+                text = (project / "antt-core.log").read_text()
+                if '"counterevidence.checked_counterexample"' not in text or "axioms: none" not in text:
+                    checks["kernels"].update(status="tool-error", reason="missing exact counterexample or no-axioms receipt")
+        if before != {str(path): file_hash(path) for path in paths}:
+            raise VerificationError("counterexample inputs changed during checking")
+        statuses = {check["status"] for check in checks.values()}
+        status = "tool-error" if "tool-error" in statuses else "unproved" if "unproved" in statuses else "checked"
+        return {"status": status, "checks": checks,
+                "generated_inputs": before}
+
+    def check(self, project, *, manifest=None, proof_scope="full"):
+        project = Path(project).resolve()
+        before = snapshot(project, proof_scope=proof_scope)
+        cache = project / "proof-cache"
+        cache.mkdir()  # fresh, private: never use a previous accepted theorem
+        antt = invoke([self.antt, "check", "src"], project / "antt", project / "antt.log",
+                      timeout=self.timeout, environment={"ANTT_CACHE_DIR": str(cache)})
+        checks = {"source_contract": antt}
+        obligations = manifest.source_contracts if manifest else ("obligations.source_contract",)
+        if antt["status"] == "checked":
+            for index, obligation in enumerate(obligations):
+                name = "source_contract_kernel" if index == 0 else "kernel:" + obligation
+                log = project / ("antt-core.log" if index == 0 else "antt-core-" + str(index) + ".log")
+                checks[name] = invoke(
+                    [self.antt_core, "--kernel", "both", "--allow-native-ext", "nat", "--show", obligation, cache],
+                    project, log, timeout=self.timeout)
+                if checks[name]["status"] == "checked":
+                    text = log.read_text()
+                    if '"' + obligation + '"' not in text or "axioms: none" not in text:
+                        checks[name].update(status="tool-error", reason="missing exact theorem or no-axioms receipt")
+        # The Rattle function's contract is the IR interpreter equality. A
+        # successful standalone source contract cannot replace this MIR proof.
+        if proof_scope == "full":
+            checks["ir_to_rattle_mir"] = invoke(
+                [self.bazel, "--batch", "--ignore_all_rc_files", "--output_user_root=" + str(project / "bazel-output"),
+                 "build", "--define=checked=off", "--jobs=2", "--local_resources=memory=12000", "//:checked"],
+                project, project / "rattle.log", timeout=self.timeout)
+        else:
+            checks["ir_to_rattle_mir"] = {"status": "unproved", "reason": "source-contract assessment only; MIR was not checked"}
+        if before != snapshot(project, proof_scope=proof_scope):
+            raise VerificationError("generated inputs changed during proof checking")
+        output = project / "bazel-bin/checked"
+        theorem = project / "bazel-bin/checked.theorem"
+        if checks["ir_to_rattle_mir"]["status"] == "checked":
+            if not output.is_file() or not theorem.is_file():
+                raise VerificationError("successful Rattle invocation produced no executable/theorem")
+            checks["ir_to_rattle_mir"]["artifacts"] = {str(p.relative_to(project)): file_hash(p) for p in (output, theorem)}
+        statuses = {c["status"] for c in checks.values()}
+        outcome = "tool-error" if "tool-error" in statuses else "unproved" if "unproved" in statuses else "proved"
+        return {"outcome": outcome, "checks": checks, "generated_inputs": before}
+
+
+def provenance(ir, profile, function, contract, contracts, tools, *, strategy=None):
+    data = {"source_revision": ir["source_revision"], "source_dirty": ir["source_dirty"],
+            "target_id": function["id"], "source_fingerprint": function["source_fingerprint"],
+            "dependency_fingerprint": function["dependency_fingerprint"], "ir_fingerprint": function["ir_fingerprint"],
+            "contract_fingerprint": contract["contract_fingerprint"], "contract": contract,
+            "type_contracts": contracts["types"], "profile_id": profile["id"],
+            "profile_input_fingerprint": profile["input_fingerprint"], "profile_definitions": ir["profile_definitions"],
+            "toolchain": ir["toolchain"], "tools": tools, "extractor": ir["implementation"],
+            "backend": implementation_identity(), "external_assumptions": function["assumptions"]}
+    if strategy is not None:
+        data["strategy"] = strategy_identity(strategy)
+        data["external_assumptions"] = sorted(set(data["external_assumptions"]) | set(data["strategy"]["external_assumptions"]))
+    return {**data, "fingerprint": digest(data)}
+
+
+def source_inputs(source_root, compilation_database, profiles, toolchain_lock, *, extension=None, **options):
+    original = inventory(source_root, compilation_database, profiles, toolchain_lock, **options)
+    contracts = lint(original, library=options.get("library"))
+    if contracts["status"] != "passed":
+        raise VerificationError("contract lint failed: " + json.dumps(contracts["diagnostics"]))
+    ir = extract_ir(source_root, compilation_database, profiles, toolchain_lock, extension=extension, **options)
+    expected_implementation = current_implementation(extension=extension)
+    if ir["implementation"] != expected_implementation:
+        raise VerificationError("extractor implementation changed")
+    joined = {(entry["profile_id"], entry["target_id"]): entry for entry in contracts["contracts"]}
+    for profile in ir["profiles"]:
+        for function in profile["functions"]:
+            entry = joined.get((profile["id"], function["id"]))
+            if entry is None or any(entry[key] != function[key] for key in ("source_fingerprint", "dependency_fingerprint")):
+                raise VerificationError("stale or missing canonical contract/IR join")
+    return ir, contracts, joined
+
+
+def verify(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, *,
+           selected_profiles=None, include_prefixes=(".",), exclude_prefixes=(), library=None, counterexamples=None,
+           parse_excluded_translation_units=False, strategy=None, proof_scope="full"):
+    """Extract actual current C++ and check generated obligations with real tools.
+
+    No API accepts a handwritten Rattle program as evidence for original source.
+    Failure returns no previous successful evidence and no cache is consulted.
+    """
+    if proof_scope not in {"full", "source-contracts"}:
+        raise VerificationError("unknown verification proof scope")
+    if type(tools) is not ProofTools or tools.timeout < 1:
+        raise VerificationError("verification requires the concrete proof tool driver and a positive timeout")
+    if counterexamples is not None and (not isinstance(counterexamples, dict) or any(not isinstance(key, str) or not isinstance(value, list) for key, value in counterexamples.items())):
+        raise VerificationError("counterexamples must map canonical IDs to argument lists")
+    backend_before = implementation_identity()
+    strategy = ScalarStrategy() if strategy is None else strategy
+    strategy_before = strategy_identity(strategy)
+    directory = Path(output_directory).resolve()
+    if directory.exists():
+        raise VerificationError("output directory must be fresh")
+    directory.mkdir(parents=True)
+    options = {"selected_profiles": selected_profiles, "include_prefixes": include_prefixes,
+               "exclude_prefixes": exclude_prefixes, "library": library,
+               "parse_excluded_translation_units": parse_excluded_translation_units,
+               "extension": getattr(strategy, "extension", None)}
+    ir, contracts, joined = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
+    if ir["semantics"] != strategy.semantics or ir["schema_version"] != strategy.schema_version:
+        raise VerificationError("verification strategy does not match the extracted IR dialect")
+    lock = json.loads(Path(toolchain_lock).read_text())
+    identity = tools.identity(lock, proof_scope=proof_scope)
+    inputs_fingerprint = digest({"ir": ir, "contracts": contracts})
+    (directory / "input-ir.json").write_text(json.dumps(ir, indent=2) + "\n")
+    (directory / "input-contracts.json").write_text(json.dumps(contracts, indent=2) + "\n")
+    report = {"schema_version": 1, "kind": "checked-verification" if proof_scope == "full" else "source-contract-assessment",
+        "proof_scope": proof_scope, "trusted_components": [
+        *ir["trusted_components"], "selected strategy IR reification and declared semantics",
+        "Rattle source-to-MIR frontend", "AnTT elaborator and both kernels", "installed proof binaries and build drivers"],
+        "external_assumptions": sorted(set(strategy_before["external_assumptions"]) | {
+            assumption for profile in ir["profiles"] for function in profile["functions"] for assumption in function["assumptions"]}),
+        "progress": "no bounded-safety, termination or eventual-completion claims are inferred",
+        "inputs_fingerprint": inputs_fingerprint, "strategy": strategy_before, "profiles": []}
+    for profile in ir["profiles"]:
+        result = {"id": profile["id"], "status": "checked" if profile["status"] == "extracted" else profile["status"], "reason": profile["reason"], "functions": []}
+        report["profiles"].append(result)
+        for function in profile["functions"]:
+            contract = joined[profile["id"], function["id"]]
+            binding = provenance(ir, profile, function, contract, contracts, identity, strategy=strategy)
+            item = {"target_id": function["id"], "qualified_name": function["qualified_name"],
+                    "source": function["owner"], "annotation_status": contract["status"],
+                    "binding": binding, "outcome": "unproved", "checks": {}}
+            result["functions"].append(item)
+            if contract["status"] != "ready":
+                item["reason"] = "contract is pending"
+                continue
+            if function["closure_status"] != "extracted":
+                item.update(outcome="unsupported", reason="IR dependency closure is " + function["closure_status"])
+                continue
+            if any(dependency["used_as_axiom"] for dependency in function["dependencies"]):
+                raise VerificationError("an internal dependency cannot become an unchecked axiom")
+            unknown_assumptions = set(function["assumptions"]) - set(strategy_before["external_assumptions"])
+            if unknown_assumptions:
+                item.update(outcome="unsupported", reason="no validated boundary for external assumptions: " + ", ".join(sorted(unknown_assumptions)))
+                continue
+            project = directory / binding["fingerprint"]
+            try:
+                generator = strategy.generate
+                if proof_scope == "source-contracts":
+                    generator = getattr(strategy, "generate_source_contracts", generator)
+                if not callable(generator):
+                    raise VerificationError("selected strategy has no generator for this proof scope")
+                manifest = generator(ir, profile["id"], function["id"], contract, contracts,
+                                     project, tools.rattle_root, tools.antt_root)
+                validate_manifest(manifest, semantics=ir["semantics"], project=project,
+                                  proof_scope=proof_scope,
+                                  input_fingerprint=verification_input_fingerprint(
+                                      ir, profile["id"], function["id"], contract, contracts))
+                if set(manifest.files) != set(snapshot(project, proof_scope=proof_scope)):
+                    raise VerificationError("manifest does not enumerate the generated proof inputs")
+                if digest({"ir": ir, "contracts": contracts}) != inputs_fingerprint:
+                    raise VerificationError("generator modified its actual source inputs")
+            except Unsupported as error:
+                item.update(outcome="unsupported", reason=str(error))
+                continue
+            (project / "binding.json").write_text(json.dumps(binding, indent=2) + "\n")
+            (project / "manifest.json").write_text(json.dumps(asdict(manifest), indent=2) + "\n")
+            item["manifest"] = asdict(manifest)
+            item.update(tools.check(project, manifest=manifest, proof_scope=proof_scope))
+            if item["outcome"] == "proved" and binding["external_assumptions"]:
+                item["outcome"] = "conditional"
+            witness = (counterexamples or {}).get(function["id"])
+            if witness is not None and item["outcome"] == "unproved" and item["checks"]["ir_to_rattle_mir"]["status"] == "checked":
+                counterexample_generator = getattr(strategy, "generate_counterexample", None)
+                if not callable(counterexample_generator):
+                    item["counterevidence"] = {"status": "unproved", "reason": "strategy has no counterexample generator"}
+                    continue
+                evidence_project = counterexample_generator(ir, profile["id"], function["id"], contract, contracts,
+                                                            project, witness, tools.antt_root)
+                evidence = tools.check_counterexample(evidence_project)
+                if item["generated_inputs"] != snapshot(project):
+                    raise VerificationError("generated IR/program changed during counterexample checking")
+                item["counterevidence"] = {"arguments": witness, **evidence}
+                if evidence["status"] == "checked":
+                    item["outcome"] = "violated"
+            item["obligations"] = {"source_contract": str(project / "antt/src/Lib.antt"),
+                                   "ir_to_rattle_mir": str(project / "src/main.rt") if (project / "src/main.rt").is_file() else None}
+    current_ir, current_contracts, _ = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
+    if (digest({"ir": current_ir, "contracts": current_contracts}) != inputs_fingerprint
+            or identity != tools.identity(lock, proof_scope=proof_scope) or implementation_identity() != backend_before
+            or strategy_identity(strategy) != strategy_before):
+        raise VerificationError("source, contract, dependency or proof tool changed during verification")
+    complete = any(p["functions"] for p in report["profiles"]) and all(
+        p["status"] in {"checked", "unexamined"} and all(f["outcome"] in {"proved", "conditional"} for f in p["functions"])
+        for p in report["profiles"])
+    report["status"] = ("conditional" if report["external_assumptions"] else "proved") if complete else "incomplete"
+    if proof_scope != "full":
+        report["status"] = "unproved"
+    (directory / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    return report
+
+
+def assess_source_contracts(*arguments, **options):
+    """Real fresh-source/kernel component checks, always without a MIR verdict.
+
+    This is development evidence, never accepted full-environment verification
+    or a source-linked proved/violated result. Use verify's default full scope
+    for the actual source-contract plus IR-to-Rattle correspondence gate.
+    """
+    if "proof_scope" in options:
+        raise VerificationError("source-contract assessment has a fixed incomplete proof scope")
+    return verify(*arguments, proof_scope="source-contracts", **options)

@@ -1,0 +1,185 @@
+# Clang source inventory
+
+The inventory command reads actual C++ translation units through the pinned
+libclang C API. It produces function identities, source locations, declarations,
+profile visibility and invalidation inputs. It does not check contracts or prove
+any property of the program.
+
+Use the environment from [environment/README.md](../environment/README.md).
+No third-party Python module is required. `libclang.so` and the matching
+`clang++` driver must match `environment/toolchain.lock.json`; set
+`LIBCLANG_LIBRARY` and, if needed, `CLANGXX` to their paths.
+
+## Run
+
+Supply a standard `compile_commands.json` with unwrapped compiler commands.
+Both `arguments` arrays and shell-quoted `command` strings are accepted; shell
+commands are parsed as data and never executed. Relative paths are resolved
+against each command's `directory`. Output, dependency-file and existing dialect
+flags are removed; the declared profile's dialect, target, CPU and mode flags
+are appended. This lets dev/debug profiles remove `NDEBUG` and release profiles
+define it even if the original build used another mode.
+
+```sh
+python3 -m cpp_contracts.inventory \
+  --source-root /source \
+  --compilation-database /source/build/compile_commands.json \
+  --profiles environment/profiles.json \
+  --toolchain-lock environment/toolchain.lock.json \
+  --include-prefix include --include-prefix src \
+  --parse-excluded-translation-units \
+  --output build/inventory.json
+```
+
+Run from this checkout, or put it on `PYTHONPATH`. An optional repeated
+`--profile c++23-dev` selects profiles; all other declared profiles remain
+explicitly `unexamined`. Additional generated/vendor locations can be excluded
+with repeated root-relative `--exclude-prefix` arguments.
+`--parse-excluded-translation-units` explicitly permits generated/test wrapper
+translation units, such as CMake header-check probes, to expose their included
+library headers. Functions in excluded paths still never require annotations.
+Without this option, excluded wrapper translation units remain unexamined.
+
+Exit code 0 means selected profiles were inventoried or explicitly unexamined;
+it is not a whole-library coverage claim. Code 1 means a selected profile is
+`unsupported` or has a `tool-error`, with diagnostics in the JSON. Code 2 means
+input/environment/output handling failed. After argument parsing and input/output
+path validation, an inventory failure removes the old report at the requested
+output path. Completed reports are published atomically.
+The output path must differ from the input JSON paths.
+
+## Schema 1
+
+The report has `kind: source-inventory`, `source_revision`, `source_dirty`,
+`toolchain`, `profile_definitions`, `scope` and one result per declared profile.
+Revision and dirty status are `null` when Git cannot determine them. Byte
+fingerprints describe the actual parsed inputs even if the worktree is dirty or
+changes after parsing. The revision alone does not identify those bytes.
+
+A profile result has `id`, `status`, `reason`, `translation_units`, `excluded`
+counts and `functions`. Status is `inventoried`, `unexamined`, `unsupported` or
+`tool-error`. A rejected or failed translation unit prevents publication of a
+partial function list for that profile. Modules, PCH, response files and compiler
+launcher wrappers require an expanded compilation database and are reported
+unsupported. Clang diagnostics retain severity and original source locations.
+
+Function records contain:
+
+Conversion operators use libclang's `CXXConversion` cursor kind; conversion
+function templates use `FunctionTemplate`. Both use the shared function cursor
+traversal and canonical identity scheme, including references to instantiated
+conversion templates.
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `usr` | Canonical identity and Clang's underlying USR. |
+| `qualified_name`, `display_name` | Names and overload display text. Names alone are not identities. |
+| `signature`, `canonical_signature`, `result_type`, `parameters` | Full function type, canonical type and parameter names/types. |
+| `template_parameters`, `template_context`, `contexts`, `qualifiers`, `access` | Template declarations, enclosing types/namespaces, const/static/ref and exception-specification classification. |
+| `classification` | `definition`, `declaration-only`, `defaulted` or `deleted`. |
+| `declarations`, `owner`, `ownership` | Original spelling/expansion locations and ranges; a definition owns the contract when present, otherwise its declaration does. |
+| `macro_provenance` | Macro expansion and definition locations for generated function declarations. |
+| `references` | Referenced function identities and call/reference locations; `external` marks symbols outside the annotation scope. This is not permission to assume their contracts. |
+| `translation_units` | Observing compile-command contexts, retaining distinct flags for the same source file. |
+| `implicit_defaulted_exception`, `type_observations` | Whether an implicit defaulted exception specification was normalized to its unevaluated source declaration; observed types, exception values and unnormalized qualified/display names for each observing TU context. |
+| `source_fingerprint`, `dependency_fingerprint` | Conservative source and transitive-input hashes. |
+| `profile_visibility` | Visible/absent for inventoried profiles; otherwise the profile's explicit status. |
+
+Exception-specification values follow Clang's `CXCursor_ExceptionSpecificationKind`:
+0 none, 1 dynamic-empty, 2 dynamic, 3 MS-any, 4 basic `noexcept`, 5 computed
+`noexcept`, 6 unevaluated, 7 uninstantiated, 8 unparsed and 9 no-throw; -1 means
+the cursor has no applicable function exception specification. Clang may lazily
+evaluate a defaulted function's implicit exception specification when used.
+For directly spelled `= default` declarations without an explicit exception
+specification or overlapping macro expansion, the source signature omits that
+inferred suffix and the source exception classification remains 6. Raw evaluated
+signatures and classifications remain in `type_observations`, with their TU
+contexts. Contradictory evaluated results reject the profile. Explicit and
+macro-obscured exception specifications retain strict type/qualifier checks;
+different types for the same defaulted source declaration reject the profile.
+`source_function_type(clang, cursor, source)` exposes these normalized source
+spellings to downstream AST consumers; native types retain their evaluated state.
+
+Identities combine canonical Clang USRs with canonical types and associated
+constraint records. Records retain AST-bound `requires` tokens, concept
+identities/type-constraint arguments and expanded AST declarations for clauses
+whose keywords are concealed by macros. Clang's USRs alone collide for some
+dependent member-pointer overloads and omit associated constraints. Anonymous contexts
+also need a root-relative source anchor because distinct lambdas can have the
+same USR. Internal-linkage functions include their relative source path. Named
+overloads survive body edits and checkout relocation; moving an anonymous
+function's source anchor can change its identity. Implicit template-call
+specializations resolve to their source template when both share the template's
+physical source location. Explicit specializations have distinct declarations
+and retain their own identity.
+
+Anonymous-type location decorations resolve include-path aliases such as
+`src/core/../net/header.hh` to the same physical root-relative file. This
+normalization applies only to Clang's location decorations outside quoted
+semantic literals. Physical declaration anchors and strict qualified-name
+validation remain in force; `type_observations` retain each TU's original
+qualified and display name spellings.
+
+Ordinary libclang traversal omits compiler-generated implicit functions.
+Lambda call operators are recovered from the actual closure declaration; this
+also exposes generic and zero-parameter lambdas. Explicit defaulted and deleted
+functions, including free/friend comparison definitions, remain annotation entries.
+Deletion/defaulting is read from method predicates or Clang's semantic declaration
+printer, with implementation bodies and initializers suppressed. Implicit constructors referenced by code
+can appear as unresolved dependencies without becoming annotation entries or
+trusted axioms.
+
+## Scope and invalidation
+
+The default library scope is the source root. Tests, apps, vendor/external code,
+generated/build directories, contract sidecars and system headers are excluded.
+The exact conventional path components and configured prefixes are in `scope`.
+Projects must declare additional generated or third-party paths explicitly.
+Functions are inventoried only when visible in the supplied translation units
+and their included headers. A partial compilation database does not establish
+whole-library completeness; `scope.whole_library_status` keeps that limit
+explicit. Standalone header scans do not establish a full Seastar build profile.
+
+Redeclarations and repeated header inclusion converge on canonical entries.
+Source hashes cover entire files containing their declarations/definitions;
+this can invalidate more than one function after an edit. Dependency hashes
+cover each observing translation unit's whole transitive include closure,
+including excluded and system headers, plus its exact command context. Hashes
+come from Clang's parsed file buffers, not a later disk reread. Conflicting
+file snapshots across translation units reject the profile. Macro-definition,
+included-type and compiler-flag changes therefore invalidate dependent entries
+even when the function's own file is unchanged.
+
+Cache consumers must also use the profile `input_fingerprint` and toolchain
+`lock_fingerprint`; a ready annotation or an inventoried function is never proof
+evidence. `source_revision` and function names are insufficient cache keys.
+
+## Python integration and checks
+
+`cpp_contracts.inventory.inventory(source_root, compilation_database, profiles,
+toolchain_lock, *, selected_profiles=None, include_prefixes=(".",),
+exclude_prefixes=(), parse_excluded_translation_units=False, library=None)` returns
+the report as Python data.
+`SourceContext`, `canonical_identity` and `compilation_arguments` expose the same
+identity/path/command handling for downstream extraction. `Clang.parse(path,
+arguments)` is a context manager; cursors, types and locations must not outlive
+its translation unit. `Clang.file_contents(handle, path)` reads its parsed
+buffer and `Clang.tokens(cursor, extent=None)` reads actual Clang tokens.
+With `annotate=True`, tokens also expose their raw AST cursors within that TU
+lifetime. `function_cursors(clang, tu, source_context)` yields
+`(cursor, is_lambda)` with the inventory's same traversal and exclusion policy,
+including nested capture-initializer lambdas.
+
+Run integration fixtures inside the pinned environment:
+
+```sh
+LIBCLANG_LIBRARY=/usr/local/lib64/libclang.so \
+  python3 -m unittest discover -s tests -v
+```
+
+The fixtures exercise overloads, constrained templates, explicit specialization,
+implicit instantiation references, constructors/destructors/operators,
+private/unnamed types, generic/zero-parameter lambdas, macros, repeated includes,
+profile visibility and failure handling. Mutation checks cover source,
+macro-dependency, command and post-parse disk changes. They do not claim a
+whole-library Seastar inventory or any proof result.

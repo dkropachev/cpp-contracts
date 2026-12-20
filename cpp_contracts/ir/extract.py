@@ -1,0 +1,526 @@
+"""Source-linked scalar C++ extraction; no text parser or handwritten counterpart."""
+
+import copy
+import hashlib
+from pathlib import Path
+
+from cpp_contracts.inventory import inventory, SourceContext, canonical_identity, function_cursors
+from cpp_contracts.inventory.extract import digest
+
+from .clang import IRClang
+from .identity import implementation_identity
+from .schema import IRError, SCHEMA_VERSION, SEMANTICS, validate, walk_nodes
+
+
+class Unsupported(IRError):
+    def __init__(self, reason, source):
+        self.reason, self.source = reason, source
+        super().__init__(reason)
+
+
+class Lowerer:
+    def __init__(self, clang, tu, source, entry, allocation_replacements=False):
+        self.clang, self.tu, self.source, self.entry = clang, tu, source, entry
+        self.counter = 0
+        self.variables = {}
+        self.loop_depth = 0
+        self.allocation_replacements = allocation_replacements
+        # Filled by the shared extractor before lower(), never inferred from a
+        # function entry merged across observing translation units.
+        self.source_context = None
+
+    def fail(self, cursor, reason):
+        raise Unsupported(reason, self.source.extent(self.clang, cursor))
+
+    def type(self, type_, cursor):
+        c = self.clang
+        type_ = c.getCanonicalType(type_)
+        if c.isVolatileQualifiedType(type_):
+            self.fail(cursor, "volatile/atomic accesses require a memory-model extension")
+        spelling = c.string(c.getTypeSpelling(type_))
+        kind = type_.kind
+        if kind == 2:
+            return {"kind": "void"}
+        if kind == 3:
+            return {"kind": "bool", "bits": 1, "signed": False}
+        if kind in {4, 5, 6, 7, 8, 9, 10, 11, 13, 14, 16, 17, 18, 19, 20}:
+            size = c.Type_getSizeOf(type_)
+            if size < 1 or size > 8:
+                self.fail(cursor, "only target integral widths up to 64 bits are implemented")
+            return {"kind": "integer", "bits": size * 8, "signed": kind in {13, 14, 15, 16, 17, 18, 19, 20},
+                    "cpp": spelling}
+        if kind == 101:
+            pointee = self.type(c.getPointeeType(type_), cursor)
+            if pointee["kind"] not in {"integer", "bool"}:
+                self.fail(cursor, "only pointers to scalar objects are implemented")
+            return {"kind": "pointer", "bits": c.Type_getSizeOf(type_) * 8, "pointee": pointee}
+        if kind == 24:
+            return {"kind": "null"}
+        self.fail(cursor, "type requires an extension: " + spelling)
+
+    def node(self, cursor, op, *, type_=None, **fields):
+        self.counter += 1
+        return {"id": self.entry["id"] + "/n" + str(self.counter), "op": op,
+                "source": self.source.extent(self.clang, cursor),
+                "type": type_ if type_ is not None else {"kind": "void"}, **fields}
+
+    def variable(self, cursor):
+        c = self.clang
+        if any(c.kind(child).endswith("Attr") for child in c.children(cursor)):
+            self.fail(cursor, "variable/parameter attribute requires an explicit semantic rule")
+        # Expansion locations are provenance, not declaration identities: one
+        # macro invocation can introduce several parameters or shadowed locals.
+        # Canonical cursor data stays internal to this translation-unit lifetime.
+        canonical = c.getCanonicalCursor(cursor)
+        key = (canonical.kind, canonical.xdata, *canonical.data)
+        if key not in self.variables:
+            self.variables[key] = {"id": self.entry["id"] + "/v" + str(len(self.variables)),
+                                   "name": c.string(c.getCursorSpelling(cursor)),
+                                   "type": self.type(c.getCursorType(cursor), cursor),
+                                   "source": self.source.extent(c, cursor)}
+        return self.variables[key]
+
+    @staticmethod
+    def effectful(expression):
+        return any(node["op"] in {"assign", "call", "allocate", "deallocate", "throw"}
+                   for node in walk_nodes(expression))
+
+    def domain(self, type_):
+        if type_["kind"] not in {"integer", "bool"}:
+            return {"arithmetic": "non-arithmetic", "type": type_, "overflow": "not-applicable"}
+        return {"arithmetic": "machine", "type": type_,
+                "overflow": "undefined" if type_.get("signed") else "modulo-2^bits"}
+
+    def guards(self, operator, type_):
+        guards = []
+        if operator in {"+", "-", "*", "neg"} and type_.get("signed"):
+            guards.append("signed-result-representable")
+        if operator in {"/", "%"}:
+            guards.append("divisor-nonzero")
+            if type_.get("signed"):
+                guards.append("not-signed-min-divided-by-minus-one")
+        if operator in {"<<", ">>"}:
+            guards.append("shift-count-in-range")
+        return guards
+
+    def convert(self, cursor, value, type_):
+        if value["type"] == type_:
+            return value
+        src, dst = value["type"]["kind"], type_["kind"]
+        if src in {"integer", "bool"} and dst in {"integer", "bool"}:
+            rule = "nonzero" if dst == "bool" else "congruent-modulo-destination-width"
+        elif src in {"pointer", "null"} and dst == "bool":
+            rule = "nonnull"
+        elif src == "null" and dst == "pointer":
+            rule = "null-pointer"
+        elif src == dst == "pointer" and value["type"] == type_:
+            return value
+        else:
+            self.fail(cursor, "conversion requires an extension")
+        return self.node(cursor, "convert", type_=type_, value=value, rule=rule)
+
+    def expression(self, cursor, place=False):
+        c, children = self.clang, self.clang.children(cursor)
+        kind = c.kind(cursor)
+        type_ = self.type(c.getCursorType(cursor), cursor)
+        if kind in {"UnexposedExpr", "ParenExpr", "CXXStaticCastExpr", "CStyleCastExpr"}:
+            expressions = [child for child in children if c.kind(child) not in {"TypeRef", "TemplateRef", "NamespaceRef"}]
+            if len(expressions) != 1:
+                self.fail(cursor, "unexposed or cast expression has no unique operand")
+            result = self.expression(expressions[0], place)
+            if place and (kind in {"CXXStaticCastExpr", "CStyleCastExpr"} or result["type"] != type_):
+                self.fail(cursor, "cast lvalue requires a reference/aliasing extension")
+            return result if place else self.convert(cursor, result, type_)
+        if kind in {"IntegerLiteral", "CharacterLiteral", "CXXBoolLiteralExpr"}:
+            return self.node(cursor, "literal", type_=type_, value=c.integer(cursor))
+        if kind == "CXXNullPtrLiteralExpr":
+            return self.node(cursor, "literal", type_=type_, value=None)
+        if kind == "DeclRefExpr":
+            target = c.getCursorReferenced(cursor)
+            if c.kind(target) not in {"ParmDecl", "VarDecl"}:
+                self.fail(cursor, "only local scalar references are implemented")
+            variable = self.variable(target)
+            if variable["id"] not in self.local_ids:
+                self.fail(cursor, "global/static state requires a storage extension")
+            result = self.node(cursor, "variable", type_=type_, variable=variable["id"])
+            return result if place else self.node(cursor, "load", type_=type_, place=result,
+                                                  requires=["object-alive", "initialized"])
+        if kind == "UnaryOperator":
+            operator = c.operator(cursor, "Unary")
+            if operator == "&":
+                return self.node(cursor, "address", type_=type_, place=self.expression(children[0], True))
+            if operator == "*":
+                result = self.node(cursor, "deref", type_=type_, pointer=self.expression(children[0]),
+                                   requires=["nonnull", "storage-valid", "type-compatible"])
+                return result if place else self.node(cursor, "load", type_=type_, place=result,
+                                                      requires=["object-alive", "initialized"])
+            if operator not in {"+", "-", "~", "!"} or place:
+                self.fail(cursor, "unary operator requires an extension: " + operator)
+            value = self.expression(children[0])
+            return self.node(cursor, "unary", type_=type_, operator=operator, operand=value,
+                             domain=self.domain(value["type"]), requires=self.guards("neg" if operator == "-" else operator, value["type"]))
+        if kind in {"BinaryOperator", "CompoundAssignOperator"}:
+            operator = c.operator(cursor, "Binary")
+            if operator in {"=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "&=", "|=", "^="}:
+                if place:
+                    self.fail(cursor, "assignment as lvalue requires an extension")
+                # C++17 and later sequence the right operand before the left.
+                value, target = self.expression(children[1]), self.expression(children[0], True)
+                if operator != "=" and (target["type"] != value["type"] or target["type"]["kind"] != "integer"):
+                    self.fail(cursor, "compound assignment with promotion requires an extension")
+                value = self.convert(cursor, value, target["type"])
+                return self.node(cursor, "assign", type_=type_, place=target, value=value, operator=operator,
+                                 domain=self.domain(target["type"]), requires=self.guards(operator[:-1], target["type"]),
+                                 evaluation="right-before-left")
+            left, right = (self.expression(child) for child in children)
+            if operator not in {"+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^", "==", "!=", "<", "<=", ">", ">=", "&&", "||", ","}:
+                self.fail(cursor, "binary operator requires an extension: " + operator)
+            if operator not in {"&&", "||", ","} and (self.effectful(left) or self.effectful(right)):
+                self.fail(cursor, "unsequenced effectful operands require an evaluation-order extension")
+            if any(item["type"]["kind"] in {"pointer", "null"} for item in (left, right)) and operator not in {"==", "!=", "&&", "||", ","}:
+                self.fail(cursor, "pointer arithmetic/ordering requires an array provenance extension")
+            if place:
+                self.fail(cursor, "binary expression as lvalue requires an extension")
+            return self.node(cursor, "binary", type_=type_, operator=operator, left=left, right=right,
+                             domain=self.domain(left["type"]), requires=self.guards(operator, left["type"]),
+                             evaluation="short-circuit" if operator in {"&&", "||"} else "left-before-right" if operator == "," else "pure-operands")
+        if kind == "ConditionalOperator":
+            if place:
+                self.fail(cursor, "conditional lvalue requires an extension")
+            return self.node(cursor, "conditional", type_=type_, condition=self.expression(children[0]),
+                             then=self.expression(children[1]), **{"else": self.expression(children[2])})
+        if kind == "CallExpr":
+            target = c.getCursorReferenced(cursor)
+            if c.kind(target) not in {"FunctionDecl", "FunctionTemplate"}:
+                self.fail(cursor, "indirect/member/constructor call requires an extension")
+            identity, _, _ = canonical_identity(c, target, self.source)
+            count = c.Cursor_getNumArguments(cursor)
+            if count < 0:
+                self.fail(cursor, "call arguments are unavailable")
+            arguments = [self.expression(c.Cursor_getArgument(cursor, index)) for index in range(count)]
+            if any(self.effectful(argument) for argument in arguments) and len(arguments) > 1:
+                self.fail(cursor, "indeterminately sequenced effectful call arguments require an extension")
+            return self.node(cursor, "call", type_=type_, target=identity, arguments=arguments,
+                             outcomes=["normal", "exception", "terminate", "undefined", "incomplete"], evaluation="pure-arguments")
+        if kind == "CXXNewExpr":
+            if self.allocation_replacements:
+                self.fail(cursor, "first-party replacement operator new/delete needs checked call semantics")
+            tokens = c.token_spellings(cursor)
+            if not tokens or tokens[0] != "new" or tokens[1:2] == ["("] or "[" in tokens or "{" in tokens:
+                self.fail(cursor, "placement/array/list allocation requires an extension")
+            if len(children) > 1 or type_["kind"] != "pointer":
+                self.fail(cursor, "non-scalar allocation requires a lifetime extension")
+            implicit_zero = (len(children) == 1 and c.kind(children[0]) == "UnexposedExpr"
+                             and not c.children(children[0]) and tokens[-2:] == ["(", ")"])
+            initial = self.node(cursor, "literal", type_=type_["pointee"], value=0) if implicit_zero else self.expression(children[0]) if children else None
+            if initial is not None:
+                initial = self.convert(cursor, initial, type_["pointee"])
+            elif "(" in tokens:
+                initial = self.node(cursor, "literal", type_=type_["pointee"], value=0)
+            if initial is None and type_["pointee"].get("cpp") in {"unsigned char", "char"} and not type_["pointee"].get("signed"):
+                self.fail(cursor, "uninitialized-friendly byte propagation requires an extension")
+            return self.node(cursor, "allocate", type_=type_, initializer=initial, allocated_type=type_["pointee"],
+                             outcomes=["normal", "std::bad_alloc"], allocation_kind="scalar-new")
+        if kind == "CXXDeleteExpr":
+            if self.allocation_replacements:
+                self.fail(cursor, "first-party replacement operator new/delete needs checked call semantics")
+            if "[" in c.token_spellings(cursor) or len(children) != 1:
+                self.fail(cursor, "array delete requires an extension")
+            return self.node(cursor, "deallocate", type_=type_, pointer=self.expression(children[0]),
+                             requires=["null-or-live-scalar-new-base", "matching-allocation-kind"], allocation_kind="scalar-new")
+        if kind == "CXXThrowExpr":
+            if len(children) != 1:
+                self.fail(cursor, "rethrow requires an active-exception extension")
+            value = self.expression(children[0])
+            if value["type"]["kind"] not in {"integer", "bool"}:
+                self.fail(cursor, "only scalar exception objects are implemented")
+            return self.node(cursor, "throw", value=value, exception_type=value["type"],
+                             outcomes=["exception", "terminate-on-exception-storage-failure"],
+                             lifetime={"begin": "after-payload-evaluation", "end": "after-last-handler", "representation": "scalar-payload"})
+        self.fail(cursor, "expression requires an extension: " + kind)
+
+    def declaration(self, cursor):
+        c = self.clang
+        if c.Cursor_getStorageClass(cursor) not in {0, 1} or c.getCursorTLSKind(cursor):
+            self.fail(cursor, "static/thread/extern local storage requires an extension")
+        variable = self.variable(cursor)
+        self.local_ids.add(variable["id"])
+        children = [child for child in c.children(cursor) if c.kind(child) not in {"TypeRef", "NamespaceRef"}]
+        if len(children) > 1:
+            self.fail(cursor, "declaration initializer requires an extension")
+        initial = self.convert(cursor, self.expression(children[0]), variable["type"]) if children else None
+        if initial is None and variable["type"].get("cpp") in {"unsigned char", "char"} and not variable["type"].get("signed"):
+            self.fail(cursor, "uninitialized-friendly byte propagation requires an extension")
+        return self.node(cursor, "declare", variable=variable, initializer=initial)
+
+    def statement(self, cursor):
+        c, children = self.clang, self.clang.children(cursor)
+        kind = c.kind(cursor)
+        if kind == "CompoundStmt":
+            return self.node(cursor, "scope", statements=[self.statement(child) for child in children],
+                             cleanup={"order": "reverse-completed-declarations", "on": ["fallthrough", "return", "break", "continue", "exception"],
+                                      "transition": "end-scalar-lifetime", "nontrivial_destructors": "unsupported"})
+        if kind == "DeclStmt":
+            # A declaration group shares its enclosing scope, not a nested lifetime.
+            return [self.declaration(child) for child in children]
+        if kind == "ReturnStmt":
+            value = self.convert(cursor, self.expression(children[0]), self.result_type) if children else None
+            return self.node(cursor, "return", value=value)
+        if kind == "IfStmt":
+            if len(children) not in {2, 3} or c.kind(children[0]) in {"VarDecl", "DeclStmt"}:
+                self.fail(cursor, "if initializer/condition declaration requires an extension")
+            return self.node(cursor, "if", condition=self.expression(children[0]), then=self.substatement(children[1]),
+                             **{"else": self.substatement(children[2]) if len(children) == 3 else None})
+        if kind == "WhileStmt":
+            if len(children) != 2 or c.kind(children[0]) in {"VarDecl", "DeclStmt"}:
+                self.fail(cursor, "while condition declaration requires an extension")
+            self.loop_depth += 1
+            try:
+                body = self.substatement(children[1])
+            finally:
+                self.loop_depth -= 1
+            return self.node(cursor, "while", condition=self.expression(children[0]), body=body)
+        if kind in {"BreakStmt", "ContinueStmt"}:
+            if not self.loop_depth:
+                self.fail(cursor, "break/continue has no represented loop")
+            return self.node(cursor, "break" if kind == "BreakStmt" else "continue")
+        if kind == "CXXTryStmt":
+            return self.node(cursor, "try", body=self.statement(children[0]), handlers=[self.statement(child) for child in children[1:]])
+        if kind == "CXXCatchStmt":
+            variable = None
+            if len(children) == 2:
+                variable = self.variable(children[0])
+                self.local_ids.add(variable["id"])
+                if variable["type"]["kind"] not in {"integer", "bool"}:
+                    self.fail(cursor, "only scalar catch by value is implemented")
+            return self.node(cursor, "catch", variable=variable, exception_type=variable["type"] if variable else None,
+                             body=self.statement(children[-1]))
+        if kind == "NullStmt":
+            return self.node(cursor, "nop")
+        if kind.endswith("Stmt"):
+            self.fail(cursor, "statement requires a control-flow extension: " + kind)
+        return self.node(cursor, "evaluate", expression=self.expression(cursor))
+
+    def substatement(self, cursor):
+        body = self.statement(cursor)
+        if self.clang.kind(cursor) == "CompoundStmt":
+            return body
+        return self.node(cursor, "scope", statements=[body],
+                         cleanup={"order": "reverse-completed-declarations", "on": ["fallthrough", "return", "break", "continue", "exception"],
+                                  "transition": "end-scalar-lifetime", "nontrivial_destructors": "unsupported"})
+
+    def lower(self, cursor):
+        c = self.clang
+        if c.kind(cursor) != "FunctionDecl" or self.entry["template_context"] or self.entry["template_parameters"]:
+            self.fail(cursor, "member/template definition requires a specialization/lifetime extension")
+        if self.entry["qualifiers"]["exception_specification"] not in {0, 1, 4, 9}:
+            self.fail(cursor, "computed/dynamic exception specification requires an extension")
+        self.result_type = self.type(c.getCursorResultType(cursor), cursor)
+        self.local_ids = set()
+        parameters = []
+        for child in c.children(cursor):
+            if c.kind(child).endswith("Attr"):
+                self.fail(child, "function attribute requires an explicit semantic rule")
+            if c.kind(child) == "ParmDecl":
+                variable = self.variable(child)
+                self.local_ids.add(variable["id"])
+                parameters.append(variable)
+        bodies = [child for child in c.children(cursor) if c.kind(child) == "CompoundStmt"]
+        if len(bodies) != 1:
+            self.fail(cursor, "no unique source function body")
+        if c.isFunctionTypeVariadic(c.getCursorType(cursor)):
+            self.fail(cursor, "variadic function requires an ABI extension")
+        body = self.statement(bodies[0])
+        if self.entry["qualified_name"] == "main":
+            # Hosted C++ defines reaching main's closing brace as return 0.
+            zero = self.node(bodies[0], "literal", type_=self.result_type, value=0)
+            body["statements"].append(self.node(bodies[0], "return", value=zero))
+        return parameters, self.result_type, body
+
+
+def _link(functions):
+    by_id = {function["id"]: function for function in functions}
+    for function in functions:
+        dependencies = []
+        targets = {node["target"] for node in walk_nodes(function["body"]) if node["op"] == "call"}
+        references = {ref["id"]: ref for ref in function["source_references"]}
+        for target in sorted(targets):
+            external = references.get(target, {}).get("external", False)
+            dependencies.append({"target": target, "kind": "external" if external else "internal",
+                                 "status": "unproved" if target in by_id else "assumption-required" if external else "missing",
+                                 "used_as_axiom": False})
+        function["dependencies"] = dependencies
+        function["closure_status"] = function["extraction_status"]
+        if function["closure_status"] == "extracted" and any(dep["target"] not in by_id for dep in dependencies):
+            function["closure_status"] = "incomplete"
+    changed = True
+    while changed:
+        changed = False
+        for function in functions:
+            statuses = {by_id[dep["target"]]["closure_status"] for dep in function["dependencies"] if dep["target"] in by_id}
+            status = function["closure_status"]
+            new = "unsupported" if status == "unsupported" or "unsupported" in statuses else "incomplete" if status == "incomplete" or "incomplete" in statuses else "extracted"
+            if new != status:
+                function["closure_status"] = new
+                changed = True
+            assumptions = sorted(set(function["assumptions"]) | {
+                assumption for dep in function["dependencies"] if dep["target"] in by_id
+                for assumption in by_id[dep["target"]]["assumptions"]})
+            if assumptions != function["assumptions"]:
+                function["assumptions"] = assumptions
+                changed = True
+    for function in functions:
+        for dependency in function["dependencies"]:
+            target = by_id.get(dependency["target"])
+            if target and target["closure_status"] != "extracted":
+                dependency["status"] = target["closure_status"]
+        function["proof_status"] = "unproved" if function["closure_status"] == "extracted" else function["closure_status"]
+
+
+def _extension_configuration(extension):
+    core = implementation_identity()
+    if extension is None:
+        return Lowerer, SEMANTICS, SCHEMA_VERSION, core, validate, []
+    lowerer = getattr(extension, "Lowerer", None)
+    semantics = getattr(extension, "semantics", None)
+    version = getattr(extension, "schema_version", None)
+    identity = getattr(extension, "implementation_identity", None)
+    validator = getattr(extension, "validate", None)
+    if (not isinstance(lowerer, type) or not issubclass(lowerer, Lowerer)
+            or not isinstance(semantics, str) or not semantics or semantics == SEMANTICS
+            or type(version) is not int or version < 1 or not callable(identity) or not callable(validator)):
+        raise IRError("invalid opt-in IR extension descriptor")
+    extension_identity = copy.deepcopy(identity())
+    if not isinstance(extension_identity, dict) or not isinstance(extension_identity.get("fingerprint"), str) or not extension_identity["fingerprint"]:
+        raise IRError("extension must identify its implementation and configuration")
+    name = lowerer.__module__ + "." + lowerer.__qualname__
+    implementation = {"extractor": name, "semantics": semantics, "core": core, "extension": extension_identity}
+    implementation["fingerprint"] = digest({"implementation": implementation, "schema_version": version})
+    return lowerer, semantics, version, implementation, validator, [name]
+
+
+def current_implementation(*, extension=None):
+    """Return the exact installed identity used by extraction and evidence joins."""
+    return _extension_configuration(extension)[3]
+
+
+def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, selected_profiles=None,
+               include_prefixes=(".",), exclude_prefixes=(), parse_excluded_translation_units=False,
+               library=None, extension=None):
+    """Inventory then extract actual AST bodies under the exact same build inputs.
+
+    Failed profiles publish no bodies. Failed functions publish no partial body.
+    All internal functions remain unproved; extraction never introduces axioms.
+    """
+    lowerer_class, semantics, schema_version, implementation, validator, extension_trust = _extension_configuration(extension)
+    source_root = Path(source_root).resolve()
+    inputs = inventory(source_root, compilation_database, profiles, toolchain_lock,
+                       selected_profiles=selected_profiles, include_prefixes=include_prefixes,
+                       exclude_prefixes=exclude_prefixes,
+                       parse_excluded_translation_units=parse_excluded_translation_units, library=library)
+    report = {"schema_version": schema_version, "kind": "verification-ir", "semantics": semantics,
+              "source_root": inputs["source_root"],
+              "implementation": implementation,
+              "source_revision": inputs["source_revision"], "source_dirty": inputs["source_dirty"],
+              "toolchain": inputs["toolchain"], "profile_definitions": inputs["profile_definitions"],
+              "scope": inputs["scope"],
+              "trusted_components": ["pinned Clang parser/type checker", "cpp-contracts AST extractor", semantics, *extension_trust],
+              "external_assumptions": [], "profiles": []}
+    clang = IRClang(library)
+    for profile in inputs["profiles"]:
+        result = {"id": profile["id"], "status": profile["status"], "reason": profile["reason"], "functions": []}
+        report["profiles"].append(result)
+        if profile["status"] != "inventoried":
+            continue
+        result["status"] = "extracted"
+        result["input_fingerprint"] = profile["input_fingerprint"]
+        entries = {entry["id"]: entry for entry in profile["functions"]}
+        allocation_replacements = any(entry["qualified_name"] in {"operator new", "operator delete"}
+                                      for entry in entries.values())
+        observations = {}
+        try:
+            for evidence in profile["translation_units"]:
+                if evidence["status"] != "parsed":
+                    continue
+                arguments = evidence["arguments"]
+                if any(arg in {"-fwrapv", "-ftrapv", "-fno-strict-overflow", "-fno-exceptions", "-ffreestanding"}
+                       or arg.startswith("-ftrivial-auto-var-init=") for arg in arguments):
+                    raise Unsupported("compiler mode requires a semantics extension", None)
+                filename = source_root / evidence["file"]
+                directories = [arg.split("=", 1)[1] for arg in arguments if arg.startswith("-working-directory=")]
+                if len(directories) != 1:
+                    raise IRError("inventory evidence has no unique working directory")
+                directory = directories[0]
+                source = SourceContext(source_root, include_prefixes, directory, exclude_prefixes)
+                context = evidence["context"]
+                with clang.parse(filename, arguments) as tu:
+                    if any(item["severity"] >= 3 for item in tu.diagnostics()):
+                        raise IRError("Clang rejected extraction reparse")
+                    actual = sorted(({"path": source.path(path),
+                                      "sha256": hashlib.sha256(clang.file_contents(tu.handle, path)).hexdigest()}
+                                     for path in tu.includes()), key=lambda item: item["path"])
+                    if actual != evidence["dependencies"]:
+                        raise IRError("source/build inputs changed between inventory and IR parse")
+
+                    for cursor, _is_lambda in function_cursors(clang, tu, source):
+                        identity, _, _ = canonical_identity(clang, cursor, source)
+                        entry = entries.get(identity)
+                        if entry and clang.isCursorDefinition(cursor):
+                            try:
+                                lowerer = lowerer_class(clang, tu, source, entry, allocation_replacements)
+                                lowerer.source_context = {
+                                    "profile_id": profile["id"], "context": context,
+                                    "translation_unit": evidence["file"], "working_directory": directory,
+                                    "arguments": list(arguments), "dependencies": copy.deepcopy(evidence["dependencies"])}
+                                parameters, result_type, body = lowerer.lower(cursor)
+                                observation = {"parameters": parameters, "result_type": result_type, "body": body,
+                                               "extraction_status": "extracted", "unsupported": []}
+                            except Unsupported as error:
+                                observation = {"parameters": [], "result_type": None, "body": None,
+                                               "extraction_status": "unsupported", "unsupported": [{"reason": error.reason, "source": error.source}]}
+                            observations.setdefault(identity, []).append((context, observation))
+            for identity, entry in entries.items():
+                items = observations.get(identity, [])
+                if not items:
+                    selected = {"parameters": [], "result_type": None, "body": None,
+                                "extraction_status": "incomplete" if entry["classification"] == "declaration-only" else "unsupported",
+                                "unsupported": [{"reason": "no extracted definition (declaration/defaulted/deleted/lambda)", "source": entry["declarations"][0]["extent"]}]}
+                else:
+                    selected = items[0][1]
+                    if any(observation != selected for _, observation in items[1:]):
+                        selected = {"parameters": [], "result_type": None, "body": None, "extraction_status": "unsupported",
+                                    "unsupported": [{"reason": "definition semantics differ across compilation contexts", "source": entry["declarations"][0]["extent"]}]}
+                function = {"id": identity, "usr": entry["usr"], "qualified_name": entry["qualified_name"],
+                            "canonical_signature": entry["canonical_signature"], "owner": entry["owner"],
+                            "source_fingerprint": entry["source_fingerprint"], "dependency_fingerprint": entry["dependency_fingerprint"],
+                            "source_references": entry["references"], "observing_contexts": sorted(context for context, _ in items),
+                            "observable_outcomes": ["normal", "terminate", "undefined", "incomplete"]
+                                + ([] if entry["qualifiers"]["exception_specification"] in {1, 4, 9} else ["exception"])
+                                + (["erroneous"] if profile["id"].startswith("c++26-") else []),
+                            "noexcept": entry["qualifiers"]["exception_specification"] in {1, 4, 9},
+                            **copy.deepcopy(selected)}
+                function["obligations"] = [{"kind": "source-correspondence", "status": "unproved", "source": declaration["extent"]}
+                                           for declaration in entry["declarations"] if declaration["is_definition"]]
+                function["obligations"] += [{"kind": "defined-behavior", "status": "unproved", "node": node["id"],
+                                              "requires": node["requires"], "source": node["source"]}
+                                             for node in walk_nodes(function["body"]) if node.get("requires")]
+                function["assumptions"] = []
+                if any(node["op"] in {"allocate", "deallocate"} for node in walk_nodes(function["body"])):
+                    assumption = "standard-scalar-allocation-v1"
+                    function["assumptions"].append(assumption)
+                    if assumption not in report["external_assumptions"]:
+                        report["external_assumptions"].append(assumption)
+                result["functions"].append(function)
+            _link(result["functions"])
+            for function in result["functions"]:
+                function["ir_fingerprint"] = digest({"semantics": semantics, "profile": profile["id"],
+                                                     "implementation": report["implementation"]["fingerprint"],
+                                                     "toolchain": report["toolchain"], "input_fingerprint": profile["input_fingerprint"],
+                                                     "source_revision": report["source_revision"], "function": function})
+        except Unsupported as error:
+            result.update(status="unsupported", reason=str(error), functions=[])
+        except (IRError, OSError, RuntimeError) as error:
+            result.update(status="tool-error", reason=str(error), functions=[])
+    if validator(report) is not report:
+        raise IRError("extension validator must return the validated report")
+    return report

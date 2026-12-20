@@ -1,0 +1,320 @@
+"""Actual Clang input, generated semantics and real proof-tool regressions.
+
+Proof checks are skipped when their executable is absent. Such a partial run is
+never acceptance evidence for #9; final acceptance requires the pinned image.
+"""
+
+import copy
+from dataclasses import replace
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from cpp_contracts.contracts import lint, scaffold
+from cpp_contracts.contracts.sidecars import stub
+from cpp_contracts.inventory import inventory
+from cpp_contracts.ir import extract_ir
+from cpp_contracts.ir.execute import execute
+from cpp_contracts.verification.check import ProofTools, provenance, source_inputs
+from cpp_contracts.verification import assess_source_contracts, GeneratedProject, ScalarStrategy, VerificationError
+from cpp_contracts.verification.strategy import validate_manifest, verification_input_fingerprint
+from cpp_contracts.verification.generate import generate, generate_counterexample, Unsupported
+
+
+ENVIRONMENT = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", Path(__file__).parents[1] / "environment"))
+RATTLE = Path(os.environ.get("RATTLE_SOURCE", "/opt/rattle/rattle"))
+ANTT = Path(os.environ.get("ANTT", "/usr/local/bin/antt"))
+ANTT_CORE = Path(os.environ.get("ANTT_CORE", "/usr/local/bin/antt-core"))
+BAZEL = Path(os.environ.get("BAZEL", "/usr/local/bin/bazel"))
+CONDITIONS = {
+    "identity": ("true", "result == old(x)"),
+    "larger": ("true", "result >= x && result >= y"),
+    "increment": ("x < 4294967295", "result == x + 1"),
+    "wrap": ("true", "result == machine(x + 1)"),
+    "product": ("x <= 100 && y <= 100", "result == x * y"),
+    "conditional": ("true", "result == (x != 0 ? x : y)"),
+    "narrow": ("true", "result < 4294967296"),
+    "broken": ("x < 4294967294", "result == x + 1"),
+}
+
+
+class SourceOnlyScalarStrategy(ScalarStrategy):
+    """Exercise honest component-only generation without an executable emitter."""
+
+    @staticmethod
+    def generate(*arguments):
+        raise Unsupported("independent executable emitter is not available")
+
+    @staticmethod
+    def generate_source_contracts(ir, profile_id, function_id, contract, contracts, directory, rattle_root, antt_root):
+        manifest = ScalarStrategy.generate(ir, profile_id, function_id, contract, contracts,
+                                           directory, rattle_root, antt_root)
+        retained = tuple(name for name in manifest.files if name.startswith(("antt/", "specification/")))
+        for name in set(manifest.files) - set(retained):
+            (Path(directory) / name).unlink()
+        return replace(manifest, files=retained)
+
+
+class VerificationTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        artifacts = os.environ.get("CPP_CONTRACTS_TEST_ARTIFACTS")
+        cls.keep_artifacts = bool(artifacts)
+        if artifacts:
+            Path(artifacts).mkdir(parents=True, exist_ok=True)
+        cls.temporary = tempfile.TemporaryDirectory(prefix="verification-", dir=artifacts, delete=not cls.keep_artifacts)
+        cls.root = Path(cls.temporary.name) / "source"
+        shutil.copytree(Path(__file__).parent / "fixtures/verification", cls.root)
+        cls.database = cls.root / "compile_commands.json"
+        cls.database.write_text(json.dumps([{"directory": str(cls.root), "file": "src/cases.cc",
+                                            "arguments": ["clang++", "-c", "src/cases.cc"]}]))
+        subprocess.run(["git", "init", "-q", str(cls.root)], check=True)
+        subprocess.run(["git", "-C", str(cls.root), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(cls.root), "-c", "commit.gpgsign=false", "-c", "user.name=Verification fixture",
+                        "-c", "user.email=verification@example.invalid", "commit", "-qm", "Record actual C++ proof fixtures"], check=True)
+        cls.inputs = (cls.root, cls.database, ENVIRONMENT / "profiles.json", ENVIRONMENT / "toolchain.lock.json")
+        cls.options = {"selected_profiles": ["c++23-dev"], "include_prefixes": ["src"]}
+        cls.inventory = inventory(*cls.inputs, **cls.options)
+        if cls.inventory["profiles"][0]["status"] != "inventoried":
+            raise AssertionError(cls.inventory)
+        scaffold(cls.inventory)
+        for entry in cls.inventory["profiles"][0]["functions"]:
+            name = entry["qualified_name"].split("::")[-1]
+            pre, post = CONDITIONS.get(name, ("true", "true"))
+            path = cls.root / (entry["owner"]["file"] + ".contracts.hpp")
+            declaration = stub(entry)[0]
+            path.write_text(path.read_text().replace("//@ status pending\n" + declaration,
+                "//@ status ready\n//@ requires " + pre + "\n//@ ensures " + post +
+                "\n//@ throws false\n//@ modifies nothing\n" + declaration))
+        cls.contracts = lint(cls.inventory)
+        if cls.contracts["status"] != "passed":
+            raise AssertionError(cls.contracts["diagnostics"])
+        cls.ir = extract_ir(*cls.inputs, **cls.options)
+        cls.profile = cls.ir["profiles"][0]
+        cls.functions = {f["qualified_name"].split("::")[-1]: f for f in cls.profile["functions"]}
+        cls.joined = {entry["target_id"]: entry for entry in cls.contracts["contracts"]}
+        cls.native = Path(cls.temporary.name) / "native"
+        subprocess.run(["clang++", "-std=c++23", "-O1", cls.root / "src/cases.cc", cls.root / "driver.cc", "-o", cls.native], check=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        if not cls.keep_artifacts:
+            cls.temporary.cleanup()
+
+    def project(self, name):
+        root = Path(tempfile.mkdtemp(dir=self.temporary.name))
+        project = root / "project"
+        function = self.functions[name]
+        ScalarStrategy.generate(self.ir, self.profile["id"], function["id"], self.joined[function["id"]],
+                                self.contracts, project, RATTLE, RATTLE.parent / "antt")
+        return project
+
+    def test_strategy_manifest_cannot_supply_a_verdict_or_change_the_semantics(self):
+        function = self.functions["identity"]
+        contract = self.joined[function["id"]]
+        project = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "project"
+        manifest = ScalarStrategy.generate(self.ir, self.profile["id"], function["id"], contract,
+                                           self.contracts, project, RATTLE, RATTLE.parent / "antt")
+        expected = verification_input_fingerprint(self.ir, self.profile["id"], function["id"], contract, self.contracts)
+        validate_manifest(manifest, semantics=self.ir["semantics"], input_fingerprint=expected, project=project)
+        for invalid in ({"outcome": "proved"}, replace(manifest, semantics="other.v1"),
+                        replace(manifest, input_fingerprint="stale"), replace(manifest, source_contracts=("std.Nat.add_comm",)),
+                        replace(manifest, files=("../unrelated.antt",))):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                validate_manifest(invalid, semantics=self.ir["semantics"], input_fingerprint=expected, project=project)
+        build = project / "BUILD.bazel"
+        build.write_text(build.read_text().replace('name = "checked",', 'name = "checked", proved = False,'))
+        with self.assertRaises(ValueError):
+            validate_manifest(manifest, semantics=self.ir["semantics"], input_fingerprint=expected, project=project)
+
+    def antt(self, project, *, counterexample=False):
+        tools = ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL)
+        if counterexample:
+            return tools.check_counterexample(project)
+        cache = project / "proof-cache"
+        cache.mkdir()
+        process = subprocess.run([ANTT, "check", "src"], cwd=project / "antt", capture_output=True, text=True,
+                                 env={**os.environ, "ANTT_CACHE_DIR": str(cache)}, timeout=120)
+        return process, cache
+
+    def test_generate_exact_ir_and_universal_correspondence_clause(self):
+        for name in CONDITIONS:
+            with self.subTest(name=name):
+                project = self.project(name)
+                program = (project / "src/main.rt").read_text()
+                self.assertIn("ensures { result ≡ specs.source", program)
+                self.assertNotIn("requires", program)
+                self.assertNotIn("unproved", (project / "BUILD.bazel").read_text())
+                self.assertIn("run program", (project / "specs/Lib.antt").read_text())
+                self.assertEqual((project / "specs/Scalar.antt").read_bytes(),
+                                 (project / "specification/src/Scalar.antt").read_bytes())
+
+    def test_incomplete_and_unsupported_dependencies_never_become_axioms(self):
+        for name in ("caller", "incomplete", "missing", "loop"):
+            function = self.functions[name]
+            with self.subTest(name=name), self.assertRaises(Unsupported):
+                generate(function, self.joined[function["id"]], Path(self.temporary.name) / name, RATTLE, RATTLE.parent / "antt")
+
+    def test_signed_or_mathematical_subtraction_are_explicitly_unsupported(self):
+        function = copy.deepcopy(self.functions["identity"])
+        function["result_type"]["signed"] = True
+        with self.assertRaises(Unsupported):
+            generate(function, self.joined[function["id"]], Path(self.temporary.name) / "signed", RATTLE, RATTLE.parent / "antt")
+        from cpp_contracts.contracts import parse_expression
+        contract = copy.deepcopy(self.joined[self.functions["identity"]["id"]])
+        contract["predicates"]["ensures"] = [parse_expression("result == x - 1", {"x": self.functions["identity"]["result_type"], "result": self.functions["identity"]["result_type"]}, {})]
+        with self.assertRaises(Unsupported):
+            generate(self.functions["identity"], contract, Path(self.temporary.name) / "subtraction", RATTLE, RATTLE.parent / "antt")
+
+    def test_native_differential_traces_are_from_original_compiled_bodies(self):
+        samples = {"identity": [[0], [4294967295]], "larger": [[0, 1], [9, 2], [5, 5]],
+                   "increment": [[0], [4294967294]], "wrap": [[4294967295]], "product": [[7, 9]],
+                   "conditional": [[0, 7], [4, 9]], "narrow": [[4294967297]], "broken": [[0]]}
+        for name, inputs in samples.items():
+            for values in inputs:
+                with self.subTest(name=name, inputs=values):
+                    result = execute(self.ir, self.profile["id"], self.functions[name]["id"], values)
+                    self.assertEqual(result["outcome"]["kind"], "normal")
+                    actual = subprocess.run([self.native, name, *map(str, values + [0] * (2 - len(values)))],
+                                            check=True, text=True, capture_output=True)
+                    self.assertEqual(int(actual.stdout), result["outcome"]["value"])
+
+    def test_binding_changes_for_contract_model_profile_tool_and_implementation(self):
+        function = self.functions["identity"]
+        contract = self.joined[function["id"]]
+        def binding(ir=self.ir, profile=self.profile, function=function, contract=contract, contracts=self.contracts, tools=None):
+            return provenance(ir, profile, function, contract, contracts, tools or {"checker_binary_sha256": "a"})["fingerprint"]
+        original = binding()
+        for key in ("source_fingerprint", "dependency_fingerprint", "ir_fingerprint"):
+            self.assertNotEqual(original, binding(function={**function, key: "changed"}))
+        self.assertNotEqual(original, binding(contract={**contract, "contract_fingerprint": "changed"}))
+        self.assertNotEqual(original, binding(contract={**contract, "models": {"unproved": {}}}))
+        self.assertNotEqual(original, binding(profile={**self.profile, "input_fingerprint": "changed"}))
+        self.assertNotEqual(original, binding(tools={"checker_binary_sha256": "b"}))
+        self.assertNotEqual(original, binding(ir={**self.ir, "implementation": {"fingerprint": "changed"}}))
+        class ConditionalScalarStrategy(ScalarStrategy):
+            external_assumptions = ("explicit-strategy-boundary-v1",)
+        conditional = provenance(self.ir, self.profile, function, contract, self.contracts, {},
+                                 strategy=ConditionalScalarStrategy())
+        self.assertIn("explicit-strategy-boundary-v1", conditional["external_assumptions"])
+
+    def test_stale_source_and_contract_join_is_rejected(self):
+        root = Path(self.temporary.name) / "changed-source"
+        shutil.copytree(self.root, root)
+        database = root / "compile_commands.json"
+        database.write_text(json.dumps([{"directory": str(root), "file": "src/cases.cc", "arguments": ["clang++", "-c", "src/cases.cc"]}]))
+        path = root / "src/cases.cc"
+        path.write_text(path.read_text().replace("return x + 1u;", "return x + 3u;"))
+        from cpp_contracts.verification import VerificationError
+        with self.assertRaises(VerificationError):
+            source_inputs(root, database, *self.inputs[2:], **self.options)
+
+    @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file(), "requires real pinned AnTT tools")
+    def test_actual_high_level_component_assessment_never_certifies_missing_mir(self):
+        output = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "assessment"
+        tools = ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL)
+        report = assess_source_contracts(*self.inputs, output, tools, **self.options,
+                                        counterexamples={self.functions["broken"]["id"]: [0]})
+        self.assertEqual(report["kind"], "source-contract-assessment")
+        self.assertEqual(report["status"], "unproved")
+        functions = {f["qualified_name"].split("::")[-1]: f for f in report["profiles"][0]["functions"]}
+        for name in CONDITIONS.keys() - {"broken"}:
+            item = functions[name]
+            self.assertEqual(item["outcome"], "unproved", item)
+            self.assertEqual(item["checks"]["source_contract"]["status"], "checked", item)
+            self.assertEqual(item["checks"]["source_contract_kernel"]["status"], "checked", item)
+            self.assertEqual(item["checks"]["ir_to_rattle_mir"]["status"], "unproved", item)
+        self.assertEqual(functions["broken"]["outcome"], "unproved")
+        self.assertNotIn("counterevidence", functions["broken"])
+        self.assertFalse(any(f["outcome"] in {"proved", "violated"} for f in functions.values()))
+        self.assertTrue((output / "report.json").is_file())
+        self.assertEqual(report["profiles"][1]["status"], "unexamined")
+        self.assertEqual(report["strategy"]["semantics"], self.ir["semantics"])
+        with self.assertRaises(VerificationError):
+            assess_source_contracts(*self.inputs, output, tools, **self.options)
+
+    @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file(), "requires real pinned AnTT tools")
+    def test_actual_source_only_strategy_needs_no_placeholder_rattle_program(self):
+        output = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "source-only"
+        strategy = SourceOnlyScalarStrategy()
+        report = assess_source_contracts(*self.inputs, output, ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL),
+                                        strategy=strategy, **self.options)
+        self.assertEqual(report["status"], "unproved")
+        identity = next(f for f in report["profiles"][0]["functions"] if f["qualified_name"] == "checked::identity")
+        project = output / identity["binding"]["fingerprint"]
+        self.assertEqual(identity["outcome"], "unproved")
+        self.assertEqual(identity["checks"]["source_contract_kernel"]["status"], "checked", identity)
+        self.assertFalse((project / "src/main.rt").exists())
+        self.assertFalse((project / "BUILD.bazel").exists())
+        self.assertFalse((project / "rattle.log").exists())
+        with self.assertRaises(Unsupported):
+            strategy.generate()
+        with self.assertRaises(ValueError):
+            validate_manifest(GeneratedProject(**identity["manifest"]), semantics=self.ir["semantics"],
+                              input_fingerprint=identity["manifest"]["input_fingerprint"], project=project)
+
+    @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file(), "requires real pinned AnTT tools")
+    def test_actual_antt_contracts_and_both_kernels(self):
+        for name in ("identity", "larger", "increment", "wrap", "product", "conditional", "narrow"):
+            with self.subTest(name=name):
+                project = self.project(name)
+                checked, cache = self.antt(project)
+                self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
+                core = subprocess.run([ANTT_CORE, "--kernel", "both", "--allow-native-ext", "nat", "--show", "obligations.source_contract", cache],
+                                      capture_output=True, text=True, timeout=120)
+                self.assertEqual(core.returncode, 0, core.stdout + core.stderr)
+                self.assertIn("obligations.source_contract", core.stdout)
+
+    @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file(), "requires real pinned AnTT tools")
+    def test_incorrect_contract_rejected_and_counterevidence_checked(self):
+        project = self.project("broken")
+        checked, _ = self.antt(project)
+        self.assertEqual(checked.returncode, 1, checked.stdout + checked.stderr)
+        function = self.functions["broken"]
+        # A genuinely checked proof of a different implementation cannot
+        # certify this actual C++ body, even when attached as a nearby proof.
+        unrelated = self.project("increment")
+        accepted, _ = self.antt(unrelated)
+        self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+        from cpp_contracts.verification.check import file_hash
+        proof_file = unrelated / "antt/src/Lib.antt"
+        contract = copy.deepcopy(self.joined[function["id"]])
+        contract["proof"] = {"file": "handwritten.antt", "sha256": file_hash(proof_file), "status": "unproved"}
+        counterpart = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "counterpart"
+        generate(function, contract, counterpart, RATTLE, RATTLE.parent / "antt")
+        (counterpart / "handwritten.antt").write_text(proof_file.read_text())
+        refused, _ = self.antt(counterpart)
+        self.assertEqual(refused.returncode, 1, refused.stdout + refused.stderr)
+        evidence = generate_counterexample(function, self.joined[function["id"]], project, [0], RATTLE.parent / "antt")
+        result = self.antt(evidence, counterexample=True)
+        self.assertEqual(result["status"], "checked", result)
+        with self.assertRaises(ValueError):
+            generate_counterexample(function, self.joined[function["id"]], project, [2 ** 32], RATTLE.parent / "antt")
+
+    @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file() and (RATTLE / "build/rattle").is_file() and BAZEL.is_file(), "requires fully bootstrapped pinned Rattle")
+    def test_actual_rattle_correspondence_and_program_encoding_mutations(self):
+        tools = ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, timeout=3600)
+        for name in ("identity", "larger", "increment", "wrap", "product", "conditional", "narrow"):
+            with self.subTest(correct_fixture=name):
+                checked = tools.check(self.project(name))
+                self.assertEqual(checked["outcome"], "proved", checked)
+        for mutation in ("program", "encoding"):
+            with self.subTest(mutation=mutation):
+                project = self.project("identity")
+                if mutation == "program":
+                    path = project / "src/main.rt"
+                    path.write_text(path.read_text().replace("return p0;", "return 0u32;"))
+                if mutation == "encoding":
+                    for path in (project / "specs/Lib.antt", project / "specification/src/Lib.antt"):
+                        path.write_text(path.read_text().replace("(parameter 0)", "(literal 0)"))
+                checked = tools.check(project)
+                self.assertEqual(checked["outcome"], "proved" if mutation is None else "unproved", checked)
+                self.assertEqual(checked["checks"]["ir_to_rattle_mir"]["status"], "checked" if mutation is None else "unproved")
+
+
+if __name__ == "__main__":
+    unittest.main()
