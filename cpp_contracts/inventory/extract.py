@@ -121,10 +121,6 @@ def _constraint_key(clang, cursor, source):
     cache_key = (cursor.kind, cursor.xdata, *cursor.data)
     if cache_key in source.constraint_cache:
         return source.constraint_cache[cache_key]
-    def key(declaration):
-        canonical = clang.getCanonicalCursor(declaration)
-        return (canonical.kind, canonical.xdata, *canonical.data)
-
     children = clang.children(cursor)
     initializer_boundary = None
     if clang.kind(cursor) in {"CXXConstructor", "FunctionTemplate"}:
@@ -132,11 +128,16 @@ def _constraint_key(clang, cursor, source):
         # associated constraint. Token annotations distinguish this colon from
         # a conditional-expression colon nested inside a constraint. CINDEX
         # exposes a constructor template and its initializer colon as
-        # FunctionTemplate, without an intervening CXXConstructor cursor.
+        # FunctionTemplate, without an intervening CXXConstructor cursor. An
+        # instantiated constructor's colon can belong to its source template,
+        # so preserve native owner-kind recognition across instantiations.
         colon = next((token for token in clang.tokens(cursor, annotate=True)
-                      if token["spelling"] == ":" and key(token["cursor"]) == key(cursor)), None)
+                      if token["spelling"] == ":" and clang.kind(token["cursor"]) == clang.kind(cursor)), None)
         if colon is not None:
             initializer_boundary = source.location(colon["location"])
+    def key(declaration):
+        canonical = clang.getCanonicalCursor(declaration)
+        return (canonical.kind, canonical.xdata, *canonical.data)
 
     bindings = {}
     binding_names = {}
@@ -260,11 +261,24 @@ def _constraint_key(clang, cursor, source):
     # semantic tree is used for direct and macro-generated declarations; source
     # token ranges alone can retain unsubstituted macro parameters or bodies.
     constraint_nodes = []
+    in_initializer = False
+    initializer_finished = False
     for child in children:
-        if not clang.isExpression(child.kind):
-            continue
+        if clang.kind(child) in {"CompoundStmt", "CXXTryStmt"}:
+            in_initializer = False
+            initializer_finished = True
         location = source.location(clang.location(clang.getCursorLocation(child), spelling=True))
-        if initializer_boundary is not None and location["file"] == initializer_boundary["file"] and location["offset"] >= initializer_boundary["offset"]:
+        if not initializer_finished and initializer_boundary is not None and location["file"] == initializer_boundary["file"] and location["offset"] >= initializer_boundary["offset"]:
+            # After an anchored initializer child, instantiated members can
+            # include synthetic expressions with no source location at all.
+            # Preserve source-located expressions before the colon regardless
+            # of visitation order; unknown expressions outside this proven
+            # initializer sequence still fail closed in expression().
+            in_initializer = True
+            continue
+        if location["file"] is None and in_initializer:
+            continue
+        if not clang.isExpression(child.kind):
             continue
         constraint_nodes.append(child)
     result = [{"kind": "expression", "ast": expression(child)} for child in constraint_nodes]
