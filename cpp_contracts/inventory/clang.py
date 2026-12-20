@@ -31,6 +31,10 @@ class Range(C.Structure):
     _fields_ = [("ptr_data", C.c_void_p * 2), ("begin", C.c_uint), ("end", C.c_uint)]
 
 
+class SourceRangeList(C.Structure):
+    _fields_ = [("count", C.c_uint), ("ranges", C.POINTER(Range))]
+
+
 class Token(C.Structure):
     _fields_ = [("int_data", C.c_uint * 4), ("ptr_data", C.c_void_p)]
 
@@ -52,6 +56,7 @@ class Clang:
         self.library = library
         self.lib = C.CDLL(library)
         self._unit_epochs = {}
+        self._translation_units = {}
         self._bind("getCString", C.c_char_p, String)
         self._bind("disposeString", None, String)
         self._bind("getClangVersion", String)
@@ -61,6 +66,8 @@ class Clang:
                    C.POINTER(C.c_char_p), C.c_int, C.c_void_p, C.c_uint, C.c_uint,
                    C.POINTER(C.c_void_p))
         self._bind("disposeTranslationUnit", None, C.c_void_p)
+        self._bind("getAllSkippedRanges", C.POINTER(SourceRangeList), C.c_void_p)
+        self._bind("disposeSourceRangeList", None, C.POINTER(SourceRangeList))
         self._bind("getTranslationUnitCursor", Cursor, C.c_void_p)
         self._bind("visitChildren", C.c_uint, Cursor, Visitor, C.c_void_p)
         self._bind("getCursorKindSpelling", String, C.c_uint)
@@ -170,6 +177,17 @@ class Clang:
     def parse(self, path, arguments):
         return TranslationUnit(self, path, arguments)
 
+    def skipped_ranges(self, tu):
+        ranges = self.getAllSkippedRanges(tu.handle)
+        if not ranges:
+            raise RuntimeError("Clang did not expose preprocessing branch evidence")
+        try:
+            return [{"begin": self.location(self.getRangeStart(ranges.contents.ranges[index])),
+                     "end": self.location(self.getRangeEnd(ranges.contents.ranges[index]))}
+                    for index in range(ranges.contents.count)]
+        finally:
+            self.disposeSourceRangeList(ranges)
+
     def tokens(self, cursor, extent=None, annotate=False):
         tu = self.Cursor_getTranslationUnit(cursor)
         tokens, count = C.POINTER(Token)(), C.c_uint()
@@ -212,8 +230,9 @@ class Clang:
 class TranslationUnit:
     def __init__(self, clang, path, arguments):
         self.clang, self.index, self.handle = clang, None, C.c_void_p()
+        self.source_path, self.source_arguments = str(path), tuple(arguments)
         encoded_path = os.fsencode(path)
-        encoded_arguments = [os.fsencode(arg) for arg in arguments]
+        encoded_arguments = [os.fsencode(arg) for arg in self.source_arguments]
         if b"\0" in encoded_path or any(b"\0" in arg for arg in encoded_arguments):
             raise ValueError("libclang paths and arguments must not contain NUL bytes")
         args = (C.c_char_p * len(arguments))(*encoded_arguments)
@@ -226,6 +245,7 @@ class TranslationUnit:
             if error or not self.handle:
                 raise RuntimeError(f"libclang parse failed ({error}): {path}")
             clang._unit_epochs[self.handle.value] = object()
+            clang._translation_units[self.handle.value] = self
         except BaseException:
             self.close()
             raise
@@ -233,6 +253,7 @@ class TranslationUnit:
     def close(self):
         if self.handle:
             self.clang._unit_epochs.pop(self.handle.value, None)
+            self.clang._translation_units.pop(self.handle.value, None)
             self.clang.disposeTranslationUnit(self.handle)
             self.handle = C.c_void_p()
         if self.index:
