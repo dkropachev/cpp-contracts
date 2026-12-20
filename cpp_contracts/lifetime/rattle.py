@@ -1,0 +1,376 @@
+"""Independent original-IR traversal to executable finite-store Rattle.
+
+This module never reads the serialized Code tree. Store allocation receipts are
+compared after generation; they are not an interpreter or executable template.
+"""
+from dataclasses import dataclass
+import re
+from .algebra import Unsupported
+
+@dataclass
+class Storage:
+    address: int
+    type: dict
+    fields: dict | None = None
+
+class Emit:
+    def __init__(self, ir, profile_id, function_id, contracts):
+        profile=next(p for p in ir['profiles'] if p['id']==profile_id)
+        self.functions={f['id']:f for f in profile['functions']}
+        self.root=self.functions[function_id]
+        self.types={t['type_id']:t for t in contracts.get('types',[]) if t['profile_id']==profile_id}
+        self.address=8; self.serial=0; self.lines=[]; self.environment={}; self.scopes=[]
+        self.records=[]; self.allocations=[]; self.origins=[]; self.inputs=[]
+        self.stack=[];self.sites=[]
+        for p in self.root['parameters']:
+            self.scalar(p['type']);self.inputs.append({'kind':'source-parameter','parameter':p['id'],'name':p['name'],'type':p['type']})
+        self.function(function_id,[f'(p{i} as u64)' if p['type']['kind']!='bool' else f'(if p{i} {{1u64}} else {{0u64}})' for i,p in enumerate(self.root['parameters'])],None)
+
+    @staticmethod
+    def scalar(t):
+        if t['kind']=='bool' or (t['kind']=='integer' and not t['signed'] and t['bits']in{32,64}):return
+        raise Unsupported('Rattle lifetime boundary needs unsigned32/64 or bool')
+
+    def fresh(self,t,node,fields=False):
+        s=Storage(self.address,t,{} if fields else None);self.address+=4
+        self.origins.append({'address':s.address,'type':t,'node':node['id'] if node else None,
+            'source':node['source'] if node else None,'call_context':{'functions':list(self.stack),'sites':list(self.sites)}})
+        return s
+
+    def temporary(self,node):return self.fresh({'kind':'integer','bits':64,'signed':False,'cpp':'unsigned long'},node).address
+    def name(self):self.serial+=1;return 'saved'+str(self.serial)
+    def line(self,s):self.lines.append(s)
+    def capture(self,action):
+        previous=self.lines;self.lines=[]
+        try:action();return '\n'.join(self.lines)
+        finally:self.lines=previous
+    def guarded(self,text):
+        if text:self.line('if m0 == 0u64 {\n'+text+'\n}')
+    def write(self,address,value):
+        if type(address)is int:self.guarded(f'm{address} = {value};')
+        else:self.guarded('__WRITE('+address+'|'+value+')__')
+    def read(self,address):
+        return 'm'+str(address) if type(address)is int else '__READ('+address+')__'
+    def require(self,condition,status=4):self.guarded(f'if !({condition}) {{m0 = {status}u64;}}')
+    def branch(self,condition,yes,no=lambda:None):
+        first=self.capture(yes);second=self.capture(no)
+        self.guarded(f'if {condition} {{\n{first}\n}} else {{\n{second}\n}}')
+    def reserve(self,s,*,alive=0,initialized=0,value='0u64'):
+        for i,v in enumerate([value,f'{alive}u64',f'{initialized}u64','1u64']):self.write(s.address+i,v)
+    def end(self,s):self.write(s.address+1,'0u64');self.write(s.address+3,'0u64')
+    def finish(self,status,value='0u64',tag='0u64'):
+        self.guarded(f'let value = {value}; let tag = {tag}; m0 = {status}u64; m1 = value; m3 = tag;')
+    def cleanup(self,text):
+        saved=self.name()
+        self.line('if m0 <= 2u64 {\n'+f'let {saved} = (m0,m1,m2,m3); m0 = 0u64;\n'+text+'\n'+
+            f'if m0 == 0u64 {{m0={saved}.0;m1={saved}.1;m2={saved}.2;m3={saved}.3;}} else if {saved}.0 == 2u64 && m0 == 2u64 {{m0=3u64;}}\n'+'}')
+    def checked(self):self.guarded('__CHECKPOINT__')
+    def access(self,address,initialized=True):
+        def at(i):return self.read(address+i if type(address)is int else f'({address}).wrapping_add({i}u64)')
+        self.require(f'{at(1)} != 0u64 && {at(3)} != 0u64'+(f' && {at(2)} != 0u64'if initialized else''))
+    def pointer_value(self,value):
+        storage=self.read(f'({value}).wrapping_add(3u64)')
+        self.require(f'{value} == 0u64 || {storage} != 0u64',6)
+    def record(self,n):
+        if n['op']!='record-reference':raise Unsupported('Rattle receiver needs a static source record')
+        r=self.environment[n['variable']]
+        if r.fields is None:raise Unsupported('Rattle receiver lacks record storage')
+        self.require(f'(m{r.address} == 1u64 || m{r.address} == 2u64 || m{r.address} == 3u64) && m{r.address+3} != 0u64')
+        return r
+    def place(self,n):
+        if n['op']=='variable':return self.environment[n['variable']].address
+        if n['op']=='field':return self.record(n['receiver']).fields[n['name']].address
+        if n['op']=='deref':
+            p=self.expression(n['pointer']);self.require(f'{p} != 0u64 && {self.read(f"({p}).wrapping_add(3u64)")} != 0u64');return p
+        raise Unsupported('Rattle place rule missing: '+n['op'])
+    def choice(self,kind,n):
+        i=len(self.inputs);self.inputs.append({'kind':kind,'node':n['id'],'source':n['source'],'type':{'kind':'bool'},'call_context':{'functions':list(self.stack),'sites':list(self.sites)}});return f'p{i}'
+    def tag(self,t):
+        import json
+        key=json.dumps(t,sort_keys=True)
+        if not hasattr(self,'tags'):self.tags={}
+        if key not in self.tags:self.tags[key]=len(self.tags)+1
+        return self.tags[key]
+    def expression(self,n):
+        op=n['op']
+        if op=='literal':
+            if n['value'] is not None and (not isinstance(n['value'],int) or n['value']<0):raise Unsupported('Rattle negative/nonintegral literal')
+            return str(int(n['value'] or 0))+'u64'
+        if op=='discard':
+            if n['place'] is not None:self.place(n['place'])
+            else:self.expression(n['expression'])
+            return '0u64'
+        if op=='load':a=self.place(n['place']);self.access(a);return self.read(a)
+        if op=='address':
+            a=self.place(n['place']);return str(a)+'u64'if type(a)is int else a
+        if op=='convert':
+            v=self.expression(n['value']);rule=n['rule']
+            if rule in {'nonnull','nonzero'}:
+                if rule=='nonnull':self.pointer_value(v)
+                return f'(if {v} != 0u64 {{1u64}} else {{0u64}})'
+            if rule=='null-pointer':return '0u64'
+            if rule=='congruent-modulo-destination-width':
+                self.scalar(n['type']);bits=n['type']['bits'];return v if bits==64 else f'(({v}) & {2**bits-1}u64)'
+            raise Unsupported('Rattle conversion needs a checked rule')
+        if op=='binary':
+            if n['requires']:raise Unsupported('Rattle guarded arithmetic needs another rule')
+            left=self.expression(n['left']);operator=n['operator']
+            if operator in {'&&','||'}:
+                # Allocate in the same source evaluation order as the V reifier.
+                previous=self.lines;self.lines=[]
+                try:right=self.expression(n['right']);right_lines='\n'.join(self.lines)
+                finally:self.lines=previous
+                a=self.temporary(n)
+                condition=f'{left} != 0u64'if operator=='&&'else f'{left} == 0u64'
+                yes=right_lines+'\n'+self.capture(lambda:self.write(a,f'(if {right} != 0u64 {{1u64}} else {{0u64}})'))
+                no=self.capture(lambda:self.write(a,'0u64'if operator=='&&'else'1u64'))
+                self.guarded(f'if {condition} {{\n{yes}\n}} else {{\n{no}\n}}');return self.read(a)
+            right=self.expression(n['right'])
+            if operator==',':return right
+            for node,value in [(n['left'],left),(n['right'],right)]:
+                if node['type']['kind']in{'pointer','null'}:self.pointer_value(value)
+            if operator in {'+','-','*'}:
+                self.scalar(n['type']);value=f'({left}).'+{'+':'wrapping_add','-':'wrapping_sub','*':'wrapping_mul'}[operator]+f'({right})'
+                return value if n['type']['bits']==64 else f'(({value}) & {2**n["type"]["bits"]-1}u64)'
+            if operator in {'==','!=','<','<=','>','>='}:return f'(if {left} {operator} {right} {{1u64}} else {{0u64}})'
+            raise Unsupported('Rattle binary rule missing')
+        if op=='unary'and n['operator']=='!'and not n['requires']:
+            v=self.expression(n['operand']);return f'(if {v} == 0u64 {{1u64}} else {{0u64}})'
+        if op=='assign':
+            if n['operator']!='=':raise Unsupported('Rattle compound assignment needs promotions')
+            v=self.expression(n['value']);a=self.temporary(n);self.write(a,v);p=self.place(n['place']);self.access(p,False);self.write(p,self.read(a));self.write(p+2 if type(p)is int else f'({p}).wrapping_add(2u64)','1u64');return self.read(a)
+        if op=='conditional':
+            c=self.expression(n['condition']);previous=self.lines;self.lines=[]
+            try:t=self.expression(n['then']);tl='\n'.join(self.lines);self.lines=[];e=self.expression(n['else']);el='\n'.join(self.lines)
+            finally:self.lines=previous
+            a=self.temporary(n);yes=tl+'\n'+self.capture(lambda:self.write(a,t));no=el+'\n'+self.capture(lambda:self.write(a,e));self.guarded(f'if {c} != 0u64 {{\n{yes}\n}} else {{\n{no}\n}}');return self.read(a)
+        if op=='call':
+            args=[]
+            for argument in n['arguments']:
+                if argument['type']['kind']=='record':args.append(self.record(argument))
+                else:
+                    v=self.expression(argument);a=self.temporary(argument);self.write(a,v);args.append(self.read(a))
+            a=self.temporary(n);body=self.capture(lambda:self.function(n['target'],args,n))
+            self.guarded(body+f'\nif m0 == 1u64 {{m0=0u64;m{a}=m1;}} else if m0 == 0u64 {{m{a}=0u64;}}')
+            return self.read(a)
+        if op=='allocate':
+            if n['initializer']is None:raise Unsupported('uninitialized allocation has no Rattle rule')
+            self.scalar(n['allocated_type']);s=self.fresh(n['allocated_type'],n);self.allocations.append(s.address);a=self.temporary(n);failure=self.choice('allocation-failure',n)
+            previous=self.lines;self.lines=[]
+            try:v=self.expression(n['initializer']);self.write(s.address,v);self.write(s.address+1,'1u64');self.write(s.address+2,'1u64');self.write(a,str(s.address)+'u64');init='\n'.join(self.lines)
+            finally:self.lines=previous
+            def success():
+                self.reserve(s);self.guarded(init);self.cleanup(self.capture(lambda:self.branch(f'm{s.address+1} == 0u64',lambda:self.write(s.address+3,'0u64'))))
+            # Exception tag assignment follows source expression traversal order.
+            tag=self.tag({'kind':'external-exception','cpp':'std::bad_alloc'})
+            self.branch(f'{failure} != 0u64',lambda:self.finish(2,tag=str(tag)+'u64'),success);return self.read(a)
+        if op=='deallocate':
+            p=self.expression(n['pointer'])
+            def release():
+                self.guarded('__ALLOCATED('+p+')__');self.access(p,False);self.write(f'({p}).wrapping_add(1u64)','0u64');self.write(f'({p}).wrapping_add(3u64)','0u64')
+            self.branch(f'{p} != 0u64',release);return '0u64'
+        if op=='throw':
+            v=self.expression(n['value']);failure=self.choice('exception-storage-failure',n);tag=self.tag(n['exception_type'])
+            self.branch(f'{failure} != 0u64',lambda:self.finish(3),lambda:self.finish(2,v,str(tag)+'u64'));return '0u64'
+        if op=='destroy':
+            r=self.record(n['receiver']);previous=self.lines;self.lines=[]
+            try:self.expression(n['invocation']);invocation='\n'.join(self.lines)
+            finally:self.lines=previous
+            self.require(f'm{r.address} == 2u64');self.write(r.address,'3u64');self.guarded(invocation)
+            def end():
+                for field in reversed(list(r.fields.values())):self.write(field.address+1,'0u64')
+                self.write(r.address,'4u64')
+            self.cleanup(self.capture(end));return '0u64'
+        raise Unsupported('Rattle expression rule missing: '+op)
+
+    def statement(self,n):
+        if n is None:return
+        if isinstance(n,list):
+            for child in n:self.statement(child)
+            return
+        op=n['op']
+        if op=='scope':
+            previous=self.scopes;self.scopes=[]
+            for s in n['statements']:self.guarded(self.capture(lambda s=s:self.statement(s)))
+            destructors=self.scopes;self.scopes=previous
+            for destructor in reversed(destructors):self.cleanup(destructor)
+        elif op=='declare':
+            v=n['variable']
+            if v['type']['kind']!='pointer':self.scalar(v['type'])
+            s=self.fresh(v['type'],n);self.environment[v['id']]=s
+            previous=self.lines;self.lines=[]
+            try:
+                if n['initializer']is None:raise Unsupported('uninitialized Rattle local needs wider semantics')
+                value=self.expression(n['initializer']);pre='\n'.join(self.lines)
+            finally:self.lines=previous
+            self.scopes.append(self.capture(lambda:self.end(s)));self.reserve(s);self.guarded(pre);self.write(s.address,value);self.write(s.address+1,'1u64');self.write(s.address+2,'1u64')
+        elif op=='construct':
+            v=n['variable'];r=self.fresh(v['type'],n,True);self.records.append(r);self.environment[v['id']]=r
+            for f in v['type']['fields']:r.fields[f['name']]=self.fresh(f['type'],n)
+            invocation=self.capture(lambda:self.expression(n['invocation']));destructor=self.capture(lambda:self.expression(n['cleanup']))
+            def release():
+                for f in r.fields.values():self.write(f.address+3,'0u64')
+                self.write(r.address+3,'0u64')
+            releases=self.capture(release)
+            def cleanup():
+                def destroy():self.guarded(destructor);self.cleanup(releases)
+                self.branch(f'm{r.address} == 2u64',destroy)
+            self.scopes.append(self.capture(cleanup));self.reserve(r,value='1u64')
+            for f in r.fields.values():self.reserve(f)
+            self.guarded(invocation);self.write(r.address,'2u64');self.checked()
+            def failed():
+                for f in r.fields.values():self.end(f)
+                self.write(r.address+3,'0u64');self.write(r.address,'4u64')
+            self.cleanup(self.capture(lambda:self.branch(f'm{r.address} != 2u64',failed)))
+        elif op=='initialize-field':
+            if n['value']is None:raise Unsupported('uninitialized Rattle field needs wider semantics')
+            a=self.place(n['field']);value=self.expression(n['value']);self.write(a,value);self.write(a+1,'1u64');self.write(a+2,'1u64')
+        elif op=='evaluate':self.expression(n['expression'])
+        elif op=='return':
+            value=self.expression(n['value'])if n['value']is not None else'0u64';self.checked();self.finish(1,value)
+        elif op=='if':
+            value=self.expression(n['condition']);self.branch(f'{value} != 0u64',lambda:self.statement(n['then']),lambda:self.statement(n['else']))
+        elif op=='try':
+            self.statement(n['body']);clauses=[]
+            for clause in reversed(n['handlers']):
+                previous=dict(self.environment)
+                def handler():
+                    var=clause['variable']
+                    if var is not None:
+                        self.scalar(var['type']);s=self.fresh(var['type'],clause);self.environment[var['id']]=s;self.reserve(s,alive=1,initialized=1);self.write(s.address,'m1')
+                    self.statement(clause['body'])
+                    if var is not None:self.cleanup(self.capture(lambda:self.end(s)))
+                body=self.capture(handler);self.environment=previous
+                tag=None if clause['exception_type']is None else self.tag(clause['exception_type']);clauses.append((tag,body))
+            handler='m0=2u64;'
+            for tag,body in clauses:
+                handler=body if tag is None else f'if m3 == {tag}u64 {{\n{body}\n}} else {{\n{handler}\n}}'
+            self.line('if m0 == 2u64 {\nm0=0u64;\n'+handler+'\n}')
+        elif op!='nop':raise Unsupported('Rattle statement rule missing: '+op)
+
+    def function(self,identity,arguments,node):
+        f=self.functions[identity]
+        if f['closure_status']!='extracted' or identity in self.stack:raise Unsupported('Rattle callee closure incomplete/recursive')
+        if len(arguments)!=len(f['parameters']):raise Unsupported('Rattle callee arguments differ')
+        self.stack.append(identity);self.sites.append(node['id']if node else None)
+        previous,scopes=self.environment,self.scopes;self.environment={};self.scopes=[];parameters=[]
+        try:
+            for index,(p,v)in enumerate(zip(f['parameters'],arguments)):
+                if p['type']['kind']=='reference':
+                    if not isinstance(v,Storage):raise Unsupported('Rattle record argument lacks storage')
+                    self.environment[p['id']]=v
+                else:
+                    if p['type']['kind']!='pointer':self.scalar(p['type'])
+                    s=self.fresh(p['type'],node);self.origins[-1]['parameter']={'function_id':identity,'parameter_id':p['id'],'index':index,'source':p['source']};self.environment[p['id']]=s;self.reserve(s,alive=1,initialized=1,value=v);parameters.append(s)
+            self.statement(f['body'])
+            if f['result_type']['kind']!='void':self.require('false')
+            def exit():
+                self.checked()
+                for s in reversed(parameters):self.end(s)
+            self.cleanup(self.capture(exit))
+            if f['noexcept']:self.line('if m0 == 2u64 {m0=3u64;}')
+        finally:self.environment,self.scopes=previous,scopes;self.stack.pop();self.sites.pop()
+
+    def policy(self,n,r):
+        op=n['op']
+        if op=='literal'and isinstance(n['value'],(int,bool))and n['value']>=0:return str(int(n['value']))+'u64'
+        if op=='to-math':return self.policy(n['value'],r)
+        if op=='field'and n['base'].get('name')=='self'and n['base']['type']['id']==r.type['id']:
+            return self.read(r.fields[n['name']].address)
+        if op=='unary!':return f'(if {self.policy(n["value"],r)} == 0u64 {{1u64}} else {{0u64}})'
+        if 'left'in n and'right'in n:
+            l=self.policy(n['left'],r);v=self.policy(n['right'],r)
+            if op in {'==','!=','<','>','<=','>='}:condition=f'{l} {op} {v}'
+            elif op in {'&&','||'}:condition=f'({l} != 0u64) {op} ({v} != 0u64)'
+            else:raise Unsupported('Rattle type predicate needs arithmetic rule')
+            return f'(if {condition} {{1u64}} else {{0u64}})'
+        raise Unsupported('Rattle type predicate needs a source rule: '+op)
+
+    def checkpoint(self):
+        conditions=[];owners=[]
+        for r in self.records:
+            policy=self.types.get(r.type['id'])
+            if policy is None:continue
+            if policy['usr']!=r.type['usr']:raise Unsupported('Rattle type policy canonical mismatch')
+            active=f'm{r.address} == 2u64'
+            for n in policy['predicates']['invariant']:
+                conditions.append(f'!({active}) || ({self.policy(n,r)} != 0u64)')
+                def fields(n):
+                    if isinstance(n,dict):
+                        if n.get('op')=='field':yield n['name']
+                        for v in n.values():yield from fields(v)
+                    elif isinstance(n,list):
+                        for v in n:yield from fields(v)
+                for name in set(fields(n)):
+                    a=r.fields[name].address;conditions.append(f'!({active}) || (m{a+1} != 0u64 && m{a+2} != 0u64 && m{a+3} != 0u64)')
+            for n in policy['predicates']['ghost']:
+                if n['op']!='owns'or len(n['arguments'])!=1:raise Unsupported('Rattle ownership policy needs a scalar pointer field')
+                field=n['arguments'][0]
+                if field.get('op')!='field'or field['type']['kind']!='pointer'or field['base'].get('name')!='self'or field['base']['type']['id']!=r.type['id']:raise Unsupported('Rattle ownership field mismatch')
+                a=r.fields[field['name']].address;p=f'm{a}';valid=' || '.join(f'{p} == {v}u64'for v in self.allocations)or'false'
+                conditions.append(f'!({active}) || (m{a+1} != 0u64 && m{a+2} != 0u64 && m{a+3} != 0u64)')
+                conditions.append(f'!({active}) || ({p} == 0u64 || (({valid}) && {self.read(f"({p}).wrapping_add(1u64)")} != 0u64 && {self.read(f"({p}).wrapping_add(3u64)")} != 0u64))')
+                owners.append((active,p))
+        for i,(a,p)in enumerate(owners):
+            for b,q in owners[i+1:]:conditions.append(f'!(({a}) && ({b}) && {p} != 0u64 && {p} == {q})')
+        return 'if !('+(' && '.join(f'({c})'for c in conditions)or'true')+') {m0=5u64;}'
+
+    def render(self):
+        body='\n'.join(self.lines).replace('__CHECKPOINT__',self.checkpoint())
+        # Resolve dynamic access after the independently traversed source layout is complete.
+        def reads(text):
+            pattern=r'__READ\(((?:(?!__READ\().)*?)\)__'
+            while '__READ('in text:
+                changed=False
+                def replace(match):
+                    nonlocal changed
+                    changed=True;address=match[1];return '(if '+ ' else if '.join(f'{address} == {i}u64 {{m{i}}}'for i in range(self.address))+' else {0u64})'
+                text=re.sub(pattern,replace,text,flags=re.S)
+                if not changed:raise Unsupported('unresolved Rattle dynamic read')
+            return text
+        body=reads(body)
+        def write(match):
+            address,value=match[1],match[2];name=self.name()
+            return f'let {name} = {value};\n'+ ' else '.join(f'if {address} == {i}u64 {{m{i}={name};}}'for i in range(self.address))
+        body=re.sub(r'__WRITE\((.*?)\|(.*?)\)__',write,body,flags=re.S)
+        def allocated(match):
+            p=match[1];return 'if !('+(' || '.join(f'{p} == {a}u64'for a in self.allocations)or'false')+') {m0=4u64;}'
+        body=re.sub(r'__ALLOCATED\((.*?)\)__',allocated,body,flags=re.S)
+        args=[];spec=[]
+        for i,data in enumerate(self.inputs):
+            t=data['type'];type_='bool'if t['kind']=='bool'and data['kind']=='source-parameter'else'u'+str(t['bits'])if data['kind']=='source-parameter'else'u64'
+            args.append(f'p{i}: {type_}');spec.append(f'(specs.bit p{i})'if type_=='bool'else f'p{i}')
+        args.append('cell_index: u64');spec.append('cell_index')
+        result='(if '+' else if '.join(f'cell_index == {i}u64 {{m{i}}}'for i in range(self.address))+' else {0u64})'
+        return '#![targets("x86_64-linux")]\n\n#[total]\npub fn verified('+', '.join(args)+') -> u64\n ensures { result ≡ specs.source '+' '.join(spec)+' }\n{\n'+'\n'.join(f'let mut m{i} = 0u64;'for i in range(self.address))+'\n'+body+'\n'+result+'\n}\n\n#[total]\nfn main() {}\n'
+
+
+def generate(ir, profile_id, function_id, contract, contracts, directory, rattle_root, antt_root, *, outcome_cases=None):
+    """Independent executable traversal plus the exact existing V specification.
+
+    An emitted contract is an obligation. Only the shared actual proof pipeline
+    may determine whether its universal MIR relation was proved.
+    """
+    import json
+    from pathlib import Path
+    from .components import generate_component
+    from cpp_contracts.verification.backend import RATTLE_BUILD_FILE, rattle_module_file
+    paths, theorems = generate_component(ir, profile_id, function_id, contract, contracts,
+        directory, antt_root, outcome_cases=outcome_cases)
+    root = Path(directory)
+    encoding = json.loads((root/'specification/inputs/encoding.json').read_text())
+    emitter = Emit(ir, profile_id, function_id, contracts)
+    if emitter.origins != encoding['origins'] or emitter.inputs != encoding['inputs']:
+        raise Unsupported('independent executable/source allocation or input association differs')
+    files = {'src/main.rt':emitter.render(),
+        'proofs/Lib.antt':'pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic\n',
+        'BUILD.bazel':RATTLE_BUILD_FILE,'MODULE.bazel':rattle_module_file(rattle_root)}
+    for source in sorted((root/'specification/src').glob('*.antt')):
+        files['specs/'+source.name] = source.read_text().replace('cpp_contracts_checked.', 'Rattle.checked.specs.')
+    files['specs/Lib.antt'] = 'pub from Rattle.checked.specs.Lifetime use bit\n'+files['specs/Lib.antt']
+    files['specification/inputs/executable-layout.json'] = json.dumps({'inputs':emitter.inputs,
+        'origins':emitter.origins,'cells':emitter.address,'relation':'universal final store cell, including status, payload, exception tag, lifetime, initialization and storage',
+        'source':'original canonical IR closure; executable does not read encoding.program or encoding.encoded'},indent=2)
+    for name, content in files.items():
+        path=root/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_text(content)
+    return tuple(paths)+tuple(files), theorems

@@ -21,17 +21,19 @@ ENVIRONMENT=Path(os.environ.get('CPP_CONTRACTS_ENVIRONMENT',Path(__file__).paren
 ANTT=Path(os.environ.get('ANTT','/usr/local/bin/antt'))
 CORE=Path(os.environ.get('ANTT_CORE','/usr/local/bin/antt-core'))
 RATTLE=Path(os.environ.get('RATTLE_SOURCE','/opt/rattle/rattle'))
-POSITIVE=('normal','transfer','nested','exceptional','allocation_catch','exception_payload','initializer_failure','destructor_exception','escaping_payload','default_override','default_defaults','default_catch','default_twice')
+POSITIVE=('normal','transfer','nested','exceptional','allocation_catch','exception_payload','initializer_failure','destructor_exception','escaping_payload','default_override','default_defaults','default_catch','default_twice','default_observe','default_observe_twice')
 POST={'normal':'result == 1','transfer':'result == old(value)','nested':'result == 2','exceptional':'result == 1','allocation_catch':'result <= 1','exception_payload':'result == old(value)','initializer_failure':'result == 5','destructor_exception':'result == 1','default_override':'result == old(value)','default_catch':'result == 41','default_twice':'result == 4','default_defaults':'result == 2','default_observe':'result == 1','default_observe_twice':'result == 2'}
 
 
 
 def expected_cases(name):
-    counts={'normal':1,'transfer':1,'nested':2,'exceptional':2,'exception_payload':2,'allocation_catch':2,'initializer_failure':2,'destructor_exception':1,'escaping_payload':1,'default_override':0,'default_catch':1,'default_twice':0,'default_defaults':0}
+    counts={'normal':1,'transfer':1,'nested':2,'exceptional':2,'exception_payload':2,'allocation_catch':2,'initializer_failure':2,'destructor_exception':1,'escaping_payload':1,'default_override':0,'default_catch':1,'default_twice':0,'default_defaults':0,'default_observe':0,'default_observe_twice':0}
     cases=[]
     for choices in itertools.product((0,1),repeat=counts[name]):
         case={'choices':list(choices)}
-        if name in {'default_override','default_defaults','default_twice'}:case.update(kind='normal',value={'entry':'value'} if name=='default_override' else 2 if name=='default_defaults' else 4)
+        if name in {'default_override','default_defaults','default_twice','default_observe','default_observe_twice'}:
+            case.update(kind='normal',value={'entry':'value'} if name=='default_override' else
+                {'default_defaults':2,'default_twice':4,'default_observe':1,'default_observe_twice':2}[name])
         elif name=='default_catch':
             case.update(kind='terminate' if choices[0] else 'normal')
             if not choices[0]:case['value']=41
@@ -167,6 +169,18 @@ class LifetimeComponentTests(unittest.TestCase):
                 generate_component(self.ir,'c++23-dev',function['id'],contract,self.contracts,project,self.tools.antt_root)
                 negative=generate_counterevidence(project,contract,status,source_arguments=tuple(0 for _ in function["parameters"]),require_leak=leak)
                 self.check_project(negative,('counterevidence.checked_lifetime_counterexample',),negative=True)
+                evidence=LifetimeStrategy().generate_counterexample(self.ir,'c++23-dev',function['id'],contract,
+                    self.contracts,project,[0 for _ in function['parameters']],self.tools.antt_root)
+                checked=self.tools.check_counterexample(evidence)
+                self.assertEqual(checked['status'],'checked',checked)
+
+    def test_false_counterexample_remains_unproved(self):
+        function=self.functions['normal'];contract=self.joined['c++23-dev',function['id']]
+        project=self.artifacts/'false-counterexample'
+        generate_component(self.ir,'c++23-dev',function['id'],contract,self.contracts,project,self.tools.antt_root)
+        evidence=LifetimeStrategy().generate_counterexample(self.ir,'c++23-dev',function['id'],contract,
+            self.contracts,project,[0],self.tools.antt_root)
+        self.assertEqual(self.tools.check_counterexample(evidence)['status'],'unproved')
 
     def test_nonvoid_fallthrough_rejects_normal_completion_claim(self):
         function=self.functions['nonvoid_fallthrough'];contract=self.joined['c++23-dev',function['id']]
@@ -179,5 +193,64 @@ class LifetimeComponentTests(unittest.TestCase):
         self.assertNotEqual(process.returncode,0,'undefined fallthrough must not satisfy a normal outcome')
         self.assertIn('NoProofFound: in `expected_outcomes`',process.stdout+process.stderr)
 
-    def test_full_strategy_requires_independent_rattle_relation(self):
-        with self.assertRaises(Unsupported):LifetimeStrategy.generate()
+    def test_full_strategy_emits_independent_executable_and_same_specification(self):
+        function=self.functions['normal'];contract=self.joined['c++23-dev',function['id']]
+        project=self.artifacts/'full-generation'
+        manifest=LifetimeStrategy(expected_outcomes={function['id']:expected_cases('normal')}).generate(
+            self.ir,'c++23-dev',function['id'],contract,self.contracts,project,self.tools.rattle_root,self.tools.antt_root)
+        self.assertIn('src/main.rt',manifest.files)
+        self.assertIn('specs/Lifetime.antt',manifest.files)
+        executable=(project/'src/main.rt').read_text()
+        self.assertIn('ensures { result ≡ specs.source p0 p1 cell_index }',executable)
+        self.assertNotIn('__READ',executable)
+        self.assertNotIn('__WRITE',executable)
+        self.assertNotIn('__CHECKPOINT',executable)
+        self.assertEqual((project/'specs/Lifetime.antt').read_bytes(),(project/'specification/src/Lifetime.antt').read_bytes())
+        self.assertEqual((project/'specs/Lib.antt').read_text().split('abbrev pub program : Code\nprogram = ',1)[1].split('\n\n',1)[0],
+            (project/'specification/src/Lib.antt').read_text().split('abbrev pub program : Code\nprogram = ',1)[1].split('\n\n',1)[0])
+        # Generation itself is never an actual proof verdict.
+        self.assertFalse(hasattr(manifest,'outcome'))
+
+    @unittest.skipUnless(shutil.which('rustc'),'the accepted image Rust compiler is required')
+    def test_independent_executable_native_outcomes(self):
+        # The emitted store machine contains only safe unsigned scalar code.
+        # Even negative modeled paths execute no native dangling-pointer access.
+        from cpp_contracts.lifetime.rattle import Emit
+        sources=[];checks=[];cases=0
+        names=(*POSITIVE,'double_cleanup','missing_cleanup','broken_ownership','use_after_lifetime',
+            'constructor_failure','parameter_uaf','nonvoid_fallthrough','default_uninitialized')
+        for index,name in enumerate(names):
+            function=self.functions[name];emitter=Emit(self.ir,'c++23-dev',function['id'],self.contracts)
+            code=emitter.render().split('\n#[total]\nfn main()',1)[0]
+            code=code.replace('#![targets("x86_64-linux")]','').replace('#[total]','')
+            code=code.replace('pub fn verified(',f'fn case{index}(')
+            code='\n'.join(line for line in code.splitlines()if not line.strip().startswith('ensures'))
+            sources.append(code)
+            for value in (0,19,4294967295):
+                arguments=['false' if p['type']['kind']=='bool'else str(value) for p in function['parameters']]
+                outcomes=expected_cases(name)if name in POSITIVE else [{'choices':[0]*(len(emitter.inputs)-len(arguments))}]
+                for outcome in outcomes:
+                    params=arguments+[str(v) for v in outcome['choices']]
+                    def call(cell):return f'case{index}('+', '.join(params+[str(cell)])+')'
+                    if name in POSITIVE:
+                        status={'normal':1,'exception':2,'terminate':3}[outcome['kind']]
+                        checks.append(f'assert_eq!({call(0)},{status});')
+                        if 'value'in outcome:
+                            expected=value if isinstance(outcome['value'],dict)else outcome['value']
+                            checks.append(f'assert_eq!({call(1)},{expected});')
+                        if outcome['kind']=='exception':
+                            tag=emitter.tags[json.dumps(outcome['exception_type'],sort_keys=True)]
+                            checks.append(f'assert_eq!({call(3)},{tag});')
+                    else:
+                        status={'double_cleanup':4,'missing_cleanup':1,'broken_ownership':5,'use_after_lifetime':4,
+                            'constructor_failure':1,'parameter_uaf':4,'nonvoid_fallthrough':4,'default_uninitialized':4}[name]
+                        checks.append(f'assert_eq!({call(0)},{status});')
+                    cases+=1
+        source=self.artifacts/'independent-executable.rs';binary=self.artifacts/'independent-executable'
+        source.write_text('\n'.join(sources)+'\nfn main() {\n'+'\n'.join(checks)+f'\nprintln!("{cases} modeled executions");\n}}\n')
+        compiled=subprocess.run(['rustc','--edition=2024','-Awarnings',str(source),'-o',str(binary)],text=True,capture_output=True,timeout=120)
+        (self.artifacts/'independent-executable-build.log').write_text(compiled.stdout+compiled.stderr)
+        self.assertEqual(compiled.returncode,0,compiled.stderr)
+        process=subprocess.run([binary],text=True,capture_output=True,timeout=60)
+        (self.artifacts/'independent-executable-native.log').write_text(process.stdout+process.stderr)
+        self.assertEqual(process.returncode,0,process.stderr)

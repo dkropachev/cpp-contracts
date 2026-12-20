@@ -30,9 +30,17 @@ class LifetimeStrategy:
             "adapter":self.adapter.implementation_identity() if self.adapter else None}
         return {**data,"fingerprint":digest(data)}
 
-    @staticmethod
-    def generate(*arguments, **options):
-        raise BackendUnsupported("independent lifetime IR-to-Rattle state correspondence is not implemented")
+    def generate(self,ir,profile_id,function_id,contract,contracts,directory,rattle_root,antt_root):
+        if self.adapter:
+            raise BackendUnsupported("installed component adapter needs its own independent executable traversal")
+        from .rattle import generate
+        try:
+            files,theorems=generate(ir,profile_id,function_id,contract,contracts,directory,rattle_root,antt_root,
+                outcome_cases=self.expected_outcomes.get(function_id))
+        except Unsupported as error:
+            raise BackendUnsupported(str(error)) from error
+        return GeneratedProject(1,self.semantics,
+            verification_input_fingerprint(ir,profile_id,function_id,contract,contracts),files,theorems)
 
     def generate_source_contracts(self,ir,profile_id,function_id,contract,contracts,directory,rattle_root,antt_root):
         try:
@@ -42,3 +50,12 @@ class LifetimeStrategy:
             raise BackendUnsupported(str(error)) from error
         return GeneratedProject(1,self.semantics,
             verification_input_fingerprint(ir,profile_id,function_id,contract,contracts),files,theorems)
+
+    def generate_counterexample(self,ir,profile_id,function_id,contract,contracts,project,arguments,antt_root):
+        if self.adapter:
+            raise BackendUnsupported("component adapter needs an explicit counterexample observation rule")
+        from .counterevidence import generate
+        try:
+            return generate(ir,profile_id,function_id,contract,contracts,project,arguments,antt_root)
+        except Unsupported as error:
+            raise BackendUnsupported(str(error)) from error

@@ -2,8 +2,9 @@
 
 `extract_lifetime` opts into the record lifetime dialect through the shared IR
 extractor. `LifetimeStrategy` supplies actual AnTT source components to the shared
-`assess_source_contracts` API. Full `verify` is explicitly unsupported until an
-independent Rattle emitter and its state correspondence theorem are checked.
+`assess_source_contracts` API. Full `verify` also generates an independent
+imperative Rattle program for the supported finite subset. Its state correspondence
+is an actual MIR proof obligation, with no generated or stored success flag.
 Passing component proofs leave every target and the global report **unproved**.
 Issue #10 acceptance and executable assurance are not claimed.
 
@@ -23,9 +24,10 @@ default runs in declaration order and can read already initialized fields. Calls
 remain canonical dependencies. Reading a later field before initialization is
 checked as undefined; bit fields still require a separate storage/arithmetic rule.
 Direct-value, default-field and cleanup fixtures have separate source-linked
-obligations. The more comparison-heavy default observers remain candidates:
-current tactic resource limits can leave them unproved even when their native
-results agree. No input restriction or native result substitutes for that proof.
+obligations. Comparison-heavy default observers also retain their original
+universal inputs and propositions. A checked reflexive-equality simplification
+lemma factors their proof scripts; it changes neither the source evaluator nor
+the claims. Every expected normal outcome is checked separately from safety.
 
 The source rules cover scalar/pointer-field records, references to local records,
 explicit special members, statically dispatched calls and explicit destruction.
@@ -106,6 +108,27 @@ and non-void fallthrough.
 A failed proof alone remains unproved; counter-obligations remain component evidence
 until the independent Rattle correspondence boundary is checked.
 
+## Executable correspondence
+
+`rattle.py` traverses the original canonical IR closure separately from
+`algebra.py`. It emits safe unsigned scalar storage, explicit guard/status
+transitions, field construction, inlined actual callee bodies, cleanup and handler
+control. It never uses the encoded algebra program as an executable template.
+An arbitrary `u64` cell index selects the final value, lifetime, initialization,
+storage or control cell; the universal Rattle contract equates it with the exact
+same `source` evaluator used by all four source obligations. Environmental slots
+accept every `u64` value in this relation; the source claims exhaust their original
+boolean domain. There is no strengthened source precondition.
+
+Rattle specification modules retain the exact serialized program and generic
+algebra, with only the package qualification changed. The independently traversed
+allocation and input receipts must agree before generation succeeds. Agreement of
+receipts is bookkeeping, not the semantic theorem. The shared verifier still must
+run the actual proved build and source kernels and retain its verdict, executable,
+theorem and action graph. The development emitter is not evidence that any such
+build has succeeded. Installed semantic adapters need their own independent
+executable traversal and remain unsupported in this full generator.
+
 ## Declaring expected outcomes
 
 Pass `LifetimeStrategy(expected_outcomes={canonical_function_id: cases})` to
@@ -177,8 +200,8 @@ root-record, template, partial-construction or progress rule by itself.
 
 The shared verifier owns fresh source capture, typed joins, tool invocation,
 manifest and input freshness, theorem/no-axioms receipts and outcome classification.
-The lifetime strategy has no status-setting path. Its full generator rejects the
-missing Rattle relation instead of supplying a placeholder counterpart. Retained
+The lifetime strategy has no status-setting path. Its full generator submits the
+actual executable relation to the common checker. Retained
 projects include original IR/contracts, source-located object/encoding maps, the
 generic semantics, exact theorem statements, elaborator logs and both-kernel logs.
 The lifetime implementation identity includes the shared canonical-record helper
@@ -195,7 +218,9 @@ proof conditional. Internal unproved functions are never external assumptions.
 
 `tests/test_lifetime.py` compiles the actual C++ fixture in six declared profiles,
 compares source results and compiler-instrumented destructor traces, injects
-reference allocation failures and runs ASan/LSan negatives. Instrumentation is
+reference allocation failures and runs sanitizers on valid lifecycle paths and
+leak cases. Undefined lifetime paths have checked model witnesses and are never
+executed as native dangling-pointer or duplicate-release experiments. Instrumentation is
 supplemental; it is not the verification semantics. `test_lifetime_components.py`
 uses the shared source assessor and real AnTT/both-kernel executables. Its source
 assessment is always unproved. Set `CPP_CONTRACTS_TEST_ARTIFACTS` to a fresh path

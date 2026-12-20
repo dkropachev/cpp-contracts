@@ -56,7 +56,8 @@ def proof_clauses(name, inputs, hypotheses):
     clauses=[]
     def descend(position,patterns):
         if position==len(choices):
-            clauses.append(name+' '+' '.join(patterns+hypotheses)+' = grind');return
+            clauses.append(name+' '+' '.join(patterns+hypotheses)+
+                ' = simplify_reflexivity (λ witness. simp (equal_self) (grind only ('+', '.join(hypotheses)+')))');return
         index=choices[position]
         for pattern in ('zero','(suc zero)'):
             valid=list(patterns);valid[index]=pattern;descend(position+1,valid)
@@ -127,14 +128,16 @@ def generate_component(ir,profile_id,function_id,contract,contracts,directory,an
     declarations=''.join('pub mod '+Path(name).stem+'\n' for name in sorted(algebra_files))
     specification=IMPORTS+declarations+'from cpp_contracts_checked.Lifetime use '+operations+'\n\nabbrev pub program : Code\nprogram = '+encoded+'\n\nabbrev pub source : '+'ℕ → '*len(params)+'(ℕ → ℕ)\nsource '+' '.join(params)+' = run program (λ index. '+environment+') (λ _. 0)\n'
     ranges=[f'{p} < {2**data["type"]["bits"]}' if data['kind']=='source-parameter' else f'{p} < 2' for p,data in zip(params,model.inputs)]
-    hypotheses=['h'+str(i) for i in range(len(ranges))]+['pre'];obligations=IMPORTS+'from cpp_contracts_checked use source\n\n'
+    hypotheses=['h'+str(i) for i in range(len(ranges))]+['pre']
+    obligations=IMPORTS+'pub mod ProofLemmas\nfrom obligations.ProofLemmas use equal_self, simplify_reflexivity\nfrom cpp_contracts_checked use source\n\n'
     for name,claim in claims.items():
         obligations+=name+' : '+(binders+' → ' if binders else '')+' → '.join(ranges+[f'({pre}) ≡ true',f'({claim}) ≡ true'])+'\n'+proof_clauses(name,model.inputs,hypotheses)+'\n'
     root=Path(directory);modules={'std':str(Path(antt_root).resolve()/'lib'),'native':str(Path(antt_root).resolve()/'lib/native')}
     files={'specification/src/Lib.antt':specification,
         **{'specification/src/'+name:content.decode('utf-8') for name,content in algebra_files.items()},
         'specification/antt-project.json':json.dumps({'name':'cpp_contracts_checked','mounts':modules,'native-extensions':['nat']}),
-        'antt/src/Lib.antt':obligations,'antt/antt-project.json':json.dumps({'name':'obligations','mounts':{**modules,'cpp_contracts_checked':'../specification'},'native-extensions':['nat']}),
+        'antt/src/Lib.antt':obligations,'antt/src/ProofLemmas.antt':Path(__file__).with_name('ProofLemmas.antt').read_text(),
+        'antt/antt-project.json':json.dumps({'name':'obligations','mounts':{**modules,'cpp_contracts_checked':'../specification'},'native-extensions':['nat']}),
         'specification/inputs/ir.json':json.dumps(ir,sort_keys=True,indent=2),'specification/inputs/contracts.json':json.dumps(contracts,sort_keys=True,indent=2),
         'specification/inputs/encoding.json':json.dumps({'inputs':model.inputs,'origins':model.origins,'records':model.record_layout(),
             'root_bindings':{name:binding.address for name,binding in model.root_bindings.items()},'call_bindings':model.call_bindings,
