@@ -1,0 +1,43 @@
+# Executable pilot development
+
+Issue 18 remains unproved. The selected route requires the representative
+stateful Seastar gate pilot and a checked process observation for its identified
+closed Rattle executable. The scheduling scalar probe exercises integration;
+it does not satisfy that acceptance criterion.
+
+`cpp_contracts.executable.pilot.assess_components` invokes the existing fresh
+source-contract and independent AST-model preservation APIs. Select actual
+canonical Clang identities with immutable `Target(profile_id, target_id, role)`
+values. The APIs reparse the original C++ under its real compilation context,
+generate obligations, and invoke actual AnTT and both kernels. Their source,
+contract, IR, dependency, profile and implementation bindings must agree.
+Historical JSON and claimed proof statuses are not accepted as input.
+
+The fresh output must be inside the source repository's build directory. It
+contains both complete component reports, encoded models/theorems, checker logs
+and a `pilot.json` join. The shared run manifest finishes with exit code 1 and
+the executable outcome remains `unproved`, even when both component obligations
+check. Interrupted, stale or failed invocations cannot reuse earlier outputs.
+`require_current_components` rechecks current inputs and retained bytes; this is
+freshness checking, not proof authentication or a new semantic theorem.
+
+The current API does not generate an executable, a whole-program verdict or a
+process contract. Required next integrations are the full IR/MIR relation,
+source preservation for actual stateful gate operations, checked dev and O3
+code generation, ABI/link/runtime composition and a main that invokes the
+generated operation under checked entry invariants. The process observation
+must connect its result/state to the source contract. An empty main, eliminated
+operation, native trace or matching executable digest cannot fill these edges.
+
+Every final run must retain all observing compile contexts, generated headers,
+macros, source/contract/model/toolchain identities, exact backend choices and
+fallbacks, link order/runtime/ABI/model inputs, launch assumptions and published
+ELF bytes. Source, contract, dependency, model, compiler, flag, link input and
+binary mutations must invalidate dependent evidence. Unsupported/conditional
+boundaries and unexamined profiles remain explicit. Progress requires separate
+premises and obligations.
+
+Reusable orchestration belongs here; original Seastar sidecars, experiments and
+evidence recipes belong in `dkropachev/seastar`. The upstream repository remains
+read-only. Follow the accepted [route](../route.md) stop conditions and trusted
+base. No claim concerns a normal Clang-built Seastar executable.
