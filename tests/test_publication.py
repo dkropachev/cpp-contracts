@@ -89,6 +89,66 @@ class PublicationTests(unittest.TestCase):
                     publication.supervise_listener(args, os.environ.copy(), directory / 'unwritten-marker', timeout=0.5)
                 self.assertFalse(continued.exists())
 
+    def test_official_runner_identity_accepts_actual_utf8_bom_format(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / '.runner'
+            # Same BOM-prefixed JSON encoding produced by official runner2.338.2
+            # after successful registration in actual attempt50642640128.
+            path.write_bytes(b'\xef\xbb\xbf' + json.dumps({'agentId': 123, 'agentName': 'publication-fixture'}).encode())
+            self.assertEqual(publication.runner_identity(path), {'id': 123, 'name': 'publication-fixture'})
+            with self.assertRaises(json.JSONDecodeError):
+                publication.load(path)  # Own receipt format is unchanged.
+            path.write_text('[]')
+            with self.assertRaisesRegex(publication.PublicationError, 'official runner identity'):
+                publication.runner_identity(path)
+
+    def test_repeated_container_cleanup_confirms_structured_absence(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            cid = 'a' * 64
+            (directory / 'cid').write_text(cid)
+            response = subprocess.CompletedProcess([], 1, stdout=b'', stderr=('error: no such object: ' + cid).encode())
+            with patch.object(publication.subprocess, 'run', return_value=response), \
+                 patch.object(publication, 'command', return_value=b'') as command, \
+                 patch.object(publication, 'api_pages', return_value=[]):
+                state = {'nonce': 'publication-fixture'}
+                publication.cleanup(directory, state)
+                self.assertEqual(state['cleanup_status'], 'completed')
+                command.assert_called_once_with(['docker', 'ps', '--all', '--no-trunc', '--filter',
+                                                 'id=' + cid, '--format', '{{.ID}}'], timeout=30)
+
+    def test_unresolved_container_inspection_never_reports_cleanup_success(self):
+        for error in (b'permission denied', b'Cannot connect to Docker daemon', b'error: no such object: aaa'):
+            for listed in (b'a' * 64 + b'\n', b'a\nb\n', publication.PublicationError('list failed')):
+                with self.subTest(error=error, listed=listed), tempfile.TemporaryDirectory() as temporary:
+                    directory = Path(temporary)
+                    (directory / 'cid').write_text('a' * 64)
+                    response = subprocess.CompletedProcess([], 1, stdout=b'', stderr=error)
+                    listing = {'side_effect': listed} if isinstance(listed, Exception) else {'return_value': listed}
+                    with patch.object(publication.subprocess, 'run', return_value=response), \
+                         patch.object(publication, 'command', **listing) as command, \
+                         patch.object(publication, 'api_pages', return_value=[]):
+                        state = {'nonce': 'publication-fixture'}
+                        with self.assertRaisesRegex(publication.PublicationError, 'cleanup incomplete'):
+                            publication.cleanup(directory, state)
+                        self.assertEqual(state['cleanup_status'], 'failed')
+                        self.assertTrue(all(call.args[0][1] != 'rm' for call in command.call_args_list))
+
+    def test_daemon_and_auth_inspection_errors_are_not_absence(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / 'cid').write_text('a' * 64)
+            for diagnostic in (b'permission denied', b'Cannot connect to the Docker daemon'):
+                response = subprocess.CompletedProcess([], 1, stdout=b'', stderr=diagnostic)
+                with patch.object(publication.subprocess, 'run', return_value=response), \
+                     patch.object(publication, 'command', return_value=b'') as command, \
+                     patch.object(publication, 'api_pages', return_value=[]):
+                    state = {'nonce': 'publication-fixture'}
+                    with self.assertRaises(publication.PublicationError):
+                        publication.cleanup(directory, state)
+                    self.assertEqual(state['cleanup_status'], 'failed')
+                    command.assert_not_called()
+
     def test_installed_lock_and_later_whiteout_are_checked(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / 'image.tar'
