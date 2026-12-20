@@ -74,7 +74,8 @@ remain explicitly unexamined.
 
 The proof smoke checks an AnTT identity theorem, rechecks its emitted core
 with the separate checker, and requires rejection of a false equality with
-the expected type diagnostic. Both runs use fresh caches. It then builds
+the expected type diagnostic. The positive run writes to a new cache for
+the core recheck; the negative run disables caching. It then builds
 the pinned Rattle `tests/programs/separate/a` target, with prechecked proof
 bundles disabled. This checks real Rattle contracts, including a maximum
 function, through the tool's normal checked build. It does not establish

@@ -123,7 +123,8 @@ def proof_smokes(directory):
     imports = "from std.Nat use ℕ\nfrom std.Path use refl, ◌≡◌\n\n"
     source.write_text(imports + "pub identity : (n : ℕ) → n ≡ n\nidentity n = refl\n")
     environment = dict(os.environ, ANTT_CACHE_DIR=str(directory / "antt-cache-positive"))
-    checks = [run(["antt", "check", "--no-cache", str(project / "src")], directory,
+    # A fresh cache is needed here: --no-cache writes no terms for antt-core.
+    checks = [run(["antt", "check", str(project / "src")], directory,
                   "antt-positive", env=environment, timeout=300)]
     checks.append(run(["antt-core", "--show", "smoke.identity", environment["ANTT_CACHE_DIR"]],
                       directory, "antt-core", timeout=300))
