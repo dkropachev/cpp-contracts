@@ -1,0 +1,237 @@
+"""Run fresh source-linked checks and inspect historical reports."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path, PurePosixPath
+import re
+import subprocess
+import sys
+
+from .runs import Run, RunError, read_json
+
+
+def parser():
+    result = argparse.ArgumentParser(description=__doc__)
+    commands = result.add_subparsers(dest="command", required=True)
+    for command in ("inventory", "check", "verify"):
+        sub = commands.add_parser(command)
+        for name in ("source-root", "profiles", "toolchain-lock", "output-directory"):
+            sub.add_argument("--" + name, type=Path, required=True)
+        if command == "verify":
+            sub.add_argument("--compilation-database", type=Path, required=True)
+        else:
+            databases = sub.add_mutually_exclusive_group(required=True)
+            databases.add_argument("--compilation-database", type=Path)
+            databases.add_argument("--configuration", action="append", help="repeat PROFILE=actual-compilation-database")
+        sub.add_argument("--profile", dest="selected_profiles", action="append", required=True)
+        sub.add_argument("--include-prefix", action="append", default=[])
+        sub.add_argument("--exclude-prefix", action="append", default=[])
+        sub.add_argument("--libclang", dest="library")
+        if command != "verify":
+            sub.add_argument("--parse-excluded-translation-units", action="store_true")
+        if command == "check":
+            sub.add_argument("--base-revision", required=True)
+            sub.add_argument("--baseline-path", required=True)
+        if command == "verify":
+            for name in ("rattle-root", "antt", "antt-core", "bazel"):
+                sub.add_argument("--" + name, type=Path, required=True)
+            sub.add_argument("--timeout", type=int, default=1800)
+            sub.add_argument("--counterexamples", type=Path)
+    for command in ("scaffold", "lint"):
+        sub = commands.add_parser(command)
+        sub.add_argument("--inventory", type=Path, required=True)
+        sub.add_argument("--output-directory", type=Path, required=True)
+        sub.add_argument("--libclang", dest="library")
+    sub = commands.add_parser("report")
+    sub.add_argument("--run", type=Path, required=True)
+    sub.add_argument("--format", choices=("text", "json"), default="text")
+    return result
+
+
+def inventory_options(options):
+    values = {"selected_profiles": options.selected_profiles,
+              "include_prefixes": options.include_prefix or ["."],
+              "exclude_prefixes": options.exclude_prefix, "library": options.library}
+    if hasattr(options, "parse_excluded_translation_units"):
+        values["parse_excluded_translation_units"] = options.parse_excluded_translation_units
+    return values
+
+
+def inventory_exit(report, selected):
+    profiles = report["profiles"]
+    if not selected or set(selected) - {p["id"] for p in profiles}:
+        raise RunError("selected profiles are absent from the declared inventory")
+    if any(p["status"] == "tool-error" for p in profiles):
+        return 2
+    return 0 if all(p["status"] == "inventoried" for p in profiles if p["id"] in selected) else 1
+
+
+def lint_exit(report):
+    if any(row["code"] == "tool-error" for row in report.get("diagnostics", [])):
+        return 2
+    return 0 if report["status"] == "passed" else 1
+
+
+def trusted_baseline(source_root, revision, path):
+    """Read policy from a caller-selected immutable base, never from PR-head bytes."""
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise RunError("base revision must be a full 40-character Git commit SHA")
+    relative = PurePosixPath(path)
+    if relative.is_absolute() or ".." in relative.parts or not relative.parts or path != relative.as_posix():
+        raise RunError("baseline path must be a normalized repository-relative path")
+    git = ["git", "-c", "safe.directory=" + str(source_root), "-C", str(source_root)]
+    ancestor = subprocess.run([*git, "merge-base", "--is-ancestor", revision, "HEAD"], capture_output=True, timeout=30)
+    if ancestor.returncode:
+        raise RunError("base commit must be an available ancestor of the source checkout")
+    result = subprocess.run([*git, "cat-file", "blob", revision + ":" + path], capture_output=True, check=True, timeout=30)
+    value = json.loads(result.stdout)
+    if not isinstance(value, dict):
+        raise RunError("base annotation policy must be a JSON object")
+    from .coverage.policy import digest
+    if (value.get("schema_version") != 1 or value.get("kind") != "annotation-baseline"
+            or value.get("baseline_fingerprint") != digest({k: v for k, v in value.items() if k != "baseline_fingerprint"})):
+        raise RunError("base policy schema or fingerprint is invalid")
+    for origin in (value["source_revision"], value["synchronization"]["revision"]):
+        if not isinstance(origin, str) or not re.fullmatch(r"[0-9a-f]{40}", origin):
+            raise RunError("base policy requires immutable source and synchronization revisions")
+        relation = subprocess.run([*git, "merge-base", "--is-ancestor", origin, revision], capture_output=True, timeout=30)
+        if relation.returncode:
+            raise RunError("baseline provenance does not belong to the selected source history")
+    evidence = {"schema_version": 1, "kind": "ci-baseline", "revision": revision, "path": path,
+                "sha256": hashlib.sha256(result.stdout).hexdigest(),
+                "trust": "caller must select the trusted PR base commit; PR-head policy bytes are ignored"}
+    return value, evidence
+
+
+def run_source(options, run):
+    from .inventory import inventory
+    values = inventory_options(options)
+    if options.configuration:
+        from .coverage import combine
+        configurations = {}
+        for item in options.configuration:
+            identifier, separator, filename = item.partition("=")
+            if not separator or not filename or identifier in configurations:
+                raise RunError("configurations require distinct PROFILE=compilation-database pairs")
+            configurations[identifier] = Path(filename)
+        if set(configurations) != set(options.selected_profiles):
+            raise RunError("configuration IDs must exactly match the explicitly selected profiles")
+        reports = {}
+        for index, (identifier, database) in enumerate(sorted(configurations.items())):
+            reports[identifier] = inventory(options.source_root, database, options.profiles, options.toolchain_lock,
+                                            **{**values, "selected_profiles": [identifier]})
+            run.add(f"inventory-profile-{index}.json", reports[identifier])
+        current = combine(reports)
+    else:
+        current = inventory(options.source_root, options.compilation_database, options.profiles, options.toolchain_lock, **values)
+    run.add("inventory.json", current)
+    code = inventory_exit(current, options.selected_profiles)
+    if options.command == "inventory" or code:
+        return code
+    from .contracts import lint
+    checked = lint(current, library=options.library)
+    run.add("lint.json", checked)
+    code = lint_exit(checked)
+    if code:
+        return code
+    from .coverage import check
+    baseline, evidence = trusted_baseline(Path(options.source_root).resolve(), options.base_revision, options.baseline_path)
+    run.add("baseline.json", evidence)
+    covered = check(current, baseline, library=options.library)
+    run.add("coverage.json", covered)
+    return 0 if covered["status"] == "passed" else 1
+
+
+def run_contracts(options, original, run):
+    from .contracts import lint, scaffold
+    profiles = original["profiles"]
+    if not isinstance(profiles, list) or not profiles or any(not isinstance(p, dict) for p in profiles):
+        raise RunError("inventory requires declared profile objects")
+    if any(p["status"] not in {"inventoried", "unexamined", "unsupported", "tool-error"} for p in profiles):
+        raise RunError("unknown source inventory profile status")
+    if any(p["status"] == "tool-error" for p in profiles):
+        run.manifest["diagnostic"] = "contract operation requires an inventory without tool errors"
+        return 2
+    if any(p["status"] == "unsupported" for p in profiles) or not any(p["status"] == "inventoried" for p in profiles):
+        run.manifest["diagnostic"] = "contract operation requires supported inventoried source"
+        return 1
+    if options.command == "scaffold":
+        result = {"schema_version": 1, "kind": "contract-scaffold", "source_root": original["source_root"],
+                  "created": scaffold(original, library=options.library), "proof_status": "unproved"}
+        run.add("scaffold.json", result)
+        return 0
+    result = lint(original, library=options.library)
+    run.add("lint.json", result)
+    return lint_exit(result)
+
+
+def run_verify(options, run):
+    from .verification import ProofTools, verify
+    if options.timeout < 1:
+        raise RunError("checker timeout must be positive")
+    tools = ProofTools(options.rattle_root.resolve(), options.antt.resolve(), options.antt_core.resolve(),
+                       options.bazel.resolve(), options.timeout)
+    # Verification always extracts current original source and requires a new
+    # evidence directory. An arbitrary pre-generated program cannot enter here.
+    result = verify(options.source_root, options.compilation_database, options.profiles, options.toolchain_lock,
+                    run.directory / "proofs", tools, **inventory_options(options),
+                    counterexamples=read_json(options.counterexamples) if options.counterexamples else None)
+    run.add("ir.json", read_json(run.directory / "proofs/input-ir.json"))
+    run.add("lint.json", read_json(run.directory / "proofs/input-contracts.json"))
+    run.add("verification.json", result)
+    if any(p["status"] == "tool-error" or any(f["outcome"] == "tool-error" for f in p["functions"]) for p in result["profiles"]):
+        return 2
+    selected = [p for p in result["profiles"] if p["id"] in options.selected_profiles]
+    return 0 if result["status"] == "proved" and selected and all(p["status"] == "checked" for p in selected) else 1
+
+
+def main(argv=None):
+    options = parser().parse_args(argv)
+    run = None
+    try:
+        if options.command == "report":
+            from .reports import render_text, summarize
+            result = summarize(options.run)
+            print(json.dumps(result, indent=2, sort_keys=True) if options.format == "json" else render_text(result), end="\n" if options.format == "json" else "")
+            return result["run"].get("exit_code", 2)
+        original = None
+        if options.command in {"lint", "scaffold"}:
+            original = read_json(options.inventory)
+            if original.get("schema_version") != 1 or original.get("kind") != "source-inventory":
+                raise RunError("requires a schema-1 source-inventory")
+            root = original["source_root"]
+        else:
+            root = options.source_root
+        run = Run(options.output_directory, root, options.command)
+        if options.command in {"inventory", "check"}:
+            code = run_source(options, run)
+        elif options.command == "verify":
+            code = run_verify(options, run)
+        else:
+            run.add("inventory.json", original)
+            code = run_contracts(options, original, run)
+        run.finish(code)
+        print(str(run.directory / "run.json"))
+        return code
+    except KeyboardInterrupt:
+        if run:
+            try:
+                run.fail("invocation interrupted; no completed result", interrupted=True)
+            except OSError as error:
+                print("could not record interruption: " + str(error), file=sys.stderr)
+        print("cpp-contracts: interrupted", file=sys.stderr)
+        return 130
+    except Exception as error:
+        message = type(error).__name__ + ": " + str(error)
+        if run:
+            try:
+                run.fail(message)
+            except OSError as recording_error:
+                print("could not record tool error: " + str(recording_error), file=sys.stderr)
+        print("cpp-contracts tool-error: " + message, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

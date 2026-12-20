@@ -1,0 +1,74 @@
+name: Contract tooling checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  source-regressions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run real inventory, lint, coverage and CLI regressions
+        env:
+          BASE_IMAGE: scylladb/scylla-toolchain@sha256:14a537cf3815cfa5147ee780356d31b2dc0c3298a3a20089b88d746d4b66d299
+        run: |
+          timeout --kill-after=30s 600s docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/workspace" -w /workspace \
+            -e PYTHONDONTWRITEBYTECODE=1 \
+            -e LIBCLANG_LIBRARY=/usr/local/lib64/libclang.so \
+            -e "CPP_CONTRACTS_EXECUTION_IMAGE=$BASE_IMAGE" \
+            "$BASE_IMAGE" python3 scripts/ci.py source --output-directory build/ci/source
+      - name: Retain source check records
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: contract-source-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/ci/source
+          retention-days: 14
+          if-no-files-found: warn
+
+  proof-regressions:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Require the accepted immutable proof image
+        env:
+          PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}
+        run: |
+          if [[ ! "$PROOF_IMAGE" =~ ^ghcr\.io/dkropachev/cpp-contracts-toolchain@sha256:[0-9a-f]{64}$ ]]; then
+            echo "Set CPP_CONTRACTS_PROOF_IMAGE to the accepted toolchain's published immutable digest."
+            exit 1
+          fi
+          docker pull "$PROOF_IMAGE"
+      - name: Run bounded required proof regressions without skips
+        env:
+          PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}
+        run: |
+          timeout --kill-after=30s 900s docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/workspace" -w /workspace \
+            -e PYTHONDONTWRITEBYTECODE=1 \
+            -e LIBCLANG_LIBRARY=/usr/local/lib64/libclang.so \
+            -e "CPP_CONTRACTS_EXECUTION_IMAGE=$PROOF_IMAGE" \
+            "$PROOF_IMAGE" python3 scripts/ci.py proof --output-directory build/ci/proof
+      - name: Retain proof regression records
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: contract-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/ci/proof
+          retention-days: 14
+          if-no-files-found: warn
