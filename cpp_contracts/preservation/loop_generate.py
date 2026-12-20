@@ -46,7 +46,7 @@ def declarations(source, target, pairs, mapping, *, namespace):
 from native.Bool use eqb
 from std.Bool use true, false, cond, not, ◌&&◌, ◌||◌
 from std.Path use ◌≡◌, refl
-from NAMESPACE.AstState use failure_nonzero, Term, number, argument_value, memory_value, unsigned_sum, unsigned_difference, unsigned_product, same, earlier, no_later, conjunction, disjunction, logical_inverse, to_boolean, unsigned_value, choose_value, Action, nothing, followed_by, save_value, defined_when, choose_action, exit_with, finally_do, handle_exception, noexcept_body, call_function, execute, evaluate, holds
+from NAMESPACE.AstState use ast_failure_nonzero, Term, number, argument_value, memory_value, unsigned_sum, unsigned_difference, unsigned_product, same, earlier, no_later, conjunction, disjunction, logical_inverse, to_boolean, unsigned_value, choose_value, Action, nothing, followed_by, save_value, defined_when, choose_action, exit_with, finally_do, handle_exception, noexcept_body, call_function, constructor_body, execute, evaluate, holds
 from NAMESPACE.AstLoops use source_unroll, source_step, source_test, source_adequate
 from NAMESPACE.Loops use Trace, loop_step, test_condition, unroll, unroll_adequate
 from NAMESPACE.Lifetime use OPERATIONS
@@ -106,8 +106,7 @@ def generate_loop(observation, ir, profile, function, contract, contracts, direc
     lib.write_text("pub mod Loops\npub mod AstLoops\npub mod LoopRelations\nfrom preservation.Loops use unroll\n" + lib.read_text())
     path = project / "inputs.json"
     metadata = json.loads(path.read_text())
-    metadata["pending"] = [item for item in metadata["pending"] if item != "source loop induction correspondence"]
-    metadata["pending"].append("additional nested/conditional/callee loop forms outside the admitted source rule")
+    metadata["coverage"]["source_loop_relation"] = SEMANTICS
     metadata.update(relation=SEMANTICS, source_loops=source.loops, ir_loops=target.loops,
                     required_theorems=["preservation.ast_to_ir", *("preservation.LoopRelations." + name for name in names)])
     path.write_text(json.dumps(metadata, indent=2))

@@ -5,8 +5,8 @@ from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, false, cond, not, ◌&&◌, ◌||◌
 from std.Path use ◌≡◌
 
-pub failure_nonzero : (value : ℕ) → eqb (suc value) 0 ≡ false
-failure_nonzero value = grind
+pub ast_failure_nonzero : (value : ℕ) → eqb (suc value) 0 ≡ false
+ast_failure_nonzero value = grind
 
 pub data Term : Type 0 where
   number argument_value : ℕ → Term
@@ -56,6 +56,7 @@ pub data Action : Type 0 where
   choose_action : Term → Action → Action → Action
   exit_with : ℕ → Term → Term → Action
   finally_do : Action → Action → Action
+  constructor_body : Action → Action → Action
   handle_exception : Action → Action → Action
   noexcept_body : Action → Action
   call_function : Action → ℕ → Action
@@ -77,6 +78,11 @@ execute (exit_with outcome value tag) arguments state = update (update (set_outc
 execute (finally_do body cleanup) arguments state =
   let saved = execute body arguments state in
   cond (leb (saved 0) 2) (after_finally saved (execute cleanup arguments (set_outcome saved 0))) saved
+-- Construction failure destroys completed members, never the incomplete
+-- enclosing object. A completed/returned constructor skips this unwind path.
+execute (constructor_body body cleanup) arguments state =
+  let failed = execute body arguments state in
+  cond (eqb (failed 0) 2) (after_finally failed (execute cleanup arguments (set_outcome failed 0))) failed
 execute (handle_exception body handler) arguments state =
   let next = execute body arguments state in cond (eqb (next 0) 2) (execute handler arguments (set_outcome next 0)) next
 execute (noexcept_body body) arguments state =

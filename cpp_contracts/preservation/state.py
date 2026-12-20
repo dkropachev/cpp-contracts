@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .generate import Unsupported, position, unsigned
 
-SEMANTICS = "cpp-contracts.ast-state.v2"
+SEMANTICS = "cpp-contracts.ast-state.v3"
 
 
 def source_ranges(inputs):
@@ -28,7 +28,7 @@ def source_proof_clauses(name, inputs, extra=()):
     clauses = []
     def descend(offset, patterns, nonzero):
         if offset == len(choices):
-            lemmas = ["equal_self", *("failure_nonzero failure" + str(i) for i in nonzero)]
+            lemmas = ["equal_self", *("ast_failure_nonzero failure" + str(i) for i in nonzero)]
             tactic = "grind only (" + ", ".join(hypotheses) + ")" if hypotheses else "grind"
             clauses.append(name + " " + " ".join(patterns + hypotheses)
                            + " = simplify_reflexivity (λ witness. simp (" + ", ".join(lemmas) + ") (" + tactic + "))")
@@ -297,8 +297,12 @@ class AstState:
                 return pre, term({"+": "unsigned_sum", "-": "unsigned_difference", "*": "unsigned_product"}[operator],
                                  2 ** (8 * type_["bytes"]), left, right)
             if operator in {"==", "!=", "<", "<=", ">", ">="}:
-                if children[0]["type"] != children[1]["type"] or not unsigned(children[0]["type"]):
-                    raise Unsupported("comparison needs one unsigned scalar domain")
+                comparable = unsigned(children[0]["type"])
+                if operator in {"==", "!="} and children[0]["type"]["clang_kind"] == 101:
+                    source_type(children[0]["type"])
+                    comparable = True
+                if children[0]["type"] != children[1]["type"] or not comparable:
+                    raise Unsupported("comparison needs one unsigned scalar or exact equality-only pointer domain")
                 if operator in {">", ">="}:
                     left, right = right, left
                 value = term({"==": "same", "!=": "same", "<": "earlier", ">": "earlier", "<=": "no_later", ">=": "no_later"}[operator], left, right)
@@ -522,7 +526,7 @@ from Prim.Native.Nat use ℕ, zero, suc, ◌<◌
 from native.Bool use eqb
 from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
 from std.Path use ◌≡◌, refl
-from preservation.AstState use failure_nonzero, Term, number, argument_value, memory_value, unsigned_sum, unsigned_difference, unsigned_product, same, earlier, no_later, conjunction, disjunction, logical_inverse, to_boolean, unsigned_value, choose_value, Action, nothing, followed_by, save_value, defined_when, choose_action, exit_with, finally_do, handle_exception, noexcept_body, call_function, execute
+from preservation.AstState use ast_failure_nonzero, Term, number, argument_value, memory_value, unsigned_sum, unsigned_difference, unsigned_product, same, earlier, no_later, conjunction, disjunction, logical_inverse, to_boolean, unsigned_value, choose_value, Action, nothing, followed_by, save_value, defined_when, choose_action, exit_with, finally_do, handle_exception, noexcept_body, call_function, constructor_body, execute
 from preservation.Lifetime use ''' + OPERATIONS + '\n\n'
     text = header + f"abbrev pub actual_ast : Action\nactual_ast = {render(source.program)}\n\n"
     text += f"abbrev pub actual_ir : Code\nactual_ir = {target.encoded()}\n\n"
@@ -546,11 +550,15 @@ from preservation.Lifetime use ''' + OPERATIONS + '\n\n'
     (directory / "antt-project.json").write_text(json.dumps({"name": "preservation", "mounts": {
         "std": str(Path(antt_root).resolve() / "lib"), "native": str(Path(antt_root).resolve() / "lib/native")}, "native-extensions": ["nat"]}))
     (directory / "inputs.json").write_text(json.dumps({"ast_observation": observation, "ir": ir, "source_contract": contract,
-        "source_ast_program": source.program, "source_objects": source.objects, "source_choices": source.inputs,
-        "ir_program": target.program, "ir_origins": target.origins, "ir_choices": target.inputs,
+        "source_ast_program": source.program, "source_objects": source.objects, "source_choices": source.inputs, "source_calls": source.calls,
+        "ir_program": target.program, "ir_origins": target.origins, "ir_records": target.record_layout(), "ir_choices": target.inputs,
         "object_relation": pairs, "input_relation": input_map, "source_exception_types": source.exception_types,
         "ir_exception_types": target.exception_types, "relation": SEMANTICS,
         "trust": ["Clang/AST capture", "restricted stateful AST model adequacy", "IR reification and declared lifetime semantics", "AnTT/checkers/driver"],
         "external_assumptions": ["standard-scalar-allocation-v1", "cxx-scalar-exception-unwinding-v1"],
-        "pending": ["nested record subobject/partial-construction preservation", "source loop induction correspondence", "actual IR-to-Rattle MIR correspondence", "executable composition"]}, indent=2))
+        "coverage": {"canonical_target": function["id"], "scope": "this captured target and its finite actual source closure",
+                     "record_objects": sum(obj["kind"] == "record" for obj in source.objects),
+                     "nested_record_subobjects": sum(obj["kind"] == "record" and bool(obj["field_path"]) for obj in source.objects),
+                     "canonical_call_contexts": len(source.calls), "source_while_loops": len(getattr(source, "loops", ()))},
+        "pending": ["AST-model adequacy beyond declared trust", "actual IR-to-Rattle MIR correspondence", "backend/executable composition"]}, indent=2))
     return directory

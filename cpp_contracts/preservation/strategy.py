@@ -27,7 +27,7 @@ class StateCorrespondenceStrategy:
     semantics = LifetimeStrategy.semantics
     schema_version = LifetimeStrategy.schema_version
     extension = LifetimeStrategy.extension
-    external_assumptions = (*LifetimeStrategy.external_assumptions, "restricted-cpp-ast-state-model-v2")
+    external_assumptions = (*LifetimeStrategy.external_assumptions, "restricted-cpp-ast-state-model-v3")
 
     def __init__(self, source_root, compilation_database, profiles, toolchain_lock, *,
                  selected_profiles=None, include_prefixes=(".",), exclude_prefixes=(),
@@ -92,12 +92,12 @@ class StateCorrespondenceStrategy:
         # Import the shared public source interpretation directly. No duplicate
         # IR function, encoding digest or report status stands in for it.
         additions = "\n"
-        extra_imports = ["from cpp_contracts_checked.AstState use failure_nonzero\n"]
+        extra_imports = ["from cpp_contracts_checked.AstState use ast_failure_nonzero\n"]
         paths, theorems = [], []
         (root / "specification/src/AstState.antt").write_bytes(Path(__file__).with_name("AstState.antt").read_bytes())
         paths.append("specification/src/AstState.antt")
         specification.write_text("pub mod AstState\n" + specification.read_text())
-        terms = "failure_nonzero, Term, number, argument_value, memory_value, unsigned_sum, unsigned_difference, unsigned_product, same, earlier, no_later, conjunction, disjunction, logical_inverse, to_boolean, unsigned_value, choose_value, Action, nothing, followed_by, save_value, defined_when, choose_action, exit_with, finally_do, handle_exception, noexcept_body, call_function, execute"
+        terms = "ast_failure_nonzero, Term, number, argument_value, memory_value, unsigned_sum, unsigned_difference, unsigned_product, same, earlier, no_later, conjunction, disjunction, logical_inverse, to_boolean, unsigned_value, choose_value, Action, nothing, followed_by, save_value, defined_when, choose_action, exit_with, finally_do, handle_exception, noexcept_body, call_function, constructor_body, execute"
         params = ["p" + str(i) for i in range(len(target.inputs))]
         arguments = " ".join(params)
         ranges = source_ranges(target.inputs)
@@ -127,7 +127,7 @@ class StateCorrespondenceStrategy:
             theorems.append("obligations." + theorem)
             metadata = "specification/inputs/ast-context-" + str(ordinal) + ".json"
             (root / metadata).write_text(json.dumps({"observation": observation, "source_program": source.program,
-                "objects": source.objects, "object_relation": pairs, "input_relation": mapping,
+                "objects": source.objects, "source_calls": source.calls, "object_relation": pairs, "input_relation": mapping,
                 "shared_ir_operand": "cpp_contracts_checked.source", "ast_model": AST_SEMANTICS}, indent=2))
             paths.append(metadata)
             extra_paths, extra_theorems = self.extra_relations(source, target, pairs, mapping, ordinal, root)

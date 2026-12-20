@@ -109,7 +109,7 @@ def _assess(source_root, compilation_database, profiles, toolchain_lock, output_
               "external_assumptions": list(external_assumptions),
               "configuration": configuration,
               "required_pending": ["AST model adequacy beyond declared trust", "IR-to-Rattle-MIR checked relation",
-                                   "remaining heap/lifetime/exception coverage including nested subobjects and additional loop forms",
+                                   "remaining source-to-MIR heap/lifetime/exception composition and unsupported language forms",
                                    "backend/executable composition"]}
     for profile in ir["profiles"]:
         result = {"id": profile["id"], "status": profile["status"], "functions": []}

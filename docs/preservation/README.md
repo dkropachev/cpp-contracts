@@ -2,7 +2,7 @@
 
 Issue [#15](https://github.com/dkropachev/cpp-contracts/issues/15) remains open.
 This component checks an actual-source-linked **AST-model → verification-IR**
-relation for declared scalar, stateful, call, flat-record and loop fragments.
+relation for declared scalar, stateful, call, recursive-record and loop fragments.
 It does not establish ISO C++ model adequacy, IR-to-Rattle-MIR correspondence,
 complete heap/lifetime/exception preservation,
 backend preservation or an executable guarantee. These remain required work,
@@ -101,26 +101,27 @@ The admitted additional fragment covers initialized unsigned/bool/pointer
 locals, assignment, scalar parameter/local reads, scalar allocation with an
 explicit initializer, dereference, scalar delete, terminal/general if-else,
 throwing unsigned scalar payloads, scalar by-value/catch-all handlers, and
-noexcept termination, ordinary finite internal calls, explicit flat records,
+noexcept termination, ordinary finite internal calls, explicit records and recursive record subobjects,
 constructors, move constructors, methods, destructors, default member
 initializers and reverse completed-object cleanup on normal and exceptional
 paths. Each call body comes from its original canonical source definition.
-Recursion, virtual/implicit/defaulted members, record subobjects, bases,
+Recursion, virtual/implicit/defaulted members, bases,
 temporaries, arrays and placement allocation remain pending. The stateful
 entry point keeps loops unsupported; the explicit loop entry point below also
 checks the unchanged `loop_cleanup` representative. The original 15 record
-representatives plus `zero_argument_cleanup` remain checked.
+representatives plus `zero_argument_cleanup` remain checked alongside six
+additional nested-record representatives.
 
 Every static allocation-failure and exception-storage choice is explicit.
-The v2 relation quantifies **all natural environmental values**, with zero
+The v3 relation quantifies **all natural environmental values**, with zero
 meaning success and every successor meaning failure. This is the exact public
 IR interpreter domain and includes every u64 environment argument of the
-generated MIR contract. The generic checked `failure_nonzero` lemma supports
+generated MIR contract. The generic checked `ast_failure_nonzero` lemma supports
 these exhaustive constructor cases. No environmental `< 2` premise or unchecked
 normalization bridge is used. Original source parameters remain universally quantified over their
 actual machine domains. No failure choice or source input is excluded to make
-the check pass. The full subobject/partial-construction and compiler-MIR
-source bridge required by #15 is not complete.
+the check pass. Actual compiler-MIR composition of the full source relation
+required by #15 is not complete.
 
 Source-object addresses deliberately differ from IR addresses. The checked
 relation covers outcome status, normal/exception payload, canonical exception
@@ -199,7 +200,8 @@ public V while. Loops in callees or conditional/nested entries, loop-local
 allocation/declarations, abrupt control and calls inside the body are explicitly
 unsupported by this rule. The unchanged `loop_cleanup` has flat-record
 construction/cleanup around its scalar loop; all original sixteen record
-representatives are retained alongside this seventeenth representative.
+representatives and the six additional nested-record representatives are
+retained alongside this loop.
 
 The generated obligations include the whole-function AST→V relation, loop entry
 and result relations, invariant establishment, an arbitrary-store backedge
@@ -228,3 +230,35 @@ requires the same explicit source and V bound configuration in addition to
 all existing source/model/tool freshness checks. The loop component and its
 shared source obligations remain globally unproved until the actual selected
 Rattle MIR composition and remaining original #15 criteria are checked.
+
+## Nested record construction and cleanup
+
+The v3 source state model derives recursive fields from original canonical
+record definitions and FieldDecl USRs/extents. Explicit child constructor calls,
+move-reference aliases and destructor bodies come from the separately captured
+source closure. Each source record and scalar field receives independent
+storage; its canonical field path, parent/root record and allocation call
+context must join the public V origin exactly. No address, name-only type,
+field-order offset or V-derived source tree supplies that association.
+
+A source record's alive flag ends at destructor entry. Its separate completion
+flag remains set after successful construction, including after destruction;
+automatic cleanup therefore detects an already destroyed completed child
+instead of silently skipping it. The constructor-failure rule in
+`AstState.antt` directly unwinds only completed children, in reverse declaration
+order, without invoking the incomplete parent's destructor. The destructor
+rule destroys children after the parent body, including exceptional exit.
+A second escaping cleanup exception terminates through the independent source
+exception interpreter. Canonical implicit cleanup sites bind the actual parent
+function and FieldDecl to V's validated `cleanup_origins`; every callee context
+is joined, including empty destructors with no scalar storage.
+
+The unchanged source representatives cover nested field reads, nested moves,
+second-child initializer failure, parent destructor exceptions and a second
+cleanup exception. Source requires and machine input domains are unchanged;
+all environmental choices remain arbitrary Nat. Deliberately incorrect move,
+partial cleanup, parent exception and double-exception translations must fail
+the actual relation. These source-model components and their shared public V
+obligations do not establish actual V→Rattle MIR preservation, ISO C++ model
+adequacy or executable behavior. Unsupported implicit/defaulted construction,
+bases, virtual dispatch and temporaries still propagate as unsupported.
