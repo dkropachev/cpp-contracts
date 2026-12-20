@@ -3,7 +3,7 @@
 from cpp_contracts.ir.native import capture_native_ast
 
 
-def prvalue_fact(lowerer, cursor, *, parameter=False):
+def prvalue_fact(lowerer, cursor, *, parameter=False, copy=False):
     """Join the live CIndex occurrence to the shared native frontend capture.
 
     CIndex hides materialization/elision nodes. A constructor-looking CallExpr
@@ -15,7 +15,7 @@ def prvalue_fact(lowerer, cursor, *, parameter=False):
                                  lowerer.source_context)
     extent = lowerer.source.extent(lowerer.clang, cursor)
     locations = {(item['json_id'], item['kind']): item for item in capture['source_locations']}
-    allowed = {'CXXTemporaryObjectExpr', 'CXXConstructExpr', 'CallExpr', 'CXXMemberCallExpr'}
+    allowed = {'CXXTemporaryObjectExpr', 'CXXConstructExpr', 'CallExpr', 'CXXMemberCallExpr', 'InitListExpr'}
     found = []
 
     def visit(node):
@@ -39,7 +39,7 @@ def prvalue_fact(lowerer, cursor, *, parameter=False):
     visit(capture['ast'])
     facts = set(found)
     if (len(facts) != 1 or next(iter(facts))[1]
-            or (next(iter(facts))[0] == 'CXXConstructExpr' and not parameter)):
+            or (next(iter(facts))[0] == 'CXXConstructExpr' and not(parameter or copy))):
         lowerer.fail(cursor, 'record result needs a unique actual prvalue; optional NRVO is unsupported')
     return {'native_kind': next(iter(facts))[0], 'value_category': 'prvalue',
-            'elision': 'parameter-object' if parameter else 'mandatory-same-record-prvalue', 'source': extent}
+            'elision': 'parameter-object' if parameter else 'memberwise-copy' if copy else 'mandatory-same-record-prvalue', 'source': extent}

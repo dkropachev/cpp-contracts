@@ -96,4 +96,66 @@ unsigned selected_header(unsigned input) {
     { Ticket owner = support_make(&count,input); observed = owner.get(); }
     return observed == input && count == 1 ? 1u : 0u;
 }
+struct Empty {};
+Empty empty_make() { return {}; }
+unsigned empty_result(unsigned input) {
+    Empty value = empty_make();
+    return input == input ? 1u : 0u;
+}
+unsigned empty_temporary(unsigned input) {
+    Empty{};
+    return input == input ? 1u : 0u;
+}
+unsigned empty_double_cleanup(unsigned input) {
+    Empty value{};
+    value.~Empty();
+    return input == input ? 1u : 0u;
+}
+struct Trivial {
+    unsigned value;
+    void* token;
+    explicit Trivial(unsigned input) : value(input), token(nullptr) {}
+    unsigned get() const { return value; }
+};
+Trivial named_value(unsigned input) { Trivial local(input); return local; }
+unsigned nrvo_value(unsigned input) {
+    Trivial result = named_value(input);
+    unsigned observed = result.get();
+    return observed == input && result.token == nullptr ? 1u : 0u;
+}
+unsigned implicit_copy(unsigned input) {
+    Trivial original(input);
+    Trivial copied = original;
+    unsigned first = copied.get();
+    unsigned second = original.get();
+    return first == input && second == input ? 1u : 0u;
+}
+struct TrivialMember {
+    Trivial handle;
+    explicit TrivialMember(Trivial value) : handle(value) {}
+    ~TrivialMember() {}
+};
+unsigned implicit_member_copy(unsigned input) {
+    Trivial original(input);
+    TrivialMember object(original);
+    return object.handle.value == input && object.handle.token == nullptr ? 1u : 0u;
+}
+struct FailingTrivial {
+    unsigned value;
+    explicit FailingTrivial(unsigned input) : value(input) { throw 27u; }
+};
+FailingTrivial named_failure(unsigned input) { FailingTrivial local(input); return local; }
+unsigned nrvo_failure(unsigned input) {
+    try { FailingTrivial result = named_failure(input); return 0; }
+    catch (unsigned value) { return value == 27u ? 1u : 0u; }
+}
+Trivial early_unwind(unsigned input) {
+    Trivial local(input);
+    { ExitFailure guard; }
+    return local;
+}
+unsigned nrvo_before_return(unsigned input) {
+    try { Trivial result = early_unwind(input); return 0; }
+    catch (unsigned value) { return value == 37u ? 1u : 0u; }
+}
 }
