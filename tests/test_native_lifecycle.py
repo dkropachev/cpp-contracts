@@ -7,6 +7,7 @@ from cpp_contracts.inventory.extract import digest
 from cpp_contracts.ir import (capture_lifecycle_definitions, IRError, validate,
                               validate_lifecycle_capture_receipt)
 from cpp_contracts.ir.extract import Lowerer, Unsupported
+from cpp_contracts.ir.native_lifecycle import _span
 from test_ir import extract
 import test_selected_definitions as selected
 
@@ -30,6 +31,22 @@ unsigned entry() { unsigned count = 0; { Guard<Action> guard{Action(&count)}; } 
 class NativeLifecycleTests(unittest.TestCase):
     fixture = selected.SelectedDefinitionTests.fixture
     references = selected.SelectedDefinitionTests.references
+
+    def test_native_token_endpoints_preserve_aliased_and_distinct_macro_coordinates(self):
+        shared = {'file':'source.cc','offset':20}
+        separate = {'spelling':{'file':'macro.hh','offset':50}, 'expansion':{'file':'source.cc','offset':70}}
+        for endpoint, raw, expected in (
+                ({'spelling':shared,'expansion':shared}, {'offset':20,'tokLen':3},
+                 {'spelling':{'file':'source.cc','offset':23},'expansion':{'file':'source.cc','offset':23}}),
+                (separate, {'spellingLoc':{'offset':50,'tokLen':2},'expansionLoc':{'offset':70,'tokLen':5}},
+                 {'spelling':{'file':'macro.hh','offset':52},'expansion':{'file':'source.cc','offset':75}})):
+            original = copy.deepcopy(endpoint)
+            node = {'id':'0x1','kind':'DeclRefExpr','range':{'end':raw}}
+            locations = {('0x1','DeclRefExpr'):{'range':{'begin':copy.deepcopy(endpoint),'end':endpoint}}}
+            result = _span(node,locations)
+            self.assertEqual(result['end'],expected)
+            self.assertIsNot(result['end']['spelling'],result['end']['expansion'])
+            self.assertEqual(endpoint,original)
 
     def run_fixture(self, header=HEADER, *, extension=None, enabled=True):
         root = self.fixture(SOURCE, header)
