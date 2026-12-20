@@ -101,6 +101,8 @@ class IRTests(unittest.TestCase):
             "quotient": [[-7, 3], [7, -3], [-7, -3]], "remainder": [[-7, 3], [7, -3]],
             "shift": [[1, 3], [-1, 1], [1, 31]], "arithmetic_right": [[-7, 1], [7, 1]],
             "logical": [[0, 0], [1, 2]], "conditional": [[0, 7], [1, 7]],
+            "discarded_comma": [[]], "discarded_statement": [[]], "discarded_conditional": [[0], [1]],
+            "discarded_nested": [[]], "discarded_effects": [[]], "discarded_deref": [[]],
             "internal_call": [[9]], "recursive": [[7]], "throw_negative": [[-4], [4]],
             "catch_negative": [[-5], [5]], "catch_all": [[-5], [5]],
             "heap_roundtrip": [[0], [9], [-2]], "heap_zero": [[]], "heap_throw_initializer": [[3], [-3]],
@@ -120,6 +122,19 @@ class IRTests(unittest.TestCase):
                         native = run(str(self.native[profile["id"]]), name, *(str(value) if value is not None else "0" for value in padded)).stdout
                         self.assertEqual(native, expected)
                         self.assertEqual(trace["proof_status"], "unproved")
+
+    def test_discarded_lvalues_preserve_effects_without_reading_values(self):
+        for profile in self.report["profiles"]:
+            for name, arguments, expected in (("discarded_comma", [], 7), ("discarded_statement", [], 9),
+                                              ("discarded_conditional", [0], 11), ("discarded_conditional", [1], 11),
+                                              ("discarded_nested", [], 13), ("discarded_effects", [], 4),
+                                              ("discarded_deref", [], 17)):
+                with self.subTest(profile=profile["id"], function=name, arguments=arguments):
+                    trace = self.trace(name, arguments, profile=profile)
+                    self.assertEqual(trace["outcome"], {"kind": "normal", "value": expected})
+                    self.assertFalse(any(not obj["initialized"] and event["event"] == "load"
+                                         and event.get("object") == identity
+                                         for identity, obj in trace["heap"].items() for event in trace["trace"]))
 
     def test_macro_declarations_have_distinct_objects_and_cleanup(self):
         for profile in self.report["profiles"]:
@@ -606,6 +621,38 @@ int lambdas(int x) {
             self.trace("wrap", [-1])
         with self.assertRaises(IRError):
             self.trace("plus_one", [], step_limit=0)
+
+    def test_execution_bounds_require_positive_integer_indices(self):
+        for bound in (float("inf"), float("nan"), 1.5, True, "10", None, 0, -1):
+            with self.subTest(step_limit=bound), self.assertRaisesRegex(IRError, "execution bound"):
+                self.trace("plus_one", [1], step_limit=bound)
+        for index in (float("inf"), float("nan"), 1.5, True, "1", 0, -1):
+            with self.subTest(allocation_failure_at=index), self.assertRaisesRegex(IRError, "execution bound"):
+                self.trace("heap_zero", allocation_failure_at=index)
+        self.assertEqual(self.trace("heap_zero", allocation_failure_at=1)["outcome"]["kind"], "exception")
+
+    def test_contradictory_serialized_extraction_states_cannot_execute(self):
+        for status in ("unsupported", "incomplete"):
+            for result in (None, {"kind": "void"}):
+                malformed = copy.deepcopy(self.report)
+                function = next(function for function in malformed["profiles"][0]["functions"]
+                                if function["qualified_name"] == "specimen::plus_one")
+                function.update(extraction_status=status, closure_status="extracted", body=None, result_type=result)
+                with self.subTest(status=status, result=result):
+                    with self.assertRaisesRegex(IRError, "requires an extracted function body"):
+                        validate(malformed)
+                    with self.assertRaises(IRError):
+                        execute(malformed, "c++23-dev", function["id"], [1])
+                function["closure_status"] = status
+                self.assertEqual(execute(malformed, "c++23-dev", function["id"], [1])["outcome"]["kind"], "incomplete")
+
+        malformed = copy.deepcopy(self.report)
+        function = next(function for function in malformed["profiles"][0]["functions"]
+                        if function["qualified_name"] == "specimen::discarded_statement")
+        discard = next(node for node in walk_nodes(function["body"]) if node["op"] == "discard")
+        discard["place"] = None
+        with self.assertRaisesRegex(IRError, "exactly one"):
+            validate(malformed)
 
     def test_cli_writes_inspectable_ir_and_never_reuses_stale_success(self):
         with tempfile.TemporaryDirectory() as temporary:
