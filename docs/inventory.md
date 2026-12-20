@@ -65,6 +65,11 @@ unsupported. Clang diagnostics retain severity and original source locations.
 
 Function records contain:
 
+Conversion operators use libclang's `CXXConversion` cursor kind; conversion
+function templates use `FunctionTemplate`. Both use the shared function cursor
+traversal and canonical identity scheme, including references to instantiated
+conversion templates.
+
 | Field | Meaning |
 | --- | --- |
 | `id`, `usr` | Canonical identity and Clang's underlying USR. |
