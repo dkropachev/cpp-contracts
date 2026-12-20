@@ -155,12 +155,19 @@ class LifetimeComponentTests(unittest.TestCase):
         process=subprocess.run([ANTT,'check','src'],cwd=cwd,env={**os.environ,'ANTT_CACHE_DIR':str(cache)},text=True,capture_output=True,timeout=120)
         (project/'antt-component.log').write_text(process.stdout+process.stderr)
         self.assertEqual(process.returncode,0,process.stderr)
-        for index,theorem in enumerate(theorems):
-            checked=subprocess.run([CORE,'--kernel','both','--allow-native-ext','nat','--show',theorem,str(cache)],cwd=project,text=True,capture_output=True,timeout=120)
-            (project/('antt-core-component-'+str(index)+'.log')).write_text(checked.stdout+checked.stderr)
-            self.assertEqual(checked.returncode,0,checked.stderr)
-            self.assertIn('axioms: none',checked.stdout)
-            self.assertIn('"'+theorem+'"',checked.stdout)
+        # A kernel invocation checks the whole cache. Ask it to print every
+        # obligation together instead of repeating that same expensive check.
+        command=[CORE,'--kernel','both','-j','2','--allow-native-ext','nat']
+        for theorem in theorems:command+=['--show',theorem]
+        command.append(str(cache))
+        (project/'antt-core-components-command.json').write_text(json.dumps(list(map(str,command)),indent=2))
+        checked=subprocess.run(command,cwd=project,text=True,capture_output=True,timeout=120)
+        (project/'antt-core-components.log').write_text(checked.stdout+checked.stderr)
+        self.assertEqual(checked.returncode,0,checked.stderr)
+        self.assertIn('kernel: new',checked.stdout)
+        self.assertIn('kernel: proved',checked.stdout)
+        for theorem in theorems:
+            self.assertRegex(checked.stdout,'"'+theorem.replace('.','\\.')+'"[^\\n]*\\n--[^\\n]*axioms: none')
 
     def test_checked_concrete_negative_witnesses(self):
         for name,status,leak in [('double_cleanup',4,False),('missing_cleanup',1,True),('broken_ownership',5,False),('use_after_lifetime',4,False),('constructor_failure',1,True),('parameter_uaf',4,False),('nonvoid_fallthrough',4,False),('default_uninitialized',4,False)]:
