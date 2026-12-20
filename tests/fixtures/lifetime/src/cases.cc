@@ -178,4 +178,5 @@ unsigned loop_cleanup(unsigned value) {
     }
     return count;
 }
+unsigned zero_argument_cleanup() { return normal(7u); }
 }
