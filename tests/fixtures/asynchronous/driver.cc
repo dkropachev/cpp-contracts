@@ -4,6 +4,8 @@
 namespace async_fixture {
 unsigned distinct_handles(unsigned); unsigned abandoned_promise(); unsigned cancelled_future(); unsigned consumed_future();
 unsigned complete(unsigned); unsigned continuation_before(unsigned); unsigned continuation_after(unsigned);
+unsigned observe_continuation_before(unsigned); unsigned observe_continuation_after(unsigned);
+unsigned transferred_resource(unsigned);
 unsigned cancellation(); unsigned exceptional_completion(unsigned); unsigned transfer(unsigned);
 unsigned wrong_shard(); unsigned missing_transfer(); unsigned broken_transfer();
 unsigned wrong_resource_shard();
@@ -11,6 +13,7 @@ unsigned duplicate_completion(); unsigned cancel_then_complete(); unsigned never
 }
 namespace coroutine_fixture {
 unsigned resume_and_cleanup(); unsigned cancel_suspended(); unsigned destroy_before_start();
+unsigned resume_temporary(); unsigned cancel_temporary(); unsigned ready_temporary(); unsigned decline_suspension();
 }
 int main(int argc, char** argv) {
     if (argc < 2) return 2;
@@ -26,6 +29,9 @@ int main(int argc, char** argv) {
         else if (name == "complete") result = complete(value);
         else if (name == "continuation_before") result = continuation_before(value);
         else if (name == "continuation_after") result = continuation_after(value);
+        else if (name == "observe_continuation_before") result = observe_continuation_before(value);
+        else if (name == "observe_continuation_after") result = observe_continuation_after(value);
+        else if (name == "transferred_resource") result = transferred_resource(value);
         else if (name == "cancellation") result = cancellation();
         else if (name == "exceptional_completion") result = exceptional_completion(value);
         else if (name == "transfer") result = transfer(value);
@@ -39,6 +45,10 @@ int main(int argc, char** argv) {
         else if (name == "resume_and_cleanup") result = coroutine_fixture::resume_and_cleanup();
         else if (name == "cancel_suspended") result = coroutine_fixture::cancel_suspended();
         else if (name == "destroy_before_start") result = coroutine_fixture::destroy_before_start();
+        else if (name == "resume_temporary") result = coroutine_fixture::resume_temporary();
+        else if (name == "cancel_temporary") result = coroutine_fixture::cancel_temporary();
+        else if (name == "ready_temporary") result = coroutine_fixture::ready_temporary();
+        else if (name == "decline_suspension") result = coroutine_fixture::decline_suspension();
         else return 2;
         std::cout << "normal:" << result;
     } catch (unsigned value) { std::cout << "exception:" << value; }

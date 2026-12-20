@@ -106,8 +106,11 @@ class AsyncTests(unittest.TestCase):
             "complete": ([0], [19], [4294967295]),
             "continuation_before": ([0], [19], [4294967295]),
             "continuation_after": ([0], [19], [4294967295]),
+            "observe_continuation_before": ([0], [19], [4294967295]),
+            "observe_continuation_after": ([0], [19], [4294967295]),
             "exceptional_completion": ([0], [19], [4294967295]),
             "transfer": ([0], [1], [4294967295]),
+            "transferred_resource": ([0], [1], [4294967295]),
             "cancellation": ([],), "never_dispatched": ([],),
         }
         for profile in self.analysis["ir"]["profiles"]:
@@ -177,11 +180,14 @@ class AsyncTests(unittest.TestCase):
             self.assertTrue({"await_ready", "await_suspend", "await_resume", "initial_suspend", "final_suspend",
                              "__builtin_coro_size", "__builtin_coro_frame", "operator new", "operator delete"} <= names, names)
         for profile in self.analysis["ir"]["profiles"]:
-            for name, value in (("resume_and_cleanup", 1), ("cancel_suspended", 1), ("destroy_before_start", 0)):
+            for name, value in (("resume_and_cleanup", 1), ("cancel_suspended", 1), ("destroy_before_start", 0),
+                                ("resume_temporary", 111), ("cancel_temporary", 101),
+                                ("ready_temporary", 111), ("decline_suspension", 111)):
                 self.assertEqual(run(str(self.native[profile["id"]]), name).stdout, "normal:" + str(value))
 
     def test_valid_native_frame_cleanup_and_source_allocation_failure(self):
-        for name in ("resume_and_cleanup", "cancel_suspended", "destroy_before_start"):
+        for name in ("resume_and_cleanup", "cancel_suspended", "destroy_before_start", "resume_temporary",
+                     "cancel_temporary", "ready_temporary", "decline_suspension"):
             self.assertEqual(run(str(self.sanitized), name).returncode, 0)
         profile = self.analysis["ir"]["profiles"][0]
         function = self.functions(profile)["async_fixture::complete"]
@@ -190,6 +196,32 @@ class AsyncTests(unittest.TestCase):
         self.assertEqual(trace["outcome"]["exception_type"], {"kind": "external-exception", "cpp": "std::bad_alloc"})
         self.assertEqual(trace["live_resources"], [])
         self.assertEqual(trace["proof_status"], "unproved")
+
+    def test_actual_awaiter_roles_temporary_destructors_and_canonical_callee_bodies(self):
+        nontrivial = 0
+        for evidence in self.analysis["coroutine_evidence"]:
+            plan = evidence["frame_plan"]
+            self.assertEqual(plan["status"], "unproved-operation-map")
+            self.assertEqual([item["phase"] for item in plan["awaits"]], ["body", "initial", "final"])
+            self.assertFalse(plan["progress"]["inferred_from_safety"])
+            self.assertTrue(plan["blockers"])
+            definitions = {item["id"]: item for item in evidence["callees"]}
+            body = next(item for item in plan["awaits"] if item["phase"] == "body")
+            for role in ("await_ready", "await_suspend", "await_resume"):
+                call = body["calls"][role]
+                self.assertEqual(definitions[call["callee"]]["status"], "definition-captured")
+                self.assertIn("ast", definitions[call["callee"]])
+            self.assertEqual(len(plan["lexical_records"]), 1)
+            destructor = plan["lexical_records"][0]["record"]["destructor"]
+            self.assertEqual(definitions[destructor]["status"], "definition-captured")
+            if body["suspend_transition"] == "suspend-if-true":
+                nontrivial += 1
+                storage = body["storage"]
+                self.assertTrue(storage["retained_while_suspended"])
+                self.assertEqual(storage["record"]["destructor_status"], "explicit")
+                self.assertEqual(definitions[storage["record"]["destructor"]]["status"], "definition-captured")
+            self.assertTrue(any(item["status"] == "definition-unavailable" for item in definitions.values()))
+        self.assertEqual(nontrivial, 6)
 
     def test_safety_does_not_infer_progress_from_an_undispatched_message(self):
         profile = self.analysis["ir"]["profiles"][0]

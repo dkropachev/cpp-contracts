@@ -8,6 +8,7 @@ from cpp_contracts.inventory.extract import digest
 from cpp_contracts.ir.schema import IRError
 
 from .capture import coroutine_body, snapshot
+from .frames import frame_plan
 
 
 def implementation_identity():
@@ -15,9 +16,11 @@ def implementation_identity():
     lifetime = lifetime_identity()
     modules = [{"module": "cpp_contracts.asynchronous." + path.stem,
                 "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
-               for path in sorted(Path(__file__).parent.glob("*.py"))]
-    doc = Path(__file__).resolve().parents[2] / "docs/asynchronous/README.md"
-    specification = {"sha256": hashlib.sha256(doc.read_bytes()).hexdigest()} if doc.is_file() else {"state": "not-packaged"}
+               for path in sorted(Path(__file__).parent.glob("*")) if path.suffix in {".py", ".antt"}]
+    docs = Path(__file__).resolve().parents[2] / "docs/asynchronous"
+    specification = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(docs.glob("*.md"))}
+    if not specification:
+        specification = {"state": "not-packaged"}
     result = {"extractor": "cpp_contracts.asynchronous", "lifetime": lifetime,
               "modules": modules, "specification": specification}
     result["fingerprint"] = digest(result)
@@ -90,6 +93,16 @@ def validate(analysis):
                 or digest({key: value for key, value in evidence.items() if key != "fingerprint"}) != evidence.get("fingerprint")):
             raise IRError("coroutine evidence is not bound to current source extraction")
         try:
+            if frame_plan(evidence) != evidence["frame_plan"]:
+                raise IRError("coroutine operation map differs from the actual captured AST")
+            if (not isinstance(evidence["callees"], list)
+                    or len({item["id"] for item in evidence["callees"]}) != len(evidence["callees"])):
+                raise IRError("invalid canonical coroutine callee closure")
+            for item in evidence["callees"]:
+                if item["status"] not in {"definition-captured", "definition-unavailable"}:
+                    raise IRError("unknown coroutine callee state")
+                if ("ast" in item) != (item["status"] == "definition-captured"):
+                    raise IRError("coroutine callee body state differs")
             buffer = base64.b64decode(evidence["source_buffer"]["bytes_base64"], validate=True)
             if hashlib.sha256(buffer).hexdigest() != evidence["source_buffer"]["sha256"]:
                 raise IRError("coroutine source buffer changed")
@@ -105,6 +118,11 @@ def validate(analysis):
                     raise IRError("coroutine AST is not associated with its exact observing profile/context")
                 if {"path": evidence["source_buffer"]["path"], "sha256": evidence["source_buffer"]["sha256"]} not in context["dependencies"]:
                     raise IRError("coroutine source bytes differ from the active parsed dependency snapshot")
+                for source_buffer in evidence["callee_source_buffers"]:
+                    contents = base64.b64decode(source_buffer["bytes_base64"], validate=True)
+                    if (hashlib.sha256(contents).hexdigest() != source_buffer["sha256"]
+                            or {"path": source_buffer["path"], "sha256": source_buffer["sha256"]} not in context["dependencies"]):
+                        raise IRError("coroutine callee bytes differ from the active parsed dependency snapshot")
             elif context["status"] != "active-context-not-exposed-by-shared-lowerer":
                 raise IRError("unknown coroutine context evidence state")
         except IRError:

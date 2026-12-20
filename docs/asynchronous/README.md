@@ -30,6 +30,11 @@ expanded coroutine AST, including compiler-synthesized calls, while the owning
 translation unit is alive. It does not generate a hand-written suspension model.
 Those functions remain explicitly unsupported until frame storage, suspension,
 resumption, cancellation and cleanup have checked semantics and correspondence.
+The [coroutine integration plan](coroutines.md) records concrete language nodes,
+storage transitions, canonical call roles and the remaining shared-helper boundary.
+The current source map follows actual referenced definitions transitively and
+captures explicit lexical and awaiter-temporary destructors. Native temporary
+cases also cover ready awaits and boolean suspend calls that decline suspension.
 The shared Lowerer supplies its exact active profile, inventory compilation
 context, translation unit, working directory, parse arguments and parsed
 dependency hashes. Capture copies those values and joins them to that profile's
@@ -64,6 +69,32 @@ outcomes `unproved`, with MIR explicitly unproved. The checked component profile
 is C++23 debug; the other profiles are unexamined for these proofs. The report
 lists the shared strategy's scalar-allocation and scalar-exception-unwinding
 assumptions. None supplies an unproved internal callee body or scheduler fact.
+
+Additional checked components cover cancellation with exactly one release,
+wrong-shard rejection, broken-transfer rejection and an undispatched message
+remaining pending. Scalar allocation failure is explicitly covered and does not
+become a successful completion. Deliberately false normal outcomes for the
+wrong-shard and broken-transfer entries are refused; concrete exceptional model
+outcomes have both kernel checks. These are policy guards in the actual miniature
+source, with heap cleanup, rather than a general shard-ownership theorem.
+
+The continuation observers compare the actual callback result with unsigned
+machine addition for every input, including wraparound. A transferred-resource
+entry checks the owner/destination updates and reads the actual scalar allocation.
+Their full source-contract, safety, cleanup and exhaustive expected-outcome
+obligations are generated, but the current checker reaches step/depth limits.
+Those three required proofs remain unproved. The component tests separately
+check this visible resource-limit classification; a passing test run does not
+discharge these pending obligations. Failed projects and bounded proof-tuning
+attempts are retained with unchanged propositions, models and input domains.
+`AsyncProofStrategy` optionally decomposes the shared generator's proof scripts
+into a lemma for every literal environmental vector, then stitches the original
+universally quantified propositions back together with exhaustive cases. It
+retains source parameter quantifiers, original signatures and models, and binds
+the complete vector list, installed code and bounded tactic profile. The real
+checker and both kernels still decide each result. This proof decomposition has
+not resolved the transferred-resource obligation: its successful-allocation
+vectors still reach tactic limits, so no subset is promoted to a full proof.
 
 Run `python3 -m unittest discover -s tests -p test_async_components.py -v` with
 actual `ANTT`, `ANTT_CORE` and `RATTLE_SOURCE` paths. Without those checker

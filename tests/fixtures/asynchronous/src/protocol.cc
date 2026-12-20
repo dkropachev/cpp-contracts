@@ -186,6 +186,18 @@ unsigned continuation_after(unsigned value) {
     future_then(state);
     return state.continuation_value;
 }
+unsigned observe_continuation_before(unsigned input) {
+    unsigned expected = input + 1u;
+    unsigned actual = continuation_before(input);
+    if (actual != expected) return 99u;
+    return 2u;
+}
+unsigned observe_continuation_after(unsigned input) {
+    unsigned expected = input + 1u;
+    unsigned actual = continuation_after(input);
+    if (actual != expected) return 99u;
+    return 2u;
+}
 unsigned cancellation() {
     State state(0u);
     future_then(state);
@@ -206,6 +218,14 @@ unsigned transfer(unsigned destination) {
     unsigned value = future_get(state);
     unsigned resource = read_resource(state);
     return value + resource;
+}
+unsigned transferred_resource(unsigned destination) {
+    State state(0u);
+    send(state, destination, true);
+    receive(state, destination);
+    if (state.current_shard != destination || state.owner_shard != destination ||
+        state.resource_owner != destination || state.queued != 0u) return 0u;
+    return *state.resource;
 }
 unsigned wrong_shard() {
     State state(0u);
