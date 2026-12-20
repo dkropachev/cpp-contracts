@@ -9,7 +9,7 @@ import unittest
 
 from cpp_contracts.contracts import lint
 from cpp_contracts.inventory import inventory, SourceContext, canonical_identity, function_cursors
-from cpp_contracts.ir import IRError
+from cpp_contracts.ir import IRError, validate_lifecycle_capture_receipt
 from cpp_contracts.ir.clang import IRClang
 from cpp_contracts.ir.schema import walk_nodes
 from cpp_contracts.lifetime import extract_lifetime, execute, current_implementation
@@ -45,8 +45,11 @@ class NativeLifetimeTests(unittest.TestCase):
                     if c.kind(target)=='CXXConstructor':owners.add(identity)
                 pending.extend(c.children(node))
         cls.selection=tuple(sorted(selected));cls.owners=(sorted(owners)[0],)
-        cls.ir=extract_lifetime(*cls.inputs,**cls.options,selected_definitions=cls.selection,native_lifecycle_owners=cls.owners)
+        cls.capture_receipts=[]
+        cls.ir=extract_lifetime(*cls.inputs,**cls.options,selected_definitions=cls.selection,
+            native_lifecycle_owners=cls.owners,native_lifecycle_receipts=cls.capture_receipts)
         (cls.artifacts/'ir.json').write_text(json.dumps(cls.ir,indent=2))
+        (cls.artifacts/'capture-receipts.json').write_text(json.dumps(cls.capture_receipts,indent=2))
         cls.contracts=lint(inventory(*cls.inputs,**cls.options))
         (cls.artifacts/'contracts.json').write_text(json.dumps(cls.contracts,indent=2))
         cls.functions={f['qualified_name']:f for f in cls.ir['profiles'][0]['functions']}
@@ -76,7 +79,7 @@ class NativeLifetimeTests(unittest.TestCase):
         self.assertNotEqual(self.ir['implementation'],current_implementation(selected_definitions=self.selection))
 
     def test_translation_receiver_field_and_cleanup_mutations_are_rejected(self):
-        for mutation in ('condition','callback','binding','cleanup','owner'):
+        for mutation in ('condition','callback','binding','cleanup','owner','parameters'):
             bad=copy.deepcopy(self.ir);native=bad['profiles'][0]['native_supporting_definitions'][0]
             wrapper=next(n for n in walk_nodes(native['body'])if n['op']=='native-lifecycle-body')
             if mutation=='condition':
@@ -85,11 +88,29 @@ class NativeLifetimeTests(unittest.TestCase):
                 next(n for n in walk_nodes(wrapper['body'])if n['op']=='call')['target']='clang:'+'0'*64
             elif mutation=='binding':wrapper['definition_fingerprint']='0'*64
             elif mutation=='cleanup':native['body']['cleanups']=[]
+            elif mutation=='parameters':native['parameters']=[]
             else:
                 caller=next(f for f in bad['profiles'][0]['functions']if f['qualified_name']=='native_normal')
                 record=next(n['variable']['type']for n in walk_nodes(caller['body'])if n['op']=='construct')
                 record['destructor']='native-lifecycle:'+'0'*64
             with self.subTest(mutation=mutation),self.assertRaises(IRError):validate(bad)
+
+    def test_fresh_semantic_ir_equal_and_both_full_capture_receipts_retained(self):
+        receipts=[]
+        replay=extract_lifetime(*self.inputs,**self.options,selected_definitions=self.selection,
+            native_lifecycle_owners=self.owners,native_lifecycle_receipts=receipts)
+        (self.artifacts/'replay-ir.json').write_text(json.dumps(replay,indent=2))
+        (self.artifacts/'replay-capture-receipts.json').write_text(json.dumps(receipts,indent=2))
+        self.assertEqual(self.ir,replay)
+        self.assertEqual(len(self.capture_receipts),1)
+        self.assertEqual(len(receipts),1)
+        descriptor=self.ir['profiles'][0]['native_supporting_definitions'][0]['native_lifecycle_definition']
+        for receipt in [*self.capture_receipts,*receipts]:
+            validate_lifecycle_capture_receipt(receipt,descriptor=descriptor)
+            bad=copy.deepcopy(receipt);bad['fingerprint']='0'*64
+            with self.assertRaises(IRError):validate_lifecycle_capture_receipt(bad,descriptor=descriptor)
+        self.assertNotEqual(self.capture_receipts,receipts)
+        self.assertNotIn('capture_receipt',json.dumps(self.ir))
 
     @unittest.skipUnless(ANTT.is_file()and CORE.is_file(),'actual AnTT and both kernels required')
     def test_four_source_cleanup_paths_have_checked_nonvacuous_outcomes(self):
