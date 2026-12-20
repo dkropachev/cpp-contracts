@@ -5,6 +5,7 @@ never acceptance evidence for #9; final acceptance requires the pinned image.
 """
 
 import copy
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,10 @@ from cpp_contracts.inventory import inventory
 from cpp_contracts.ir import extract_ir
 from cpp_contracts.ir.execute import execute
 from cpp_contracts.verification.check import ProofTools, provenance, source_inputs
+from cpp_contracts.verification import (assess_source_contracts, BackendConfig, backend_identity,
+                                       GeneratedProject, rattle_build_file, ScalarStrategy, VerificationError)
+from cpp_contracts.verification.backend import validate_verdict_action_graph
+from cpp_contracts.verification.strategy import select_backend, validate_manifest, verification_input_fingerprint
 from cpp_contracts.verification.generate import generate, generate_counterexample, Unsupported
 
 
@@ -39,15 +44,40 @@ CONDITIONS = {
 }
 
 
+class SourceOnlyScalarStrategy(ScalarStrategy):
+    """Exercise honest component-only generation without an executable emitter."""
+
+    @staticmethod
+    def generate(*arguments):
+        raise Unsupported("independent executable emitter is not available")
+
+    @staticmethod
+    def generate_source_contracts(ir, profile_id, function_id, contract, contracts, directory, rattle_root, antt_root):
+        manifest = ScalarStrategy.generate(ir, profile_id, function_id, contract, contracts,
+                                           directory, rattle_root, antt_root)
+        retained = tuple(name for name in manifest.files if name.startswith(("antt/", "specification/")))
+        for name in set(manifest.files) - set(retained):
+            (Path(directory) / name).unlink()
+        return replace(manifest, files=retained)
+
+
 class VerificationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.temporary = tempfile.TemporaryDirectory()
+        artifacts = os.environ.get("CPP_CONTRACTS_TEST_ARTIFACTS")
+        cls.keep_artifacts = bool(artifacts)
+        if artifacts:
+            Path(artifacts).mkdir(parents=True, exist_ok=True)
+        cls.temporary = tempfile.TemporaryDirectory(prefix="verification-", dir=artifacts, delete=not cls.keep_artifacts)
         cls.root = Path(cls.temporary.name) / "source"
         shutil.copytree(Path(__file__).parent / "fixtures/verification", cls.root)
         cls.database = cls.root / "compile_commands.json"
         cls.database.write_text(json.dumps([{"directory": str(cls.root), "file": "src/cases.cc",
                                             "arguments": ["clang++", "-c", "src/cases.cc"]}]))
+        subprocess.run(["git", "init", "-q", str(cls.root)], check=True)
+        subprocess.run(["git", "-C", str(cls.root), "add", "."], check=True)
+        subprocess.run(["git", "-C", str(cls.root), "-c", "commit.gpgsign=false", "-c", "user.name=Verification fixture",
+                        "-c", "user.email=verification@example.invalid", "commit", "-qm", "Record actual C++ proof fixtures"], check=True)
         cls.inputs = (cls.root, cls.database, ENVIRONMENT / "profiles.json", ENVIRONMENT / "toolchain.lock.json")
         cls.options = {"selected_profiles": ["c++23-dev"], "include_prefixes": ["src"]}
         cls.inventory = inventory(*cls.inputs, **cls.options)
@@ -74,14 +104,75 @@ class VerificationTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.temporary.cleanup()
+        if not cls.keep_artifacts:
+            cls.temporary.cleanup()
 
     def project(self, name):
         root = Path(tempfile.mkdtemp(dir=self.temporary.name))
         project = root / "project"
         function = self.functions[name]
-        generate(function, self.joined[function["id"]], project, RATTLE, RATTLE.parent / "antt")
+        ScalarStrategy.generate(self.ir, self.profile["id"], function["id"], self.joined[function["id"]],
+                                self.contracts, project, RATTLE, RATTLE.parent / "antt")
         return project
+
+    def test_strategy_manifest_cannot_supply_a_verdict_or_change_the_semantics(self):
+        function = self.functions["identity"]
+        contract = self.joined[function["id"]]
+        project = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "project"
+        manifest = ScalarStrategy.generate(self.ir, self.profile["id"], function["id"], contract,
+                                           self.contracts, project, RATTLE, RATTLE.parent / "antt")
+        expected = verification_input_fingerprint(self.ir, self.profile["id"], function["id"], contract, self.contracts)
+        validate_manifest(manifest, semantics=self.ir["semantics"], input_fingerprint=expected, project=project)
+        for invalid in ({"outcome": "proved"}, replace(manifest, semantics="other.v1"),
+                        replace(manifest, input_fingerprint="stale"), replace(manifest, source_contracts=("std.Nat.add_comm",)),
+                        replace(manifest, files=("../unrelated.antt",))):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                validate_manifest(invalid, semantics=self.ir["semantics"], input_fingerprint=expected, project=project)
+        build = project / "BUILD.bazel"
+        build.write_text(build.read_text().replace('name = "checked",', 'name = "checked", proved = False,'))
+        with self.assertRaises(ValueError):
+            validate_manifest(manifest, semantics=self.ir["semantics"], input_fingerprint=expected, project=project)
+
+    def test_backend_selection_binds_exact_safe_build_and_rejects_flag_mutations(self):
+        for invalid in ({"preset": "baseline"}, {"preset": "dev", "whole_program": True},
+                        {"fallback": 1}, {"whole_program": "false"}, {"preset": "o3 --unproved"}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                BackendConfig(**invalid)
+        with self.assertRaises(ValueError):
+            backend_identity({"preset": "o3", "status": "checked"})
+        function = self.functions["identity"]
+        contract = self.joined[function["id"]]
+        for config in (BackendConfig(), BackendConfig("o3"), BackendConfig("o3", True), BackendConfig("o3", True, True)):
+            with self.subTest(config=config):
+                project = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "project"
+                manifest = ScalarStrategy.generate(self.ir, self.profile["id"], function["id"], contract,
+                                                   self.contracts, project, RATTLE, RATTLE.parent / "antt")
+                arguments = dict(semantics=self.ir["semantics"], project=project,
+                                 input_fingerprint=manifest.input_fingerprint)
+                selected = select_backend(manifest, backend=config, **arguments)
+                self.assertEqual(selected.backend, config)
+                self.assertEqual((project / "BUILD.bazel").read_text(), rattle_build_file(config))
+                self.assertNotEqual(backend_identity(config)["fingerprint"], backend_identity(replace(config, fallback=not config.fallback))["fingerprint"])
+                for injection in ('proved = False, ', 'axioms = ["Prim.Axiom.lem"], ',
+                                  'unproved = ["verified"], ', 'baseline = True, '):
+                    (project / "BUILD.bazel").write_text(rattle_build_file(config).replace('name = "checked", ', 'name = "checked", ' + injection))
+                    with self.assertRaises(ValueError):
+                        select_backend(selected, backend=config, **arguments)
+                    with self.assertRaises(VerificationError):
+                        ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=config).check(project, manifest=selected)
+                (project / "BUILD.bazel").write_text(rattle_build_file(config))
+                with self.assertRaises(VerificationError):
+                    ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=replace(config, fallback=not config.fallback)).check(project, manifest=selected)
+                module = project / "MODULE.bazel"
+                module.write_text(module.read_text().replace(str(RATTLE.resolve()), "/unrelated/compiler"))
+                with self.assertRaises(VerificationError):
+                    ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=config).check(project, manifest=selected)
+        # Missing or unrelated action captures cannot certify a backend association.
+        graph = Path(self.temporary.name) / "invalid-actions.json"
+        for data in ({}, {"actions": [{"mnemonic": "RattleVerdict", "arguments": ["rattle", "verdict"]}]}):
+            graph.write_text(json.dumps(data))
+            with self.assertRaises(ValueError):
+                validate_verdict_action_graph(graph, BackendConfig())
 
     def antt(self, project, *, counterexample=False):
         tools = ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL)
@@ -148,6 +239,11 @@ class VerificationTests(unittest.TestCase):
         self.assertNotEqual(original, binding(profile={**self.profile, "input_fingerprint": "changed"}))
         self.assertNotEqual(original, binding(tools={"checker_binary_sha256": "b"}))
         self.assertNotEqual(original, binding(ir={**self.ir, "implementation": {"fingerprint": "changed"}}))
+        class ConditionalScalarStrategy(ScalarStrategy):
+            external_assumptions = ("explicit-strategy-boundary-v1",)
+        conditional = provenance(self.ir, self.profile, function, contract, self.contracts, {},
+                                 strategy=ConditionalScalarStrategy())
+        self.assertIn("explicit-strategy-boundary-v1", conditional["external_assumptions"])
 
     def test_stale_source_and_contract_join_is_rejected(self):
         root = Path(self.temporary.name) / "changed-source"
@@ -159,6 +255,69 @@ class VerificationTests(unittest.TestCase):
         from cpp_contracts.verification import VerificationError
         with self.assertRaises(VerificationError):
             source_inputs(root, database, *self.inputs[2:], **self.options)
+
+    @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file(), "requires real pinned AnTT tools")
+    def test_actual_high_level_component_assessment_never_certifies_missing_mir(self):
+        output = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "assessment"
+        tools = ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL)
+        report = assess_source_contracts(*self.inputs, output, tools, **self.options,
+                                        counterexamples={self.functions["broken"]["id"]: [0]})
+        self.assertEqual(report["kind"], "source-contract-assessment")
+        self.assertEqual(report["status"], "unproved")
+        functions = {f["qualified_name"].split("::")[-1]: f for f in report["profiles"][0]["functions"]}
+        for name in CONDITIONS.keys() - {"broken"}:
+            item = functions[name]
+            self.assertEqual(item["outcome"], "unproved", item)
+            self.assertEqual(item["checks"]["source_contract"]["status"], "checked", item)
+            self.assertEqual(item["checks"]["source_contract_kernel"]["status"], "checked", item)
+            self.assertEqual(item["checks"]["ir_to_rattle_mir"]["status"], "unproved", item)
+        self.assertEqual(functions["broken"]["outcome"], "unproved")
+        self.assertNotIn("counterevidence", functions["broken"])
+        self.assertFalse(any(f["outcome"] in {"proved", "violated"} for f in functions.values()))
+        self.assertTrue((output / "report.json").is_file())
+        self.assertEqual(report["profiles"][1]["status"], "unexamined")
+        self.assertEqual(report["strategy"]["semantics"], self.ir["semantics"])
+        with self.assertRaises(VerificationError):
+            assess_source_contracts(*self.inputs, output, tools, **self.options)
+
+    @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file(), "requires real pinned AnTT tools")
+    def test_actual_source_only_strategy_needs_no_placeholder_rattle_program(self):
+        output = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "source-only"
+        strategy = SourceOnlyScalarStrategy()
+        report = assess_source_contracts(*self.inputs, output, ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL),
+                                        strategy=strategy, **self.options)
+        self.assertEqual(report["status"], "unproved")
+        identity = next(f for f in report["profiles"][0]["functions"] if f["qualified_name"] == "checked::identity")
+        project = output / identity["binding"]["fingerprint"]
+        self.assertEqual(identity["outcome"], "unproved")
+        self.assertEqual(identity["checks"]["source_contract_kernel"]["status"], "checked", identity)
+        self.assertFalse((project / "src/main.rt").exists())
+        self.assertFalse((project / "BUILD.bazel").exists())
+        self.assertFalse((project / "rattle.log").exists())
+        with self.assertRaises(Unsupported):
+            strategy.generate()
+        with self.assertRaises(ValueError):
+            validate_manifest(GeneratedProject(**identity["manifest"]), semantics=self.ir["semantics"],
+                              input_fingerprint=identity["manifest"]["input_fingerprint"], project=project)
+
+    @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file(), "requires real pinned AnTT tools")
+    def test_actual_o3_component_assessment_binds_configuration_without_claiming_codegen(self):
+        output = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "o3-assessment"
+        config = BackendConfig("o3", True, False)
+        tools = ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=config)
+        report = assess_source_contracts(*self.inputs, output, tools, **self.options)
+        self.assertEqual(report["status"], "unproved")
+        self.assertEqual(report["backend"], backend_identity(config))
+        identity = next(f for f in report["profiles"][0]["functions"] if f["qualified_name"] == "checked::identity")
+        self.assertEqual(identity["outcome"], "unproved")
+        self.assertEqual(identity["checks"]["source_contract_kernel"]["status"], "checked")
+        self.assertEqual(identity["binding"]["tools"]["backend"], backend_identity(config))
+        self.assertEqual(identity["manifest"]["backend"], {"preset": "o3", "whole_program": True, "fallback": False})
+        self.assertEqual((output / identity["binding"]["fingerprint"] / "BUILD.bazel").read_text(), rattle_build_file(config))
+        self.assertNotIn("backend_action_graph", identity["checks"])
+        self.assertNotIn("artifacts", identity["checks"]["ir_to_rattle_mir"])
+        self.assertNotEqual(tools.identity(json.loads(self.inputs[3].read_text()), proof_scope="source-contracts"),
+                            replace(tools, backend=BackendConfig()).identity(json.loads(self.inputs[3].read_text()), proof_scope="source-contracts"))
 
     @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file(), "requires real pinned AnTT tools")
     def test_actual_antt_contracts_and_both_kernels(self):
@@ -205,6 +364,12 @@ class VerificationTests(unittest.TestCase):
             with self.subTest(correct_fixture=name):
                 checked = tools.check(self.project(name))
                 self.assertEqual(checked["outcome"], "proved", checked)
+                self.assertIn("bazel-bin/checked.verdict", checked["checks"]["ir_to_rattle_mir"]["artifacts"])
+                self.assertEqual(checked["checks"]["backend_action_graph"]["status"], "checked")
+        optimized = replace(tools, backend=BackendConfig("o3", True))
+        checked = optimized.check(self.project("identity"))
+        self.assertEqual(checked["outcome"], "proved", checked)
+        self.assertEqual(checked["backend"], backend_identity(optimized.backend))
         for mutation in ("program", "encoding"):
             with self.subTest(mutation=mutation):
                 project = self.project("identity")
