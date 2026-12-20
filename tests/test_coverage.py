@@ -53,6 +53,7 @@ class CoverageTests(unittest.TestCase):
             for entry in profile["functions"]:
                 item = grouped.setdefault(entry["id"], (entry, {}))
                 item[1][profile["id"]] = {k: entry[k] for k in ("source_fingerprint", "dependency_fingerprint")}
+                item[1][profile["id"]]["input_fingerprint"] = profile["input_fingerprint"]
         for path in self.root.glob("*.contracts.hpp"):
             lines = path.read_text().splitlines()
             for index, line in enumerate(lines):

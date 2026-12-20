@@ -99,6 +99,8 @@ class Serialize:
         raise Unsupported("no checked expression rule for " + op)
 
     def code(self, node):
+        if isinstance(node, list):
+            raise Unsupported("declaration groups need checked local/lifetime semantics")
         op = node["op"]
         if op == "scope":
             if len(node["statements"]) != 1 or node["cleanup"] != {
