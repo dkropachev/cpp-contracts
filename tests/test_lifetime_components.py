@@ -210,28 +210,65 @@ class LifetimeComponentTests(unittest.TestCase):
             (project/'specification/src/Lib.antt').read_text().split('abbrev pub program : Code\nprogram = ',1)[1].split('\n\n',1)[0])
         # Generation itself is never an actual proof verdict.
         self.assertFalse(hasattr(manifest,'outcome'))
+        self.assertIn('cpp_contracts_checked.source_form',manifest.source_contracts)
+        self.assertIn('cpp_contracts_checked.source_zero_tail',manifest.source_contracts)
+        self.check_project(project,manifest.source_contracts)
+
+    def test_generic_full_store_relations_cover_moves_exceptions_and_repeated_calls(self):
+        for name in ('transfer','exceptional','default_observe_twice','escaping_payload'):
+            with self.subTest(name=name):
+                function=self.functions[name];contract=self.joined['c++23-dev',function['id']]
+                project=self.artifacts/('full-state-'+name)
+                manifest=LifetimeStrategy(expected_outcomes={function['id']:expected_cases(name)}).generate(
+                    self.ir,'c++23-dev',function['id'],contract,self.contracts,project,self.tools.rattle_root,self.tools.antt_root)
+                self.check_project(project,manifest.source_contracts)
+
+    def test_wrong_full_store_summary_is_rejected(self):
+        function=self.functions['normal'];contract=self.joined['c++23-dev',function['id']]
+        project=self.artifacts/'wrong-full-store-summary'
+        LifetimeStrategy().generate(self.ir,'c++23-dev',function['id'],contract,self.contracts,
+            project,self.tools.rattle_root,self.tools.antt_root)
+        path=project/'specification/src/Lib.antt';text=path.read_text()
+        needle='(cond (eqb cell_index 0) 1 '
+        self.assertIn(needle,text)
+        path.write_text(text.replace(needle,'(cond (eqb cell_index 0) 2 ',1))
+        process=subprocess.run([ANTT,'check','src'],cwd=project/'specification',
+            env={**os.environ,'ANTT_CACHE_DIR':str(project/'proof-cache')},text=True,capture_output=True,timeout=120)
+        (project/'antt-rejected.log').write_text(process.stdout+process.stderr)
+        self.assertNotEqual(process.returncode,0)
+        self.assertIn('source_form',process.stdout+process.stderr)
 
     @unittest.skipUnless(shutil.which('rustc'),'the accepted image Rust compiler is required')
     def test_independent_executable_native_outcomes(self):
         # The emitted store machine contains only safe unsigned scalar code.
         # Even negative modeled paths execute no native dangling-pointer access.
         from cpp_contracts.lifetime.rattle import Emit
+        from cpp_contracts.lifetime.target import simplified_program
         sources=[];checks=[];cases=0
         names=(*POSITIVE,'double_cleanup','missing_cleanup','broken_ownership','use_after_lifetime',
             'constructor_failure','parameter_uaf','nonvoid_fallthrough','default_uninitialized')
         for index,name in enumerate(names):
             function=self.functions[name];emitter=Emit(self.ir,'c++23-dev',function['id'],self.contracts)
-            code=emitter.render().split('\n#[total]\nfn main()',1)[0]
-            code=code.replace('#![targets("x86_64-linux")]','').replace('#[total]','')
-            code=code.replace('pub fn verified(',f'fn case{index}(')
-            code='\n'.join(line for line in code.splitlines()if not line.strip().startswith('ensures'))
+            original=emitter.render()
+            choices={'p'+str(i)for i,item in enumerate(emitter.inputs)if item['kind']!='source-parameter'}
+            simplified=simplified_program(original,choices,emitter.address)
+            def native(text,function_name):
+                code=text.split('\n#[total]\nfn main()',1)[0]
+                code=code.replace('#![targets("x86_64-linux")]','').replace('#[total]','')
+                code=code.replace('pub fn verified(',f'fn {function_name}(')
+                return '\n'.join(line for line in code.splitlines()if not line.strip().startswith('ensures'))
+            code=native(original,f'case{index}')
             sources.append(code)
+            sources.append(native(simplified,f'simplified{index}'))
             for value in (0,19,4294967295):
                 arguments=['false' if p['type']['kind']=='bool'else str(value) for p in function['parameters']]
                 outcomes=expected_cases(name)if name in POSITIVE else [{'choices':[0]*(len(emitter.inputs)-len(arguments))}]
                 for outcome in outcomes:
                     params=arguments+[str(v) for v in outcome['choices']]
                     def call(cell):return f'case{index}('+', '.join(params+[str(cell)])+')'
+                    for cell in (*range(emitter.address+2),18446744073709551615):
+                        candidate=f'simplified{index}('+', '.join(params+[str(cell)])+')'
+                        checks.append(f'assert_eq!({call(cell)},{candidate},"full store {name} cell {cell}");')
                     if name in POSITIVE:
                         status={'normal':1,'exception':2,'terminate':3}[outcome['kind']]
                         checks.append(f'assert_eq!({call(0)},{status});')

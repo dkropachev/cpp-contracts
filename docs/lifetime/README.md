@@ -225,3 +225,23 @@ supplemental; it is not the verification semantics. `test_lifetime_components.py
 uses the shared source assessor and real AnTT/both-kernel executables. Its source
 assessment is always unproved. Set `CPP_CONTRACTS_TEST_ARTIFACTS` to a fresh path
 to retain source, contracts, encodings, projects and receipts.
+
+
+The full generator retains `specification/inputs/imperative.rt`, its independent
+original-IR traversal, before a closed target-language compiler pass propagates
+constants and removes guards. The executable still performs scalar store writes;
+it never calls the specification or reads the serialized V during generation.
+`source_form` separately checks equality between that same V and the compiler's
+full-store summary. The four source claims keep their original propositions.
+The shared driver checks both kernels for the summary and `source_zero_tail`,
+then checks the actual generated Rattle function and its executable verdict.
+A tactic or resource failure leaves the obligation unproved.
+
+The Rattle selector and returned cells are unsigned64 machine values. Its MIR
+contract quantifies those actual machine domains, with original unsigned32/64 or
+boolean source inputs. The source-form theorem separately quantifies unbounded
+natural environmental values and cell indices. All allocated cells fit below
+2^64. The checked zero-tail theorem permits a virtual-store lifting that selects
+machine cells below 2^64 and returns zero above that domain. This describes the
+closed, initially zero store used here; it supplies no arbitrary initial-heap
+or external-record entry guarantee.

@@ -360,17 +360,33 @@ def generate(ir, profile_id, function_id, contract, contracts, directory, rattle
     root = Path(directory)
     encoding = json.loads((root/'specification/inputs/encoding.json').read_text())
     emitter = Emit(ir, profile_id, function_id, contracts)
-    if emitter.origins != encoding['origins'] or emitter.inputs != encoding['inputs']:
+    if (emitter.origins != encoding['origins'] or emitter.inputs != encoding['inputs']
+            or getattr(emitter,'tags',{}) != encoding['exception_types']):
         raise Unsupported('independent executable/source allocation or input association differs')
-    files = {'src/main.rt':emitter.render(),
-        'proofs/Lib.antt':'pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic\n',
+    from .target import simplified_program
+    from .fullstate import generate as full_store_proof, PROOF_IMPORTS
+    original = emitter.render()
+    choices = {'p'+str(i) for i,item in enumerate(emitter.inputs) if item['kind']!='source-parameter'}
+    executable = simplified_program(original, choices, emitter.address)
+    proof, mirror = full_store_proof(original, emitter.inputs, emitter.address)
+    specification = root/'specification/src/Lib.antt'
+    augmented = PROOF_IMPORTS+specification.read_text()+proof
+    files = {'src/main.rt':executable, 'proofs/Lib.antt':mirror,
+        'specification/src/Lib.antt':augmented,
+        'specification/inputs/imperative.rt':original,
         'BUILD.bazel':RATTLE_BUILD_FILE,'MODULE.bazel':rattle_module_file(rattle_root)}
     for source in sorted((root/'specification/src').glob('*.antt')):
-        files['specs/'+source.name] = source.read_text().replace('cpp_contracts_checked.', 'Rattle.checked.specs.')
+        text = augmented if source.name=='Lib.antt' else source.read_text()
+        files['specs/'+source.name] = text.replace('cpp_contracts_checked.', 'Rattle.checked.specs.')
     files['specs/Lib.antt'] = 'pub from Rattle.checked.specs.Lifetime use bit\n'+files['specs/Lib.antt']
     files['specification/inputs/executable-layout.json'] = json.dumps({'inputs':emitter.inputs,
-        'origins':emitter.origins,'cells':emitter.address,'relation':'universal final store cell, including status, payload, exception tag, lifetime, initialization and storage',
+        'origins':emitter.origins,'cells':emitter.address,
+        'runtime_selector_type':'u64', 'runtime_cell_type':'u64',
+        'virtual_store_lifting':'run the machine selector below 2^64; zero above that domain; source_zero_tail proves zero outside the finite cell layout',
+        'initial_store':'closed scalar source boundary, all cells zero',
+        'relation':'all original machine inputs and all u64 final store selectors, including status, payload, exception tag, lifetime, initialization and storage; source_form and source_zero_tail separately cover unbounded Nat selectors',
         'source':'original canonical IR closure; executable does not read encoding.program or encoding.encoded'},indent=2)
     for name, content in files.items():
         path=root/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_text(content)
-    return tuple(paths)+tuple(files), theorems
+    return tuple(dict.fromkeys((*paths,*files))), (*theorems,
+        'cpp_contracts_checked.source_form','cpp_contracts_checked.source_zero_tail')
