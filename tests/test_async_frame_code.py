@@ -14,7 +14,8 @@ PACKAGE=Path(__file__).resolve().parents[1]/'cpp_contracts'
 ROOTS=('retained_suspended','retained_final','destroyed_resume_refused','final_resume_refused',
        'resume_changes_lifecycle','suspend_false_resumes','suspend_throw_resumes_and_rethrows',
        'active_scope_destroys','suspend_true_retains','suspend_void_retains','done_at_final_suspend',
-       'done_at_body_suspend','done_while_running_refused','false_cannot_resume_destroyed','destroyed_destroy_refused')
+       'done_at_body_suspend','done_while_running_refused','false_cannot_resume_destroyed','destroyed_destroy_refused',
+       'step_retains_suspended_pc','step_advances_unchanged_running_pc','step_retains_reentered_pc')
 
 
 class FrameSlotTests(unittest.TestCase):
@@ -79,6 +80,20 @@ class FrameRuleTests(unittest.TestCase):
         checked=self.check(root,proof)
         self.assertNotEqual(checked.returncode,0)
         self.assertIn('active_scope_destroys',checked.stdout+checked.stderr)
+
+    def test_overwriting_a_suspended_or_reentered_pc_is_refused(self):
+        root,proof=self.project('bad-step-pc')
+        path=root/'model/src/Lifetime.antt';text=path.read_text()
+        start=text.index('frame_step state pc current next body =')
+        end=text.index('\nabbrev pub frame_suspend',start)
+        path.write_text(text[:start]+'''frame_step state pc current next body =
+  branch (both (equal (cell (literal state)) (literal 3))
+               (equal (cell (literal pc)) (literal current)))
+    (sequence body (write (literal pc) (literal next))) skip
+'''+text[end:])
+        checked=self.check(root,proof)
+        self.assertNotEqual(checked.returncode,0)
+        self.assertIn('step_retains_suspended_pc',checked.stdout+checked.stderr)
 
 
 if __name__=='__main__':unittest.main()

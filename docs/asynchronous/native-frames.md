@@ -110,3 +110,11 @@ canonical callee. Its common IR descriptors and types are checked. This is sourc
 lowering evidence; complete factory execution is still unsupported until initial
 await, persistent frame storage, PC transitions and cleanup have a checked
 interpretation. No source/kernel, MIR or progress theorem follows from this test.
+
+The generic `frame_step` advances its PC only if the body returns normally with
+that same PC and lifecycle still running. A body that suspends or reenters a
+later continuation keeps the new saved PC. Three full-store equations quantify
+over the body `Code`, all natural inputs and stores, with explicit before/after
+conditions. The frame-rule test checks all 18 named roots with both kernels and
+rejects the old unconditional PC overwrite. These generic equations do not yet
+establish the complete source coroutine or an independent MIR correspondence.

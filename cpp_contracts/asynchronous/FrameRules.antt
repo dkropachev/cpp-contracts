@@ -3,7 +3,7 @@ from Prim.Native.Nat use ℕ
 from native.Bool use eqb
 from std.Bool use true, false
 from std.Path use ◌≡◌, refl, fun_ext
-from cpp_contracts_checked.Lifetime use Code, skip, run, frame_scope_cleanup, frame_resume, frame_await_suspend_bool, frame_await_suspend_void, frame_done, frame_destroy
+from cpp_contracts_checked.Lifetime use Code, skip, run, frame_scope_cleanup, frame_resume, frame_await_suspend_bool, frame_await_suspend_void, frame_done, frame_destroy, frame_step
 from cpp_contracts_checked.ScalarLifetime use put
 
 pub retained_suspended : (body : Code) (inputs memory : ℕ → ℕ) → eqb (memory 9) 2 ≡ true → run (frame_scope_cleanup 9 body) inputs memory ≡ memory
@@ -50,3 +50,14 @@ false_cannot_resume_destroyed invocation inputs memory after call normal returne
 
 pub destroyed_destroy_refused : (body release : Code) (inputs memory : ℕ → ℕ) → memory 8 ≡ 0 → (run (frame_destroy 8 9 body release) inputs memory) 0 ≡ 4
 destroyed_destroy_refused body release inputs memory dead = rw (dead) refl
+
+-- A source segment can suspend or reenter another continuation. Advancing its
+-- old PC after that call would overwrite the actual saved continuation.
+pub step_retains_suspended_pc : (body : Code) (inputs memory after : ℕ → ℕ) → memory 9 ≡ 3 → memory 10 ≡ 0 → run body inputs memory ≡ after → after 0 ≡ 0 → after 9 ≡ 2 → run (frame_step 9 10 0 1 body) inputs memory ≡ after
+step_retains_suspended_pc body inputs memory after active pc call returned suspended = rw (active) (rw (pc) (rw (call) (fun_ext (λ index. grind only (returned, suspended)))))
+
+pub step_advances_unchanged_running_pc : (body : Code) (inputs memory after : ℕ → ℕ) → memory 9 ≡ 3 → memory 10 ≡ 0 → run body inputs memory ≡ after → after 0 ≡ 0 → after 9 ≡ 3 → after 10 ≡ 0 → run (frame_step 9 10 0 1 body) inputs memory ≡ put after 10 1
+step_advances_unchanged_running_pc body inputs memory after active pc call returned running unchanged = rw (active) (rw (pc) (rw (call) (fun_ext (λ index. grind only (returned, running, unchanged)))))
+
+pub step_retains_reentered_pc : (body : Code) (inputs memory after : ℕ → ℕ) → memory 9 ≡ 3 → memory 10 ≡ 0 → run body inputs memory ≡ after → after 0 ≡ 0 → after 9 ≡ 3 → after 10 ≡ 2 → run (frame_step 9 10 0 1 body) inputs memory ≡ after
+step_retains_reentered_pc body inputs memory after active pc call returned running advanced = rw (active) (rw (pc) (rw (call) (fun_ext (λ index. grind only (returned, running, advanced)))))

@@ -12,7 +12,10 @@ abbrev pub frame_step : ℕ → ℕ → ℕ → ℕ → Code → Code
 frame_step state pc current next body =
   branch (both (equal (cell (literal state)) (literal 3))
                (equal (cell (literal pc)) (literal current)))
-    (sequence body (write (literal pc) (literal next))) skip
+    (sequence body
+      (branch (both (equal (cell (literal state)) (literal 3))
+                    (equal (cell (literal pc)) (literal current)))
+        (write (literal pc) (literal next)) skip)) skip
 
 abbrev pub frame_suspend : ℕ → ℕ → ℕ → Code
 frame_suspend state pc continuation =
