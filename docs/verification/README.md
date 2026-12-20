@@ -102,6 +102,15 @@ Use the reproducible environment from issue #4 for accepted evidence. Standalone
 development builds must state their actual provenance and do not establish full
 environment acceptance.
 
+## Shared extension and assessment APIs
+
+The [versioned strategy protocol](strategies.md) lets reviewed lifetime and
+other semantic extensions use this same fresh-source verifier and proof driver.
+It receives complete actual call closures, cannot return proof-status flags,
+and must preserve the universal IR-to-MIR relation. The explicit
+`assess_source_contracts` development API runs genuine source/kernel component
+checks while always leaving MIR and source-linked outcomes unproved.
+
 ## Results and artifacts
 
 Annotation state `pending`/`ready` is separate from these proof outcomes:
@@ -109,7 +118,7 @@ Annotation state `pending`/`ready` is separate from these proof outcomes:
 | Outcome | Meaning |
 | --- | --- |
 | `proved` | Both semantic correspondence and the source contract checked, with no external assumptions. |
-| `conditional` | Requires checked obligations plus explicit external assumptions. This initial backend refuses such boundaries and does not emit this outcome. |
+| `conditional` | Requires checked obligations plus explicit external assumptions. The scalar strategy refuses such boundaries; extensions must list their explicitly modeled assumptions. |
 | `violated` | A concrete source-IR counterexample and its failed postcondition checked with both AnTT kernels, and IR-to-MIR correspondence checked. |
 | `unproved` | A proof refused, met a resource limit, or the contract remains pending. This is not evidence of a violation. |
 | `unsupported` | A required construct or dependency has no checked lowering rule. |

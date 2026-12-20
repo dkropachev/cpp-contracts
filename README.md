@@ -13,7 +13,7 @@ Actual C++ AST
 
 Contracts will live in adjacent `<source-filename>.contracts.hpp` sidecars containing declarations and typed comment annotations. Implementations stay in the original C++ source. Generated artifacts belong in the build directory.
 
-The repository provides a [pinned development environment](environment/README.md), a [Clang source inventory](docs/inventory.md) and [adjacent typed contract sidecars](docs/contracts.md), including scaffolding, canonical source binding and comment linting. The [Seastar baseline](docs/baselines/seastar.md) records completed fork synchronization; Seastar-specific contracts and experiments live in the fork. Inventory and contract results describe the supplied translation units and declared profiles. Annotation typing is separate from verification: proof obligations remain unproved, and no source-linked proof result is claimed.
+The repository provides a [Clang source inventory](docs/inventory.md) and [adjacent typed contract sidecars](docs/contracts.md), including scaffolding, canonical source binding and comment linting. The [pinned development environment](environment/README.md) remains under validation. The [Seastar baseline](docs/baselines/seastar.md) records the completed fork synchronization; Seastar-specific contracts and experiments live in the fork. Inventory results describe the supplied translation units and declared profiles. Annotation typing is separate from verification: proof obligations remain unproved, and no source-linked proof result is claimed.
 
 ## Repository boundaries
 
@@ -33,6 +33,10 @@ Before experiments, synchronize upstream into the fork, preserve fork-only work,
 | [Executable-level assurance (#2)](https://github.com/dkropachev/cpp-contracts/issues/2) | Five dependent child issues covering route assessment, compiler IR preservation, optimization/code generation, ABI/linking/runtime boundaries and a Seastar executable pilot. |
 
 Each child issue defines its objective, deliverables, dependencies, acceptance criteria and repository destinations.
+
+The [executable assurance route assessment](docs/executable/route.md) selects a
+restricted generated-program pilot, compares alternatives, and defines the
+preservation evidence still required before any executable guarantee.
 
 Seastar work starts from the [recorded baseline](docs/baselines/seastar.md), established by [fork synchronization and baseline recording (#3)](https://github.com/dkropachev/cpp-contracts/issues/3). The [full issue backlog](https://github.com/dkropachev/cpp-contracts/issues) tracks subsequent work.
 
