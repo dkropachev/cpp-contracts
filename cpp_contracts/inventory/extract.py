@@ -13,11 +13,13 @@ from .clang import Clang
 
 
 FUNCTION_KINDS = {"FunctionDecl", "CXXMethod", "CXXConstructor", "CXXDestructor",
-                  "ConversionFunction", "FunctionTemplate"}
+                  "CXXConversion", "FunctionTemplate"}
 TEMPLATE_KINDS = {"ClassTemplate", "ClassTemplatePartialSpecialization", "FunctionTemplate"}
 PARAMETER_KINDS = {"TemplateTypeParameter", "NonTypeTemplateParameter", "TemplateTemplateParameter"}
 EXCLUDED_PARTS = {"test", "tests", "app", "apps", "vendor", "vendored", "third_party",
                   "third-party", "external", "generated", "build", "_build", ".git"}
+ANONYMOUS_LOCATION = re.compile(
+    r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?P<decoration>lambda|unnamed struct|unnamed class|unnamed union|anonymous struct|anonymous class|anonymous union) at (?P<filename>.*?):(?P<line>[0-9]+):(?P<column>[0-9]+)\)''')
 
 
 class InventoryError(ValueError):
@@ -60,10 +62,15 @@ class Source:
     def normalize(self, value):
         # Normalize Clang's anonymous-type location decorations, not arbitrary
         # command defines or template string values which can affect semantics.
-        for decoration in ("lambda", "unnamed struct", "unnamed class", "unnamed union",
-                           "anonymous struct", "anonymous class", "anonymous union"):
-            value = value.replace(f"({decoration} at {self.root}/", f"({decoration} at ")
-        return value
+        def location(match):
+            if match["filename"] is None or not Path(match["filename"]).is_absolute():
+                return match[0]
+            physical = self.absolute(match["filename"])
+            if not physical.is_relative_to(self.root):
+                return match[0]
+            return f"({match['decoration']} at {self.path(physical)}:{match['line']}:{match['column']})"
+
+        return ANONYMOUS_LOCATION.sub(location, value)
 
     def location(self, location):
         return {**location, "file": self.path(location["file"]) if location["file"] else None}
@@ -343,6 +350,11 @@ def _function(clang, cursor, source, macros, is_lambda=False):
                                         "name": clang.string(clang.getCursorSpelling(child)),
                                         "extent": source.extent(clang, child)})
     qualified = "::".join([item["name"] or "(anonymous)" for item in contexts] + [name])
+    observed_parents, parent = [], clang.getCursorSemanticParent(cursor)
+    while parent.kind and clang.kind(parent) not in {"TranslationUnit", "InvalidFile", "NoDeclFound"}:
+        observed_parents.append(clang.string(clang.getCursorSpelling(parent)) or "(anonymous)")
+        parent = clang.getCursorSemanticParent(parent)
+    observed_qualified = "::".join([*reversed(observed_parents), name])
     # The public deleted predicate applies only to CXXMethodDecl. Clang's
     # semantic declaration printer also retains deletion of a free function,
     # including deletion introduced by a macro or a C++26 diagnostic reason.
@@ -378,6 +390,8 @@ def _function(clang, cursor, source, macros, is_lambda=False):
             "implicit_defaulted_exception": source_type["implicit_defaulted_exception"],
             "type_observations": [{"signature": source.normalize(clang.string(clang.getTypeSpelling(type_))),
                                    "canonical_signature": source.normalize(clang.string(clang.getTypeSpelling(clang.getCanonicalType(type_)))),
+                                   "qualified_name": observed_qualified,
+                                   "display_name": clang.string(clang.getCursorDisplayName(cursor)),
                                    "exception_specification": clang.getCursorExceptionSpecificationType(cursor)}],
             "access": {0: "none", 1: "public", 2: "protected", 3: "private"}[clang.getCXXAccessSpecifier(cursor)],
             "annotation_required": True, "declarations": [declaration],
