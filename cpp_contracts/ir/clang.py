@@ -16,6 +16,7 @@ class IRClang(Clang):
         self._bind("getPointeeType", Type, Type)
         self._bind("Cursor_getStorageClass", C.c_uint, Cursor)
         self._bind("getCursorTLSKind", C.c_uint, Cursor)
+        self._bind("isFunctionTypeVariadic", C.c_uint, Type)
         self._bind("Cursor_getNumArguments", C.c_int, Cursor)
         self._bind("Cursor_getArgument", Cursor, Cursor, C.c_uint)
         self._bind("Cursor_Evaluate", C.c_void_p, Cursor)

@@ -4,8 +4,8 @@ import copy
 import hashlib
 from pathlib import Path
 
-from cpp_contracts.inventory import inventory, SourceContext, canonical_identity
-from cpp_contracts.inventory.extract import FUNCTION_KINDS, digest
+from cpp_contracts.inventory import inventory, SourceContext, canonical_identity, function_cursors
+from cpp_contracts.inventory.extract import digest
 
 from .clang import IRClang
 from .identity import implementation_identity
@@ -63,6 +63,8 @@ class Lowerer:
 
     def variable(self, cursor):
         c = self.clang
+        if any(c.kind(child).endswith("Attr") for child in c.children(cursor)):
+            self.fail(cursor, "variable/parameter attribute requires an explicit semantic rule")
         location = self.source.location(c.location(c.getCursorLocation(cursor)))
         key = (location["file"], location["offset"])
         if key not in self.variables:
@@ -78,6 +80,8 @@ class Lowerer:
                    for node in walk_nodes(expression))
 
     def domain(self, type_):
+        if type_["kind"] not in {"integer", "bool"}:
+            return {"arithmetic": "non-arithmetic", "type": type_, "overflow": "not-applicable"}
         return {"arithmetic": "machine", "type": type_,
                 "overflow": "undefined" if type_.get("signed") else "modulo-2^bits"}
 
@@ -141,7 +145,7 @@ class Lowerer:
                 return self.node(cursor, "address", type_=type_, place=self.expression(children[0], True))
             if operator == "*":
                 result = self.node(cursor, "deref", type_=type_, pointer=self.expression(children[0]),
-                                   requires=["nonnull", "object-alive", "type-compatible"])
+                                   requires=["nonnull", "storage-valid", "type-compatible"])
                 return result if place else self.node(cursor, "load", type_=type_, place=result,
                                                       requires=["object-alive", "initialized"])
             if operator not in {"+", "-", "~", "!"} or place:
@@ -318,9 +322,13 @@ class Lowerer:
         bodies = [child for child in c.children(cursor) if c.kind(child) == "CompoundStmt"]
         if len(bodies) != 1:
             self.fail(cursor, "no unique source function body")
-        if "..." in c.token_spellings(cursor)[:c.token_spellings(cursor).index("{")]:
+        if c.isFunctionTypeVariadic(c.getCursorType(cursor)):
             self.fail(cursor, "variadic function requires an ABI extension")
         body = self.statement(bodies[0])
+        if self.entry["qualified_name"] == "main":
+            # Hosted C++ defines reaching main's closing brace as return 0.
+            zero = self.node(bodies[0], "literal", type_=self.result_type, value=0)
+            body["statements"].append(self.node(bodies[0], "return", value=zero))
         return parameters, self.result_type, body
 
 
@@ -363,24 +371,49 @@ def _link(functions):
         function["proof_status"] = "unproved" if function["closure_status"] == "extracted" else function["closure_status"]
 
 
+def _extension_configuration(extension):
+    core = implementation_identity()
+    if extension is None:
+        return Lowerer, SEMANTICS, SCHEMA_VERSION, core, validate, []
+    lowerer = getattr(extension, "Lowerer", None)
+    semantics = getattr(extension, "semantics", None)
+    version = getattr(extension, "schema_version", None)
+    identity = getattr(extension, "implementation_identity", None)
+    validator = getattr(extension, "validate", None)
+    if (not isinstance(lowerer, type) or not issubclass(lowerer, Lowerer)
+            or not isinstance(semantics, str) or not semantics or semantics == SEMANTICS
+            or type(version) is not int or version < 1 or not callable(identity) or not callable(validator)):
+        raise IRError("invalid opt-in IR extension descriptor")
+    extension_identity = copy.deepcopy(identity())
+    if not isinstance(extension_identity, dict) or not isinstance(extension_identity.get("fingerprint"), str) or not extension_identity["fingerprint"]:
+        raise IRError("extension must identify its implementation and configuration")
+    name = lowerer.__module__ + "." + lowerer.__qualname__
+    implementation = {"extractor": name, "semantics": semantics, "core": core, "extension": extension_identity}
+    implementation["fingerprint"] = digest({"implementation": implementation, "schema_version": version})
+    return lowerer, semantics, version, implementation, validator, [name]
+
+
 def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, selected_profiles=None,
-               include_prefixes=(".",), exclude_prefixes=(), library=None):
+               include_prefixes=(".",), exclude_prefixes=(), parse_excluded_translation_units=False,
+               library=None, extension=None):
     """Inventory then extract actual AST bodies under the exact same build inputs.
 
     Failed profiles publish no bodies. Failed functions publish no partial body.
     All internal functions remain unproved; extraction never introduces axioms.
     """
+    lowerer_class, semantics, schema_version, implementation, validator, extension_trust = _extension_configuration(extension)
     source_root = Path(source_root).resolve()
     inputs = inventory(source_root, compilation_database, profiles, toolchain_lock,
                        selected_profiles=selected_profiles, include_prefixes=include_prefixes,
-                       exclude_prefixes=exclude_prefixes, library=library)
-    report = {"schema_version": SCHEMA_VERSION, "kind": "verification-ir", "semantics": SEMANTICS,
+                       exclude_prefixes=exclude_prefixes,
+                       parse_excluded_translation_units=parse_excluded_translation_units, library=library)
+    report = {"schema_version": schema_version, "kind": "verification-ir", "semantics": semantics,
               "source_root": inputs["source_root"],
-              "implementation": implementation_identity(),
+              "implementation": implementation,
               "source_revision": inputs["source_revision"], "source_dirty": inputs["source_dirty"],
               "toolchain": inputs["toolchain"], "profile_definitions": inputs["profile_definitions"],
               "scope": inputs["scope"],
-              "trusted_components": ["pinned Clang parser/type checker", "cpp-contracts AST extractor", SEMANTICS],
+              "trusted_components": ["pinned Clang parser/type checker", "cpp-contracts AST extractor", semantics, *extension_trust],
               "external_assumptions": [], "profiles": []}
     clang = IRClang(library)
     for profile in inputs["profiles"]:
@@ -399,8 +432,9 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                 if evidence["status"] != "parsed":
                     continue
                 arguments = evidence["arguments"]
-                if any(arg in {"-fwrapv", "-ftrapv", "-fno-strict-overflow", "-fno-exceptions"} for arg in arguments):
-                    raise Unsupported("nonstandard arithmetic/exception compiler mode requires an extension", None)
+                if any(arg in {"-fwrapv", "-ftrapv", "-fno-strict-overflow", "-fno-exceptions", "-ffreestanding"}
+                       or arg.startswith("-ftrivial-auto-var-init=") for arg in arguments):
+                    raise Unsupported("compiler mode requires a semantics extension", None)
                 filename = source_root / evidence["file"]
                 directories = [arg.split("=", 1)[1] for arg in arguments if arg.startswith("-working-directory=")]
                 if len(directories) != 1:
@@ -417,28 +451,18 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                     if actual != evidence["dependencies"]:
                         raise IRError("source/build inputs changed between inventory and IR parse")
 
-                    def visit(cursor):
-                        kind = clang.kind(cursor)
-                        location = clang.location(clang.getCursorLocation(cursor))
-                        if clang.Location_isInSystemHeader(clang.getCursorLocation(cursor)):
-                            return
-                        if kind in FUNCTION_KINDS and not source.exclusion(location["file"]):
-                            identity, _, _ = canonical_identity(clang, cursor, source)
-                            entry = entries.get(identity)
-                            if entry and clang.isCursorDefinition(cursor):
-                                try:
-                                    parameters, result_type, body = Lowerer(clang, tu, source, entry, allocation_replacements).lower(cursor)
-                                    observation = {"parameters": parameters, "result_type": result_type, "body": body,
-                                                   "extraction_status": "extracted", "unsupported": []}
-                                except Unsupported as error:
-                                    observation = {"parameters": [], "result_type": None, "body": None,
-                                                   "extraction_status": "unsupported", "unsupported": [{"reason": error.reason, "source": error.source}]}
-                                observations.setdefault(identity, []).append((context, observation))
-                            return
-                        for child in clang.children(cursor):
-                            if clang.kind(child) not in {"macro definition", "macro expansion", "inclusion directive"}:
-                                visit(child)
-                    visit(clang.getTranslationUnitCursor(tu.handle))
+                    for cursor, _is_lambda in function_cursors(clang, tu, source):
+                        identity, _, _ = canonical_identity(clang, cursor, source)
+                        entry = entries.get(identity)
+                        if entry and clang.isCursorDefinition(cursor):
+                            try:
+                                parameters, result_type, body = lowerer_class(clang, tu, source, entry, allocation_replacements).lower(cursor)
+                                observation = {"parameters": parameters, "result_type": result_type, "body": body,
+                                               "extraction_status": "extracted", "unsupported": []}
+                            except Unsupported as error:
+                                observation = {"parameters": [], "result_type": None, "body": None,
+                                               "extraction_status": "unsupported", "unsupported": [{"reason": error.reason, "source": error.source}]}
+                            observations.setdefault(identity, []).append((context, observation))
             for identity, entry in entries.items():
                 items = observations.get(identity, [])
                 if not items:
@@ -473,7 +497,7 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                 result["functions"].append(function)
             _link(result["functions"])
             for function in result["functions"]:
-                function["ir_fingerprint"] = digest({"semantics": SEMANTICS, "profile": profile["id"],
+                function["ir_fingerprint"] = digest({"semantics": semantics, "profile": profile["id"],
                                                      "implementation": report["implementation"]["fingerprint"],
                                                      "toolchain": report["toolchain"], "input_fingerprint": profile["input_fingerprint"],
                                                      "source_revision": report["source_revision"], "function": function})
@@ -481,4 +505,6 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
             result.update(status="unsupported", reason=str(error), functions=[])
         except (IRError, OSError, RuntimeError) as error:
             result.update(status="tool-error", reason=str(error), functions=[])
-    return validate(report)
+    if validator(report) is not report:
+        raise IRError("extension validator must return the validated report")
+    return report
