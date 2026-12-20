@@ -22,6 +22,17 @@ invocations cannot reuse earlier outputs.
 `require_current_components` rechecks current inputs and retained bytes; this is
 freshness checking, not proof authentication or a new semantic theorem.
 
+`assess_source_scope` prepares an obligation map through the public lifetime
+extraction and typed-contract APIs. It retains the complete fresh IR and typed
+contracts, selected canonical targets, actual source references, supporting
+definitions and source-located unsupported obligations. Supporting definitions
+remain outside annotation scope. An empty lowered dependency list does not
+establish closure when source lowering stopped. Missing source references stay
+explicit. The output has no checked theorems or executable, and its completed
+run returns 1. `require_current_source_scope` reparses the same inputs and
+selection to check freshness. Neither API invokes proof, backend or native
+execution tools or turns an extracted body into a proof.
+
 The current API does not generate an executable, a whole-program verdict or a
 process contract. Required next integrations are the full IR/MIR relation,
 source preservation for actual stateful gate operations, checked dev and O3
