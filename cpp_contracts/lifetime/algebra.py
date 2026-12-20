@@ -397,6 +397,8 @@ class Reify:
             if identity == self.root["id"]:
                 self.root_bindings = dict(self.environment)
             body=self.statement(function["body"])
+            if function["result_type"]["kind"] != "void":
+                body=seq(body,code("require",lit(0)))
             result=seq(*prefix,code("cleanup",body,seq(code("checkpoint"),*reversed(parameter_cleanup))))
             return code("nonthrowing",result) if function["noexcept"] else result
         finally:

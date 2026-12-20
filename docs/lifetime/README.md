@@ -53,6 +53,13 @@ is strengthened to make a proof pass. Loops and recursion require induction and
 are rejected by this finite backend. Safety is separate from progress; neither
 component checking nor native execution proves eventual completion.
 
+Reaching the closing brace of an ordinary non-void function is an undefined
+outcome, including when it is called by another function. Void functions,
+constructors and destructors may complete normally without an explicit return.
+The shared extractor emits hosted `main`'s implicit return of zero explicitly;
+the current unsigned/boolean proof boundary still rejects its signed result type.
+Coroutine completion requires separate rules and remains unsupported.
+
 Typed contract joins use canonical function IDs, profiles and source/dependency
 fingerprints. Defining-type joins use the shared canonical record ID and USR.
 Scalar type invariants and nullable owned scalar-new pointer fields are monitored
@@ -75,7 +82,8 @@ Both kernels check the source contract, defined-behavior safety and ownership/
 cleanup statements. Every positive fixture also checks expected normal/caught/escaping/terminating
 outcomes for every environmental choice, including exact values and exception
 types/payloads. An always-terminating encoding cannot satisfy these expectations. Separate concrete counter-obligations check double cleanup,
-use after lifetime, missing cleanup, broken ownership and failed-construction leaks.
+use after lifetime, missing cleanup, broken ownership, failed-construction leaks
+and non-void fallthrough.
 A failed proof alone remains unproved; counter-obligations remain component evidence
 until the independent Rattle correspondence boundary is checked.
 
