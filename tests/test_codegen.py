@@ -13,7 +13,7 @@ from cpp_contracts.executable.codegen.actions import (
     BackendError, action_graph, input_snapshot, mir_arguments, notes_arguments, sha256, verdict_action)
 from cpp_contracts.executable.codegen.check import assess, implementation_identity, require_current_artifacts
 from cpp_contracts.verification.check import snapshot
-from cpp_contracts.executable.codegen import EntryConfig, ObservableScalarStrategy
+from cpp_contracts.executable.codegen import EntryConfig, ObservableScalarStrategy, kernel_cache_closure
 
 
 def graph_fixture():
@@ -238,6 +238,35 @@ class ObservableEntryProofTests(unittest.TestCase):
 
 @unittest.skipUnless(os.environ.get("CODEGEN_RETAINED_PROJECT"), "requires actual completed Rattle target")
 class ExecutionRootRegressionTests(unittest.TestCase):
+    def test_actual_retained_graph_keeps_every_producer_cache(self):
+        project = Path(os.environ["CODEGEN_RETAINED_PROJECT"])
+        graph = action_graph((project / "rattle-actions.json").read_text())
+        closure = kernel_cache_closure(graph)
+        self.assertEqual(len(closure["actions"]), 38)
+        self.assertEqual(len(closure["edges"]), 300)
+        self.assertEqual(len(closure["kernel_inputs"]), 17)
+        self.assertTrue(closure["kernel_inputs"][0].endswith("/checked_linux_logic"))
+        for library in ("core", "os", "access", "global", "alloc", "heap", "std"):
+            for step in ("contracts", "theorem"):
+                self.assertTrue(any(name.endswith(f"/{library}.{step}.cache")
+                                    for name in closure["kernel_inputs"]))
+        self.assertIn("bazel-out/k8-fastbuild/bin/checked.theorem.cache", closure["kernel_inputs"])
+        self.assertIn("bazel-out/k8-fastbuild/bin/checked.verdict.cache", closure["kernel_inputs"])
+        self.assertTrue(closure["identical_producer_aliases"])
+        # A differing producer must not silently replace the original action.
+        duplicate = copy.deepcopy(graph)
+        duplicate["actions"].append(copy.deepcopy(graph["actions"][0]))
+        duplicate["actions"][-1]["actionKey"] = "different producer"
+        with self.assertRaises(BackendError):
+            kernel_cache_closure(duplicate)
+        cyclic = copy.deepcopy(graph)
+        selected = closure["selected_root_action_index"]
+        cyclic["depSetOfFiles"].append({"id": "self-cycle", "directArtifactIds":
+                                        [cyclic["actions"][selected]["outputIds"][0]]})
+        cyclic["actions"][selected]["inputDepSetIds"].append("self-cycle")
+        with self.assertRaises(BackendError):
+            kernel_cache_closure(cyclic)
+
     def test_actual_retained_target_execution_root(self):
         from cpp_contracts.executable.codegen.check import _execution_root_arguments
         from cpp_contracts.verification import ProofTools

@@ -36,6 +36,16 @@ transitive dependencies, 16 native answers and no axioms. The source body is
 overflow. Argument 4294967295 fails with `NoProofFound`. These source checks do
 not yet check the generated entry's MIR or its emitted machine code.
 
+A later focused dev run completed the fresh source obligations, full Rattle
+MIR proof/build and action capture with all six checks returning zero. The
+collector retained actual verified MIR and an ELF whose noted replay matched
+the published verdict bytes. A separate complete-cache inspection ran both
+kernels but returned 3: the proved kernel reached its default 50-million-step
+task limit in a heap lemma. It emitted no requested theorem statements or
+transitive censuses. This result supplies no completed independent kernel
+receipt for the selected function, entry or whole-program theorem. O3 and the
+artifact-specific backend refinement remain unproved.
+
 After a successful shared full check, the collector reads its actual Bazel
 `RattleVerdict` action and transitive inputs. Sliced, trial, foreign-image,
 axiom-bearing and unproved actions are rejected. It replays the action with
@@ -69,9 +79,18 @@ semantic claims. New source assessment requires a fresh run. Parser and
 byte-mutation tests use synthetic metadata and inert files; they establish no
 optimization proof or successful Rattle invocation.
 
+`kernel_cache_closure(graph, target="//:checked")` derives every proof-cache
+output from the transitive producer DAG of the selected actual verdict. It
+retains library contract and theorem caches, checked logic and verdict caches;
+paths remain relative to the original execution root. Identical producer
+aliases reported by real Bazel graphs are retained, and conflicting producers
+or cycles are rejected. The caller must preserve the raw graph and all cache
+bytes and run the real checker. This helper neither checks proof terms nor
+certifies that mathematical dependencies are complete.
+
 ## Remaining acceptance
 
-- Run actual dev and O3 full checks using the accepted environment and final
+- Complete O3 checks and regenerate both presets using the accepted environment and final
   dependencies. The accepted bootstrap image is now available; issues 9 and 15
   remain development dependencies in this branch.
 - Retain and independently inspect the actual source/IR/MIR relation, build
