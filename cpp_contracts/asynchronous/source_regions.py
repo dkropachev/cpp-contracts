@@ -7,6 +7,7 @@ from cpp_contracts.inventory import canonical_identity
 from cpp_contracts.inventory.extract import digest
 from cpp_contracts.ir import IRError
 from .await_source import lower_boundary_await, lower_user_await, _member_call
+from .allocation_source import lower_frame_allocation
 from .capture import coroutine_body
 from .frame_source import _nodes, _one, _ROLES, bind_frame_parameters
 
@@ -101,6 +102,7 @@ def lower_source_regions(lowerer, cursor, native, endpoints, factory):
         if fallthrough.get('kind')!='CoreturnStmt'or len(children)!=2 or children[0]:
             raise IRError('coroutine fallthrough needs its exact implicit void co_return')
         implicit_return=promise_call(children[1],live)
+        allocation=lower_frame_allocation(lowerer,cursor,native,factory)
     finally:
         if original_local_ids is None:del lowerer.local_ids
         else:lowerer.local_ids=original_local_ids
@@ -108,5 +110,6 @@ def lower_source_regions(lowerer, cursor, native, endpoints, factory):
         'factory':factory['fingerprint'],'native_capture':native['fingerprint'],'endpoints':endpoints['fingerprint'],
         'source_context':lowerer.source_context,'parameter_bindings':parameter_bindings,
         'body':user,'initial':initial,'final':final,'exception_handler':handler,'fallthrough':implicit_return,
+        'allocation':allocation,
         'proof_status':'unproved','entry_status':'unsupported; persistent-frame interpretation pending'}
     return {**value,'fingerprint':digest(value)}

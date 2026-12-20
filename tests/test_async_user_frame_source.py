@@ -7,6 +7,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from cpp_contracts.asynchronous.await_source import lower_user_await
+from cpp_contracts.asynchronous.allocation_source import lower_frame_allocation
 from cpp_contracts.asynchronous.capture import coroutine_body
 from cpp_contracts.asynchronous.frame_source import lower_factory_initialization, bind_frame_parameters
 from cpp_contracts.asynchronous.language import FrameLowerer, implementation_identity, NODE_RULES
@@ -22,6 +23,47 @@ from test_async_boundary_source import SELECTED
 
 @unittest.skipUnless(os.environ.get('LIBCLANG_LIBRARY'),'pinned original Clang required')
 class UserFrameSourceTests(unittest.TestCase):
+    def test_real_global_replacement_does_not_acquire_default_allocation_semantics(self):
+        retained=os.environ.get('CPP_CONTRACTS_TEST_ARTIFACTS')
+        temporary=None if retained else tempfile.TemporaryDirectory()
+        if temporary:self.addCleanup(temporary.cleanup)
+        root=Path(retained or temporary.name).resolve()/'replacement';root.mkdir(parents=True)
+        (root/'unit.cc').write_bytes((FIXTURES/'src/coroutines.cc').read_bytes()+b'\n'
+            b'void* operator new(__SIZE_TYPE__) { throw 7u; }\n'
+            b'void operator delete(void*, __SIZE_TYPE__) noexcept {}\n')
+        (root/'compile_commands.json').write_text(json.dumps([{'directory':str(root),'file':'unit.cc',
+            'arguments':['clang++','-c','unit.cc']}]))
+        run('git','init','-q',str(root));run('git','-C',str(root),'add','.')
+        run('git','-C',str(root),'-c','commit.gpgsign=false','-c','user.name=Replacement frame fixture',
+            '-c','user.email=frame@example.invalid','commit','-qm','Record actual source allocator replacement')
+        captures=[];rejected=[];testcase=self
+        class Inspect(FrameLowerer):
+            def lower(self,cursor):
+                if self.clang.string(self.clang.getCursorSpelling(cursor))in{'suspend_with_owner','suspend_with_temporary'}:
+                    if not captures:
+                        native=capture_native_ast(self.clang,self.tu,self.source,self.source_context)
+                        captures.append((native,capture_endpoints(self.clang,self.tu,self.source,native)))
+                    factory=lower_factory_initialization(self,cursor,*captures[0])
+                    testcase.assertTrue(self.allocation_replacements)
+                    with testcase.assertRaisesRegex(IRError,'replacement allocation'):
+                        lower_frame_allocation(self,cursor,captures[0][0],factory)
+                    rejected.append(factory['function'])
+                self.fail(cursor,'replacement source capture only; no default allocator summary')
+        class Extension:
+            Lowerer=Inspect;semantics=schema.SEMANTICS;schema_version=schema.SCHEMA_VERSION
+            validate=staticmethod(schema.validate)
+            @staticmethod
+            def implementation_identity():
+                value={'language':implementation_identity(),'test':hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
+                return {**value,'fingerprint':digest(value)}
+        ir=extract_ir(root,root/'compile_commands.json',ENVIRONMENT/'profiles.json',ENVIRONMENT/'toolchain.lock.json',
+            selected_profiles=['c++23-dev'],extension=Extension,selected_definitions=SELECTED)
+        (root/'ir.json').write_text(json.dumps(ir,indent=2)+'\n')
+        (root/'rejected.json').write_text(json.dumps(rejected,indent=2)+'\n')
+        if captures:
+            for name,value in zip(('native','endpoints'),captures[0]):(root/(name+'.json')).write_text(json.dumps(value,indent=2)+'\n')
+        self.assertEqual(len(rejected),2)
+
     def test_actual_scalar_frame_copies_feed_guard_and_single_user_awaiter(self):
         retained=os.environ.get('CPP_CONTRACTS_TEST_ARTIFACTS')
         temporary=None if retained else tempfile.TemporaryDirectory()
@@ -52,6 +94,14 @@ class UserFrameSourceTests(unittest.TestCase):
                         negatives.append({'function':factory['function'],
                             'mutation':'rehashed original-to-copy substitution','rejected':True})
                         regions=lower_source_regions(self,cursor,*captures[0],factory)
+                        before_replacements=self.allocation_replacements
+                        self.allocation_replacements=True
+                        try:
+                            with testcase.assertRaisesRegex(IRError,'replacement allocation'):
+                                lower_frame_allocation(self,cursor,captures[0][0],factory)
+                        finally:self.allocation_replacements=before_replacements
+                        negatives.append({'function':factory['function'],
+                            'mutation':'replacement allocator declared','rejected':True})
                         guard,await_,returned=regions['body']['regions']
                         testcase.assertEqual([row['kind']for row in regions['body']['regions']],
                             ['ordinary','await','co-return'])
@@ -73,7 +123,7 @@ class UserFrameSourceTests(unittest.TestCase):
         if captures:
             for name,value in zip(('native','endpoints'),captures[0]):(root/(name+'.json')).write_text(json.dumps(value,indent=2)+'\n')
         self.assertFalse(errors,errors);self.assertEqual(len(plans),2)
-        self.assertEqual(len(negatives),2)
+        self.assertEqual(len(negatives),4)
         for plan in plans:
             copy_ids={row['variable']['id']for row in plan['factory']['copies']}
             original_ids={row['id']for row in plan['factory']['parameters']}
@@ -94,6 +144,11 @@ class UserFrameSourceTests(unittest.TestCase):
             self.assertEqual(mode,'aggregate'if plan['name']=='suspend_with_owner'else'constructor')
             self.assertEqual(plan['await']['proof_status'],'unproved')
             regions=plan['regions']
+            self.assertEqual(regions['allocation']['size']['operation'],'allocation-size')
+            self.assertEqual(regions['allocation']['free']['operation'],'allocation-address')
+            self.assertEqual(regions['allocation']['frame']['operation'],'current-frame')
+            self.assertEqual(regions['allocation']['byte_size'],'not inferred')
+            self.assertFalse(regions['allocation']['allocation_replacements'])
             self.assertEqual(regions['initial']['phase'],'initial')
             self.assertEqual(regions['final']['phase'],'final')
             for invocation in [regions['exception_handler'],regions['fallthrough'],

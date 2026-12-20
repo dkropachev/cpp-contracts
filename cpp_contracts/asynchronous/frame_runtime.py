@@ -6,7 +6,7 @@ source continuation, completed-object destruction and storage-release Code.
 """
 from dataclasses import dataclass
 
-from cpp_contracts.lifetime.algebra import Unsupported, both, cell, code, equal, expr, lit, seq, write
+from cpp_contracts.lifetime.algebra import Unsupported, block, both, cell, code, equal, expr, lit, seq, write
 from .frame_code import FrameSlots
 
 
@@ -39,6 +39,30 @@ class FrameLayout:
     @property
     def reserved_cells(self):
         return self.object_cells | {self.slots.lifecycle,self.slots.pc,self.heap_flag}
+
+    def allocate_default(self, *, failure, elided, bad_alloc_tag):
+        """Default storage operation for a source-validated allocation role.
+
+        The source compiler must authorize the default operator and any allowed
+        allocation omission. Choices remain expressions over the full natural
+        environment. A fresh occurrence's object/control cells are initialized
+        here; parameter/promise construction is separate actual source Code.
+        """
+        if (any(not isinstance(value,tuple)or not value or not isinstance(value[0],str)
+                for value in (failure,elided))
+                or type(bad_alloc_tag)is not int or bad_alloc_tag<1):
+            raise Unsupported('default frame allocation needs evaluated choices and an exact bad_alloc type tag')
+        absent=seq(block(self.address,storage=0),write(self.slots.lifecycle,lit(0)),
+            write(self.slots.pc,lit(0)),write(self.heap_flag,lit(0)))
+        def obtained(heap):
+            return seq(block(self.address,alive=1,initialized=1),write(self.slots.lifecycle,lit(1)),
+                write(self.heap_flag,lit(heap)))
+        return seq(absent,code('branch',elided,obtained(0),
+            code('branch',failure,code('finish',2,lit(0),lit(bad_alloc_tag)),obtained(1))))
+
+    def release_default(self):
+        """End the opaque storage identity after actual completed-object cleanup."""
+        return seq(write(self.address+1,lit(0)),write(self.address+3,lit(0)))
 
 
 @dataclass(frozen=True)

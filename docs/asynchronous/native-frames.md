@@ -178,3 +178,22 @@ links from another compiler observation and recursive callback cycles that need
 an induction rule. No fallback callback executes. Generic both-kernel equations
 check that resolved links retain the callback, cleanup and release effects.
 These equations do not establish source-frame or MIR correspondence.
+
+`allocation_source.lower_frame_allocation` binds the allocation and release
+roles selected in the actual coroutine expansion. The current subset requires
+implicit global operator declarations, exact live mangling/type/source matches,
+the actual target ABI operand types, and the compiler-bound size/free/frame
+operands. Sized release must reuse the original size occurrence. The shared
+replacement-allocation flag rejects source definitions; an actual fixture with
+global replacement definitions checks that rejection. Custom allocation-failure
+return paths remain unsupported. The mapper does not infer a byte size or execute
+an allocator body.
+
+`FrameLayout.allocate_default` and `release_default` supply the storage portion
+of the eventual source frame compiler. Fourteen both-kernel equations check all
+natural allocation-choice inputs: successful storage, heap allocation failure,
+allocation omission and release. Missing release and an omitted choice are
+refused by the actual checker. The compiler must still authorize allocation
+omission from the source context and compose actual parameter, promise, result,
+continuation and cleanup effects. These generic equations do not establish
+source-frame correspondence or admit a coroutine entry.
