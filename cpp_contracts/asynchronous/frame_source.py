@@ -259,7 +259,8 @@ def lower_factory_initialization(lowerer, cursor, native, endpoints):
     value = {'kind': 'typed-source-factory-initialization', 'schema_version': 1,
         'function': identifier, 'prefix': prefix['fingerprint'], 'source_context': prefix['source_context'],
         'native_capture': native['fingerprint'], 'endpoints': endpoints['fingerprint'],
-        'parameters': prefix['parameters'], 'copies': prefix['copies'], 'promise': construction,
+        'parameters': prefix['parameters'], 'copies': prefix['copies'],
+        'parameter_substitutions': prefix['parameter_substitutions'], 'promise': construction,
         'return_statement': return_statement, 'result_type': result_type,
         'result_callee': target, 'promise_binding': promise['id'],
         'execution_order': ['allocate-frame', 'copy-parameters', 'construct-promise',
@@ -268,3 +269,84 @@ def lower_factory_initialization(lowerer, cursor, native, endpoints):
         'proof_status': 'unproved',
         'entry_status': 'unsupported; initial await, persistent frame and cleanup interpretation pending'}
     return {**value, 'fingerprint': digest(value)}
+
+
+def bind_frame_parameters(lowerer, cursor, native, factory):
+    """Substitute retained frame copies for actual source parameter uses.
+
+    Clang's user-body DeclRefExpr still names the original ParmVarDecl. The
+    separately captured hidden-copy initializer supplies the exact original to
+    copy relation. Match each use to that original declaration in both native
+    JSON and live CAPI, then apply the coroutine parameter substitution. Native
+    and CAPI identities stay local to their original observation/TU.
+    """
+    from .capture import coroutine_body
+    if (digest({k:v for k,v in native.items()if k!='fingerprint'})!=native.get('fingerprint')
+            or factory.get('native_capture')!=native.get('fingerprint')
+            or factory.get('source_context')!=lowerer.source_context
+            or digest({k:v for k,v in factory.items()if k!='fingerprint'})!=factory.get('fingerprint')):
+        raise IRError('frame parameter uses need their exact source factory observation')
+    c,source=lowerer.clang,lowerer.source
+    identifier=canonical_identity(c,cursor,source)[0]
+    if identifier!=factory['function']:raise IRError('frame copies belong to another source coroutine')
+    joins={row['json_id']:row['target_id']for row in native['declaration_joins']if row['status']=='joined'}
+    function=_one([node for node in _nodes(native['ast'])if node.get('kind')=='FunctionDecl'
+        and joins.get(node.get('id'))==identifier
+        and any(child.get('kind')=='CoroutineBodyStmt'for child in node.get('inner',[]))],
+        'frame parameter uses need one original coroutine')
+    body=_one([node for node in function['inner']if node.get('kind')=='CoroutineBodyStmt'],'ambiguous original coroutine')
+    copies=body['inner'][len(_ROLES):]
+    parameters=[node for node in function['inner']if node.get('kind')=='ParmVarDecl']
+    actual_parameters=[node for node in c.children(cursor)if c.kind(node)=='ParmDecl']
+    substitutions=factory['parameter_substitutions']
+    if len({len(copies),len(factory['copies']),len(parameters),len(actual_parameters),len(substitutions)})!=1:
+        raise IRError('frame hidden-copy/parameter count changed')
+    locations={(row['json_id'],row['kind']):row for row in native['source_locations']}
+    live_body=coroutine_body(c,cursor)
+    if live_body is None:raise IRError('frame parameter binding needs the original live CAPI body')
+    pending=[c.children(live_body)[0]];references=[]
+    while pending:
+        node=pending.pop();pending.extend(c.children(node))
+        if c.kind(node)=='DeclRefExpr':references.append(node)
+    bindings=[]
+    for copy_node,typed,original,actual_parameter,substitution in zip(
+            copies,factory['copies'],parameters,actual_parameters,substitutions):
+        declaration=_one(copy_node.get('inner',[]),'hidden parameter copy is ambiguous')
+        expected={'parameter':factory['parameters'][len(bindings)]['id'],
+                  'frame_copy':typed['variable']['id'],'native_parameter':original['id'],
+                  'native_copy':declaration['id']}
+        if substitution!=expected:raise IRError('frame parameter substitution differs from its exact source copy')
+        canonical=c.getCanonicalCursor(actual_parameter)
+        original_key=(canonical.kind,canonical.xdata,*canonical.data)
+        uses={node['id']:node for node in _nodes(body['inner'][0])if node.get('kind')=='DeclRefExpr'
+              and node.get('referencedDecl',{}).get('id')==original['id']}
+        targets={};bound_uses=[]
+        for node in uses.values():
+            location=locations[node['id'],node['kind']]['range'];b,e=location['begin'],location['end']
+            if (b is None or e is None or b['spelling']!=b['expansion']or e['spelling']!=e['expansion']):
+                raise IRError('frame parameter use needs an exact nonmacro native occurrence')
+            begin,end=b['expansion'],e['expansion']
+            raw=node['range']['end'];raw=raw.get('expansionLoc',raw)
+            matched=[]
+            for actual in references:
+                extent=source.extent(c,actual)
+                if (extent['begin']['file']==begin['file']and extent['begin']['offset']==begin['offset']
+                        and extent['end']['file']==end['file']and extent['end']['offset']==end['offset']+raw['tokLen']):
+                    target=c.getCursorReferenced(actual)
+                    if c.kind(target)not in{'VarDecl','ParmDecl'}or lowerer.type(c.getCursorType(target),target)!=typed['variable']['type']:
+                        raise IRError('frame parameter use changes its original scalar declaration/type')
+                    canonical=c.getCanonicalCursor(target);key=(canonical.kind,canonical.xdata,*canonical.data)
+                    if key!=original_key:
+                        raise IRError('frame parameter use does not refer to its original live parameter')
+                    targets[key]=target;matched.append(key)
+            if not matched:raise IRError('native parameter use lacks an exact live CAPI occurrence')
+            bound_uses.append({'source':{'begin':begin,'end':end},'native_reference':node['id']})
+        if uses and len(targets)!=1:raise IRError('one hidden frame copy maps to ambiguous live declarations')
+        for key in targets:lowerer.variables[key]=typed['variable']
+        bindings.append({'frame_copy':typed['variable']['id'],'native_copy':declaration['id'],
+                         'native_parameter':original['id'],
+                         'bound_uses':bound_uses})
+    value={'kind':'source-frame-parameter-bindings','schema_version':1,'function':identifier,
+           'factory':factory['fingerprint'],'native_capture':native['fingerprint'],
+           'bindings':bindings,'proof_status':'unproved'}
+    return {**value,'fingerprint':digest(value)}

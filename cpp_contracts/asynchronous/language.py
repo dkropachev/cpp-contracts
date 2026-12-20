@@ -258,7 +258,16 @@ class FrameReify(Reify):
         self.active_frame=None
         self.handled_exception=None
         self._exception_scan_complete=False
+        self._resolving_frame_allocations=False
         super().__init__(*arguments,**options)
+
+    def resolve_allocated(self,value):
+        # Close installed source callback links before the common allocation
+        # and checkpoint pass sees their actual effects. No link is serialized.
+        if self._resolving_frame_allocations:return super().resolve_allocated(value)
+        self._resolving_frame_allocations=True
+        try:return super().resolve_allocated(self.frame_runtime.resolve(value))
+        finally:self._resolving_frame_allocations=False
 
     def function(self,identity,arguments,node,**options):
         initialize=False

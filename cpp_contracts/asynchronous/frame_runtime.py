@@ -11,7 +11,8 @@ from .frame_code import FrameSlots
 
 
 @dataclass(frozen=True)
-class FrameInstance:
+class FrameLayout:
+    """An installed compiler's reserved addresses, without executable callbacks."""
     slots: FrameSlots
     address: int
     promise_address: int
@@ -19,9 +20,6 @@ class FrameInstance:
     alignment: int
     heap_flag: int
     object_cells: frozenset
-    continuation: tuple
-    destruction: tuple
-    release: tuple
 
     def __post_init__(self):
         if (type(self.slots) is not FrameSlots or any(type(n) is not int or n < 8 for n in
@@ -35,27 +33,57 @@ class FrameInstance:
                 or not (set(range(self.address,self.address+4)) | set(range(self.promise_address,self.promise_address+4))) <= self.object_cells
                 or set(range(self.address,self.address+4)) & set(range(self.promise_address,self.promise_address+4))
                 or {self.slots.lifecycle,self.slots.pc,self.heap_flag} & self.object_cells
-                or len({self.slots.storage,self.slots.lifecycle,self.slots.pc,self.promise_alive,self.heap_flag}) != 5
-                or any(not isinstance(body,tuple) or not body or not isinstance(body[0],str)
-                       for body in (self.continuation,self.destruction,self.release))):
-            raise Unsupported('frame instance needs distinct source object/control bindings and lowered Code')
+                or len({self.slots.storage,self.slots.lifecycle,self.slots.pc,self.promise_alive,self.heap_flag}) != 5):
+            raise Unsupported('frame layout needs distinct source object/control bindings')
 
     @property
     def reserved_cells(self):
         return self.object_cells | {self.slots.lifecycle,self.slots.pc,self.heap_flag}
 
 
+@dataclass(frozen=True)
+class FrameInstance(FrameLayout):
+    continuation: tuple
+    destruction: tuple
+    release: tuple
+
+    def __post_init__(self):
+        super().__post_init__()
+        if any(not isinstance(body,tuple) or not body or not isinstance(body[0],str)
+               for body in (self.continuation,self.destruction,self.release)):
+            raise Unsupported('frame instance needs its actual lowered continuation/cleanup/release Code')
+
+
 class FrameRuntime:
     def __init__(self):
         self.frames = []
+        self.reservations = []
+        self._link_token = object()
 
-    def register(self, frame):
-        if type(frame) is not FrameInstance:
-            raise Unsupported('only installed source frame instances may be registered')
+    def _install(self, frame):
         if any(frame.reserved_cells & item.reserved_cells
                or frame.slots.node == item.slots.node for item in self.frames):
             raise Unsupported('source frame registration aliases an existing occurrence')
         self.frames.append(frame)
+
+    def register(self, frame):
+        if type(frame) is not FrameInstance:
+            raise Unsupported('only installed source frame instances may be registered')
+        self._install(frame)
+
+    def reserve(self, layout):
+        if type(layout) is not FrameLayout:
+            raise Unsupported('frame reservation needs an installed source layout')
+        self._install(layout)
+        self.reservations.append(layout)
+
+    def complete(self, layout, *, continuation, destruction, release):
+        index=next((index for index,item in enumerate(self.frames)if item is layout),None)
+        if index is None or type(layout) is not FrameLayout:
+            raise Unsupported('only the exact uncompleted source layout may receive callbacks')
+        instance=FrameInstance(**vars(layout),continuation=continuation,destruction=destruction,release=release)
+        self.frames[index]=instance
+        return instance
 
     def result_cell(self, address):
         if type(address) is not int or address < 8:
@@ -69,6 +97,10 @@ class FrameRuntime:
         if operation not in arity or len(arguments) != arity[operation]:
             raise Unsupported('coroutine primitive needs an admitted operation and exact operands')
         self.result_cell(result)
+        if any(type(frame) is FrameLayout for frame in self.frames):
+            # An internal compiler link, never an algebra operation or runtime
+            # stub. resolve() must replace every link before encoding/checking.
+            return code('deferred-frame-dispatch',self._link_token,operation,arguments,result)
         action = code('require',lit(0))
         for frame in reversed(self.frames):
             slots = frame.slots
@@ -96,6 +128,27 @@ class FrameRuntime:
 
     def current(self, frame, result):
         self.result_cell(result)
-        if not any(frame is item for item in self.frames):
+        if not any(frame is item for item in [*self.frames,*self.reservations]):
             raise Unsupported('current-frame requires the actual active source frame occurrence')
         return seq(code('require',equal(cell(frame.slots.storage),lit(1))),write(result,lit(frame.address)))
+
+    def resolve(self, program):
+        """Statically close every source callback link, with no fallback body.
+
+        Recursion requires an independent language/induction rule. A cyclic
+        callback therefore refuses instead of emitting a finite substitute.
+        """
+        if any(type(frame) is not FrameInstance for frame in self.frames):
+            raise Unsupported('source frame callbacks remain uncompleted')
+        def close(value,active):
+            if not isinstance(value,tuple):return value
+            if value and value[0]=='deferred-frame-dispatch':
+                if len(value)!=5 or value[1] is not self._link_token:
+                    raise Unsupported('frame callback link belongs to another compiler observation')
+                _,_,operation,arguments,result=value
+                key=(operation,arguments,result)
+                if key in active:
+                    raise Unsupported('recursive source frame callback requires an induction rule')
+                return close(self.dispatch(operation,arguments,result),active+(key,))
+            return tuple(close(part,active)for part in value)
+        return close(program,())

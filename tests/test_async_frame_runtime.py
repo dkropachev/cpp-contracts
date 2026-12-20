@@ -7,7 +7,7 @@ import subprocess
 import unittest
 
 from cpp_contracts.asynchronous.frame_code import FrameSlots
-from cpp_contracts.asynchronous.frame_runtime import FrameInstance, FrameRuntime
+from cpp_contracts.asynchronous.frame_runtime import FrameLayout, FrameInstance, FrameRuntime
 from cpp_contracts.lifetime.algebra import Unsupported, cell, code, lit, seq, serialize, write
 import test_async_frame_code as frame_tests
 
@@ -18,7 +18,30 @@ def instance():
         seq(write(100,lit(73)),slots.suspend(1)), write(101,lit(1)),write(102,lit(1)))
 
 
+def layout(frame):
+    return FrameLayout(**{name:getattr(frame,name)for name in FrameLayout.__dataclass_fields__})
+
+
 class LayoutTests(unittest.TestCase):
+    def test_deferred_links_require_complete_same_observation_callbacks(self):
+        frame=instance();reserved=layout(frame);runtime=FrameRuntime();runtime.reserve(reserved)
+        resume=runtime.dispatch('resume',(lit(8),),40)
+        with self.assertRaisesRegex(Unsupported,'uncompleted'):runtime.resolve(resume)
+        with self.assertRaises(Unsupported):runtime.complete(layout(frame),continuation=frame.continuation,
+            destruction=frame.destruction,release=frame.release)
+        runtime.complete(reserved,continuation=frame.continuation,destruction=frame.destruction,release=frame.release)
+        with self.assertRaises(Unsupported):runtime.complete(reserved,continuation=frame.continuation,
+            destruction=frame.destruction,release=frame.release)
+        self.assertEqual(runtime.resolve(resume),runtime.dispatch('resume',(lit(8),),40))
+        with self.assertRaisesRegex(Unsupported,'another compiler observation'):FrameRuntime().resolve(resume)
+        self.assertEqual(runtime.current(reserved,40),runtime.current(runtime.frames[0],40))
+
+    def test_recursive_callback_is_refused_without_induction(self):
+        frame=instance();reserved=layout(frame);runtime=FrameRuntime();runtime.reserve(reserved)
+        resume=runtime.dispatch('resume',(lit(8),),40)
+        runtime.complete(reserved,continuation=resume,destruction=frame.destruction,release=frame.release)
+        with self.assertRaisesRegex(Unsupported,'induction'):runtime.resolve(resume)
+
     def test_registered_allocations_and_results_do_not_alias(self):
         frame=instance(); runtime=FrameRuntime(); runtime.register(frame)
         for address in frame.reserved_cells:
@@ -41,6 +64,10 @@ class RuntimeProofTests(unittest.TestCase):
 
     def source(self, *, wrong_resume=False):
         frame=instance(); runtime=FrameRuntime();runtime.register(frame)
+        linked=FrameRuntime();reserved=layout(frame);linked.reserve(reserved)
+        linked_resume=linked.dispatch('resume',(lit(8),),40)
+        linked_destroy=linked.dispatch('destroy',(lit(8),),40)
+        linked.complete(reserved,continuation=frame.continuation,destruction=frame.destruction,release=frame.release)
         rows=[]
         def claim(name,body,index,value,*,state=2,heap=1,promise=1):
             initial=seq(write(11,lit(1)),write(16,lit(state)),write(17,lit(1)),
@@ -65,6 +92,9 @@ class RuntimeProofTests(unittest.TestCase):
         claim('heap_free_returns_address',runtime.dispatch('allocation-address',(lit(8),),40),40,8)
         claim('elided_free_returns_null',runtime.dispatch('allocation-address',(lit(8),),40),40,0,heap=0)
         claim('current_frame',runtime.current(frame,40),40,8)
+        claim('linked_resume_retains_actual_callback',linked.resolve(linked_resume),100,73)
+        claim('linked_destroy_retains_actual_cleanup',linked.resolve(linked_destroy),101,1)
+        claim('linked_destroy_retains_actual_release',linked.resolve(linked_destroy),102,1)
         return ('from Prim.Native.Nat use ℕ\nfrom std.Path use ◌≡◌\n'
                 'from cpp_contracts_checked.Lifetime use '+', '.join(('run','literal','input','cell','sequence','write','require','branch','equal','both','select','frame_resume','frame_suspend','frame_destroy','cleanup','frame_done'))+'\n\n'+'\n'.join(rows)),[row.split()[1] for row in rows]
 

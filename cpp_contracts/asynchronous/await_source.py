@@ -22,13 +22,25 @@ def _live_call(clang,node):
     return node
 
 
-def lower_boundary_await(lowerer,cursor,native,endpoints,factory,phase):
+def _initializer(clang,node):
+    while clang.kind(node)in{'UnexposedExpr','ParenExpr','CXXFunctionalCastExpr'}:
+        node=_one([child for child in clang.children(node)
+                   if clang.kind(child)not in{'NamespaceRef','TypeRef','TemplateRef'}],
+                  'live await initializer wrapper is ambiguous')
+    if clang.kind(node)not in{'CallExpr','InitListExpr'}:
+        raise IRError('await initializer needs an actual call or aggregate expression')
+    return node
+
+
+def lower_source_await(lowerer,cursor,native,endpoints,factory,phase):
     """Preserve ordinary init/ready/suspend/resume calls and one awaiter storage.
 
     Repeated materialization/OpaqueValueExpr receivers alias the same actual
     constructed object. This partial source artifact never upgrades entry status.
     """
-    if phase not in {'initial','final'}:raise IRError('invalid boundary await phase')
+    user=(isinstance(phase,str)and phase.startswith('body/')and phase[5:].isdigit()
+          and str(int(phase[5:]))==phase[5:])
+    if phase not in {'initial','final'}and not user:raise IRError('invalid source await phase')
     if (factory.get('kind')!='typed-source-factory-initialization'
             or factory.get('native_capture')!=native.get('fingerprint')
             or factory.get('endpoints')!=endpoints.get('fingerprint')
@@ -44,30 +56,62 @@ def lower_boundary_await(lowerer,cursor,native,endpoints,factory,phase):
         and any(child.get('kind')=='CoroutineBodyStmt'for child in node.get('inner',[]))],
         'boundary await needs one native source coroutine')
     body=_one([node for node in function['inner']if node.get('kind')=='CoroutineBodyStmt'],'ambiguous coroutine body')
-    await_=dict(zip(_ROLES,body['inner']))[phase+'_suspend']
+    roles=dict(zip(_ROLES,body['inner']))
+    if user:
+        occurrences={node['id']:node for node in _nodes(roles['body'])if node.get('kind')=='CoawaitExpr'}
+        if int(phase[5:])>=len(occurrences):raise IRError('user await source occurrence is absent')
+        await_=list(occurrences.values())[int(phase[5:])]
+    else:await_=roles[phase+'_suspend']
     while await_.get('kind')=='ExprWithCleanups':await_=_one(await_.get('inner',[]),'ambiguous boundary await wrapper')
     if await_.get('kind')!='CoawaitExpr' or len(await_.get('inner',[]))!=5:
         raise IRError('boundary await differs from pinned five-role compiler layout')
-    initializer,member=_member_call(await_['inner'][0]);target=joins.get(member.get('referencedMemberDecl'))
-    if target is None or initializer.get('valueCategory')!='prvalue':
-        raise IRError('boundary initializer lacks its canonical record-prvalue call')
+    original_initializer=await_['inner'][0];initializer=original_initializer
+    while initializer.get('kind')in{'CXXBindTemporaryExpr','CXXFunctionalCastExpr','ImplicitCastExpr'}:
+        initializer=_one(initializer.get('inner',[]),'native await initializer is ambiguous')
+    target=None
+    if initializer.get('kind')=='CXXMemberCallExpr':
+        initializer,member=_member_call(initializer);target=joins.get(member.get('referencedMemberDecl'))
+        if target is None:raise IRError('await initializer lacks its canonical member declaration')
+    elif initializer.get('kind')in{'CXXConstructExpr','CXXTemporaryObjectExpr'}:
+        selected=_one([row for row in endpoints['endpoints']if row['owner_id']==identifier
+            and row['json_id']==initializer['id']and row['status']=='joined'],
+            'user await constructor lacks its selected native canonical endpoint')
+        target=selected['constructor']
+    elif initializer.get('kind')!='InitListExpr':
+        raise IRError('await initializer needs an actual selected call or aggregate')
+    if initializer.get('valueCategory')!='prvalue':raise IRError('await initializer is not its actual prvalue')
     materialization=await_['inner'][1]
     if (materialization.get('kind')!='MaterializeTemporaryExpr'
-            or _one(materialization.get('inner',[]),'ambiguous await materialization').get('id')!=initializer['id']):
+            or _one(materialization.get('inner',[]),'ambiguous await materialization').get('id')!=original_initializer['id']):
         raise IRError('boundary await must materialize its initializer exactly once')
     live_body=coroutine_body(c,cursor)
     if live_body is None:raise IRError('boundary await has no original live CAPI coroutine')
+    locations={(row['json_id'],row['kind']):row for row in native['source_locations']}
+    def same_occurrence(node,actual):
+        location=locations[node['id'],node['kind']]['range'];begin,end=location['begin'],location['end']
+        if not begin or not end or begin['spelling']!=begin['expansion']or end['spelling']!=end['expansion']:return False
+        b,e=begin['expansion'],end['expansion'];raw=node['range']['end'];raw=raw.get('expansionLoc',raw)
+        extent=source.extent(c,actual)
+        return (extent['begin']['file']==b['file']and extent['begin']['offset']==b['offset']
+                and extent['end']['file']==e['file']and extent['end']['offset']==e['offset']+raw['tokLen'])
     pending,candidates=[live_body],{}
     while pending:
         node=pending.pop();children=c.children(node)
         if c.kind(node)=='UnexposedExpr' and len(children)==5:
-            try:initial=_live_call(c,children[0])
+            try:initial=_initializer(c,children[0])
             except IRError:initial=None
-            if initial is not None and canonical_identity(c,c.getCursorReferenced(initial),source)[0]==target:
+            matches=(same_occurrence(await_,node)if user else initial is not None and c.kind(initial)=='CallExpr'
+                     and canonical_identity(c,c.getCursorReferenced(initial),source)[0]==target)
+            if initial is not None and matches:
                 candidates[lowerer.cursor_key(node)]=node
         pending.extend(children)
     live=_one(list(candidates.values()),'boundary await has no unique paired live compiler role')
-    parts=c.children(live);actual_init=_live_call(c,parts[0]);type_=lowerer.type(c.getCursorType(actual_init),actual_init)
+    parts=c.children(live);actual_init=_initializer(c,parts[0]);type_=lowerer.type(c.getCursorType(actual_init),actual_init)
+    if (target is not None and (c.kind(actual_init)!='CallExpr'
+            or canonical_identity(c,c.getCursorReferenced(actual_init),source)[0]!=target)):
+        raise IRError('await live initializer differs from its exact native selected declaration')
+    if target is None and (c.kind(actual_init)!='InitListExpr'or not same_occurrence(initializer,actual_init)):
+        raise IRError('await aggregate differs from its exact native initializer occurrence')
     if type_['kind']!='record':raise IRError('boundary await needs an actual record awaiter')
     variable={'id':identifier+'/frame/await/'+phase,'name':'awaiter','type':type_,'source':source.extent(c,actual_init)}
     receiver=lowerer.node(actual_init,'record-reference',type_=type_,variable=variable['id'])
@@ -97,7 +141,6 @@ def lower_boundary_await(lowerer,cursor,native,endpoints,factory,phase):
                        else callee.get('referencedDecl',{}).get('id')if callee.get('kind')=='DeclRefExpr'else None)
             if joins.get(reference):native_calls.setdefault(joins[reference],{})[node['id']]=node
     pending=[live]
-    locations={(row['json_id'],row['kind']):row for row in native['source_locations']}
     while pending:
         node=pending.pop();pending.extend(c.children(node))
         if c.kind(node)!='CallExpr' or c.getCanonicalType(c.getCursorType(node)).kind!=105:continue
@@ -121,7 +164,8 @@ def lower_boundary_await(lowerer,cursor,native,endpoints,factory,phase):
     old_aliases=getattr(lowerer,'_frame_receiver_aliases',{});old_prvalues=getattr(lowerer,'_frame_prvalue_facts',{})
     old_local_ids=getattr(lowerer,'local_ids',None)
     lowerer._frame_receiver_aliases={**old_aliases,**aliases};lowerer._frame_prvalue_facts={**old_prvalues,**prvalues}
-    lowerer.local_ids={node['id']for node in factory['parameters']}|{factory['promise_binding']}
+    lowerer.local_ids=({node['id']for node in factory['parameters']}
+        |{node['variable']['id']for node in factory['copies']}|{factory['promise_binding']})
     lowerer.full_expression_depth+=1
     try:
         initialization=lowerer.record_initializer(actual_init,receiver)
@@ -144,3 +188,13 @@ def lower_boundary_await(lowerer,cursor,native,endpoints,factory,phase):
         'source_context':lowerer.source_context,'proof_status':'unproved',
         'entry_status':'unsupported; PC, retention and exception interpretation pending'}
     return {**value,'fingerprint':digest(value)}
+
+
+def lower_boundary_await(lowerer,cursor,native,endpoints,factory,phase):
+    if phase not in{'initial','final'}:raise IRError('boundary await phase must be initial or final')
+    return lower_source_await(lowerer,cursor,native,endpoints,factory,phase)
+
+
+def lower_user_await(lowerer,cursor,native,endpoints,factory,index):
+    if type(index)is not int or index<0:raise IRError('user await needs a source occurrence index')
+    return lower_source_await(lowerer,cursor,native,endpoints,factory,'body/'+str(index))

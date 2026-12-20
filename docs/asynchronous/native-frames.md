@@ -152,3 +152,29 @@ initial-resume marker immediately before that call; see
 [N4950, dcl.fct.def.coroutine](https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2023/n4950.pdf).
 That complete routing, persistent frame/PC interpretation and independent
 source/state/MIR correspondence remain pending.
+
+`frame_source.bind_frame_parameters` applies the coroutine parameter substitution
+using the exact original-to-hidden-copy relation captured in the compiler's
+copy initializer. Clang's user-body `DeclRefExpr` still names the original
+`ParmVarDecl`; it does not directly name the hidden frame copy. Each source use
+must match that exact original declaration in both native JSON and live CAPI.
+Only then does the typed use refer to retained copy storage. A rehashed mapping
+to a different original declaration is rejected.
+
+`source_regions.lower_source_regions` preserves the original lexical scopes,
+ordinary source statements, initial/user/final awaits, explicit and implicit
+void `co_return` calls, and the hidden exception-handler call. All promise calls
+retain their actual selected canonical callees and the same promise object.
+Suspension inside a branch or other control construct still needs a continuation
+graph rule. The source-region artifact remains unproved and does not admit the
+complete coroutine entry.
+
+The installed frame compiler can reserve a `FrameLayout` before its source
+callbacks are compiled. Primitive calls made during this phase produce private
+static links. Every reserved layout must receive complete continuation,
+destruction and release `Code`; `FrameRuntime.resolve` replaces all links before
+the shared allocation/checkpoint pass and encoding. It rejects unresolved links,
+links from another compiler observation and recursive callback cycles that need
+an induction rule. No fallback callback executes. Generic both-kernel equations
+check that resolved links retain the callback, cleanup and release effects.
+These equations do not establish source-frame or MIR correspondence.
