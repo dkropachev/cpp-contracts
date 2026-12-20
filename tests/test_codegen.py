@@ -236,5 +236,29 @@ class ObservableEntryProofTests(unittest.TestCase):
             self.generate("missing-entry-argument", ())
 
 
+@unittest.skipUnless(os.environ.get("CODEGEN_RETAINED_PROJECT"), "requires actual completed Rattle target")
+class ExecutionRootRegressionTests(unittest.TestCase):
+    def test_actual_retained_target_execution_root(self):
+        from cpp_contracts.executable.codegen.check import _execution_root_arguments
+        from cpp_contracts.verification import ProofTools
+        from cpp_contracts.verification.check import invoke
+        project = Path(os.environ["CODEGEN_RETAINED_PROJECT"])
+        output = Path(os.environ["CODEGEN_REGRESSION_OUTPUT"])
+        output.mkdir(exist_ok=False)
+        tools = ProofTools(Path(os.environ["RATTLE_SOURCE"]), Path(os.environ["ANTT"]),
+                           Path(os.environ["ANTT_CORE"]), Path(os.environ["BAZEL"]), timeout=60)
+        before = snapshot(project)
+        graph_hash = sha256(project / "rattle-actions.json")
+        result = invoke(_execution_root_arguments(tools, project), project, output / "info.log", timeout=60)
+        (output / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+        self.assertEqual(result["status"], "checked", result)
+        roots = [Path(line) for line in (output / "info.log").read_text().splitlines()
+                 if line.startswith("/") and Path(line).is_dir()]
+        self.assertEqual(len(roots), 1)
+        self.assertTrue(roots[0].is_relative_to(project / "bazel-output"))
+        self.assertEqual(before, snapshot(project))
+        self.assertEqual(graph_hash, sha256(project / "rattle-actions.json"))
+
+
 if __name__ == "__main__":
     unittest.main()

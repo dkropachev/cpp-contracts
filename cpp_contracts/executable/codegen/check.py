@@ -23,11 +23,16 @@ def _bazel(tools, project):
             "--output_user_root=" + str(project / "bazel-output")]
 
 
+def _execution_root_arguments(tools, project):
+    # Bazel 9 rejects its repository contents cache inside the workspace.
+    return _bazel(tools, project) + ["info", "--repo_contents_cache=", "execution_root"]
+
+
 def _collect(project, tools, directory):
     directory.mkdir()
     before = snapshot(project)
     checks = {}
-    checks["execution_root"] = invoke(_bazel(tools, project) + ["info", "execution_root"], project,
+    checks["execution_root"] = invoke(_execution_root_arguments(tools, project), project,
         directory / "execution-root.log", timeout=tools.timeout)
     if any(value["status"] != "checked" for value in checks.values()):
         return {"outcome": "unproved", "checks": checks, "reason": "backend action capture failed"}
