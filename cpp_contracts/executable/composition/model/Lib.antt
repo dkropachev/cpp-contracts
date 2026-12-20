@@ -1,0 +1,67 @@
+-- Selected scalar ABI obligations against the pinned Rattle model.
+-- Checking this module establishes model facts, not an emitted-code theorem.
+
+from RattleGenerated.Prelude use ThisTarget
+mod specs {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ
+from Rattle.x64_refinement.specs.Convention use
+    Signature, after_arguments, callee_saved, in_word, next_slot, none_taken, result_register,
+    type_size, word_register, word_slot
+from Rattle.x64_refinement.specs.Instructions use R12, R13, R14, R15, Rax, Rbp, Rbx, Rdi
+from Rattle.x64_refinement.specs.Internal.Frame use Shapes, signature_for
+from Rattle.object.specs.Object use Object
+from Rattle.link.specs.Link use CanLink, IsDefined
+from RattleLanguage.Syntax use Ty, u8, u32
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Declarations, scalar
+from RattleLemmas.Quantifiers use All
+from std.List use List, [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+-- Shapes cannot change these non-generic scalar signatures. These are the
+-- signatures of the selected source-derived leaf and forwarding function.
+abbrev pub scalar_signature : Signature
+scalar_signature = record { parameters = [ in_word ]; result = in_word }
+
+pub leaf_signature (shapes : Shapes) :
+    signature_for shapes [ Ty.int u32 ] (Ty.int u32) ≡ scalar_signature
+leaf_signature _ = refl
+
+pub bridge_signature (shapes : Shapes) :
+    signature_for shapes [ Ty.int u32 ] (Ty.int u32) ≡ scalar_signature
+bridge_signature _ = refl
+
+pub main_signature (shapes : Shapes) :
+    signature_for shapes [] (Ty.int u8)
+      ≡ record { parameters = []; result = in_word }
+main_signature _ = refl
+
+pub parameter_register : word_register 0 ≡ Rdi
+parameter_register = refl
+
+pub return_register : result_register 0 ≡ Rax
+return_register = refl
+
+pub parameter_slot : next_slot in_word none_taken ≡ word_slot 0
+parameter_slot = refl
+
+pub no_stack_arguments : (after_arguments [ in_word ] none_taken).stack ≡ 0
+no_stack_arguments = refl
+
+pub preserved_registers : callee_saved ≡ [ Rbx, Rbp, R12, R13, R14, R15 ]
+preserved_registers = refl
+
+pub u32_size (declarations : Declarations) :
+    type_size (record declarations { target = x86_64 }) (scalar (Ty.int u32)) ≡ 4
+u32_size _ = refl
+
+pub main_result_size (declarations : Declarations) :
+    type_size (record declarations { target = x86_64 }) (scalar (Ty.int u8)) ≡ 1
+main_result_size _ = refl
+
+-- This premise is deliberately the actual upstream CanLink, including its
+-- placement, unique definitions, Start, imports, relocation and reach fields.
+-- No missing first-party body is declared as an external assumption.
+pub complete_imports (objects : List Object) (linked : CanLink objects) :
+    All (λ object. All (IsDefined objects) object.imports) objects
+complete_imports _ linked = linked.has_imports

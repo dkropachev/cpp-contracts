@@ -1,9 +1,10 @@
 # ABI, linking and runtime composition
 
-This development layer captures exact inputs and exposes missing composition
-obligations for the [selected closed Rattle route](../route.md). It produces
-only `unproved` or `unsupported`. No checked ABI/link/runtime composition or
-executable guarantee exists yet. This does not satisfy issue 17 acceptance.
+This development layer binds typed scalar ABI obligations to the actual
+three-crate call proof for the [selected closed Rattle route](../route.md).
+The selected MIR call/link composition has checked roots; the emitted-object
+ABI relation remains conditional. Reports remain `unproved` or `unsupported`.
+Issue 17 acceptance and an executable guarantee remain open.
 
 The public API is:
 
@@ -43,7 +44,7 @@ Input capture binds the exact ordered link inputs, repeated inputs, runtime
 bytes, ABI configuration, external-model names and contents, backend report,
 executable and selected Rattle model sources. It records physical targets of
 symlinks, revision and dirty state. The model source index covers nonignored
-files under backend ABI/link/runtime/refinement/codegen, logic and library
+files under the complete backend (including object formats and x86 support), logic and library
 directories. It does not establish a complete build closure or include every
 ignored/generated file. Actual Bazel action inputs, generated objects and
 theorem dependencies must discharge that separate obligation.
@@ -109,11 +110,11 @@ link order, ABI, external models, backend inputs and executable bytes. Its
 synthetic input records and ELF envelopes are test stimuli. One test reads the
 actual Python ELF without executing it. These tests are not semantic proofs.
 
-The separate Rattle call fixture at `tests/fixtures/composition` is prepared
-but unexamined. The full environment, actual dev/O3 verdicts and both checked
-composition positives and negative body/signature/missing-definition fixtures
-remain required. The final API must join issue 9's fresh verification output,
-issue 15's actual preservation relation and issue 16's checked backend receipts.
+The separate Rattle call fixture at `tests/fixtures/composition` remains
+unexamined. The selected dev fixture has an actual positive verdict and a
+semantic wrong-bridge negative, described below. The final API must join issue
+9's fresh verification output, issue 15's matching preservation relation and
+issue 16's backend relation, retaining any explicitly conditional edge.
 Current tool/dependency pins must be integrated again before final evidence.
 Mandatory independent reviews and merge remain pending.
 
@@ -140,3 +141,59 @@ a semantic proof rejection counts as negative evidence; a parser, missing-tool
 or resource failure does not. Materialization returns `unproved`. A successful
 cross-crate MIR check still leaves the concrete ABI/backend/process theorem and
 the final C++ source-preservation composition open.
+
+## Selected typed ABI and checked call evidence
+
+The retained dev example uses `main → bridge.forward → leaf.verified`. Leaf
+and bridge take and return `u32`; main takes no parameter and returns `u8`.
+The call at input 41 remains observable. Its actual build, verdict, action
+graph capture and MIR replay passed. The selected action graph has 48 producer
+actions and 464 edges; its complete kernel input closure has 23 directories.
+Both kernels completed those inputs with no limited task, and all 15 selected
+root statements have `axioms: none`. The **whole kernel command exited 1**:
+its final global guard rejected loaded `Prim.Axiom.ac` and `Prim.Axiom.lem`.
+The scoped root evidence and that whole-command failure are retained separately.
+
+The real wrong-bridge negative adds one after the checked leaf call while
+retaining the original universal postcondition. Rattle rejected its return
+goal with input 0, leaf result 1 and bridge result 2. All positive inputs,
+artifacts and 23 proof-cache inventories remained unchanged. The exact positive
+ELF also returned 42 in one constrained functional observation. That single
+observation is not a compiler or ABI theorem.
+
+`prepare_selected_composition` derives ordered MIR/proof inputs from the
+actual selected verdict action, checks the selected source headers, and binds
+the actual printed `IsVerified` context: main ID, quoted crates and limits.
+It prepares [model/Lib.antt](../../../cpp_contracts/executable/composition/model/Lib.antt)
+against the pinned upstream ABI definitions. These new model obligations have
+not yet been checked. Their intended scope is:
+
+| Selected boundary | Actual pinned model and obligation |
+| --- | --- |
+| `u32 → u32` leaf and bridge | `Internal.Frame.signature_for` gives one word parameter and one word result, independently of generic layout answers. |
+| Argument/result carriers | `Convention.word_register 0 = Rdi`, `result_register 0 = Rax`, and the scalar signature spills no argument. |
+| Scalar layout | `Convention.type_size` gives four bytes for `u32` and one for `u8` on x86-64. |
+| Call entry/return | `Convention.IsStart` requires `rsp % 16 = 8`, valid argument representation, generic tables, TLS and stack-limit conditions. `HasReturned` requires the result representation, return address, stack restoration and preserved registers. |
+| Link interface | The actual upstream `CanLink` requires placement and unique definitions, runtime `Start`, complete declaration equality for imports, all relocation/pointer targets and reachability. Its full predicate is an explicit premise until actual objects are exported. |
+
+This is Rattle's direct-call convention, shared across optimization levels.
+It does not assert that a foreign C++/System V call can use it. The compiler's
+preservation of this convention and the equality of its actual objects to the
+model inputs remain explicit conditional dependencies; the actual internal
+callee bodies are checked and are never replaced by callee assumptions.
+
+The new API takes `positive_run`, `kernel_audit`, `rattle_root`, a fresh
+`directory`, a `SelectedAbi` profile and explicitly named `external_models`.
+`revalidate_selected` checks those current inputs again. Runtime body/proof
+bytes, argument order and repetition, source/specification bindings, ABI
+settings, external models, all selected backend sources and the owned model
+implementation participate in freshness. A matching snapshot leaves the
+conditional result `unproved`. Model proof success must be established by an
+actual checker invocation; no JSON status is a premise.
+
+The prepared model-only check uses existing upstream model contracts read-only,
+with at most two CPUs, 4 GiB and 120 seconds per proof attempt (600-second outer
+bound). It requires no compiler build, MIR rerun or cache copying. Source/profile
+correspondence from issue 15 must match this exact generated scalar program.
+Allocation and system calls retain the pinned runtime/host assumptions;
+ordinary C++ unwinding, foreign code and user assembly remain unsupported.

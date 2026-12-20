@@ -5,7 +5,7 @@
   "scope": "summary only; retained upstream source is the full statement",
   "trusted_components": [
     "Clang/extraction and source semantic bridges until separately checked",
-    "AnTT kernels and declared native natural-number extension",
+    "AnTT kernels and explicitly enabled native nat/list/char/string extensions",
     "Rattle MIR semantics, contract logic and theorem statements",
     "x86-64/Linux model and its unproved correspondence to its tested Lean twin",
     "compiler/proof driver and exact build invocation/artifact capture"

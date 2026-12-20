@@ -18,9 +18,7 @@ ROUTE = "closed-generated-rattle-x86_64-linux"
 RATTLE_REVISION = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
 BOUNDARIES = {"allocation", "cpp-unwinding", "assembly", "system-calls", "foreign-code"}
 ROLES = {"rattle-object", "rattle-runtime", "rattle-theorem", "foreign-object", "unclassified"}
-MODEL_PREFIXES = ("rattle/compiler/backend/abi/", "rattle/compiler/backend/link/",
-                  "rattle/compiler/backend/runtime/", "rattle/compiler/backend/refinement/",
-                  "rattle/compiler/backend/codegen/", "rattle/logic/", "rattle/library/")
+MODEL_PREFIXES = ("rattle/compiler/backend/", "rattle/logic/", "rattle/library/")
 
 
 class CompositionError(ValueError):
