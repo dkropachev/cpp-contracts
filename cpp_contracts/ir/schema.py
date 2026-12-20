@@ -243,7 +243,7 @@ def validate(report, *, semantics=SEMANTICS, schema_version=SCHEMA_VERSION, node
         for function in supporting:
             record = function.get("selected_definition") if isinstance(function, dict) else None
             if (not isinstance(record, dict) or record.get("id") != function.get("id")
-                    or record.get("is_definition") is not True or not record.get("selected_usr")
+                    or type(record.get("is_definition")) is not bool or not record.get("selected_usr")
                     or not record.get("annotation_exclusion") or record.get("usr") != function.get("usr")):
                 raise IRError("supporting definition has no native selection evidence")
             fields = {"id", "usr", "kind", "selected_usr", "canonical_selected_usr", "specialized_template_usr",
@@ -253,7 +253,8 @@ def validate(report, *, semantics=SEMANTICS, schema_version=SCHEMA_VERSION, node
                     "id", "usr", "kind", "selected_usr", "canonical_selected_usr", "signature",
                     "canonical_signature", "annotation_exclusion"))
                     or not isinstance(record["specialized_template_usr"], str)
-                    or type(record["defaulted"]) is not bool or type(record["deleted"]) is not bool):
+                    or type(record["defaulted"]) is not bool or type(record["deleted"]) is not bool
+                    or (not record["is_definition"] and not (record["defaulted"] and not record["deleted"]))):
                 raise IRError("invalid supporting native definition facts")
             _source(record["extent"])
             _source({"begin": record["location"], "end": record["spelling_location"]})

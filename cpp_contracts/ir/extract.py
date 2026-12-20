@@ -22,6 +22,11 @@ class Unsupported(IRError):
 
 
 class Lowerer:
+    @staticmethod
+    def accepts_declaration(clang, cursor, entry):
+        """Opt-in extension boundary; the scalar core requires a native body."""
+        return False
+
     def __init__(self, clang, tu, source, entry, allocation_replacements=False):
         self.clang, self.tu, self.source, self.entry = clang, tu, source, entry
         self.counter = 0
@@ -562,7 +567,12 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                                                *((cursor, False) for cursor, _ in supporting)]:
                         identity, _, _ = canonical_identity(clang, cursor, source)
                         entry = entries.get(identity) or supporting_entries.get(identity)
-                        if entry and clang.isCursorDefinition(cursor):
+                        admitted = bool(clang.isCursorDefinition(cursor))
+                        if entry and not admitted:
+                            admitted = lowerer_class.accepts_declaration(clang, cursor, entry)
+                            if type(admitted) is not bool:
+                                raise IRError("declaration admission hook must return a boolean")
+                        if entry and admitted:
                             try:
                                 lowerer = lowerer_class(clang, tu, source, entry, allocation_replacements)
                                 lowerer.source_context = {

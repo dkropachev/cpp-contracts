@@ -10,7 +10,7 @@ from cpp_contracts.inventory import (SourceContext, canonical_identity, function
                                      selected_definition_cursors, InventoryError)
 from cpp_contracts.ir import capture_native_ast, validate, IRError
 from cpp_contracts.ir.clang import IRClang
-from cpp_contracts.ir.extract import Lowerer
+from cpp_contracts.ir.extract import Lowerer, Unsupported
 from cpp_contracts.ir.execute import execute
 from test_ir import prepare, extract
 
@@ -34,7 +34,7 @@ class SelectedDefinitionTests(unittest.TestCase):
             while pending:
                 node = pending.pop()
                 target = clang.getCursorReferenced(node)
-                if clang.kind(target) in {'FunctionDecl', 'CXXMethod', 'CXXConstructor', 'FunctionTemplate'}:
+                if clang.kind(target) in {'FunctionDecl', 'CXXMethod', 'CXXConstructor', 'CXXDestructor', 'FunctionTemplate'}:
                     result[clang.string(clang.getCursorSpelling(target))] = canonical_identity(clang, target, source)[0]
                 pending.extend(clang.children(node))
         return result
@@ -163,3 +163,52 @@ class SelectedDefinitionTests(unittest.TestCase):
         self.assertEqual(support['extraction_status'], 'unsupported')
         self.assertIsNone(support['body'])  # Core has no invented record/builtin semantics.
         self.assertEqual(json.loads(json.dumps(native['supporting_definitions'])), native['supporting_definitions'])
+
+    def test_defaulted_declarations_reach_only_explicit_extension_hook(self):
+        root = self.fixture('struct Local { int value; ~Local() = default; };\n'
+                            'void entry(External* p) { p->~External(); }\n',
+                            'struct External { int value; ~External() = default; };\n')
+        selected = (self.references(root)['~External'],)
+        baseline = extract(root, selected_profiles=['c++23-dev'], selected_definitions=selected)
+        support = baseline['profiles'][0]['supporting_definitions'][0]
+        self.assertFalse(support['selected_definition']['is_definition'])
+        self.assertTrue(support['selected_definition']['defaulted'])
+        self.assertIsNone(support['body'])
+        observed, captures = [], []
+
+        class DeclarationLowerer(Lowerer):
+            @staticmethod
+            def accepts_declaration(clang, cursor, entry):
+                return (clang.kind(cursor) in {'CXXConstructor', 'CXXDestructor'}
+                        and bool(clang.CXXMethod_isDefaulted(cursor)) and not clang.CXXMethod_isDeleted(cursor))
+
+            def lower(self, cursor):
+                if self.clang.kind(cursor) == 'CXXDestructor':
+                    observed.append((self.entry['qualified_name'], bool(self.clang.isCursorDefinition(cursor))))
+                    captures.append(capture_native_ast(self.clang, self.tu, self.source, self.source_context))
+                    raise Unsupported('explicit declaration hook; no test language rule', self.source.extent(self.clang, cursor))
+                return super().lower(cursor)
+
+        class Extension:
+            Lowerer = DeclarationLowerer
+            semantics = 'cpp-contracts.test-defaulted-declaration-hook.v1'
+            schema_version = 1
+
+            @staticmethod
+            def implementation_identity():
+                return {'fingerprint': 'defaulted-declaration-hook-test'}
+
+            @staticmethod
+            def validate(report):
+                return validate(report, semantics=Extension.semantics)
+
+        report = extract(root, selected_profiles=['c++23-dev'], selected_definitions=selected, extension=Extension)
+        self.assertEqual(report['profiles'][0]['status'], 'extracted', report['profiles'][0])
+        self.assertEqual({name for name, _ in observed}, {'Local::~Local', 'External::~External'})
+        self.assertTrue(all(not is_definition for _, is_definition in observed))
+        self.assertTrue(all(capture['supporting_definitions'][0]['is_definition'] is False for capture in captures))
+        self.assertIsNone(report['profiles'][0]['supporting_definitions'][0]['body'])
+        DeclarationLowerer.accepts_declaration = staticmethod(lambda *_: 'truthy')
+        invalid = extract(root, selected_profiles=['c++23-dev'], selected_definitions=selected, extension=Extension)
+        self.assertEqual(invalid['profiles'][0]['status'], 'tool-error')
+        self.assertIn('must return a boolean', invalid['profiles'][0]['reason'])

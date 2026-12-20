@@ -738,7 +738,10 @@ def selected_definition_cursors(clang, tu, source, selected_definitions):
             if identifier in wanted:
                 definition = clang.getCursorDefinition(referenced)
                 if clang.kind(definition) not in FUNCTION_KINDS or not clang.isCursorDefinition(definition):
-                    raise InventoryError("selected callable has no authoritative native definition: " + identifier)
+                    if (clang.CXXMethod_isDefaulted(referenced) and not clang.CXXMethod_isDeleted(referenced)):
+                        definition = referenced
+                    else:
+                        raise InventoryError("selected callable has no authoritative native definition: " + identifier)
                 if _identity(clang, definition, source)[0] != identifier:
                     raise InventoryError("selected native declaration and definition identities differ")
                 location = clang.getCursorLocation(definition)
@@ -762,7 +765,8 @@ def selected_definition_cursors(clang, tu, source, selected_definitions):
                               "location": source.location(clang.location(location)),
                               "spelling_location": source.location(clang.location(location, spelling=True)),
                               "extent": source.extent(clang, definition), "annotation_exclusion": exclusion,
-                              "is_definition": True, "defaulted": bool(clang.CXXMethod_isDefaulted(definition)),
+                              "is_definition": bool(clang.isCursorDefinition(definition)),
+                              "defaulted": bool(clang.CXXMethod_isDefaulted(definition)),
                               "deleted": bool(clang.CXXMethod_isDeleted(definition))}
                     if not record["selected_usr"] or not record["location"]["file"]:
                         raise InventoryError("selected definition has no native USR/source anchor")
