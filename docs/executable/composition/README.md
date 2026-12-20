@@ -246,3 +246,58 @@ select the same pinned libclang (the retained binding records its exact path
 and bytes); the public freshness API rejects another installed libclang even
 when its release version matches. Independent reviews
 remain 0/3 and issue 17 acceptance remains open.
+
+## Literal selected main and finite link obligations
+
+`prepare_literal_composition` takes the same selected positive inputs, a fresh
+output directory and an independently requested unsigned8 `expected_result`.
+It calls issue16's public `scalar_fragment_sources` API (development pin
+`075ed19`) for the actual retained ELF. The function ID comes from the printed
+selected `Program.theorem`; it is not an asserted ELF-symbol identifier. The
+adapter checks the source-derived u32/u8 headers and direct ABI profile,
+literal function spans and unique executable mappings. It emits the complete
+literal ELF/parser, encoding, raw CPU, ABI and parameterized structural body
+goals. An added `Selected.source_entry_status` goal requires the byte-unaltered
+leaf's `entry_status` to equal the requested result. That result is never read
+from the executable immediate. Preparation runs no proof or compiler and
+returns `unproved` with `checked_roots=[]`.
+
+The actual three-crate ELF has `calls::main` at `0x3000`, six bytes
+`b8 2a 00 00 00 c3`, and `_start` at `0x3010`, 1,334 bytes. It has no ELF
+relocations. There are no separate emitted function symbols for
+`bridge::forward` or `leaf::verified`. Their checked source/MIR call relations
+remain separate from compiler optimization preservation. The adapter records
+their absence and constructs no substitute compiler objects. The literal
+runtime range is retained; its name does not prove `Runtime Start` or runtime
+correctness. Issue16's parameterized structural `HasBody` candidate leaves
+the declaration name and interface as parameters. It is not an exported
+compiler object, `IsPiece`, or semantic origin witness.
+
+The pinned native `Header.declare` uses the encoded `PackedFunction` without
+its body as `Declaration.interface`. `without_body` retains generics,
+parameters and result, and empties variables/body with `Entry.Start`. The
+runtime's main import independently constructs the no-argument/u8 header.
+The actual decoded header/encoding equality and its agreement with the source
+and selected MIR still need checked evidence. A source signature, final ELF
+name, or guessed empty interface cannot fill this relation.
+
+The finite upstream construction path is explicit:
+
+| Predicate | Required actual inputs and checks |
+| --- | --- |
+| `CanLink` | Ordered object definitions/imports; distinct symbols; well-formed contents and pointers; alignments/footprints; name capacity; `Runtime Start`; full imported declaration equality; every relocation/pointer target; near-reference image bounds after `as_linked`. |
+| `IsLinkOf` | Equal limits/main; actual pieces, origins and joined definitions with `IsPiece`/`AreJoined`; `UsesNone`; actual copies and `StartsListed`; `WithRuntime` including TLS/tables/byte routines/fills/holders; correct local IDs; `CanLink`; literal `IsStaticPie`; and `WhenLoaded bytes (HasProgram (as_linked objects))`. |
+| `HasProgram` | Actual symbol offsets and markers, relocated item bytes/rights/alignment/ranges/disjointness/labels; text/cache placement; zeroed cache/TLS; pointer entries; memory bounds and initial entry registers, for every permitted loaded process. |
+| `IsLinked.for_any` | Actual origins, program coverage, all-code and owned-data relations, yielding `IsBuiltFrom` for the exact limits/main/runtime/bytes. |
+
+Those definitions live in upstream `link/specs/{Link,Memory,Placement,Stubs}.antt`
+and `codegen/specs/{Files,Internal/Pieces,Internal/Definitions}.antt`.
+The final ELF does not preserve the compiler's original ordered objects,
+interfaces, origins, omitted functions or relocation descriptions. Their
+export/validation and the loader/runtime relations remain explicit gaps;
+the adapter neither invents a list model nor treats an ELF parse as `CanLink`.
+`revalidate_literal_composition` binds current source, MIR/runtime inputs,
+literal bytes, generated goals, ABI, upstream models and public generator
+implementation. Currentness still returns only `unproved`. Generated goals
+require a separately coordinated real checker run with the complete producer
+context. This scalar component supplies no operand for an unrelated gate.
