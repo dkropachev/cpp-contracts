@@ -75,6 +75,7 @@ def entries_by_id(report):
             if binding(previous["entry"]) != binding(entry) or stub(previous["entry"])[0] != stub(entry)[0]:
                 raise ContractError("profile-dependent declaration requires separate source configurations: " + entry["qualified_name"])
             previous["profiles"][profile["id"]] = {key: entry[key] for key in ("source_fingerprint", "dependency_fingerprint")}
+            previous["profiles"][profile["id"]]["input_fingerprint"] = profile["input_fingerprint"]
     if not entries:
         raise ContractError("no inventoried functions to bind")
     return entries

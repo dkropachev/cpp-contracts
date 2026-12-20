@@ -77,6 +77,10 @@ the linter rejects the block. A canonical ID cannot have duplicate blocks.
 Full original signatures, source ownership and fingerprints are checked again
 when lint runs. The original source is reparsed with the exact inventoried
 commands, and parsed dependency bytes must still match the inventory.
+The selected driver and loaded libclang files must match the inventory's exact
+file receipts before and after revalidation; matching version text alone is
+insufficient. Each sidecar profile binding includes the inventory's complete
+input fingerprint, including those tool identities and compile contexts.
 Source, dependency, macro, compile-option, profile and toolchain changes require
 fresh inventory and reviewed bindings. Diagnostics carry sidecar or original
 source locations.
