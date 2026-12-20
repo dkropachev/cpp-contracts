@@ -17,7 +17,10 @@ PROTOCOL_VERSION = 1
 
 def implementation_identity():
     value = {'module': __name__, 'protocol_version': PROTOCOL_VERSION,
-             'sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
+             'sha256': hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+             'validators': {name:hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
+                            for name in ('frame_nodes.py','native_endpoints.py','intrinsics.py')},
+             'capture':core_identity()}
     return {**value, 'fingerprint': digest(value)}
 
 
@@ -29,7 +32,7 @@ def sealed(value):
 def validate_native(native):
     """Check the complete retained packet and its public deterministic binding."""
     if (not sealed(native) or native.get('kind') != 'native-ast-capture'
-            or native.get('schema_version') != 1 or native.get('implementation') != core_identity()
+            or type(native.get('schema_version'))is not int or native['schema_version'] != 1 or native.get('implementation') != core_identity()
             or native.get('ast', {}).get('kind') != 'TranslationUnitDecl'
             or native.get('vfs', {}).get('fallthrough') is not False):
         raise IRError('frame evidence requires a complete current native capture')
@@ -64,7 +67,7 @@ def native_binding(native):
 def validate_binding(value):
     if (not sealed(value) or set(value) != {'kind', 'schema_version', 'input_fingerprint',
             'source_context_fingerprint', 'toolchain', 'capture_implementation', 'producer', 'fingerprint'}
-            or value['kind'] != 'frame-native-input-binding' or value['schema_version'] != 1
+            or value['kind'] != 'frame-native-input-binding' or type(value['schema_version'])is not int or value['schema_version'] != 1
             or value['producer'] != implementation_identity()
             or value['capture_implementation'] != core_identity()
             or not isinstance(value['toolchain'], dict)
@@ -181,6 +184,10 @@ class FrameEvidence:
             self._observations[key]=(binding,observation,_ObservationIndex(observation['native']))
         return self._observations[key]
 
+    def observe(self,native):
+        """Retain a complete successful capture even if semantic lowering refuses."""
+        self._observation(native)
+
     def record(self, native, descriptor, witness):
         binding,observation,index=self._observation(native)
         _validate_witness(observation['native'],descriptor,witness,binding,index)
@@ -202,7 +209,8 @@ class FrameEvidence:
         for name, groups in self._groups.items():
             stages.append({'name': name, 'contexts': [
                 {'binding': copy.deepcopy(group['binding']), 'observations': [
-                    {'native': copy.deepcopy(observation['native']), 'bindings': [copy.deepcopy(item)
+                    {'association':'bindings-present'if observation['bindings']or observation['frames']else'diagnostic-only',
+                     'native': copy.deepcopy(observation['native']), 'bindings': [copy.deepcopy(item)
                         for _, item in sorted(observation['bindings'].items())],
                      'endpoints': [copy.deepcopy(item) for _,item in sorted(observation['endpoints'].items())],
                      'frames': [copy.deepcopy(item) for _,item in sorted(observation['frames'].items())]}
@@ -216,7 +224,7 @@ class FrameEvidence:
 
 def validate_evidence(value, *, report=None, stage=None):
     if (not sealed(value) or set(value) != {'kind', 'schema_version', 'producer', 'stages', 'proof_status', 'fingerprint'}
-            or value['kind'] != 'async-frame-evidence' or value['schema_version'] != 1
+            or value['kind'] != 'async-frame-evidence' or type(value['schema_version'])is not int or value['schema_version'] != 1
             or value['producer'] != implementation_identity() or value['proof_status'] != 'unproved'
             or not isinstance(value['stages'], list)):
         raise IRError('frame evidence receipt is invalid or stale')
@@ -234,7 +242,8 @@ def validate_evidence(value, *, report=None, stage=None):
                 raise IRError('frame evidence context is duplicated')
             contexts.add(binding['fingerprint']); observations = set()
             for observation in group['observations']:
-                if set(observation) != {'native', 'bindings', 'endpoints', 'frames'} or not (observation['bindings'] or observation['frames']):
+                if (set(observation) != {'association','native', 'bindings', 'endpoints', 'frames'}
+                        or observation['association']!=('bindings-present'if observation['bindings']or observation['frames']else'diagnostic-only')):
                     raise IRError('frame evidence observation is incomplete')
                 native = validate_native(observation['native'])
                 if native_binding(native) != binding or native['fingerprint'] in observations:

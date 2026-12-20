@@ -116,8 +116,8 @@ NODE_RULES = (PRIMITIVE_RULE,
     schema.NodeRule('promise-pointer-view',frozenset({'operand','cast'}),{'operand':'expression'},frozenset({'expression'}),validate_pointer_view)) + FRAME_NODE_RULES
 
 
-def validate(report):
-    schema.validate(report,semantics=SEMANTICS,schema_version=SCHEMA_VERSION,node_rules=NODE_RULES)
+def validate(report,*,semantics=SEMANTICS):
+    schema.validate(report,semantics=semantics,schema_version=SCHEMA_VERSION,node_rules=NODE_RULES)
     def restricted(value, allowed=False):
         if isinstance(value,list):
             for child in value:restricted(child,allowed)
@@ -334,8 +334,10 @@ class FrameReify(Reify):
         result=self.temporary(node)
         operation=node['operation']
         if operation=='current-frame':
-            if self.active_frame is None:
-                raise Unsupported('current-frame needs the actual active source coroutine frame')
+            if (self.active_frame is None or not self.call_stack
+                    or self.call_stack[-1]!=self.active_frame.slots.function
+                    or node['binding']['owner']!=self.active_frame.slots.function):
+                raise Unsupported('current-frame needs its own actual active source coroutine frame')
             action=self.frame_runtime.current(self.active_frame,result)
         elif operation=='allocation-size':
             raise Unsupported('compiler frame allocation size needs an actual source allocation context')

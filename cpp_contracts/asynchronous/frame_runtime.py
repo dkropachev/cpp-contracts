@@ -101,11 +101,18 @@ class FrameRuntime:
         self._install(layout)
         self.reservations.append(layout)
 
-    def complete(self, layout, *, continuation, destruction, release):
+    def complete(self, layout, *, continuation, destruction, release, object_cells=None):
         index=next((index for index,item in enumerate(self.frames)if item is layout),None)
         if index is None or type(layout) is not FrameLayout:
             raise Unsupported('only the exact uncompleted source layout may receive callbacks')
-        instance=FrameInstance(**vars(layout),continuation=continuation,destruction=destruction,release=release)
+        fields=vars(layout).copy()
+        if object_cells is not None:
+            if type(object_cells)is not frozenset or not layout.object_cells<=object_cells:
+                raise Unsupported('completed frame must retain every reserved source object cell')
+            fields['object_cells']=object_cells
+        instance=FrameInstance(**fields,continuation=continuation,destruction=destruction,release=release)
+        if any(instance.reserved_cells&other.reserved_cells for other in self.frames if other is not layout):
+            raise Unsupported('completed persistent frame store aliases another source frame')
         self.frames[index]=instance
         return instance
 

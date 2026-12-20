@@ -247,7 +247,8 @@ record calls, one full-expression boundary per await, and explicit promise,
 caller-result, parameter-copy, phase and cleanup roles. Its test descriptor uses
 a distinct development dialect and leaves canonical callee closure unsupported.
 The default extension still refuses complete `CoroutineBodyStmt` entries. These
-nodes have no persistent frame interpreter or independent runtime emitter yet.
+nodes remain outside default admission. The development compiler below has not
+yet executed a complete source frame, and no independent runtime emitter exists.
 
 The current two-fresh regression has two logical tests in four bounded process
 phases: simple alignment/builtin evidence, original frame initial capture, original
@@ -257,3 +258,52 @@ final captures each retain the full native/query evidence; the validation phase
 requires all six frame substitutions to be rejected. Earlier 180-second aggregate
 timeouts remain failures even though the second retained a narrower positive
 full-IR equality observation before timing out. No timeout is a passed test.
+
+
+The explicit `development.development_adapter(evidence=..., coroutines=(...))`
+selects exact canonical coroutine IDs and a separate
+`allocation-overapprox-development` dialect. It retains an unconditional
+heap/omitted-storage alternative as a conservative development model. This is
+not an exact allocation-omission rule, a checked C++ refinement, or a progress
+result. The default source extension continues to reject complete coroutine
+entries.
+
+`factory.DevelopmentFactory` and `continuation.SourceContinuation` are the
+installed compiler candidate for that dialect. They use common typed
+parameter-copy, promise, caller-result and ordinary callee nodes, rather than
+replacement runtime bodies. The candidate reserves a frame before compiling
+`get_return_object`, saves a PC across initial/user awaits, retains the same
+awaiter and late full-expression arguments, and composes actual reverse
+completed-object cleanup. Initial-resume marking precedes the actual resume
+call. Promise exception handling uses the dynamic handled-exception context.
+Final-suspend and destruction callbacks must be closed before model encoding.
+The actual selected promise record supplies alignment through Clang; no frame
+byte count is guessed. Binding schema3 includes that source ABI fact.
+
+The first actual source probe stopped before reification: the ordinary source
+closure lacks a record alias rule for the actual unary `*this` expression and
+the selected implicit copy constructor's actual formal binding. Additional
+ordinary standard-library callees also need explicit selected-definition
+admission. These are shared lifetime boundaries, not permission to infer a
+formal from signature text or substitute a class body. Consequently, the new
+factory and continuation compiler has no executed complete source model or
+checked source-frame theorem yet. The complete partial IR, source-closure
+errors and raw evidence from that failed probe are retained.
+
+Separate generic checks quantify all natural-valued object states. Six equations
+check storage/completion guards, ended state/storage, cleanup once, and reverse
+construction order against the unchanged shared `Code`/`run`. Both kernels
+report no axioms. Removing the storage guard or reversing cleanup is refused by
+the real checker. These checks exercise the generic cleanup builders; they do
+not certify the new source compiler. A valid compiled destroy-before-start
+observer returns zero as supplementary native evidence only.
+
+Exact source admission still needs a checked allocation-omission witness or an
+applicable checked refinement. The intended witness is specific to an actual
+selected caller/factory ownership chain: the handle must remain within its
+owning scope, every permitted exit must destroy its frame, and no call or stored
+alias may let that frame escape. Actual selected call bodies and exceptional
+cleanup paths must justify those properties. No such witness is installed; a
+factory-wide annotation, assumed frame size or safety theorem alone cannot
+supply it. Independent source/state/Rattle correspondence and progress remain
+separate requirements.

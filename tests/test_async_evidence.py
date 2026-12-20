@@ -53,7 +53,7 @@ class NativeEvidenceTests(unittest.TestCase):
         self.assertEqual([len(step['contexts'][0]['observations'])for step in receipt['stages']],[1,1])
         (root/'evidence.json').write_text(json.dumps(receipt,indent=2)+'\n')
         negatives=[]
-        for mutation in ('seal','context','tool','builtin','witness','drop-final'):
+        for mutation in ('seal','context','tool','builtin','witness','drop-final','boolean-schema'):
             changed=copy.deepcopy(receipt)
             observation=changed['stages'][0]['contexts'][0]['observations'][0];native=observation['native']
             if mutation=='seal':native['raw_sha256']='0'*64
@@ -66,11 +66,17 @@ class NativeEvidenceTests(unittest.TestCase):
                     for child in node.get('inner',[]):alter(child)
                 alter(native['ast']);reseal(native)
             elif mutation=='witness':observation['bindings'][0]['witness']['node']='0x0'
-            else:changed['stages'].pop()
+            elif mutation=='drop-final':changed['stages'].pop()
+            else:changed['schema_version']=True
             reseal(changed)
             with self.subTest(mutation=mutation),self.assertRaises(IRError):
                 validate_evidence(changed,report=first,stage='final')
             negatives.append(mutation)
+        diagnostic=FrameEvidence();diagnostic.begin_stage('refused-binding')
+        diagnostic.observe(observations[0]);diagnostic_packet=diagnostic.snapshot()
+        validate_evidence(diagnostic_packet)
+        self.assertEqual(diagnostic_packet['stages'][0]['contexts'][0]['observations'][0]['association'],'diagnostic-only')
+        (root/'diagnostic-evidence.json').write_text(json.dumps(diagnostic_packet,separators=(',',':'))+'\n')
         (source/'layout.hh').write_text('struct alignas(8) Aligned { unsigned value; };\n')
         stale=extract('changed-header')
         self.assertNotEqual(first,stale)

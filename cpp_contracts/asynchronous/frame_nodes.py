@@ -43,8 +43,8 @@ def validate_frame(node,*,function,role):
     if (role!='statement'or function is None or function['body']is not node
             or node['type']!={'kind':'void'}or not _fingerprint(binding)
             or set(binding)!={'kind','schema_version','function','factory','regions','native_input','endpoints','compiler_layout',
-                'source_context','proof_status','fingerprint'}
-            or binding['kind']!='source-coroutine-frame-binding'or binding['schema_version']!=2
+                'source_context','promise_layout','proof_status','fingerprint'}
+            or binding['kind']!='source-coroutine-frame-binding'or binding['schema_version']!=3
             or binding['function']!=function['id']or binding['proof_status']!='unproved'
             or function['result_type']['kind']!='record'
             or node['caller_result']['op']!='record-return'
@@ -61,6 +61,13 @@ def validate_frame(node,*,function,role):
     validate_binding(binding['native_input'])
     if binding['compiler_layout']!=CLANG_LAYOUT:
         raise IRError('source frame compiler role layout is stale')
+    layout=binding['promise_layout']
+    if (not isinstance(layout,dict)or set(layout)!={'type_id','alignment','source','selected_constructor'}
+            or layout['type_id']!=node['promise']['variable']['type']['id']
+            or layout['selected_constructor']!=node['promise']['invocation']['target']
+            or layout['source']!=node['promise']['variable']['source']
+            or type(layout['alignment'])is not int or layout['alignment']<1):
+        raise IRError('source frame lost its actual selected promise type/alignment binding')
     promise=node['promise']['variable']['id']
     from cpp_contracts.ir.schema import walk_nodes
     phases=[]
@@ -153,7 +160,7 @@ def project_frame_binding(factory,regions,native,endpoints,parts):
     substitutions=[{key:row[key]for key in('parameter','frame_copy')}
                    for row in factory['parameter_substitutions']]
     factory_value={key:factory[key]for key in('function','parameters','copies','promise','return_statement',
-        'result_type','result_callee','promise_binding','execution_order','retained_objects')}
+        'result_type','result_callee','promise_binding','promise_layout','execution_order','retained_objects')}
     factory_value['parameter_substitutions']=substitutions
     selected=[]
     for row in endpoints['endpoints']:
@@ -162,10 +169,10 @@ def project_frame_binding(factory,regions,native,endpoints,parts):
                 raise IRError('unknown selected endpoint facts require an explicit semantic projection')
             selected.append({key:row[key]for key in('owner_id','expression_kind','range','constructor','status','selected_declaration')})
     endpoint_value={'implementation':endpoint_identity(), 'selected':sorted(selected,key=digest)}
-    binding={'kind':'source-coroutine-frame-binding','schema_version':2,'function':factory['function'],
+    binding={'kind':'source-coroutine-frame-binding','schema_version':3,'function':factory['function'],
         'factory':digest(factory_value),'regions':digest(parts),'native_input':native_binding(native),
         'endpoints':endpoint_value,'compiler_layout':CLANG_LAYOUT,
-        'source_context':native['source_context'],'proof_status':'unproved'}
+        'source_context':native['source_context'],'promise_layout':factory['promise_layout'],'proof_status':'unproved'}
     binding={**binding,'fingerprint':digest(binding)}
     original=regions['allocation']
     if (not _fingerprint(original)or original['factory']!=factory['fingerprint']

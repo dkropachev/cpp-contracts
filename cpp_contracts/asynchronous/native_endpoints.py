@@ -373,7 +373,7 @@ def validate_endpoints(native, endpoints):
     if (not isinstance(endpoints,dict) or set(endpoints)!={'kind','schema_version','proof_status',
             'native_capture','implementation','source_context','query','declarations','parsed_buffers',
             'raw_matches','endpoints','ignored_owner_matches','fingerprint'}
-            or endpoints['kind']!='async-native-endpoints' or endpoints['schema_version']!=1
+            or endpoints['kind']!='async-native-endpoints' or type(endpoints['schema_version'])is not int or endpoints['schema_version']!=1
             or endpoints['proof_status']!='unproved' or endpoints['implementation']!=implementation_identity()
             or endpoints['native_capture']!=native['fingerprint']
             or endpoints['source_context']!=native['source_context']

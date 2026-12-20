@@ -51,6 +51,7 @@ class CompilerBuiltins:
         self.clang, self.tu, self.source, self.native = clang, tu, source, native
         self.evidence = evidence
         self.native_input = native_binding(native)
+        if evidence is not None:evidence.observe(native)
         self.locations = {(row['json_id'], row['kind']):row for row in native['source_locations']}
         self.declarations = [row for row in nodes(native['ast']) if row.get('kind') == 'FunctionDecl'
                              and row.get('name') in OPERATIONS]

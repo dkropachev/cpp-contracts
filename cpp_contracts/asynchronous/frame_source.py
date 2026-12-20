@@ -124,7 +124,16 @@ def lower_frame_prefix(lowerer, cursor, native, endpoints):
         raise IRError('promise needs an actual explicit selected constructor body')
     if construction.get('inner'):
         raise IRError('promise constructor arguments need typed native expression lowering')
-    record=lowerer.record(c.getCursorType(c.getCursorSemanticParent(target)),cursor)
+    promise_type=c.getCursorType(c.getCursorSemanticParent(target))
+    record=lowerer.record(promise_type,cursor)
+    import ctypes as C
+    from cpp_contracts.inventory.clang import Type
+    c._bind('Type_getAlignOf',C.c_longlong,Type)
+    alignment=int(c.Type_getAlignOf(promise_type))
+    if alignment<1:raise IRError('actual selected promise object has no concrete target alignment')
+    promise_layout={'type_id':record['id'],'alignment':alignment,'source':extent(promise),
+                    'selected_constructor':selected['constructor']}
+
     variable={'id':identifier+'/frame/promise','name':promise.get('name',''),
               'type':record,'source':extent(promise)}
     receiver=lambda:node(promise,'record-reference',type_=record,variable=variable['id'])
@@ -138,7 +147,7 @@ def lower_frame_prefix(lowerer, cursor, native, endpoints):
                       partial_construction='recursive-completed-subobjects')
     value={'kind':'typed-source-frame-prefix','schema_version':1,'function':identifier,
            'native_capture':native['fingerprint'],'endpoints':endpoints['fingerprint'],'compiler_layout':CLANG_LAYOUT,
-           'source_context':native['source_context'],'parameters':parameters,'copies':copies,
+           'source_context':native['source_context'],'promise_layout':promise_layout,'parameters':parameters,'copies':copies,
            'parameter_substitutions':substitutions,'promise':promise_node,
            'roles':{name:part.get('id') for name,part in roles.items()},
            'copy_order':'indeterminately-sequenced scalar copies; no distinct-copy interaction',
@@ -259,7 +268,7 @@ def lower_factory_initialization(lowerer, cursor, native, endpoints):
     value = {'kind': 'typed-source-factory-initialization', 'schema_version': 1,
         'function': identifier, 'prefix': prefix['fingerprint'], 'source_context': prefix['source_context'],
         'native_capture': native['fingerprint'], 'endpoints': endpoints['fingerprint'],
-        'parameters': prefix['parameters'], 'copies': prefix['copies'],
+        'promise_layout':prefix['promise_layout'], 'parameters': prefix['parameters'], 'copies': prefix['copies'],
         'parameter_substitutions': prefix['parameter_substitutions'], 'promise': construction,
         'return_statement': return_statement, 'result_type': result_type,
         'result_callee': target, 'promise_binding': promise['id'],

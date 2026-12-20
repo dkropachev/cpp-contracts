@@ -28,7 +28,7 @@ capture adapter runs inside the same shared libclang parse as source extraction,
 using canonical identities and exact parsed source bytes. It records the actual
 expanded coroutine AST, including compiler-synthesized calls, while the owning
 translation unit is alive. It does not generate a hand-written suspension model.
-Those functions remain explicitly unsupported until frame storage, suspension,
+Default source admission for those functions remains explicitly unsupported until frame storage, suspension,
 resumption, cancellation and cleanup have checked semantics and correspondence.
 The [native frame implementation status](native-frames.md) records the installed
 selected-constructor transaction, typed partial frame copies/promise construction
