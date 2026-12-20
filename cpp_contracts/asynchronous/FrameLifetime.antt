@@ -1,6 +1,8 @@
 -- Installed coroutine control operations over the unchanged scalar lifetime Code.
 -- Caller-supplied Code is the actual source callee/body, never a specification.
 pub from cpp_contracts_checked.ScalarLifetime use Expr, literal, input, cell, add, subtract, multiply, equal, less, less_equal, both, either, negate, nonzero, convert, select, Code, skip, sequence, write, require, assertion, pointer_guard, branch, finish, cleanup, invoke, recover, nonthrowing, run
+-- Preserve the public evaluator equations used by checked state decomposition.
+pub from cpp_contracts_checked.ScalarLifetime use eval, bit, truth, put, control, after_cleanup
 from Prim.Native.Nat use ℕ
 
 -- Frame lifecycle lives in a distinct source-object slot, not control cell zero:

@@ -133,3 +133,51 @@ class CompilerBuiltins:
                 'implementation':implementation_identity(), 'proof_status':'unproved'}
 
         return {**result, 'fingerprint':digest(result)}
+
+    def pointer_view(self, expression, *, owner):
+        """Join a pointer erasure cast to the actual selected owner's native AST.
+
+        This provides source evidence only. The consumer restricts it to the
+        compiler promise operand and does not admit byte reads or arithmetic.
+        """
+        c,source=self.clang,self.source
+        kinds={'CStyleCastExpr':'CStyleCastExpr','CXXReinterpretCastExpr':'CXXReinterpretCastExpr',
+               'CXXStaticCastExpr':'CXXStaticCastExpr','UnexposedExpr':'ImplicitCastExpr'}
+        native_kind=kinds.get(c.kind(expression))
+        children=[child for child in c.children(expression) if c.kind(child) not in {'TypeRef','TemplateRef','NamespaceRef'}]
+        if native_kind is None or len(children)!=1:
+            raise IRError('pointer view needs one actual pointer-cast operand')
+        result_type=c.getCanonicalType(c.getCursorType(expression))
+        operand_type=c.getCanonicalType(c.getCursorType(children[0]))
+        if result_type.kind!=101 or operand_type.kind!=101 or c.Type_getSizeOf(result_type)!=c.Type_getSizeOf(operand_type):
+            raise IRError('pointer view needs equal-width source pointer types')
+        extent=source.extent(c,expression)
+        identifier=canonical_identity(c,owner,source)[0]
+        owner_ids={row['json_id'] for row in self.native['declaration_joins']
+                   if row['status']=='joined' and row['target_id']==identifier}
+        signatures=(c.string(c.getTypeSpelling(c.getCursorType(expression))),
+                    c.string(c.getTypeSpelling(c.getCursorType(children[0]))))
+        selected={}
+        for body in nodes(self.native['ast']):
+            if body.get('id') not in owner_ids:continue
+            for node in nodes(body):
+                if node.get('kind')!=native_kind or node.get('castKind') not in {'BitCast','NoOp'}:continue
+                location=self.locations.get((node.get('id'),native_kind),{}).get('range')
+                if not location or any(not point or point['spelling']!=point['expansion'] for point in location.values()):continue
+                begin,end=location['begin']['spelling'],location['end']['spelling']
+                expected_begin={key:extent['begin'][key] for key in ('file','offset')}
+                expected_end={key:extent['end'][key] for key in ('file','offset')}
+                if begin!=expected_begin or {**end,'offset':end['offset']+node['range']['end']['tokLen']}!=expected_end:continue
+                operands=node.get('inner',[])
+                if (len(operands)!=1 or node.get('type',{}).get('qualType')!=signatures[0]
+                        or operands[0].get('type',{}).get('qualType')!=signatures[1]):continue
+                selected[node['id']]=node
+        if len(selected)!=1:
+            raise IRError('pointer cast lacks a unique actual owner/source/type native join')
+        native=next(iter(selected.values()))
+        value={'kind':'source-promise-pointer-view','schema_version':1,'native_kind':native_kind,
+               'cast_kind':native['castKind'],'source':extent,'source_type':signatures[1],
+               'destination_type':signatures[0],'bits':c.Type_getSizeOf(result_type)*8,
+               'native_cast':native['id'],'native_capture':self.native['fingerprint'],
+               'implementation':implementation_identity(),'proof_status':'unproved'}
+        return {**value,'fingerprint':digest(value)}

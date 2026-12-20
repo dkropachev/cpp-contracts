@@ -40,7 +40,7 @@ algebra that skips every cleanup is rejected. These are generic operational
 lemmas, not source-frame or progress theorems; no invalid native lifecycle is
 executed.
 
-Run `tests/test_async_endpoints.py` in the accepted image for three actual
+Run `tests/test_async_endpoints.py` in the accepted image for four actual
 source tests and five transport tests. It retains the native JSON, raw query,
 exact receipts, typed prefixes and canonical joins. Rehashed substitutions of
 source, dependencies, backend and consumer identity are rejected. Run
@@ -54,3 +54,41 @@ shared source closure. A separate standard-library AST reifier, an assumed
 `coroutine_handle` implementation or a handwritten Rattle counterpart does not
 fill that gap. Full IR-to-MIR correspondence, universal asynchronous scheduler,
 shard/message ownership and explicit fairness-based progress remain pending.
+
+The development `language.FrameExtension` uses the shared additive `NodeRule`
+registry. Its `coro-primitive` nodes retain the actual implicit compiler
+`BuiltinAttr` declaration, selected canonical identity, signature, source
+occurrence and same-input native observation. Ordinary source callees retain
+their ordinary shared lowering. The installed `component_adapter()` supplies
+`FrameReify` and the frame algebra to the existing source assessor; source data
+cannot select an implementation or return a checking verdict.
+
+Actual instantiated `alignof` expressions use Clang evaluation and a native
+owner/source join. Record addresses and pointer erasure used by the promise
+builtin also require actual native cast kinds, pointer types and source ranges.
+Their representation nodes are restricted to the first operand of that builtin.
+They cannot authorize ordinary byte access, pointer arithmetic, or conversion
+back to an arbitrary record. The primitive fixture checks these source joins,
+rejects an escaped representation, and checks a null-frame refusal without
+executing an invalid native operation.
+
+`frame_runtime.FrameRuntime` dispatches over allocations registered by the
+source reifier. Object footprints and control cells must be distinct, including
+across frame instances and from primitive result temporaries. Resume retains the
+registered source continuation; destroy retains completed-object cleanup and
+storage release. Promise conversion checks storage, promise lifetime and the
+actual alignment. Allocation-address accounts for an elided allocation. Generic
+kernel tests check these effects and guards, including rejection of a wrong
+continuation result. A registered frame table is not an external-frame model:
+unrestricted pointer roots remain outside this proof subset.
+
+The Awaiter decomposition fixture includes the original `coroutines.cc` bytes
+unchanged and calls its actual constructor, ready/resume methods and destructor.
+Three checked source-model components establish cleanup on ordinary completion,
+abandonment and exception unwinding. They retain all unsigned source inputs and
+all natural-valued environmental classes, with explicit successful and
+exception-storage termination outcomes. Valid compiled calls supplement those
+components. They do not replace the complete coroutine factory, parameter and
+promise storage, awaiter retention, program counter or destruction proof. Those
+source-frame rules and their independent Rattle/MIR correspondence remain
+unfinished.

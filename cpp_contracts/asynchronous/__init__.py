@@ -179,10 +179,10 @@ def execute(analysis, profile_id, function_id, arguments, **options):
     from cpp_contracts.lifetime.execute import execute_with_machine
     from cpp_contracts.lifetime.schema import validate as lifetime_validate
     validate(analysis)
-    if analysis["ir"].get("selected_definitions"):
-        raise IRError("selected supporting record execution requires the shared lifetime consumer API")
+    selection = tuple(analysis["ir"].get("selected_definitions", []))
     result = execute_with_machine(analysis["ir"], profile_id, function_id, arguments,
-                                  validator=lifetime_validate, implementation=current_implementation, **options)
+        validator=lifetime_validate,
+        implementation=lambda: current_implementation(selected_definitions=selection), **options)
     result["progress"] = {"status": "unproved", "checked": False, "scheduling_assumptions": []}
     result["source_artifact"] = analysis["fingerprint"]
     return result
