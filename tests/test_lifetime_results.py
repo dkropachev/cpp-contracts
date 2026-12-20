@@ -92,6 +92,15 @@ class RecordResultTests(unittest.TestCase):
         _,theorems=generate_component(selected,'c++23-dev',function['id'],self.joined['c++23-dev',function['id']],
             self.contracts,project,self.tools.antt_root,outcome_cases=[{'choices':[],'kind':'normal','value':1}])
         self.check_project(project,theorems)
+        from cpp_contracts.lifetime import extension
+        from cpp_contracts.lifetime.adapters import ComponentAdapter
+        adapter=ComponentAdapter(extension(),Reify,Path(__file__).parents[1]/'cpp_contracts/lifetime/Lifetime.antt')
+        adapter.validate(selected)
+        adapted=self.artifacts/'selected-header-adapter'
+        _,theorems=generate_component(selected,'c++23-dev',function['id'],self.joined['c++23-dev',function['id']],
+            self.contracts,adapted,self.tools.antt_root,adapter=adapter,
+            outcome_cases=[{'choices':[],'kind':'normal','value':1}])
+        self.check_project(adapted,theorems)
         emitter=Emit(selected,'c++23-dev',function['id'],self.contracts)
         model=Reify(selected,'c++23-dev',function['id'],self.contracts)
         self.assertEqual(emitter.origins,model.origins)

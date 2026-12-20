@@ -1,6 +1,7 @@
 """Opt-in lifetime IR identity and validation; scalar consumers reject this dialect."""
 
 import hashlib
+from dataclasses import dataclass
 from pathlib import Path
 
 from cpp_contracts.inventory.extract import digest
@@ -98,7 +99,44 @@ def _record_place(value):
     raise IRError('record initialization/cleanup needs an exact destination place')
 
 
-def _roles(value, seen, role="statement", function=None, full_expression=False, parameter_initializer=False):
+@dataclass(frozen=True)
+class NodeRule:
+    """Installed additive dialect rule; common lifetime rules cannot be replaced.
+
+    The owning extraction extension must bind this configuration and every
+    validator's defining source in its implementation identity.
+    """
+    operation: str
+    fields: frozenset
+    children: dict
+    roles: frozenset
+    validate: object
+
+
+def _node_rules(rules):
+    if type(rules) is not tuple:
+        raise IRError('lifetime node rules must be an installed tuple')
+    result = {}
+    child_roles = {'statement', 'statement?', 'statements', 'expression', 'expression?',
+                   'expressions', 'place', 'place?', 'handler', 'handlers'}
+    for rule in rules:
+        if (type(rule) is not NodeRule or not isinstance(rule.operation,str) or not rule.operation
+                or rule.operation in FIELDS or rule.operation in result
+                or type(rule.fields) is not frozenset or type(rule.children) is not dict
+                or type(rule.roles) is not frozenset or not rule.roles
+                or not rule.roles <= {'statement','expression','place','handler'}
+                or any(not isinstance(name,str) or not name or name in {'id','op','source','type'} for name in rule.fields)
+                or not set(rule.children) <= rule.fields
+                or any(role not in child_roles for role in rule.children.values())
+                or not callable(rule.validate)):
+            raise IRError('invalid or overriding lifetime extension node rule')
+        result[rule.operation] = rule
+    return result
+
+
+def _roles(value, seen, role="statement", function=None, full_expression=False, parameter_initializer=False,
+           node_rules=None):
+    node_rules = node_rules or {}
     if role.endswith("?"):
         if value is None:
             return
@@ -108,11 +146,11 @@ def _roles(value, seen, role="statement", function=None, full_expression=False, 
             raise IRError("expected lifetime child list")
         role = {"statements": "statement", "expressions": "expression", "handlers": "handler"}[role]
         for child in value:
-            _roles(child, seen, role, function, full_expression)
+            _roles(child, seen, role, function, full_expression, node_rules=node_rules)
         return
     if role == "statement" and isinstance(value, list):
         for child in value:
-            _roles(child, seen, role, function, full_expression)
+            _roles(child, seen, role, function, full_expression, node_rules=node_rules)
         return
     if not isinstance(value, dict) or not isinstance(value.get("op"), str):
         raise IRError("lifetime child missing node discriminator")
@@ -120,14 +158,19 @@ def _roles(value, seen, role="statement", function=None, full_expression=False, 
     allowed = {"statement": STATEMENTS | {"construct", "initialize-field", "construct-subobject", "constructor-body", "destructor-body", "record-return", "full-expression", "defaulted-body"},
                "expression": EXPRESSIONS | {"record-reference", "destroy", "subobject-reference", "record-result", "record-initializer", "materialize-record", "record-argument"},
                "place": PLACES | {"field"}, "handler": {"catch"}}
-    if op not in allowed.get(role, set()):
+    rule = node_rules.get(op)
+    if op not in allowed.get(role, set()) and not (rule and role in rule.roles):
         raise IRError("invalid operation for lifetime " + role)
     if value["id"] in seen:
         raise IRError("duplicate lifetime node identity")
     seen.add(value["id"])
-    for field, child_role in CHILDREN.get(op, {}).items():
+    children = rule.children if rule else CHILDREN.get(op, {})
+    for field, child_role in children.items():
         _roles(value[field], seen, child_role, function, full_expression or op == 'full-expression',
-               op == 'record-argument' and field == 'initializer')
+               op == 'record-argument' and field == 'initializer', node_rules=node_rules)
+    if rule:
+        rule.validate(value, function=function, role=role)
+        return
     if op == "construct":
         _variable(value["variable"], validate_type)
         if (value["variable"]["type"]["kind"] != "record" or value["invocation"].get("op") not in {"call", "record-initializer"}
@@ -278,14 +321,18 @@ def validate_node_descriptors(node, *, type_validator=validate_type):
         scalar_descriptors(node, type_validator=type_validator)
 
 
-def validate(report):
+def validate(report, *, semantics=SEMANTICS, schema_version=SCHEMA_VERSION, node_rules=()):
     from cpp_contracts.ir.schema import validate as core_validate
-    core_validate(report, semantics=SEMANTICS, schema_version=SCHEMA_VERSION, node_fields=FIELDS, type_validator=validate_type, node_descriptor_validator=validate_node_descriptors)
+    rules = _node_rules(node_rules)
+    if rules and semantics == SEMANTICS:
+        raise IRError('additional lifetime operations require a distinct dialect identity')
+    fields = {**FIELDS, **{op:set(rule.fields) for op,rule in rules.items()}}
+    core_validate(report, semantics=semantics, schema_version=schema_version, node_fields=fields, type_validator=validate_type, node_descriptor_validator=validate_node_descriptors)
     for profile in report["profiles"]:
         functions={function['id']:function for function in [*profile['functions'],*profile.get('supporting_definitions',[])]}
         for function in functions.values():
             if function["extraction_status"] == "extracted":
-                _roles(function["body"], set(), function=function)
+                _roles(function["body"], set(), function=function, node_rules=rules)
                 from cpp_contracts.ir.schema import walk_nodes
                 for node in walk_nodes(function['body']):
                     if node['op']!='call':continue
