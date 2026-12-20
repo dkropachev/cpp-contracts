@@ -1,0 +1,78 @@
+-- Independently defined restricted C++ AST state semantics v1.
+-- ISO C++ adequacy and actual Clang AST interpretation remain explicit trust.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌%◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+
+pub data Term : Type 0 where
+  number argument_value : ℕ → Term
+  memory_value : Term → Term
+  unsigned_sum unsigned_difference unsigned_product : ℕ → Term → Term → Term
+  same earlier no_later conjunction disjunction : Term → Term → Term
+  logical_inverse to_boolean : Term → Term
+  unsigned_value : ℕ → Term → Term
+  choose_value : Term → Term → Term → Term
+
+abbrev pub holds : ℕ → Bool
+holds n = not (eqb n 0)
+abbrev pub as_number : Bool → ℕ
+as_number b = cond b 1 0
+
+abbrev pub evaluate : Term → (ℕ → ℕ) → (ℕ → ℕ) → ℕ
+evaluate (number n) arguments state = n
+evaluate (argument_value i) arguments state = arguments i
+evaluate (memory_value address) arguments state = state (evaluate address arguments state)
+evaluate (unsigned_sum modulus a b) arguments state = (evaluate a arguments state + evaluate b arguments state) % modulus
+evaluate (unsigned_difference modulus a b) arguments state = (evaluate a arguments state + modulus - evaluate b arguments state) % modulus
+evaluate (unsigned_product modulus a b) arguments state = (evaluate a arguments state * evaluate b arguments state) % modulus
+evaluate (same a b) arguments state = as_number (eqb (evaluate a arguments state) (evaluate b arguments state))
+evaluate (earlier a b) arguments state = as_number (ltb (evaluate a arguments state) (evaluate b arguments state))
+evaluate (no_later a b) arguments state = as_number (leb (evaluate a arguments state) (evaluate b arguments state))
+evaluate (conjunction a b) arguments state = as_number (holds (evaluate a arguments state) && holds (evaluate b arguments state))
+evaluate (disjunction a b) arguments state = as_number (holds (evaluate a arguments state) || holds (evaluate b arguments state))
+evaluate (logical_inverse a) arguments state = as_number (not (holds (evaluate a arguments state)))
+evaluate (to_boolean a) arguments state = as_number (holds (evaluate a arguments state))
+evaluate (unsigned_value modulus a) arguments state = evaluate a arguments state % modulus
+evaluate (choose_value c a b) arguments state = cond (holds (evaluate c arguments state)) (evaluate a arguments state) (evaluate b arguments state)
+
+-- Outcome cells: 0 running, 1 returned, 2 exception, 3 termination, 4 undefined.
+-- Cells 1/3 contain the return-or-exception payload and exception type tag.
+-- A source object uses value/lifetime/initialization/storage cells; source
+-- object identities are related by an explicit address bijection to IR cells.
+abbrev pub update : (ℕ → ℕ) → ℕ → ℕ → (ℕ → ℕ)
+update state address value = λ i. cond (eqb i address) value (state i)
+abbrev pub set_outcome : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+set_outcome state outcome = update state 0 outcome
+
+pub data Action : Type 0 where
+  nothing : Action
+  followed_by : Action → Action → Action
+  save_value : Term → Term → Action
+  defined_when : Term → Action
+  choose_action : Term → Action → Action → Action
+  exit_with : ℕ → Term → Term → Action
+  finally_do : Action → Action → Action
+  handle_exception : Action → Action → Action
+  noexcept_body : Action → Action
+
+abbrev pub resume : (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ)
+resume saved current = update (update (update (update current 0 (saved 0)) 1 (saved 1)) 2 (saved 2)) 3 (saved 3)
+abbrev pub after_finally : (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ)
+after_finally saved current = cond (eqb (current 0) 0) (resume saved current)
+  (cond (eqb (saved 0) 2 && eqb (current 0) 2) (set_outcome current 3) current)
+
+abbrev pub execute : Action → (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ)
+execute nothing arguments state = state
+execute (followed_by first second) arguments state =
+  let next = execute first arguments state in cond (eqb (next 0) 0) (execute second arguments next) next
+execute (save_value address value) arguments state = update state (evaluate address arguments state) (evaluate value arguments state)
+execute (defined_when condition) arguments state = cond (holds (evaluate condition arguments state)) state (set_outcome state 4)
+execute (choose_action condition consequent alternative) arguments state = cond (holds (evaluate condition arguments state)) (execute consequent arguments state) (execute alternative arguments state)
+execute (exit_with outcome value tag) arguments state = update (update (set_outcome state outcome) 1 (evaluate value arguments state)) 3 (evaluate tag arguments state)
+execute (finally_do body cleanup) arguments state =
+  let saved = execute body arguments state in
+  cond (leb (saved 0) 2) (after_finally saved (execute cleanup arguments (set_outcome saved 0))) saved
+execute (handle_exception body handler) arguments state =
+  let next = execute body arguments state in cond (eqb (next 0) 2) (execute handler arguments (set_outcome next 0)) next
+execute (noexcept_body body) arguments state =
+  let next = execute body arguments state in cond (eqb (next 0) 2) (set_outcome next 3) next

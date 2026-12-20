@@ -17,8 +17,11 @@ def _type(clang, type_):
     # Layout of dependent/pseudo/record/function types is outside the model;
     # asking libclang for it can crash on valid bound-member expressions.
     size = clang.Type_getSizeOf(type_) if type_.kind in {*range(3, 21), 101} else None
-    return {"clang_kind": type_.kind, "spelling": clang.string(clang.getTypeSpelling(type_)),
-            "bytes": size, "volatile": bool(clang.isVolatileQualifiedType(type_))}
+    result = {"clang_kind": type_.kind, "spelling": clang.string(clang.getTypeSpelling(type_)),
+              "bytes": size, "volatile": bool(clang.isVolatileQualifiedType(type_))}
+    if type_.kind == 101:
+        result["pointee"] = _type(clang, clang.getPointeeType(type_))
+    return result
 
 
 def _tree(clang, source, cursor):
@@ -31,7 +34,7 @@ def _tree(clang, source, cursor):
         node["operator"] = clang.operator(cursor, "Unary" if kind == "UnaryOperator" else "Binary")
     if kind in {"IntegerLiteral", "CXXBoolLiteralExpr"}:
         node["literal"] = clang.integer(cursor)
-    if kind in {"ParmDecl", "DeclRefExpr"}:
+    if kind in {"ParmDecl", "VarDecl", "DeclRefExpr"}:
         target = clang.getCursorReferenced(cursor) if kind == "DeclRefExpr" else cursor
         node["declaration"] = source.location(clang.location(clang.getCursorLocation(target)))
         node["declaration_kind"] = clang.kind(target)
@@ -45,6 +48,7 @@ def capture(source_root, compilation_database, profiles, toolchain_lock, **optio
     semantic checker must check each; no first-observation selection is allowed.
     """
     source_root = Path(source_root).resolve()
+    options.pop("extension", None)  # AST observation never invokes the IR extension Lowerer.
     inputs = inventory(source_root, compilation_database, profiles, toolchain_lock, **options)
     clang = IRClang(options.get("library"))
     output = {"schema_version": 1, "kind": "clang-ast-observations", "inventory": inputs, "profiles": []}
@@ -76,5 +80,7 @@ def capture(source_root, compilation_database, profiles, toolchain_lock, **optio
                         continue
                     result["observations"].append({"target_id": identity, "context": evidence["context"],
                         "arguments": evidence["arguments"], "parsed_buffers": buffers, "is_lambda": is_lambda,
-                        "result_type": _type(clang, clang.getCursorResultType(cursor)), "tree": _tree(clang, source, cursor)})
+                        "result_type": _type(clang, clang.getCursorResultType(cursor)),
+                        "noexcept": clang.getCursorExceptionSpecificationType(cursor) in {1, 4, 9},
+                        "tree": _tree(clang, source, cursor)})
     return output

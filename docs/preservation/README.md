@@ -82,3 +82,71 @@ arithmetic, heap/lifetime and exceptional behavior at all required relations;
 wrong-translation negatives; unsupported/assumption propagation into dependent
 claims; complete relevant input invalidation; accepted dependency integration;
 and fresh review. Scalar progress alone does not close #15.
+
+## Stateful component
+
+`assess_stateful` is a separate, explicit development entry point using #10's
+installed lifetime IR extension. It captures the original AST independently and
+checks it against the actual `Reify`/`Lifetime.antt` IR interpreter. `AstState`
+never reads IR, invokes the IR Lowerer, or uses `Reify` to infer source behavior.
+Its own `AstState.antt` defines stateful evaluation independently. The IR side
+alone uses the existing lifetime reifier and semantics.
+
+The admitted additional fragment covers initialized unsigned/bool/pointer
+locals, assignment, scalar parameter/local reads, scalar allocation with an
+explicit initializer, dereference, scalar delete, terminal/general if-else,
+throwing unsigned scalar payloads, scalar by-value/catch-all handlers, and
+noexcept termination. Every static allocation-failure and exception-storage
+failure choice is explicit and universally quantified over its entire boolean
+domain. Original source parameters remain universally quantified over their
+actual machine domains. No failure choice or source input is excluded to make
+the check pass. Unsupported calls, records/RAII, arrays, placement allocation,
+loops and other constructs remain pending; this component does not implement
+the full ownership/constructor/destructor source bridge required by #15.
+
+Source-object addresses deliberately differ from IR addresses. The checked
+relation covers outcome status, normal/exception payload, canonical exception
+type, every source object's lifetime/initialization/storage cells, and its value
+when alive, initialized and stored. Pointer values are related through a
+source-declaration/allocation-site bijection; the generator rejects ambiguous,
+missing or non-injective mappings and requires coverage of every IR source
+object and allocation. Internal interpreter temporaries are not observable
+source objects. Dead/uninitialized values are not claimed to be readable.
+Cleanup, allocation failure, exception storage failure, handler dispatch and
+noexcept outcomes are retained rather than collapsed into a normal return.
+
+The stateful relation uses the same fresh capture, context joins, real checker,
+both kernels and before/after input checks as the scalar assessment. It binds
+#10's complete extension implementation/semantic identity, complete source
+contracts/types/models, the independent AST model, both encoded programs,
+object and environmental-choice relations, and all tools/profile inputs.
+The declared standard scalar allocation and scalar C++ exception-unwinding
+models remain explicit assumptions. The assessment remains globally unproved.
+
+Actual IR-to-Rattle MIR composition is still required. The IR state operand is
+#10's exact `Reify`/`Lifetime.run` encoding; a future adapter must place the AST
+relation alongside the actual source-contract interpreter and relate it to the
+same `specs.source` used in the universal generated MIR contract. A matching
+encoding hash, separate successful component statuses, or this development
+report cannot replace that checked semantic composition. No full Rattle state
+emitter or MIR proof is available yet.
+
+AST capture retains type kind and spelling for unsupported dependent, record,
+function and pseudo types, with a null byte width. It queries actual target
+layout only for concrete integral and pointer kinds. This avoids asking Clang
+for layout of valid bound-member/dependent expressions without weakening the
+exact machine widths required by the admitted semantic rules.
+
+`StateCorrespondenceStrategy` wires this relation into #9's installed strategy
+protocol, delegating source contracts to #10. It captures original source from
+an explicit path/profile request and checks that request against the actual IR
+inputs and every context. Its additional `obligations.ast_to_ir_context_N`
+theorems refer directly to `cpp_contracts_checked.source`, the same public IR
+interpreter used in the source-contract/ownership obligations. They do not
+substitute a copied interpreter function or a separate successful receipt.
+The shared driver checks every added theorem with both kernels and includes its
+model/capture inputs in the manifest. Mutating the shared IR program breaks the
+AST obligation even with a permissive source contract. Full generation still
+calls the lifetime delegate, which currently raises unsupported because its
+independent Rattle state emitter is missing. No fallback promotes source-only
+checks to MIR or executable proof.
