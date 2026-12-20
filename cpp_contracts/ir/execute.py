@@ -398,6 +398,8 @@ def execute(report, profile_id, function_id, arguments, *, step_limit=10000, all
                     raise IRError("entry argument outside its machine domain")
             elif type_["kind"] == "pointer" and value is not None:
                 raise IRError("entry pointers require an explicit external-memory model")
+            elif type_["kind"] == "null" and value is not None:
+                raise IRError("entry argument outside the nullptr domain")
     try:
         value = machine.call(function_id, arguments)
         outcome = {"kind": "normal", "value": _json(value)}

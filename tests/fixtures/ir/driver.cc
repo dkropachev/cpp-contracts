@@ -11,6 +11,8 @@ int internal_call(int); int recursive(int); int throw_negative(int); int catch_n
 int catch_all(int); int noexcept_escape(int); int heap_roundtrip(int); int heap_zero();
 int heap_throw_initializer(int); int heap_use_after_delete(int); int double_delete(int);
 int macro_add(int); int plus_one(int);
+int macro_parameters(int, int); int macro_locals(); int macro_shadow();
+bool null_argument(decltype(nullptr));
 bool pointer_unary_plus(); bool null_pointer_unary_plus(); int before_lifetime_comparison();
 // Link inputs outside the extraction scope do not turn missing IR into axioms.
 int missing(int x) { return x; }
@@ -49,6 +51,10 @@ int main(int argc, char** argv) {
         else if (name == "heap_use_after_delete") result = heap_use_after_delete(x);
         else if (name == "double_delete") result = double_delete(x);
         else if (name == "macro_add") result = macro_add(x);
+        else if (name == "macro_parameters") result = macro_parameters(x, y);
+        else if (name == "macro_locals") result = macro_locals();
+        else if (name == "macro_shadow") result = macro_shadow();
+        else if (name == "null_argument") result = null_argument(nullptr);
         else if (name == "pointer_unary_plus") result = pointer_unary_plus();
         else if (name == "null_pointer_unary_plus") result = null_pointer_unary_plus();
         else if (name == "before_lifetime_comparison") result = before_lifetime_comparison();

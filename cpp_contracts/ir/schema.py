@@ -111,7 +111,40 @@ def _variable(value, type_validator=_type):
     _source(value["source"])
 
 
-def _node(value, seen, node_fields, role="statement", type_validator=_type):
+def validate_node_descriptors(value, *, type_validator=_type):
+    """Check non-node fields before consumers index or dispatch on them."""
+    op = value["op"]
+    for field in ("allocated_type", "exception_type"):
+        if field in value and not (op == "catch" and value[field] is None):
+            type_validator(value[field])
+    if op == "call" and (not isinstance(value["target"], str) or not value["target"]):
+        raise IRError("invalid call target")
+    if "domain" in value:
+        domain = value["domain"]
+        if not isinstance(domain, dict) or set(domain) != {"arithmetic", "type", "overflow"}:
+            raise IRError("invalid arithmetic domain descriptor")
+        type_validator(domain["type"])
+        if domain["arithmetic"] not in ("machine", "non-arithmetic") or domain["overflow"] not in ("undefined", "modulo-2^bits", "not-applicable"):
+            raise IRError("invalid arithmetic domain")
+    if "outcomes" in value and (not isinstance(value["outcomes"], list) or not value["outcomes"]
+                               or any(not isinstance(item, str) or not item for item in value["outcomes"])):
+        raise IRError("invalid outcome descriptor")
+    evaluations = {"binary": {"short-circuit", "left-before-right", "pure-operands"},
+                   "assign": {"right-before-left"}, "call": {"pure-arguments"}}
+    if op in evaluations and (not isinstance(value["evaluation"], str) or value["evaluation"] not in evaluations[op]):
+        raise IRError("invalid evaluation order")
+    if op in {"allocate", "deallocate"} and value["allocation_kind"] != "scalar-new":
+        raise IRError("invalid scalar allocation kind")
+    if op == "scope" and value["cleanup"] != {
+            "order": "reverse-completed-declarations", "on": ["fallthrough", "return", "break", "continue", "exception"],
+            "transition": "end-scalar-lifetime", "nontrivial_destructors": "unsupported"}:
+        raise IRError("invalid scalar cleanup descriptor")
+    if op == "throw" and value["lifetime"] != {
+            "begin": "after-payload-evaluation", "end": "after-last-handler", "representation": "scalar-payload"}:
+        raise IRError("invalid exception lifetime descriptor")
+
+
+def _node(value, seen, node_fields, role="statement", type_validator=_type, node_descriptor_validator=validate_node_descriptors):
     if role.endswith("?"):
         if value is None:
             return
@@ -121,11 +154,11 @@ def _node(value, seen, node_fields, role="statement", type_validator=_type):
             raise IRError("expected IR node list")
         child_role = {"statements": "statement", "expressions": "expression", "handlers": "handler"}[role]
         for child in value:
-            _node(child, seen, node_fields, child_role, type_validator)
+            _node(child, seen, node_fields, child_role, type_validator, node_descriptor_validator)
         return
     if role == "statement" and isinstance(value, list):
         for child in value:
-            _node(child, seen, node_fields, role, type_validator)
+            _node(child, seen, node_fields, role, type_validator, node_descriptor_validator)
         return
     if not isinstance(value, dict) or not isinstance(value.get("op"), str):
         raise IRError("IR node missing operation discriminator")
@@ -158,18 +191,21 @@ def _node(value, seen, node_fields, role="statement", type_validator=_type):
         raise IRError("invalid IR operator")
     if op == "convert" and (not isinstance(value["rule"], str) or value["rule"] not in {"nonzero", "nonnull", "null-pointer", "congruent-modulo-destination-width"}):
         raise IRError("invalid conversion rule")
+    if op in NODE_FIELDS:
+        node_descriptor_validator(value, type_validator=type_validator)
     for field, child_role in CHILD_FIELDS.get(op, {}).items():
-        _node(value[field], seen, node_fields, child_role, type_validator)
+        _node(value[field], seen, node_fields, child_role, type_validator, node_descriptor_validator)
     if op not in NODE_FIELDS:
         # An opt-in extension supplies its own field semantics. Validate every
         # explicitly tagged child too; its validator owns untagged descriptors.
         for child in value.values():
             for nested in walk_nodes(child):
                 if nested["id"] not in seen:
-                    _node(nested, seen, node_fields, "extension", type_validator)
+                    _node(nested, seen, node_fields, "extension", type_validator, node_descriptor_validator)
 
 
-def validate(report, *, semantics=SEMANTICS, schema_version=SCHEMA_VERSION, node_fields=NODE_FIELDS, type_validator=_type):
+def validate(report, *, semantics=SEMANTICS, schema_version=SCHEMA_VERSION, node_fields=NODE_FIELDS,
+             type_validator=_type, node_descriptor_validator=validate_node_descriptors):
     """Reject structural/schema drift; type correspondence still needs checking.
 
     Explicit extension callers can select their registered semantics and node
@@ -212,5 +248,13 @@ def validate(report, *, semantics=SEMANTICS, schema_version=SCHEMA_VERSION, node
                 for parameter in function["parameters"]:
                     _variable(parameter, type_validator)
                 type_validator(function.get("result_type"))
-                _node(function["body"], seen, node_fields, type_validator=type_validator)
+                _node(function["body"], seen, node_fields, type_validator=type_validator,
+                      node_descriptor_validator=node_descriptor_validator)
+                # A descriptor declares an object once; references use its ID.
+                declarations = list(function["parameters"]) + [
+                    node["variable"] for node in walk_nodes(function["body"])
+                    if node["op"] in {"declare", "catch"} and node["variable"] is not None]
+                variable_ids = [variable["id"] for variable in declarations]
+                if len(variable_ids) != len(set(variable_ids)):
+                    raise IRError("duplicate variable declaration identity")
     return report
