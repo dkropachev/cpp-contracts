@@ -6,7 +6,8 @@ from pathlib import Path
 import subprocess
 
 from cpp_contracts.inventory.extract import digest
-from cpp_contracts.verification.check import file_hash, invoke, provenance, source_inputs, VerificationError
+from cpp_contracts.verification.check import (file_hash, invoke, provenance, source_inputs, VerificationError,
+                                            implementation_identity as verification_identity)
 
 from .ast import capture
 from .generate import generate, Unsupported
@@ -15,12 +16,12 @@ from .generate import generate, Unsupported
 SEMANTICS = "cpp-contracts.ast-scalar.v1"
 
 
-def implementation_identity():
+def implementation_identity(*, semantics=SEMANTICS):
     directory = Path(__file__).parent
     files = {p.name: file_hash(p) for p in sorted(directory.iterdir()) if p.suffix in {".py", ".antt"}}
     specification = directory.parents[1] / "docs/preservation/README.md"
     files["specification"] = file_hash(specification) if specification.is_file() else "not-packaged"
-    return {"semantics": SEMANTICS, "files": files, "fingerprint": digest(files)}
+    return {"semantics": semantics, "files": files, "fingerprint": digest({"semantics": semantics, "files": files})}
 
 
 def snapshot(project):
@@ -51,7 +52,7 @@ class AnTTTools:
         return {"revision": revision, "library": library, "binaries": {
             "antt": {"file": str(Path(self.antt).resolve()), "sha256": file_hash(self.antt)},
             "antt_core": {"file": str(Path(self.antt_core).resolve()), "sha256": file_hash(self.antt_core)}},
-            "environment_acceptance": "development-host-checkers; not the accepted full Rattle environment"}
+            "environment_acceptance": "not assessed by this component API; installed checker identities are recorded"}
 
     def check(self, project):
         project = Path(project).resolve()
@@ -74,7 +75,8 @@ class AnTTTools:
         return {"status": status, "scope": "AST-model-to-IR only", "project": str(project), "checks": checks, "generated_inputs": before}
 
 
-def assess(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, **options):
+def _assess(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, *,
+            relation_generator, semantics, external_assumptions=(), **options):
     """Re-extract original source and check every matching AST observation.
 
     This development API never emits a proved executable/source-preservation
@@ -86,19 +88,22 @@ def assess(source_root, compilation_database, profiles, toolchain_lock, output_d
     ir, contracts, joined = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
     ast = capture(source_root, compilation_database, profiles, toolchain_lock, **options)
     lock = json.loads(Path(toolchain_lock).read_text())
-    tool_identity, implementation = tools.identity(lock), implementation_identity()
+    tool_identity, implementation = tools.identity(lock), implementation_identity(semantics=semantics)
+    verification = verification_identity()
     input_fingerprint = digest({"ir": ir, "contracts": contracts, "ast": ast})
     for name, value in (("ir", ir), ("contracts", contracts), ("ast", ast)):
         (directory / ("input-" + name + ".json")).write_text(json.dumps(value, indent=2) + "\n")
     report = {"schema_version": 1, "kind": "preservation-development-assessment", "outcome": "unproved",
-              "semantics": SEMANTICS, "implementation": implementation, "tools": tool_identity,
+              "semantics": semantics, "implementation": implementation, "tools": tool_identity,
+              "verification_implementation": verification,
               "inputs_fingerprint": input_fingerprint, "profiles": [],
               "trusted_bridges": ["Clang parsing/type checking and actual AST capture", "restricted C++ AST-model adequacy",
-                                  "verification-IR reification and declared Scalar semantics", "AnTT elaborator/kernels/native Nat",
+                                  "verification-IR reification and declared verification semantics", "AnTT elaborator/kernels/native Nat",
                                   "installed checker binaries, driver, artifact publication and digest implementation"],
-              "external_assumptions": [],
+              "external_assumptions": list(external_assumptions),
               "required_pending": ["AST model adequacy beyond declared trust", "IR-to-Rattle-MIR checked relation",
-                                   "heap/lifetime/exception preservation", "backend/executable composition"]}
+                                   "full heap/lifetime/exception coverage including nested subobjects and loop induction",
+                                   "backend/executable composition"]}
     for profile in ir["profiles"]:
         result = {"id": profile["id"], "status": profile["status"], "functions": []}
         report["profiles"].append(result)
@@ -128,7 +133,7 @@ def assess(source_root, compilation_database, profiles, toolchain_lock, output_d
             for observation in observations:
                 project = directory / digest({"target": function["id"], "context": observation["context"]})
                 try:
-                    generate(observation, function, contract, project, tools.antt_root)
+                    relation_generator(observation, ir, profile, function, contract, contracts, project, tools.antt_root)
                     relation = tools.check(project)
                     relation["context"] = observation["context"]
                     item["relations"].append(relation)
@@ -140,7 +145,8 @@ def assess(source_root, compilation_database, profiles, toolchain_lock, output_d
     current_ir, current_contracts, _ = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
     current_ast = capture(source_root, compilation_database, profiles, toolchain_lock, **options)
     if (digest({"ir": current_ir, "contracts": current_contracts, "ast": current_ast}) != input_fingerprint
-            or tools.identity(lock) != tool_identity or implementation_identity() != implementation):
+            or tools.identity(lock) != tool_identity or implementation_identity(semantics=semantics) != implementation
+            or verification_identity() != verification):
         raise VerificationError("source/contract/profile/model/implementation/checker changed during preservation checking")
     if any(f["outcome"] == "tool-error" for p in report["profiles"] for f in p["functions"]):
         report["outcome"] = "tool-error"
@@ -148,13 +154,37 @@ def assess(source_root, compilation_database, profiles, toolchain_lock, output_d
     return report
 
 
+def assess(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, **options):
+    """Fresh actual-source scalar AST-model relation; globally unproved."""
+    def scalar_generator(observation, ir, profile, function, contract, contracts, project, antt_root):
+        return generate(observation, function, contract, project, antt_root)
+    return _assess(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools,
+                   relation_generator=scalar_generator, semantics=SEMANTICS, **options)
+
+
+def assess_stateful(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, **options):
+    """Fresh actual-source state/heap/exception relation; globally unproved."""
+    from cpp_contracts.lifetime import extension
+    from .state import generate_state, SEMANTICS as STATE_SEMANTICS
+    return _assess(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools,
+                   relation_generator=generate_state, semantics=STATE_SEMANTICS, extension=extension(),
+                   external_assumptions=("standard-scalar-allocation-v1", "cxx-scalar-exception-unwinding-v1"), **options)
+
+
 def require_current_inputs(report, source_root, compilation_database, profiles, toolchain_lock, tools, **options):
     """Reject stale provenance; this is not a semantic proof or receipt verifier."""
+    from .state import SEMANTICS as STATE_SEMANTICS
+    if report["semantics"] not in {SEMANTICS, STATE_SEMANTICS}:
+        raise VerificationError("unknown preservation semantics")
+    if report["semantics"] == STATE_SEMANTICS:
+        from cpp_contracts.lifetime import extension
+        options = {**options, "extension": extension()}
     ir, contracts, _ = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
     ast = capture(source_root, compilation_database, profiles, toolchain_lock, **options)
     lock = json.loads(Path(toolchain_lock).read_text())
     if (digest({"ir": ir, "contracts": contracts, "ast": ast}) != report["inputs_fingerprint"]
-            or implementation_identity() != report["implementation"] or tools.identity(lock) != report["tools"]):
+            or implementation_identity(semantics=report["semantics"]) != report["implementation"] or tools.identity(lock) != report["tools"]
+            or verification_identity() != report.get("verification_implementation")):
         raise VerificationError("preservation assessment inputs are stale")
     for profile in report["profiles"]:
         for function in profile["functions"]:
