@@ -82,7 +82,7 @@ class Reify:
         if (validator is None) != (implementation is None):
             raise Unsupported("source adapter requires both validation and implementation callbacks")
         validator = validate if validator is None else validator
-        implementation = current_implementation if implementation is None else implementation
+        implementation = (lambda:current_implementation(selected_definitions=tuple(report.get('selected_definitions',[])))) if implementation is None else implementation
         if not callable(validator) or not callable(implementation):
             raise Unsupported("source adapter callbacks must be installed callables")
         validator(report)
@@ -92,7 +92,7 @@ class Reify:
         profile = next((p for p in report["profiles"] if p["id"] == profile_id), None)
         if not profile or profile["status"] != "extracted":
             raise Unsupported("profile was not extracted")
-        self.functions = {f["id"]: f for f in profile["functions"]}
+        self.functions = {f["id"]: f for f in [*profile["functions"],*profile.get('supporting_definitions',[])]}
         self.root = self.functions[function_id]
         self.scalar(self.root["result_type"])
         self.profile_id = profile_id
@@ -104,6 +104,9 @@ class Reify:
         self.next_address = 8
         self.environment = {}
         self.active = []
+        self.temporary_active = None
+        self.result_destination = None
+        self.result_cleanup_node = None
         self.allocations = []
         self.records = []
         self.origins = []
@@ -196,7 +199,31 @@ class Reify:
 
     def record(self, node, *, unstarted=False):
         pre = code('skip')
-        if node['op'] == 'subobject-reference':
+        if node['op'] == 'record-result':
+            binding = self.result_destination
+        elif node['op'] in {'materialize-record','record-argument'}:
+            if self.temporary_active is None:
+                raise Unsupported('record temporary lacks a full-expression cleanup boundary')
+            previous = self.active
+            self.active = self.temporary_active
+            try:
+                pre = self.statement({'op':'construct', 'id':node['id'], 'source':node['source'],
+                    'variable':node['variable'], 'invocation':node['initializer'], 'cleanup':node['cleanup']})
+                binding = self.environment[node['variable']['id']]
+                if node['op']=='record-argument':
+                    # [expr.call] permits destruction at function exit or at
+                    # the enclosing full-expression. Check both choices.
+                    binding.parameter = node['parameter']
+                    binding.parameter_variable = node['variable']['id']
+                    binding.parameter_cleanup = node['cleanup']
+                    binding.parameter_late = self.choice('parameter-destruction-at-full-expression',node)
+                    binding.parameter_entered = self.temporary(node)
+                    pre=seq(pre,write(binding.parameter_entered,lit(0)))
+                    defer=expr('either',binding.parameter_late,expr('negate',cell(binding.parameter_entered)))
+                    self.temporary_active[-1]=code('branch',defer,self.temporary_active[-1],code('skip'))
+            finally:
+                self.active = previous
+        elif node['op'] == 'subobject-reference':
             pre, parent = self.record(node['receiver'])
             binding = parent.fields[node['name']]
         elif node["op"] == "record-reference":
@@ -232,6 +259,9 @@ class Reify:
 
     def expression(self, node):
         op = node["op"]
+        if op in {'materialize-record','record-argument'}:
+            pre, record = self.record(node)
+            return pre, lit(record.address)
         if op == "discard":
             # A discarded glvalue identifies storage without reading its value.
             # Value expressions still perform their original effects/guards.
@@ -306,7 +336,30 @@ class Reify:
             ep, alternative = self.expression(node["else"])
             temporary = self.temporary(node)
             return seq(cp, code("branch", condition, seq(tp, write(temporary, consequent)), seq(ep, write(temporary, alternative)))), cell(temporary)
+        if op == 'record-initializer':
+            pre, record = self.record(node['receiver'], unstarted=True)
+            invocation = node['invocation']
+            if node['mode'] == 'constructor':
+                action, _ = self.expression(invocation)
+                action = seq(action, write(record.address,lit(2)), write(record.address+1,lit(1)),
+                             write(record.address+2,lit(1)), code('checkpoint'))
+            else:
+                arguments, preparation = [], []
+                for argument in invocation['arguments']:
+                    if argument['type']['kind'] == 'record':
+                        ap, binding = self.record(argument)
+                        preparation.append(ap); arguments.append(binding)
+                    else:
+                        ap, value = self.expression(argument)
+                        temporary = self.temporary(argument)
+                        preparation.extend([ap,write(temporary,value)]); arguments.append(cell(temporary))
+                destination = self.temporary(invocation)
+                action = seq(*preparation, code('invoke',self.function(invocation['target'],arguments,invocation,
+                    result_destination=record),destination), code('require',equal(cell(record.address),lit(2))))
+            return seq(pre,code('require',equal(cell(record.address),lit(1))),action), lit(0)
         if op == "call":
+            if node['type']['kind'] == 'record':
+                raise Unsupported('record call requires an explicit caller-owned result destination')
             arguments, pre = [], []
             for argument in node["arguments"]:
                 if argument["type"]["kind"] == "record":
@@ -362,6 +415,23 @@ class Reify:
         if isinstance(node, list):
             return seq(*(self.statement(child) for child in node))
         op = node["op"]
+        if op == 'defaulted-body':return self.statement(node['body'])
+        if op == 'full-expression':
+            previous = self.temporary_active
+            self.temporary_active = []
+            try:
+                body = self.statement(node['body'])
+                cleanup = code('skip')
+                for destructor in reversed(self.temporary_active):
+                    cleanup = code('cleanup',cleanup,self.protect_return_cleanup(destructor))
+                return code('cleanup',body,cleanup)
+            finally:
+                self.temporary_active = previous
+        if op == 'record-return':
+            if self.result_destination is None:
+                raise Unsupported('record-return has no caller-owned result allocation')
+            pre, _ = self.expression(node['initializer'])
+            return seq(pre,code('checkpoint'),code('finish',1,lit(0),lit(0)))
         if op == "scope":
             previous = self.active
             self.active = []
@@ -369,7 +439,7 @@ class Reify:
             cleanup = code("skip")
             # cleanup(body, destructor) also runs destructor on body's exception.
             for destructor in reversed(self.active):
-                cleanup = code("cleanup", cleanup, destructor)
+                cleanup = code("cleanup", cleanup, self.protect_return_cleanup(destructor))
             self.active = previous
             return code("cleanup", body, cleanup)
         if op == "declare":
@@ -396,6 +466,17 @@ class Reify:
             self.active.append(code("branch", equal(cell(record.address+2),lit(1)), code("cleanup", destructor,releases),code("skip")))
             failed_fields = seq(*(seq(write(f.address+1,lit(0)),write(f.address+3,lit(0))) for f in self.members(record)),
                                 write(record.address+3,lit(0)),write(record.address,lit(4)))
+            if node['invocation']['op'] == 'record-initializer':
+                # A return object may be complete before a callee-local
+                # destructor throws. That completed result must be destroyed
+                # while the original exception is active, then released.
+                success = self.temporary(node)
+                failed = code('cleanup',code('branch',equal(cell(record.address),lit(2)),destructor,code('skip')),
+                    seq(failed_fields,write(record.address+2,lit(0))))
+                return seq(block(record.address,value=1),*reserve_fields,write(success,lit(0)),
+                    code('cleanup',seq(invocation,write(record.address,lit(2)),write(record.address+1,lit(1)),
+                        write(record.address+2,lit(1)),write(success,lit(1)),code('checkpoint')),
+                        code('branch',cell(success),code('skip'),failed)))
             return seq(block(record.address,value=1), *reserve_fields,
                 code("cleanup", seq(invocation,write(record.address,lit(2)),write(record.address+1,lit(1)),
                                     write(record.address+2,lit(1)),code("checkpoint")),
@@ -476,7 +557,17 @@ class Reify:
             return code("skip")
         raise Unsupported("no finite lifetime algebra statement rule for " + op)
 
-    def function(self, identity, arguments, node):
+    def protect_return_cleanup(self, destructor):
+        if self.result_cleanup_node is None:
+            return destructor
+        destroy, _ = self.expression(self.result_cleanup_node)
+        exceptional = code('finish',2,cell(1),cell(3))
+        # [except.ctor]: destroy the returned object immediately when a return
+        # temporary/local destructor throws, before unwinding earlier locals.
+        return code('recover',destructor,code('branch',equal(cell(self.result_destination.address),lit(2)),
+            code('cleanup',exceptional,destroy),exceptional))
+
+    def function(self, identity, arguments, node, *, result_destination=None):
         function=self.functions.get(identity)
         if not function or function["closure_status"]!="extracted":
             raise Unsupported("internal function has no complete source closure")
@@ -487,12 +578,36 @@ class Reify:
         self.call_stack.append(identity)
         self.call_sites.append(node["id"] if node else None)
         previous_environment,previous_active=self.environment,self.active
+        previous_result=self.result_destination
+        previous_result_cleanup=self.result_cleanup_node
+        self.result_destination=result_destination
+        self.result_cleanup_node=None
+        if function['result_type']['kind']=='record' and (result_destination is None or result_destination.type!=function['result_type']):
+            raise Unsupported('record callee requires an exact caller-owned result destination')
+        if result_destination is not None:
+            from cpp_contracts.ir.schema import walk_nodes
+            returns=[item for item in walk_nodes(function['body']) if item['op']=='record-return']
+            if len(returns)!=1:
+                raise Unsupported('record callee needs one source-bound return cleanup occurrence')
+            self.result_cleanup_node=returns[0]['cleanup']
         self.environment,self.active={},[]
         prefix=[]
         parameter_cleanup=[]
         try:
             for index,(parameter,value) in enumerate(zip(function["parameters"],arguments)):
-                if parameter["type"]["kind"]=="reference":
+                if parameter['type']['kind']=='record':
+                    if (not isinstance(value,Binding) or getattr(value,'parameter',None)!={
+                            'function_id':identity,'index':index,'source':parameter['source']}
+                            or value.type!=parameter['type']):
+                        raise Unsupported('by-value record parameter requires its actual constructed argument object')
+                    self.environment[parameter['id']]=value
+                    self.environment[value.parameter_variable]=value
+                    prefix.append(write(value.parameter_entered,lit(1)))
+                    destructor,_=self.expression(value.parameter_cleanup)
+                    releases=seq(*(write(field.address+3,lit(0))for field in self.members(value)),write(value.address+3,lit(0)))
+                    early=code('cleanup',destructor,releases)
+                    parameter_cleanup.append(code('branch',value.parameter_late,code('skip'),self.protect_return_cleanup(early)))
+                elif parameter["type"]["kind"]=="reference":
                     if not isinstance(value,Binding):raise Unsupported("record alias argument missing")
                     self.environment[parameter["id"]]=value
                 else:
@@ -508,6 +623,9 @@ class Reify:
                 'call_context':{'functions':list(self.call_stack),'sites':list(self.call_sites)},
                 'parameters':[{'id':parameter['id'],'index':index,'address':self.environment[parameter['id']].address,
                     'alias':parameter['type']['kind']=='reference'} for index,parameter in enumerate(function['parameters'])]})
+            if result_destination is not None:
+                self.call_bindings[-1]['result_destination']={'address':result_destination.address,
+                    'type_id':result_destination.type['id'],'call_node':node['id']}
             if identity == self.root["id"]:
                 self.root_bindings = dict(self.environment)
             body=self.statement(function["body"])
@@ -517,6 +635,8 @@ class Reify:
             return code("nonthrowing",result) if function["noexcept"] else result
         finally:
             self.environment,self.active=previous_environment,previous_active
+            self.result_destination=previous_result
+            self.result_cleanup_node=previous_result_cleanup
             self.call_stack.pop()
             self.call_sites.pop()
 

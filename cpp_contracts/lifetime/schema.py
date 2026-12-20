@@ -7,8 +7,8 @@ from cpp_contracts.inventory.extract import digest
 from cpp_contracts.ir.schema import (NODE_FIELDS, CHILD_FIELDS, STATEMENTS, EXPRESSIONS,
     PLACES, IRError, validate_type as scalar_type, _source, _variable)
 
-SCHEMA_VERSION = 2
-SEMANTICS = "cpp-contracts.record-lifetime-cpp23.v2"
+SCHEMA_VERSION = 3
+SEMANTICS = "cpp-contracts.record-lifetime-cpp23.v3"
 FIELDS = {**NODE_FIELDS,
           "record-reference": {"variable"},
           "field": {"receiver", "name", "requires"},
@@ -18,6 +18,13 @@ FIELDS = {**NODE_FIELDS,
           "construct-subobject": {"receiver", "invocation"},
           "constructor-body": {"body", "cleanups", "cleanup_origins"},
           "destructor-body": {"body", "cleanups", "cleanup_origins"},
+          "record-result": set(),
+          "record-initializer": {"receiver", "invocation", "mode", "prvalue"},
+          "record-return": {"initializer", "cleanup"},
+          "materialize-record": {"variable", "initializer", "cleanup"},
+          "record-argument": {"variable", "initializer", "cleanup", "parameter"},
+          "full-expression": {"body"},
+          "defaulted-body": {"body", "declaration"},
           "initialize-field": {"field", "value"}}
 CHILDREN = {**CHILD_FIELDS, "field": {"receiver": "expression"},
             "construct": {"invocation": "expression", "cleanup": "expression"},
@@ -26,6 +33,12 @@ CHILDREN = {**CHILD_FIELDS, "field": {"receiver": "expression"},
             "construct-subobject": {"receiver": "expression", "invocation": "expression"},
             "constructor-body": {"body": "statement", "cleanups": "expressions"},
             "destructor-body": {"body": "statement", "cleanups": "expressions"},
+            "record-initializer": {"receiver": "expression", "invocation": "expression"},
+            "record-return": {"initializer": "expression", "cleanup": "expression"},
+            "materialize-record": {"initializer": "expression", "cleanup": "expression"},
+            "record-argument": {"initializer": "expression", "cleanup": "expression"},
+            "full-expression": {"body": "statement"},
+            "defaulted-body": {"body": "statement"},
             "initialize-field": {"field": "place", "value": "expression?"}}
 
 
@@ -77,7 +90,15 @@ def validate_type(value, _records=()):
         scalar_type(value)
 
 
-def _roles(value, seen, role="statement", function=None):
+def _record_place(value):
+    if value.get('op') == 'record-reference':return ('variable',value['variable'])
+    if value.get('op') == 'record-result':return ('result',)
+    if value.get('op') == 'materialize-record':return ('variable',value['variable']['id'])
+    if value.get('op') == 'subobject-reference':return ('field',_record_place(value['receiver']),value['field_usr'])
+    raise IRError('record initialization/cleanup needs an exact destination place')
+
+
+def _roles(value, seen, role="statement", function=None, full_expression=False, parameter_initializer=False):
     if role.endswith("?"):
         if value is None:
             return
@@ -87,17 +108,17 @@ def _roles(value, seen, role="statement", function=None):
             raise IRError("expected lifetime child list")
         role = {"statements": "statement", "expressions": "expression", "handlers": "handler"}[role]
         for child in value:
-            _roles(child, seen, role, function)
+            _roles(child, seen, role, function, full_expression)
         return
     if role == "statement" and isinstance(value, list):
         for child in value:
-            _roles(child, seen, role, function)
+            _roles(child, seen, role, function, full_expression)
         return
     if not isinstance(value, dict) or not isinstance(value.get("op"), str):
         raise IRError("lifetime child missing node discriminator")
     op = value["op"]
-    allowed = {"statement": STATEMENTS | {"construct", "initialize-field", "construct-subobject", "constructor-body", "destructor-body"},
-               "expression": EXPRESSIONS | {"record-reference", "destroy", "subobject-reference"},
+    allowed = {"statement": STATEMENTS | {"construct", "initialize-field", "construct-subobject", "constructor-body", "destructor-body", "record-return", "full-expression", "defaulted-body"},
+               "expression": EXPRESSIONS | {"record-reference", "destroy", "subobject-reference", "record-result", "record-initializer", "materialize-record", "record-argument"},
                "place": PLACES | {"field"}, "handler": {"catch"}}
     if op not in allowed.get(role, set()):
         raise IRError("invalid operation for lifetime " + role)
@@ -105,14 +126,96 @@ def _roles(value, seen, role="statement", function=None):
         raise IRError("duplicate lifetime node identity")
     seen.add(value["id"])
     for field, child_role in CHILDREN.get(op, {}).items():
-        _roles(value[field], seen, child_role, function)
+        _roles(value[field], seen, child_role, function, full_expression or op == 'full-expression',
+               op == 'record-argument' and field == 'initializer')
     if op == "construct":
         _variable(value["variable"], validate_type)
-        if (value["variable"]["type"]["kind"] != "record" or value["invocation"].get("op") != "call"
+        if (value["variable"]["type"]["kind"] != "record" or value["invocation"].get("op") not in {"call", "record-initializer"}
                 or value["cleanup"].get("op") != "destroy" or value["partial_construction"] != "recursive-completed-subobjects"):
             raise IRError("invalid record construction rule")
+        if value['invocation']['op']=='record-initializer' and _record_place(value['invocation']['receiver']) != ('variable',value['variable']['id']):
+            raise IRError('record declaration initializer targets different storage')
+        if _record_place(value['cleanup']['receiver']) != ('variable',value['variable']['id']):
+            raise IRError('record declaration cleanup targets different storage')
+    if op == 'record-result' and (function is None or function['result_type'] != value['type']
+                                  or value['type']['kind'] != 'record'):
+        raise IRError('record destination must be the owning function result type')
+    if op == 'record-initializer':
+        fact = value['prvalue']
+        if (value['receiver']['op'] not in {'record-reference','record-result','subobject-reference'}
+                or value['receiver']['type']['kind'] != 'record' or value['invocation']['op'] != 'call'
+                or value['mode'] not in {'constructor', 'prvalue-call'}
+                or not isinstance(fact, dict) or set(fact) != {'native_kind','value_category','elision','source'}
+                or fact['native_kind'] not in ({'CXXTemporaryObjectExpr','CallExpr','CXXMemberCallExpr','CXXConstructExpr'}
+                                              if parameter_initializer else {'CXXTemporaryObjectExpr','CallExpr','CXXMemberCallExpr'})
+                or fact['value_category'] != 'prvalue'
+                or fact['elision'] != ('parameter-object' if parameter_initializer else 'mandatory-same-record-prvalue')
+                or fact['source'] != value['source']):
+            raise IRError('record initializer lacks its actual same-record prvalue occurrence')
+        _source(fact['source'])
+        if value['mode'] == 'prvalue-call' and value['invocation']['type'] != value['receiver']['type']:
+            raise IRError('prvalue call result differs from caller-owned destination')
+        if value['mode'] == 'constructor' and (not value['invocation']['arguments'] or
+                value['invocation']['arguments'][0]['type'] != value['receiver']['type'] or
+                _record_place(value['invocation']['arguments'][0]) != _record_place(value['receiver'])):
+            raise IRError('constructor does not receive its record destination')
+    if op == 'record-return' and (function is None or function['result_type']['kind'] != 'record'
+            or value['initializer']['op'] != 'record-initializer'
+            or value['initializer']['receiver']['op'] != 'record-result'
+            or value['cleanup']['op'] != 'destroy' or value['cleanup']['receiver']['op'] != 'record-result'):
+        raise IRError('record return must initialize the caller-owned result')
+    if op in {'materialize-record','record-argument'}:
+        _variable(value['variable'], validate_type)
+        if (not full_expression or value['type'] != value['variable']['type'] or value['type']['kind'] != 'record'
+                or value['initializer']['op'] != 'record-initializer'
+                or value['initializer']['receiver'].get('variable') != value['variable']['id']
+                or value['cleanup']['op'] != 'destroy'):
+            raise IRError('materialized temporary lacks its exact initialization and cleanup')
+        if op=='record-argument':
+            parameter=value['parameter']
+            if (not isinstance(parameter,dict) or set(parameter)!={'function_id','index','source'}
+                    or not isinstance(parameter['function_id'],str) or type(parameter['index']) is not int
+                    or parameter['index']<0):raise IRError('record argument lacks its actual callee parameter')
+            _source(parameter['source'])
+    if op == 'defaulted-body':
+        declaration=value['declaration']
+        rules={'defaulted-member-destructor','defaulted-scalar-copy','defaulted-scalar-move','defaulted-default-constructor'}
+        if (function is None or value is not function['body'] or not isinstance(declaration,dict)
+                or set(declaration)!={'id','usr','kind','source','defaulted','deleted','rule'}
+                or declaration['id']!=function['id'] or declaration['usr']!=function.get('selected_definition',{}).get('selected_usr',function['usr'])
+                or declaration['kind'] not in {'CXXConstructor','CXXDestructor'}
+                or declaration['source']!=value['source'] or declaration['defaulted'] is not True
+                or declaration['deleted'] is not False or declaration['rule'] not in rules):
+            raise IRError('defaulted rule must bind the actual owning special-member declaration')
+        if (declaration['kind']=='CXXDestructor') != (declaration['rule']=='defaulted-member-destructor'):
+            raise IRError('defaulted language rule differs from its special-member kind')
+        body=value['body']['body'] if value['body']['op'] in {'constructor-body','destructor-body'} else value['body']
+        if body['op']!='scope':raise IRError('defaulted member rule needs its derived scope')
+        if declaration['rule']=='defaulted-member-destructor' and body['statements']:
+            raise IRError('defaulted destructor cannot invent a user-written body')
+        if declaration['rule'] in {'defaulted-scalar-copy','defaulted-scalar-move'}:
+            parameters=function['parameters']
+            if len(parameters)!=2 or any(parameter['type']['kind']!='reference' for parameter in parameters):
+                raise IRError('defaulted copy/move requires its actual self and source references')
+            fields=parameters[0]['type']['referent']['fields']
+            if parameters[0]['type']['referent']!=parameters[1]['type']['referent'] or len(body['statements'])!=len(fields):
+                raise IRError('defaulted copy/move must initialize every scalar field once')
+            for initialization,field in zip(body['statements'],fields):
+                source=initialization.get('value',{}).get('place',{})
+                destination=initialization.get('field',{})
+                if (field['type']['kind']=='record' or initialization.get('op')!='initialize-field'
+                        or destination.get('name')!=field['name']
+                        or destination.get('receiver',{}).get('variable')!=parameters[0]['id']
+                        or initialization.get('value',{}).get('op')!='load' or source.get('op')!='field'
+                        or source.get('name')!=field['name']
+                        or source.get('receiver',{}).get('variable')!=parameters[1]['id']):
+                    raise IRError('defaulted copy/move differs from declaration-order memberwise initialization')
     if op == "destroy" and (value["receiver"].get("type", {}).get("kind") != "record" or value["invocation"].get("op") != "call"):
         raise IRError("invalid record destruction rule")
+    if op == 'destroy' and (value['invocation']['target'] != value['receiver']['type']['destructor']
+            or len(value['invocation']['arguments']) != 1
+            or _record_place(value['invocation']['arguments'][0]) != _record_place(value['receiver'])):
+        raise IRError('destructor call differs from its exact record cleanup destination')
     if op == "record-reference" and (not isinstance(value["variable"], str) or not value["variable"] or value["type"]["kind"] != "record"):
         raise IRError("invalid record reference")
     if op == "field":
@@ -134,7 +237,9 @@ def _roles(value, seen, role="statement", function=None):
         raise IRError('subobject construction requires its explicit canonical call')
     if op in {'constructor-body', 'destructor-body'}:
         origins = value['cleanup_origins']
-        if function is None or value is not function['body'] or not isinstance(origins,list) or len(origins) != len(value['cleanups']):
+        owner_body=function['body'] if function else None
+        if owner_body and owner_body['op']=='defaulted-body':owner_body=owner_body['body']
+        if function is None or value is not owner_body or not isinstance(origins,list) or len(origins) != len(value['cleanups']):
             raise IRError('member cleanup wrapper must bind its owning function and children')
         parameters = function['parameters']
         if not parameters or parameters[0]['type']['kind'] != 'reference':
@@ -177,7 +282,20 @@ def validate(report):
     from cpp_contracts.ir.schema import validate as core_validate
     core_validate(report, semantics=SEMANTICS, schema_version=SCHEMA_VERSION, node_fields=FIELDS, type_validator=validate_type, node_descriptor_validator=validate_node_descriptors)
     for profile in report["profiles"]:
-        for function in profile["functions"]:
+        functions={function['id']:function for function in [*profile['functions'],*profile.get('supporting_definitions',[])]}
+        for function in functions.values():
             if function["extraction_status"] == "extracted":
                 _roles(function["body"], set(), function=function)
+                from cpp_contracts.ir.schema import walk_nodes
+                for node in walk_nodes(function['body']):
+                    if node['op']!='call':continue
+                    for index,argument in enumerate(node['arguments']):
+                        if argument['op']!='record-argument':continue
+                        parameter=argument['parameter'];callee=functions.get(node['target'])
+                        if parameter['function_id']!=node['target'] or parameter['index']!=index:
+                            raise IRError('record argument is not its actual call parameter occurrence')
+                        if callee and callee['extraction_status']=='extracted':
+                            if (index>=len(callee['parameters']) or callee['parameters'][index]['source']!=parameter['source']
+                                    or callee['parameters'][index]['type']!=argument['type']):
+                                raise IRError('record argument differs from the actual canonical callee parameter')
     return report
