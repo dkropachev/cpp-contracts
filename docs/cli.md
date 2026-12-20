@@ -171,6 +171,12 @@ requires `--backend o3`; fallback requires explicit `--allow-backend-fallback`.
 The backend configuration participates in the generated manifest and proof-tool
 identity. There are no arbitrary compiler flags or dynamic plugin imports.
 
+`--build-jobs` and `--build-memory-mb` select the installed immutable
+`BuildResources` scheduling configuration (defaults2/12000). The allowed ranges
+are1..256 jobs and128..1048576 MiB. Nondefault scheduling is bound in tool identity
+and checker receipts. These options do not change theorem policy or the pinned
+Rattle rule's12 proof threads.
+
 `--source-components` explicitly selects the shared source-component assessment
 instead of the full MIR gate. It always returns a non-proved outcome and exit1
 unless an input/tool error requires exit2. Checked source/kernel/safety/ownership
@@ -251,7 +257,7 @@ The regression summary does not promote a source-component assessment to a full
 proof. A failed or interrupted run remains incomplete or failed.
 
 The source workflow limits execution to10minutes. Proof execution is bounded to
-90minutes with a120-minute job limit, a20-minute image-pull limit and time for retention. These
+90minutes with a95-minute controller limit, a120-minute job limit, a20-minute image-pull limit and time for retention. These
 bounds allow multiple cold traversals; actual local/hosted costs must still be
 recorded. The workflow uploads manifests, test summaries and staged proof evidence
 for14days even after a failure. Missing setup remains visibly incomplete. The
@@ -260,11 +266,29 @@ proof image pull. The user authorized this existing public digest; no visibility
 change is performed by this code. The configured variable alone does not prove
 that a source-linked CI run passed.
 
+The first local bounded run failed: two cold MIR core builds were killed by
+the exact8 GiB container's memory cgroup. Its failed receipts remain retained;
+the CLI negative-contract assertions were not reached. The next configuration
+uses2 CPUs,12 GiB with no additional swap, one Bazel job and12000 MiB scheduling
+memory. It is a resource correction, not evidence that the checks now pass.
+Before pulling an image, the host guard requires13 GiB available memory,
+2 effective CPUs and40 GiB free on Docker's actual storage filesystem.
+The container separately checks its effective12 GiB memory limit and CPU quota.
+The40 GiB estimate includes the image, compression/extraction overhead and three
+cold proof workspaces; it does not guarantee future fit. The standard public
+runner's documented14 GB storage baseline alone is insufficient. An actual
+insufficient runner fails visibly; this workflow does not purchase larger compute.
+The controller records exact-container memory/current/peak/events every5seconds,
+terminal state, frozen tracked inputs and bounded ownership-checked cleanup.
+
 Local equivalents inside the accepted environment are:
 
 ```sh
 python3 scripts/ci.py source --output-directory build/ci/source-local-001
-python3 scripts/ci.py proof --output-directory build/ci/proof-local-001
+python3 scripts/run_proof_ci.py --output-directory build/ci/proof-local-002 \
+  --control-directory build/ci/proof-local-002-control
+# Inside an accepted container with explicit >=12 GiB memory and >=2 CPUs:
+CPP_CONTRACTS_TEST_BUILD_JOBS=1 CPP_CONTRACTS_TEST_BUILD_MEMORY_MB=12000 \
 python3 scripts/ci.py full --output-directory build/ci/full-local-001
 ```
 

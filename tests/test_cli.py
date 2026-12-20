@@ -291,7 +291,8 @@ class CliTests(unittest.TestCase):
             Run(self.root / "outside", self.root, "inventory")
 
     def test_backend_and_strategy_arguments_fail_before_proof_execution(self):
-        for extra in (("--whole-program",), ("--async-factor-target", "function-id")):
+        for extra in (("--whole-program",), ("--async-factor-target", "function-id"),
+                      ("--build-jobs", "0"), ("--build-memory-mb", "127")):
             output = self.output()
             result = self.invoke("verify", *self.source_args(output), "--rattle-root", self.root,
                 "--antt", self.root / "absent", "--antt-core", self.root / "absent-core",

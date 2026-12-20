@@ -16,9 +16,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from cpp_contracts.runs import Run
+from proof_resources import inspect_resources
 
 
-SOURCE_FILES = ("test_inventory.py", "test_contracts.py", "test_coverage.py", "test_ir.py", "test_cli.py")
+SOURCE_FILES = ("test_inventory.py", "test_contracts.py", "test_coverage.py", "test_ir.py", "test_cli.py", "test_proof_resources.py")
 FULL_PROOF_FILES = ("test_verification.py", "test_cli_proof.py", "test_lifetime.py", "test_lifetime_adapters.py",
     "test_lifetime_components.py", "test_lifetime_loops.py", "test_asynchronous.py", "test_async_components.py",
     "test_async_factoring.py", "test_preservation.py", "test_preservation_state.py", "test_preservation_calls.py",
@@ -57,10 +58,19 @@ def main():
     try:
         run = Run(options.output_directory, ROOT, options.suite + "-regressions")
         if options.suite in {"proof", "full"}:
+            from cpp_contracts.verification import BuildResources
+            build_resources = BuildResources(jobs=int(os.environ.get("CPP_CONTRACTS_TEST_BUILD_JOBS", "2")),
+                memory_mb=int(os.environ.get("CPP_CONTRACTS_TEST_BUILD_MEMORY_MB", "12000")))
             installed = Path("/opt/cpp-contracts/toolchain.lock.json")
             expected = ROOT / "environment/toolchain.lock.json"
             if not installed.is_file() or installed.read_bytes() != expected.read_bytes():
                 raise ValueError("proof CI requires the accepted locked toolchain image; installed lock differs or is missing")
+            resources = inspect_resources("container")
+            run.add("resources.json", resources)
+            if resources["status"] != "passed":
+                raise ValueError("proof container resource preflight failed: " + "; ".join(resources["failures"]))
+            if build_resources.memory_mb * 1024 ** 2 > resources["effective_memory_limit_bytes"]:
+                raise ValueError("requested Bazel scheduling memory exceeds the proof container limit")
             # The verification suite retains its actual source inputs, generated
             # obligations and checker receipts under the uploaded run directory.
             os.environ["CPP_CONTRACTS_TEST_ARTIFACTS"] = str(run.directory / "proof-evidence")
@@ -87,6 +97,8 @@ def main():
                     "source_revision": revision, "source_dirty": bool(dirty),
                     "toolchain_lock_sha256": hashlib.sha256((ROOT / "environment/toolchain.lock.json").read_bytes()).hexdigest(),
                     "execution_image_claim": os.environ.get("CPP_CONTRACTS_EXECUTION_IMAGE"),
+                    "test_build_resources": {"jobs": os.environ.get("CPP_CONTRACTS_TEST_BUILD_JOBS", "2"),
+                                             "memory_mb": os.environ.get("CPP_CONTRACTS_TEST_BUILD_MEMORY_MB", "12000")},
                     "tests_selected": count, "tests_run": result.testsRun, "test_files": files,
                     "selected_test_ids": list(BOUNDED_PROOF_TESTS) if options.suite == "proof" else None,
                     "deferred_full_test_files": list(FULL_PROOF_FILES) if options.suite == "proof" else [],

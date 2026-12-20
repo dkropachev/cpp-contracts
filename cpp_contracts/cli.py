@@ -36,6 +36,8 @@ def parser():
             for name in ("rattle-root", "antt", "antt-core", "bazel"):
                 sub.add_argument("--" + name, type=Path, required=True)
             sub.add_argument("--timeout", type=int, default=1800)
+            sub.add_argument("--build-jobs", type=int, default=2)
+            sub.add_argument("--build-memory-mb", type=int, default=12000)
             sub.add_argument("--counterexamples", type=Path)
             sub.add_argument("--backend", choices=("dev", "o3"), default="dev")
             sub.add_argument("--whole-program", action="store_true")
@@ -183,14 +185,16 @@ def run_contracts(options, original, run):
 def run_verify(options, run):
     from .contracts import lint
     from .inventory import inventory
-    from .verification import BackendConfig, ProofTools, assess_source_contracts, verify
+    from .verification import BackendConfig, BuildResources, ProofTools, assess_source_contracts, verify
     if options.timeout < 1:
         raise RunError("checker timeout must be positive")
     backend = BackendConfig(options.backend, options.whole_program, options.allow_backend_fallback)
+    resources = BuildResources(options.build_jobs, options.build_memory_mb)
     strategy = verification_strategy(options)
     run.manifest["verification_request"] = {"strategy": options.strategy,
         "proof_scope": "source-contracts" if options.source_components else "full",
         "backend": {"preset": backend.preset, "whole_program": backend.whole_program, "fallback": backend.fallback},
+        "build_resources": {"jobs": resources.jobs, "memory_mb": resources.memory_mb},
         "cache_policy": "fresh extraction and checker outputs; no successful-result reuse"}
     run.save()
     # Retain ordinary source/annotation rejection before entering a backend
@@ -208,7 +212,7 @@ def run_verify(options, run):
     if code:
         return code
     tools = ProofTools(options.rattle_root.resolve(), options.antt.resolve(), options.antt_core.resolve(),
-                       options.bazel.resolve(), options.timeout, backend)
+                       options.bazel.resolve(), options.timeout, backend, resources)
     # Verification always extracts current original source and requires a new
     # evidence directory. An arbitrary pre-generated program cannot enter here.
     check = assess_source_contracts if options.source_components else verify

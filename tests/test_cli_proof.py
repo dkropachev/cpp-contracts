@@ -53,6 +53,8 @@ class CliProofTests(unittest.TestCase):
         common = ["--source-root", root, "--compilation-database", database, "--profiles", inputs[2],
                   "--toolchain-lock", inputs[3], "--profile", "c++23-dev", "--include-prefix", "src",
                   "--rattle-root", RATTLE, "--antt", ANTT, "--antt-core", CORE, "--bazel", BAZEL, "--timeout", "3600"]
+        common += ["--build-jobs", os.environ.get("CPP_CONTRACTS_TEST_BUILD_JOBS", "2"),
+                   "--build-memory-mb", os.environ.get("CPP_CONTRACTS_TEST_BUILD_MEMORY_MB", "12000")]
 
         def invoke(name, expected, *extra):
             output = root / "build" / name
