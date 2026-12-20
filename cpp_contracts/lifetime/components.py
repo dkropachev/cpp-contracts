@@ -1,0 +1,184 @@
+"""Generate actual source-IR component obligations; never issue a proof verdict."""
+import json
+import itertools
+from pathlib import Path
+from .algebra import Reify, Unsupported
+
+IMPORTS = '''from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌%◌, ◌<◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, beq, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌, refl
+'''
+OPERATIONS = "Expr, literal, input, cell, add, subtract, multiply, equal, less, less_equal, both, either, negate, nonzero, convert, select, Code, skip, sequence, write, require, assertion, pointer_guard, branch, finish, cleanup, invoke, recover, nonthrowing, run"
+
+def predicate(node, current, entry, result):
+    op=node['op']
+    if op=='literal':
+        if node['type']['kind']=='bool':return 'true' if node['value'] else 'false'
+        if not isinstance(node['value'],int) or node['value']<0:raise Unsupported('negative contract arithmetic')
+        return str(node['value'])
+    if op=='symbol':
+        if node['name']=='result':value=result
+        else:
+            if node['name'] not in current:raise Unsupported('unbound contract parameter')
+            value=current[node['name']]
+        return f'(not (eqb {value} 0))' if node['type']['kind']=='bool' else value
+    if op=='old':return predicate(node['value'],entry,entry,result)
+    if op=='to-math':return predicate(node['value'],current,entry,result)
+    if op=='unary!':return '(not '+predicate(node['value'],current,entry,result)+')'
+    if op=='conditional':return '(cond '+' '.join(predicate(node[k],current,entry,result) for k in ('condition','then','otherwise'))+')'
+    if 'left' in node and 'right' in node:
+        left,right=(predicate(node[k],current,entry,result) for k in ('left','right'))
+        if op in {'+','*'}:
+            value=f'({left} {op} {right})'
+            if node.get('domain')=='machine':
+                if node['type'].get('signed'):raise Unsupported('signed contract arithmetic needs guards')
+                value=f'({value} % {2**node["type"]["bits"]})'
+            return value
+        if op in {'==','!=','<','<=','>','>='}:
+            if op in {'>','>='}:left,right=right,left
+            if node['left']['type']['kind']=='bool':
+                if op not in {'==','!='}:raise Unsupported('boolean ordering')
+                name='beq'
+            else:name={'==':'eqb','!=':'eqb','<':'ltb','>':'ltb','<=':'leb','>=':'leb'}[op]
+            value=f'({name} {left} {right})'
+            return f'(not {value})' if op=='!=' else value
+        if op in {'&&','||'}:return f'({left} {op} {right})'
+        if op=='==>':return f'((not {left}) || {right})'
+    raise Unsupported('contract predicate needs a checked rule: '+op)
+
+def proof_clauses(name, inputs, hypotheses):
+    """Split environmental boolean choices; source parameters stay universal."""
+    params=['p'+str(i) for i in range(len(inputs))]
+    choices=[i for i,data in enumerate(inputs) if data['kind']!='source-parameter']
+    clauses=[]
+    def descend(position,patterns):
+        if position==len(choices):
+            clauses.append(name+' '+' '.join(patterns+hypotheses)+' = grind');return
+        index=choices[position]
+        for pattern in ('zero','(suc zero)'):
+            valid=list(patterns);valid[index]=pattern;descend(position+1,valid)
+        invalid=list(patterns);invalid[index]='(suc (suc n'+str(index)+'))'
+        clauses.append(name+' '+' '.join(invalid+hypotheses)+' = grind only ('+hypotheses[index]+')')
+    descend(0,params)
+    return '\n'.join(clauses)+'\n'
+
+def generate_component(ir,profile_id,function_id,contract,contracts,directory,antt_root,*,extra_claims=None,outcome_cases=None):
+    """Return emitted input paths and theorem names, never a checked status."""
+    model=Reify(ir,profile_id,function_id,contracts);function=model.root
+    if contracts.get('status')!='passed' or contract.get('status')!='ready':raise Unsupported('contract lint/annotation state is not ready')
+    if contract['target_id']!=function_id or contract['profile_id']!=profile_id:raise Unsupported('canonical contract target/profile differs')
+    if any(contract[k]!=function[k] for k in ('source_fingerprint','dependency_fingerprint')):raise Unsupported('stale source/contract join')
+    if contract['models'] or contract.get('proof'):raise Unsupported('model/handwritten proof needs explicit correspondence')
+    predicates=contract['predicates']
+    if predicates['loop-invariant']:raise Unsupported('loop invariant requires source-linked induction')
+    if predicates['ghost']:raise Unsupported('root ownership requires an external memory entry model')
+    if not predicates['modifies'] or any(p['op']!='empty-footprint' for p in predicates['modifies']):raise Unsupported('only empty external footprint for closed scalar-input functions is supported')
+    if not predicates['throws']:raise Unsupported('explicit exceptional contract required')
+    params=['p'+str(i) for i in range(len(model.inputs))];binders=' '.join(f'({p} : ℕ)' for p in params)
+    application='source '+' '.join(params);state='('+application+')'
+    entry={p['name']:params[i] for i,p in enumerate(function['parameters'])}
+    current={p['name']:f'({state} {model.root_bindings[p["id"]].address})' for p in function['parameters']}
+    def conjunction(kind,names,result):return ' && '.join(predicate(p,names,entry,result) for p in predicates[kind]) or 'true'
+    pre=conjunction('requires',entry,'0');post=conjunction('ensures',current,f'({state} 1)')
+    typed=[p for p in predicates['throws'] if 'exception_type' in p]
+    if typed:
+        if len(predicates['throws'])!=1:raise Unsupported('multiple typed exceptional clauses need an agreed alternative rule')
+        clause=typed[0];type_=clause['exception_type'];model.scalar(type_)
+        tag=model.exception_types.get(json.dumps(type_,sort_keys=True))
+        payload=predicate(clause,{**current,'exception':f'({state} 1)'},entry,'0')
+        throws='false' if tag is None else f'(eqb ({state} 3) {tag} && ({payload}))'
+    else:
+        if any(p['op']!='literal' or type(p['value']) is not bool for p in predicates['throws']):raise Unsupported('untyped exceptional predicate needs another dispatch rule')
+        throws='true' if all(p['value'] for p in predicates['throws']) else 'false'
+    clean=' && '.join(f'eqb ({state} {address+3}) 0' for address in model.allocations) or 'true'
+    claims={'source_contract':f'(not (eqb ({state} 0) 4) && not (eqb ({state} 0) 6) && not (eqb ({state} 0) 5) && ((not (eqb ({state} 0) 1)) || ({post})) && ((not (eqb ({state} 0) 2)) || {throws}))',
+        'safety':f'(not (eqb ({state} 0) 4) && not (eqb ({state} 0) 6))',
+        'ownership_cleanup':f'(not (eqb ({state} 0) 5) && (eqb ({state} 0) 3 || ({clean})))'}
+    if outcome_cases is not None:claims["expected_outcomes"]=expected_outcomes(model,params,state,outcome_cases)
+    if extra_claims:claims.update(extra_claims(model,params,state))
+    environment='0'
+    for i,p in reversed(list(enumerate(params))):environment=f'cond (eqb index {i}) {p} ({environment})'
+    specification=IMPORTS+'pub mod Lifetime\nfrom cpp_contracts_checked.Lifetime use '+OPERATIONS+'\n\nabbrev pub program : Code\nprogram = '+model.encoded()+'\n\nabbrev pub source : '+'ℕ → '*len(params)+'(ℕ → ℕ)\nsource '+' '.join(params)+' = run program (λ index. '+environment+') (λ _. 0)\n'
+    ranges=[f'{p} < {2**data["type"]["bits"]}' if data['kind']=='source-parameter' else f'{p} < 2' for p,data in zip(params,model.inputs)]
+    hypotheses=['h'+str(i) for i in range(len(ranges))]+['pre'];obligations=IMPORTS+'from cpp_contracts_checked use source\n\n'
+    for name,claim in claims.items():
+        obligations+=name+' : '+(binders+' → ' if binders else '')+' → '.join(ranges+[f'({pre}) ≡ true',f'({claim}) ≡ true'])+'\n'+proof_clauses(name,model.inputs,hypotheses)+'\n'
+    root=Path(directory);modules={'std':str(Path(antt_root).resolve()/'lib'),'native':str(Path(antt_root).resolve()/'lib/native')}
+    files={'specification/src/Lib.antt':specification,'specification/src/Lifetime.antt':Path(__file__).with_name('Lifetime.antt').read_text(),
+        'specification/antt-project.json':json.dumps({'name':'cpp_contracts_checked','mounts':modules,'native-extensions':['nat']}),
+        'antt/src/Lib.antt':obligations,'antt/antt-project.json':json.dumps({'name':'obligations','mounts':{**modules,'cpp_contracts_checked':'../specification'},'native-extensions':['nat']}),
+        'specification/inputs/ir.json':json.dumps(ir,sort_keys=True,indent=2),'specification/inputs/contracts.json':json.dumps(contracts,sort_keys=True,indent=2),
+        'specification/inputs/encoding.json':json.dumps({'inputs':model.inputs,'origins':model.origins,'allocations':model.allocations,'exception_types':model.exception_types,'program':model.program},indent=2)}
+    for name,content in files.items():
+        path=root/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_text(content)
+    return tuple(files),tuple('obligations.'+name for name in claims)
+
+
+def generate_counterevidence(project, contract, expected_status, *, source_arguments=(), require_leak=False):
+    """Emit a concrete guard/ownership counter-obligation, without a verdict.
+
+    Environmental failures are disabled in this witness. Full semantic
+    correspondence remains necessary before a source-level violated outcome.
+    """
+    project=Path(project);encoding=json.loads((project/'specification/inputs/encoding.json').read_text())
+    source_inputs=[d for d in encoding['inputs'] if d['kind']=='source-parameter']
+    if len(source_arguments)!=len(source_inputs):raise Unsupported('counterexample argument count differs')
+    if expected_status not in {1,4,5}:raise Unsupported('counterexample needs guard/ownership failure')
+    values=[];ranges=[];entry={};index=0
+    for data in encoding['inputs']:
+        if data['kind']=='source-parameter':
+            value=source_arguments[index];index+=1
+            if type(value) is not int or not 0<=value<2**data['type']['bits']:raise Unsupported('counterexample outside machine domain')
+            entry[data['name']]=str(value);ranges.append(f'ltb {value} {2**data["type"]["bits"]}')
+        else:value=0
+        values.append(value)
+    pre=' && '.join(predicate(p,entry,entry,'0') for p in contract['predicates']['requires']) or 'true'
+    application='source '+' '.join(str(v) for v in values);claim=f'eqb (({application}) 0) {expected_status}'
+    if require_leak:
+        if not encoding['allocations']:raise Unsupported('counterexample has no allocation')
+        claim+=' && ('+' || '.join(f'eqb (({application}) {a+3}) 1' for a in encoding['allocations'])+')'
+    elif expected_status==1:raise Unsupported('normal status alone is not counterevidence')
+    claim=' && '.join(ranges+[pre,claim]);root=project/'negative'
+    if root.exists():raise Unsupported('counterevidence directory must be fresh')
+    root.mkdir();mounts=json.loads((project/'antt/antt-project.json').read_text())['mounts'];mounts['cpp_contracts_checked']='../specification'
+    (root/'antt-project.json').write_text(json.dumps({'name':'counterevidence','mounts':mounts,'native-extensions':['nat']}))
+    (root/'src').mkdir()
+    (root/'src/Lib.antt').write_text(IMPORTS+'from cpp_contracts_checked use source\n\nchecked_lifetime_counterexample : ('+claim+') ≡ true\nchecked_lifetime_counterexample = refl\n')
+    (root/'arguments.json').write_text(json.dumps({'source_arguments':list(source_arguments),'environmental_choices':values[len(source_inputs):],'expected_status':expected_status,'require_leak':require_leak},indent=2))
+    return root
+
+
+def expected_outcomes(model, params, state, cases):
+    """Fully cover environmental choices with checked expectations, not axioms."""
+    choices=[i for i,data in enumerate(model.inputs) if data['kind']!='source-parameter']
+    if len(choices)>8:raise Unsupported('outcome enumeration needs a smaller case algebra')
+    if not isinstance(cases,(list,tuple)) or not cases:raise Unsupported('expected outcomes must be nonempty')
+    required=set(itertools.product((0,1),repeat=len(choices)));seen=set();claims=[]
+    entry={parameter['name']:params[i] for i,parameter in enumerate(model.root['parameters'])}
+    for case in cases:
+        if not isinstance(case,dict) or set(case)-{'choices','kind','value','exception_type'}:raise Unsupported('invalid outcome case fields')
+        vector=case.get('choices')
+        if not isinstance(vector,(list,tuple)) or len(vector)!=len(choices) or any(type(v) is not int or v not in (0,1) for v in vector):raise Unsupported('outcome choices must match exact environmental slots')
+        vector=tuple(vector)
+        if vector in seen:raise Unsupported('duplicate outcome choice')
+        seen.add(vector);kind=case.get('kind')
+        if kind not in {'normal','exception','terminate'}:raise Unsupported('invalid expected outcome kind')
+        claim=f'eqb ({state} 0) '+str({'normal':1,'exception':2,'terminate':3}[kind])
+        if kind=='normal' and 'value' not in case:raise Unsupported('normal outcome needs exact value')
+        if 'value' in case:
+            value=case['value']
+            if type(value) is int and value>=0:rendered=str(value)
+            elif isinstance(value,dict) and set(value)=={'entry'} and value['entry'] in entry:rendered=entry[value['entry']]
+            else:raise Unsupported('outcome value must be a nonnegative literal or exact entry parameter')
+            if kind=='terminate':raise Unsupported('termination has no guaranteed value')
+            claim+=f' && eqb ({state} 1) {rendered}'
+        if kind=='exception':
+            key=json.dumps(case.get('exception_type'),sort_keys=True)
+            if key not in model.exception_types:raise Unsupported('expected exception type has no source occurrence')
+            claim+=f' && eqb ({state} 3) {model.exception_types[key]}'
+        elif 'exception_type' in case:raise Unsupported('exception type belongs only to exceptions')
+        condition=' && '.join(f'eqb {params[index]} {value}' for index,value in zip(choices,vector)) or 'true'
+        claims.append(f'((not ({condition})) || ({claim}))')
+    if seen!=required:raise Unsupported('expected outcomes must cover every environmental choice')
+    return '('+' && '.join(claims)+')'
