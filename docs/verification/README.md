@@ -107,7 +107,10 @@ environment acceptance.
 The [versioned strategy protocol](strategies.md) lets reviewed lifetime and
 other semantic extensions use this same fresh-source verifier and proof driver.
 It receives complete actual call closures, cannot return proof-status flags,
-and must preserve the universal IR-to-MIR relation. The explicit
+and must preserve the universal IR-to-MIR relation. Its constrained
+`BackendConfig` supports proved dev/O3 presets with explicit whole-program and
+fallback settings, bound to the manifest and actual artifact/action capture.
+The explicit
 `assess_source_contracts` development API runs genuine source/kernel component
 checks while always leaving MIR and source-linked outcomes unproved.
 
@@ -137,6 +140,12 @@ both-kernel statement output and checked Rattle artifacts. A successful report
 is published only after all final freshness checks. These are immutable run
 artifacts, not a mutable shared success cache. A failed run returns no previous
 success and does not read previous generated projects.
+
+Each completed generated target also retains `result.json`. Successful full
+checks copy the actual executable, crate theorem and verdict into regular files
+under `checked-artifacts/`, checking their hashes against the original outputs.
+These copies remain readable outside the container, where Bazel's absolute
+convenience symlinks may no longer resolve.
 
 Bindings include source revision and dirty state, source/dependency/IR
 fingerprints, the full typed contract including models and optional handwritten

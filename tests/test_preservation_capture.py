@@ -51,3 +51,29 @@ print(json.dumps(report))
                 unknown = [n["type"] for n in nodes(observation["tree"]) if n["type"]["clang_kind"] not in {3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,101}]
                 self.assertTrue(unknown)
                 self.assertTrue(all(type_["bytes"] is None for type_ in unknown))
+
+    def test_independent_state_model_rejects_actual_nonvoid_fallthrough(self):
+        from cpp_contracts.preservation.state import AstState
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            shutil.copyfile(Path(__file__).parent / "fixtures/preservation/capture/fallthrough.cc", root / "fallthrough.cc")
+            database = root / "compile_commands.json"
+            database.write_text(json.dumps([{"directory": str(root), "file": "fallthrough.cc", "arguments": ["clang++", "-c", "fallthrough.cc"]}]))
+            script = """import json,sys
+from cpp_contracts.preservation.ast import capture
+print(json.dumps(capture(*sys.argv[1:],selected_profiles=['c++23-dev'])))
+"""
+            process = subprocess.run([sys.executable, "-X", "faulthandler", "-c", script, str(root), str(database),
+                str(ENVIRONMENT / "profiles.json"), str(ENVIRONMENT / "toolchain.lock.json")], capture_output=True, text=True, timeout=60)
+            self.assertEqual(process.returncode, 0, process.stderr)
+            report = json.loads(process.stdout)
+            self.assertEqual(report["profiles"][0]["status"], "inventoried")
+            names = {f["id"]: f["qualified_name"] for f in report["inventory"]["profiles"][0]["functions"]}
+            observations = {names[o["target_id"]]: o for o in report["profiles"][0]["observations"]}
+            for name in ("direct_fallthrough", "conditional_fallthrough", "handler_fallthrough"):
+                with self.subTest(name=name), self.assertRaisesRegex(Unsupported, "may fall through"):
+                    AstState(observations[name])
+            # Fully returned and throwing control are admitted under the same
+            # original unsigned input domain, without adding a precondition.
+            for name in ("completed", "thrown"):
+                self.assertTrue(AstState(observations[name]).program)
