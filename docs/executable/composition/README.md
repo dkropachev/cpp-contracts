@@ -140,7 +140,8 @@ leaving the encoded source specification and caller contracts unchanged. Only
 a semantic proof rejection counts as negative evidence; a parser, missing-tool
 or resource failure does not. Materialization returns `unproved`. A successful
 cross-crate MIR check still leaves the concrete ABI/backend/process theorem and
-the final C++ source-preservation composition open.
+the emitted-machine relation conditional. The current public source operand
+component joins this exact leaf to the original restricted C++ AST model.
 
 ## Selected typed ABI and checked call evidence
 
@@ -165,8 +166,11 @@ observation is not a compiler or ABI theorem.
 actual selected verdict action, checks the selected source headers, and binds
 the actual printed `IsVerified` context: main ID, quoted crates and limits.
 It prepares [model/Lib.antt](../../../cpp_contracts/executable/composition/model/Lib.antt)
-against the pinned upstream ABI definitions. These new model obligations have
-not yet been checked. Their intended scope is:
+against the pinned upstream ABI definitions. All eleven obligations have now checked with both kernels and `axioms: none`.
+The full producer closure contains 53 kernel inputs (120 actions, 2731 edges).
+Both phases completed without limited tasks. The whole command exited 1 on
+the final global `Prim.Axiom.ac`/`Prim.Axiom.lem` guard; this failure is retained
+separately from the scoped terms. Their scope is:
 
 | Selected boundary | Actual pinned model and obligation |
 | --- | --- |
@@ -194,6 +198,51 @@ actual checker invocation; no JSON status is a premise.
 The prepared model-only check uses existing upstream model contracts read-only,
 with at most two CPUs, 4 GiB and 120 seconds per proof attempt (600-second outer
 bound). It requires no compiler build, MIR rerun or cache copying. Source/profile
-correspondence from issue 15 must match this exact generated scalar program.
+correspondence uses issue 15's public scalar operand API at `8fb3426` for this
+exact generated scalar program.
 Allocation and system calls retain the pinned runtime/host assumptions;
 ordinary C++ unwinding, foreign code and user assembly remain unsupported.
+
+
+## Composing current source and model components
+
+`compose_selected_evidence` extends the selected preparation with
+`call_kernel_run`, `model_kernel_run`, `source_operand_report` and concrete
+public `AnTTTools`. It reads the actual retained BOTH-kernel transcripts,
+extracts all 15 call roots and 11 scalar ABI roots, checks complete current
+cache inventories and preserves each whole-command exit. A selected term with
+an axiom, a missing phase, a limited task or another failure is rejected.
+Neither a saved `status` nor an edited `outcome` supplies a theorem.
+
+For source correspondence the API calls
+`preservation.operand.require_current_scalar_operand_inputs`. It compares the
+full original source binding, typed contract, canonical target, profile and
+observing contexts, and checks that the imported `Lib.antt` and `Scalar.antt`
+are the byte-unaltered selected leaf operands. The three actual source roots
+relate the independent AST model, verification IR and `Rattle.leaf.specs.source`
+for every uint32 input, including wraparound. Their whole source kernel commands
+passed with no axioms. Source parsing, restricted AST-model adequacy, reification,
+installed kernels/native extensions and retained execution/publication remain
+explicit trusted bridges.
+
+The resulting chain joins that source-model equality to the checked leaf,
+forwarder and nonempty main contracts, and retains the upstream direct-call
+scalar ABI facts. It returns global `unproved` with conditional applicability.
+It does not construct `CanLink` for actual emitted objects. The exact backend
+certificate still needs literal actual17 MIR/ELF `Compiles`, including MIR
+`read_file` equality and `is_compiled`, then `IsBuiltFrom`; its decoded
+limits/main/crates/hints/configuration must join the selected `Program.theorem`.
+Actual `CanLink`, `IsLinked` and `IsCompiledFrom` witnesses, exported object
+layouts, signatures, relocation targets and ABI equality also remain conditional. Issue 16's mathematical model context and certificate
+consumer do not supply those missing witnesses.
+
+`revalidate_composed` repeats the public source freshness check, rehashes all
+selected cache and transcript inputs, and revalidates the selected source,
+runtime, ordered link inputs, external models and typed ABI. Any changed
+component invalidates the chain. It always returns `unproved`; the one native
+exit-42 observation is not an input. No additional proof, compiler or native
+execution occurs during composition or freshness checking. Consumers must
+select the same pinned libclang (the retained binding records its exact path
+and bytes); the public freshness API rejects another installed libclang even
+when its release version matches. Independent reviews
+remain 0/3 and issue 17 acceptance remains open.
