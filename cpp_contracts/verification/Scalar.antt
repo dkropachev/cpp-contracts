@@ -1,0 +1,53 @@
+-- Scalar correspondence semantics for cpp-contracts verification IR v1.
+-- Values are target unsigned integers or boolean bits (0 and 1).
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌%◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+
+pub data Expr : Type 0 where
+  literal : ℕ → Expr
+  parameter : ℕ → Expr
+  convert : ℕ → Expr → Expr
+  nonzero : Expr → Expr
+  add subtract multiply : ℕ → Expr → Expr → Expr
+  equal less less_equal : Expr → Expr → Expr
+  negate : Expr → Expr
+  both either : Expr → Expr → Expr
+  select : Expr → Expr → Expr → Expr
+
+abbrev pub truth : ℕ → Bool
+truth n = not (eqb n 0)
+
+abbrev pub bit : Bool → ℕ
+bit b = cond b 1 0
+
+-- The modulus is 2^width, serialized from the original Clang target type.
+-- Subtraction adds one modulus before truncated natural subtraction; both
+-- operands have the same target type and lie below that modulus.
+abbrev pub eval : Expr → (ℕ → ℕ) → ℕ
+eval (literal n) environment = n
+eval (parameter index) environment = environment index
+eval (convert modulus value) environment = eval value environment % modulus
+eval (nonzero value) environment = bit (truth (eval value environment))
+eval (add modulus left right) environment = (eval left environment + eval right environment) % modulus
+eval (subtract modulus left right) environment = (eval left environment + modulus - eval right environment) % modulus
+eval (multiply modulus left right) environment = (eval left environment * eval right environment) % modulus
+eval (equal left right) environment = bit (eqb (eval left environment) (eval right environment))
+eval (less left right) environment = bit (ltb (eval left environment) (eval right environment))
+eval (less_equal left right) environment = bit (leb (eval left environment) (eval right environment))
+eval (negate value) environment = bit (not (truth (eval value environment)))
+eval (both left right) environment = bit (truth (eval left environment) && truth (eval right environment))
+eval (either left right) environment = bit (truth (eval left environment) || truth (eval right environment))
+eval (select condition consequent alternative) environment = cond (truth (eval condition environment)) (eval consequent environment) (eval alternative environment)
+
+pub data Code : Type 0 where
+  scope : Code → Code
+  returns : Expr → Code
+  branch : Expr → Code → Code → Code
+
+-- No address escapes, stores, allocations, calls, exceptions or loops occur
+-- in this subset. Scope cleanup ends only the inaccessible scalar parameters.
+abbrev pub run : Code → (ℕ → ℕ) → ℕ
+run (scope body) environment = run body environment
+run (returns value) environment = eval value environment
+run (branch condition consequent alternative) environment = cond (truth (eval condition environment)) (run consequent environment) (run alternative environment)
