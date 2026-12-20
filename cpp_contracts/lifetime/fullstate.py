@@ -71,18 +71,29 @@ def generate(text,inputs,cells):
     proof+='pub summary_nonzero : (failure : ℕ) → eqb (suc failure) 0 ≡ false\nsummary_nonzero failure = grind\n'
     binders=' '.join('('+p+' : ℕ)' for p in params+['cell_index'])
     call=' '.join(params+['cell_index'])
-    proof+='pub source_form : '+binders+' → '+' → '.join(ranges+['source '+call+' ≡ executable_summary '+call])+'\n'
-    for values in itertools.product([False,True],repeat=len(choices)):
-        patterns=list(params);lemmas=[]
-        for index,nonzero in zip(choices,values):
-            patterns[index]='(suc failure'+str(index)+')' if nonzero else 'zero'
-            if nonzero:lemmas.append('summary_nonzero failure'+str(index))
-        for address in range(cells+1):
-            index=successor(address) if address<cells else far
+    # Each checked cell lemma has its own elaboration task. The universal
+    # source_form statement and every original cell/domain remain unchanged.
+    for address in range(cells+1):
+        index=successor(address) if address<cells else far
+        extra=['rest'] if address==cells else []
+        helper='source_cell_'+str(address)
+        helper_binders=' '.join('('+p+' : ℕ)' for p in params+extra)
+        helper_call=' '.join(params+[index])
+        proof+='pub '+helper+' : '+(helper_binders+' → ' if helper_binders else '')+' → '.join(ranges+['source '+helper_call+' ≡ executable_summary '+helper_call])+'\n'
+        for values in itertools.product([False,True],repeat=len(choices)):
+            patterns=list(params);lemmas=[]
+            for choice,nonzero in zip(choices,values):
+                patterns[choice]='(suc failure'+str(choice)+')' if nonzero else 'zero'
+                if nonzero:lemmas.append('summary_nonzero failure'+str(choice))
             selected=['summary_equal_self']+lemmas
             if address==cells:selected+=['summary_far rest']
             tactic='summary_simplify (λ witness trivial. simp ('+', '.join(selected)+') (grind only ('+', '.join(hypotheses or ['trivial'])+')))'
-            proof+='source_form '+' '.join(patterns+[index]+hypotheses)+' = '+tactic+'\n'
+            proof+=helper+' '+' '.join(patterns+extra+hypotheses)+' = '+tactic+'\n'
+    proof+='pub source_form : '+binders+' → '+' → '.join(ranges+['source '+call+' ≡ executable_summary '+call])+'\n'
+    for address in range(cells+1):
+        index=successor(address) if address<cells else far
+        extra=['rest'] if address==cells else []
+        proof+='source_form '+' '.join(params+[index]+hypotheses)+' = source_cell_'+str(address)+' '+' '.join(params+extra+hypotheses)+'\n'
     proof+='pub source_zero_tail : '+binders+' → '+' → '.join(ranges+[f'ltb cell_index {cells} ≡ false','source '+call+' ≡ 0'])+'\n'
     proof+='source_zero_tail '+' '.join(params+['cell_index']+hypotheses+['outside'])+' = rw (source_form '+' '.join(params+['cell_index']+hypotheses)+') (summary_simplify (λ witness trivial. simp (summary_equal_self, summary_outside cell_index outside) (grind only (outside))))\n'
     arguments=[];bounds=[]

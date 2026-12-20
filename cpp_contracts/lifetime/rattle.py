@@ -12,6 +12,9 @@ class Storage:
     address: int
     type: dict
     fields: dict | None = None
+    parent_address: int | None = None
+    root_address: int | None = None
+    field_path: tuple = ()
 
 class Emit:
     def __init__(self, ir, profile_id, function_id, contracts, *, loop_bounds=None, loop_invariants=()):
@@ -33,11 +36,28 @@ class Emit:
         if t['kind']=='bool' or (t['kind']=='integer' and not t['signed'] and t['bits']in{32,64}):return
         raise Unsupported('Rattle lifetime boundary needs unsigned32/64 or bool')
 
-    def fresh(self,t,node,fields=False):
-        s=Storage(self.address,t,{} if fields else None);self.address+=4
+    def fresh(self,t,node,fields=False,*,parent=None,field=None):
+        path=parent.field_path+({'record_type_id':parent.type['id'],'record_usr':parent.type['usr'],
+            'field_usr':field['usr'],'source':field['source']},)if parent else()
+        s=Storage(self.address,t,{} if fields else None,parent.address if parent else None,
+                  parent.root_address if parent else self.address,path);self.address+=4
         self.origins.append({'address':s.address,'type':t,'node':node['id'] if node else None,
-            'source':node['source'] if node else None,'call_context':{'functions':list(self.stack),'sites':list(self.sites)}})
+            'source':node['source'] if node else None,'call_context':{'functions':list(self.stack),'sites':list(self.sites)},
+            'parent_address':s.parent_address,'root_address':s.root_address,'field_path':list(path)})
         return s
+
+    def reserve_record(self,t,node,*,parent=None,field=None):
+        record=self.fresh(t,node,True,parent=parent,field=field);self.records.append(record)
+        for descriptor in t['fields']:
+            record.fields[descriptor['name']]=(self.reserve_record(descriptor['type'],node,parent=record,field=descriptor)
+                if descriptor['type']['kind']=='record'else self.fresh(descriptor['type'],node,parent=record,field=descriptor))
+        return record
+
+    @staticmethod
+    def members(record):
+        for field in record.fields.values():
+            yield field
+            if field.fields is not None:yield from Emit.members(field)
 
     def temporary(self,node):return self.fresh({'kind':'integer','bits':64,'signed':False,'cpp':'unsigned long'},node).address
     def name(self):self.serial+=1;return 'saved'+str(self.serial)
@@ -73,11 +93,13 @@ class Emit:
     def pointer_value(self,value):
         storage=self.read(f'({value}).wrapping_add(3u64)')
         self.require(f'{value} == 0u64 || {storage} != 0u64',6)
-    def record(self,n):
-        if n['op']!='record-reference':raise Unsupported('Rattle receiver needs a static source record')
-        r=self.environment[n['variable']]
+    def record(self,n,*,unstarted=False):
+        if n['op']=='subobject-reference':r=self.record(n['receiver']).fields[n['name']]
+        elif n['op']=='record-reference':r=self.environment[n['variable']]
+        else:raise Unsupported('Rattle receiver needs a static source record')
         if r.fields is None:raise Unsupported('Rattle receiver lacks record storage')
-        self.require(f'(m{r.address} == 1u64 || m{r.address} == 2u64 || m{r.address} == 3u64) && m{r.address+3} != 0u64')
+        state='true'if unstarted else f'(m{r.address} == 1u64 || m{r.address} == 2u64 || m{r.address} == 3u64)'
+        self.require(f'{state} && m{r.address+3} != 0u64')
         return r
     def place(self,n):
         if n['op']=='variable':return self.environment[n['variable']].address
@@ -178,7 +200,7 @@ class Emit:
             r=self.record(n['receiver']);previous=self.lines;self.lines=[]
             try:self.expression(n['invocation']);invocation='\n'.join(self.lines)
             finally:self.lines=previous
-            self.require(f'm{r.address} == 2u64');self.write(r.address,'3u64');self.guarded(invocation)
+            self.require(f'm{r.address} == 2u64');self.write(r.address,'3u64');self.write(r.address+1,'0u64');self.guarded(invocation)
             def end():
                 for field in reversed(list(r.fields.values())):self.write(field.address+1,'0u64')
                 self.write(r.address,'4u64')
@@ -207,23 +229,49 @@ class Emit:
             finally:self.lines=previous
             self.scopes.append(self.capture(lambda:self.end(s)));self.reserve(s);self.guarded(pre);self.write(s.address,value);self.write(s.address+1,'1u64');self.write(s.address+2,'1u64')
         elif op=='construct':
-            v=n['variable'];r=self.fresh(v['type'],n,True);self.records.append(r);self.environment[v['id']]=r
-            for f in v['type']['fields']:r.fields[f['name']]=self.fresh(f['type'],n)
+            v=n['variable'];r=self.reserve_record(v['type'],n);self.environment[v['id']]=r
             invocation=self.capture(lambda:self.expression(n['invocation']));destructor=self.capture(lambda:self.expression(n['cleanup']))
             def release():
-                for f in r.fields.values():self.write(f.address+3,'0u64')
+                for f in self.members(r):self.write(f.address+3,'0u64')
                 self.write(r.address+3,'0u64')
             releases=self.capture(release)
             def cleanup():
                 def destroy():self.guarded(destructor);self.cleanup(releases)
-                self.branch(f'm{r.address} == 2u64',destroy)
+                self.branch(f'm{r.address+2} == 1u64',destroy)
             self.scopes.append(self.capture(cleanup));self.reserve(r,value='1u64')
-            for f in r.fields.values():self.reserve(f)
-            self.guarded(invocation);self.write(r.address,'2u64');self.checked()
+            for f in self.members(r):self.reserve(f)
+            self.guarded(invocation);self.write(r.address,'2u64');self.write(r.address+1,'1u64');self.write(r.address+2,'1u64');self.checked()
             def failed():
-                for f in r.fields.values():self.end(f)
+                for f in self.members(r):self.end(f)
                 self.write(r.address+3,'0u64');self.write(r.address,'4u64')
             self.cleanup(self.capture(lambda:self.branch(f'm{r.address} != 2u64',failed)))
+        elif op=='construct-subobject':
+            r=self.record(n['receiver'],unstarted=True)
+            invocation=self.capture(lambda:self.expression(n['invocation']))
+            self.require(f'm{r.address} == 0u64');self.write(r.address,'1u64');self.guarded(invocation)
+            self.write(r.address,'2u64');self.write(r.address+1,'1u64');self.write(r.address+2,'1u64');self.checked()
+            def failed():
+                for field in self.members(r):self.write(field.address+1,'0u64')
+                self.write(r.address,'4u64')
+            self.cleanup(self.capture(lambda:self.branch(f'm{r.address} != 2u64',failed)))
+        elif op in {'constructor-body','destructor-body'}:
+            body=self.capture(lambda:self.statement(n['body']))
+            def cleanups():
+                for destruction in n['cleanups']:
+                    def selected(destruction=destruction):
+                        if op=='constructor-body':
+                            r=self.record(destruction['receiver'],unstarted=True)
+                            self.branch(f'm{r.address+2} == 1u64',lambda:self.expression(destruction))
+                        else:self.expression(destruction)
+                    self.cleanup(self.capture(selected))
+            cleanup=self.capture(cleanups)
+            if op=='destructor-body':self.guarded(body);self.cleanup(cleanup)
+            else:
+                result=self.temporary(n);success=self.temporary(n)
+                self.write(success,'0u64')
+                self.guarded(body+f'\nif m0 == 1u64 {{m0=0u64;m{result}=m1;}} else if m0 == 0u64 {{m{result}=0u64;}}')
+                self.write(success,'1u64')
+                self.cleanup(self.capture(lambda:self.branch(f'm{success} == 0u64',lambda:self.guarded(cleanup))))
         elif op=='initialize-field':
             if n['value']is None:raise Unsupported('uninitialized Rattle field needs wider semantics')
             a=self.place(n['field']);value=self.expression(n['value']);self.write(a,value);self.write(a+1,'1u64');self.write(a+2,'1u64')

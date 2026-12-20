@@ -179,4 +179,91 @@ unsigned loop_cleanup(unsigned value) {
     return count;
 }
 unsigned zero_argument_cleanup() { return normal(7u); }
+struct Inner {
+    unsigned value;
+    Inner(unsigned input) : value(input) {}
+    ~Inner() {}
+};
+struct Outer {
+    Inner inner;
+    Outer(unsigned input) : inner(input) {}
+    ~Outer() {}
+};
+unsigned nested_subobject(unsigned input) { Outer owner(input); return owner.inner.value; }
+struct MovingOuter {
+    Owner member;
+    MovingOuter(unsigned input, unsigned* count) : member(input, count) {}
+    MovingOuter(MovingOuter&& other) : member(static_cast<Owner&&>(other.member)) {}
+    ~MovingOuter() {}
+};
+unsigned nested_move(unsigned input) {
+    unsigned count = 0;
+    bool correct = false;
+    {
+        MovingOuter first(input, &count);
+        MovingOuter second(static_cast<MovingOuter&&>(first));
+        unsigned observed = second.member.get();
+        correct = first.member.state == 0u && first.member.resource == nullptr && observed == input;
+    }
+    return correct && count == 1u ? 1u : 0u;
+}
+struct FailingChild {
+    unsigned* count;
+    FailingChild(unsigned* cleanups) : count(cleanups) { throw 17u; }
+    ~FailingChild() { *count = *count + 10u; }
+};
+struct LaterInitializationFailure {
+    Owner completed;
+    FailingChild later;
+    unsigned* count;
+    LaterInitializationFailure(unsigned input, unsigned* cleanups)
+        : completed(input, cleanups), later(cleanups), count(cleanups) {}
+    ~LaterInitializationFailure() { *count = *count + 100u; }
+};
+unsigned nested_initializer_failure(unsigned input) {
+    unsigned count = 0;
+    try { LaterInitializationFailure owner(input, &count); }
+    catch (unsigned payload) { return payload == 17u && count == 1u ? 1u : 0u; }
+    return 0;
+}
+struct ThrowingParent {
+    Owner member;
+    ThrowingParent(unsigned input, unsigned* count) : member(input, count) {}
+    ~ThrowingParent() noexcept(false) { throw 17u; }
+};
+unsigned nested_destructor_exception(unsigned input) {
+    unsigned count = 0;
+    try { ThrowingParent owner(input, &count); }
+    catch (unsigned payload) { return payload == 17u && count == 1u ? 1u : 0u; }
+    return 0;
+}
+struct DoubleThrowingParent {
+    ThrowingCleanup member;
+    DoubleThrowingParent(unsigned* count) : member(count) {}
+    ~DoubleThrowingParent() noexcept(false) { throw 17u; }
+};
+unsigned nested_double_exception() { unsigned count = 0; DoubleThrowingParent owner(&count); return 0; }
+struct BrokenOuterMove {
+    BrokenMove member;
+    BrokenOuterMove() : member() {}
+    BrokenOuterMove(BrokenOuterMove&& other) : member(static_cast<BrokenMove&&>(other.member)) {}
+    ~BrokenOuterMove() {}
+};
+unsigned nested_broken_ownership() {
+    BrokenOuterMove first;
+    BrokenOuterMove second(static_cast<BrokenOuterMove&&>(first));
+    return 0;
+}
+unsigned nested_double_cleanup(unsigned input) {
+    unsigned count = 0;
+    MovingOuter owner(input, &count);
+    owner.member.~Owner();
+    return 0;
+}
+struct ImplicitChild {
+    Inner member = Inner(0u);
+    ImplicitChild() {}
+    ~ImplicitChild() {}
+};
+unsigned unresolved_child_constructor() { ImplicitChild owner; return 0; }
 }

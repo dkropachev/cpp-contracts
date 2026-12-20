@@ -1,7 +1,8 @@
 # Record lifetime extension (development)
 
 `extract_lifetime` opts into the record lifetime dialect through the shared IR
-extractor. `LifetimeStrategy` supplies actual AnTT source components to the shared
+extractor. Schema version 2 (`cpp-contracts.record-lifetime-cpp23.v2`)
+invalidates earlier flat-record reports. `LifetimeStrategy` supplies actual AnTT source components to the shared
 `assess_source_contracts` API. Full `verify` also generates an independent
 imperative Rattle program for the supported finite subset. Its state correspondence
 is an actual MIR proof obligation, with no generated or stored success flag.
@@ -29,7 +30,7 @@ universal inputs and propositions. A checked reflexive-equality simplification
 lemma factors their proof scripts; it changes neither the source evaluator nor
 the claims. Every expected normal outcome is checked separately from safety.
 
-The source rules cover scalar/pointer-field records, references to local records,
+The v2 source rules cover recursively nested scalar/pointer-field records, references to local records,
 explicit special members, statically dispatched calls and explicit destruction.
 Moves execute the original constructor body: copying a pointer and nulling its
 source changes actual modeled fields. Fixtures also expose a scalar moved-from
@@ -40,11 +41,18 @@ Completed scalar fields end; raw dynamic resources not released by a throwing
 constructor remain visible as leaks. Scalar-new initializer failure releases its
 reserved allocation before propagating the exception.
 
-Record subobjects/bases, implicit/defaulted special members, virtual dispatch,
+Explicit record subobjects initialize in actual declaration order through their
+source-resolved constructor calls. On constructor failure, completed child
+subobjects are destroyed in reverse order; the incomplete parent destructor does
+not run. Parent destructor bodies run before reverse child cleanup, including
+when the parent body throws. A second exception during cleanup terminates.
+Persistent completion and separate lifetime flags expose repeated destruction.
+
+Bases, implicit/defaulted special members, virtual dispatch,
 record temporaries, aggregate initialization, dynamic record allocation, nontrivial
 exception objects and rethrow remain unsupported. The containing function and its
-callers retain explicit unsupported dependency outcomes. This includes partial
-construction of record subobjects; no proof of that missing rule is implied.
+callers retain explicit unsupported dependency outcomes. Default child construction
+without a resolved explicit constructor call remains unsupported.
 
 ## Generic source components
 
@@ -58,8 +66,11 @@ invalid-pointer-value boundary. Exception payloads
 share the result cell selected by status; handlers preserve the payload.
 
 Every origin retains its canonical call path and call-site IDs. Record layouts
-map the canonical defining record and declared field names/source extents to actual
-store cells; repeated calls to the same constructor remain distinct. Parameter
+map canonical defining record IDs/USRs and actual FieldDecl USRs/source extents to actual
+store cells. Recursive field paths, parent addresses and root addresses distinguish
+subobjects; field names provide readable labels. Constructor/destructor wrappers
+retain complete reverse cleanup call nodes and their defining field/parent-function
+origins. Repeated calls to the same constructor remain distinct. Parameter
 origins include their canonical parameter ID and index. Retained `call_bindings`
 also distinguish parameter storage from reference/receiver aliases, while
 `root_bindings` identifies the cells observed by postconditions. These mappings
@@ -68,10 +79,12 @@ support independent correspondence checks; they do not establish correspondence.
 The current proof subset has unsigned 32/64-bit or boolean scalar source inputs,
 finite acyclic calls, initialized locals/fields, scalar heap allocation and the supported
 record rules. Source and environmental inputs are separate: every static allocation
-and explicit throw has an independent boolean failure choice. Proofs quantify all
-machine source inputs and exhaust both environmental choices; no source precondition
-is strengthened to make a proof pass. Loops and recursion require induction and
-are rejected by this finite backend. Safety is separate from progress; neither
+and explicit throw has an independent natural-number failure input, decoded as
+zero for success and any nonzero value for failure. All four source propositions
+quantify every environmental Nat and every machine-bounded source input. Their
+proofs exhaust zero and arbitrary successors using a checked nonzero lemma; no
+source precondition is strengthened. Recursion remains unsupported. The admitted
+loop subset has separate invariant and finite-trace obligations described below. Safety is separate from progress; neither
 component checking nor native execution proves eventual completion.
 
 Reaching the closing brace of an ordinary non-void function is an undefined
@@ -137,11 +150,14 @@ control. It never uses the encoded algebra program as an executable template.
 An arbitrary `u64` cell index selects the final value, lifetime, initialization,
 storage or control cell; the universal Rattle contract equates it with the exact
 same `source` evaluator used by all four source obligations. Environmental slots
-accept every `u64` value in this relation; the source claims exhaust their original
-boolean domain. There is no strengthened source precondition.
+accept every `u64` value in this relation; the source claims quantify all Nat
+environments and therefore cover the same inputs. There is no strengthened source precondition.
 The loop emitter traverses the original while and typed invariant independently;
 it expands the selected bound without reading the algebra program. Its final
 store relation retains every cell and all original machine inputs.
+The full-store proof uses checked per-cell lemmas to bound each elaboration task,
+then assembles the same universal `source_form` statement. This factoring changes
+neither the serialized evaluator nor the independently emitted executable.
 
 Rattle specification modules retain the exact serialized program and generic
 algebra, with only the package qualification changed. The independently traversed
@@ -156,7 +172,7 @@ executable traversal and remain unsupported in this full generator.
 
 Pass `LifetimeStrategy(expected_outcomes={canonical_function_id: cases})` to
 `assess_source_contracts`. Each case has `choices` (the full vector of environmental
-0/1 values), `kind` (`normal`, `exception` or `terminate`), and an exact `value`
+0/1 decoder classes: zero versus arbitrary nonzero), `kind` (`normal`, `exception` or `terminate`), and an exact `value`
 for a normal result. A value is a nonnegative literal or `{"entry": "parameter"}`.
 Exceptional cases require `exception_type`, the original canonical IR type, and
 may specify a scalar payload with `value`. Termination promises no final value.

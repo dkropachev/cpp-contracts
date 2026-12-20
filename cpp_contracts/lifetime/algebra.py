@@ -70,6 +70,9 @@ class Binding:
     address: int
     type: dict
     fields: dict | None = None
+    parent_address: int | None = None
+    root_address: int | None = None
+    field_path: tuple = ()
 
 
 class Reify:
@@ -134,14 +137,34 @@ class Reify:
             return
         raise Unsupported("proof algebra supports unsigned32/64 and bool source values")
 
-    def fresh(self, type_, node, fields=False):
+    def fresh(self, type_, node, fields=False, *, parent=None, field=None):
         address = self.next_address
         self.next_address += 4
-        binding = Binding(address, type_, {} if fields else None)
+        path = parent.field_path + ({'record_type_id':parent.type['id'], 'record_usr':parent.type['usr'],
+            'field_usr':field['usr'], 'source':field['source']},) if parent else ()
+        binding = Binding(address, type_, {} if fields else None, parent.address if parent else None,
+                          parent.root_address if parent else address, path)
         self.origins.append({"address": address, "type": type_, "node": node["id"] if node else None,
                              "source": node["source"] if node else None,
-                             "call_context": {"functions": list(self.call_stack), "sites": list(self.call_sites)}})
+                             "call_context": {"functions": list(self.call_stack), "sites": list(self.call_sites)},
+                             'parent_address':binding.parent_address, 'root_address':binding.root_address,
+                             'field_path':list(path)})
         return binding
+
+    def reserve_record(self, type_, node, *, parent=None, field=None):
+        record = self.fresh(type_, node, fields=True, parent=parent, field=field)
+        self.records.append(record)
+        for descriptor in type_['fields']:
+            record.fields[descriptor['name']] = (self.reserve_record(descriptor['type'], node, parent=record, field=descriptor)
+                if descriptor['type']['kind'] == 'record' else self.fresh(descriptor['type'], node, parent=record, field=descriptor))
+        return record
+
+    @staticmethod
+    def members(record):
+        for field in record.fields.values():
+            yield field
+            if field.fields is not None:
+                yield from Reify.members(field)
 
     def record_layout(self):
         origins = {origin['address']: origin for origin in self.origins}
@@ -151,7 +174,8 @@ class Reify:
             origin = origins[record.address]
             layouts.append({'address':record.address,'type_id':record.type['id'],'usr':record.type['usr'],
                 'node':origin['node'],'source':origin['source'],'call_context':origin['call_context'],
-                'fields':{name:{'address':field.address,'type':field.type,'source':defining_fields[name]['source']}
+                'parent_address':record.parent_address, 'root_address':record.root_address, 'field_path':list(record.field_path),
+                'fields':{name:{'address':field.address,'usr':defining_fields[name]['usr'],'type':field.type,'source':defining_fields[name]['source']}
                           for name,field in record.fields.items()}})
         return layouts
 
@@ -170,15 +194,20 @@ class Reify:
                             "call_context": {"functions": list(self.call_stack), "sites": list(self.call_sites)}})
         return expr("input", index)
 
-    def record(self, node):
-        if node["op"] != "record-reference":
+    def record(self, node, *, unstarted=False):
+        pre = code('skip')
+        if node['op'] == 'subobject-reference':
+            pre, parent = self.record(node['receiver'])
+            binding = parent.fields[node['name']]
+        elif node["op"] == "record-reference":
+            binding = self.environment.get(node["variable"])
+        else:
             raise Unsupported("proof receiver must have a statically identified source record")
-        binding = self.environment.get(node["variable"])
         if binding is None or binding.fields is None:
             raise Unsupported("record receiver has no complete source allocation")
         guard = expr("either", equal(cell(binding.address), lit(1)),
                      expr("either", equal(cell(binding.address), lit(2)), equal(cell(binding.address), lit(3))))
-        return code("require", both(guard, cell(binding.address + 3))), binding
+        return seq(pre, code("require", both(lit(1) if unstarted else guard, cell(binding.address + 3)))), binding
 
     def place(self, node):
         op = node["op"]
@@ -323,6 +352,7 @@ class Reify:
             invocation, _ = self.expression(node["invocation"])
             end_fields = seq(*(write(field.address+1,lit(0)) for field in reversed(list(record.fields.values()))), write(record.address,lit(4)))
             return seq(pre, code("require", equal(cell(record.address),lit(2))), write(record.address,lit(3)),
+                       write(record.address+1,lit(0)),
                        code("cleanup", invocation, end_fields)), lit(0)
         raise Unsupported("no lifetime algebra expression rule for " + op)
 
@@ -355,23 +385,46 @@ class Reify:
             return seq(block(binding.address), pre, write(binding.address,value), write(binding.address+1,lit(1)),write(binding.address+2,lit(1)))
         if op == "construct":
             variable = node["variable"]
-            record = self.fresh(variable["type"], node, fields=True)
-            self.records.append(record)
+            record = self.reserve_record(variable["type"], node)
             self.environment[variable["id"]] = record
             reserve_fields = []
-            for field in variable["type"]["fields"]:
-                binding = self.fresh(field["type"], node)
-                record.fields[field["name"]] = binding
+            for binding in self.members(record):
                 reserve_fields.append(block(binding.address))
             invocation, _ = self.expression(node["invocation"])
             destructor, _ = self.expression(node["cleanup"])
-            releases = seq(*(write(field.address+3,lit(0)) for field in record.fields.values()),write(record.address+3,lit(0)))
-            self.active.append(code("branch", equal(cell(record.address),lit(2)), code("cleanup", destructor,releases),code("skip")))
-            failed_fields = seq(*(seq(write(f.address+1,lit(0)),write(f.address+3,lit(0))) for f in record.fields.values()),
+            releases = seq(*(write(field.address+3,lit(0)) for field in self.members(record)),write(record.address+3,lit(0)))
+            self.active.append(code("branch", equal(cell(record.address+2),lit(1)), code("cleanup", destructor,releases),code("skip")))
+            failed_fields = seq(*(seq(write(f.address+1,lit(0)),write(f.address+3,lit(0))) for f in self.members(record)),
                                 write(record.address+3,lit(0)),write(record.address,lit(4)))
             return seq(block(record.address,value=1), *reserve_fields,
-                code("cleanup", seq(invocation,write(record.address,lit(2)),code("checkpoint")),
+                code("cleanup", seq(invocation,write(record.address,lit(2)),write(record.address+1,lit(1)),
+                                    write(record.address+2,lit(1)),code("checkpoint")),
                      code("branch",equal(cell(record.address),lit(2)),code("skip"),failed_fields)))
+        if op == 'construct-subobject':
+            pre, record = self.record(node['receiver'], unstarted=True)
+            invocation, _ = self.expression(node['invocation'])
+            failed = seq(*(write(field.address+1,lit(0)) for field in self.members(record)),write(record.address,lit(4)))
+            return seq(pre, code('require', equal(cell(record.address),lit(0))), write(record.address,lit(1)),
+                code('cleanup',seq(invocation,write(record.address,lit(2)),write(record.address+1,lit(1)),
+                                   write(record.address+2,lit(1)),code('checkpoint')),
+                    code('branch',equal(cell(record.address),lit(2)),code('skip'),failed)))
+        if op in {'constructor-body','destructor-body'}:
+            body = self.statement(node['body'])
+            cleanup = code('skip')
+            for destruction in node['cleanups']:
+                # Metadata is checked by the dialect validator; calls retain the
+                # real destructor bodies and normal/exceptional cleanup algebra.
+                pre, record = self.record(destruction['receiver'], unstarted=True)
+                destroy, _ = self.expression(destruction)
+                selected = (seq(pre,code('branch',equal(cell(record.address+2),lit(1)),destroy,code('skip')))
+                            if op == 'constructor-body' else destroy)
+                cleanup = code('cleanup',cleanup,selected)
+            if op == 'destructor-body':
+                return code('cleanup',body,cleanup)
+            result = self.temporary(node)
+            success = self.temporary(node)
+            return seq(write(success,lit(0)), code('cleanup',seq(code('invoke',body,result),write(success,lit(1))),
+                code('branch',equal(cell(success),lit(0)),cleanup,code('skip'))))
         if op == "initialize-field":
             if node["value"] is None:
                 raise Unsupported("uninitialized record fields require additional erroneous/indeterminate rules")

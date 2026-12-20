@@ -50,20 +50,19 @@ def predicate(node, current, entry, result):
     raise Unsupported('contract predicate needs a checked rule: '+op)
 
 def proof_clauses(name, inputs, hypotheses):
-    """Split environmental boolean choices; source parameters stay universal."""
+    """Cover zero and arbitrary successors; all environmental Nats remain."""
     params=['p'+str(i) for i in range(len(inputs))]
     choices=[i for i,data in enumerate(inputs) if data['kind']!='source-parameter']
     clauses=[]
-    def descend(position,patterns):
+    def descend(position,patterns,lemmas):
         if position==len(choices):
             clauses.append(name+' '+' '.join(patterns+hypotheses)+
-                ' = simplify_reflexivity (λ witness. simp (equal_self) (grind only ('+', '.join(hypotheses)+')))');return
+                ' = simplify_reflexivity (λ witness. simp ('+', '.join(['equal_self',*lemmas])+') (grind only ('+', '.join(hypotheses)+')))');return
         index=choices[position]
-        for pattern in ('zero','(suc zero)'):
-            valid=list(patterns);valid[index]=pattern;descend(position+1,valid)
-        invalid=list(patterns);invalid[index]='(suc (suc n'+str(index)+'))'
-        clauses.append(name+' '+' '.join(invalid+hypotheses)+' = grind only ('+hypotheses[index]+')')
-    descend(0,params)
+        valid=list(patterns);valid[index]='zero';descend(position+1,valid,lemmas)
+        valid=list(patterns);valid[index]='(suc failure'+str(index)+')'
+        descend(position+1,valid,[*lemmas,'failure_nonzero failure'+str(index)])
+    descend(0,params,[])
     return '\n'.join(clauses)+'\n'
 
 def generate_component(ir,profile_id,function_id,contract,contracts,directory,antt_root,*,extra_claims=None,outcome_cases=None,adapter=None,loop_bounds=None):
@@ -138,10 +137,10 @@ def generate_component(ir,profile_id,function_id,contract,contracts,directory,an
     declarations=''.join('pub mod '+Path(name).stem+'\n' for name in sorted(algebra_files))
     loop_imports='from cpp_contracts_checked.Loops use unroll, Trace, loop_step, test_condition, unroll_adequate\n' if model.loops else ''
     specification=IMPORTS+declarations+'from cpp_contracts_checked.Lifetime use '+operations+'\n'+loop_imports+'\nabbrev pub program : Code\nprogram = '+encoded+'\n\nabbrev pub source : '+'ℕ → '*len(params)+'(ℕ → ℕ)\nsource '+' '.join(params)+' = run program (λ index. '+environment+') (λ _. 0)\n'
-    ranges=[f'{p} < {2**data["type"]["bits"]}' if data['kind']=='source-parameter' else f'{p} < 2' for p,data in zip(params,model.inputs)]
-    hypotheses=['h'+str(i) for i in range(len(ranges))]+['pre']
+    ranges=[f'{p} < {2**data["type"]["bits"]}' for p,data in zip(params,model.inputs) if data['kind']=='source-parameter']
+    hypotheses=['h'+str(i) for i,data in enumerate(model.inputs) if data['kind']=='source-parameter']+['pre']
     loop_names=', '.join('loop_'+str(i)+'_'+part for i in range(len(model.loops)) for part in ('entry','result'))
-    obligations=IMPORTS+'pub mod ProofLemmas\nfrom obligations.ProofLemmas use equal_self, simplify_reflexivity\nfrom cpp_contracts_checked use source'+(', '+loop_names if loop_names else '')+'\n'
+    obligations=IMPORTS+'pub mod ProofLemmas\nfrom obligations.ProofLemmas use equal_self, failure_nonzero, simplify_reflexivity\nfrom cpp_contracts_checked use source'+(', '+loop_names if loop_names else '')+'\n'
     if model.loops:
         obligations+=loop_imports+'from cpp_contracts_checked.Lifetime use '+operations+'\n'
     obligations+='\n'
@@ -235,7 +234,8 @@ def expected_outcomes(model, params, state, cases):
             if key not in model.exception_types:raise Unsupported('expected exception type has no source occurrence')
             claim+=f' && eqb ({state} 3) {model.exception_types[key]}'
         elif 'exception_type' in case:raise Unsupported('exception type belongs only to exceptions')
-        condition=' && '.join(f'eqb {params[index]} {value}' for index,value in zip(choices,vector)) or 'true'
+        condition=' && '.join((f'eqb {params[index]} 0' if value==0 else f'not (eqb {params[index]} 0)')
+                             for index,value in zip(choices,vector)) or 'true'
         claims.append(f'((not ({condition})) || ({claim}))')
     if seen!=required:raise Unsupported('expected outcomes must cover every environmental choice')
     return '('+' && '.join(claims)+')'

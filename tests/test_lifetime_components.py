@@ -21,14 +21,31 @@ ENVIRONMENT=Path(os.environ.get('CPP_CONTRACTS_ENVIRONMENT',Path(__file__).paren
 ANTT=Path(os.environ.get('ANTT','/usr/local/bin/antt'))
 CORE=Path(os.environ.get('ANTT_CORE','/usr/local/bin/antt-core'))
 RATTLE=Path(os.environ.get('RATTLE_SOURCE','/opt/rattle/rattle'))
-POSITIVE=('normal','transfer','nested','exceptional','allocation_catch','exception_payload','initializer_failure','destructor_exception','escaping_payload','default_override','default_defaults','default_catch','default_twice','default_observe','default_observe_twice','zero_argument_cleanup')
-POST={'zero_argument_cleanup':'result == 1','normal':'result == 1','transfer':'result == old(value)','nested':'result == 2','exceptional':'result == 1','allocation_catch':'result <= 1','exception_payload':'result == old(value)','initializer_failure':'result == 5','destructor_exception':'result == 1','default_override':'result == old(value)','default_catch':'result == 41','default_twice':'result == 4','default_defaults':'result == 2','default_observe':'result == 1','default_observe_twice':'result == 2'}
+POSITIVE=('normal','transfer','nested','exceptional','allocation_catch','exception_payload','initializer_failure','destructor_exception','escaping_payload','default_override','default_defaults','default_catch','default_twice','default_observe','default_observe_twice','zero_argument_cleanup','nested_subobject','partial_record','nested_move','nested_initializer_failure','nested_destructor_exception','nested_double_exception')
+POST={'nested_move':'result == 1','nested_initializer_failure':'result == 1','nested_destructor_exception':'result == 1','nested_subobject':'result == old(input)','partial_record':'result == 0','zero_argument_cleanup':'result == 1','normal':'result == 1','transfer':'result == old(value)','nested':'result == 2','exceptional':'result == 1','allocation_catch':'result <= 1','exception_payload':'result == old(value)','initializer_failure':'result == 5','destructor_exception':'result == 1','default_override':'result == old(value)','default_catch':'result == 41','default_twice':'result == 4','default_defaults':'result == 2','default_observe':'result == 1','default_observe_twice':'result == 2'}
 
 
 
 def expected_cases(name):
     if name == 'zero_argument_cleanup':
         name = 'normal'
+    if name == 'nested_double_exception':
+        return [{'choices':list(choices),'kind':'terminate'} for choices in itertools.product((0,1), repeat=3)]
+    if name in {'nested_move','nested_initializer_failure','nested_destructor_exception'}:
+        count = 1 if name == 'nested_move' else 2
+        cases=[]
+        for choices in itertools.product((0,1),repeat=count):
+            case={'choices':list(choices)}
+            if choices[0]:case.update(kind='exception',exception_type={'kind':'external-exception','cpp':'std::bad_alloc'})
+            elif count == 2 and choices[1]:case.update(kind='terminate')
+            else:case.update(kind='normal',value=1)
+            cases.append(case)
+        return cases
+    if name == 'nested_subobject':
+        return [{'choices':[], 'kind':'normal', 'value':{'entry':'input'}}]
+    if name == 'partial_record':
+        return [{'choices':[0], 'kind':'normal', 'value':0},
+                {'choices':[1], 'kind':'exception', 'exception_type':{'kind':'external-exception','cpp':'std::bad_alloc'}}]
     counts={'normal':1,'transfer':1,'nested':2,'exceptional':2,'exception_payload':2,'allocation_catch':2,'initializer_failure':2,'destructor_exception':1,'escaping_payload':1,'default_override':0,'default_catch':1,'default_twice':0,'default_defaults':0,'default_observe':0,'default_observe_twice':0}
     cases=[]
     for choices in itertools.product((0,1),repeat=counts[name]):
@@ -112,7 +129,7 @@ class LifetimeComponentTests(unittest.TestCase):
                 for check in ('source_contract','source_contract_kernel','kernel:obligations.safety','kernel:obligations.ownership_cleanup','kernel:obligations.expected_outcomes'):
                     self.assertEqual(checks[check]['status'],'checked',checks)
                 self.assertEqual(checks['ir_to_rattle_mir']['status'],'unproved')
-        for name in ('double_cleanup','missing_cleanup','broken_ownership','use_after_lifetime','constructor_failure','parameter_uaf','nonvoid_fallthrough','default_uninitialized'):
+        for name in ('double_cleanup','missing_cleanup','broken_ownership','use_after_lifetime','constructor_failure','parameter_uaf','nonvoid_fallthrough','default_uninitialized','nested_broken_ownership','nested_double_cleanup'):
             self.assertEqual(targets[name]['outcome'],'unproved')
             self.assertEqual(targets[name]['checks']['source_contract']['status'],'unproved')
 
@@ -138,6 +155,26 @@ class LifetimeComponentTests(unittest.TestCase):
                 self.assertEqual(origin['parameter']['index'],parameter['index'])
                 self.assertEqual(origin['call_context'],binding['call_context'])
 
+    def test_nested_field_paths_and_unbounded_environmental_statements(self):
+        from cpp_contracts.lifetime.algebra import Reify
+        model=Reify(self.ir,'c++23-dev',self.functions['nested_subobject']['id'],self.contracts)
+        inner=next(record for record in model.record_layout() if record['usr'].endswith('@Inner'))
+        value=next(origin for origin in model.origins if origin['address']==inner['fields']['value']['address'])
+        self.assertEqual(len(value['field_path']),2)
+        self.assertEqual([step['field_usr'].rsplit('@FI@',1)[-1] for step in value['field_path']],['inner','value'])
+        self.assertEqual(value['root_address'],inner['root_address'])
+        self.assertEqual(value['parent_address'],inner['address'])
+        function=self.functions['normal'];project=self.artifacts/'unbounded-environment'
+        files,theorems=generate_component(self.ir,'c++23-dev',function['id'],self.joined['c++23-dev',function['id']],
+            self.contracts,project,self.tools.antt_root,outcome_cases=expected_cases('normal'))
+        statements=(project/'antt/src/Lib.antt').read_text()
+        for name in ('source_contract','safety','ownership_cleanup','expected_outcomes'):
+            statement=next(line for line in statements.splitlines() if line.startswith(name+' :'))
+            self.assertIn('(p1 : ℕ)',statement)
+            self.assertNotIn('p1 <',statement)
+        self.assertIn('(suc failure1)',statements)
+        self.check_project(project,theorems)
+
     def test_exact_normal_outcome_excludes_always_terminate_vacuity(self):
         function=self.functions['normal'];contract=self.joined['c++23-dev',function['id']]
         def outcomes(model,params,state):
@@ -156,7 +193,13 @@ class LifetimeComponentTests(unittest.TestCase):
 
     def check_project(self,project,theorems,*,negative=False):
         cache=project/'proof-cache';cwd=project if negative else project/'antt'
-        process=subprocess.run([ANTT,'check','src'],cwd=cwd,env={**os.environ,'ANTT_CACHE_DIR':str(cache)},text=True,capture_output=True,timeout=120)
+        try:
+            process=subprocess.run([ANTT,'check','src'],cwd=cwd,env={**os.environ,'ANTT_CACHE_DIR':str(cache)},text=True,capture_output=True,timeout=120)
+        except subprocess.TimeoutExpired as error:
+            def decoded(value):return value.decode(errors='replace') if isinstance(value,bytes) else value or ''
+            (project/'antt-component.log').write_text(decoded(error.stdout)+decoded(error.stderr))
+            (project/'antt-component-timeout.json').write_text(json.dumps({'timeout_seconds':120,'scope':'resource-unproved'}))
+            raise
         (project/'antt-component.log').write_text(process.stdout+process.stderr)
         self.assertEqual(process.returncode,0,process.stderr)
         # A kernel invocation checks the whole cache. Ask it to print every
@@ -174,7 +217,7 @@ class LifetimeComponentTests(unittest.TestCase):
             self.assertRegex(checked.stdout,'"'+theorem.replace('.','\\.')+'"[^\\n]*\\n--[^\\n]*axioms: none')
 
     def test_checked_concrete_negative_witnesses(self):
-        for name,status,leak in [('double_cleanup',4,False),('missing_cleanup',1,True),('broken_ownership',5,False),('use_after_lifetime',4,False),('constructor_failure',1,True),('parameter_uaf',4,False),('nonvoid_fallthrough',4,False),('default_uninitialized',4,False)]:
+        for name,status,leak in [('double_cleanup',4,False),('missing_cleanup',1,True),('broken_ownership',5,False),('use_after_lifetime',4,False),('constructor_failure',1,True),('parameter_uaf',4,False),('nonvoid_fallthrough',4,False),('default_uninitialized',4,False),('nested_broken_ownership',5,False),('nested_double_cleanup',4,False)]:
             with self.subTest(name=name):
                 function=self.functions[name];contract=self.joined['c++23-dev',function['id']];project=self.artifacts/('witness-'+name)
                 generate_component(self.ir,'c++23-dev',function['id'],contract,self.contracts,project,self.tools.antt_root)
@@ -226,13 +269,20 @@ class LifetimeComponentTests(unittest.TestCase):
         self.check_project(project,manifest.source_contracts)
 
     def test_generic_full_store_relations_cover_moves_exceptions_and_repeated_calls(self):
-        for name in ('transfer','exceptional','default_observe_twice','escaping_payload'):
+        for name in ('transfer','exceptional','default_observe_twice','escaping_payload','nested_move'):
             with self.subTest(name=name):
                 function=self.functions[name];contract=self.joined['c++23-dev',function['id']]
                 project=self.artifacts/('full-state-'+name)
                 manifest=LifetimeStrategy(expected_outcomes={function['id']:expected_cases(name)}).generate(
                     self.ir,'c++23-dev',function['id'],contract,self.contracts,project,self.tools.rattle_root,self.tools.antt_root)
                 self.check_project(project,manifest.source_contracts)
+
+    def test_recursive_subobject_has_checked_full_store_relation(self):
+        function=self.functions['nested_subobject'];project=self.artifacts/'full-state-nested-subobject'
+        manifest=LifetimeStrategy(expected_outcomes={function['id']:expected_cases('nested_subobject')}).generate(
+            self.ir,'c++23-dev',function['id'],self.joined['c++23-dev',function['id']],
+            self.contracts,project,self.tools.rattle_root,self.tools.antt_root)
+        self.check_project(project,manifest.source_contracts)
 
     def test_parameter_free_source_cleanup_has_checked_full_store_relation(self):
         # This real source entry checks helper/constructor/destructor closure
@@ -268,7 +318,7 @@ class LifetimeComponentTests(unittest.TestCase):
         from cpp_contracts.lifetime.target import simplified_program
         sources=[];checks=[];cases=0
         names=(*POSITIVE,'double_cleanup','missing_cleanup','broken_ownership','use_after_lifetime',
-            'constructor_failure','parameter_uaf','nonvoid_fallthrough','default_uninitialized')
+            'constructor_failure','parameter_uaf','nonvoid_fallthrough','default_uninitialized','nested_broken_ownership','nested_double_cleanup')
         for index,name in enumerate(names):
             function=self.functions[name];emitter=Emit(self.ir,'c++23-dev',function['id'],self.contracts)
             original=emitter.render()
@@ -286,7 +336,8 @@ class LifetimeComponentTests(unittest.TestCase):
                 arguments=['false' if p['type']['kind']=='bool'else str(value) for p in function['parameters']]
                 outcomes=expected_cases(name)if name in POSITIVE else [{'choices':[0]*(len(emitter.inputs)-len(arguments))}]
                 for outcome in outcomes:
-                    params=arguments+[str(v) for v in outcome['choices']]
+                    failure_value=1 if value==0 else 2 if value==19 else 18446744073709551615
+                    params=arguments+[str(failure_value if v else 0) for v in outcome['choices']]
                     def call(cell):return f'case{index}('+', '.join(params+[str(cell)])+')'
                     for cell in (*range(emitter.address+2),18446744073709551615):
                         candidate=f'simplified{index}('+', '.join(params+[str(cell)])+')'
@@ -302,7 +353,8 @@ class LifetimeComponentTests(unittest.TestCase):
                             checks.append(f'assert_eq!({call(3)},{tag});')
                     else:
                         status={'double_cleanup':4,'missing_cleanup':1,'broken_ownership':5,'use_after_lifetime':4,
-                            'constructor_failure':1,'parameter_uaf':4,'nonvoid_fallthrough':4,'default_uninitialized':4}[name]
+                            'constructor_failure':1,'parameter_uaf':4,'nonvoid_fallthrough':4,'default_uninitialized':4,
+                            'nested_broken_ownership':5,'nested_double_cleanup':4}[name]
                         checks.append(f'assert_eq!({call(0)},{status});')
                     cases+=1
         source=self.artifacts/'independent-executable.rs';binary=self.artifacts/'independent-executable'
