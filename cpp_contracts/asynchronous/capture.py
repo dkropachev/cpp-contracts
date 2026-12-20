@@ -5,6 +5,7 @@ No cursor or translation-unit-owned object escapes the parse lifetime.
 """
 
 import base64
+import copy
 import hashlib
 
 from cpp_contracts.inventory import canonical_identity
@@ -39,7 +40,7 @@ def coroutine_body(clang, cursor):
     return None
 
 
-def snapshot(clang, tu, source, entry, cursor, body):
+def snapshot(clang, tu, source, entry, cursor, body, source_context=None):
     def node(value):
         kind = clang.kind(value)
         result = {"kind": kind, "source": source.extent(clang, value),
@@ -60,8 +61,9 @@ def snapshot(clang, tu, source, entry, cursor, body):
     buffer = clang.file_contents(tu.handle, filename)
     result = {"function": entry["id"], "source_fingerprint": entry["source_fingerprint"],
               "dependency_fingerprint": entry["dependency_fingerprint"],
-              "compilation_context": {"status": "active-context-not-exposed-by-shared-lowerer",
-                                      "merged_observing_contexts": sorted(entry["translation_units"])},
+              "compilation_context": ({"status": "captured", **copy.deepcopy(source_context)} if source_context is not None
+                                      else {"status": "active-context-not-exposed-by-shared-lowerer",
+                                            "merged_observing_contexts": sorted(entry["translation_units"])}),
               "source_buffer": {"path": source.path(filename),
                                 "sha256": hashlib.sha256(buffer).hexdigest(),
                                 "bytes_base64": base64.b64encode(buffer).decode("ascii")},

@@ -13,6 +13,7 @@ import unittest
 
 from cpp_contracts.asynchronous import extract_async, execute, inspect_entry, validate
 from cpp_contracts.inventory import inventory
+from cpp_contracts.inventory.extract import digest
 from cpp_contracts.ir import IRError, validate as scalar_validate
 from cpp_contracts.ir.schema import walk_nodes
 
@@ -154,8 +155,13 @@ class AsyncTests(unittest.TestCase):
         self.assertTrue(evidence)
         for item in evidence:
             self.assertEqual(item["status"], "unsupported")
-            self.assertEqual(item["compilation_context"]["status"], "active-context-not-exposed-by-shared-lowerer")
-            self.assertTrue(item["compilation_context"]["merged_observing_contexts"])
+            context = item["compilation_context"]
+            self.assertEqual(context["status"], "captured")
+            profile = next(profile for profile in self.analysis["ir"]["profiles"] if profile["id"] == context["profile_id"])
+            function = next(function for function in profile["functions"] if function["id"] == item["function"])
+            self.assertIn(context["context"], function["observing_contexts"])
+            self.assertEqual(context["translation_unit"], "src/coroutines.cc")
+            self.assertIn("-working-directory=" + str(self.root), context["arguments"])
             buffer = base64.b64decode(item["source_buffer"]["bytes_base64"])
             self.assertEqual(buffer, (self.root / "src/coroutines.cc").read_bytes())
             self.assertEqual(hashlib.sha256(buffer).hexdigest(), item["source_buffer"]["sha256"])
@@ -217,6 +223,13 @@ class AsyncTests(unittest.TestCase):
         changed = copy.deepcopy(self.analysis)
         changed["coroutine_evidence"][0]["source_buffer"]["bytes_base64"] = base64.b64encode(b"unrelated counterpart").decode()
         with self.assertRaises(IRError):
+            validate(changed)
+        changed = copy.deepcopy(self.analysis)
+        evidence = changed["coroutine_evidence"][0]
+        evidence["compilation_context"]["context"] = "another-translation-unit#another-command"
+        evidence["fingerprint"] = digest({key: value for key, value in evidence.items() if key != "fingerprint"})
+        changed["fingerprint"] = digest({key: value for key, value in changed.items() if key != "fingerprint"})
+        with self.assertRaisesRegex(IRError, "exact observing profile/context"):
             validate(changed)
 
 

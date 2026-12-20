@@ -33,7 +33,8 @@ def extension(captures=None):
             body = coroutine_body(self.clang, cursor)
             if body is not None:
                 if captures is not None:
-                    evidence = snapshot(self.clang, self.tu, self.source, self.entry, cursor, body)
+                    evidence = snapshot(self.clang, self.tu, self.source, self.entry, cursor, body,
+                                        getattr(self, "source_context", None))
                     captures[evidence["fingerprint"]] = evidence
                 self.fail(body, "actual coroutine AST requires checked suspension/resumption/frame cleanup semantics")
             return super().lower(cursor)
@@ -81,6 +82,8 @@ def validate(analysis):
         raise IRError("invalid coroutine source evidence")
     functions = {(function["id"], function["source_fingerprint"], function["dependency_fingerprint"])
                  for profile in analysis["ir"]["profiles"] for function in profile["functions"]}
+    contexts = {(profile["id"], function["id"], function["source_fingerprint"], function["dependency_fingerprint"]): function["observing_contexts"]
+                for profile in analysis["ir"]["profiles"] for function in profile["functions"]}
     for evidence in analysis["coroutine_evidence"]:
         if (not isinstance(evidence, dict) or evidence.get("status") != "unsupported"
                 or (evidence.get("function"), evidence.get("source_fingerprint"), evidence.get("dependency_fingerprint")) not in functions
@@ -90,6 +93,22 @@ def validate(analysis):
             buffer = base64.b64decode(evidence["source_buffer"]["bytes_base64"], validate=True)
             if hashlib.sha256(buffer).hexdigest() != evidence["source_buffer"]["sha256"]:
                 raise IRError("coroutine source buffer changed")
+            context = evidence["compilation_context"]
+            if context["status"] == "captured":
+                if (set(context) != {"status", "profile_id", "context", "translation_unit", "working_directory", "arguments", "dependencies"}
+                        or any(not isinstance(context[key], str) or not context[key] for key in ("profile_id", "context", "translation_unit", "working_directory"))
+                        or not isinstance(context["arguments"], list) or any(not isinstance(arg, str) for arg in context["arguments"])
+                        or not isinstance(context["dependencies"], list)):
+                    raise IRError("invalid active compilation context")
+                key = (context["profile_id"], evidence["function"], evidence["source_fingerprint"], evidence["dependency_fingerprint"])
+                if context["context"] not in contexts.get(key, ()):
+                    raise IRError("coroutine AST is not associated with its exact observing profile/context")
+                if {"path": evidence["source_buffer"]["path"], "sha256": evidence["source_buffer"]["sha256"]} not in context["dependencies"]:
+                    raise IRError("coroutine source bytes differ from the active parsed dependency snapshot")
+            elif context["status"] != "active-context-not-exposed-by-shared-lowerer":
+                raise IRError("unknown coroutine context evidence state")
+        except IRError:
+            raise
         except (KeyError, TypeError, ValueError) as error:
             raise IRError("invalid coroutine parsed source buffer") from error
     return analysis

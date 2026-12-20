@@ -30,10 +30,13 @@ expanded coroutine AST, including compiler-synthesized calls, while the owning
 translation unit is alive. It does not generate a hand-written suspension model.
 Those functions remain explicitly unsupported until frame storage, suspension,
 resumption, cancellation and cleanup have checked semantics and correspondence.
-The current shared Lowerer does not expose its active profile/compilation
-context. Capture therefore labels that context unavailable and lists the
-inventory's merged observing contexts separately; it does not guess an active
-context. Exact active context and argument capture awaits the shared owner API.
+The shared Lowerer supplies its exact active profile, inventory compilation
+context, translation unit, working directory, parse arguments and parsed
+dependency hashes. Capture copies those values and joins them to that profile's
+canonical function observation. The exact source-buffer hash must appear in the
+active dependency snapshot. Older shared extractors that do not supply this API
+are explicitly labelled context unavailable; merged observations are never
+guessed to be the active context.
 
 Distinct Promise and Future fixture records also share borrowed local scalar
 storage through explicit pointer fields. Their constructors, destructors,

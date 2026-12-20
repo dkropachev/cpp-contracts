@@ -245,7 +245,7 @@ unsigned cancel_then_complete() {
 unsigned never_dispatched() {
     State state(0u);
     future_then(state);
-    send(state, 1u, true);
+    send(state, 0u, true);
     // Safety here cannot entail that a scheduler will ever receive this slot.
     return state.outcome;
 }
