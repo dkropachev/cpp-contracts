@@ -5,6 +5,7 @@ not yet admit a complete CoroutineBodyStmt: the source-linked frame factory,
 continuations and destruction table must be installed before that admission.
 """
 import hashlib
+import copy
 from pathlib import Path
 
 from cpp_contracts.inventory.extract import digest
@@ -14,6 +15,7 @@ from cpp_contracts.lifetime.algebra import Reify, Unsupported, code, lit, seq
 from cpp_contracts.lifetime.lower import LifetimeLowerer
 
 from .frame_runtime import FrameRuntime
+from .exceptions import HandledBody, HandledException, needs_context
 from .intrinsics import CompilerBuiltins, OPERATIONS, implementation_identity as builtin_identity
 
 SEMANTICS = 'cpp-contracts.coroutine-frame-cpp23.v1'
@@ -96,7 +98,14 @@ def validate_pointer_view(node, *, function, role):
         raise IRError('promise pointer erasure must preserve the original record object address')
 
 
+def validate_rethrow(node, *, function, role):
+    if (role != 'expression' or node['type'] != {'kind':'void'}
+            or node['requires'] != ['dynamic-current-exception-or-terminate']):
+        raise IRError('bare throw needs its dynamic handled-exception interpretation')
+
+
 NODE_RULES = (PRIMITIVE_RULE,
+    schema.NodeRule('coro-rethrow',frozenset({'requires'}),{},frozenset({'expression'}),validate_rethrow),
     schema.NodeRule('coro-type-alignment',frozenset({'alignment'}),{},frozenset({'expression'}),validate_alignment),
     schema.NodeRule('record-storage-address',frozenset({'receiver','cast'}),{'receiver':'expression'},frozenset({'expression'}),validate_pointer_view),
     schema.NodeRule('promise-pointer-view',frozenset({'operand','cast'}),{'operand':'expression'},frozenset({'expression'}),validate_pointer_view))
@@ -134,9 +143,12 @@ def implementation_identity():
 
 
 class FrameLowerer(LifetimeLowerer):
-    def lower(self,cursor):
+    def begin_function(self,cursor):
         self.function_cursor=cursor
         self.primitive_pointer_depth=0
+
+    def lower(self,cursor):
+        self.begin_function(cursor)
         return super().lower(cursor)
 
     def compiler(self):
@@ -146,14 +158,48 @@ class FrameLowerer(LifetimeLowerer):
         return self._compiler_builtins
 
     @staticmethod
+    def cursor_key(cursor):
+        # Only used during this live TU. Never serialized or replayed as an ID.
+        return (cursor.kind, cursor.xdata, *cursor.data)
+
+    def record_value(self, cursor):
+        receiver = getattr(self, '_frame_receiver_aliases', {}).get(self.cursor_key(cursor))
+        if receiver is not None:
+            return self.occurrence_copy(receiver)
+        return super().record_value(cursor)
+
+    def record_initializer(self, cursor, receiver, *, parameter=False):
+        original = cursor
+        c = self.clang
+        while c.kind(cursor) in {'UnexposedExpr', 'ParenExpr', 'CXXFunctionalCastExpr'}:
+            children = [child for child in c.children(cursor)
+                        if c.kind(child) not in {'TypeRef', 'NamespaceRef'}]
+            if len(children) != 1:break
+            cursor = children[0]
+        fact = getattr(self, '_frame_prvalue_facts', {}).get(self.cursor_key(cursor))
+        if fact is None:
+            return super().record_initializer(original, receiver, parameter=parameter)
+        if (c.kind(cursor) != 'CallExpr' or c.kind(c.getCursorReferenced(cursor)) == 'CXXConstructor'
+                or self.type(c.getCursorType(cursor), cursor) != receiver['type']):
+            self.fail(cursor, 'hidden coroutine prvalue needs its actual same-record ordinary call')
+        # The source-role mapper joins this exact native occurrence and live
+        # canonical callee. Shared call/storage rules still handle execution.
+        return self.node(cursor, 'record-initializer', receiver=receiver,
+            invocation=self.ordinary_call(cursor), mode='prvalue-call', prvalue={
+                **fact, 'elision': 'parameter-object' if parameter else 'mandatory-same-record-prvalue'})
+
+    @staticmethod
     def effectful(expression):
         from cpp_contracts.ir.schema import walk_nodes
         return (LifetimeLowerer.effectful(expression)
-                or any(node['op']=='coro-primitive' for node in walk_nodes(expression)))
+                or any(node['op'] in {'coro-primitive','coro-rethrow'} for node in walk_nodes(expression)))
 
     def expression(self, cursor, place=False):
         c=self.clang
         kind=c.kind(cursor)
+        if kind=='CXXThrowExpr' and not c.children(cursor):
+            if place:self.fail(cursor,'bare throw is not an lvalue')
+            return self.node(cursor,'coro-rethrow',requires=['dynamic-current-exception-or-terminate'])
         if kind=='UnaryExpr' and c.token_spellings(cursor)[:1] in [['alignof'],['__alignof'],['__alignof__']]:
             if place:self.fail(cursor,'type alignment is not an lvalue')
             fact=self.compiler().alignment(cursor,owner=self.function_cursor)
@@ -210,9 +256,35 @@ class FrameReify(Reify):
     def __init__(self,*arguments,**options):
         self.frame_runtime=FrameRuntime()
         self.active_frame=None
+        self.handled_exception=None
+        self._exception_scan_complete=False
         super().__init__(*arguments,**options)
 
+    def function(self,identity,arguments,node,**options):
+        initialize=False
+        if not self.call_stack and not self._exception_scan_complete:
+            self._exception_scan_complete=True
+            if needs_context(self.functions,identity):
+                self.handled_exception=HandledException(self,self.functions[identity]['body'])
+                initialize=True
+        body=super().function(identity,arguments,node,**options)
+        return seq(self.handled_exception.initialize(),body) if initialize else body
+
+    def statement(self,node):
+        if isinstance(node,HandledBody):
+            return self.handled_exception.handler(node.body)
+        if self.handled_exception is not None and isinstance(node,dict) and node['op']=='try':
+            # Delegate matching, catch-variable storage and cleanup to the same
+            # shared compiler. Only its actual handler body gains dynamic context.
+            node=copy.deepcopy(node)
+            for clause in node['handlers']:clause['body']=HandledBody(clause['body'])
+        return super().statement(node)
+
     def expression(self,node):
+        if node['op']=='coro-rethrow':
+            if self.handled_exception is None:
+                raise Unsupported('bare throw lacks its installed dynamic exception context')
+            return self.handled_exception.rethrow(),lit(0)
         if (node['op']=='convert' and node['value']['op']=='coro-type-alignment'
                 and node['type'].get('kind')=='integer' and node['type'].get('signed') is True):
             value=node['value']['alignment']['value']

@@ -125,3 +125,30 @@ same saved continuation. A normal void or true result does not inspect frame
 storage after the callback, which may already have resumed or destroyed it. Four
 universal equations check these routes; a disabled PC guard is rejected by the
 actual checker. Complete source lowering must use the continuation-bound rules.
+
+`await_source.lower_boundary_await` now binds the actual initial and final await
+roles to common typed initialization and protocol calls. It maps all three
+receiver uses to one materialized awaiter, retains the selected handle conversion
+calls and current-frame primitive, and checks their exact source ranges and
+native result types. Source tests reject a substituted materialization even when
+its surrounding artifact hashes are recomputed. These partial source operations
+still carry `unproved` and do not admit a complete coroutine entry.
+
+The installed `coro-rethrow` operation uses a dynamic handled-exception context.
+Each actual handler saves the previous context and restores it on exit. Payload
+and type remain separate from function result cells, which ordinary calls can
+overwrite. An active bare throw reuses that context without a new storage choice;
+without one it terminates. Source components invoke the unchanged original
+promise's `unhandled_exception` body, with ordinary promise construction and
+destruction. They check intervening calls, restoration after a nested handler and
+no-active-exception termination for all unsigned inputs and every environmental
+class. Wrong-payload and false-success outcomes are refused by the real checker;
+six valid native calls supplement the checks. Global and MIR results stay
+unproved.
+
+Complete frame exception routing must distinguish exceptions before the initial
+await-resume call from later exceptions. The C++23 replacement-body rule sets its
+initial-resume marker immediately before that call; see
+[N4950, dcl.fct.def.coroutine](https://www.open-std.org/jtc1/sc22/wg21/docs/papers/2023/n4950.pdf).
+That complete routing, persistent frame/PC interpretation and independent
+source/state/MIR correspondence remain pending.

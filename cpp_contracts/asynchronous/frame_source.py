@@ -157,6 +157,7 @@ def lower_factory_initialization(lowerer, cursor, native, endpoints):
     import copy
     from .capture import coroutine_body
 
+    if hasattr(lowerer, 'begin_function'):lowerer.begin_function(cursor)
     prefix = lower_frame_prefix(lowerer, cursor, native, endpoints)
     c, source = lowerer.clang, lowerer.source
     identifier = prefix['function']
