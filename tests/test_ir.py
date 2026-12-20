@@ -101,6 +101,8 @@ class IRTests(unittest.TestCase):
             "quotient": [[-7, 3], [7, -3], [-7, -3]], "remainder": [[-7, 3], [7, -3]],
             "shift": [[1, 3], [-1, 1], [1, 31]], "arithmetic_right": [[-7, 1], [7, 1]],
             "logical": [[0, 0], [1, 2]], "conditional": [[0, 7], [1, 7]],
+            "discarded_comma": [[]], "discarded_statement": [[]], "discarded_conditional": [[0], [1]],
+            "discarded_nested": [[]], "discarded_effects": [[]], "discarded_deref": [[]],
             "internal_call": [[9]], "recursive": [[7]], "throw_negative": [[-4], [4]],
             "catch_negative": [[-5], [5]], "catch_all": [[-5], [5]],
             "heap_roundtrip": [[0], [9], [-2]], "heap_zero": [[]], "heap_throw_initializer": [[3], [-3]],
@@ -120,6 +122,19 @@ class IRTests(unittest.TestCase):
                         native = run(str(self.native[profile["id"]]), name, *(str(value) if value is not None else "0" for value in padded)).stdout
                         self.assertEqual(native, expected)
                         self.assertEqual(trace["proof_status"], "unproved")
+
+    def test_discarded_lvalues_preserve_effects_without_reading_values(self):
+        for profile in self.report["profiles"]:
+            for name, arguments, expected in (("discarded_comma", [], 7), ("discarded_statement", [], 9),
+                                              ("discarded_conditional", [0], 11), ("discarded_conditional", [1], 11),
+                                              ("discarded_nested", [], 13), ("discarded_effects", [], 4),
+                                              ("discarded_deref", [], 17)):
+                with self.subTest(profile=profile["id"], function=name, arguments=arguments):
+                    trace = self.trace(name, arguments, profile=profile)
+                    self.assertEqual(trace["outcome"], {"kind": "normal", "value": expected})
+                    self.assertFalse(any(not obj["initialized"] and event["event"] == "load"
+                                         and event.get("object") == identity
+                                         for identity, obj in trace["heap"].items() for event in trace["trace"]))
 
     def test_macro_declarations_have_distinct_objects_and_cleanup(self):
         for profile in self.report["profiles"]:
@@ -480,6 +495,75 @@ int lambdas(int x) {
             with self.assertRaisesRegex(IRError, "extension descriptor"):
                 extract(root, selected_profiles=["c++23-dev"], extension=object())
 
+    def test_extension_source_context_identifies_actual_tu_and_profile(self):
+        observations = []
+
+        class ContextLowerer(Lowerer):
+            def lower(self, cursor):
+                observations.append({"id": self.entry["id"], "name": self.entry["qualified_name"],
+                                     "merged_contexts": list(self.entry["translation_units"]),
+                                     "active": copy.deepcopy(self.source_context)})
+                if self.entry["qualified_name"] == "shared":
+                    # Adapter-owned retained data cannot corrupt later parses or
+                    # another function's evidence in the same translation unit.
+                    self.source_context["arguments"].clear()
+                    self.source_context["dependencies"].clear()
+                return super().lower(cursor)
+
+        class Extension:
+            Lowerer = ContextLowerer
+            semantics = "cpp-contracts.test-active-context.v1"
+            schema_version = SCHEMA_VERSION
+
+            @staticmethod
+            def implementation_identity():
+                return {"fingerprint": "test-active-context-lowerer"}
+
+            @staticmethod
+            def validate(report):
+                return validate(report, semantics=Extension.semantics)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepare(root)
+            (root / "src/cases.cc").unlink()
+            (root / "src/shared.hh").write_text("inline int shared(int value) { return value + 1; }\n")
+            commands = []
+            for name, define in (("first", 1), ("second", 2)):
+                (root / ("src/" + name + ".cc")).write_text('#include "shared.hh"\nint ' + name + '() { return shared(OBSERVER); }\n')
+                commands.append({"directory": str(root), "file": "src/" + name + ".cc",
+                                 "arguments": ["clang++", "-DOBSERVER=" + str(define), "-c", "src/" + name + ".cc"]})
+            (root / "compile_commands.json").write_text(json.dumps(commands))
+            expected = inventory(root, root / "compile_commands.json", ENVIRONMENT / "profiles.json",
+                                 ENVIRONMENT / "toolchain.lock.json", include_prefixes=["src"])
+            report = extract(root, extension=Extension)
+            self.assertTrue(all(profile["status"] == "extracted" for profile in report["profiles"]), report)
+            expected_by_context = {(profile["id"], tu["context"]): tu for profile in expected["profiles"]
+                                   for tu in profile["translation_units"] if tu["status"] == "parsed"}
+            self.assertEqual(len(observations), 24)
+            shared = [item for item in observations if item["name"] == "shared"]
+            self.assertEqual(len(shared), 12)
+            self.assertEqual(len({item["id"] for item in shared}), 1)
+            self.assertEqual({(item["active"]["profile_id"], item["active"]["context"]) for item in observations}, set(expected_by_context))
+            for item in observations:
+                active = item["active"]
+                evidence = expected_by_context[(active["profile_id"], active["context"])]
+                self.assertEqual(active["translation_unit"], evidence["file"])
+                self.assertEqual(active["arguments"], evidence["arguments"])
+                self.assertEqual(active["dependencies"], evidence["dependencies"])
+                self.assertIn("-working-directory=" + active["working_directory"], active["arguments"])
+                define = "-DOBSERVER=1" if active["translation_unit"] == "src/first.cc" else "-DOBSERVER=2"
+                self.assertIn(define, active["arguments"])
+                self.assertEqual(len(item["merged_contexts"]), 2 if item["name"] == "shared" else 1)
+                self.assertIn(active["context"], item["merged_contexts"])
+                self.assertEqual(json.loads(json.dumps(active)), active)
+                profile = next(profile for profile in report["profiles"] if profile["id"] == active["profile_id"])
+                function = next(function for function in profile["functions"] if function["id"] == item["id"])
+                self.assertEqual(function["extraction_status"], "extracted")
+                self.assertEqual(set(function["observing_contexts"]), set(item["merged_contexts"]))
+                expected_profile = next(candidate for candidate in expected["profiles"] if candidate["id"] == profile["id"])
+                self.assertEqual(profile["input_fingerprint"], expected_profile["input_fingerprint"])
+
     def test_replacement_allocators_are_not_internal_axioms(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -537,6 +621,38 @@ int lambdas(int x) {
             self.trace("wrap", [-1])
         with self.assertRaises(IRError):
             self.trace("plus_one", [], step_limit=0)
+
+    def test_execution_bounds_require_positive_integer_indices(self):
+        for bound in (float("inf"), float("nan"), 1.5, True, "10", None, 0, -1):
+            with self.subTest(step_limit=bound), self.assertRaisesRegex(IRError, "execution bound"):
+                self.trace("plus_one", [1], step_limit=bound)
+        for index in (float("inf"), float("nan"), 1.5, True, "1", 0, -1):
+            with self.subTest(allocation_failure_at=index), self.assertRaisesRegex(IRError, "execution bound"):
+                self.trace("heap_zero", allocation_failure_at=index)
+        self.assertEqual(self.trace("heap_zero", allocation_failure_at=1)["outcome"]["kind"], "exception")
+
+    def test_contradictory_serialized_extraction_states_cannot_execute(self):
+        for status in ("unsupported", "incomplete"):
+            for result in (None, {"kind": "void"}):
+                malformed = copy.deepcopy(self.report)
+                function = next(function for function in malformed["profiles"][0]["functions"]
+                                if function["qualified_name"] == "specimen::plus_one")
+                function.update(extraction_status=status, closure_status="extracted", body=None, result_type=result)
+                with self.subTest(status=status, result=result):
+                    with self.assertRaisesRegex(IRError, "requires an extracted function body"):
+                        validate(malformed)
+                    with self.assertRaises(IRError):
+                        execute(malformed, "c++23-dev", function["id"], [1])
+                function["closure_status"] = status
+                self.assertEqual(execute(malformed, "c++23-dev", function["id"], [1])["outcome"]["kind"], "incomplete")
+
+        malformed = copy.deepcopy(self.report)
+        function = next(function for function in malformed["profiles"][0]["functions"]
+                        if function["qualified_name"] == "specimen::discarded_statement")
+        discard = next(node for node in walk_nodes(function["body"]) if node["op"] == "discard")
+        discard["place"] = None
+        with self.assertRaisesRegex(IRError, "exactly one"):
+            validate(malformed)
 
     def test_cli_writes_inspectable_ir_and_never_reuses_stale_success(self):
         with tempfile.TemporaryDirectory() as temporary:
