@@ -16,11 +16,35 @@ template<class T> requires (sizeof(T) > 1) int constrained(T value) { return 1; 
 template<class T> requires (sizeof(T) == 1) int constrained(T value) { return 2; }
 template<class T> int member_constraint(T left) requires requires { left.left; } { return 1; }
 template<class T> int member_constraint(T right) requires requires { right.right; } { return 2; }
+template<class T> concept Small = sizeof(T) == 1;
+template<class T> concept Large = sizeof(T) > 1;
+template<Small T> int concept_pick(T) { return 1; }
+template<Large T> int concept_pick(T) { return 2; }
+template<class T, int N> concept Sized = sizeof(T) == N;
+template<Sized<1> T> int sized_pick(T) { return 1; }
+template<Sized<2> T> int sized_pick(T) { return 2; }
+inline int abbreviated_pick(Small auto value) { return 1; }
+inline int abbreviated_pick(Large auto value) { return 2; }
+#define SMALL_REQUIREMENT(T) requires (sizeof(T) == 1)
+#define LARGE_REQUIREMENT(T) requires (sizeof(T) > 1)
+template<class T> int macro_pick(T) SMALL_REQUIREMENT(T) { return 1; }
+template<class T> int macro_pick(T) LARGE_REQUIREMENT(T) { return 2; }
+void prohibited(int) = delete;
+#define DELETED_FUNCTION = delete
+void macro_prohibited(int) DELETED_FUNCTION;
 
 template<class T> struct Stable {
     int n;
     Stable() requires (sizeof(T) > 0) : n(1) {}
 };
+template<class T> auto make_closure(T value) {
+    return [value]<class... U>(U&&...) { return value; };
+}
+inline int use_closures() {
+    auto one = make_closure(1);
+    auto two = make_closure(2L);
+    return one(1) + two(2);
+}
 
 template<class T> struct Box {
     T get() const & noexcept { return T{}; }
