@@ -34,6 +34,10 @@ Before experiments, synchronize upstream into the fork, preserve fork-only work,
 
 Each child issue defines its objective, deliverables, dependencies, acceptance criteria and repository destinations.
 
+The [executable assurance route assessment](docs/executable/route.md) selects a
+restricted generated-program pilot, compares alternatives, and defines the
+preservation evidence still required before any executable guarantee.
+
 Seastar work starts from the [recorded baseline](docs/baselines/seastar.md), established by [fork synchronization and baseline recording (#3)](https://github.com/dkropachev/cpp-contracts/issues/3). The [full issue backlog](https://github.com/dkropachev/cpp-contracts/issues) tracks subsequent work.
 
 ## Verification principles
