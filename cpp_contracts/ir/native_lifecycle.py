@@ -20,14 +20,17 @@ from .schema import IRError
 
 @dataclass(frozen=True)
 class NativeLifecycleDefinition:
-    """A serializable native descriptor plus a live, genuine owner CType.
+    """Stable descriptor, sealed raw observation and genuine live owner CType.
 
     owner_type is valid only within the original TU lifetime. It supplies field
     and type facts, not a destructor cursor or an alternative implementation.
+    capture_receipt retains the complete shared native capture separately from
+    semantic IR, including its ephemeral raw addresses and observation hashes.
     """
 
     descriptor: dict
     owner_type: Type
+    capture_receipt: dict
 
 
 _FieldVisitor = C.CFUNCTYPE(C.c_uint, Cursor, C.c_void_p)
@@ -105,11 +108,11 @@ def validate_lifecycle_descriptor(value):
     fields = {"schema_version", "kind", "id", "source_id", "source_usr", "owner", "native_kind",
               "mangling", "native_name", "noexcept", "type", "source", "pattern", "is_native_definition",
               "capi_cursor_available", "body_origin", "body", "body_source", "fields", "callees",
-              "unsupported_kinds", "unresolved_references", "source_context", "capture_fingerprint",
-              "capture_input_fingerprint", "capture_raw_sha256", "producer", "proof_status", "fingerprint",
+              "unsupported_kinds", "unresolved_references", "source_context",
+              "capture_input_fingerprint", "producer", "proof_status", "fingerprint",
               "definition_buffer"}
     if (not isinstance(value, dict) or set(value) != fields or value.get("kind") != "native-lifecycle-definition"
-            or type(value.get("schema_version")) is not int or value.get("schema_version") != 1
+            or type(value.get("schema_version")) is not int or value.get("schema_version") != 2
             or value.get("is_native_definition") is not True
             or value.get("capi_cursor_available") is not False
             or value.get("body_origin") != "original-TU-compiler-instantiation"
@@ -117,9 +120,13 @@ def validate_lifecycle_descriptor(value):
         raise IRError("invalid native lifecycle definition evidence")
     if (not all(isinstance(value[key], dict) for key in ("owner", "pattern", "type", "source_context", "producer", "definition_buffer"))
             or not all(isinstance(value[key], str) and value[key] for key in (
-                "source_id", "source_usr", "mangling", "native_name", "capture_fingerprint",
-                "capture_input_fingerprint", "capture_raw_sha256"))
+                "source_id", "source_usr", "mangling", "native_name", "capture_input_fingerprint"))
             or not isinstance(value["fields"], list) or not isinstance(value["callees"], list)
+            or not re.fullmatch(r"[0-9a-f]{64}", value["capture_input_fingerprint"])
+            or not isinstance(value["producer"].get("fingerprint"), str)
+            or value["producer"]["fingerprint"] != digest({key: item for key, item in value["producer"].items()
+                                                          if key != "fingerprint"})
+            or not isinstance(value["producer"].get("core"), dict)
             or value.get("proof_status") != "unproved"):
         raise IRError("invalid native lifecycle descriptor metadata")
     if (not re.fullmatch(r"clang:[0-9a-f]{64}", value["source_id"])
@@ -145,11 +152,41 @@ def validate_lifecycle_descriptor(value):
     return value
 
 
-def _stable(value):
-    # A new driver process uses different ephemeral dump addresses. Their hashes
-    # remain evidence for each observation, not semantic identity for replay.
-    return {key: item for key, item in value.items() if key not in {
-        "capture_fingerprint", "capture_raw_sha256", "fingerprint"}}
+def validate_lifecycle_capture_receipt(value, *, descriptor):
+    """Validate a separate raw observation seal against its stable descriptor.
+
+    This detects corruption and cross-context attachment, not authenticity. The
+    producer establishes correspondence with the guarded original capture.
+    """
+    validate_lifecycle_descriptor(descriptor)
+    fields = {"schema_version", "kind", "definitions", "capture", "producer_fingerprint", "fingerprint"}
+    if (not isinstance(value, dict) or set(value) != fields
+            or type(value.get("schema_version")) is not int or value["schema_version"] != 1
+            or value.get("kind") != "native-lifecycle-capture-receipt"
+            or value.get("fingerprint") != digest({key: item for key, item in value.items() if key != "fingerprint"})
+            or not isinstance(value.get("definitions"), list) or not value["definitions"]
+            or not isinstance(value.get("capture"), dict)):
+        raise IRError("invalid native lifecycle capture receipt or descriptor binding")
+    bindings, capture = value["definitions"], value["capture"]
+    if (any(not isinstance(item, dict) or set(item) != {"id", "fingerprint"}
+            or not isinstance(item.get("id"), str) or not re.fullmatch(r"native-lifecycle:[0-9a-f]{64}", item["id"])
+            or not isinstance(item.get("fingerprint"), str) or not re.fullmatch(r"[0-9a-f]{64}", item["fingerprint"])
+            for item in bindings)
+            or len({item["id"] for item in bindings}) != len(bindings)
+            or bindings != sorted(bindings, key=lambda item: item["id"])
+            or {"id": descriptor["id"], "fingerprint": descriptor["fingerprint"]} not in bindings
+            or capture.get("kind") != "native-ast-capture" or capture.get("schema_version") != 1
+            or capture.get("proof_status") != "unproved"
+            or capture.get("fingerprint") != digest({key: item for key, item in capture.items() if key != "fingerprint"})
+            or capture.get("input_fingerprint") != descriptor["capture_input_fingerprint"]
+            or capture.get("source_context") != descriptor["source_context"]
+            or capture.get("implementation") != descriptor["producer"]["core"]
+            or not isinstance(capture.get("raw_sha256"), str) or not re.fullmatch(r"[0-9a-f]{64}", capture["raw_sha256"])
+            or not isinstance(capture.get("ast"), dict) or capture["ast"].get("kind") != "TranslationUnitDecl"
+            or not isinstance(capture.get("vfs"), dict) or capture["vfs"].get("fallthrough") is not False
+            or value["producer_fingerprint"] != descriptor["producer"]["fingerprint"]):
+        raise IRError("invalid native lifecycle capture receipt or descriptor binding")
+    return value
 
 
 def _span(node, locations):
@@ -340,7 +377,7 @@ def capture_lifecycle_definitions(clang, tu, source, source_context, *, owners, 
         body, unknown, unresolved, callees = _body(bodies[0], locations, references, field_joins)
         identity = {"source_id": primary["id"], "source_usr": primary["usr"], "record_usr": record_identity["usr"],
                     "kind": destructor["kind"], "mangling": destructor["mangledName"], "type": destructor.get("type")}
-        descriptor = {"schema_version": 1, "kind": "native-lifecycle-definition",
+        descriptor = {"schema_version": 2, "kind": "native-lifecycle-definition",
                       "id": "native-lifecycle:" + digest(identity), "source_id": primary["id"], "source_usr": primary["usr"],
                       "owner": {**record_identity, "selected_method_id": owner,
                                 "selected_method_usr": selected_record["selected_usr"]},
@@ -353,27 +390,33 @@ def capture_lifecycle_definitions(clang, tu, source, source_context, *, owners, 
                       "definition_buffer": {"path": primary["source"]["begin"]["file"], "sha256": hashlib.sha256(
                           clang.file_contents(tu.handle, source.absolute(primary["source"]["begin"]["file"]))).hexdigest()},
                       "unsupported_kinds": unknown, "unresolved_references": unresolved,
-                      "source_context": copy.deepcopy(source_context), "capture_fingerprint": capture["fingerprint"],
-                      "capture_input_fingerprint": capture["input_fingerprint"], "capture_raw_sha256": capture["raw_sha256"],
+                      "source_context": copy.deepcopy(source_context),
+                      "capture_input_fingerprint": capture["input_fingerprint"],
                       "producer": producer, "proof_status": "unproved"}
         descriptor["fingerprint"] = digest(descriptor)
         validate_lifecycle_descriptor(descriptor)
         identifier = descriptor["id"]
-        if identifier in definitions and definitions[identifier].descriptor != descriptor:
+        if identifier in definitions and definitions[identifier][0] != descriptor:
             raise IRError("native lifecycle selected owners conflict for one definition")
-        definitions[identifier] = NativeLifecycleDefinition(descriptor, owner_type)
+        definitions[identifier] = descriptor, owner_type
     native._context(clang, tu, source, source_context)
     native._snapshot(clang, tu, source, source_context["dependencies"], 64 * 1024 * 1024)
     if any(source.absolute(path).read_bytes() != data for path, data in getattr(tu, "native_role_availability", {}).items()):
         raise IRError("native lifecycle driver-only dependency changed")
     if lifecycle_producer_identity() != producer:
         raise IRError("native lifecycle producer changed during capture")
-    descriptors = [definitions[key].descriptor for key in sorted(definitions)]
+    descriptors = [definitions[key][0] for key in sorted(definitions)]
     if expected is not None:
         if not isinstance(expected, list):
             raise IRError("native lifecycle historical evidence must be a descriptor list")
         for item in expected:
             validate_lifecycle_descriptor(item)
-        if [_stable(item) for item in descriptors] != [_stable(item) for item in expected]:
+        if descriptors != expected:
             raise IRError("native lifecycle historical definition evidence differs")
-    return [definitions[key] for key in sorted(definitions)]
+    receipt = {"schema_version": 1, "kind": "native-lifecycle-capture-receipt",
+               "definitions": [{"id": item["id"], "fingerprint": item["fingerprint"]} for item in descriptors],
+               "capture": copy.deepcopy(capture), "producer_fingerprint": producer["fingerprint"]}
+    receipt["fingerprint"] = digest(receipt)
+    for descriptor in descriptors:
+        validate_lifecycle_capture_receipt(receipt, descriptor=descriptor)
+    return [NativeLifecycleDefinition(*definitions[key], receipt) for key in sorted(definitions)]

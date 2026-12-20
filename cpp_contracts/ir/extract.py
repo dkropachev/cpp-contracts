@@ -513,7 +513,8 @@ def _lower_native_definition(lowerer_class, clang, tu, source, compilation_conte
 
 def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, selected_profiles=None,
                include_prefixes=(".",), exclude_prefixes=(), parse_excluded_translation_units=False,
-               library=None, extension=None, selected_definitions=(), native_lifecycle_owners=()):
+               library=None, extension=None, selected_definitions=(), native_lifecycle_owners=(),
+               native_lifecycle_receipts=None):
     """Inventory then extract actual AST bodies under the exact same build inputs.
 
     Failed profiles publish no bodies. Failed functions publish no partial body.
@@ -525,6 +526,9 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
         _selected_implementation(implementation, selected_definitions), native_lifecycle_owners)
     if not set(native_lifecycle_owners) <= set(selected_definitions):
         raise IRError("native lifecycle owners must be explicitly selected definitions")
+    if ((native_lifecycle_owners or native_lifecycle_receipts is not None)
+            and (type(native_lifecycle_receipts) is not list or native_lifecycle_receipts)):
+        raise IRError("native lifecycle extraction requires an empty receipt list outside semantic IR")
     source_root = Path(source_root).resolve()
     inputs = inventory(source_root, compilation_database, profiles, toolchain_lock,
                        selected_profiles=selected_profiles, include_prefixes=include_prefixes,
@@ -651,6 +655,10 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                         definitions = capture_lifecycle_definitions(clang, tu, source, compilation_context,
                                                                    owners=native_lifecycle_owners)
                         lifecycle_descriptors = tuple(item.descriptor for item in definitions)
+                        if definitions:
+                            # One inspectable full capture per observing context,
+                            # with every stable definition binding in its seal.
+                            native_lifecycle_receipts.append(copy.deepcopy(definitions[0].capture_receipt))
                         for definition in definitions:
                             descriptor = definition.descriptor
                             native_function = _lower_native_definition(lowerer_class, clang, tu, source,

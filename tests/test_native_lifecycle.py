@@ -4,7 +4,8 @@ import copy
 import unittest
 
 from cpp_contracts.inventory.extract import digest
-from cpp_contracts.ir import capture_lifecycle_definitions, IRError, validate
+from cpp_contracts.ir import (capture_lifecycle_definitions, IRError, validate,
+                              validate_lifecycle_capture_receipt)
 from cpp_contracts.ir.extract import Lowerer, Unsupported
 from test_ir import extract
 import test_selected_definitions as selected
@@ -33,8 +34,10 @@ class NativeLifecycleTests(unittest.TestCase):
     def run_fixture(self, header=HEADER, *, extension=None, enabled=True):
         root = self.fixture(SOURCE, header)
         owner = self.references(root)['Guard']
+        self.receipts = []
         report = extract(root, selected_profiles=['c++23-dev'], selected_definitions=(owner,),
-                         native_lifecycle_owners=(owner,) if enabled else (), extension=extension)
+                         native_lifecycle_owners=(owner,) if enabled else (), extension=extension,
+                         native_lifecycle_receipts=self.receipts if enabled else None)
         return root, owner, report
 
     def test_actual_body_has_concrete_owner_pattern_field_and_callback_joins(self):
@@ -60,6 +63,12 @@ class NativeLifecycleTests(unittest.TestCase):
         self.assertEqual(function['extraction_status'], 'unsupported')
         self.assertIsNone(function['body'])  # No core native-body or cleanup axiom.
         self.assertEqual(definition['proof_status'], 'unproved')
+        self.assertEqual(definition['schema_version'], 2)
+        self.assertNotIn('capture_fingerprint', definition)
+        self.assertNotIn('capture_raw_sha256', definition)
+        receipt, = self.receipts
+        self.assertEqual(receipt['capture']['ast']['kind'], 'TranslationUnitDecl')
+        validate_lifecycle_capture_receipt(receipt, descriptor=definition)
         self.assertNotIn('0x', str(definition['body']))
         self.assertTrue(all(p['status'] == 'unexamined' for p in report['profiles'][1:]))
         validate(report)
@@ -126,16 +135,21 @@ class NativeLifecycleTests(unittest.TestCase):
 
     def test_header_body_edit_changes_inputs_without_changing_native_endpoint(self):
         root, owner, before = self.run_fixture()
+        old_receipt, = self.receipts
         old = before['profiles'][0]['native_supporting_definitions'][0]
+        fresh_receipts = []
         repeated = extract(root, selected_profiles=['c++23-dev'], selected_definitions=(owner,),
-                           native_lifecycle_owners=(owner,))
+                           native_lifecycle_owners=(owner,), native_lifecycle_receipts=fresh_receipts)
         self.assertEqual(repeated['profiles'][0]['status'], 'extracted', repeated['profiles'][0].get('reason'))
+        self.assertEqual(before, repeated)  # Complete semantic IR, with no comparison filter.
+        self.assertNotEqual(old_receipt['capture']['raw_sha256'], fresh_receipts[0]['capture']['raw_sha256'])
+        self.assertNotEqual(old_receipt['fingerprint'], fresh_receipts[0]['fingerprint'])
         repeated_definition = repeated['profiles'][0]['native_supporting_definitions'][0]
         self.assertEqual(old['id'], repeated_definition['id'])
         self.assertEqual(old['native_lifecycle_definition']['body'], repeated_definition['native_lifecycle_definition']['body'])
         (root / 'support.hh').write_text(HEADER.replace('action();', 'action(); action();'))
         after = extract(root, selected_profiles=['c++23-dev'], selected_definitions=(owner,),
-                        native_lifecycle_owners=(owner,))
+                        native_lifecycle_owners=(owner,), native_lifecycle_receipts=[])
         self.assertEqual(after['profiles'][0]['status'], 'extracted', after['profiles'][0].get('reason'))
         new = after['profiles'][0]['native_supporting_definitions'][0]
         self.assertEqual(old['id'], new['id'])
@@ -144,6 +158,53 @@ class NativeLifecycleTests(unittest.TestCase):
         self.assertNotEqual(old['native_lifecycle_definition']['body'], new['native_lifecycle_definition']['body'])
         self.assertNotEqual(old['native_lifecycle_definition']['definition_buffer'],
                             new['native_lifecycle_definition']['definition_buffer'])
+
+    def test_raw_receipt_seal_and_semantic_bindings_reject_mutations(self):
+        _, _, report = self.run_fixture()
+        definition = report['profiles'][0]['native_supporting_definitions'][0]['native_lifecycle_definition']
+        receipt, = self.receipts
+        for field in ('ast', 'raw_sha256', 'source_context'):
+            bad = copy.deepcopy(receipt)
+            bad['capture'][field] = {} if field != 'raw_sha256' else '0' * 64
+            with self.assertRaisesRegex(IRError, 'capture receipt'):
+                validate_lifecycle_capture_receipt(bad, descriptor=definition)
+        for field in ('source_context', 'implementation', 'input_fingerprint'):
+            bad = copy.deepcopy(receipt)
+            bad['capture'][field] = {} if field != 'input_fingerprint' else '0' * 64
+            bad['capture']['fingerprint'] = digest({k: v for k, v in bad['capture'].items() if k != 'fingerprint'})
+            bad['fingerprint'] = digest({k: v for k, v in bad.items() if k != 'fingerprint'})
+            with self.assertRaisesRegex(IRError, 'descriptor binding'):
+                validate_lifecycle_capture_receipt(bad, descriptor=definition)
+        for field in ('id', 'fingerprint'):
+            bad = copy.deepcopy(receipt)
+            bad['definitions'][0][field] = ('native-lifecycle:' if field == 'id' else '') + '0' * 64
+            bad['fingerprint'] = digest({k: v for k, v in bad.items() if k != 'fingerprint'})
+            with self.assertRaisesRegex(IRError, 'descriptor binding'):
+                validate_lifecycle_capture_receipt(bad, descriptor=definition)
+
+    def test_header_only_and_actual_callee_edits_change_semantic_evidence(self):
+        source = SOURCE.replace('void operator()()', 'void alternate() noexcept { *count = *count + 2u; }\n    void operator()()')
+        root = self.fixture(source, HEADER)
+        owner = self.references(root)['Guard']
+        def fresh():
+            report = extract(root, selected_profiles=['c++23-dev'], selected_definitions=(owner,),
+                             native_lifecycle_owners=(owner,), native_lifecycle_receipts=[])
+            self.assertEqual(report['profiles'][0]['status'], 'extracted', report['profiles'][0].get('reason'))
+            return report, report['profiles'][0]['native_supporting_definitions'][0]['native_lifecycle_definition']
+        before, old = fresh()
+        (root / 'support.hh').write_text(HEADER + '\n// Header byte change outside the native body.\n')
+        commented, comment_definition = fresh()
+        self.assertEqual(old['body'], comment_definition['body'])
+        self.assertEqual(old['callees'], comment_definition['callees'])
+        self.assertNotEqual(old['fingerprint'], comment_definition['fingerprint'])
+        self.assertNotEqual(before, commented)
+        (root / 'support.hh').write_text(HEADER.replace('action();', 'action.alternate();'))
+        changed, new = fresh()
+        self.assertEqual(old['id'], new['id'])
+        self.assertNotEqual(old['callees'], new['callees'])
+        self.assertEqual([item['name'] for item in new['callees']], ['alternate'])
+        self.assertNotEqual(old['fingerprint'], new['fingerprint'])
+        self.assertNotEqual(before, changed)
 
     def test_installed_helper_and_public_record_identity_bytes_invalidate_producer(self):
         import json
@@ -183,8 +244,12 @@ class NativeLifecycleTests(unittest.TestCase):
                     capture_lifecycle_definitions(None, None, None, {}, owners=invalid)
         root = self.fixture('int entry() { return selected(); }\n', 'inline int selected() { return 1; }\n')
         owner = self.references(root)['selected']
+        for sink in (None, {}, [None]):
+            with self.assertRaisesRegex(IRError, 'empty receipt list'):
+                extract(root, selected_profiles=['c++23-dev'], selected_definitions=(owner,),
+                        native_lifecycle_owners=(owner,), native_lifecycle_receipts=sink)
         report = extract(root, selected_profiles=['c++23-dev'], selected_definitions=(owner,),
-                         native_lifecycle_owners=(owner,))
+                         native_lifecycle_owners=(owner,), native_lifecycle_receipts=[])
         self.assertEqual(report['profiles'][0]['status'], 'tool-error')
         self.assertIn('concrete constructor or method', report['profiles'][0]['reason'])
 
@@ -208,7 +273,7 @@ class NativeLifecycleTests(unittest.TestCase):
                             HEADER.replace('action();', 'action("0x123");'))
         owner = self.references(root)['Guard']
         report = extract(root, selected_profiles=['c++23-dev'], selected_definitions=(owner,),
-                         native_lifecycle_owners=(owner,))
+                         native_lifecycle_owners=(owner,), native_lifecycle_receipts=[])
         self.assertEqual(report['profiles'][0]['status'], 'extracted', report['profiles'][0].get('reason'))
         definition = report['profiles'][0]['native_supporting_definitions'][0]['native_lifecycle_definition']
         self.assertIn('StringLiteral', definition['unsupported_kinds'])

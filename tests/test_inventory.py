@@ -650,6 +650,74 @@ inline int call_g() { return g(2.0); }
             self.assertTrue(all(reference["id"] == primary["id"] for reference in call["references"]))
         self.assert_source_cursor_bindings()
 
+    def test_system_header_specializations_in_separate_namespace_blocks(self):
+        header = self.root / "include/system.hh"
+        header.write_text('''
+#pragma GCC system_header
+namespace library {
+template<class T> int first(T) { return 1; }
+template<> int first<int>(int);
+}
+namespace library {
+template<class T> int second(T) { return 2; }
+template<> int second<int>(int);
+}
+''')
+        file = self.root / "src/first.cc"
+        file.write_text('''#include "system.hh"
+int use() { return library::first(1) + library::first(1.0)
+                 + library::second(1) + library::second(1.0); }
+''')
+        self.commands = self.commands[:1]
+        self.write_commands()
+        profile = self.selected()
+        self.assertEqual(profile["status"], "inventoried", profile)
+        self.assertEqual(len(profile["functions"]), 1)
+        references = profile["functions"][0]["references"]
+        self.assertEqual(len({reference["id"] for reference in references}), 4)
+        clang = Clang()
+        source = SourceContext(self.root, (".",))
+        with clang.parse(file, ["-I" + str(self.root / "include"), "-std=c++23"]) as tu:
+            declarations = [child for namespace in clang.children(clang.getTranslationUnitCursor(tu.handle))
+                            if clang.kind(namespace) == "Namespace"
+                            for child in clang.children(namespace)
+                            if clang.kind(child) in {"FunctionTemplate", "FunctionDecl"}]
+            self.assertEqual(len(declarations), 4)
+            expected = {canonical_identity(clang, declaration, source)[0] for declaration in declarations}
+            self.assertEqual({reference["id"] for reference in references}, expected)
+            specialized = [declaration for declaration in declarations if clang.kind(declaration) == "FunctionDecl"]
+            self.assertEqual(len(specialized), 2)
+            self.assertTrue(all(not clang.isCursorDefinition(declaration) for declaration in specialized))
+
+    def test_standard_string_input_preserves_declaration_only_specialization(self):
+        file = self.root / "src/first.cc"
+        file.write_text('''#include <istream>
+#include <string>
+void read(std::istream& input, std::string& output) { input >> output; }
+''')
+        self.commands = self.commands[:1]
+        self.write_commands()
+        profile = self.selected()
+        self.assertEqual(profile["status"], "inventoried", profile)
+        entry = profile["functions"][0]
+        self.assertEqual(entry["qualified_name"], "read")
+        self.assertEqual(len({reference["id"] for reference in entry["references"]}), 1)
+        self.assertTrue(all(reference["external"] for reference in entry["references"]))
+        clang = Clang()
+        with clang.parse(file, profile["translation_units"][0]["arguments"]) as tu:
+            self.assertFalse(any(diagnostic["severity"] >= 3 for diagnostic in tu.diagnostics()))
+            source = SourceContext(self.root, (".",))
+            from cpp_contracts.inventory.extract import _source_nodes
+            calls = [clang.getCursorReferenced(node) for node, owner, _ in _source_nodes(clang, tu, source)
+                     if owner is not None and clang.kind(node) == "CallExpr"]
+            self.assertEqual(len(calls), 1)
+            selected = clang.getCanonicalCursor(calls[0])
+            self.assertFalse(clang.isCursorDefinition(selected))
+            self.assertEqual(entry["references"][0]["usr"], clang.string(clang.getCursorUSR(selected)))
+            primary = clang.getSpecializedCursorTemplate(selected)
+            self.assertNotEqual(clang.location(clang.getCursorLocation(primary)),
+                                clang.location(clang.getCursorLocation(selected)))
+
     def test_macro_lambda_spelling_anchors_and_ambiguous_nested_expansions(self):
         header = self.root / "include/lambda_macros.hh"
         header.write_text('''
