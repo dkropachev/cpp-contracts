@@ -28,6 +28,8 @@ RUNNER_VERSION = '2.338.2'
 RUNNER_SHA = 'baebf204307bac6193480852732f0aba2ae97b6c5597c244f4d5558390147c40'
 SHA = re.compile(r'[0-9a-f]{40}')
 DIGEST = re.compile(r'sha256:[0-9a-f]{64}')
+COPY_TIMEOUT = 5400
+LISTENER_TIMEOUT = 12000
 
 
 class PublicationError(ValueError):
@@ -229,7 +231,7 @@ def listen(directory, state, token):
                     break
                 require(time.monotonic() < deadline, 'runner did not accept its job within startup deadline')
                 time.sleep(2)
-            require(child.wait(timeout=4500) == 0, 'runner container failed')
+            require(child.wait(timeout=LISTENER_TIMEOUT) == 0, 'runner container failed')
         finally:
             if child.poll() is None:
                 child.kill()
@@ -317,6 +319,28 @@ def cleanup(directory, state):
     require(not errors, 'publication cleanup incomplete; use recover with the same directory')
 
 
+def publication_result(directory, state):
+    # An ephemeral listener can exit successfully after its job failed. Require
+    # the actual workflow conclusion before reading a possibly absent receipt.
+    deadline = time.monotonic() + 120
+    while True:
+        actual_run = api('repos/' + REPOSITORY + '/actions/runs/' + str(state['run_id']))
+        verify_run(actual_run, state)
+        if actual_run['status'] == 'completed':
+            break
+        require(time.monotonic() < deadline, 'publication workflow did not complete')
+        time.sleep(2)
+    state['workflow_conclusion'] = actual_run['conclusion']
+    require(actual_run['conclusion'] == 'success', 'publication workflow ended with ' + str(actual_run['conclusion']))
+    receipt_path = directory / 'receipts/publication.json'
+    require(receipt_path.is_file(), 'successful workflow has no verified publication receipt')
+    receipt = load(receipt_path)
+    require(receipt['status'] == 'verified' and receipt['accepted_image'] == state['accepted_image']
+            and receipt['archive_sha256'] == state['archive_sha256'] and receipt['run_id'] == state['run_id'],
+            'publication did not produce matching verified evidence')
+    return receipt['immutable_image']
+
+
 def run_publication(directory, revision):
     state = load(directory / 'state.json')
     require(state['status'] == 'prepared', 'run requires a prepared, unused attempt')
@@ -376,26 +400,18 @@ def run_publication(directory, revision):
         save(directory / 'state.json', state)
         listen(directory, state, token)
         token = None
-        receipt = load(directory / 'receipts/publication.json')
-        require(receipt['status'] == 'verified' and receipt['accepted_image'] == state['accepted_image']
-                and receipt['archive_sha256'] == state['archive_sha256'] and receipt['run_id'] == state['run_id'], 'publication did not produce matching verified evidence')
-        deadline = time.monotonic() + 120
-        while True:
-            actual_run = api('repos/' + REPOSITORY + '/actions/runs/' + str(state['run_id']))
-            verify_run(actual_run, state)
-            if actual_run['status'] == 'completed':
-                break
-            require(time.monotonic() < deadline, 'publication workflow did not complete')
-            time.sleep(2)
-        require(actual_run['conclusion'] == 'success', 'publication workflow did not succeed')
-        state.update(status='verified', immutable_image=receipt['immutable_image'])
+        state.update(status='verified', immutable_image=publication_result(directory, state))
         save(directory / 'state.json', state)
+    except BaseException as error:
+        state.update(status='failed', failure={'kind': type(error).__name__, 'message': str(error)})
+        save(directory / 'state.json', state)
+        raise
     finally:
         cleanup(directory, state)
     print(state['immutable_image'])
 
 
-def supervise_listener(args, environment, rejected, *, timeout=4500):
+def supervise_listener(args, environment, rejected, *, timeout=LISTENER_TIMEOUT):
     """Keep the coordinator outside the listener's dedicated process group."""
     child = subprocess.Popen(args, env=environment, start_new_session=True)
     try:
@@ -448,7 +464,7 @@ def publish():
         package_token = None
         digest_file = Path(temporary) / 'manifest-digest'
         command(['skopeo', 'copy', '--authfile', str(auth), '--digestfile', str(digest_file),
-                 'docker-archive:/accepted/image.tar', 'docker://' + destination], timeout=1800, output=sys.stdout.buffer)
+                 'docker-archive:/accepted/image.tar', 'docker://' + destination], timeout=COPY_TIMEOUT, output=sys.stdout.buffer)
         digest = digest_file.read_text().strip()
         require(DIGEST.fullmatch(digest), 'registry returned invalid manifest digest')
         immutable = DESTINATION + '@' + digest
@@ -461,7 +477,7 @@ def publish():
             for layer in manifest['layers']), 'remote layer descriptors differ')
         roundtrip = Path(temporary) / 'roundtrip.tar'
         command(['skopeo', 'copy', '--authfile', str(auth), 'docker://' + immutable,
-                 'docker-archive:' + str(roundtrip)], timeout=1800, output=sys.stdout.buffer)
+                 'docker-archive:' + str(roundtrip)], timeout=COPY_TIMEOUT, output=sys.stdout.buffer)
         identity = archive_identity(roundtrip)
         require(identity == state['accepted_image'], 'downloaded registry image differs from accepted config/layers')
         receipt = {'schema_version': 1, 'kind': 'accepted-toolchain-publication', 'status': 'verified',

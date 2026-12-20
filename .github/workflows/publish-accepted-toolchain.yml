@@ -26,7 +26,7 @@ jobs:
       github.sha == inputs.revision &&
       github.ref == format('refs/tags/toolchain-publication-{0}', inputs.revision)
     runs-on: ${{ inputs.nonce }}
-    timeout-minutes: 75
+    timeout-minutes: 210
     steps:
       - name: Publish and download-verify the exact accepted image
         env:
