@@ -86,9 +86,14 @@ class ScalarOperandTests(unittest.TestCase):
             self.assertIn("≡ actual_operand_source p0", lib)
         self.assertTrue(require_current_scalar_operand_inputs(report, *self.inputs, self.tools, **self.options))
         imported = Path(report["relations"][0]["imported_package"]) / "src/checked/specs/Lib.antt"
-        imported.write_text(imported.read_text().replace("(literal 1)", "(literal 2)"))
-        with self.assertRaisesRegex(VerificationError, "stale"):
-            require_current_scalar_operand_inputs(report, *self.inputs, self.tools, **self.options)
+        original = imported.read_bytes()
+        try:
+            imported.write_bytes(original.replace(b"(literal 1)", b"(literal 2)"))
+            with self.assertRaisesRegex(VerificationError, "stale"):
+                require_current_scalar_operand_inputs(report, *self.inputs, self.tools, **self.options)
+        finally:
+            imported.write_bytes(original)
+        self.assertTrue(require_current_scalar_operand_inputs(report, *self.inputs, self.tools, **self.options))
 
     def test_wrong_actual_leaf_fails_semantic_relation(self):
         wrong = self.root / "wrong-operand"

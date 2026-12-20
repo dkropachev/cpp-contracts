@@ -65,7 +65,7 @@ def _join(source_ir, source_contracts, configuration):
     return function, contract, binding
 
 
-def _project(observation, function, contract, directory, tools, configuration):
+def _project(observation, function, contract, directory, tools, configuration, literal_inputs):
     generate(observation, function, contract, directory, tools.antt_root)
     directory = Path(directory)
     names = configuration["operand_namespace"].split(".")
@@ -79,6 +79,8 @@ def _project(observation, function, contract, directory, tools, configuration):
     operand = Path(configuration["operand_directory"])
     for name in ("Lib.antt", "Scalar.antt"):
         (module / name).write_bytes((operand / name).read_bytes())
+        if file_hash(module / name) != literal_inputs[str(operand / name)]:
+            raise VerificationError("literal operand changed while its modules were captured")
     if (module / "Scalar.antt").read_bytes() != Path(__file__).parents[1].joinpath("verification/Scalar.antt").read_bytes():
         raise VerificationError("operand scalar interpretation differs from the installed public semantics")
     (package / "antt-project.json").write_text(json.dumps({"name": names[0], "mounts": {
@@ -146,7 +148,7 @@ def assess_scalar_operand(source_root, compilation_database, profiles, toolchain
     observations = [o for p in ast["profiles"] if p["id"] == profile_id for o in p["observations"] if o["target_id"] == target_id]
     if not observations or sorted(o["context"] for o in observations) != sorted(function["observing_contexts"]):
         raise VerificationError("operand join is missing actual source observing contexts")
-    relations = [_project(o, function, contract, directory / ("context-" + str(i)), tools, configuration)
+    relations = [_project(o, function, contract, directory / ("context-" + str(i)), tools, configuration, literal_before)
                  for i, o in enumerate(observations)]
     report = {"schema_version": 1, "semantics": SEMANTICS, "outcome": "unproved",
         "scope": "original scalar AST model to literal scalar source operand only",
