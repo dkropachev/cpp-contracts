@@ -160,3 +160,22 @@ Only after actual identity and consumer-access checks, configure the repository
 variable to the receipt's `ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:...`
 manifest reference. Full issue #13 acceptance still requires real bounded proof
 regressions, manual full verification, downstream suites and fork policy CI.
+
+## First actual publication attempt
+
+The reviewed helper merged as `e3b00fd4129319172a55b15d41e9ea38a1063e64`.
+Actual run [50642640128](https://github.com/dkropachev/cpp-contracts/actions/runs/50642640128)
+registered its exclusive runner, then failed before listener startup because the
+official `.runner` identity JSON has a UTF-8 BOM. No job step or upload ran;
+job `156266057627` and the run terminated cancelled. Fallback cleanup removed the
+runner and container. A repeated cleanup check nevertheless recorded failure
+because Docker29's lowercase `no such object` diagnostic differed from the
+helper's expected text. The failed attempt and journal remain retained.
+
+The follow-up reads only the official runner identity with `utf-8-sig`; its own
+receipt format stays unchanged. When container inspection fails, cleanup now
+requires a successful structured full-ID listing with no matching container.
+Daemon/authentication errors, listing failure, an existing container or
+ambiguous output remain unresolved.
+This does not establish publication success: a fresh reviewed attempt still
+needs the actual registry roundtrip and intended-consumer access checks.

@@ -88,6 +88,16 @@ def load(path):
     return value
 
 
+def runner_identity(path):
+    # Official runner 2.338.2 writes .runner with a UTF-8 BOM. Other receipt
+    # formats keep the ordinary UTF-8 decoder in load().
+    configured = json.loads(Path(path).read_text(encoding='utf-8-sig'))
+    require(isinstance(configured, dict) and type(configured.get('agentId')) is int
+            and configured['agentId'] > 0 and isinstance(configured.get('agentName'), str),
+            'invalid official runner identity')
+    return {'id': configured['agentId'], 'name': configured['agentName']}
+
+
 def archive_identity(path, *, expected=IMAGE, expected_lock=LOCK):
     """Check actual config bytes and every uncompressed layer, without extraction."""
     with tarfile.open(path, 'r:') as archive:
@@ -268,7 +278,14 @@ def cleanup(directory, state):
                 require(info['Id'] == cid and info['Config'].get('Labels', {}).get(OWNER_LABEL) == state['nonce'], 'container ownership differs')
                 command(['docker', 'rm', '--force', cid], timeout=45)
             else:
-                require(b'No such' in result.stderr, 'container inspection failed')
+                # Docker diagnostics vary by version/case. Only a successful
+                # structured exact-ID query can establish that it is absent.
+                diagnostic = result.stderr.lower()
+                require(b'no such object:' in diagnostic or b'no such container:' in diagnostic,
+                        'container inspection unresolved')
+                remaining = command(['docker', 'ps', '--all', '--no-trunc', '--filter',
+                                     'id=' + cid, '--format', '{{.ID}}'], timeout=30).strip()
+                require(not remaining, 'container inspection unresolved')
     except Exception as error:
         errors.append(type(error).__name__ + ': container cleanup failed')
     try:
@@ -413,8 +430,7 @@ def worker():
             env=environment, timeout=120, output=sys.stdout.buffer)
     token = None
     environment.pop('ACTIONS_RUNNER_INPUT_TOKEN')
-    configured = load('/opt/actions-runner/.runner')
-    save('/receipts/runner.json', {'id': configured['agentId'], 'name': configured['agentName']})
+    save('/receipts/runner.json', runner_identity('/opt/actions-runner/.runner'))
     supervise_listener(['/opt/actions-runner/run.sh'], environment, Path('/tmp/publication-guard-rejected'))
 
 
