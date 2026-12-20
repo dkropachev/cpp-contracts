@@ -256,7 +256,10 @@ excluded from the hosted artifact; original local evidence remains on disk.
 The regression summary does not promote a source-component assessment to a full
 proof. A failed or interrupted run remains incomplete or failed.
 
-The source workflow limits execution to10minutes. Proof execution is bounded to
+The source workflow limits execution to30minutes with a40-minute job limit,
+based on the measured121-test local run of860.394seconds plus room for a cold
+image pull and slower hosted compute. It retains every source test.
+Proof execution is bounded to
 90minutes with a95-minute controller limit, a120-minute job limit, a20-minute image-pull limit and time for retention. These
 bounds allow multiple cold traversals; actual local/hosted costs must still be
 recorded. The workflow uploads manifests, test summaries and staged proof evidence
@@ -268,9 +271,17 @@ that a source-linked CI run passed.
 
 The first local bounded run failed: two cold MIR core builds were killed by
 the exact8 GiB container's memory cgroup. Its failed receipts remain retained;
-the CLI negative-contract assertions were not reached. The next configuration
+the CLI negative-contract assertions were not reached. The follow-up configuration
 uses2 CPUs,12 GiB with no additional swap, one Bazel job and12000 MiB scheduling
-memory. It is a resource correction, not evidence that the checks now pass.
+memory. Its actual local bounded run passed all three selected tests in3447.552
+seconds at clean `a90f4ce6fd29a663e37e446dc79337641971ba25`, with no skips,
+expected failures or errors. The positive CLI check retained source/kernel/MIR
+receipts; the wrong contract retained checked counterevidence and MIR; the
+source-race check rejected a global report after the source changed during the
+actual checker. Source-component mode remained unproved. The688 monitor samples
+recorded no OOM kills and owned cleanup completed. Memory peak reached the12 GiB
+limit, so this observation does not guarantee future capacity. This bounded
+result does not establish the complete manual matrix or hosted proof CI.
 Before pulling an image, the host guard requires13 GiB available memory,
 2 effective CPUs and50 GiB free on Docker's actual storage filesystem.
 The container separately checks its effective12 GiB memory limit and CPU quota.
