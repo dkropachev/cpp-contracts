@@ -1,8 +1,8 @@
 # Record lifetime extension (development)
 
 `extract_lifetime` opts into the record lifetime dialect through the shared IR
-extractor. Schema version 2 (`cpp-contracts.record-lifetime-cpp23.v2`)
-invalidates earlier flat-record reports. `LifetimeStrategy` supplies actual AnTT source components to the shared
+extractor. Schema version 3 (`cpp-contracts.record-lifetime-cpp23.v3`)
+invalidates earlier record reports. `LifetimeStrategy` supplies actual AnTT source components to the shared
 `assess_source_contracts` API. Full `verify` also generates an independent
 imperative Rattle program for the supported finite subset. Its state correspondence
 is an actual MIR proof obligation, with no generated or stored success flag.
@@ -30,7 +30,7 @@ universal inputs and propositions. A checked reflexive-equality simplification
 lemma factors their proof scripts; it changes neither the source evaluator nor
 the claims. Every expected normal outcome is checked separately from safety.
 
-The v2 source rules cover recursively nested scalar/pointer-field records, references to local records,
+The source rules cover recursively nested scalar/pointer-field records, references to local records,
 explicit special members, statically dispatched calls and explicit destruction.
 Moves execute the original constructor body: copying a pointer and nulling its
 source changes actual modeled fields. Fixtures also expose a scalar moved-from
@@ -48,11 +48,67 @@ not run. Parent destructor bodies run before reverse child cleanup, including
 when the parent body throws. A second exception during cleanup terminates.
 Persistent completion and separate lifetime flags expose repeated destruction.
 
-Bases, implicit/defaulted special members, virtual dispatch,
-record temporaries, aggregate initialization, dynamic record allocation, nontrivial
+Bases, unresolved implicit special members, virtual dispatch,
+aggregate initialization, dynamic record allocation, nontrivial
 exception objects and rethrow remain unsupported. The containing function and its
 callers retain explicit unsupported dependency outcomes. Default child construction
 without a resolved explicit constructor call remains unsupported.
+
+## Record results, parameters and full-expressions
+
+A record-returning callee receives its caller's exact result allocation through
+`Reify.function(..., result_destination=binding)` and independently through
+`Emit.function(..., result_destination=storage)`. `record-result` aliases that
+allocation; `record-initializer` retains the actual canonical constructor or
+record-returning call. A same-type prvalue constructs at the destination, with
+no extra move or temporary destructor. The shared native AST capture supplies
+the prvalue/category occurrence fact; CIndex's constructor-looking call alone
+does not establish mandatory elision. Optional NRVO remains unsupported.
+
+`materialize-record` instead owns one temporary allocation. `full-expression`
+destroys completed temporaries in reverse order independently of lexical local
+objects. The returned object is constructed before return-operand temporary and
+local cleanup. If that cleanup throws, its completed result is destroyed before
+earlier locals continue unwinding; a second exception terminates. The current
+rule requires one source-bound record-return occurrence per callee. It does not
+infer a hidden constructor or destructor target from a type spelling.
+
+`record-argument` constructs the actual by-value parameter object, using the
+selected copy/move constructor or same-type prvalue destination. Its metadata
+joins the canonical callee, parameter index, exact source declaration and type.
+The implementation-defined parameter destruction points in
+[expr.call](https://eel.is/c++draft/expr.call) are both modeled: a new environmental
+slot selects callee exit or the enclosing full-expression. All-Nat source claims
+cover zero and arbitrary nonzero values, including exceptional cleanup. An entry
+flag keeps already constructed arguments owned by the caller if the callee is
+never entered. Multiple effectful argument initializations remain unsupported
+until their indeterminate sequencing is modeled. Concrete reference execution
+can select either policy with `parameter_destruction='callee'` or
+`'full-expression'`; this trace setting does not restrict the proof domain.
+
+Actual CAPI-defaulted, non-deleted special-member declarations use the shared
+`accepts_declaration` opt-in hook without changing their `is_definition=False`
+fact. `defaulted-body` records the owning canonical declaration, raw USR, source
+and language rule. Copy/move of scalar and pointer fields uses declaration-order
+memberwise initialization; a defaulted destructor has no invented user body and
+still performs represented child cleanup. Defaulted copying of record fields
+requires authoritative selected child constructors and is not inferred. Opaque
+`void*` fields may be stored and copied; no void-object dereference is admitted.
+
+Explicit `selected_definitions=(canonical_id, ...)` uses the shared extractor's
+supporting-definition closure. Its actual compiler declarations and source
+contexts remain separate from the first-party inventory. Lifetime validation,
+execution and both semantic traversals include those ordinary bodies and bind
+the selection in `current_implementation(selected_definitions=...)`. A missing
+supporting body stays incomplete; its signature is never an axiom.
+
+The pinned native Clang 22 omits a returned-object destructor after a local
+destructor throws, contrary to [except.ctor/2](https://eel.is/c++draft/except.ctor#2).
+The valid-lifecycle regression retains this actual disagreement and the upstream
+[LLVM report](https://github.com/llvm/llvm-project/issues/124306). Its normative
+source/kernel outcome remains unchanged. That case has a **failed native
+acceptance boundary**, even when its source-model proof passes; the discrepancy
+is not a native verification success or a reason to weaken cleanup.
 
 ## Generic source components
 
@@ -158,6 +214,11 @@ store relation retains every cell and all original machine inputs.
 The full-store proof uses checked per-cell lemmas to bound each elaboration task,
 then assembles the same universal `source_form` statement. This factoring changes
 neither the serialized evaluator nor the independently emitted executable.
+The MIR return proof likewise checks each final selector and the arbitrary
+out-of-range tail in separate lemmas. A checked exhaustive natural-number
+coverage lemma assembles the original universal return goal. These local proof
+premises add no executable precondition or public contract restriction, and
+the helpers retain the compiler's complete original context.
 
 Rattle specification modules retain the exact serialized program and generic
 algebra, with only the package qualification changed. The independently traversed
