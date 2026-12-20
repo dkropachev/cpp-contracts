@@ -7,6 +7,7 @@ from . import extension
 from .schema import SEMANTICS, SCHEMA_VERSION, implementation_identity
 from .components import generate_component
 from .algebra import Unsupported
+from .adapters import installed_adapter
 
 
 class LifetimeStrategy:
@@ -16,11 +17,17 @@ class LifetimeStrategy:
     extension = extension()
     external_assumptions = ("standard-scalar-allocation-v1", "cxx-scalar-exception-unwinding-v1")
 
-    def __init__(self, *, expected_outcomes=None):
+    def __init__(self, *, expected_outcomes=None, adapter=None):
         self.expected_outcomes=copy.deepcopy(expected_outcomes or {})
+        self.adapter=installed_adapter(adapter) if adapter is not None else None
+        if self.adapter:
+            self.semantics=self.adapter.semantics
+            self.schema_version=self.adapter.schema_version
+            self.extension=self.adapter.extension
 
     def identity(self):
-        data={"implementation":implementation_identity(),"expected_outcomes":self.expected_outcomes}
+        data={"implementation":implementation_identity(),"expected_outcomes":self.expected_outcomes,
+            "adapter":self.adapter.implementation_identity() if self.adapter else None}
         return {**data,"fingerprint":digest(data)}
 
     @staticmethod
@@ -30,8 +37,8 @@ class LifetimeStrategy:
     def generate_source_contracts(self,ir,profile_id,function_id,contract,contracts,directory,rattle_root,antt_root):
         try:
             files,theorems=generate_component(ir,profile_id,function_id,contract,contracts,directory,antt_root,
-                outcome_cases=self.expected_outcomes.get(function_id))
+                outcome_cases=self.expected_outcomes.get(function_id),adapter=self.adapter)
         except Unsupported as error:
             raise BackendUnsupported(str(error)) from error
-        return GeneratedProject(1,SEMANTICS,
+        return GeneratedProject(1,self.semantics,
             verification_input_fingerprint(ir,profile_id,function_id,contract,contracts),files,theorems)
