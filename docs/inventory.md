@@ -175,6 +175,12 @@ omits dependent member names, its expanded semantic declaration supplies the
 requirement body; only that compiler-rendered text is tokenized. Bound names
 come from the AST and member selectors retain their member names. The same key
 representation applies to directly spelled and macro-generated declarations.
+Source-anchored compilation warnings must match the original
+CAPI parse in order, location and message. The closed native driver and query
+must produce identical warning and note records after resolving only captured
+VFS file aliases. Those records enter each TU receipt. Errors, unknown output,
+unfrozen paths and changed or missing diagnostics remain unsupported.
+
 Associated roles come from native AST ownership, not from the presence of a
 direct CINDEX expression: return-type `decltype`, default arguments, `noexcept`,
 conditional `explicit` and constructor initializers are excluded. Native Expr

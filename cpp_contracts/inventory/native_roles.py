@@ -101,6 +101,42 @@ def _digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def _compilation_diagnostics(text, original, source, frozen_paths, *, driver=False):
+    """Validate pinned warning transport against the original CAPI parse.
+
+    Notes are retained verbatim for comparison with the closed driver replay;
+    they cannot independently authorize a diagnostic. Errors, unlocated output,
+    unsupported formatting and warnings absent from the original parse fail.
+    """
+    if any(character in text for character in "\0\x1b\r"):
+        raise NativeRoleError("native role compilation diagnostics contain unsupported controls")
+    lines = text.splitlines()
+    summary = None
+    if driver and lines and (match := re.fullmatch(r"([1-9][0-9]*) warnings? generated\.", lines[-1])):
+        summary = int(match[1])
+        lines.pop()
+    warnings, normalized = [], []
+    for line in lines:
+        match = re.fullmatch(r"(/.+):([1-9][0-9]*):([1-9][0-9]*): (warning|note): (.+)", line)
+        if match is None or (match[4] == "note" and not warnings):
+            raise NativeRoleError("native role compilation diagnostic format or severity is unsupported: " + line[:1000])
+        path = frozen_paths.get(match[1])
+        if path is None:
+            raise NativeRoleError("native role compilation diagnostic refers to an unfrozen file")
+        normalized.append(f"{path}:{match[2]}:{match[3]}: {match[4]}: {match[5]}")
+        if match[4] == "warning":
+            message = re.sub(r" \[-W[^\s\[\]]+\]$", "", match[5])
+            warnings.append((path, int(match[2]), int(match[3]), message))
+    if any(item["severity"] == 2 and not item["location"]["file"] for item in original):
+        raise NativeRoleError("native role original warning has no source anchor")
+    expected = [(str(source.absolute(item["location"]["file"])), item["location"]["line"],
+                 item["location"]["column"], item["message"]) for item in original if item["severity"] == 2]
+    if (any(item["severity"] >= 3 for item in original) or warnings != expected
+            or (summary is not None and summary != len(warnings))):
+        raise NativeRoleError("native role compilation warnings differ from original CAPI diagnostics")
+    return normalized
+
+
 def backend_identity():
     """Identify the pinned role transport, frontend and resolved runtime files.
 
@@ -244,8 +280,8 @@ def capture(clang, tu, source, *, timeout=120, max_bytes=128 * 1024 * 1024):
         # clang-query intentionally removes dependency-generation flags. Use
         # the matching driver's syntax-only pass to establish the read closure.
         dependency_file = root / "dependencies.d"
-        replay._run([driver["path"], *frozen, "-fsyntax-only", "-MD", "-MF", str(dependency_file),
-                     "-MT", "cpp-contracts-native-ast", str(filename)],
+        _, driver_diagnostic = replay._run([driver["path"], *frozen, *TRANSPORT_FLAGS,
+                     "-fsyntax-only", "-MD", "-MF", str(dependency_file), "-MT", "cpp-contracts-native-ast", str(filename)],
                     directory=source.working_directory, timeout=timeout, limit=65536,
                     phase="native role closed dependency replay")
         if not dependency_file.is_file() or dependency_file.stat().st_size > max_bytes:
@@ -257,8 +293,17 @@ def capture(clang, tu, source, *, timeout=120, max_bytes=128 * 1024 * 1024):
                    str(filename), "--", *frozen, *TRANSPORT_FLAGS]
         output, diagnostic = replay._run(command, directory=source.working_directory, timeout=timeout, limit=max_bytes,
                                          phase="native associated-role query")
-        if diagnostic:
-            raise NativeRoleError("native role transport emitted diagnostics: " + diagnostic[:2000])
+        original_diagnostics = tu.diagnostics()
+        diagnostic_paths = dict(mappings)
+        for entry in json.loads(overlay.read_text())["roots"]:
+            path = entry["external-contents"]
+            physical = mappings[entry["name"]]
+            if path in diagnostic_paths and diagnostic_paths[path] != physical:
+                raise NativeRoleError("native role compilation diagnostic backing path is ambiguous")
+            diagnostic_paths[path] = physical
+        compilation_diagnostics = _compilation_diagnostics(diagnostic, original_diagnostics, source, diagnostic_paths)
+        if compilation_diagnostics != _compilation_diagnostics(driver_diagnostic, original_diagnostics, source, diagnostic_paths, driver=True):
+            raise NativeRoleError("native role query compilation diagnostics differ from closed driver replay")
         evidence = parse_transport(output.decode())
         facts = RoleFacts(evidence, source, buffers=buffers)
         availability_receipt = sorted(({"path": source.path(path), "sha256": hashlib.sha256(data).hexdigest()}
@@ -268,6 +313,7 @@ def capture(clang, tu, source, *, timeout=120, max_bytes=128 * 1024 * 1024):
                    "source": source.path(filename), "arguments": arguments, "dependencies": expected,
                    "driver_only_dependencies": availability_receipt,
                    "semantic_read_guard": semantic_reads,
+                   "compilation_diagnostics": compilation_diagnostics,
                    "preprocessing": preprocessing, "facts_fingerprint": _digest(facts.normalized()),
                    "vfs": {"fallthrough": False, "files": [
                        {"virtual_path": virtual, "parsed_path": source.path(physical),

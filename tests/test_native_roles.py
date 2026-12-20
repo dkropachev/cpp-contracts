@@ -123,6 +123,48 @@ inline std::shared_ptr<int> empty() { return {}; }
             self.assertNotEqual(report["profiles"][0]["input_fingerprint"], changed["profiles"][0]["input_fingerprint"])
             self.assertEqual(report["profiles"][0]["functions"][0]["id"], changed["profiles"][0]["functions"][0]["id"])
 
+    def test_original_warnings_require_exact_closed_driver_and_query_diagnostics(self):
+        self.source.write_text('''
+#define DEPRECATED __attribute__((deprecated("use current instead")))
+DEPRECATED inline int old_api() { return 1; }
+template<class T> requires(sizeof(T)>0) int use(T) { return old_api(); }
+''')
+        report = self.report()
+        command = report["profiles"][0]["translation_units"][0]
+        diagnostics = command["native_roles"]["compilation_diagnostics"]
+        self.assertTrue(any(": warning: " in line for line in diagnostics))
+        self.assertTrue(any("expanded from macro 'DEPRECATED'" in line for line in diagnostics))
+        scaffold(report)
+        self.assertEqual(lint(report)["status"], "passed")
+        database = json.loads(self.database.read_text())
+        database[0]["arguments"].insert(1, "-Wno-deprecated-declarations")
+        self.database.write_text(json.dumps(database))
+        suppressed = self.report()
+        self.assertEqual([item["id"] for item in report["profiles"][0]["functions"]],
+                         [item["id"] for item in suppressed["profiles"][0]["functions"]])
+        self.assertEqual(command["native_roles"]["facts_fingerprint"],
+                         suppressed["profiles"][0]["translation_units"][0]["native_roles"]["facts_fingerprint"])
+        run = native_roles.replay._run
+        mutations = (
+            lambda text: text.replace(": warning: ", ": error: "),
+            lambda text: text.replace("explicitly marked deprecated", "different note"),
+            lambda text: text + "unknown transport output\n",
+            lambda text: "",
+            lambda text: text + diagnostics[0] + "\n",
+            lambda text: text.replace(str(self.source), "/unfrozen.cc"),
+        )
+        clang, source = Clang(), SourceContext(self.root, (".",))
+        with clang.parse(self.source, command["arguments"]) as tu:
+            for mutate in mutations:
+                def changed(arguments, **options):
+                    output, diagnostic = run(arguments, **options)
+                    if options.get("phase") == "native associated-role query":
+                        diagnostic = mutate(diagnostic)
+                    return output, diagnostic
+                with self.subTest(mutation=mutate), patch.object(native_roles.replay, "_run", changed):
+                    with self.assertRaises(native_roles.NativeRoleError):
+                        native_roles.capture(clang, tu, source)
+
     def test_transport_rejects_truncation_and_missing_native_owners(self):
         with self.assertRaises(native_roles.NativeReplayError) as rejected:
             native_roles.replay._run([sys.executable, "-c", "import time; time.sleep(10)"], directory=self.root,
