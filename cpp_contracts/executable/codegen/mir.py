@@ -69,12 +69,27 @@ def _types(reader):
     return result
 
 
+def _terms(reader):
+    count, payload = reader.raw()
+    terms = _Bytes(payload)
+    if count > len(payload):
+        raise BackendError("MIR term count exceeds its literal span")
+    result = []
+    for _ in range(count):
+        if terms.word(1) != 0:
+            raise BackendError("restricted MIR terms support only primitive Type terms")
+        result.append("Term.«Type» (" + _ty(terms) + ")")
+    if terms.at != len(payload):
+        raise BackendError("MIR term payload has trailing bytes")
+    return result
+
+
 def reify_mir_function(path, *, function_id, max_span=65536):
     """Find a candidate Named<PackedFunction>; offsets/membership are unproved.
 
     The outer lists follow pinned codegen.Formats.Unit and UnitNamed. Bodies
-    stay opaque literals. Only nongeneric primitive scalar headers with Start
-    entry are supported by this first independent candidate renderer.
+    stay opaque literals. Only zero-parameter primitive scalar headers with
+    primitive Type terms and Start entry are supported.
     """
     if type(function_id) is not int or not 0 <= function_id < 2**64:
         raise BackendError("the selected function identifier must be unsigned64")
@@ -115,9 +130,9 @@ def reify_mir_function(path, *, function_id, max_span=65536):
     candidate = matches[0]
     function = _Bytes(candidate.pop("payload"))
     parameters = function.compact()
-    terms, term_bytes = function.raw()
-    if parameters or terms or term_bytes:
-        raise BackendError("restricted MIR header requires nongeneric function")
+    if parameters:
+        raise BackendError("restricted MIR header requires zero generic parameters")
+    terms = _terms(function)
     arguments = _types(function)
     result = _ty(function)
     signature_end = function.at
@@ -134,7 +149,8 @@ def reify_mir_function(path, *, function_id, max_span=65536):
     interface = len(header).to_bytes(4, "little") + header
     candidate.update(file=str(path), sha256=hashlib.sha256(data).hexdigest(), file_bytes=len(data),
         max_type_depth=depth, envelope_main=main, envelope_main_bytes=list(data[4:12]),
-        crate_count=crates, arguments=arguments, result=result, variables=variables,
+        crate_count=crates, generic_parameter_count=parameters, terms=terms,
+        arguments=arguments, result=result, variables=variables,
         body_count=body_count, body_bytes=list(body_bytes), interface_bytes=list(interface),
         status="unproved", scope="candidate selected span; no whole MIR/Program membership or emitted-object proof")
     return candidate
@@ -184,10 +200,14 @@ from std.Option use none, some
 from std.Path use refl, ◌≡◌
 
 """
+    if candidate.get("terms"):
+        text = text.replace("item-Entry as Entry\n", "item-Entry as Entry, ty-Term as Term\n")
     for field in ["named_bytes", "item_bytes", "name_bytes", "envelope_main_bytes", "interface_bytes", "body_bytes"]:
         text += _byte_definitions(field, bytes(candidate[field])) + "\n"
     text += "abbrev pub selected : Function\nselected = record {\n"
-    text += "  generics = record { parameter_count = 0; terms = [] };\n"
+    text += ("  generics = record { parameter_count = "
+             + str(candidate.get("generic_parameter_count", 0))
+             + "; terms = " + items(candidate.get("terms", [])) + " };\n")
     text += f"  parameters = {items(candidate['arguments'])}; result = {candidate['result']};\n"
     text += f"  variables = {items(candidate['variables'])}; entry = Entry.Start;\n"
     text += f"  body = record {{ count = {candidate['body_count']}; bytes = body_bytes }};\n}}\n"
@@ -273,3 +293,34 @@ from std.Path use refl, ◌≡◌
         text += f"unfolding {_BODY_UNFOLD}\n{name}_body = refl\n\n"
     sources["Semantic.antt"] = text
     return sources
+
+
+def scalar_arithmetic_goal(candidate, *, expected_id):
+    """Emit literal header/body goals for the restricted unsigned32 helper.
+
+    The pinned decoder must validate the candidate and its retained type terms.
+    This is neither a Program lookup nor an optimization/simulation theorem.
+    """
+    if type(expected_id) is not int or not 0 <= expected_id < 2**64:
+        raise BackendError("expected helper identifier must be unsigned64")
+    text = _mir_function_goal(candidate, "Arithmetic")
+    imports = """from RattleLanguage.Syntax use
+    Body, add, assign, binary, copy, int, return, skip, type_term, u32, wrapping, ◌⨾◌
+"""
+    text = text.replace("from std.Path use refl, ◌≡◌\n", imports + "from std.Path use refl, ◌≡◌\n")
+    text += f"pub selected_identity : named.id ≡ {expected_id}\nselected_identity = refl\n\n"
+    for name, left, right in (
+            ("parameter_count", "(function_of selected).generics.parameter_count", "0"),
+            ("header_terms", "(function_of selected).generics.terms", "[ type_term (int u32) ]"),
+            ("parameters", "(function_of selected).parameters", "[ int u32, int u32 ]"),
+            ("result", "(function_of selected).result", "int u32")):
+        text += f"pub {name} : {left} ≡ {right}\n{name} = refl\n\n"
+    text += """abbrev pub expected_body : Body
+expected_body =
+    assign 2 (binary (add wrapping) (int u32) (copy 0) (copy 1))
+    ⨾ return (copy 2) ⨾ skip
+
+pub body : (function_of selected).body ≡ expected_body
+"""
+    text += f"unfolding {_BODY_UNFOLD}\nbody = refl\n"
+    return text

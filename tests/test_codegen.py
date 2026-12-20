@@ -20,16 +20,16 @@ from cpp_contracts.executable.codegen.certificate import prepare_compilation_cer
 from cpp_contracts.executable.codegen.elf import (
     elf_parser_goal, raw_instruction_goal, reify_elf, scalar_abi_goal,
     scalar_body_goal, scalar_cpu_goal, scalar_fragment_sources, scalar_object_goal)
-from cpp_contracts.executable.codegen.mir import mir_interface_goal, reify_mir_function, scalar_call_sources
+from cpp_contracts.executable.codegen.mir import mir_interface_goal, reify_mir_function, scalar_arithmetic_goal, scalar_call_sources
 
 
 class LiteralMirInterfaceTests(unittest.TestCase):
     """Untrusted span extraction, not full-file or Program proof fixtures."""
 
     @staticmethod
-    def envelope(function_id=123, copies=1):
+    def envelope(function_id=123, copies=1, terms=b"\x00"):
         # Nongeneric []→u8; one packed u32 variable uses encoded count2.
-        payload = bytes([0, 0, 0, 6, 0, 2, 2, 0, 0, 0, 6, 2, 0, 0])
+        payload = bytes([0]) + terms + bytes([0, 6, 0, 2, 2, 0, 0, 0, 6, 2, 0, 0])
         named = (function_id.to_bytes(8, "little") + bytes([4]) + b"main"
                  + len(payload).to_bytes(4, "little") + payload)
         return (bytes([128, 0, 0, 0]) + function_id.to_bytes(8, "little")
@@ -73,6 +73,29 @@ class LiteralMirInterfaceTests(unittest.TestCase):
             goal = mir_interface_goal(after, expected_id=124)
             self.assertIn("named.id ≡ 124", goal)
             self.assertIn("id = 123;", goal)
+
+    def test_type_terms_are_retained_and_unsupported_terms_fail(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.mir"
+            raw_terms = bytes([2, 3, 0, 0, 0, 0, 6, 2])
+            path.write_bytes(self.envelope(terms=raw_terms))
+            candidate = reify_mir_function(path, function_id=123)
+            self.assertEqual(candidate["generic_parameter_count"], 0)
+            self.assertEqual(candidate["terms"], ["Term.«Type» (Ty.Int IntTy.U32)"])
+            self.assertIn(raw_terms, bytes(candidate["interface_bytes"]))
+            goal = scalar_arithmetic_goal(candidate, expected_id=123)
+            self.assertIn("terms = [ Term.«Type» (Ty.Int IntTy.U32) ]", goal)
+            self.assertIn("generics.terms ≡ [ type_term (int u32) ]", goal)
+            path.write_bytes(self.envelope(terms=raw_terms[:5] + bytes([1, 6, 2])))
+            with self.assertRaises(BackendError):
+                reify_mir_function(path, function_id=123)
+            data = bytearray(self.envelope())
+            path.write_bytes(data)
+            before = reify_mir_function(path, function_id=123)
+            data[before["item_offset"] + 4] = 1
+            path.write_bytes(data)
+            with self.assertRaises(BackendError):
+                reify_mir_function(path, function_id=123)
 
     def test_semantic_expected_operands_are_independent_of_candidates(self):
         with tempfile.TemporaryDirectory() as directory:

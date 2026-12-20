@@ -90,10 +90,11 @@ This extractor is untrusted. The bounded goals contain the selected bytes,
 not the whole 9,381,708-byte MIR. The outer scanner supplies offsets and a
 candidate crate position; it does not prove full-file `read_file`, membership
 in the 14-crate `Program.theorem`, or the compiler's emitted object interface.
-The body remains an opaque literal `Raw` value at this stage. The Python API
+The basic interface emitter leaves the body as an opaque literal `Raw` value. The Python API
 always reports `unproved`; consumers must check emitted goals and retain
-these missing joins. Only nongeneric primitive scalar headers with `Start`
-entry are supported. Larger than64KiB spans and other headers are rejected.
+these missing joins. Only zero-parameter primitive scalar headers with `Start`
+entry and primitive `Type` terms are supported. Larger than64KiB spans and
+other headers are rejected.
 
 The next semantic obligation is stronger than a fixed return-register result.
 Upstream `HasCrate` requires `HasCompiled` for every function and declaration.
@@ -125,11 +126,29 @@ answer items; callee510/107. The whole command retains its final global
 `ac`/`lem` failure. Coherent changes to the call target, argument41→40 and
 arithmetic argument1→2 each failed the corresponding fixed body equality.
 
-These facts do not prove the helper implements addition. Its untrusted header
-identifies `core::num::unsigned::arithmetic::impl-u32::wrapping_add`, with zero
-generic parameters and one type term. That header is outside the current
-empty-term restriction. Its actual body, type/layout premises and linked
-Program lookup must be checked before using it in a global inlining proof.
-The two body equalities also leave full-file membership and the source/Program
-joins open. An initial diagnostic probe and a list-spacing elaboration error
-are retained separately from the successful semantic check.
+Those two facts leave the helper body open. `scalar_arithmetic_goal` now also
+checks the actual 124-byte `wrapping_add` helper: zero generic parameters,
+one retained `Type u32` term, two unsigned32 parameters and unsigned32 result.
+Its 14-byte body decodes to wrapping addition of locals0 and1 into local2,
+then return of local2. Nine named decoder/header/body roots passed both
+kernels without transitive axioms; the body root has 509 dependencies and 106
+native-answer items. The whole command retains the global `ac`/`lem` failure.
+Coherent changes to the operand, type term, addition operation and wrapping
+mode failed their fixed semantic goals. The type-term mutation is rejected
+at `header_terms`; terms are retained rather than erased by the reifier.
+
+These are exact syntax/denotation reification facts. The actual Program
+lookup, type/layout and inlining/simulation premises are still required for
+source-to-machine correspondence. Full-file membership and the 14-crate join
+remain open. Diagnostic probes, import/list-placement errors and one kernel
+runner error before checker invocation are retained separately from the
+successful checks. The fresh kernel-only correction reused the same genuine
+helper output without copying its proof cache.
+
+Resource receipts distinguish physical memory from virtual address space.
+The native elaborator runs in a two-CPU, 4GiB Docker container with a 120-second
+deadline and no `RLIMIT_AS`. The separate kernel command uses
+`--process-memory 3GiB`. Native sampling observed about 214GiB virtual space
+and 1.13GiB resident memory, with no cgroup OOM event. Earlier shorthand that
+called the native policy an address-space limit was inaccurate. Exact launch,
+container limits, samples and cgroup counters accompany the helper receipts.
