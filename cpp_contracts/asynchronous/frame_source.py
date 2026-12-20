@@ -144,3 +144,126 @@ def lower_frame_prefix(lowerer, cursor, native, endpoints):
            'copy_order':'indeterminately-sequenced scalar copies; no distinct-copy interaction',
            'proof_status':'unproved','entry_status':'unsupported; complete frame/return-object/awaiter/cleanup semantics pending'}
     return {**value,'fingerprint':digest(value)}
+
+
+def lower_factory_initialization(lowerer, cursor, native, endpoints):
+    """Lower factory copies, promise and return-object into ordinary typed IR.
+
+    The record-return node denotes the compiler's result initialization, not its
+    execution order. A coroutine reifier must execute its initializer before the
+    initial await, and complete the caller return after that await suspends or
+    completes. This partial result never marks the source coroutine supported.
+    """
+    import copy
+    from .capture import coroutine_body
+
+    prefix = lower_frame_prefix(lowerer, cursor, native, endpoints)
+    c, source = lowerer.clang, lowerer.source
+    identifier = prefix['function']
+    joins = {row['json_id']: row['target_id'] for row in native['declaration_joins']
+             if row['status'] == 'joined'}
+    function = _one([node for node in _nodes(native['ast']) if node.get('kind') == 'FunctionDecl'
+        and joins.get(node.get('id')) == identifier
+        and any(child.get('kind') == 'CoroutineBodyStmt' for child in node.get('inner', []))],
+        'factory needs one actual native coroutine definition')
+    expanded = _one([node for node in function['inner'] if node.get('kind') == 'CoroutineBodyStmt'],
+                    'factory native coroutine body is ambiguous')
+    roles = dict(zip(_ROLES, expanded['inner']))
+    returned = roles['return_object']
+    while returned.get('kind') in {'CXXBindTemporaryExpr', 'ExprWithCleanups'}:
+        returned = _one(returned.get('inner', []), 'factory result wrapper is ambiguous')
+    member = _one(returned.get('inner', []), 'factory result has no unique actual receiver')
+    if returned.get('kind') != 'CXXMemberCallExpr' or member.get('kind') != 'MemberExpr':
+        raise IRError('factory result requires its actual selected member call')
+    target = joins.get(member.get('referencedMemberDecl'))
+    if target is None:
+        raise IRError('factory result callee has no original canonical declaration join')
+    receiver = _one(member.get('inner', []), 'factory result receiver is ambiguous')
+    promise_id = _one(roles['promise'].get('inner', []), 'factory promise is ambiguous')['id']
+    if receiver.get('kind') != 'DeclRefExpr' or receiver.get('referencedDecl', {}).get('id') != promise_id:
+        raise IRError('factory result must use its exact hidden promise object')
+    final = _one(roles['return_statement'].get('inner', []), 'factory return statement is ambiguous')
+    if roles['return_statement'].get('kind') != 'ReturnStmt' or final.get('id') != roles['return_object'].get('id'):
+        raise IRError('factory return must reuse the same return-object occurrence')
+
+    # Join the hidden live CAPI use to the independently captured native callee.
+    # The protocol spelling never selects a target or a definition.
+    body = coroutine_body(c, cursor)
+    if body is None:
+        raise IRError('factory needs the original live expanded CAPI coroutine')
+    pending, calls, returns = [body], {}, []
+    while pending:
+        current = pending.pop()
+        children = c.children(current)
+        if c.kind(current) == 'CallExpr':
+            declaration = c.getCursorReferenced(current)
+            if c.kind(declaration) == 'CXXMethod' and canonical_identity(c, declaration, source)[0] == target:
+                key = (current.kind, current.xdata, *current.data)
+                calls[key] = current
+        if c.kind(current) == 'ReturnStmt':
+            returns.append(current)
+        pending.extend(children)
+    actual = _one(list(calls.values()), 'factory result call has no unique live canonical CAPI occurrence')
+    actual_member = _one(c.children(actual), 'factory CAPI result call is ambiguous')
+    actual_receiver = _one(c.children(actual_member), 'factory CAPI result receiver is ambiguous')
+    declaration = c.getCursorReferenced(actual_receiver)
+    if c.kind(actual_receiver) != 'DeclRefExpr' or c.kind(declaration) != 'VarDecl':
+        raise IRError('factory CAPI result must refer to a hidden promise declaration')
+    promise = lowerer.variable(declaration)
+    if promise['type'] != prefix['promise']['variable']['type']:
+        raise IRError('factory live promise type differs from its selected construction')
+    result_type = lowerer.type(c.getCursorResultType(cursor), cursor)
+    if result_type['kind'] != 'record' or lowerer.type(c.getCursorType(actual), actual) != result_type:
+        raise IRError('factory result differs from its actual caller-owned record type')
+    # Both source adapters expose this same implicit result occurrence. Do not
+    # materialize a second Task or infer a copy/move constructor for it.
+    final_return = _one(returns, 'factory CAPI return statement is not unique')
+    if returned.get('valueCategory') != 'prvalue' or returned.get('isElidable'):
+        raise IRError('factory result must be the actual non-NRVO record prvalue')
+    old_local_ids = getattr(lowerer, 'local_ids', None)
+    old_result_type = getattr(lowerer, 'result_type', None)
+    lowerer.local_ids = {value['id'] for value in prefix['parameters']} | {promise['id']}
+    lowerer.result_type = result_type
+    try:
+        # Implicit coroutine roles deliberately share the function-name range.
+        # The ordinary source-range-only prvalue helper cannot distinguish the
+        # hidden promise constructor from this result call. Here the authoritative
+        # CoroutineBodyStmt role selects the exact native prvalue occurrence.
+        destination = lowerer.node(final_return, 'record-result', type_=result_type)
+        invocation = lowerer.ordinary_call(actual)
+        initializer = lowerer.node(actual, 'record-initializer', receiver=destination,
+            invocation=invocation, mode='prvalue-call', prvalue={
+                'native_kind': 'CXXMemberCallExpr', 'value_category': 'prvalue',
+                'elision': 'mandatory-same-record-prvalue', 'source': source.extent(c, actual)})
+        return_statement = lowerer.node(final_return, 'record-return', initializer=initializer,
+            cleanup=lowerer.record_cleanup(final_return,
+                lowerer.node(final_return, 'record-result', type_=result_type)))
+    finally:
+        if old_local_ids is None:del lowerer.local_ids
+        else:lowerer.local_ids = old_local_ids
+        if old_result_type is None:del lowerer.result_type
+        else:lowerer.result_type = old_result_type
+    from cpp_contracts.ir.schema import walk_nodes
+    returned_nodes = [node for node in walk_nodes(return_statement) if node['op'] == 'record-return']
+    typed_return = _one(returned_nodes, 'factory result must retain one ordinary record-return initializer')
+    invocation = typed_return['initializer']['invocation']
+    if (typed_return['initializer']['mode'] != 'prvalue-call' or invocation['target'] != target
+            or len(invocation['arguments']) != 1 or invocation['arguments'][0]['variable'] != promise['id']):
+        raise IRError('factory result lost its exact promise receiver or canonical source call')
+    construction = copy.deepcopy(prefix['promise'])
+    previous_id = construction['variable']['id']
+    construction['variable'] = promise
+    for node in walk_nodes(construction):
+        if node.get('variable') == previous_id:node['variable'] = promise['id']
+    value = {'kind': 'typed-source-factory-initialization', 'schema_version': 1,
+        'function': identifier, 'prefix': prefix['fingerprint'], 'source_context': prefix['source_context'],
+        'native_capture': native['fingerprint'], 'endpoints': endpoints['fingerprint'],
+        'parameters': prefix['parameters'], 'copies': prefix['copies'], 'promise': construction,
+        'return_statement': return_statement, 'result_type': result_type,
+        'result_callee': target, 'promise_binding': promise['id'],
+        'execution_order': ['allocate-frame', 'copy-parameters', 'construct-promise',
+                            'initialize-caller-result', 'initial-await', 'complete-caller-return'],
+        'retained_objects': [copy['variable']['id'] for copy in prefix['copies']] + [promise['id']],
+        'proof_status': 'unproved',
+        'entry_status': 'unsupported; initial await, persistent frame and cleanup interpretation pending'}
+    return {**value, 'fingerprint': digest(value)}

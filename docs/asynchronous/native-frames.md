@@ -92,3 +92,21 @@ components. They do not replace the complete coroutine factory, parameter and
 promise storage, awaiter retention, program counter or destruction proof. Those
 source-frame rules and their independent Rattle/MIR correspondence remain
 unfinished.
+
+`frame_source.lower_factory_initialization` lowers the actual hidden parameter
+copies, selected promise construction and `get_return_object` result into common
+typed lifetime IR. The result initializer uses the caller-owned `record-result`;
+the hidden return reuses the same native result occurrence. Clang gives several
+implicit expressions the function-name source range, so this lowering binds the
+specific `CoroutineBodyStmt` result role, its canonical member declaration and
+its exact hidden promise receiver. It does not select by method spelling or by
+record name. The resulting artifact retains the required order: frame allocation,
+parameter copies, promise construction, caller-result initialization, initial
+await, then caller-return completion.
+
+The source initialization test covers both original coroutine bodies and rejects
+six rehashed substitutions of the promise receiver, returned occurrence and
+canonical callee. Its common IR descriptors and types are checked. This is source
+lowering evidence; complete factory execution is still unsupported until initial
+await, persistent frame storage, PC transitions and cleanup have a checked
+interpretation. No source/kernel, MIR or progress theorem follows from this test.
