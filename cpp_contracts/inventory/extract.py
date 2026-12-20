@@ -13,7 +13,7 @@ from .clang import Clang
 
 
 FUNCTION_KINDS = {"FunctionDecl", "CXXMethod", "CXXConstructor", "CXXDestructor",
-                  "ConversionFunction", "FunctionTemplate"}
+                  "CXXConversion", "FunctionTemplate"}
 TEMPLATE_KINDS = {"ClassTemplate", "ClassTemplatePartialSpecialization", "FunctionTemplate"}
 PARAMETER_KINDS = {"TemplateTypeParameter", "NonTypeTemplateParameter", "TemplateTemplateParameter"}
 EXCLUDED_PARTS = {"test", "tests", "app", "apps", "vendor", "vendored", "third_party",
