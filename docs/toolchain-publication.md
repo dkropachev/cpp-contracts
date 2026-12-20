@@ -48,7 +48,9 @@ The hook reads its path from the runner process environment; the pinned official
 workflow's action/container setup steps. The validation subprocess has a
 20-second bound. A failed hook alone does not suppress later `always()` steps in
 runner 2.338.2; the shell therefore stops its entire listener process group,
-including itself, on failure or timeout. The coordinator runs outside that group
+including itself, on failure or timeout. Marker creation runs in a subshell
+whose failure is handled explicitly, including under the runner's `sh -e` or
+`bash -e -o pipefail` invocation. The coordinator runs outside that group
 and polls the rejection marker every 0.2 seconds. If writing that marker fails,
 the stopped group remains unable to run steps until the coordinator's 75-minute
 listener deadline kills it. The outer dispatcher also removes its container.

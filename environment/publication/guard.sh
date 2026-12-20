@@ -5,7 +5,7 @@
 if timeout --foreground --kill-after=5s 20s python3 /publication/publish_toolchain.py _guard; then
     exit 0
 fi
-: > /tmp/publication-guard-rejected
+(: > /tmp/publication-guard-rejected) || true
 kill -STOP 0
 kill -KILL 0
 exit 1

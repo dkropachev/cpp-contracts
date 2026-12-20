@@ -70,6 +70,25 @@ class PublicationTests(unittest.TestCase):
                 publication.supervise_listener([sys.executable, '-c', program], os.environ.copy(), rejected, timeout=5)
             self.assertFalse(continued.exists())
 
+    def test_guard_marker_failure_still_stops_group_under_runner_shells(self):
+        guard = Path(__file__).parents[1] / 'environment/publication/guard.sh'
+        helper = Path(__file__).parents[1] / 'scripts/publish_toolchain.py'
+        for shell in (['/bin/sh', '-e'], ['/bin/bash', '--noprofile', '--norc', '-e', '-o', 'pipefail']):
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory() as temporary:
+                directory = Path(temporary)
+                marker = directory / 'cannot-write-marker'
+                marker.mkdir()  # Redirection fails even for a privileged test user.
+                continued = directory / 'continued'
+                script = directory / 'guard.sh'
+                script.write_text(guard.read_text().replace('/publication/publish_toolchain.py', str(helper))
+                                  .replace('/tmp/publication-guard-rejected', str(marker)))
+                # No expected dispatch exists: validation must fail. The outer
+                # shell models a later always() step after the hook returns.
+                args = ['/bin/sh', '-c', '"$@"; touch "' + str(continued) + '"', 'probe', *shell, str(script)]
+                with self.assertRaisesRegex(publication.PublicationError, 'deadline exceeded'):
+                    publication.supervise_listener(args, os.environ.copy(), directory / 'unwritten-marker', timeout=0.5)
+                self.assertFalse(continued.exists())
+
     def test_installed_lock_and_later_whiteout_are_checked(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / 'image.tar'
