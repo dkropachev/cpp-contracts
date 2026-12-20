@@ -5,6 +5,7 @@ A separate Rattle emitter/correspondence theorem is required for acceptance.
 """
 
 import json
+import copy
 from dataclasses import dataclass
 
 from cpp_contracts.ir.schema import IRError
@@ -72,12 +73,19 @@ class Binding:
 
 
 class Reify:
-    def __init__(self, report, profile_id, function_id, contracts_report=None):
+    def __init__(self, report, profile_id, function_id, contracts_report=None, *, validator=None, implementation=None, context=None):
         from .schema import validate
         from . import current_implementation
-        validate(report)
-        if report["implementation"] != current_implementation():
+        if (validator is None) != (implementation is None):
+            raise Unsupported("source adapter requires both validation and implementation callbacks")
+        validator = validate if validator is None else validator
+        implementation = current_implementation if implementation is None else implementation
+        if not callable(validator) or not callable(implementation):
+            raise Unsupported("source adapter callbacks must be installed callables")
+        validator(report)
+        if report["implementation"] != implementation():
             raise IRError("lifetime extractor implementation changed")
+        self.context = copy.deepcopy(context or {})
         profile = next((p for p in report["profiles"] if p["id"] == profile_id), None)
         if not profile or profile["status"] != "extracted":
             raise Unsupported("profile was not extracted")

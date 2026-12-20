@@ -108,6 +108,52 @@ a supplied expectation is never an assumed source behavior. An assessment that
 omits these extra expectations establishes only its stated partial-correctness
 components and supplies no nonvacuous completion evidence.
 
+## Installed component adapters
+
+`generate_component(..., adapter=adapter)` and
+`LifetimeStrategy(adapter=adapter, expected_outcomes=...)` accept an explicit
+`cpp_contracts.lifetime.adapters.ComponentAdapter`. Source annotations and JSON
+reports cannot select or import a Python implementation. Omitting the adapter
+retains the strict lifetime validator and rejects unknown dialects and operations.
+The adapter fields are:
+
+- `extension`: the installed shared-IR extraction descriptor, including its
+  validator and implementation identity.
+- `Reifier`: a subclass of `Reify`; ordinary function, statement and expression
+  dispatch stays in the shared generator.
+- `algebra_source`: the installed source file emitted as `Lifetime.antt`.
+- `operations`: the common `BASE_OPERATIONS` tuple plus declared identifiers.
+- `configuration`: JSON configuration copied at construction.
+- `algebra_dependencies`: additional flat module names such as
+  `ScalarLifetime.antt`, mapped to installed source paths.
+- `protocol_version`: exactly `1`.
+
+The generator declares and retains every algebra module. An owned wrapper can
+import the original generic algebra as `cpp_contracts_checked.ScalarLifetime`
+and extend it without copying its rules. Dependency names must be distinct
+identifier-based `.antt` filenames; nested module paths are currently rejected.
+The adapter algebra must preserve the `Code`/`run` interface, natural-valued
+inputs and store, and the existing status, payload, lifetime and storage meanings.
+These are explicit semantic obligations of an installed adapter, not facts proved
+by an identity hash or by the hook itself.
+
+Before recursive dispatch, `Reify.context` contains the adapter identity and
+configuration, whole IR/contracts input fingerprint, canonical function/profile,
+source revision/root, profile fingerprint and original observing contexts/source
+references. The constructor accepts paired `validator` and `implementation`
+callbacks for this composition; both must be supplied together. The generator
+checks that source inputs, context and adapter identity stay unchanged and retains
+them in `specification/inputs`. The encoding receipt includes both the reifier's
+intermediate program and its exact emitted algebra term. It hashes the adapter helper, reifier and extraction
+callback Python sources, combined core/extension identity, protocol, configuration,
+operation names and every emitted algebra file. The strategy binds that identity.
+
+Adapters emit model terms, never verdicts. Additional claims cannot replace the
+required contract, safety, ownership or expected-outcome obligations. The shared
+checker still invokes the actual elaborator and both kernels; the full generator
+still rejects missing Rattle/MIR correspondence. This hook supplies no coroutine,
+root-record, template, partial-construction or progress rule by itself.
+
 ## Evidence and assumptions
 
 The shared verifier owns fresh source capture, typed joins, tool invocation,

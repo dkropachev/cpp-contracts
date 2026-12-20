@@ -1,0 +1,5 @@
+pub from cpp_contracts_checked.ScalarLifetime use Expr, literal, input, cell, add, subtract, multiply, equal, less, less_equal, both, either, negate, nonzero, convert, select, Code, skip, sequence, write, require, assertion, pointer_guard, branch, finish, cleanup, invoke, recover, nonthrowing, run
+from cpp_contracts_checked.Guard use guard
+
+abbrev pub adapter_guard : Code → Code
+adapter_guard body = sequence (require (literal guard)) body
