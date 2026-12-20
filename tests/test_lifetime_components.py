@@ -1,6 +1,7 @@
 """Real generic-lifetime proofs. Full source/MIR verification remains unproved."""
 import json
 import itertools
+import hashlib
 import os
 from pathlib import Path
 import shutil
@@ -347,10 +348,11 @@ all_selectors known = coverage 3 known.index _ (λ index small is. selected inde
         # Even negative modeled paths execute no native dangling-pointer access.
         from cpp_contracts.lifetime.rattle import Emit
         from cpp_contracts.lifetime.target import simplified_program
-        sources=[];checks=[];cases=0
+        sources=[];checks=[];cases=0;groups=[]
         names=(*POSITIVE,'double_cleanup','missing_cleanup','broken_ownership','use_after_lifetime',
             'constructor_failure','parameter_uaf','nonvoid_fallthrough','default_uninitialized','nested_broken_ownership','nested_double_cleanup')
         for index,name in enumerate(names):
+            source_begin,check_begin,case_begin=len(sources),len(checks),cases
             function=self.functions[name];emitter=Emit(self.ir,'c++23-dev',function['id'],self.contracts)
             original=emitter.render()
             choices={'p'+str(i)for i,item in enumerate(emitter.inputs)if item['kind']!='source-parameter'}
@@ -388,11 +390,41 @@ all_selectors known = coverage 3 known.index _ (λ index small is. selected inde
                             'nested_broken_ownership':5,'nested_double_cleanup':4}[name]
                         checks.append(f'assert_eq!({call(0)},{status});')
                     cases+=1
+            groups.append({'name':name,'sources':sources[source_begin:],'checks':checks[check_begin:],
+                           'cases':cases-case_begin})
         source=self.artifacts/'independent-executable.rs';binary=self.artifacts/'independent-executable'
         source.write_text('\n'.join(sources)+'\nfn main() {\n'+'\n'.join(checks)+f'\nprintln!("{cases} modeled executions");\n}}\n')
-        compiled=subprocess.run(['rustc','--edition=2024','-Awarnings',str(source),'-o',str(binary)],text=True,capture_output=True,timeout=120)
-        (self.artifacts/'independent-executable-build.log').write_text(compiled.stdout+compiled.stderr)
-        self.assertEqual(compiled.returncode,0,compiled.stderr)
-        process=subprocess.run([binary],text=True,capture_output=True,timeout=60)
-        (self.artifacts/'independent-executable-native.log').write_text(process.stdout+process.stderr)
-        self.assertEqual(process.returncode,0,process.stderr)
+        # Retain the byte-identical whole corpus, but compile small independent
+        # groups so ordinary native checking fits the 8GiB development limit.
+        # Every emitted/simplified body and every original assertion appears
+        # once in a fresh batch; no previous target executable is reused.
+        manifest=[];build_logs=[];native_logs=[]
+        compiler=Path(subprocess.check_output(['rustup','which','rustc'],text=True,timeout=30).strip())
+        tool={'path':str(compiler),'sha256':hashlib.sha256(compiler.read_bytes()).hexdigest(),
+              'version':subprocess.check_output(['rustc','-vV'],text=True,timeout=30)}
+        for start in range(0,len(groups),4):
+            batch=groups[start:start+4];stem=self.artifacts/f'independent-executable-{start//4}'
+            batch_source=stem.with_suffix('.rs')
+            count=sum(group['cases']for group in batch)
+            batch_source.write_text('\n'.join(text for group in batch for text in group['sources'])+
+                '\nfn main() {\n'+'\n'.join(text for group in batch for text in group['checks'])+
+                f'\nprintln!("{count} modeled executions");\n}}\n')
+            compiled=subprocess.run(['rustc','--edition=2024','-Awarnings',str(batch_source),'-o',str(stem)],
+                text=True,capture_output=True,timeout=120)
+            stem.with_suffix('.build.log').write_text(compiled.stdout+compiled.stderr)
+            self.assertEqual(compiled.returncode,0,f'{batch_source}: {compiled.stderr}')
+            process=subprocess.run([stem],text=True,capture_output=True,timeout=60)
+            stem.with_suffix('.native.log').write_text(process.stdout+process.stderr)
+            self.assertEqual(process.returncode,0,f'{batch_source}: {process.stderr}')
+            build_logs.append(compiled.stdout+compiled.stderr);native_logs.append(process.stdout+process.stderr)
+            manifest.append({'targets':[group['name']for group in batch],'cases':count,
+                'assertions':sum(len(group['checks'])for group in batch),'tool':tool,
+                'source_sha256':hashlib.sha256(batch_source.read_bytes()).hexdigest(),
+                'executable_sha256':hashlib.sha256(stem.read_bytes()).hexdigest(),
+                'build_exit':compiled.returncode,'native_exit':process.returncode})
+        self.assertEqual([name for batch in manifest for name in batch['targets']],list(names))
+        self.assertEqual(sum(batch['cases']for batch in manifest),cases)
+        self.assertEqual(sum(batch['assertions']for batch in manifest),len(checks))
+        (self.artifacts/'independent-executable-batches.json').write_text(json.dumps(manifest,indent=2))
+        (self.artifacts/'independent-executable-build.log').write_text(''.join(build_logs))
+        (self.artifacts/'independent-executable-native.log').write_text(''.join(native_logs))
