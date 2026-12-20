@@ -1,0 +1,129 @@
+# Record lifetime extension (development)
+
+`extract_lifetime` opts into the record lifetime dialect through the shared IR
+extractor. `LifetimeStrategy` supplies actual AnTT source components to the shared
+`assess_source_contracts` API. Full `verify` is explicitly unsupported until an
+independent Rattle emitter and its state correspondence theorem are checked.
+Passing component proofs leave every target and the global report **unproved**.
+Issue #10 acceptance and executable assurance are not claimed.
+
+The actual Clang constructor, move constructor, destructor, helper and member
+bodies are canonical internal dependencies. No class name, annotation or ghost
+resource replaces a first-party body with an ownership axiom. Member initializers
+run in field declaration order. Only completed automatic objects enter the cleanup
+stack. Scopes invoke destructors in reverse order on fallthrough, return, break,
+continue and exception propagation. A destructor exception replaces a pending
+return; a second exception during unwinding terminates. No final heap or cleanup
+guarantee is made after termination or undefined behavior.
+
+The source rules cover scalar/pointer-field records, references to local records,
+explicit special members, statically dispatched calls and explicit destruction.
+Moves execute the original constructor body: copying a pointer and nulling its
+source changes actual modeled fields. Fixtures also expose a scalar moved-from
+state. The explicit literal `noexcept(false)` member specification is recognized
+from Clang's function type; other computed specifications remain
+unsupported. Failed construction never invokes that incomplete object's destructor.
+Completed scalar fields end; raw dynamic resources not released by a throwing
+constructor remain visible as leaks. Scalar-new initializer failure releases its
+reserved allocation before propagating the exception.
+
+Record subobjects/bases, implicit/defaulted special members, virtual dispatch,
+record temporaries, aggregate initialization, dynamic record allocation, nontrivial
+exception objects and rethrow remain unsupported. The containing function and its
+callers retain explicit unsupported dependency outcomes. This includes partial
+construction of record subobjects; no proof of that missing rule is implied.
+
+## Generic source components
+
+`Lifetime.antt` defines a generic store, scalar-expression, lifetime and control
+algebra. `algebra.py` reifies the complete finite source call closure, assigning
+fresh per-call object identities and keeping allocation/source maps. No source
+helper is replaced by its contract. Object blocks retain value, lifetime,
+initialization and storage cells. Status distinguishes return, exception,
+termination, undefined behavior, ownership/invariant failure and an incomplete
+invalid-pointer-value boundary. Exception payloads
+share the result cell selected by status; handlers preserve the payload.
+
+The current proof subset has unsigned 32/64-bit or boolean scalar source inputs,
+finite acyclic calls, initialized locals/fields, scalar heap allocation and the supported
+record rules. Source and environmental inputs are separate: every static allocation
+and explicit throw has an independent boolean failure choice. Proofs quantify all
+machine source inputs and exhaust both environmental choices; no source precondition
+is strengthened to make a proof pass. Loops and recursion require induction and
+are rejected by this finite backend. Safety is separate from progress; neither
+component checking nor native execution proves eventual completion.
+
+Typed contract joins use canonical function IDs, profiles and source/dependency
+fingerprints. Defining-type joins use the shared canonical record ID and USR.
+Scalar type invariants and nullable owned scalar-new pointer fields are monitored
+at completed construction and function boundaries, including exceptional exits.
+Owned fields require initialized, live storage and separation from other completed
+owners. Moved-from null fields hold no resource. Failure of a monitor is a distinct
+ownership/invariant outcome, rather than C++ undefined behavior.
+
+Source `requires`, scalar `ensures`, snapshots, literal boolean `throws` and
+one original-AST-typed scalar exception predicate are translated into checked
+obligations. The exceptional payload retains its exact machine type. An empty external `modifies` footprint is
+supported for this closed scalar-input subset: effects are confined to source
+locals and fresh allocations; external-memory inputs, globals and external calls
+have no entry model. Nonempty footprints, multiple typed exception alternatives,
+borrowed-resource ghost predicates, named models and handwritten proof adapters
+need further rules and are rejected. Typed loop invariants retain their actual
+source anchors and produce an explicit induction requirement.
+
+Both kernels check the source contract, defined-behavior safety and ownership/
+cleanup statements. Every positive fixture also checks expected normal/caught/escaping/terminating
+outcomes for every environmental choice, including exact values and exception
+types/payloads. An always-terminating encoding cannot satisfy these expectations. Separate concrete counter-obligations check double cleanup,
+use after lifetime, missing cleanup, broken ownership and failed-construction leaks.
+A failed proof alone remains unproved; counter-obligations remain component evidence
+until the independent Rattle correspondence boundary is checked.
+
+## Declaring expected outcomes
+
+Pass `LifetimeStrategy(expected_outcomes={canonical_function_id: cases})` to
+`assess_source_contracts`. Each case has `choices` (the full vector of environmental
+0/1 values), `kind` (`normal`, `exception` or `terminate`), and an exact `value`
+for a normal result. A value is a nonnegative literal or `{"entry": "parameter"}`.
+Exceptional cases require `exception_type`, the original canonical IR type, and
+may specify a scalar payload with `value`. Termination promises no final value.
+For example, a scalar-new failure uses
+`{"kind": "external-exception", "cpp": "std::bad_alloc"}`.
+
+`Reify(ir, profile_id, function_id, contracts).inputs` and the retained
+`specification/inputs/encoding.json` identify the exact environmental slots,
+source nodes and canonical call contexts. Source parameters are separate slots
+and never split or restricted by these cases. All environmental vectors must be
+covered exactly once. Configuration is hashed in the strategy identity. The
+additional `obligations.expected_outcomes` statement is checked by both kernels;
+a supplied expectation is never an assumed source behavior. An assessment that
+omits these extra expectations establishes only its stated partial-correctness
+components and supplies no nonvacuous completion evidence.
+
+## Evidence and assumptions
+
+The shared verifier owns fresh source capture, typed joins, tool invocation,
+manifest and input freshness, theorem/no-axioms receipts and outcome classification.
+The lifetime strategy has no status-setting path. Its full generator rejects the
+missing Rattle relation instead of supplying a placeholder counterpart. Retained
+projects include original IR/contracts, source-located object/encoding maps, the
+generic semantics, exact theorem statements, elaborator logs and both-kernel logs.
+The lifetime implementation identity includes the shared canonical-record helper
+sources and is combined with the core inventory/IR identity.
+
+Source guarantees trust pinned Clang/extraction, the reifier and declared semantics,
+the contract translator and installed AnTT elaborator/kernels/native natural
+extension. `standard-scalar-allocation-v1` assumes fresh aligned scalar storage or
+`std::bad_alloc`, standard release, and no unobserved replacement allocator.
+`cxx-scalar-exception-unwinding-v1` assumes the selected platform invokes C++ cleanup
+frames and matches scalar handlers as modeled; exception-storage failure terminates.
+These boundaries are explicit in shared reports and would make a successful full
+proof conditional. Internal unproved functions are never external assumptions.
+
+`tests/test_lifetime.py` compiles the actual C++ fixture in six declared profiles,
+compares source results and compiler-instrumented destructor traces, injects
+reference allocation failures and runs ASan/LSan negatives. Instrumentation is
+supplemental; it is not the verification semantics. `test_lifetime_components.py`
+uses the shared source assessor and real AnTT/both-kernel executables. Its source
+assessment is always unproved. Set `CPP_CONTRACTS_TEST_ARTIFACTS` to a fresh path
+to retain source, contracts, encodings, projects and receipts.
