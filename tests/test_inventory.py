@@ -1,6 +1,7 @@
 """Integration checks against the pinned real Clang AST, not mock cursors."""
 
 import copy
+from contextlib import contextmanager
 import hashlib
 import json
 import os
@@ -19,6 +20,13 @@ from cpp_contracts.inventory.clang import Clang
 
 FIXTURES = Path(__file__).parent / "fixtures" / "inventory"
 ENVIRONMENT = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", Path(__file__).parents[1] / "environment"))
+
+
+@contextmanager
+def parsed_with_mutation(parse, clang, path, arguments, mutation):
+    with parse(clang, path, arguments) as unit:
+        mutation()
+        yield unit
 
 
 class InventoryTests(unittest.TestCase):
@@ -215,13 +223,13 @@ class InventoryTests(unittest.TestCase):
         changed = False
 
         def parse_then_mutate(clang, path, arguments):
-            nonlocal changed
-            unit = parse(clang, path, arguments)
-            if not changed:
-                with executable.open("ab") as stream:
-                    stream.write(b"\0changed-during-extraction\0")
-                changed = True
-            return unit
+            def mutate():
+                nonlocal changed
+                if not changed:
+                    with executable.open("ab") as stream:
+                        stream.write(b"\0changed-during-extraction\0")
+                    changed = True
+            return parsed_with_mutation(parse, clang, path, arguments, mutate)
 
         with patch.dict(os.environ, {"CLANGXX": str(executable)}):
             with patch.object(Clang, "parse", parse_then_mutate):
@@ -247,10 +255,10 @@ class InventoryTests(unittest.TestCase):
         source = self.root / "src/first.cc"
 
         def parse_then_edit(clang, path, arguments):
-            unit = parse(clang, path, arguments)
-            if Path(path) == source:
-                source.write_text(source.read_text().replace("definition_name + dependency_value", "definition_name + dependency_value + 1"))
-            return unit
+            def edit():
+                if Path(path) == source:
+                    source.write_text(source.read_text().replace("definition_name + dependency_value", "definition_name + dependency_value + 1"))
+            return parsed_with_mutation(parse, clang, path, arguments, edit)
 
         with patch.object(Clang, "parse", parse_then_edit):
             during = self.selected()
@@ -496,6 +504,147 @@ inline auto closure = [] { return 1; };
         after = self.selected()
         self.assertEqual(after["status"], "inventoried", after)
         self.assertEqual({entry["id"] for entry in after["functions"]}, original_ids)
+
+    def test_direct_macro_declaration_orders_share_constraint_identity(self):
+        (self.root / "include/declaration.hh").write_text('''
+#pragma once
+template<class T> requires(sizeof(T) > 1) int f(T x);
+template<class T> int h(T left) requires requires { left.left; };
+template<class T, class Mapper> requires requires(T value, Mapper mapper) { mapper(value); } int local(Mapper mapper);
+''')
+        (self.root / "include/definition.hh").write_text('''
+#pragma once
+#define DEFINE_F template<class U> requires(sizeof(U) > 1) int f(U value) { return 0; }
+#define DEFINE_H template<class V> int h(V right) requires requires { right.left; } { return 0; }
+#define DEFINE_LOCAL template<class A, class B> requires requires(A item, B operation) { operation(item); } int local(B mapper) { return 0; }
+DEFINE_F
+DEFINE_H
+DEFINE_LOCAL
+''')
+        self.commands = []
+        sources = {'first': '#include "declaration.hh"\n#include "definition.hh"\n',
+                   'second': '#include "../include/../include/definition.hh"\n',
+                   'third': '#include "../include/declaration.hh"\n'}
+        for name, text in sources.items():
+            file = self.root / f"src/{name}.cc"
+            file.write_text(text)
+            self.commands.append({"directory": str(self.root), "file": str(file),
+                                  "arguments": ["clang++", "-Iinclude", "-c", str(file)]})
+        self.write_commands()
+        identities = None
+        for profile in self.run_inventory()["profiles"]:
+            self.assertEqual(profile["status"], "inventoried", profile)
+            self.assertEqual(len(profile["functions"]), 3)
+            for entry in profile["functions"]:
+                self.assertEqual(len(entry["declarations"]), 2)
+                self.assertEqual(len(entry["translation_units"]), 3)
+                self.assertEqual(entry["classification"], "definition")
+            actual = {entry["id"] for entry in profile["functions"]}
+            identities = identities or actual
+            self.assertEqual(actual, identities)
+        self.assert_source_cursor_bindings()
+
+    def test_macro_generated_specialization_retains_separate_annotation_identity(self):
+        header = self.root / "include/specialization.hh"
+        header.write_text('''
+#pragma once
+#define BOTH template<class T> int f(T) { return 0; } \\
+             template<> int f<int>(int) { return 1; }
+BOTH
+#define DECL(PARAMETERS, TYPE) template<PARAMETERS> int g(TYPE) { return 0; }
+#define GENS DECL(class U, U) DECL(, int)
+GENS
+inline int call_g() { return g(2.0); }
+''')
+        for name in ("first", "second"):
+            (self.root / f"src/{name}.cc").write_text('#include "specialization.hh"\n')
+        for profile in self.run_inventory()["profiles"]:
+            self.assertEqual(profile["status"], "inventoried", profile)
+            entries = [entry for entry in profile["functions"] if entry["qualified_name"] == "f"]
+            self.assertEqual(len(entries), 2)
+            self.assertEqual({entry["kind"] for entry in entries}, {"FunctionTemplate", "FunctionDecl"})
+            self.assertEqual(len({entry["id"] for entry in entries}), 2)
+            self.assertEqual(len({entry["declarations"][0]["location"]["offset"] for entry in entries}), 1)
+            self.assertEqual(len({entry["declarations"][0]["spelling_location"]["offset"] for entry in entries}), 2)
+            self.assertTrue(all(entry["annotation_required"] and entry["ownership"] == "definition" for entry in entries))
+            generated = [entry for entry in profile["functions"] if entry["qualified_name"] == "g"]
+            self.assertEqual(len(generated), 2)
+            self.assertEqual({entry["kind"] for entry in generated}, {"FunctionTemplate", "FunctionDecl"})
+            primary = next(entry for entry in generated if entry["kind"] == "FunctionTemplate")
+            call = self.by_name(profile)["call_g"]
+            self.assertTrue(call["references"])
+            self.assertTrue(all(reference["id"] == primary["id"] for reference in call["references"]))
+        self.assert_source_cursor_bindings()
+
+    def test_macro_lambda_spelling_anchors_and_ambiguous_nested_expansions(self):
+        header = self.root / "include/lambda_macros.hh"
+        header.write_text('''
+#pragma once
+#define LAMBDAS inline auto one = [] { return 1; }; inline auto two = [] { return 2; };
+LAMBDAS
+''')
+        for name in ("first", "second"):
+            (self.root / f"src/{name}.cc").write_text('#include "lambda_macros.hh"\n')
+        for profile in self.run_inventory()["profiles"]:
+            self.assertEqual(profile["status"], "inventoried", profile)
+            entries = profile["functions"]
+            self.assertEqual(len(entries), 2)
+            self.assertEqual(len({entry["id"] for entry in entries}), 2)
+            self.assertTrue(all(any("spelling_anchor" in context for context in entry["contexts"]) for entry in entries))
+        self.assert_source_cursor_bindings()
+        header.write_text('''
+#pragma once
+#define INNER [] { return 1; }
+#define LAMBDAS inline auto one = INNER; inline auto two = INNER;
+LAMBDAS
+''')
+        profile = self.selected()
+        self.assertEqual(profile["status"], "unsupported")
+        self.assertIn("distinct canonical Clang declarations", profile["reason"])
+        self.assertEqual(profile["functions"], [])
+
+    def test_native_nul_arguments_are_rejected_before_allocation(self):
+        clang = Clang()
+        for path, arguments in ((self.root / "src/first.cc", ["-DVALUE=1\0junk"]),
+                                (str(self.root / "src/first.cc") + "\0junk", [])):
+            with patch.object(clang, "createIndex", wraps=clang.createIndex) as create:
+                with self.assertRaisesRegex(ValueError, "NUL"):
+                    clang.parse(path, arguments)
+                create.assert_not_called()
+        self.commands[0]["arguments"].append("-DVALUE=1\0junk")
+        self.write_commands()
+        with self.assertRaisesRegex(InventoryError, "NUL"):
+            self.selected()
+
+    def test_empty_driver_version_is_a_clean_environment_error(self):
+        driver = self.root / "empty-driver"
+        driver.write_text('#!/bin/sh\nexit 0\n')
+        driver.chmod(0o755)
+        output = self.root / "inventory.json"
+        output.write_text("stale result")
+        command = [sys.executable, "-m", "cpp_contracts.inventory", "--source-root", str(self.root),
+                   "--compilation-database", str(self.database), "--profiles", str(ENVIRONMENT / "profiles.json"),
+                   "--toolchain-lock", str(ENVIRONMENT / "toolchain.lock.json"), "--output", str(output)]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=30,
+                                env={**os.environ, "CLANGXX": str(driver)})
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("no version output", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse(output.exists())
+
+    def test_post_parse_mutation_failure_closes_native_resources(self):
+        clang = Clang()
+        def fail():
+            raise OSError("mutation failed")
+        with patch.object(clang, "disposeTranslationUnit", wraps=clang.disposeTranslationUnit) as unit_dispose:
+            with patch.object(clang, "disposeIndex", wraps=clang.disposeIndex) as index_dispose:
+                with self.assertRaisesRegex(OSError, "mutation failed"):
+                    with parsed_with_mutation(Clang.parse, clang, self.root / "src/first.cc",
+                                              ["-I" + str(self.root / "include"), "-std=c++23"], fail):
+                        self.fail("mutation failure must precede the yielded TU")
+                unit_dispose.assert_called_once()
+                index_dispose.assert_called_once()
+                self.assertEqual(clang._unit_epochs, {})
 
     def test_defaulted_exception_inference_preserves_source_identity_and_observations(self):
         header = self.root / "include/deferred.hh"

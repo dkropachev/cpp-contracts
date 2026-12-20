@@ -21,6 +21,7 @@ EXCLUDED_PARTS = {"test", "tests", "app", "apps", "vendor", "vendored", "third_p
                   "third-party", "external", "generated", "build", "_build", ".git"}
 ANONYMOUS_LOCATION = re.compile(
     r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?P<decoration>lambda|unnamed struct|unnamed class|unnamed union|anonymous struct|anonymous class|anonymous union) at (?P<filename>.*?):(?P<line>[0-9]+):(?P<column>[0-9]+)\)''')
+PRINTED_TOKEN = re.compile(r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|[A-Za-z_][A-Za-z_0-9]*|[0-9]+|::|->|\.\.\.|[^\s]''')
 
 
 class InventoryError(ValueError):
@@ -47,6 +48,10 @@ class Source:
         self.type_epoch = None
         self.type_macros = {}
         self.type_macros_loaded = False
+        self.identity_epoch = None
+        self.identities = {}
+        self.specialization_epoch = None
+        self.source_specializations = set()
         self.prefixes = [Path(prefix) for prefix in include_prefixes]
         self.excludes = [Path(prefix) for prefix in exclude_prefixes]
         if not self.prefixes or any(prefix.is_absolute() or ".." in prefix.parts for prefix in [*self.prefixes, *self.excludes]):
@@ -104,7 +109,7 @@ class Source:
 
 
 def _constraint_key(clang, cursor, source):
-    """Token identity of canonical constraints, with bound names normalized.
+    """Native constraint expression identity, with bound declarations normalized.
 
     libclang USRs and function types omit associated constraints. The canonical
     declaration supplies the shared spelling for all its redeclarations.
@@ -116,33 +121,22 @@ def _constraint_key(clang, cursor, source):
     cache_key = (cursor.kind, cursor.xdata, *cursor.data)
     if cache_key in source.constraint_cache:
         return source.constraint_cache[cache_key]
-    extent = clang.getCursorExtent(cursor)
     children = clang.children(cursor)
-    body = next((child for child in children if clang.kind(child) in {"CompoundStmt", "CXXTryStmt"}), None)
-    if body is not None:
-        extent = clang.getRange(clang.getRangeStart(extent), clang.getRangeStart(clang.getCursorExtent(body)))
-    begin = clang.location(clang.getRangeStart(extent))
-    end = clang.location(clang.getRangeEnd(extent))
-    tokens = clang.tokens(cursor, extent, annotate=True)
-    if clang.kind(cursor) in {"ClassTemplate", "ClassTemplatePartialSpecialization"}:
-        name_offset = clang.location(clang.getCursorLocation(cursor))["offset"]
-        cutoff = next((index for index, token in enumerate(tokens)
-                       if token["location"]["offset"] > name_offset and token["spelling"] == "{"
-                       and clang.kind(token["cursor"]) in {"ClassTemplate", "ClassTemplatePartialSpecialization", "ClassDecl", "StructDecl"}), len(tokens))
-        tokens = tokens[:cutoff]
-    else:
+    initializer_boundary = None
+    if clang.kind(cursor) == "CXXConstructor":
         # A constructor's member-initializer list is implementation, not an
         # associated constraint. Token annotations distinguish this colon from
         # a conditional-expression colon nested inside a constraint.
-        cutoff = next((index for index, token in enumerate(tokens)
-                       if token["spelling"] == ":" and clang.kind(token["cursor"]) == "CXXConstructor"), len(tokens))
-        tokens = tokens[:cutoff]
-    spellings = [token["spelling"] for token in tokens]
+        colon = next((token for token in clang.tokens(cursor, annotate=True)
+                      if token["spelling"] == ":" and clang.kind(token["cursor"]) == "CXXConstructor"), None)
+        if colon is not None:
+            initializer_boundary = source.location(colon["location"])
     def key(declaration):
         canonical = clang.getCanonicalCursor(declaration)
         return (canonical.kind, canonical.xdata, *canonical.data)
 
     bindings = {}
+    binding_names = {}
 
     def collect(nodes, prefix, recurse=False):
         index = 0
@@ -150,6 +144,9 @@ def _constraint_key(clang, cursor, source):
             kind = clang.kind(child)
             if kind in PARAMETER_KINDS or kind == "ParmDecl":
                 bindings[key(child)] = prefix + str(index)
+                name = clang.string(clang.getCursorSpelling(child))
+                if name:
+                    binding_names.setdefault(name, set()).add(prefix + str(index))
                 index += 1
             elif recurse and kind not in {"CompoundStmt", "CXXTryStmt"}:
                 collect(clang.children(child), prefix + str(index) + ".", True)
@@ -166,18 +163,116 @@ def _constraint_key(clang, cursor, source):
         # the same text as its base parameter is a different identifier role.
         return bindings.get(key(referenced), token["spelling"])
 
-    result = []
-    if "requires" in spellings:
-        result.append({"kind": "requires", "tokens": [normalize(token) for token in tokens[spellings.index("requires"):]]})
-    macro_expression = any(clang.kind(child) not in PARAMETER_KINDS | {"ParmDecl", "CompoundStmt", "CXXTryStmt"}
-                           and clang.location(clang.getCursorLocation(child), spelling=True)
-                           != clang.location(clang.getCursorLocation(child)) for child in children)
-    printed = clang.declaration(cursor) if macro_expression else ""
-    if re.search(r"\brequires\b", printed):
-        # Physical tokens may expose `requires` yet retain an unexpanded macro
-        # parameter. Semantic printing distinguishes the actual expanded
-        # constraints while suppressing bodies and declaration initializers.
-        result.append({"kind": "expanded-declaration", "declaration": source.normalize(printed)})
+    # CINDEX can flatten RequiresExpr and omit dependent member names. Its
+    # semantic declaration printer retains the body after macro expansion.
+    # Tokenize only this compiler-produced text, never source discovery.
+    printed_tokens = None
+    requires_fragments = None
+    referenced_bindings = {}
+
+    def opaque_requires(allow_empty=False):
+        nonlocal printed_tokens, requires_fragments
+        if printed_tokens is None:
+            printed_tokens = PRINTED_TOKEN.findall(clang.declaration(cursor))
+            requires_fragments = []
+            index = 0
+            while index < len(printed_tokens):
+                start, probe = index, index + 1
+                if printed_tokens[index] != "requires":
+                    index += 1
+                    continue
+                if probe < len(printed_tokens) and printed_tokens[probe] == "(":
+                    depth = 1
+                    probe += 1
+                    while probe < len(printed_tokens) and depth:
+                        depth += (printed_tokens[probe] == "(") - (printed_tokens[probe] == ")")
+                        probe += 1
+                if probe >= len(printed_tokens) or printed_tokens[probe] != "{":
+                    index += 1
+                    continue
+                depth = 1
+                end = probe + 1
+                while end < len(printed_tokens) and depth:
+                    depth += (printed_tokens[end] == "{") - (printed_tokens[end] == "}")
+                    end += 1
+                requires_fragments.append(printed_tokens[start:end])
+                index = end
+        if not requires_fragments:
+            if allow_empty:
+                return None
+            raise InventoryError("Clang did not expose a requires-expression spelling")
+        fragment = requires_fragments.pop(0)
+        normalized = []
+        for index, token in enumerate(fragment):
+            candidates = referenced_bindings.get(token, binding_names.get(token, set())) if index == 0 or fragment[index - 1] not in {".", "->", "::"} else set()
+            if len(candidates) > 1:
+                raise InventoryError("ambiguous bound name in Clang requires-expression spelling")
+            normalized.append(next(iter(candidates)) if candidates else token)
+        return normalized
+
+    def expression(node):
+        kind = clang.kind(node)
+        referenced = clang.getCursorReferenced(node)
+        binding = bindings.get(key(referenced), bindings.get(key(node)))
+        nested = clang.children(node)
+        item = {"kind": kind, "type": source.normalize(clang.string(clang.getTypeSpelling(
+            clang.getCanonicalType(clang.getCursorType(node)))))}
+        if kind == "RequiresExpr" and not nested:
+            item["requires"] = opaque_requires()
+        if binding is not None:
+            item["binding"] = binding
+            name = clang.string(clang.getCursorSpelling(referenced))
+            if name:
+                referenced_bindings.setdefault(name, set()).add(binding)
+        else:
+            spelling = clang.string(clang.getCursorSpelling(node))
+            if spelling:
+                item["spelling"] = source.normalize(spelling)
+            usr = clang.string(clang.getCursorUSR(clang.getCanonicalCursor(referenced)))
+            if usr:
+                item["referenced"] = source.normalize(usr)
+        if kind.endswith("Literal") or kind in {"CXXBoolLiteralExpr", "CXXNullPtrLiteralExpr"}:
+            literal_tokens = clang.tokens(node)
+            if not literal_tokens:
+                raise InventoryError("Clang did not expose a constraint literal")
+            item["literal"] = [literal_tokens[0]["spelling"]]
+            if kind == "StringLiteral":
+                for token in literal_tokens[1:]:
+                    if token["kind"] != 3:  # CXToken_Literal; adjacent string tokens concatenate.
+                        break
+                    item["literal"].append(token["spelling"])
+        elif kind == "UnaryExpr":
+            # The trait keyword comes from the native expression's spelling
+            # range, including its macro definition rather than call-site text.
+            native_tokens = clang.tokens(node)
+            if not native_tokens:
+                raise InventoryError("Clang did not expose a constraint unary trait")
+            item["trait"] = native_tokens[0]["spelling"]
+        elif kind == "UnexposedExpr" and not nested and binding is None and not item.get("referenced"):
+            raise InventoryError("Clang did not expose a constraint expression")
+        item["children"] = [expression(child) for child in nested]
+        return item
+
+    # Associated constraint expressions are native direct children. The same
+    # semantic tree is used for direct and macro-generated declarations; source
+    # token ranges alone can retain unsubstituted macro parameters or bodies.
+    constraint_nodes = []
+    for child in children:
+        if not clang.isExpression(child.kind):
+            continue
+        location = source.location(clang.location(clang.getCursorLocation(child), spelling=True))
+        if initializer_boundary is not None and location["file"] == initializer_boundary["file"] and location["offset"] >= initializer_boundary["offset"]:
+            continue
+        constraint_nodes.append(child)
+    result = [{"kind": "expression", "ast": expression(child)} for child in constraint_nodes]
+    # CINDEX can flatten a requires-expression into references while omitting
+    # dependent member names. Preserve the compiler-rendered requirement body
+    # as well as its exposed native children.
+    while True:
+        requirement = opaque_requires(allow_empty=True)
+        if requirement is None:
+            break
+        result.append({"kind": "requires-expression", "tokens": requirement})
     for child in children:
         if clang.kind(child) not in PARAMETER_KINDS | {"ParmDecl"}:
             continue
@@ -223,25 +318,55 @@ def _contexts(clang, cursor, source):
         # contexts require a physical source anchor in addition to that USR.
         if not name or "(lambda at " in name or "(unnamed " in name or "(anonymous " in name:
             item["anonymous_anchor"] = source.location(clang.location(clang.getCursorLocation(parent)))
+            spelling_anchor = source.location(clang.location(clang.getCursorLocation(parent), spelling=True))
+            if spelling_anchor != item["anonymous_anchor"]:
+                item["spelling_anchor"] = spelling_anchor
         contexts.append(item)
         parent = clang.getCursorSemanticParent(parent)
     return list(reversed(contexts))
 
 
 def _source_pattern(clang, cursor, source):
+    unit = clang.Cursor_getTranslationUnit(cursor)
+    epoch = clang._unit_epochs[unit]
+    if source.specialization_epoch != epoch:
+        source.source_specializations.clear()
+        # Native declaration traversal exposes explicit specializations, while
+        # implicit callable instances are reached through references or hidden
+        # lambda classes. Record genuine source declarations before resolving
+        # any reference, even when macros give every location the same anchor.
+        pending = clang.children(clang.getTranslationUnitCursor(unit))
+        while pending:
+            node = pending.pop()
+            if clang.Location_isInSystemHeader(clang.getCursorLocation(node)):
+                continue
+            kind = clang.kind(node)
+            if kind in {"CompoundStmt", "CXXTryStmt"}:
+                continue
+            if kind in FUNCTION_KINDS:
+                origin = clang.getSpecializedCursorTemplate(node)
+                if origin.kind and clang.kind(origin) not in {"InvalidFile", "NoDeclFound"}:
+                    canonical = clang.getCanonicalCursor(node)
+                    source.source_specializations.add((canonical.kind, canonical.xdata, *canonical.data))
+            pending.extend(clang.children(node))
+        source.specialization_epoch = epoch
     seen = set()
     while (cursor.kind, cursor.xdata, *cursor.data) not in seen:
         seen.add((cursor.kind, cursor.xdata, *cursor.data))
         canonical = clang.getCanonicalCursor(cursor)
+        if (canonical.kind, canonical.xdata, *canonical.data) in source.source_specializations:
+            break
         specialized = clang.getSpecializedCursorTemplate(canonical)
         if not specialized.kind or clang.kind(specialized) in {"InvalidFile", "NoDeclFound"}:
             break
         location = source.location(clang.location(clang.getCursorLocation(canonical)))
         origin = source.location(clang.location(clang.getCursorLocation(specialized)))
+        spelling = source.location(clang.location(clang.getCursorLocation(canonical), spelling=True))
+        origin_spelling = source.location(clang.location(clang.getCursorLocation(specialized), spelling=True))
         # An implicitly instantiated callable lives at its template definition.
         # An explicit specialization has its own source declaration and remains
         # a separate contract owner.
-        if location == origin:
+        if location == origin and spelling == origin_spelling:
             cursor = specialized
         else:
             break
@@ -254,7 +379,9 @@ def _identity(clang, cursor, source):
     if not usr:
         raise InventoryError("function cursor has no canonical Clang USR")
     contexts = _contexts(clang, canonical, source)
-    anchors = [item["anonymous_anchor"] for item in contexts if "anonymous_anchor" in item]
+    anchors = [({"expansion": item["anonymous_anchor"], "spelling": item["spelling_anchor"]}
+                if "spelling_anchor" in item else item["anonymous_anchor"])
+               for item in contexts if "anonymous_anchor" in item]
     # Clang USRs also collide for certain dependent member-pointer overloads.
     # Canonical type spelling retains their const/ref/type distinctions.
     type_information = _source_type(clang, canonical, source)
@@ -265,7 +392,16 @@ def _identity(clang, cursor, source):
     if clang.getCursorLinkage(canonical) in {1, 2}:  # NoLinkage / Internal
         location = source.location(clang.location(clang.getCursorLocation(canonical)))
         key["internal_source"] = location["file"]
-    return "clang:" + digest(key), usr, contexts
+    identifier = "clang:" + digest(key)
+    epoch = clang._unit_epochs[clang.Cursor_getTranslationUnit(canonical)]
+    if source.identity_epoch != epoch:
+        source.identities.clear()
+        source.identity_epoch = epoch
+    native = (canonical.kind, canonical.xdata, *canonical.data)
+    previous = source.identities.setdefault(identifier, native)
+    if previous != native:
+        raise InventoryError(f"distinct canonical Clang declarations share an inventory identity: {usr}")
+    return identifier, usr, contexts
 
 
 def _source_type(clang, cursor, source):
@@ -563,6 +699,8 @@ def _raw_arguments(command):
             raise InventoryError("invalid compilation command quoting: " + str(error)) from error
     if not isinstance(arguments, list) or not arguments or not all(isinstance(arg, str) for arg in arguments):
         raise InventoryError("compilation arguments must be a nonempty array of strings")
+    if any("\0" in value for value in [command["directory"], command["file"], *arguments]):
+        raise InventoryError("compilation command paths and arguments must not contain NUL bytes")
     return arguments
 
 
@@ -663,7 +801,10 @@ def inventory(source_root, compilation_database, profiles, toolchain_lock, *, se
     if lock["clang_version"] not in clang_version.split():
         raise InventoryError(f"libclang version {clang_version!r} differs from lock {lock['clang_version']}")
     driver = driver_identity()
-    driver_version = subprocess.run([driver["path"], "--version"], capture_output=True, text=True, check=True).stdout.splitlines()[0]
+    version_lines = subprocess.run([driver["path"], "--version"], capture_output=True, text=True, check=True).stdout.splitlines()
+    if not version_lines:
+        raise InventoryError("Clang driver --version returned no version output")
+    driver_version = version_lines[0]
     if lock["clang_version"] not in driver_version.split():
         raise InventoryError(f"Clang driver version {driver_version!r} differs from lock {lock['clang_version']}")
     git = ["git", "--no-optional-locks", "-c", "safe.directory=" + str(source.root), "-C", str(source.root)]
