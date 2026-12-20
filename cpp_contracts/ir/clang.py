@@ -2,7 +2,11 @@
 
 import ctypes as C
 
-from cpp_contracts.inventory.clang import Clang, Cursor, String, Type
+from cpp_contracts.inventory.clang import Clang, Cursor, String, Type, Range
+
+
+class SourceRangeList(C.Structure):
+    _fields_ = [("count", C.c_uint), ("ranges", C.POINTER(Range))]
 
 
 class IRClang(Clang):
@@ -25,6 +29,28 @@ class IRClang(Clang):
         self._bind("EvalResult_getAsLongLong", C.c_longlong, C.c_void_p)
         self._bind("EvalResult_getAsUnsigned", C.c_ulonglong, C.c_void_p)
         self._bind("EvalResult_dispose", None, C.c_void_p)
+        self._bind("Cursor_getMangling", String, Cursor)
+        self._bind("getAllSkippedRanges", C.POINTER(SourceRangeList), C.c_void_p)
+        self._bind("disposeSourceRangeList", None, C.POINTER(SourceRangeList))
+
+    def parse(self, path, arguments):
+        tu = super().parse(path, arguments)
+        # Retain the original invocation for independent source-evidence
+        # adapters; it does not contain or extend any native handle lifetime.
+        tu.source_path = str(path)
+        tu.source_arguments = tuple(arguments)
+        return tu
+
+    def skipped_ranges(self, tu):
+        ranges = self.getAllSkippedRanges(tu.handle)
+        if not ranges:
+            raise RuntimeError("Clang did not expose preprocessing branch evidence")
+        try:
+            return [{"begin": self.location(self.getRangeStart(ranges.contents.ranges[index])),
+                     "end": self.location(self.getRangeEnd(ranges.contents.ranges[index]))}
+                    for index in range(ranges.contents.count)]
+        finally:
+            self.disposeSourceRangeList(ranges)
 
     def token_spellings(self, cursor):
         return [token["spelling"] for token in self.tokens(cursor)]
