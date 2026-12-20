@@ -30,7 +30,9 @@ expanded coroutine AST, including compiler-synthesized calls, while the owning
 translation unit is alive. It does not generate a hand-written suspension model.
 Those functions remain explicitly unsupported until frame storage, suspension,
 resumption, cancellation and cleanup have checked semantics and correspondence.
-The [coroutine integration plan](coroutines.md) records concrete language nodes,
+The [native frame implementation status](native-frames.md) records the installed
+selected-constructor transaction, typed partial frame copies/promise construction
+and checked generic control rules. The [coroutine integration plan](coroutines.md) records concrete language nodes,
 storage transitions, canonical call roles and the remaining shared-helper boundary.
 The current source map follows actual referenced definitions transitively and
 captures explicit lexical and awaiter-temporary destructors. Native temporary

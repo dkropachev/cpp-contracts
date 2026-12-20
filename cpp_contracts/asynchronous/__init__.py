@@ -109,10 +109,10 @@ def validate(analysis):
             context = evidence["compilation_context"]
             if context["status"] == "captured":
                 if (set(context) != {"status", "profile_id", "context", "translation_unit", "working_directory", "arguments", "dependencies",
-                                            "toolchain", "profile_input_fingerprint", "source_revision", "source_dirty"}
+                                            "native_roles", "toolchain", "profile_input_fingerprint", "source_revision", "source_dirty"}
                         or any(not isinstance(context[key], str) or not context[key] for key in ("profile_id", "context", "translation_unit", "working_directory"))
                         or not isinstance(context["arguments"], list) or any(not isinstance(arg, str) for arg in context["arguments"])
-                        or not isinstance(context["dependencies"], list)):
+                        or not isinstance(context["dependencies"], list) or not isinstance(context["native_roles"], dict)):
                     raise IRError("invalid active compilation context")
                 observing = next((profile for profile in analysis["ir"]["profiles"]
                                   if profile["id"] == context["profile_id"]), None)
