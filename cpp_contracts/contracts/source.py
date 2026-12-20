@@ -17,6 +17,25 @@ class SourceError(ValueError):
     pass
 
 
+def canonical_record_identity(clang, type_, source):
+    """Return the existing contract record ID, canonical declaration USR and C++ spelling.
+
+    The type and its declaration must belong to a live translation unit. Aliases
+    and top-level cv qualifiers denote the same record; specializations retain
+    their canonical declaration identity and spelling. Non-records are rejected.
+    """
+    type_ = clang.getCanonicalType(type_)
+    declaration = clang.getTypeDeclaration(type_)
+    definition = clang.getCursorDefinition(declaration)
+    if clang.kind(definition) not in {"InvalidFile", "NoDeclFound"}:
+        declaration = definition
+    if clang.kind(declaration) not in RECORDS:
+        raise SourceError("canonical record identity requires an original record type")
+    spelling = re.sub(r"^(?:(?:const|volatile)\s+)+", "", source.normalize(clang.string(clang.getTypeSpelling(type_))))
+    usr = source.normalize(clang.string(clang.getCursorUSR(declaration)))
+    return {"id": hashlib.sha256((usr + "|" + spelling).encode()).hexdigest(), "usr": usr, "cpp": spelling}
+
+
 def source_types(report, library=None):
     """Return Python values only; no cursor/type outlives its owning TU."""
     root = Path(report["source_root"]).resolve()
@@ -30,17 +49,6 @@ def source_types(report, library=None):
     clang._bind("Type_getSizeOf", C.c_longlong, Type)
     records, functions = {}, {}
     source = SourceContext(root, report["scope"]["include_prefixes"], exclude_prefixes=report["scope"].get("exclude_prefixes", ()))
-
-    def record_declaration(type_):
-        declaration = clang.getTypeDeclaration(type_)
-        definition = clang.getCursorDefinition(declaration)
-        return definition if clang.kind(definition) not in {"InvalidFile", "NoDeclFound"} else declaration
-
-    def record_id(type_):
-        declaration = record_declaration(type_)
-        spelling = re.sub(r"^(?:(?:const|volatile)\s+)+", "", source.normalize(clang.string(clang.getTypeSpelling(type_))))
-        usr = source.normalize(clang.string(clang.getCursorUSR(declaration)))
-        return hashlib.sha256((usr + "|" + spelling).encode()).hexdigest()
 
     def type_data(type_):
         type_ = clang.getCanonicalType(type_)
@@ -64,11 +72,14 @@ def source_types(report, library=None):
         if kind in {"ConstantArray", "IncompleteArray"}:
             return {"kind": "array", "pointee": type_data(clang.getArrayElementType(type_)), "size": clang.getArraySize(type_), "cpp": cpp}
         if kind == "Record":
-            identifier = record_id(type_)
-            record_cpp = re.sub(r"^(?:(?:const|volatile)\s+)+", "", cpp)
-            declaration = record_declaration(type_)
+            identity = canonical_record_identity(clang, type_, source)
+            identifier = identity["id"]
+            declaration = clang.getTypeDeclaration(type_)
+            definition = clang.getCursorDefinition(declaration)
+            if clang.kind(definition) not in {"InvalidFile", "NoDeclFound"}:
+                declaration = definition
             if identifier not in records:
-                records[identifier] = {"id": identifier, "cpp": record_cpp, "fields": {}, "methods": {},
+                records[identifier] = {**identity, "fields": {}, "methods": {},
                                        "location": source.location(clang.location(clang.getCursorLocation(declaration)))}
                 for child in ([] if source.exclusion(clang.location(clang.getCursorLocation(declaration))["file"]) else clang.children(declaration)):
                     if clang.kind(child) == "FieldDecl":

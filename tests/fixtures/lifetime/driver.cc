@@ -27,3 +27,23 @@ int main(int argc, char** argv) {
     } catch (unsigned payload) { std::cout << "exception " << payload << '\n'; }
     catch (...) { std::cout << "exception external\n"; }
 }
+
+// Optional supplemental compiler instrumentation. These callbacks are outside
+// the extracted source TU and do not supply semantics to the verifier.
+#ifdef LIFETIME_NATIVE_TRACE
+#include <dlfcn.h>
+#include <cstdio>
+#include <cstring>
+extern "C" __attribute__((no_instrument_function))
+void __cyg_profile_func_enter(void* function, void*) {
+    Dl_info info{};
+    if (dladdr(function, &info) && info.dli_sname && std::strstr(info.dli_sname, "lifetime_fixture")
+        && std::strstr(info.dli_sname, "OwnerD")) std::fprintf(stderr, "destructor-begin %s\n", info.dli_sname);
+}
+extern "C" __attribute__((no_instrument_function))
+void __cyg_profile_func_exit(void* function, void*) {
+    Dl_info info{};
+    if (dladdr(function, &info) && info.dli_sname && std::strstr(info.dli_sname, "lifetime_fixture")
+        && std::strstr(info.dli_sname, "OwnerD")) std::fprintf(stderr, "destructor-end %s\n", info.dli_sname);
+}
+#endif

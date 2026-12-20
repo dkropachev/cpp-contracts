@@ -7,6 +7,7 @@ move constructors, destructors and member bodies are ordinary extracted callees.
 import ctypes as C
 
 from cpp_contracts.inventory import canonical_identity
+from cpp_contracts.contracts import canonical_record_identity
 from cpp_contracts.inventory.clang import Cursor
 from cpp_contracts.ir.extract import Lowerer
 from cpp_contracts.ir.schema import walk_nodes
@@ -46,8 +47,8 @@ class LifetimeLowerer(Lowerer):
                 destructor = canonical_identity(c, child, self.source)[0]
         if destructor is None:
             self.fail(cursor, "record needs an explicit first-party destructor body")
-        return {"kind": "record", "id": self.source.normalize(c.string(c.getCursorUSR(declaration))),
-                "cpp": c.string(c.getCursorSpelling(declaration)), "fields": fields, "destructor": destructor}
+        identity = canonical_record_identity(c, c.getCursorType(declaration), self.source)
+        return {"kind": "record", **identity, "fields": fields, "destructor": destructor}
 
     def type(self, type_, cursor):
         c = self.clang

@@ -9,10 +9,11 @@ import sys
 import tempfile
 import unittest
 
-from cpp_contracts.contracts import lint, scaffold
+from cpp_contracts.contracts import SourceError, canonical_record_identity, lint, scaffold
 from cpp_contracts.contracts.sidecars import selector, stub
-from cpp_contracts.contracts.source import parameter_names
-from cpp_contracts.inventory import inventory
+from cpp_contracts.contracts.source import parameter_names, source_types
+from cpp_contracts.inventory import SourceContext, inventory
+from cpp_contracts.inventory.clang import Clang
 
 
 ENVIRONMENT = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", Path(__file__).parents[1] / "environment"))
@@ -147,6 +148,64 @@ class ContractTests(unittest.TestCase):
         result = lint(self.report)
         self.assertEqual(result["status"], "passed", result["diagnostics"])
         self.assertTrue(any(t["predicates"]["invariant"] for t in result["types"]))
+
+    def test_public_record_identity_joins_aliases_templates_and_typed_invariants(self):
+        header = self.root / "api.hh"
+        header.write_text(header.read_text() + """
+namespace identity_join {
+namespace left { struct Node { int payload; }; }
+namespace right { struct Node { int payload; }; }
+template<class T> struct Box { T value; };
+using Alias = left::Node;
+inline Alias alias_probe{};
+inline const left::Node const_probe{};
+inline left::Node original_probe{};
+inline right::Node other_probe{};
+inline Box<int> int_probe{};
+inline Box<long> long_probe{};
+inline int scalar_probe = 0;
+void consume(Alias, Box<int>, Box<long>);
+}
+""")
+        self.rescan()
+        clang = Clang()
+        context = SourceContext(self.root, (".",))
+        command = self.report["profiles"][0]["translation_units"][0]
+        identities = {}
+        with clang.parse(self.root / command["file"], command["arguments"]) as tu:
+            def visit(cursor):
+                name = clang.string(clang.getCursorSpelling(cursor))
+                if clang.kind(cursor) == "VarDecl" and name.endswith("_probe"):
+                    if name == "scalar_probe":
+                        with self.assertRaises(SourceError):
+                            canonical_record_identity(clang, clang.getCursorType(cursor), context)
+                    else:
+                        identities[name] = canonical_record_identity(clang, clang.getCursorType(cursor), context)
+                for child in clang.children(cursor):
+                    visit(child)
+            visit(clang.getTranslationUnitCursor(tu.handle))
+        # Returned identities remain ordinary data after their TU is disposed.
+        self.assertEqual(identities["alias_probe"], identities["const_probe"])
+        self.assertEqual(identities["alias_probe"], identities["original_probe"])
+        self.assertEqual(len({identities[n]["id"] for n in ("original_probe", "other_probe", "int_probe", "long_probe")}), 4)
+        self.assertNotEqual(identities["int_probe"]["usr"], identities["long_probe"]["usr"])
+        records = source_types(self.report)["c++23-dev"]["records"]
+        for identity in identities.values():
+            self.assertEqual(identity, {key: records[identity["id"]][key] for key in ("id", "usr", "cpp")})
+        original = identities["original_probe"]
+        path = self.root / "api.hh.contracts.hpp"
+        lines = path.read_text().splitlines()
+        for index, line in enumerate(lines):
+            if line.startswith("//@ type ") and json.loads(line.removeprefix("//@ type "))["id"] == original["id"]:
+                lines[index] += "\n//@ invariant self.payload >= 0\n//@ ghost owns(self)"
+        path.write_text("\n".join(lines) + "\n")
+        result = lint(self.report)
+        self.assertEqual(result["status"], "passed", result["diagnostics"])
+        typed = next(t for t in result["types"] if t["type_id"] == original["id"])
+        self.assertEqual(typed["usr"], original["usr"])
+        self.assertTrue(typed["predicates"]["invariant"])
+        self.assertTrue(typed["predicates"]["ghost"])
+        self.assertEqual(typed["proof_status"], "unproved")
 
     def test_exception_outcome_and_type_model_used_by_member(self):
         self.annotate(self.entry("sample::fail"), "//@ requires true\n//@ ensures false\n//@ throws sample::Error : exception.code == 1\n//@ modifies nothing")

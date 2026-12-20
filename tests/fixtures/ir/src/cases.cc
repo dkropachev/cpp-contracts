@@ -108,6 +108,13 @@ int empty_return() {}
 
 #define SPECIMEN_ADD_ONE(x) ((x) + 1)
 int macro_add(int x) { return SPECIMEN_ADD_ONE(x); }
+#define SPECIMEN_FUNCTION int macro_parameters(int a, int b) { return a - b; }
+SPECIMEN_FUNCTION
+#define SPECIMEN_LOCALS int a = 1; int b = 2;
+int macro_locals() { SPECIMEN_LOCALS return a + b; }
+#define SPECIMEN_SHADOW int a = 7;
+int macro_shadow() { int a = 1; { SPECIMEN_SHADOW a += 1; } return a; }
+bool null_argument(decltype(nullptr) p) { return !p; }
 
 int missing(int);
 int missing_caller(int x) { return missing(x); }
