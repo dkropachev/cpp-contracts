@@ -54,6 +54,7 @@ pub data Action : Type 0 where
   finally_do : Action → Action → Action
   handle_exception : Action → Action → Action
   noexcept_body : Action → Action
+  call_function : Action → ℕ → Action
 
 abbrev pub resume : (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ)
 resume saved current = update (update (update (update current 0 (saved 0)) 1 (saved 1)) 2 (saved 2)) 3 (saved 3)
@@ -76,3 +77,7 @@ execute (handle_exception body handler) arguments state =
   let next = execute body arguments state in cond (eqb (next 0) 2) (execute handler arguments (set_outcome next 0)) next
 execute (noexcept_body body) arguments state =
   let next = execute body arguments state in cond (eqb (next 0) 2) (set_outcome next 3) next
+execute (call_function body destination) arguments state =
+  let next = execute body arguments state in
+  cond (eqb (next 0) 1) (update (set_outcome next 0) destination (next 1))
+    (cond (eqb (next 0) 0) (update next destination 0) next)
