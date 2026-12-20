@@ -1,7 +1,7 @@
 # Record lifetime extension (development)
 
 `extract_lifetime` opts into the record lifetime dialect through the shared IR
-extractor. Schema version 3 (`cpp-contracts.record-lifetime-cpp23.v3`)
+extractor. Schema version 4 (`cpp-contracts.record-lifetime-cpp23.v4`)
 invalidates earlier record reports. `LifetimeStrategy` supplies actual AnTT source components to the shared
 `assess_source_contracts` API. Full `verify` also generates an independent
 imperative Rattle program for the supported finite subset. Its state correspondence
@@ -48,8 +48,8 @@ not run. Parent destructor bodies run before reverse child cleanup, including
 when the parent body throws. A second exception during cleanup terminates.
 Persistent completion and separate lifetime flags expose repeated destruction.
 
-Bases, unresolved implicit special members, virtual dispatch,
-aggregate initialization, dynamic record allocation, nontrivial
+Bases, unresolved nontrivial implicit special members, virtual dispatch,
+nonempty aggregate initialization, dynamic record allocation, nontrivial
 exception objects and rethrow remain unsupported. The containing function and its
 callers retain explicit unsupported dependency outcomes. Default child construction
 without a resolved explicit constructor call remains unsupported.
@@ -63,7 +63,23 @@ allocation; `record-initializer` retains the actual canonical constructor or
 record-returning call. A same-type prvalue constructs at the destination, with
 no extra move or temporary destructor. The shared native AST capture supplies
 the prvalue/category occurrence fact; CIndex's constructor-looking call alone
-does not establish mandatory elision. Optional NRVO remains unsupported.
+does not establish mandatory elision.
+
+For a restricted flat record with authoritative trivial copy/move and destructor
+facts, `nrvo-body` retains one actual same-type nonvolatile automatic local and
+its selected return constructor. A new `optional-nrvo-elision` environmental
+input chooses both C++ alternatives: zero performs the selected memberwise copy
+and local cleanup; every nonzero value constructs directly in the caller-owned
+result allocation. The latter allocation remains caller-owned even if the
+constructor fails. Before the return statement runs, a completed elided local
+remains on its lexical cleanup stack; it is not yet protected as a returned
+object. Concrete execution selects `nrvo='copy'` or `'elide'`;
+the four source propositions quantify all Nat choices. Origins, call bindings,
+and layouts include the alternative's `branch_context`, without changing their
+canonical call paths. Multiple named return candidates, nontrivial special
+members, volatile candidates and other optional elision contexts remain
+unsupported. A compiler's chosen NRVO code generation does not prove the other
+permitted alternative.
 
 `materialize-record` instead owns one temporary allocation. `full-expression`
 destroys completed temporaries in reverse order independently of lexical local
@@ -94,6 +110,28 @@ memberwise initialization; a defaulted destructor has no invented user body and
 still performs represented child cleanup. Defaulted copying of record fields
 requires authoritative selected child constructors and is not inferred. Opaque
 `void*` fields may be stored and copied; no void-object dereference is admitted.
+
+Implicit flat trivial destruction and copy/move use compiler-bound language
+rules rather than invented user bodies. `traits.fields` visits the actual
+instantiated type through `clang_Type_visitFields`, including specializations
+whose CIndex record children are empty. `traits.record_fact` joins that exact
+canonical record through a shared native declaration join for an actual selected
+method and its nearest native record parent. A primary non-template declaration
+can instead join through its unique exact source extent. Neither a template
+pattern nor a spelling search supplies specialized facts. Concrete field types
+and declaration order must agree between the two observations; bases, unions,
+virtual members, mutable fields and bit fields are rejected. The enclosing
+source, dependency, toolchain and implementation fingerprints bind this capture.
+
+Such records serialize `destructor: null` together with `trivial_destruction`
+facts. Their `destroy` node has no invocation; it still checks completed-object
+and repeated-destruction guards and ends every represented lifetime. A
+`trivial-copy` node retains its actual selected, defaulted, non-deleted canonical
+constructor and initializes scalar/pointer fields in declaration order. No
+first-party nontrivial body is replaced by this rule. Explicit parent
+constructors may use that selected rule for a trivial record subobject. Empty
+aggregate `InitListExpr` initialization is admitted only with the actual native
+aggregate fact and zero fields; it invents no constructor target.
 
 Explicit `selected_definitions=(canonical_id, ...)` uses the shared extractor's
 supporting-definition closure. Its actual compiler declarations and source
