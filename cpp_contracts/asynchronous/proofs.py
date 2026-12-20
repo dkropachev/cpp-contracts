@@ -101,7 +101,7 @@ class AsyncProofStrategy(LifetimeStrategy):
     def identity(self):
         data = {"lifetime_strategy": super().identity(),
                 "proof_profile": {"protocol_version": 1, "tactic_steps": self.tactic_steps,
-                                  "literal_targets": self.literal_targets,
+                                  "literal_targets": None if self.literal_targets is None else list(self.literal_targets),
                                   "decomposition": "every-literal-environmental-vector"},
                 "module_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest()}
         return {**data, "fingerprint": digest(data)}
