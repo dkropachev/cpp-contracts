@@ -365,6 +365,50 @@ bool use_box(const BoxConvert<bool>& value) { return static_cast<bool>(value); }
                                     and not reference["external"] for reference in references))
         self.assert_source_cursor_bindings()
 
+    def test_anonymous_context_paths_follow_physical_header_identity(self):
+        (self.root / "src/net").mkdir()
+        (self.root / "src/core").mkdir()
+        (self.root / "src/net/shared.hh").write_text('''
+#pragma once
+template<class Visitor> void visit(Visitor&& visitor) {
+    auto generic = [&](auto* value) { return visitor(*value); };
+    int value = 0;
+    generic(&value);
+}
+inline auto closure = [] { return 1; };
+''')
+        self.commands = []
+        for directory, include in (("net", "shared.hh"), ("core", "../net/shared.hh")):
+            file = self.root / f"src/{directory}/unit.cc"
+            file.write_text(f'#include "{include}"\n')
+            self.commands.append({"directory": str(self.root), "file": str(file),
+                                  "arguments": ["clang++", "-c", str(file)]})
+        self.write_commands()
+        original_ids = None
+        for profile in self.run_inventory()["profiles"]:
+            self.assertEqual(profile["status"], "inventoried", profile)
+            lambdas = [entry for entry in profile["functions"] if entry["kind"] == "LambdaCallOperator"]
+            self.assertEqual(len(lambdas), 2)
+            for entry in lambdas:
+                self.assertEqual(len(entry["translation_units"]), 2)
+                self.assertNotIn("../", entry["qualified_name"])
+                self.assertTrue(all(context.get("anonymous_anchor", {}).get("file", "src/net/shared.hh") == "src/net/shared.hh"
+                                    for context in entry["contexts"]))
+                observed = {observation["qualified_name"] for observation in entry["type_observations"]}
+                self.assertEqual(len(observed), 2)
+                self.assertTrue(any("/src/core/../net/shared.hh" in name for name in observed))
+            identities = {entry["id"] for entry in profile["functions"]}
+            if original_ids is None:
+                original_ids = identities
+            self.assertEqual(identities, original_ids)
+        self.assert_source_cursor_bindings()
+        self.commands = self.commands[:1]
+        self.write_commands()
+        self.assertEqual({entry["id"] for entry in self.selected()["functions"]}, original_ids)
+        source = SourceContext(self.root, ["."])
+        literal = f'Value<"(lambda at {self.root}/src/core/../net/shared.hh:3:20)">'
+        self.assertEqual(source.normalize(literal), literal)
+
     def test_defaulted_exception_inference_preserves_source_identity_and_observations(self):
         header = self.root / "include/deferred.hh"
         header.write_text('''
