@@ -45,6 +45,8 @@ class Parser:
         value = self.peek()
         if token and value != token:
             raise ExpressionError(f"expected {token!r}, got {value!r}")
+        if value == "<end>":
+            raise ExpressionError("incomplete expression")
         self.index += 1
         return value
 
@@ -108,6 +110,8 @@ class Parser:
             no = self.expression()
             if yes["type"]["kind"] in {"integer", "mathematical-integer"}:
                 yes, no = self.number(yes), self.number(no)
+                if self.domain == "machine":
+                    yes, no = self.machine_pair(yes, no)
             if not same(yes["type"], no["type"]):
                 raise ExpressionError("conditional branches have incompatible types")
             left = self.node("conditional", yes["type"], condition=left, then=yes, otherwise=no)
@@ -165,7 +169,8 @@ class Parser:
                 if node["type"]["kind"] not in {"array", "pointer"}:
                     raise ExpressionError("indexing requires an array or pointer")
                 node = self.node("index", node["type"]["pointee"], base=node, index=index, lvalue=True,
-                                 readonly=node["type"]["pointee"].get("cpp", "").startswith("const "),
+                                 readonly=node["type"]["pointee"].get("cpp", "").startswith("const ") or
+                                 (node["type"]["kind"] == "array" and bool(node.get("readonly"))),
                                  obligations=[{"kind": "valid-index-and-lifetime", "status": "unproved"}])
             else:
                 type_ = node["type"]
@@ -173,6 +178,9 @@ class Parser:
                     if type_["kind"] != "pointer":
                         raise ExpressionError("-> requires pointer")
                     type_ = type_["pointee"]
+                    node = self.node("dereference", type_, value=node, lvalue=True,
+                                     readonly=type_.get("cpp", "").startswith("const "),
+                                     obligations=[{"kind": "valid-pointer-and-lifetime", "status": "unproved"}])
                 record = self.records.get(type_.get("id"))
                 if record is None:
                     raise ExpressionError("field access requires a known original record type")
@@ -239,8 +247,16 @@ class Parser:
 
     def member_call(self, base, record, name):
         args = self.arguments()
+        readonly, lvalue = bool(base.get("readonly")), bool(base.get("lvalue"))
         candidates = [m for m in record["methods"].get(name, []) if m.get("pure") and
+                      (not readonly or m["qualifiers"]["const"]) and
+                      (m["qualifiers"]["ref"] != "&&" or not lvalue) and
+                      (m["qualifiers"]["ref"] != "&" or lvalue or m["qualifiers"]["const"]) and
                       len(args) == len(m["parameters"]) and all(same(a["type"], b) for a, b in zip(args, m["parameters"]))]
+        if not readonly and any(not m["qualifiers"]["const"] for m in candidates):
+            candidates = [m for m in candidates if not m["qualifiers"]["const"]]
+        if not lvalue and any(m["qualifiers"]["ref"] == "&&" for m in candidates):
+            candidates = [m for m in candidates if m["qualifiers"]["ref"] == "&&"]
         if len(candidates) != 1:
             raise ExpressionError(f"member {name!r} needs one explicitly declared pure source model")
         return self.model_call(name, candidates[0], args) | {"self": base}
