@@ -45,8 +45,9 @@ def main():
     finally:
         if temporary is not None:
             temporary.unlink(missing_ok=True)
-    return 1 if any(profile["status"] in {"unsupported", "tool-error"} or any(
-        function["closure_status"] != "extracted" for function in profile["functions"]) for profile in report["profiles"]) else 0
+    selected = set(arguments["selected_profiles"] or [profile["id"] for profile in report["profiles"]])
+    return 1 if any(profile["id"] in selected and (profile["status"] != "extracted" or any(
+        function["closure_status"] != "extracted" for function in profile["functions"])) for profile in report["profiles"]) else 0
 
 
 if __name__ == "__main__":
