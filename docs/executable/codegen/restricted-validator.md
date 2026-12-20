@@ -108,3 +108,28 @@ small body's MIR instructions, bind its callee to the unchanged verified
 function, and construct the corresponding typed rewrite/plan relation before
 attempting `HasCrate`/`IsPiece`. Full-file membership, whole-program simulation,
 runtime/load composition and the concrete closed build theorem remain open.
+
+`scalar_call_sources(caller, callee, caller_id=..., callee_id=...,
+arithmetic_id=..., argument=41, increment=1)` now emits `Interface`, `Callee`
+and `Semantic` modules for the restricted two-body case. Add those modules to
+the literal carrier and its `Lib.antt` declarations. Each candidate comes from
+its own untouched selected MIR span. Expected identifiers and unsigned32
+operands are separate inputs. The API returns source text, never a verdict.
+
+For the actual 119-byte main and 98-byte verified function, `function_of`
+decodes the caller to a call with41, remainder256, unsigned8 cast and return.
+The callee decodes to a call of helper9782134879525959944 with its original
+input and constant1, followed by return. Both kernels checked the two named
+body equalities with no transitive axioms: caller510 dependencies/107 native
+answer items; callee510/107. The whole command retains its final global
+`ac`/`lem` failure. Coherent changes to the call target, argument41→40 and
+arithmetic argument1→2 each failed the corresponding fixed body equality.
+
+These facts do not prove the helper implements addition. Its untrusted header
+identifies `core::num::unsigned::arithmetic::impl-u32::wrapping_add`, with zero
+generic parameters and one type term. That header is outside the current
+empty-term restriction. Its actual body, type/layout premises and linked
+Program lookup must be checked before using it in a global inlining proof.
+The two body equalities also leave full-file membership and the source/Program
+joins open. An initial diagnostic probe and a list-spacing elaboration error
+are retained separately from the successful semantic check.

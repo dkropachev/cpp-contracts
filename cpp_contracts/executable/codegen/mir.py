@@ -157,18 +157,8 @@ _DECODER_UNFOLD = " ".join(
     for name in names.split())
 
 
-def mir_interface_goal(candidate, *, expected_id, expected_result="Ty.Int IntTy.U8"):
-    """Emit literal named-function decode and canonical-interface equality.
-
-    Both expected identity and result are independent of the candidate. The
-    current selected main bridge expects no arguments and unsigned8 result.
-    The global main bytes and local named bytes are independent literals;
-    their location/membership in the full MIR is a separate mandatory proof.
-    """
-    if type(expected_id) is not int or not 0 <= expected_id < 2**64:
-        raise BackendError("expected main identifier must be unsigned64")
-    if expected_result != "Ty.Int IntTy.U8":
-        raise BackendError("the selected main interface requires unsigned8")
+def _mir_function_goal(candidate, module_name):
+    """Literal formats shared by the caller and callee goals."""
     for field in ("named_bytes", "item_bytes", "name_bytes", "envelope_main_bytes",
                   "interface_bytes", "body_bytes"):
         if len(candidate[field]) > 65536:
@@ -208,6 +198,22 @@ from std.Path use refl, ◌≡◌
     text += f"\npub item_decodes : format.read item_bytes ≡ some (selected, [])\nunfolding {_DECODER_UNFOLD}\nitem_decodes = refl\n"
     text += f"\npub named_decodes : (named_format format).read named_bytes ≡ some (named, [])\nunfolding {_DECODER_UNFOLD}\nnamed_decodes = refl\n"
     text += f"\npub interface_decodes : format.read interface_bytes ≡ some (header, [])\nunfolding {_DECODER_UNFOLD}\ninterface_decodes = refl\n"
+    return text.replace("mod Interface ", "mod " + module_name + " ")
+
+
+def mir_interface_goal(candidate, *, expected_id, expected_result="Ty.Int IntTy.U8"):
+    """Emit literal named-function decode and canonical-interface equality.
+
+    Both expected identity and result are independent of the candidate. The
+    current selected main bridge expects no arguments and unsigned8 result.
+    The global main bytes and local named bytes are independent literals;
+    their location/membership in the full MIR is a separate mandatory proof.
+    """
+    if type(expected_id) is not int or not 0 <= expected_id < 2**64:
+        raise BackendError("expected main identifier must be unsigned64")
+    if expected_result != "Ty.Int IntTy.U8":
+        raise BackendError("the selected main interface requires unsigned8")
+    text = _mir_function_goal(candidate, "Interface")
     text += f"\npub selected_identity : named.id ≡ {expected_id}\nselected_identity = refl\n"
     text += f"\npub envelope_main_identity : id_format.read envelope_main_bytes ≡ some ({expected_id}, [])\nunfolding {_DECODER_UNFOLD}\nenvelope_main_identity = refl\n"
     text += "\npub selected_parameters : selected.parameters ≡ []\nselected_parameters = refl\n"
@@ -215,3 +221,55 @@ from std.Path use refl, ◌≡◌
     text += f"\npub has_selected_header : HasBody {expected_id} none code (definitions name_bytes interface_bytes)\nhas_selected_header = has_body name_bytes interface_bytes\n"
     text += "\npub header_abi : (shapes : Shapes)\n    → signature_for shapes (function_of header).parameters (function_of header).result ≡ signature\nheader_abi shapes = refl\n"
     return text
+
+
+_BODY_UNFOLD = _DECODER_UNFOLD + " " + " ".join(
+    "Rattle.mir.specs.Internal.Nesting." + name
+    for name in ("nested", "nested_within", "fold_with")) + " Rattle.mir.specs.Bodies.body_of"
+
+
+def scalar_call_sources(caller, callee, *, caller_id, callee_id, arithmetic_id,
+                        argument, increment):
+    """Emit checked-body candidates for the restricted scalar caller/callee.
+
+    Expected IDs and unsigned32 operands are independent of the literal
+    candidates. This checks the caller's call/remainder/cast/return and the
+    callee's call/return. It does not establish the arithmetic helper's meaning,
+    Program membership, inlining, simulation, or compiler preservation.
+    Add the returned modules to the scalar_fragment_sources carrier explicitly.
+    """
+    for name, value, width in (("caller_id", caller_id, 64),
+                               ("callee_id", callee_id, 64),
+                               ("arithmetic_id", arithmetic_id, 64),
+                               ("argument", argument, 32),
+                               ("increment", increment, 32)):
+        if type(value) is not int or not 0 <= value < 2**width:
+            raise BackendError(name + " must be unsigned" + str(width))
+    sources = {"Interface.antt": mir_interface_goal(caller, expected_id=caller_id)}
+    text = _mir_function_goal(callee, "Callee")
+    text += f"\npub selected_identity : named.id ≡ {callee_id}\nselected_identity = refl\n"
+    sources["Callee.antt"] = text
+    text = """from RattleGenerated.Prelude use ThisTarget
+mod Semantic {𝓁} ⦃this_target : ThisTarget⦄ where
+from Rattle.artifact_elf.specs.Interface {𝓁} use selected as caller
+from Rattle.artifact_elf.specs.Callee {𝓁} use selected as callee
+from Rattle.mir.specs.Items use function_of
+from RattleLanguage.Syntax use
+    Body, assign, binary, call, cast, constant, copy, function, int, rem, return,
+    skip, strict, u32, u8, ◌⨾◌
+from std.List use [], ◌∷◌
+from std.Path use refl, ◌≡◌
+
+"""
+    expected_caller = f"""(call 1 (function {callee_id} []) [ constant (int u32) {argument} ]
+      ⨾ assign 3 (binary (rem strict) (int u32) (copy 1) (constant (int u32) 256))
+      ⨾ assign 2 (cast (int u32) (int u8) (copy 3))
+      ⨾ return (copy 2) ⨾ skip)"""
+    expected_callee = f"""(call 2 (function {arithmetic_id} []) [ copy 0, constant (int u32) {increment} ]
+      ⨾ return (copy 2) ⨾ skip)"""
+    for name, expected in (("caller", expected_caller), ("callee", expected_callee)):
+        text += f"abbrev pub expected_{name} : Body\nexpected_{name} = {expected}\n\n"
+        text += f"pub {name}_body : (function_of {name}).body ≡ expected_{name}\n"
+        text += f"unfolding {_BODY_UNFOLD}\n{name}_body = refl\n\n"
+    sources["Semantic.antt"] = text
+    return sources

@@ -6,9 +6,9 @@ from .closure import kernel_cache_closure
 from .elf import (
     elf_parser_goal, raw_instruction_goal, reify_elf, scalar_abi_goal,
     scalar_body_goal, scalar_cpu_goal, scalar_fragment_sources, scalar_object_goal)
-from .mir import mir_interface_goal, reify_mir_function
+from .mir import mir_interface_goal, reify_mir_function, scalar_call_sources
 
 __all__ = ["assess", "require_current_artifacts", "EntryConfig", "ObservableScalarStrategy",
            "kernel_cache_closure", "elf_parser_goal", "raw_instruction_goal", "reify_elf",
            "scalar_abi_goal", "scalar_body_goal", "scalar_cpu_goal", "scalar_fragment_sources",
-           "scalar_object_goal", "mir_interface_goal", "reify_mir_function"]
+           "scalar_object_goal", "mir_interface_goal", "reify_mir_function", "scalar_call_sources"]

@@ -20,7 +20,7 @@ from cpp_contracts.executable.codegen.certificate import prepare_compilation_cer
 from cpp_contracts.executable.codegen.elf import (
     elf_parser_goal, raw_instruction_goal, reify_elf, scalar_abi_goal,
     scalar_body_goal, scalar_cpu_goal, scalar_fragment_sources, scalar_object_goal)
-from cpp_contracts.executable.codegen.mir import mir_interface_goal, reify_mir_function
+from cpp_contracts.executable.codegen.mir import mir_interface_goal, reify_mir_function, scalar_call_sources
 
 
 class LiteralMirInterfaceTests(unittest.TestCase):
@@ -73,6 +73,27 @@ class LiteralMirInterfaceTests(unittest.TestCase):
             goal = mir_interface_goal(after, expected_id=124)
             self.assertIn("named.id ≡ 124", goal)
             self.assertIn("id = 123;", goal)
+
+    def test_semantic_expected_operands_are_independent_of_candidates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.mir"
+            path.write_bytes(self.envelope())
+            candidate = reify_mir_function(path, function_id=123)
+            kwargs = dict(caller_id=123, callee_id=456, arithmetic_id=789,
+                          argument=41, increment=1)
+            sources = scalar_call_sources(candidate, candidate, **kwargs)
+            self.assertEqual(set(sources), {"Interface.antt", "Callee.antt", "Semantic.antt"})
+            self.assertIn("named.id ≡ 456", sources["Callee.antt"])
+            self.assertIn("function 456 []", sources["Semantic.antt"])
+            self.assertIn("constant (int u32) 41", sources["Semantic.antt"])
+            changed = scalar_call_sources(candidate, candidate, **dict(kwargs, argument=40))
+            self.assertEqual(sources["Interface.antt"], changed["Interface.antt"])
+            self.assertEqual(sources["Callee.antt"], changed["Callee.antt"])
+            self.assertNotEqual(sources["Semantic.antt"], changed["Semantic.antt"])
+            for field, bad in (("argument", 2**32), ("increment", -1),
+                               ("arithmetic_id", True), ("caller_id", 2**64)):
+                with self.subTest(field=field), self.assertRaises(BackendError):
+                    scalar_call_sources(candidate, candidate, **dict(kwargs, **{field: bad}))
 
 
 class LiteralElfTests(unittest.TestCase):
