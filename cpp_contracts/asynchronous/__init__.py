@@ -108,11 +108,23 @@ def validate(analysis):
                 raise IRError("coroutine source buffer changed")
             context = evidence["compilation_context"]
             if context["status"] == "captured":
-                if (set(context) != {"status", "profile_id", "context", "translation_unit", "working_directory", "arguments", "dependencies"}
+                if (set(context) != {"status", "profile_id", "context", "translation_unit", "working_directory", "arguments", "dependencies",
+                                            "toolchain", "profile_input_fingerprint", "source_revision", "source_dirty"}
                         or any(not isinstance(context[key], str) or not context[key] for key in ("profile_id", "context", "translation_unit", "working_directory"))
                         or not isinstance(context["arguments"], list) or any(not isinstance(arg, str) for arg in context["arguments"])
                         or not isinstance(context["dependencies"], list)):
                     raise IRError("invalid active compilation context")
+                observing = next((profile for profile in analysis["ir"]["profiles"]
+                                  if profile["id"] == context["profile_id"]), None)
+                if (observing is None or context["profile_input_fingerprint"] != observing["input_fingerprint"]
+                        or context["toolchain"] != analysis["ir"]["toolchain"]
+                        or context["source_revision"] != analysis["ir"]["source_revision"]
+                        or type(context["source_dirty"]) is not bool
+                        or context["source_dirty"] != analysis["ir"]["source_dirty"]
+                        or context["context"] != context["translation_unit"] + "#" + digest(context["arguments"])[:16]
+                        or [arg for arg in context["arguments"] if arg.startswith("-working-directory=")]
+                            != ["-working-directory=" + context["working_directory"]]):
+                    raise IRError("coroutine active context differs from its current source/profile/toolchain binding")
                 key = (context["profile_id"], evidence["function"], evidence["source_fingerprint"], evidence["dependency_fingerprint"])
                 if context["context"] not in contexts.get(key, ()):
                     raise IRError("coroutine AST is not associated with its exact observing profile/context")

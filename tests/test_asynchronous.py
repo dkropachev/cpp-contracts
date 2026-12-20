@@ -164,6 +164,10 @@ class AsyncTests(unittest.TestCase):
             function = next(function for function in profile["functions"] if function["id"] == item["function"])
             self.assertIn(context["context"], function["observing_contexts"])
             self.assertEqual(context["translation_unit"], "src/coroutines.cc")
+            self.assertEqual(context["toolchain"], self.analysis["ir"]["toolchain"])
+            self.assertEqual(context["profile_input_fingerprint"], profile["input_fingerprint"])
+            self.assertEqual(context["source_revision"], self.analysis["ir"]["source_revision"])
+            self.assertEqual(context["source_dirty"], self.analysis["ir"]["source_dirty"])
             self.assertIn("-working-directory=" + str(self.root), context["arguments"])
             buffer = base64.b64decode(item["source_buffer"]["bytes_base64"])
             self.assertEqual(buffer, (self.root / "src/coroutines.cc").read_bytes())
@@ -256,13 +260,24 @@ class AsyncTests(unittest.TestCase):
         changed["coroutine_evidence"][0]["source_buffer"]["bytes_base64"] = base64.b64encode(b"unrelated counterpart").decode()
         with self.assertRaises(IRError):
             validate(changed)
-        changed = copy.deepcopy(self.analysis)
-        evidence = changed["coroutine_evidence"][0]
-        evidence["compilation_context"]["context"] = "another-translation-unit#another-command"
-        evidence["fingerprint"] = digest({key: value for key, value in evidence.items() if key != "fingerprint"})
-        changed["fingerprint"] = digest({key: value for key, value in changed.items() if key != "fingerprint"})
-        with self.assertRaisesRegex(IRError, "exact observing profile/context"):
-            validate(changed)
+        def substituted(key, value):
+            changed = copy.deepcopy(self.analysis)
+            evidence = changed["coroutine_evidence"][0]
+            evidence["compilation_context"][key] = value
+            evidence["fingerprint"] = digest({key: value for key, value in evidence.items() if key != "fingerprint"})
+            changed["fingerprint"] = digest({key: value for key, value in changed.items() if key != "fingerprint"})
+            return changed
+        context = self.analysis["coroutine_evidence"][0]["compilation_context"]
+        toolchain = copy.deepcopy(context["toolchain"])
+        toolchain["driver_executable"]["sha256"] = "0" * 64
+        replacements = {"context": "another-translation-unit#another-command",
+                        "profile_input_fingerprint": "0" * 64, "source_revision": "0" * 40,
+                        "source_dirty": not context["source_dirty"], "toolchain": toolchain,
+                        "arguments": [*context["arguments"], "-DUNOBSERVED_CONTEXT=1"]}
+        for key, value in replacements.items():
+            with self.subTest(field=key):
+                with self.assertRaisesRegex(IRError, "current source/profile/toolchain binding"):
+                    validate(substituted(key, value))
 
 
 if __name__ == "__main__":
