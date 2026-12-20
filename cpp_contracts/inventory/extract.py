@@ -699,6 +699,85 @@ def function_cursors(clang, tu, source):
             yield cursor, is_lambda
 
 
+def _definition_selection(selected_definitions):
+    if (not isinstance(selected_definitions, tuple) or len(selected_definitions) > 128
+            or any(not isinstance(item, str) or not re.fullmatch(r"clang:[0-9a-f]{64}", item)
+                   for item in selected_definitions)
+            or len(set(selected_definitions)) != len(selected_definitions)):
+        raise InventoryError("selected definitions must be a tuple of distinct canonical function IDs")
+    return selected_definitions
+
+
+def selected_definition_cursors(clang, tu, source, selected_definitions):
+    """Resolve explicitly selected supporting definitions through native references.
+
+    This does not expand annotation scope. Only references in inventoried source
+    functions and selected supporting definitions can introduce a candidate.
+    Cursors are valid only during the original TU lifetime; persistent records
+    retain source identities and actual instantiation facts, never pointers.
+    """
+    _definition_selection(selected_definitions)
+    if not tu.handle or tu.handle.value not in clang._unit_epochs:
+        raise InventoryError("selected definitions require the original live translation unit")
+    if not selected_definitions:
+        return []
+    wanted, found, visited, pending = set(selected_definitions), {}, set(), []
+    for cursor, _ in function_cursors(clang, tu, source):
+        pending.append(cursor)
+    while pending:
+        node = pending.pop()
+        native = (node.kind, node.xdata, *node.data)
+        if native in visited:
+            continue
+        visited.add(native)
+        if len(visited) > 200000:
+            raise InventoryError("selected definition reference closure exceeds its node bound")
+        referenced = clang.getCursorReferenced(node)
+        if clang.kind(referenced) in FUNCTION_KINDS:
+            identifier, usr, _ = _identity(clang, referenced, source)
+            if identifier in wanted:
+                definition = clang.getCursorDefinition(referenced)
+                if clang.kind(definition) not in FUNCTION_KINDS or not clang.isCursorDefinition(definition):
+                    raise InventoryError("selected callable has no authoritative native definition: " + identifier)
+                if _identity(clang, definition, source)[0] != identifier:
+                    raise InventoryError("selected native declaration and definition identities differ")
+                location = clang.getCursorLocation(definition)
+                exclusion = ("system-header" if clang.Location_isInSystemHeader(location)
+                             else source.exclusion(clang.location(location)["file"]))
+                if not exclusion:
+                    raise InventoryError("selected supporting definition is already in annotation scope")
+                canonical = clang.getCanonicalCursor(definition)
+                key = (canonical.kind, canonical.xdata, *canonical.data)
+                if identifier in found and found[identifier][2] != key:
+                    raise InventoryError("selected source identity has ambiguous native instantiations: " + identifier)
+                if identifier not in found:
+                    specialized = clang.getSpecializedCursorTemplate(definition)
+                    record = {"id": identifier, "usr": usr, "kind": clang.kind(definition),
+                              "selected_usr": clang.string(clang.getCursorUSR(definition)),
+                              "canonical_selected_usr": clang.string(clang.getCursorUSR(canonical)),
+                              "specialized_template_usr": clang.string(clang.getCursorUSR(specialized)),
+                              "signature": clang.string(clang.getTypeSpelling(clang.getCursorType(definition))),
+                              "canonical_signature": clang.string(clang.getTypeSpelling(
+                                  clang.getCanonicalType(clang.getCursorType(definition)))),
+                              "location": source.location(clang.location(location)),
+                              "spelling_location": source.location(clang.location(location, spelling=True)),
+                              "extent": source.extent(clang, definition), "annotation_exclusion": exclusion,
+                              "is_definition": True, "defaulted": bool(clang.CXXMethod_isDefaulted(definition)),
+                              "deleted": bool(clang.CXXMethod_isDeleted(definition))}
+                    if not record["selected_usr"] or not record["location"]["file"]:
+                        raise InventoryError("selected definition has no native USR/source anchor")
+                    filename = source.absolute(record["location"]["file"])
+                    record["definition_buffer"] = {"path": source.path(filename), "sha256": hashlib.sha256(
+                        clang.file_contents(tu.handle, filename)).hexdigest()}
+                    found[identifier] = (definition, record, key)
+                    pending.append(definition)
+        pending.extend(child for child in clang.children(node)
+                       if clang.kind(child) not in {"macro definition", "macro expansion", "inclusion directive"})
+    if wanted != set(found):
+        raise InventoryError("selected definitions are not uniquely referenced in this TU: " + ", ".join(sorted(wanted - set(found))))
+    return [(found[identifier][0], found[identifier][1]) for identifier in sorted(found)]
+
+
 def _extract(clang, tu, source, translation_unit):
     root = clang.getTranslationUnitCursor(tu.handle)
     macros, entries, excluded, owners = [], _Entries(), {}, {}
