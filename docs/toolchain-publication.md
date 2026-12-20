@@ -1,0 +1,142 @@
+# Publish the accepted toolchain
+
+This companion to [issue #13](https://github.com/dkropachev/cpp-contracts/issues/13)
+transports the accepted issue #4 image without rebuilding its compiler or proofs.
+It does not complete CLI/proof-suite integration or claim source-linked proofs.
+The workflow and helper must be reviewed and merged before registration or dispatch.
+
+The accepted local Docker image/config ID is
+`sha256:7702c5d1fda92a5c02e6f19d70c5f1f631a4b0a5e52f6f3b3fbdd5c6d4d0b04d`.
+The lock SHA256 is `3dc01e39609ed624352dac6c73b427b646636acd61dcd4ef2fc2196e701ea2e9`.
+A registry manifest digest is a different identity. Only the actual returned and
+verified manifest digest may enter `CPP_CONTRACTS_PROOF_IMAGE`.
+
+## Authentication and isolation
+
+The existing local GitHub credential has repository/workflow access, but its
+actual package-list request returns 403 for missing package scope. No personal
+token scope is changed. The dispatcher uses its repository-owner authorization
+only for its own tag, workflow and runner lifecycle. The dispatched job receives
+`contents:read` and `packages:write` through its repository `GITHUB_TOKEN`.
+Registration credentials travel through process stdin and a masked runner input
+environment variable; package credentials use a temporary mode 600 auth file.
+Neither credential is printed or embedded in command arguments.
+
+A fresh, unprivileged container runs the pinned official runner 2.338.2. Its base
+image, runner archive checksum and direct transport-package versions are pinned;
+the prepared receipt also records its immutable image ID and installed package
+list. This transport image is separate from the accepted toolchain payload.
+The container has no host home, credentials, Docker socket or privileged mode.
+It mounts only the accepted Docker archive read-only and its private receipt
+directory read-write, drops all capabilities, enables no-new-privileges, and
+limits CPU, memory and processes. Exporting the 14 GB payload once buys this
+separation from the host daemon.
+
+Only a fresh nonce label is registered, with `--no-default-labels`, `--ephemeral`
+and `--disableupdate`. The workflow has only `workflow_dispatch`, an owner/event/
+commit/tag gate, and no checkout. Before registration, the dispatcher checks the
+actual queued run and exclusive job label. The pre-job hook checks the exact
+repository, actor, triggering actor, event, commit, tag, run ID and workflow ref
+before any job steps. A mismatched assignment fails. The runner handles one job.
+
+[GitHub documents ephemeral runners](https://docs.github.com/en/actions/reference/runners/self-hosted-runners)
+and [the pre-job hook failure contract](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/run-scripts).
+The hook reads its path from the runner process environment; the pinned official
+`JobExtension.cs` uses `Environment.GetEnvironmentVariable`, before adding the
+workflow's action/container setup steps. The hook itself has a 20-second bound.
+
+## Prepare and execute
+
+Use a clean checkout of the reviewed helper. Preparation is local: it registers
+no runner, dispatches no workflow and publishes nothing.
+
+```sh
+python3 scripts/publish_toolchain.py prepare \
+  --directory build/publication/attempt-001
+python3 -m unittest discover -s tests -p test_publication.py -v
+```
+
+The output directory must be new and private. Preparation verifies the actual
+config bytes, each uncompressed layer and installed lock in the Docker archive,
+and compares its diff-IDs with the accepted local image. It builds only the
+transport runner and records the helper/workflow hashes and runner dependencies.
+The trusted local journal is not an attestation of an untrusted producer.
+
+After review and merge, use the full reviewed merge commit, already on `main`:
+
+```sh
+python3 scripts/publish_toolchain.py run \
+  --directory build/publication/attempt-001 --revision FULL_REVIEWED_MERGE_SHA
+```
+
+The prepared helper/workflow bytes must match that commit. A new lightweight
+`toolchain-publication-FULL_SHA` tag fixes dispatch to it; an existing tag is
+accepted only if it already identifies that same commit. The tag is never moved.
+The helper also requires the workflow to be discoverable on the default branch,
+as [required for workflow_dispatch](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch).
+No PR-triggered runner job is part of this route.
+
+For an execution that must survive an agent turn, use a new local user unit.
+Replace the absolute checkout path and reviewed SHA in this command:
+
+```sh
+systemd-run --user --unit cpp-contracts-publication-attempt-001 \
+  --property=Type=exec --property=RemainAfterExit=yes \
+  --property=RuntimeMaxSec=5400 --property=TimeoutStopSec=360 \
+  --property='ExecStopPost=/usr/bin/timeout 300s /usr/bin/python3 /work/cpp-contracts/scripts/publish_toolchain.py recover --directory /work/cpp-contracts/build/publication/attempt-001' \
+  --working-directory=/work/cpp-contracts \
+  /usr/bin/python3 /work/cpp-contracts/scripts/publish_toolchain.py run \
+  --directory /work/cpp-contracts/build/publication/attempt-001 \
+  --revision FULL_REVIEWED_MERGE_SHA
+```
+
+Preserve the unit journal and attempt directory until the real terminal result is read.
+Do not infer success from a started service, queued job or Docker client exit.
+
+Dispatch and job discovery each have120-second polling bounds; assignment has
+a 300-second bound. Runner registration is bounded 120 seconds, the job 75 minutes,
+the listener 75 minutes after assignment, and each registry copy 30 minutes.
+Individual GitHub/Docker operations have local deadlines. API calls can consume
+up to 60 seconds beyond a polling deadline. Normal exception/interrupt handling
+removes only the owned container and runner; an external hard kill needs recovery.
+
+## Receipt, cleanup and access
+
+The publisher uses `skopeo` to upload the verified archive. It reads the immutable
+remote manifest, verifies its digest and config ID, then downloads that exact
+digest into a second archive. The downloaded config, every uncompressed layer,
+and effective installed lock must match the accepted image. The receipt records
+remote compressed-layer descriptors separately from uncompressed diff-IDs.
+The job retains `publication.json` for 30 days; the local attempt keeps the same
+receipt, private runner log and lifecycle journal.
+
+The dispatcher requires the actual workflow to complete successfully and removes
+its container by exact recorded CID plus owner label. Runner deletion uses the
+recorded numeric ID and verifies its exclusive nonce name/label first. A hard
+stop before the runner receipt is written falls back only to that exact name
+and exclusive nonce label. Failed cleanup remains explicit and cannot become a
+verified reusable attempt. Recover with the same trusted attempt directory:
+
+```sh
+python3 scripts/publish_toolchain.py recover \
+  --directory build/publication/attempt-001
+```
+
+Recovery also requests cancellation only for the matching publication dispatch
+when the attempt was not verified. Repeated recovery tolerates absent resources.
+It never prunes other containers, runners, images or tags. The accepted local
+image and prepared archive are retained. Check the actual run's terminal state;
+a cancellation request is not a successful publication.
+
+First GHCR publication defaults to private. This helper does not change package
+visibility, broaden personal-token scopes, or configure the proof-image variable.
+Before variable usage, verify actual publishing-repository association and an
+authenticated `packages:read` pull from the intended repository workflow. A
+Seastar-fork consumer additionally needs explicit package Actions access; common
+ownership does not establish it. Public visibility is an irreversible settings
+change and is not required by this issue. See [GitHub package access controls](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility).
+
+Only after actual identity and consumer-access checks, configure the repository
+variable to the receipt's `ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:...`
+manifest reference. Full issue #13 acceptance still requires real bounded proof
+regressions, manual full verification, downstream suites and fork policy CI.

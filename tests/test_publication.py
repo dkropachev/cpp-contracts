@@ -1,0 +1,162 @@
+"""Publication identity and ownership failures must fail closed without a live runner."""
+
+import hashlib
+import importlib.util
+import io
+import json
+from pathlib import Path
+import subprocess
+import tarfile
+import tempfile
+import unittest
+from unittest.mock import patch
+
+SPEC = importlib.util.spec_from_file_location('publication', Path(__file__).parents[1] / 'scripts/publish_toolchain.py')
+publication = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(publication)
+
+
+class PublicationTests(unittest.TestCase):
+    def test_installed_lock_and_later_whiteout_are_checked(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'image.tar'
+            def layer(name, content):
+                stream = io.BytesIO()
+                with tarfile.open(fileobj=stream, mode='w') as archive:
+                    entry = tarfile.TarInfo(name)
+                    entry.size = len(content)
+                    archive.addfile(entry, io.BytesIO(content))
+                return stream.getvalue()
+            lock = b'locked toolchain'
+            layers = [layer('opt/cpp-contracts/toolchain.lock.json', lock)]
+            def write():
+                config = json.dumps({'os': 'linux', 'architecture': 'amd64', 'rootfs': {
+                    'diff_ids': ['sha256:' + hashlib.sha256(item).hexdigest() for item in layers]}}).encode()
+                entries = {'config.json': config, **{str(i) + '.tar': data for i, data in enumerate(layers)}}
+                entries['manifest.json'] = json.dumps([{'Config': 'config.json', 'Layers': [str(i) + '.tar' for i in range(len(layers))]}]).encode()
+                with tarfile.open(path, 'w') as archive:
+                    for name, data in entries.items():
+                        entry = tarfile.TarInfo(name)
+                        entry.size = len(data)
+                        archive.addfile(entry, io.BytesIO(data))
+                return 'sha256:' + hashlib.sha256(config).hexdigest()
+            expected = write()
+            lock_hash = hashlib.sha256(lock).hexdigest()
+            self.assertEqual(publication.archive_identity(path, expected=expected, expected_lock=lock_hash)['lock_sha256'], lock_hash)
+            layers.append(layer('opt/cpp-contracts/.wh.toolchain.lock.json', b''))
+            with self.assertRaisesRegex(publication.PublicationError, 'installed archive lock differs'):
+                publication.archive_identity(path, expected=write(), expected_lock=lock_hash)
+
+    def test_archive_checks_actual_config_and_each_layer(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / 'image.tar'
+            layer = b'actual uncompressed layer bytes'
+            config = json.dumps({'os': 'linux', 'architecture': 'amd64', 'rootfs': {
+                'diff_ids': ['sha256:' + hashlib.sha256(layer).hexdigest()]}}).encode()
+            expected = 'sha256:' + hashlib.sha256(config).hexdigest()
+            def write(layer_bytes):
+                with tarfile.open(path, 'w') as archive:
+                    for name, data in [('manifest.json', json.dumps([{'Config': 'config.json', 'Layers': ['layer.tar']}]).encode()),
+                                       ('config.json', config), ('layer.tar', layer_bytes)]:
+                        info = tarfile.TarInfo(name)
+                        info.size = len(data)
+                        archive.addfile(info, io.BytesIO(data))
+            write(layer)
+            self.assertEqual(publication.archive_identity(path, expected=expected, expected_lock=None)['config'], expected)
+            with self.assertRaises(publication.PublicationError):
+                publication.archive_identity(path)
+            write(b'changed content')
+            with self.assertRaisesRegex(publication.PublicationError, 'layer differs'):
+                publication.archive_identity(path, expected=expected, expected_lock=None)
+
+    def test_prejob_guard_rejects_each_wrong_dispatch_dimension(self):
+        state = {'revision': 'a' * 40, 'ref': 'refs/tags/reviewed', 'run_id': 42}
+        environment = {'GITHUB_REPOSITORY': publication.REPOSITORY, 'GITHUB_ACTOR': 'dkropachev',
+                       'GITHUB_TRIGGERING_ACTOR': 'dkropachev', 'GITHUB_EVENT_NAME': 'workflow_dispatch',
+                       'GITHUB_SHA': state['revision'], 'GITHUB_REF': state['ref'], 'GITHUB_RUN_ID': '42',
+                       'GITHUB_WORKFLOW_REF': publication.REPOSITORY + '/.github/workflows/' + publication.WORKFLOW + '@' + state['ref']}
+        publication.guard(state, environment)
+        for key in environment:
+            with self.subTest(key=key), self.assertRaises(publication.PublicationError):
+                publication.guard(state, {**environment, key: 'unexpected'})
+
+    def test_cleanup_never_removes_a_foreign_container(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / 'cid').write_text('a' * 64)
+            state = {'nonce': 'publication-' + 'b' * 32}
+            foreign = {'Id': 'a' * 64, 'Config': {'Labels': {publication.OWNER_LABEL: 'somebody-else'}}}
+            result = subprocess.CompletedProcess([], 0, stdout=json.dumps([foreign]).encode(), stderr=b'')
+            with patch.object(publication.subprocess, 'run', return_value=result), \
+                 patch.object(publication, 'command') as mutate, \
+                 patch.object(publication, 'api', return_value={'runners': []}):
+                with self.assertRaises(publication.PublicationError):
+                    publication.cleanup(directory, state)
+                mutate.assert_not_called()
+            self.assertEqual(json.loads((directory / 'state.json').read_text())['cleanup_status'], 'failed')
+
+    def test_cleanup_only_deletes_the_exact_receipted_runner(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / 'receipts').mkdir()
+            nonce = 'publication-' + 'b' * 32
+            publication.save(directory / 'receipts/runner.json', {'id': 123, 'name': nonce})
+            response = subprocess.CompletedProcess([], 0, stdout=json.dumps({'name': nonce, 'labels': [{'name': nonce}]}).encode())
+            with patch.object(publication.subprocess, 'run', return_value=response), patch.object(publication, 'api') as api:
+                publication.cleanup(directory, {'nonce': nonce})
+                api.assert_called_once_with('repos/' + publication.REPOSITORY + '/actions/runners/123', method='DELETE')
+
+    def test_cleanup_rejects_changed_runner_owner(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / 'receipts').mkdir()
+            nonce = 'publication-' + 'b' * 32
+            publication.save(directory / 'receipts/runner.json', {'id': 123, 'name': nonce})
+            response = subprocess.CompletedProcess([], 0, stdout=json.dumps({'name': 'different', 'labels': [{'name': nonce}]}).encode())
+            with patch.object(publication.subprocess, 'run', return_value=response), patch.object(publication, 'api') as api:
+                with self.assertRaises(publication.PublicationError):
+                    publication.cleanup(directory, {'nonce': nonce})
+                api.assert_not_called()
+
+    def test_failure_cleanup_cancels_only_the_matching_dispatch(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            state = {'nonce': 'publication-' + 'b' * 32, 'revision': 'a' * 40, 'run_id': 42, 'status': 'running'}
+            run = {'event': 'workflow_dispatch', 'head_sha': state['revision'], 'display_title': state['nonce'],
+                   'actor': {'login': 'dkropachev'}, 'repository': {'full_name': publication.REPOSITORY},
+                   'path': '.github/workflows/' + publication.WORKFLOW, 'status': 'queued'}
+            with patch.object(publication, 'api', side_effect=[run, None, {'runners': []}]) as api:
+                publication.cleanup(directory, state)
+                self.assertEqual(api.call_args_list[1].kwargs, {'method': 'POST'})
+                self.assertTrue(api.call_args_list[1].args[0].endswith('/42/cancel'))
+            with patch.object(publication, 'api', side_effect=[{**run, 'head_sha': 'c' * 40}, {'runners': []}]) as api:
+                with self.assertRaises(publication.PublicationError):
+                    publication.cleanup(directory, state)
+                self.assertTrue(all(call.kwargs.get('method') != 'POST' for call in api.call_args_list))
+
+    def test_subprocess_diagnostics_do_not_echo_registration_credentials(self):
+        response = subprocess.CompletedProcess([], 1, stdout=b'secret-registration-response')
+        with patch.object(publication.subprocess, 'run', return_value=response):
+            with self.assertRaises(publication.PublicationError) as error:
+                publication.command(['gh', 'api', 'registration-token'])
+        self.assertNotIn('secret-registration-response', str(error.exception))
+
+    def test_listener_startup_timeout_kills_its_owned_client(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            (directory / 'cid').write_text('a' * 64)
+            from unittest.mock import MagicMock
+            child = MagicMock()
+            child.poll.return_value = None
+            state = {'run_id': 42, 'nonce': 'publication-' + 'b' * 32}
+            with patch.object(publication.subprocess, 'Popen', return_value=child), \
+                 patch.object(publication, 'api', return_value={'jobs': [{'labels': [state['nonce']], 'status': 'queued'}]}), \
+                 patch.object(publication.time, 'monotonic', side_effect=[0, 301]):
+                with self.assertRaisesRegex(publication.PublicationError, 'startup deadline'):
+                    publication.listen(directory, state, 'registration-secret')
+                child.kill.assert_called_once_with()
+                child.wait.assert_called_once_with(timeout=30)
+
+
+if __name__ == '__main__':
+    unittest.main()
