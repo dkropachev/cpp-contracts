@@ -166,9 +166,25 @@ def run_contracts(options, original, run):
 
 
 def run_verify(options, run):
+    from .contracts import lint
+    from .inventory import inventory
     from .verification import ProofTools, verify
     if options.timeout < 1:
         raise RunError("checker timeout must be positive")
+    # Retain ordinary source/annotation rejection before entering a backend
+    # whose exceptions also cover genuine proof-tool failures. The backend
+    # independently re-extracts and revalidates its inputs before checking.
+    current = inventory(options.source_root, options.compilation_database, options.profiles,
+                        options.toolchain_lock, **inventory_options(options))
+    run.add("inventory.json", current)
+    code = inventory_exit(current, options.selected_profiles)
+    if code:
+        return code
+    checked = lint(current, library=options.library)
+    run.add("lint.json", checked)
+    code = lint_exit(checked)
+    if code:
+        return code
     tools = ProofTools(options.rattle_root.resolve(), options.antt.resolve(), options.antt_core.resolve(),
                        options.bazel.resolve(), options.timeout)
     # Verification always extracts current original source and requires a new
@@ -177,7 +193,7 @@ def run_verify(options, run):
                     run.directory / "proofs", tools, **inventory_options(options),
                     counterexamples=read_json(options.counterexamples) if options.counterexamples else None)
     run.add("ir.json", read_json(run.directory / "proofs/input-ir.json"))
-    run.add("lint.json", read_json(run.directory / "proofs/input-contracts.json"))
+    run.add("verified-contracts.json", read_json(run.directory / "proofs/input-contracts.json"))
     run.add("verification.json", result)
     if any(p["status"] == "tool-error" or any(f["outcome"] == "tool-error" for f in p["functions"]) for p in result["profiles"]):
         return 2

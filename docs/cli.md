@@ -134,7 +134,12 @@ configuration/header audit and CI invocation belong in `dkropachev/seastar`.
 ## Verification and historical reports
 
 The verification command invokes the high-level source-linked API; it does not
-consume an arbitrary generated Rattle counterpart:
+consume an arbitrary generated Rattle counterpart. Before entering that backend,
+it retains a fresh `inventory.json` and `lint.json`. Unsupported or unexamined
+selected source and rejected annotations return a completed gate failure with
+exit 1; genuine extraction or tool failures return exit 2. The backend then
+independently re-extracts and revalidates its actual inputs; its typed contracts
+are retained separately as `verified-contracts.json` when it returns:
 
 ```sh
 python3 -m cpp_contracts verify \

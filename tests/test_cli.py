@@ -11,7 +11,7 @@ import tempfile
 import unittest
 
 from cpp_contracts.contracts import scaffold
-from cpp_contracts.contracts.sidecars import binding
+from contract_fixture import refresh_bindings
 from cpp_contracts.coverage import bootstrap
 from cpp_contracts.coverage.policy import digest
 from cpp_contracts.inventory import inventory
@@ -77,25 +77,7 @@ class CliTests(unittest.TestCase):
         return output, load_run(output)
 
     def refresh_bindings(self, current, *, ready=False):
-        # Explicit reviewed fixture update. Never reset the historical baseline
-        # to excuse newly introduced or changed pending contracts.
-        grouped = {}
-        for profile in current["profiles"]:
-            for entry in profile["functions"]:
-                item = grouped.setdefault(entry["id"], (entry, {}))
-                item[1][profile["id"]] = {k: entry[k] for k in ("source_fingerprint", "dependency_fingerprint")}
-        for path in self.root.glob("*.contracts.hpp"):
-            lines = path.read_text().splitlines()
-            for index, line in enumerate(lines):
-                if line.startswith("//@ bind "):
-                    old = json.loads(line.removeprefix("//@ bind "))
-                    entry, profiles = grouped[old["id"]]
-                    lines[index] = "//@ bind " + json.dumps({**binding(entry), "profiles": profiles,
-                                                            "toolchain": current["toolchain"]["lock_fingerprint"]}, sort_keys=True)
-            text = "\n".join(lines) + "\n"
-            if ready:
-                text = text.replace("//@ status pending", "//@ status ready\n//@ requires true\n//@ ensures true\n//@ throws false\n//@ modifies nothing")
-            path.write_text(text)
+        refresh_bindings(self.root, current, ready=ready)
 
     def test_inventory_scaffold_lint_and_historical_report(self):
         output = self.output()
@@ -218,6 +200,31 @@ class CliTests(unittest.TestCase):
         manifest, artifacts = load_run(output)
         self.assertEqual(manifest["state"], "tool-error")
         self.assertNotIn("verification.json", artifacts)
+
+    def test_verify_annotation_rejection_retains_functional_lint_failure(self):
+        source = self.root / "api.cc"
+        sidecar = self.root / "api.cc.contracts.hpp"
+        original_source, original_contract = source.read_text(), sidecar.read_text()
+        missing_tool = self.root / "absent-tool"
+        for failure in ("missing", "stale", "invalid-predicate"):
+            with self.subTest(failure=failure):
+                source.write_text(original_source)
+                sidecar.write_text(original_contract)
+                if failure == "missing":
+                    sidecar.unlink()
+                elif failure == "stale":
+                    source.write_text(original_source.replace("value + 1", "value + 2"))
+                else:
+                    sidecar.write_text(original_contract.replace("//@ status pending", "//@ status ready\n//@ requires unknown_parameter\n//@ ensures true\n//@ throws false\n//@ modifies nothing"))
+                output = self.output()
+                self.invoke("verify", *self.source_args(output), "--rattle-root", missing_tool, "--antt", missing_tool,
+                            "--antt-core", missing_tool, "--bazel", missing_tool, expected=1)
+                manifest, artifacts = load_run(output)
+                self.assertEqual(manifest["state"], "completed")
+                self.assertEqual(manifest["exit_code"], 1)
+                self.assertIn(failure, {row["code"] for row in artifacts["lint.json"]["diagnostics"]})
+                self.assertNotIn("verification.json", artifacts)
+                self.assertFalse((output / "proofs").exists())
 
     def test_unexamined_selected_profile_is_not_cli_success(self):
         generated = self.root / "build" / "probe.cc"

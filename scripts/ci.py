@@ -19,6 +19,7 @@ from cpp_contracts.runs import Run
 
 SUITES = {"source": ("test_inventory.py", "test_contracts.py", "test_coverage.py", "test_ir.py", "test_cli.py"),
           "proof": ("test_verification.py",)}
+SUPPORT = {"source": ("contract_fixture.py",), "proof": ()}
 
 
 def main():
@@ -46,7 +47,7 @@ def main():
             raise ValueError("required regression suite contains no tests")
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         files = {name: hashlib.sha256((ROOT / "tests" / name).read_bytes()).hexdigest()
-                 for name in SUITES[options.suite]}
+                 for name in (*SUITES[options.suite], *SUPPORT[options.suite])}
         proof_evidence = {path.relative_to(run.directory).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
                           for path in sorted((run.directory / "proof-evidence").rglob("*"))
                           if path.is_file() and ".git" not in path.relative_to(run.directory).parts}
