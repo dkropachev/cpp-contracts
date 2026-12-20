@@ -56,6 +56,8 @@ def validate(report):
         raise IRError("unsupported IR schema or semantics version")
     if report.get("kind") != "verification-ir":
         raise IRError("expected verification-ir")
+    if not report.get("implementation", {}).get("fingerprint"):
+        raise IRError("missing extractor/semantics implementation identity")
     for profile in report["profiles"]:
         identities = set()
         for function in profile["functions"]:
