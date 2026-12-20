@@ -52,7 +52,7 @@ including itself, on failure or timeout. Marker creation runs in a subshell
 whose failure is handled explicitly, including under the runner's `sh -e` or
 `bash -e -o pipefail` invocation. The coordinator runs outside that group
 and polls the rejection marker every 0.2 seconds. If writing that marker fails,
-the stopped group remains unable to run steps until the coordinator's 75-minute
+the stopped group remains unable to run steps until the coordinator's 200-minute
 listener deadline kills it. The outer dispatcher also removes its container.
 
 ## Prepare and execute
@@ -97,7 +97,7 @@ Replace the absolute checkout path and reviewed SHA in this command:
 ```sh
 systemd-run --user --unit cpp-contracts-publication-attempt-001 \
   --property=Type=exec --property=RemainAfterExit=yes \
-  --property=RuntimeMaxSec=5400 --property=TimeoutStopSec=360 \
+  --property=RuntimeMaxSec=14400 --property=TimeoutStopSec=360 \
   --property='ExecStopPost=/usr/bin/timeout 300s /usr/bin/python3 /work/cpp-contracts/scripts/publish_toolchain.py recover --directory /work/cpp-contracts/build/publication/attempt-001' \
   --working-directory=/work/cpp-contracts \
   /usr/bin/python3 /work/cpp-contracts/scripts/publish_toolchain.py run \
@@ -110,9 +110,11 @@ Do not infer success from a started service, queued job or Docker client exit.
 
 Dispatch and job discovery each have120-second polling bounds; assignment has
 a 300-second bound. Runner registration is bounded 120 seconds and the job
-75 minutes. The worker's listener limit is 75 minutes from listener startup,
+210 minutes. The worker's listener limit is 200 minutes from listener startup,
 including assignment time; the parent's post-assignment wait cannot extend it.
-Each registry copy has a 30-minute limit.
+Each registry copy has a limit of 90 minutes. Both copies together therefore
+have 180 minutes inside the 200-minute listener bound. The 210-minute workflow
+and 240-minute controller bounds retain setup and finalization headroom.
 Individual GitHub/Docker operations have local deadlines. API calls can consume
 up to 60 seconds beyond a polling deadline. Normal exception/interrupt handling
 removes only the owned container and runner; an external hard kill needs recovery.
@@ -179,3 +181,28 @@ Daemon/authentication errors, listing failure, an existing container or
 ambiguous output remain unresolved.
 This does not establish publication success: a fresh reviewed attempt still
 needs the actual registry roundtrip and intended-consumer access checks.
+
+## Transfer deadline correction
+
+Actual run [50644069391](https://github.com/dkropachev/cpp-contracts/actions/runs/50644069391)
+registered and started its reviewed publication job. Its outbound `skopeo copy`
+hit the original 1,800-second limit at 16:00:51Z on 2026-12-20. No verified receipt
+or identity artifact was produced. Container and runner cleanup completed; the
+original failed unit/workflow logs and historical state are retained.
+
+A bounded local gzip level 6 measurement read all 11 unchanged accepted layers:
+14,071,047,680 layer-archive bytes became 4,093,985,061 gzip bytes in 722.05 seconds.
+This is a transport sizing estimate, not a registry blob or manifest identity.
+During the actual failed copy, the container had sent about 1.56GB after about
+1,007 seconds. That rate suggests roughly 45 minutes for the measured payload,
+before compression and other overhead. It does not guarantee future throughput
+or completion. The revised limits above allow 90 minutes for each copy without
+relying on cached uploads, with coherent listener, workflow and controller
+bounds. The accepted config, all 11 layer contents and installed lock are unchanged.
+
+The controller now checks the actual terminal workflow conclusion before reading
+its receipt. A failed workflow produces an explicit workflow diagnostic; a
+successful workflow without a matching receipt still fails. Controller exceptions
+persist `status: failed` and a failure diagnostic before ownership-checked
+cleanup. A listener exit 0 or historical `running` state cannot establish success.
+No automatic retry is added: a new reviewed, prepared attempt is required.
