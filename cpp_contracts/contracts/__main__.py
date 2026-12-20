@@ -8,7 +8,26 @@ import sys
 import tempfile
 
 from . import ContractError, lint, scaffold
+from .sidecars import entries_by_id
 from .source import SourceError
+
+
+def validate_output(output, source_root):
+    build = Path(source_root).resolve() / "build"
+    if not output.is_relative_to(build) or output == build or output.suffix != ".json":
+        raise ContractError("generated output must be a JSON file under the source root's build directory")
+
+
+def remove_previous_evidence(output):
+    """Only known generated reports can be removed when input cannot be read."""
+    try:
+        previous = json.loads(output.read_text())
+        if not isinstance(previous, dict) or previous.get("kind") not in {"contract-lint", "contract-scaffold"}:
+            return
+        validate_output(output, previous["source_root"])
+        output.unlink()
+    except (OSError, KeyError, TypeError, ValueError):
+        return
 
 
 def main():
@@ -21,20 +40,15 @@ def main():
     output = arguments.output.resolve()
     if output == arguments.inventory.resolve():
         parser.error("output must differ from input inventory")
-    # Generated evidence must stay in build directories, distinct from source
-    # annotations. Do not unlink an arbitrary user file before validating it.
-    if "build" not in output.parts:
-        parser.error("generated output must be under a build directory")
     temporary = None
     try:
-        output.unlink(missing_ok=True)
         report = json.loads(arguments.inventory.read_text())
-        if report.get("schema_version") != 1 or report.get("kind") != "source-inventory":
-            raise ContractError("requires schema-1 source-inventory report")
-        if any(p["status"] in {"unsupported", "tool-error"} for p in report["profiles"]):
-            raise ContractError("cannot bind a failed source inventory")
+        entries_by_id(report)
+        validate_output(output, report["source_root"])
+        output.unlink(missing_ok=True)
         if arguments.command == "scaffold":
-            result = {"schema_version": 1, "kind": "contract-scaffold", "created": scaffold(report, library=arguments.library)}
+            result = {"schema_version": 1, "kind": "contract-scaffold", "source_root": report["source_root"],
+                      "created": scaffold(report, library=arguments.library)}
         else:
             result = lint(report, library=arguments.library)
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -42,8 +56,11 @@ def main():
             temporary = Path(stream.name)
             stream.write(json.dumps(result, indent=2, sort_keys=True) + "\n")
         os.replace(temporary, output)
+        if any(d["code"] == "tool-error" for d in result.get("diagnostics", [])):
+            return 2
         return 1 if result.get("status") == "failed" else 0
-    except (ContractError, SourceError, OSError, RuntimeError, KeyError, TypeError, ValueError) as exception:
+    except (ContractError, SourceError, OSError, RuntimeError, KeyError, TypeError, ValueError, AttributeError) as exception:
+        remove_previous_evidence(output)
         print(f"contracts: {exception}", file=sys.stderr)
         return 2
     finally:

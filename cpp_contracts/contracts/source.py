@@ -90,7 +90,7 @@ def source_types(report, library=None):
                 entry = entries[identifier]
                 parameters = [type_data(clang.getCursorType(c)) for c in clang.children(cursor) if clang.kind(c) == "ParmDecl"]
                 result = type_data(clang.getCursorResultType(cursor))
-                symbols = {parameter_name(p, i): t for i, (p, t) in enumerate(zip(entry["parameters"], parameters))}
+                symbols = dict(zip(parameter_names(entry["parameters"]), parameters))
                 if result["kind"] != "void":
                     symbols["result"] = result
                 parent = clang.getCursorSemanticParent(cursor)
@@ -107,7 +107,8 @@ def source_types(report, library=None):
                 if identifier not in functions or clang.isCursorDefinition(cursor):
                     functions[identifier] = data
                 if self_type and self_type["kind"] == "record":
-                    method = {"target_id": identifier, "parameters": parameters, "result": result, "pure": False}
+                    method = {"target_id": identifier, "parameters": parameters, "result": result,
+                              "qualifiers": entry["qualifiers"], "pure": False}
                     methods = records[self_type["id"]]["methods"].setdefault(clang.string(clang.getCursorSpelling(cursor)), [])
                     if not any(m["target_id"] == identifier for m in methods):
                         methods.append(method)
@@ -137,6 +138,8 @@ def source_types(report, library=None):
             with clang.parse(root / command["file"], command["arguments"]) as tu:
                 if any(d["severity"] >= 3 for d in tu.diagnostics()):
                     raise SourceError("original source no longer parses; regenerate inventory")
+                if {source.path(path) for path in tu.includes()} != {d["path"] for d in command["dependencies"]}:
+                    raise SourceError("stale inventory include closure; regenerate inventory")
                 for dependency in command["dependencies"]:
                     content = clang.file_contents(tu.handle, root / dependency["path"])
                     if hashlib.sha256(content).hexdigest() != dependency["sha256"]:
@@ -151,6 +154,16 @@ def source_types(report, library=None):
     return results
 
 
-def parameter_name(parameter, index):
-    name = parameter["name"] or f"arg{index}"
-    return f"arg{index}_{name}" if name in {"self", "result", "exception"} else name
+def parameter_names(parameters):
+    """Preserve valid source names and allocate collision-free synthetic names."""
+    reserved = {"self", "result", "exception"}
+    original = {p["name"] for p in parameters if p["name"] and p["name"] not in reserved}
+    result = []
+    for index, parameter in enumerate(parameters):
+        name = parameter["name"]
+        if not name or name in reserved:
+            name = f"arg{index}" + ("_" + name if name else "")
+            while name in original or name in result or name in reserved:
+                name += "_"
+        result.append(name)
+    return result
