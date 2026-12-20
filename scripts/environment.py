@@ -39,14 +39,22 @@ def smoke(args, lock, image):
     initial = {"schema_version": 1, "purpose": "environment-smoke", "status": "running", "profile_results": []}
     publish(report_path, initial)
     container = f"cpp-contracts-smoke-{uuid.uuid4().hex}"
+    receipt = output / f"{container}.json"
     failure = None
+    completed_report = None
 
     def fail(error):
         try:
-            report = json.loads(report_path.read_text())
+            report = json.loads((receipt if receipt.exists() else report_path).read_text())
         except (OSError, ValueError):
-            report = {"schema_version": 1, "purpose": "environment-smoke"}
+            report = dict(initial)
+        if not isinstance(report, dict):
+            report = dict(initial)
         report.update(status="tool-error", error=str(error))
+        report.pop("environment_cache_key", None)
+        for profile in report.get("profile_results", []):
+            if profile.get("status") == "running":
+                profile.update(status="tool-error", error=str(error))
         publish(report_path, report)
 
     try:
@@ -58,12 +66,13 @@ def smoke(args, lock, image):
         selected_image = lock["base_image"] if args.extraction_only else image
         image_id = subprocess.check_output(["docker", "image", "inspect", selected_image, "--format", "{{.Id}}"], text=True, timeout=PROBE_TIMEOUT).strip()
         revision = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "HEAD"], text=True, timeout=PROBE_TIMEOUT).strip()
-        command = ["docker", "run", "--rm", "--init", "--name", container, "--platform", lock["platform"],
-                   "--env", f"CPP_CONTRACTS_OUTPUT_UID={os.getuid()}",
-                   "--env", f"CPP_CONTRACTS_OUTPUT_GID={os.getgid()}",
+        command = ["docker", "run", "--init", "--name", container, "--platform", lock["platform"],
+                   "--user", f"{os.getuid()}:{os.getgid()}",
+                   "--env", "HOME=/tmp", "--env", "USER=cpp-contracts",
                    "--mount", f"type=bind,src={ROOT},dst=/workspace,readonly",
                    "--mount", f"type=bind,src={output},dst=/output"]
-        options = ["--output", "/output", "--image-id", image_id, "--infrastructure-revision", revision]
+        options = ["--output", "/output", "--report-name", receipt.name,
+                   "--image-id", image_id, "--infrastructure-revision", revision]
         if args.seastar:
             source = args.seastar.resolve()
             baseline = json.loads((ROOT / "docs/baselines/seastar.json").read_text())["baseline"]["sha"]
@@ -80,18 +89,33 @@ def smoke(args, lock, image):
         result = subprocess.run(command, timeout=RUN_TIMEOUT)
         if result.returncode != 0:
             raise RuntimeError(f"Container smoke exited {result.returncode}")
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyboardInterrupt) as error:
+        completed_report = json.loads(receipt.read_text())
+        expected_status = "partial" if args.extraction_only else "passed"
+        if not isinstance(completed_report, dict) or completed_report.get("status") != expected_status:
+            raise RuntimeError("Container did not produce the expected completed smoke receipt")
+    except (Exception, KeyboardInterrupt) as error:
         failure = error
-        fail(error)
         raise
     finally:
+        cleanup_error = None
         try:
-            subprocess.run(["docker", "rm", "--force", container], stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=CLEANUP_TIMEOUT)
-        except (OSError, subprocess.SubprocessError) as error:
-            fail(f"Container cleanup failed: {error}")
+            cleanup = subprocess.run(["docker", "rm", "--force", container], capture_output=True,
+                                     text=True, timeout=CLEANUP_TIMEOUT)
+            if cleanup.returncode != 0 and "No such container:" not in cleanup.stderr:
+                raise RuntimeError(f"docker rm exited {cleanup.returncode}: {cleanup.stderr.strip()}")
+        except (OSError, RuntimeError, subprocess.SubprocessError) as error:
+            cleanup_error = error
+        if failure is not None or cleanup_error is not None:
+            message = str(failure) if failure is not None else ""
+            if cleanup_error is not None:
+                message += f"; Container cleanup failed: {cleanup_error}"
+            fail(message.lstrip("; "))
             if failure is None:
-                raise RuntimeError("Container cleanup failed") from error
+                raise RuntimeError("Container cleanup failed") from cleanup_error
+        else:
+            # The container writes a separate receipt; only this host publishes current success.
+            publish(report_path, completed_report)
+            receipt.unlink(missing_ok=True)
 
 
 def main():
