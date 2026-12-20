@@ -19,11 +19,33 @@ replace standard-library or artifact modules. Capturing a mathematical model
 does not establish its provenance or correspondence to the compiler. A caller
 cannot supply a saved verdict in place of a proof expression.
 
-There is currently no artifact-specific `Compiles` witness. The accepted
-bootstrap image retains its stage-1 cache and bootstrap mounts, but these do
-not contain the generated codegen/encoding/verified model environment needed
-to elaborate this gate. The semantic gate has not been checked against that
-missing environment. Its source and binding tests are development evidence.
+There is currently no artifact-specific `Compiles` witness. An actual isolated
+model-only build in the accepted image now supplies the generated codegen,
+encoding, object, link, Linux, and copied `Compiling` mathematical context.
+All 379 requested outputs exist: 52 contract caches and four logic caches.
+This establishes model availability. It does not instantiate compilation
+preservation for an invocation. The standalone source-mount consumer gate has
+not been elaborated against these host-generated mathematical libraries.
+
+`codegen/proofs/Producer.antt` constructs decoded data with the exact reference
+decoder equality. Its `certify` constructs `Compiles` only from an explicit
+backend refinement proof and runtime configuration. Replaying the actual
+contract action with this source in a fresh namespace elaborated successfully
+in 4.155 seconds, using the accepted image, two CPUs and 4 GiB. Independent
+BOTH-kernel inspection of this constructor has not run. Neither the full
+literal MIR decode-success proof nor its concrete backend refinement exists.
+The mathematical carrier namespace `Rattle.artifact_certificate` never stands
+in for a theorem about the compiled verified CLI.
+
+`codegen/elf.py` starts a restricted validator for the retained executable.
+It emits complete literal bytes, candidate ELF mappings and checked goals
+against the pinned x86 parser and instruction encoding. The Python reifier is
+untrusted: its output must satisfy the actual model. It explicitly rejects
+unsupported targets, overlapping or noncanonical segments, executable stacks,
+interpreters and dynamic relocations. Its symbol inventory is candidate data;
+it is not an `Object`, ABI, relocation or link theorem. The instruction goals
+also require separate ABI, execution, loader and runtime composition before
+any `IsBuiltFrom` conclusion. See `restricted-validator.md` for the exact scope.
 
 The producer must export actual rewrites, generated pieces, linked objects and
 their proofs, or a checked validator must construct the corresponding

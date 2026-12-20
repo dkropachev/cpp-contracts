@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import struct
 import tempfile
 import unittest
 
@@ -16,6 +17,61 @@ from cpp_contracts.executable.codegen.check import assess, implementation_identi
 from cpp_contracts.verification.check import snapshot
 from cpp_contracts.executable.codegen import EntryConfig, ObservableScalarStrategy, kernel_cache_closure
 from cpp_contracts.executable.codegen.certificate import prepare_compilation_certificate
+from cpp_contracts.executable.codegen.elf import elf_parser_goal, reify_elf, scalar_body_goal
+
+
+class LiteralElfTests(unittest.TestCase):
+    """Untrusted reification boundaries; actual semantic checks are separate."""
+
+    @staticmethod
+    def minimal_elf():
+        data = bytearray(4096)
+        data[:7] = b"\x7fELF\x02\x01\x01"
+        struct.pack_into("<HHIQQQIHHHHHH", data, 16,
+            3, 62, 1, 256, 64, 0, 0, 64, 56, 1, 64, 0, 0)
+        struct.pack_into("<IIQQQQQQ", data, 64, 1, 5, 0, 0, 0, 4096, 4096, 4096)
+        return data
+
+    def test_full_literal_includes_bytes_outside_selected_code(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "example.elf"
+            data = self.minimal_elf()
+            path.write_bytes(data)
+            first, before = elf_parser_goal(path)
+            data[-1] = 255
+            path.write_bytes(data)
+            second, after = elf_parser_goal(path)
+            self.assertEqual(first["segments"], second["segments"])
+            self.assertNotEqual(first["sha256"], second["sha256"])
+            self.assertNotEqual(before, after)
+            self.assertIn("parse (file_of elf_bytes) ≡ some expected", after)
+
+    def test_unsupported_target_and_writable_code_fail_explicitly(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "example.elf"
+            for offset, value in ((18, 183), (68, 7), (16, 2)):
+                data = self.minimal_elf()
+                data[offset] = value
+                path.write_bytes(data)
+                with self.subTest(offset=offset), self.assertRaises(BackendError):
+                    reify_elf(path)
+
+    def test_truncation_is_not_a_candidate_parse_certificate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "example.elf"
+            data = self.minimal_elf()
+            for length in (0, 63, 100, 4095):
+                path.write_bytes(data[:length])
+                with self.subTest(length=length), self.assertRaises(BackendError):
+                    reify_elf(path)
+
+    def test_body_expected_result_does_not_follow_changed_immediate(self):
+        model = {"symbols": [{"name": "checked::main", "offset": 12288,
+            "size": 6, "bytes": [184, 41, 0, 0, 0, 195]}]}
+        source = scalar_body_goal(model, result=42)
+        self.assertIn("MovAbs Rax 42", source)
+        self.assertIn("184, 41, 0, 0, 0, 195", source)
+        self.assertNotIn("MovAbs Rax 41", source)
 
 
 class CertificateBindingTests(unittest.TestCase):
