@@ -64,7 +64,7 @@ class Machine:
     def reserve(self, type_, storage, node):
         identifier = "o" + str(len(self.heap))
         self.heap[identifier] = {"type": type_, "value": None, "initialized": False,
-                                 "alive": False, "storage": storage}
+                                 "alive": False, "storage_alive": True, "storage": storage}
         self.event("reserve-storage", node, object=identifier, storage=storage)
         return Pointer(identifier)
 
@@ -81,11 +81,23 @@ class Machine:
         self.heap[pointer.object]["alive"] = False
         self.event("end-lifetime", node, object=pointer.object)
 
-    def object(self, pointer, node, type_=None):
+    def release(self, pointer, node):
+        self.heap[pointer.object]["storage_alive"] = False
+        self.event("release-storage", node, object=pointer.object)
+
+    def pointer_value(self, value, node):
+        if isinstance(value, Pointer) and not self.heap[value.object]["storage_alive"]:
+            raise Completion("incomplete", node=node, reason="invalid pointer value use is implementation-defined")
+        return value
+
+    def truth(self, value, node):
+        return bool(self.pointer_value(value, node))
+
+    def object(self, pointer, node, type_=None, *, require_lifetime=True):
         if not isinstance(pointer, Pointer) or pointer.object not in self.heap:
             self.undefined(node, "null or invalid pointer")
         obj = self.heap[pointer.object]
-        if not obj["alive"]:
+        if not obj["storage_alive"] or (require_lifetime and not obj["alive"]):
             self.undefined(node, "access outside object lifetime")
         if type_ is not None and not _compatible(obj["type"], type_):
             self.undefined(node, "type-incompatible object access")
@@ -118,8 +130,7 @@ class Machine:
     def binary(self, operator, left, right, type_, node):
         if operator in {"==", "!=", "<", "<=", ">", ">="}:
             for value in (left, right):
-                if isinstance(value, Pointer) and not self.heap[value.object]["alive"]:
-                    raise Completion("incomplete", node=node, reason="invalid pointer value comparison is implementation-defined")
+                self.pointer_value(value, node)
             return int({"==": lambda: left == right, "!=": lambda: left != right,
                         "<": lambda: left < right, "<=": lambda: left <= right,
                         ">": lambda: left > right, ">=": lambda: left >= right}[operator]())
@@ -147,7 +158,7 @@ class Machine:
             return self.env[node["variable"]]
         if node["op"] == "deref":
             pointer = self.expression(node["pointer"])
-            self.object(pointer, node, node["type"])
+            self.object(pointer, node, node["type"], require_lifetime=False)
             return pointer
         raise IRError("invalid place node")
 
@@ -163,26 +174,28 @@ class Machine:
         if op == "convert":
             value = self.expression(node["value"])
             if node["rule"] in {"nonzero", "nonnull"}:
-                return int(bool(value))
+                return int(self.truth(value, node))
             if node["rule"] == "null-pointer":
                 return None
             return self.integral(value, node["type"], node)
         if op == "unary":
             value = self.expression(node["operand"])
             if node["operator"] == "!":
-                return int(not value)
+                return int(not self.truth(value, node))
+            if node["operator"] == "+" and node["type"]["kind"] == "pointer":
+                return self.pointer_value(value, node)
             result = {"+": lambda: value, "-": lambda: -value, "~": lambda: ~value}[node["operator"]]()
             return self.integral(result, node["type"], node, overflow=node["operator"] == "-")
         if op == "binary":
             left = self.expression(node["left"])
             operator = node["operator"]
-            if operator == "&&" and not left:
+            if operator == "&&" and not self.truth(left, node):
                 return 0
-            if operator == "||" and left:
+            if operator == "||" and self.truth(left, node):
                 return 1
             right = self.expression(node["right"])
             if operator in {"&&", "||"}:
-                return int(bool(right))
+                return int(self.truth(right, node))
             if operator == ",":
                 return right
             return self.binary(operator, left, right, node["left"]["type"], node)
@@ -194,7 +207,7 @@ class Machine:
             self.store(pointer, value, node, node["place"]["type"])
             return value
         if op == "conditional":
-            return self.expression(node["then"] if self.expression(node["condition"]) else node["else"])
+            return self.expression(node["then"] if self.truth(self.expression(node["condition"]), node) else node["else"])
         if op == "call":
             arguments = [self.expression(argument) for argument in node["arguments"]]
             return self.call(node["target"], arguments, node)
@@ -209,6 +222,7 @@ class Machine:
                 value = self.expression(node["initializer"]) if node["initializer"] is not None else None
             except Completion as completion:
                 if completion.kind == "exception":
+                    self.release(pointer, node)
                     self.event("deallocate", node, object=pointer.object)
                 raise
             self.begin(pointer, value, node["initializer"] is not None, node)
@@ -220,6 +234,7 @@ class Machine:
                 if obj["storage"] != "scalar-new":
                     self.undefined(node, "delete of non-new object")
                 self.end(pointer, node)
+                self.release(pointer, node)
                 self.event("deallocate", node, object=pointer.object)
             return None
         if op == "throw":
@@ -251,6 +266,7 @@ class Machine:
                 if cleanup:
                     for variable, pointer in reversed(objects):
                         self.end(pointer, node)
+                        self.release(pointer, node)
                         del self.env[variable]
         elif op == "declare":
             variable = node["variable"]
@@ -260,7 +276,9 @@ class Machine:
             self.env[variable["id"]] = pointer
             try:
                 value = self.expression(node["initializer"]) if node["initializer"] is not None else None
-            except Completion:
+            except Completion as completion:
+                if completion.kind == "exception":
+                    self.release(pointer, node)
                 del self.env[variable["id"]]
                 raise
             self.begin(pointer, value, node["initializer"] is not None, node)
@@ -268,9 +286,9 @@ class Machine:
         elif op == "evaluate":
             self.expression(node["expression"])
         elif op == "if":
-            self.statement(node["then"] if self.expression(node["condition"]) else node["else"])
+            self.statement(node["then"] if self.truth(self.expression(node["condition"]), node) else node["else"])
         elif op == "while":
-            while self.expression(node["condition"]):
+            while self.truth(self.expression(node["condition"]), node):
                 try:
                     self.statement(node["body"])
                 except Completion as completion:
@@ -305,6 +323,7 @@ class Machine:
                         finally:
                             if variable and cleanup:
                                 self.end(pointer, handler)
+                                self.release(pointer, handler)
                                 del self.env[variable["id"]]
                         break
                 else:
@@ -346,6 +365,7 @@ class Machine:
             if cleanup:
                 for _, pointer in reversed(self.scopes[0]):
                     self.end(pointer, node)
+                    self.release(pointer, node)
             self.env, self.scopes = previous_env, previous_scopes
 
 
