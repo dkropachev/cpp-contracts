@@ -12,6 +12,7 @@ from cpp_contracts.ir import (capture_builtin_calls, builtin_producer_identity, 
                               validate_builtin_call_descriptor, validate_builtin_capture_receipt)
 from cpp_contracts.ir import native_builtins
 from cpp_contracts.ir.extract import Lowerer
+from cpp_contracts.ir.clang import IRClang
 from test_ir import prepare, extract
 import test_native_lifecycle as lifecycle_tests
 
@@ -84,6 +85,39 @@ class NativeBuiltinTests(unittest.TestCase):
                             second[0].capture_receipt['capture']['raw_sha256'])
         self.assertNotEqual(first[0].capture_receipt['query']['raw_output'],
                             second[0].capture_receipt['query']['raw_output'])
+
+    def test_actual_record_declaration_usrs_and_live_type_equality_are_required(self):
+        root=self.fixture('''#include <utility>
+namespace first { struct Payload { unsigned value; }; }
+namespace second { struct Payload { unsigned value; }; }
+unsigned capture_target() {
+ first::Payload one{3}; second::Payload two{4};
+ return std::move(one).value+std::move(two).value;
+}
+''')
+        actual=set()
+        def record_usrs(lowerer):
+            pending=[lowerer.clang.getTranslationUnitCursor(lowerer.tu.handle)]
+            while pending:
+                cursor=pending.pop()
+                if lowerer.clang.kind(cursor)=='StructDecl'and lowerer.clang.string(lowerer.clang.getCursorSpelling(cursor))=='Payload':
+                    actual.add(lowerer.clang.string(lowerer.clang.getCursorUSR(cursor)))
+                pending.extend(lowerer.clang.children(cursor))
+        report,calls=self.observe(root,before=record_usrs)
+        self.assertEqual(report['profiles'][0]['status'],'extracted',report['profiles'][0].get('reason'))
+        self.assertEqual(len(actual),2)
+        self.assertNotIn('',actual)
+        self.assertEqual({item.descriptor['result']['pointee']['declaration_usr']for item in calls},actual)
+        self.assertTrue(all(item.descriptor['arguments'][0]['type']['declaration_usr']==item.descriptor['result']['pointee']['declaration_usr']for item in calls))
+        bind=IRClang._bind
+        def contradictory(clang,name,*arguments):
+            bind(clang,name,*arguments)
+            if name=='equalTypes':clang.equalTypes=lambda *_:0
+        with patch.object(IRClang,'_bind',contradictory):
+            rejected,observed=self.observe(root)
+        self.assertEqual(rejected['profiles'][0]['status'],'tool-error')
+        self.assertIn('actual canonical pointee types differ',rejected['profiles'][0]['reason'])
+        self.assertFalse(observed)
 
     def test_header_source_context_and_historical_substitutions_refuse(self):
         root = self.fixture('#include "value.hh"\n' + SOURCE)

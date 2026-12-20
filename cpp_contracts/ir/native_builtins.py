@@ -106,11 +106,13 @@ def _current_inputs(source, dependencies):
 
 def _type(clang, type_):
     canonical = clang.getCanonicalType(type_)
-    result = {"kind": canonical.kind, "cpp": clang.string(clang.getTypeSpelling(canonical))}
+    result = {"kind": canonical.kind, "cpp": clang.string(clang.getTypeSpelling(canonical)),
+              "declaration_usr": clang.string(clang.getCursorUSR(clang.getTypeDeclaration(canonical)))}
     if canonical.kind in {103, 104}:
         clang._bind("isConstQualifiedType", C.c_uint, Type)
         pointee = clang.getCanonicalType(clang.getPointeeType(canonical))
         result["pointee"] = {"kind": pointee.kind, "cpp": clang.string(clang.getTypeSpelling(pointee)),
+                             "declaration_usr": clang.string(clang.getCursorUSR(clang.getTypeDeclaration(pointee))),
                              "const": bool(clang.isConstQualifiedType(pointee)),
                              "volatile": bool(clang.isVolatileQualifiedType(pointee))}
     return result
@@ -163,7 +165,8 @@ def _calls(clang, tu, source, targets, supporting):
                                        "arguments": [{"source": _range(clang, argument, source),
                                                       "type": _type(clang, clang.getCursorType(argument))} for argument in arguments],
                                        "storage_class": int(clang.Cursor_getStorageClass(referenced)),
-                                       "variadic": bool(clang.isFunctionTypeVariadic(clang.getCursorType(referenced)))})
+                                       "variadic": bool(clang.isFunctionTypeVariadic(clang.getCursorType(referenced))),
+                                       "parameter_cursors": parameters})
             pending.extend(child for child in clang.children(node)
                            if clang.kind(child) not in {"macro definition", "macro expansion", "inclusion directive"})
     if set(targets) != {item["callee"]["source_id"] for item in result}:
@@ -376,6 +379,7 @@ def validate_builtin_call_descriptor(value):
             or value["parameters"][0].get("kind") not in {103, 104}
             or value["parameters"][0].get("pointee") != value["result"].get("pointee")
             or value["arguments"][0].get("type", {}).get("cpp") != value["result"].get("pointee", {}).get("cpp")
+            or value["arguments"][0].get("type", {}).get("declaration_usr") != value["result"].get("pointee", {}).get("declaration_usr")
             or value.get("native_call", {}).get("value_category") != "xvalue"
             or value["callee"].get("kind") != "FunctionDecl"
             or value["callee"].get("storage_class") != 1 or value["callee"].get("variadic") is not False
@@ -384,6 +388,10 @@ def validate_builtin_call_descriptor(value):
             or any(not isinstance(value["callee"].get(key), str) or not value["callee"][key]
                    for key in ("selected_usr", "source_id", "source_usr", "mangling", "canonical_signature"))):
         raise IRError("native builtin declaration or reference signature differs")
+    pointee = value["result"]["pointee"]
+    if (not isinstance(pointee.get("declaration_usr"), str)
+            or (pointee.get("kind") in {105, 106} and not pointee["declaration_usr"])):
+        raise IRError("native builtin record/enum has no genuine canonical declaration USR")
     tools = value["source_context"]["toolchain"]
     pinned = value["producer"]["table"]["document"]["compiler"]
     if (tools.get("driver_executable", {}).get("sha256") != pinned["driver_sha256"]
@@ -490,6 +498,11 @@ def capture_builtin_calls(clang, tu, source, source_context, *, selected_targets
                     or call["result"]["kind"] != 104 or call["parameters"][0]["kind"] not in {103, 104}
                     or call["result"].get("pointee") != call["parameters"][0].get("pointee")):
                 raise IRError("native builtin requires one nonvariadic free reference argument and no body")
+            clang._bind("equalTypes", C.c_uint, Type, Type)
+            result_pointee = clang.getCanonicalType(clang.getPointeeType(clang.getCursorResultType(call["callee_cursor"])))
+            parameter_pointee = clang.getCanonicalType(clang.getPointeeType(clang.getCursorType(call["parameter_cursors"][0])))
+            if not clang.equalTypes(result_pointee, parameter_pointee):
+                raise IRError("native builtin actual canonical pointee types differ")
             call["call_location"] = source.location(clang.location(clang.getCursorLocation(call["cursor"])))
             _text_join(records, call, source)
             facts = _json_join(capture, call, clang, tu, source)
