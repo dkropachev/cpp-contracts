@@ -102,14 +102,23 @@ an unproved bounds/lifetime obligation. `modifies` accepts addressable original
 parameters, fields or indexed footprints, or the explicit empty footprint
 `nothing`. Each line names one footprint; repeat the line for multiple entries.
 
-Typed exceptional outcomes can name an original record type:
+Typed exceptional outcomes can name an original record type or a canonical
+integer/bool type observed in the original AST:
 
 ```cpp
 //@ throws project::Error : exception.code != 0
+//@ throws unsigned int : exception == 64
 ```
 
 The `exception` symbol has that original type only within this outcome.
-Unknown or ambiguous exception types fail. A plain boolean `throws` clause
+Scalar payloads retain their original Clang width and signedness, including
+types recovered directly from throw operands. Use the observed canonical C++
+spelling (`unsigned int`, for example); guessed widths, unobserved spellings,
+unsupported scalar kinds and unknown or ambiguous exception types fail.
+Comparing an integer payload uses the same explicit `to-math` conversion as
+other mathematical predicates. Source metadata exposes these exact types in
+`scalar_types`; each typed outcome retains `exception_type` on its boolean
+predicate AST and binds `exception` with that type. A plain boolean `throws` clause
 specifies the exceptional outcome without binding an exception object.
 Exceptional guarantees, `noexcept` consistency, frame validity and all other
 truth claims remain proof obligations.
@@ -221,6 +230,6 @@ type-local models/invariants, named predicates, loop anchors, ghost resources
 and six declared profiles. Regression inputs also cover incomplete predicates,
 generated-name collisions, qualified pure receivers, const indexed footprints,
 new include dependencies, exceptional ternaries, machine conditional literals,
-malformed inventory shapes and CLI source-file preservation.
+malformed inventory shapes, exact scalar exceptional payloads and CLI source-file preservation.
 Actual Seastar sidecars and experiment evidence live
 in `dkropachev/seastar`, as required by the repository boundary.
