@@ -226,6 +226,13 @@ def listen(directory, state, token):
                 child.wait(timeout=30)
 
 
+def discover_container(nonce):
+    matches = command(['docker', 'ps', '--all', '--no-trunc', '--filter',
+                       'label=' + OWNER_LABEL + '=' + nonce, '--format', '{{.ID}}']).decode().splitlines()
+    require(len(matches) <= 1, 'ambiguous container recovery')
+    return matches[0] if matches else ''
+
+
 def cleanup(directory, state):
     """Remove only the journaled container and the exactly matching runner ID."""
     errors = []
@@ -244,9 +251,16 @@ def cleanup(directory, state):
         except Exception as error:
             errors.append(type(error).__name__ + ': workflow cancellation failed')
     cid_file = directory / 'cid'
-    if cid_file.exists():
-        cid = cid_file.read_text().strip()
-        try:
+    try:
+        cid = cid_file.read_text().strip() if cid_file.exists() else ''
+        if not cid:
+            # Docker can create the container before the client writes its CID.
+            # The unique attempt label is the only fallback discovery scope.
+            cid = discover_container(state['nonce'])
+            if cid:
+                require(re.fullmatch(r'[0-9a-f]{64}', cid), 'invalid recovered container ID')
+                cid_file.write_text(cid + '\n')
+        if cid:
             require(re.fullmatch(r'[0-9a-f]{64}', cid), 'invalid recorded container ID')
             result = subprocess.run(['docker', 'inspect', cid], capture_output=True, timeout=30)
             if result.returncode == 0:
@@ -255,8 +269,8 @@ def cleanup(directory, state):
                 command(['docker', 'rm', '--force', cid], timeout=45)
             else:
                 require(b'No such' in result.stderr, 'container inspection failed')
-        except Exception as error:
-            errors.append(type(error).__name__ + ': container cleanup failed')
+    except Exception as error:
+        errors.append(type(error).__name__ + ': container cleanup failed')
     try:
         registered = directory / 'receipts' / 'runner.json'
         if registered.exists():
@@ -364,6 +378,29 @@ def run_publication(directory, revision):
     print(state['immutable_image'])
 
 
+def supervise_listener(args, environment, rejected, *, timeout=4500):
+    """Keep the coordinator outside the listener's dedicated process group."""
+    child = subprocess.Popen(args, env=environment, start_new_session=True)
+    try:
+        deadline = time.monotonic() + timeout
+        while True:
+            require(not rejected.exists(), 'pre-job guard rejected assignment')
+            result = child.poll()
+            if result is not None:
+                require(result == 0, 'runner listener failed')
+                return
+            require(time.monotonic() < deadline, 'runner listener deadline exceeded')
+            time.sleep(0.2)
+    finally:
+        # Also kill descendants after a normal listener exit. Only this child
+        # creates/owns this session; no unrelated host process group is touched.
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        child.wait(timeout=30)
+
+
 def worker():
     request = json.load(sys.stdin)
     state = request['state']
@@ -378,7 +415,7 @@ def worker():
     environment.pop('ACTIONS_RUNNER_INPUT_TOKEN')
     configured = load('/opt/actions-runner/.runner')
     save('/receipts/runner.json', {'id': configured['agentId'], 'name': configured['agentName']})
-    command(['/opt/actions-runner/run.sh'], env=environment, timeout=4500, output=sys.stdout.buffer)
+    supervise_listener(['/opt/actions-runner/run.sh'], environment, Path('/tmp/publication-guard-rejected'))
 
 
 def publish():

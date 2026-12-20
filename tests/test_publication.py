@@ -4,6 +4,8 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
+import sys
 from pathlib import Path
 import subprocess
 import tarfile
@@ -17,6 +19,57 @@ SPEC.loader.exec_module(publication)
 
 
 class PublicationTests(unittest.TestCase):
+    def setUp(self):
+        # Existing lifecycle tests isolate Docker discovery from GitHub mocks.
+        self.discovery = patch.object(publication, 'discover_container', return_value='')
+        self.discovery.start()
+        self.addCleanup(self.discovery.stop)
+
+    def test_container_discovery_requires_one_exact_label_match(self):
+        self.discovery.stop()
+        nonce = 'publication-' + 'b' * 32
+        with patch.object(publication, 'command', return_value=('a' * 64 + '\n').encode()) as command:
+            self.assertEqual(publication.discover_container(nonce), 'a' * 64)
+            self.assertEqual(command.call_args.args[0], ['docker', 'ps', '--all', '--no-trunc', '--filter',
+                             'label=' + publication.OWNER_LABEL + '=' + nonce, '--format', '{{.ID}}'])
+        with patch.object(publication, 'command', return_value=b'a\nb\n'):
+            with self.assertRaisesRegex(publication.PublicationError, 'ambiguous'):
+                publication.discover_container(nonce)
+
+    def test_cleanup_recovers_missing_or_empty_cid_and_rechecks_ownership(self):
+        for empty in (False, True):
+            for owner_matches in (False, True):
+                with self.subTest(empty=empty, owner_matches=owner_matches), tempfile.TemporaryDirectory() as temporary:
+                    directory = Path(temporary)
+                    if empty:
+                        (directory / 'cid').touch()
+                    nonce = 'publication-' + 'b' * 32
+                    info = {'Id': 'a' * 64, 'Config': {'Labels': {publication.OWNER_LABEL: nonce if owner_matches else 'foreign'}}}
+                    response = subprocess.CompletedProcess([], 0, stdout=json.dumps([info]).encode())
+                    with patch.object(publication, 'discover_container', return_value='a' * 64), \
+                         patch.object(publication.subprocess, 'run', return_value=response), \
+                         patch.object(publication, 'command') as command, patch.object(publication, 'api_pages', return_value=[]):
+                        if owner_matches:
+                            publication.cleanup(directory, {'nonce': nonce})
+                            command.assert_called_once_with(['docker', 'rm', '--force', 'a' * 64], timeout=45)
+                        else:
+                            with self.assertRaises(publication.PublicationError):
+                                publication.cleanup(directory, {'nonce': nonce})
+                            command.assert_not_called()
+                    self.assertEqual((directory / 'cid').read_text().strip(), 'a' * 64)
+
+    def test_rejected_listener_group_cannot_continue_conditional_steps(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            rejected, continued = directory / 'rejected', directory / 'continued'
+            program = ('import os,signal; from pathlib import Path; '
+                       + 'Path(' + repr(str(rejected)) + ').touch(); '
+                       + 'os.killpg(os.getpgrp(),signal.SIGSTOP); '
+                       + 'Path(' + repr(str(continued)) + ').touch()')
+            with self.assertRaisesRegex(publication.PublicationError, 'guard rejected'):
+                publication.supervise_listener([sys.executable, '-c', program], os.environ.copy(), rejected, timeout=5)
+            self.assertFalse(continued.exists())
+
     def test_installed_lock_and_later_whiteout_are_checked(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / 'image.tar'

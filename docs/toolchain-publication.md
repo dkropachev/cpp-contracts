@@ -37,13 +37,21 @@ and `--disableupdate`. The workflow has only `workflow_dispatch`, an owner/event
 commit/tag gate, and no checkout. Before registration, the dispatcher checks the
 actual queued run and exclusive job label. The pre-job hook checks the exact
 repository, actor, triggering actor, event, commit, tag, run ID and workflow ref
-before any job steps. A mismatched assignment fails. The runner handles one job.
+before any job steps. A mismatched assignment stops the dedicated listener
+process group before the hook can return; a separate coordinator kills that
+group and fails the container. The runner handles one job.
 
 [GitHub documents ephemeral runners](https://docs.github.com/en/actions/reference/runners/self-hosted-runners)
 and [the pre-job hook failure contract](https://docs.github.com/en/actions/how-tos/manage-runners/self-hosted-runners/run-scripts).
 The hook reads its path from the runner process environment; the pinned official
 `JobExtension.cs` uses `Environment.GetEnvironmentVariable`, before adding the
-workflow's action/container setup steps. The hook itself has a 20-second bound.
+workflow's action/container setup steps. The validation subprocess has a
+20-second bound. A failed hook alone does not suppress later `always()` steps in
+runner 2.338.2; the shell therefore stops its entire listener process group,
+including itself, on failure or timeout. The coordinator runs outside that group
+and polls the rejection marker every 0.2 seconds. If writing that marker fails,
+the stopped group remains unable to run steps until the coordinator's 75-minute
+listener deadline kills it. The outer dispatcher also removes its container.
 
 ## Prepare and execute
 
@@ -118,7 +126,10 @@ The job retains `publication.json` for 30 days; the local attempt keeps the same
 receipt, private runner log and lifecycle journal.
 
 The dispatcher requires the actual workflow to complete successfully and removes
-its container by exact recorded CID plus owner label. Runner deletion uses the
+its container by exact recorded CID plus owner label. If Docker created the
+container before returning its CID, recovery discovers at most one container
+with the exact unique attempt label, records its full CID and rechecks ownership
+before deletion. Multiple matching containers leave cleanup failed. Runner deletion uses the
 recorded numeric ID and verifies its exclusive nonce name/label first. A hard
 stop before the runner receipt is written falls back only to that exact name
 and exclusive nonce label. Failed cleanup remains explicit and cannot become a
