@@ -36,6 +36,30 @@ AnTT and its separate core checker. That comparison is a bootstrap check;
 it does not prove the final compiler executable. Network services must
 retain the pinned objects; the lock does not provide an offline mirror.
 
+The upstream stage-one bootstrap deliberately leaves some functions
+uncompiled and prints their names. Those functions trap if called; the
+bootstrap's `skipped` and `uncompiled` lists define its permitted omissions.
+The upstream build checks those lists before continuing to stage two. This
+message is an expected bootstrap limitation, not evidence that every
+compiler function was compiled or verified. See the pinned
+[bootstrap backend limits](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/bootstrap/BACKEND.md#what-it-leaves-out).
+
+For builds that must continue after a terminal or agent session closes,
+run the build command under a persistent job manager. On a Linux host
+with a user systemd manager, for example:
+
+```sh
+systemd-run --user --unit=cpp-contracts-toolchain-build --remain-after-exit \
+  --working-directory="$PWD" \
+  --property=StandardOutput=append:/tmp/cpp-contracts-toolchain-build.log \
+  --property=StandardError=inherit \
+  /usr/bin/python3 "$PWD/scripts/environment.py" build
+systemctl --user status cpp-contracts-toolchain-build.service
+```
+
+The unit retains its exit result. A running job is not successful build
+evidence; require its successful exit and the complete smoke report.
+
 `identity` exposes lock data and a lock checksum for downstream report/cache
 consumers. The image tag also incorporates the Dockerfile, so a recipe edit
 cannot select an image built from an earlier recipe. Smoke reports include
