@@ -360,5 +360,48 @@ def capture_endpoints(clang, tu, source, native, *, timeout=60, max_bytes=128 * 
              "native_capture": native["fingerprint"], "implementation": implementation_identity(),
              "source_context": copy.deepcopy(native["source_context"]),
              "query": {"raw_base64": base64.b64encode(result["raw_output"]).decode("ascii"), "receipt": result["receipt"]},
-             "declarations": original, **joined}
+             "declarations": original,
+             "parsed_buffers": [{"path":path,"sha256":hashlib.sha256(data).hexdigest(),
+                 "base64":base64.b64encode(data).decode("ascii")} for path,data in sorted(frozen.items())], **joined}
     return {**value, "fingerprint": digest(value)}
+
+
+def validate_endpoints(native, endpoints):
+    """Recheck the retained transport, frozen buffers and every canonical join."""
+    from .evidence import validate_native
+    validate_native(native)
+    if (not isinstance(endpoints,dict) or set(endpoints)!={'kind','schema_version','proof_status',
+            'native_capture','implementation','source_context','query','declarations','parsed_buffers',
+            'raw_matches','endpoints','ignored_owner_matches','fingerprint'}
+            or endpoints['kind']!='async-native-endpoints' or endpoints['schema_version']!=1
+            or endpoints['proof_status']!='unproved' or endpoints['implementation']!=implementation_identity()
+            or endpoints['native_capture']!=native['fingerprint']
+            or endpoints['source_context']!=native['source_context']
+            or endpoints['fingerprint']!=digest({k:v for k,v in endpoints.items()if k!='fingerprint'})):
+        raise EndpointError('retained selected endpoint packet is incomplete or stale')
+    try:
+        raw=base64.b64decode(endpoints['query']['raw_base64'],validate=True)
+        receipt=endpoints['query']['receipt']
+        _binding({'raw_output':raw,'receipt':receipt},native,Path(receipt['source_root']))
+        buffers={}
+        for row in endpoints['parsed_buffers']:
+            if set(row)!={'path','sha256','base64'} or row['path']in buffers:
+                raise EndpointError('selected endpoint frozen buffer is duplicated or malformed')
+            data=base64.b64decode(row['base64'],validate=True)
+            if hashlib.sha256(data).hexdigest()!=row['sha256']:
+                raise EndpointError('selected endpoint frozen buffer digest differs')
+            buffers[row['path']]=data
+        if sorted([{'path':path,'sha256':hashlib.sha256(data).hexdigest()}for path,data in buffers.items()],
+                  key=lambda row:row['path'])!=native['source_context']['dependencies']:
+            raise EndpointError('selected endpoint retained parsed closure differs')
+        originals=[{k:v for k,v in row.items()if k!='extent'}for row in endpoints['declarations']]
+        if sorted(originals,key=digest)!=sorted(native['declarations'],key=digest):
+            raise EndpointError('selected endpoint original canonical declarations differ')
+        aliases={row['virtual_path']:row['parsed_path']for row in native['vfs']['files']}
+        joined=join_output(raw,native,endpoints['declarations'],
+            _Buffers(receipt['source_root'],receipt['working_directory'],buffers,aliases),complete=True)
+        if any(endpoints[key]!=value for key,value in joined.items()):
+            raise EndpointError('retained selected endpoint joins differ from the complete raw query')
+    except (ValueError,KeyError,TypeError) as error:
+        raise EndpointError('retained selected endpoint encoding is invalid') from error
+    return endpoints

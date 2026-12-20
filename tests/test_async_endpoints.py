@@ -158,7 +158,7 @@ class ActualEndpointTests(unittest.TestCase):
                     pending = [cursor]
                     while pending:
                         current = pending.pop()
-                        primitive = compiler.classify(current)
+                        primitive = compiler.classify(current,owner=cursor)
                         if primitive is not None:
                             builtins.append(primitive)
                             if not builtin_negatives:
@@ -166,13 +166,13 @@ class ActualEndpointTests(unittest.TestCase):
                                 pending_json=[altered['ast']]
                                 while pending_json:
                                     declaration=pending_json.pop()
-                                    if declaration.get('id')==primitive['native_declaration']:
+                                    if declaration.get('kind')=='FunctionDecl' and declaration.get('name')==primitive['name']:
                                         declaration['inner']=[child for child in declaration.get('inner',[]) if child.get('kind')!='BuiltinAttr']
                                     pending_json.extend(declaration.get('inner',[]))
                                 altered['fingerprint']=digest({k:v for k,v in altered.items() if k!='fingerprint'})
                                 rejected=CompilerBuiltins(self.clang,self.tu,self.source,altered)
                                 with testcase.assertRaisesRegex(EndpointError.__bases__[0],'BuiltinAttr'):
-                                    rejected.classify(current)
+                                    rejected.classify(current,owner=cursor)
                                 builtin_negatives.append(primitive['operation'])
                         if self.entry.get('selected_definition') and self.clang.kind(current)=='UnaryExpr':
                             alignments.append(compiler.alignment(current,owner=cursor))

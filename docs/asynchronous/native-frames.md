@@ -197,3 +197,63 @@ refused by the actual checker. The compiler must still authorize allocation
 omission from the source context and compose actual parameter, promise, result,
 continuation and cleanup effects. These generic equations do not establish
 source-frame correspondence or admit a coroutine entry.
+
+The native evidence interface under development keeps semantic facts separate
+from complete observations. `FrameEvidence` is an explicit output sink selected
+by `frame_extension(evidence=...)`; its identity binds installed collector and
+validator code, and excludes mutable output packets. Callers name each extraction
+stage before using the descriptor. Each stage groups the exact observing
+context, retains every complete native capture and endpoint transaction, and
+associates semantic descriptors with observation-local witnesses. Native pointer
+IDs are used inside one observation only.
+
+Alignment, pointer-view and compiler-builtin semantic descriptors bind the public
+capture input fingerprint, whole-context digest, exact tool receipts and installed
+producer identity. Complete context bytes, native ASTs, constructor-query output,
+canonical joins, parsed buffers and source-role artifacts remain in independently
+sealed sidecars. The endpoint validator reparses the same raw query against the
+retained buffers and canonical declarations. Unkeyed seals detect changes; they
+do not authenticate a compiler or establish a source theorem. The shared verifier
+must still compare the entire fresh semantic IR and contracts without exclusions.
+
+The initial standalone alignment/builtin regression checks two actual fresh
+extractions, both complete raw observations and substitution refusals. Shared
+initial/final sidecar transport is being coordinated with the verification owner;
+this interface has not yet established a high-level source-frame assessment,
+frame execution theorem, independent MIR relation or progress result.
+
+An explicit standalone capture uses the same sink for both stages:
+
+```python
+from cpp_contracts.asynchronous.evidence import FrameEvidence
+from cpp_contracts.asynchronous.language import frame_extension
+
+evidence = FrameEvidence()
+extension = frame_extension(evidence=evidence)
+evidence.begin_stage("initial")
+ir = extract_ir(*source_inputs, extension=extension, **profile_options)
+packet = evidence.snapshot()  # Save this complete packet before validation.
+evidence.validate(packet, ir, stage="initial")
+```
+
+For a second extraction, call `begin_stage("final")` on the same sink and use
+that same installed descriptor. The initial snapshot is immutable caller-owned
+JSON data; later snapshots include the unchanged initial stage. Outputs and stage
+names do not change the implementation identity. This standalone interface does
+not replace shared-verifier initial/final transport, which is still pending.
+
+The typed `coro-frame` candidate now retains common source declarations and
+record calls, one full-expression boundary per await, and explicit promise,
+caller-result, parameter-copy, phase and cleanup roles. Its test descriptor uses
+a distinct development dialect and leaves canonical callee closure unsupported.
+The default extension still refuses complete `CoroutineBodyStmt` entries. These
+nodes have no persistent frame interpreter or independent runtime emitter yet.
+
+The current two-fresh regression has two logical tests in four bounded process
+phases: simple alignment/builtin evidence, original frame initial capture, original
+frame final capture, and complete receipt/equality/schema-refusal validation.
+Both original source coroutines are present in each frame capture. Initial and
+final captures each retain the full native/query evidence; the validation phase
+requires all six frame substitutions to be rejected. Earlier 180-second aggregate
+timeouts remain failures even though the second retained a narrower positive
+full-IR equality observation before timing out. No timeout is a passed test.

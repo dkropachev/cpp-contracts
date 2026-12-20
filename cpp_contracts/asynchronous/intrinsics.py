@@ -11,6 +11,7 @@ from cpp_contracts.inventory import canonical_identity
 from cpp_contracts.inventory.extract import digest
 from cpp_contracts.ir import IRError, capture_native_ast
 from cpp_contracts.ir.identity import implementation_identity as core_identity
+from .evidence import native_binding
 
 OPERATIONS = {
     '__builtin_coro_done': ('done', 1),
@@ -38,7 +39,7 @@ def nodes(value):
 
 class CompilerBuiltins:
     """Live CAPI reference → same-source native BuiltinAttr declaration."""
-    def __init__(self, clang, tu, source, native):
+    def __init__(self, clang, tu, source, native, *, evidence=None):
         if (native.get('kind') != 'native-ast-capture' or native.get('implementation') != core_identity()
                 or digest({k:v for k,v in native.items() if k != 'fingerprint'}) != native.get('fingerprint')):
             raise IRError('compiler builtin binding requires current native capture')
@@ -48,11 +49,21 @@ class CompilerBuiltins:
         if fresh['input_fingerprint'] != native['input_fingerprint']:
             raise IRError('compiler builtin native inputs differ from the original live TU')
         self.clang, self.tu, self.source, self.native = clang, tu, source, native
+        self.evidence = evidence
+        self.native_input = native_binding(native)
         self.locations = {(row['json_id'], row['kind']):row for row in native['source_locations']}
         self.declarations = [row for row in nodes(native['ast']) if row.get('kind') == 'FunctionDecl'
                              and row.get('name') in OPERATIONS]
 
-    def classify(self, call):
+    def _fact(self, value, *, owner, node, kind, evaluation=None):
+        value.update(owner=canonical_identity(self.clang, owner, self.source)[0], native_input=self.native_input)
+        result = {**value, 'fingerprint': digest(value)}
+        if self.evidence is not None:
+            self.evidence.record(self.native, result, {'kind':kind, 'owner':result['owner'],
+                'node':node['id'], 'evaluation':evaluation})
+        return result
+
+    def classify(self, call, *, owner):
         c, source = self.clang, self.source
         if c.kind(call) != 'CallExpr':
             return None
@@ -85,14 +96,13 @@ class CompilerBuiltins:
         usr = c.string(c.getCursorUSR(target))
         if not usr:
             raise IRError('coroutine compiler builtin has no original native USR')
-        value = {'kind':'source-compiler-coro-builtin', 'schema_version':1,
+        value = {'kind':'source-compiler-coro-builtin', 'schema_version':2,
                  'operation':operation, 'name':name, 'arity':arity,
                  'canonical_id':canonical_identity(c,target,source)[0], 'selected_usr':usr,
                  'signature':signature, 'declaration_source':point,
-                 'call_source':source.extent(c,call), 'native_declaration':declaration['id'],
-                 'native_capture':self.native['fingerprint'], 'implementation':implementation_identity(),
+                 'call_source':source.extent(c,call), 'implementation':implementation_identity(),
                  'proof_status':'unproved'}
-        return {**value, 'fingerprint':digest(value)}
+        return self._fact(value,owner=owner,node=declaration,kind='builtin')
 
     def alignment(self, expression, *, owner):
         """Evaluate only a joined type-alignment AST node, never a callee body."""
@@ -129,10 +139,11 @@ class CompilerBuiltins:
         if value < 1:
             raise IRError('actual type alignment is invalid')
         result = {'value':value, 'type_spelling':c.string(c.getTypeSpelling(c.getCursorType(expression))),
-                'source':extent, 'native_capture':self.native['fingerprint'], 'operation':'alignof-type',
+                'source':extent, 'operation':'alignof-type',
                 'implementation':implementation_identity(), 'proof_status':'unproved'}
 
-        return {**result, 'fingerprint':digest(result)}
+        return self._fact(result,owner=owner,node=next(iter({node['id']:node for node in selected}.values())),
+                          kind='alignment',evaluation=value)
 
     def pointer_view(self, expression, *, owner):
         """Join a pointer erasure cast to the actual selected owner's native AST.
@@ -175,9 +186,8 @@ class CompilerBuiltins:
         if len(selected)!=1:
             raise IRError('pointer cast lacks a unique actual owner/source/type native join')
         native=next(iter(selected.values()))
-        value={'kind':'source-promise-pointer-view','schema_version':1,'native_kind':native_kind,
+        value={'kind':'source-promise-pointer-view','schema_version':2,'native_kind':native_kind,
                'cast_kind':native['castKind'],'source':extent,'source_type':signatures[1],
                'destination_type':signatures[0],'bits':c.Type_getSizeOf(result_type)*8,
-               'native_cast':native['id'],'native_capture':self.native['fingerprint'],
                'implementation':implementation_identity(),'proof_status':'unproved'}
-        return {**value,'fingerprint':digest(value)}
+        return self._fact(value,owner=owner,node=native,kind='pointer-view')

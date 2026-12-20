@@ -101,16 +101,16 @@ def lower_frame_allocation(lowerer,cursor,native,factory):
     allocated=roles['allocation']['inner'][1:];released=roles['deallocation']['inner'][1:]
     if len(allocated)!=1 or len(released)not in{1,2}:
         raise IRError('default frame storage operands differ from compiler roles')
-    compiler=CompilerBuiltins(c,lowerer.tu,source,native)
-    size_fact=compiler.classify(c.Cursor_getArgument(allocation,0))
-    free_call=c.Cursor_getArgument(deallocation,0);free_fact=compiler.classify(free_call)
-    frame_fact=compiler.classify(c.Cursor_getArgument(free_call,0)) if free_fact is not None else None
+    compiler=CompilerBuiltins(c,lowerer.tu,source,native,evidence=getattr(lowerer,'frame_evidence',None))
+    size_fact=compiler.classify(c.Cursor_getArgument(allocation,0),owner=cursor)
+    free_call=c.Cursor_getArgument(deallocation,0);free_fact=compiler.classify(free_call,owner=cursor)
+    frame_fact=compiler.classify(c.Cursor_getArgument(free_call,0),owner=cursor) if free_fact is not None else None
     if (size_fact is None or size_fact['operation']!='allocation-size'
             or free_fact is None or free_fact['operation']!='allocation-address'
             or frame_fact is None or frame_fact['operation']!='current-frame'):
         raise IRError('frame storage operands lack their actual compiler builtin bindings')
     if len(released)==2:
-        repeated=compiler.classify(c.Cursor_getArgument(deallocation,1))
+        repeated=compiler.classify(c.Cursor_getArgument(deallocation,1),owner=cursor)
         if (repeated!=size_fact or released[1].get('id')!=allocated[0].get('id')):
             raise IRError('sized frame release does not reuse its actual allocation size occurrence')
     value={'kind':'source-default-coroutine-storage','schema_version':1,'function':identifier,

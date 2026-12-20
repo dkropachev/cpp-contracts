@@ -183,6 +183,7 @@ def lower_source_await(lowerer,cursor,native,endpoints,factory,phase):
     if typed['suspend']['type']['kind']not in{'void','bool'}:
         raise IRError('symmetric handle transfer needs a checked source continuation rule')
     value={'kind':'typed-source-boundary-await','schema_version':1,'function':identifier,'phase':phase,
+        'source':source.extent(c,live),
         'factory':factory['fingerprint'],'native_capture':native['fingerprint'],'endpoints':endpoints['fingerprint'],
         'construction':construct,'calls':typed,'cleanup':lowerer.occurrence_copy(cleanup),'storage':variable['id'],
         'source_context':lowerer.source_context,'proof_status':'unproved',

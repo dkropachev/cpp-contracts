@@ -15,7 +15,9 @@ from cpp_contracts.lifetime.algebra import Reify, Unsupported, code, lit, seq
 from cpp_contracts.lifetime.lower import LifetimeLowerer
 
 from .frame_runtime import FrameRuntime
+from .frame_nodes import FRAME_NODE_RULES
 from .exceptions import HandledBody, HandledException, needs_context
+from .evidence import FrameEvidence, validate_binding
 from .intrinsics import CompilerBuiltins, OPERATIONS, implementation_identity as builtin_identity
 
 SEMANTICS = 'cpp-contracts.coroutine-frame-cpp23.v1'
@@ -23,7 +25,7 @@ SCHEMA_VERSION = 1
 REQUIRES = ['registered-frame', 'live-frame-storage', 'operation-lifecycle',
             'source-continuation-and-cleanup']
 _BINDING_FIELDS = {'kind','schema_version','operation','name','arity','canonical_id','selected_usr',
-                   'signature','declaration_source','call_source','native_declaration','native_capture',
+                   'signature','declaration_source','call_source','owner','native_input',
                    'implementation','proof_status','fingerprint'}
 
 
@@ -31,7 +33,7 @@ def validate_primitive(node, *, function, role):
     fact=node['binding']
     if (role!='expression' or not isinstance(fact,dict) or set(fact)!=_BINDING_FIELDS
             or fact['kind']!='source-compiler-coro-builtin' or type(fact['schema_version']) is not int
-            or fact['schema_version']!=1 or fact['proof_status']!='unproved'
+            or fact['schema_version']!=2 or fact['proof_status']!='unproved'
             or fact['implementation']!=builtin_identity()
             or digest({k:v for k,v in fact.items() if k!='fingerprint'})!=fact['fingerprint']
             or not isinstance(fact['name'],str) or fact['name'] not in OPERATIONS
@@ -41,8 +43,9 @@ def validate_primitive(node, *, function, role):
             or node['requires']!=REQUIRES
             or not isinstance(fact['canonical_id'],str) or not fact['canonical_id'].startswith('clang:')
             or any(not isinstance(fact[key],str) or not fact[key] for key in
-                   ('selected_usr','signature','native_declaration','native_capture'))):
+                   ('selected_usr','signature','owner'))):
         raise IRError('coroutine primitive lacks its exact source compiler declaration binding')
+    validate_binding(fact['native_input'])
     arguments=node['arguments'];operation=node['operation']
     pointer=lambda type_: type_.get('kind')=='pointer' and type_.get('pointee')=={'kind':'void'}
     if arguments and not pointer(arguments[0]['type']):
@@ -63,31 +66,33 @@ PRIMITIVE_RULE = schema.NodeRule('coro-primitive',frozenset({'operation','argume
 def validate_alignment(node, *, function, role):
     fact=node['alignment']
     if (role!='expression' or not isinstance(fact,dict)
-            or set(fact)!={'value','type_spelling','source','native_capture','operation','implementation','proof_status','fingerprint'}
+            or set(fact)!={'value','type_spelling','source','owner','native_input','operation','implementation','proof_status','fingerprint'}
             or fact['operation']!='alignof-type' or fact['proof_status']!='unproved'
             or fact['implementation']!=builtin_identity() or node['source']!=fact['source']
             or digest({k:v for k,v in fact.items() if k!='fingerprint'})!=fact['fingerprint']
             or type(fact['value']) is not int or fact['value']<1
             or node['type'].get('kind')!='integer' or node['type'].get('signed') is not False
             or fact['value']>=2**node['type']['bits']
-            or any(not isinstance(fact[key],str) or not fact[key] for key in ('type_spelling','native_capture'))):
+            or any(not isinstance(fact[key],str) or not fact[key] for key in ('type_spelling','owner'))):
         raise IRError('type alignment lacks its actual instantiated Clang evaluation')
+    validate_binding(fact['native_input'])
 
 
 def validate_pointer_view(node, *, function, role):
     fact=node['cast'];address=node['op']=='record-storage-address'
     if (role!='expression' or not isinstance(fact,dict)
             or set(fact)!={'kind','schema_version','native_kind','cast_kind','source','source_type','destination_type',
-                          'bits','native_cast','native_capture','implementation','proof_status','fingerprint'}
-            or fact['kind']!='source-promise-pointer-view' or type(fact['schema_version']) is not int or fact['schema_version']!=1
+                          'bits','owner','native_input','implementation','proof_status','fingerprint'}
+            or fact['kind']!='source-promise-pointer-view' or type(fact['schema_version']) is not int or fact['schema_version']!=2
             or fact['native_kind'] not in {'ImplicitCastExpr','CStyleCastExpr','CXXReinterpretCastExpr','CXXStaticCastExpr'}
             or fact['cast_kind'] not in {'BitCast','NoOp'} or fact['proof_status']!='unproved'
             or fact['implementation']!=builtin_identity() or node['source']!=fact['source']
             or digest({k:v for k,v in fact.items() if k!='fingerprint'})!=fact['fingerprint']
             or type(fact['bits']) is not int or node['type'].get('kind')!='pointer' or node['type']['bits']!=fact['bits']
             or any(not isinstance(fact[key],str) or not fact[key] for key in
-                   ('source_type','destination_type','native_cast','native_capture'))):
+                   ('source_type','destination_type','owner'))):
         raise IRError('promise pointer view lacks its exact actual cast observation')
+    validate_binding(fact['native_input'])
     if address:
         if (node['receiver']['op'] not in {'record-reference','subobject-reference'}
                 or node['receiver']['type']['kind']!='record'
@@ -108,7 +113,7 @@ NODE_RULES = (PRIMITIVE_RULE,
     schema.NodeRule('coro-rethrow',frozenset({'requires'}),{},frozenset({'expression'}),validate_rethrow),
     schema.NodeRule('coro-type-alignment',frozenset({'alignment'}),{},frozenset({'expression'}),validate_alignment),
     schema.NodeRule('record-storage-address',frozenset({'receiver','cast'}),{'receiver':'expression'},frozenset({'expression'}),validate_pointer_view),
-    schema.NodeRule('promise-pointer-view',frozenset({'operand','cast'}),{'operand':'expression'},frozenset({'expression'}),validate_pointer_view))
+    schema.NodeRule('promise-pointer-view',frozenset({'operand','cast'}),{'operand':'expression'},frozenset({'expression'}),validate_pointer_view)) + FRAME_NODE_RULES
 
 
 def validate(report):
@@ -154,7 +159,8 @@ class FrameLowerer(LifetimeLowerer):
     def compiler(self):
         if not hasattr(self,'_compiler_builtins'):
             native=capture_native_ast(self.clang,self.tu,self.source,self.source_context)
-            self._compiler_builtins=CompilerBuiltins(self.clang,self.tu,self.source,native)
+            self._compiler_builtins=CompilerBuiltins(self.clang,self.tu,self.source,native,
+                evidence=getattr(self,'frame_evidence',None))
         return self._compiler_builtins
 
     @staticmethod
@@ -229,7 +235,7 @@ class FrameLowerer(LifetimeLowerer):
             target=c.getCursorReferenced(cursor)
             if c.string(c.getCursorSpelling(target)) in OPERATIONS:
                 if place:self.fail(cursor,'coroutine builtin result is not an lvalue')
-                fact=self.compiler().classify(cursor)
+                fact=self.compiler().classify(cursor,owner=self.function_cursor)
                 if fact is None:self.fail(cursor,'coroutine builtin has no actual compiler endpoint')
                 arguments=[]
                 for index in range(fact['arity']):
@@ -250,6 +256,22 @@ class FrameExtension:
     schema_version=SCHEMA_VERSION
     validate=staticmethod(validate)
     implementation_identity=staticmethod(implementation_identity)
+
+
+def frame_extension(*, evidence):
+    """Explicit installed descriptor with output-only complete native evidence."""
+    if type(evidence) is not FrameEvidence:
+        raise IRError('frame extension requires an installed FrameEvidence sink')
+    class CapturedFrameLowerer(FrameLowerer):
+        frame_evidence = evidence
+    class CapturedFrameExtension(FrameExtension):
+        Lowerer = CapturedFrameLowerer
+        @staticmethod
+        def implementation_identity():
+            value = {'language': implementation_identity(), 'evidence': evidence.identity()}
+            return {**value, 'fingerprint': digest(value)}
+    CapturedFrameExtension.evidence = evidence
+    return CapturedFrameExtension
 
 
 class FrameReify(Reify):
@@ -331,10 +353,10 @@ def frame_implementation(*,selected_definitions=()):
     return current_implementation(extension=FrameExtension,selected_definitions=selected_definitions)
 
 
-def component_adapter():
+def component_adapter(*,evidence=None):
     from cpp_contracts.lifetime.adapters import ComponentAdapter, BASE_OPERATIONS
     from .frame_code import FRAME_OPERATIONS
-    return ComponentAdapter(extension=FrameExtension,Reifier=FrameReify,
+    return ComponentAdapter(extension=FrameExtension if evidence is None else frame_extension(evidence=evidence),Reifier=FrameReify,
         algebra_source=Path(__file__).with_name('FrameLifetime.antt'),
         operations=BASE_OPERATIONS+FRAME_OPERATIONS,configuration={'frame_language_version':1},
         algebra_dependencies={'ScalarLifetime.antt':Path(schema.__file__).with_name('Lifetime.antt')})
