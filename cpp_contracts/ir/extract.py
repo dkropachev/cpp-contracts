@@ -4,8 +4,8 @@ import copy
 import hashlib
 from pathlib import Path
 
-from cpp_contracts.inventory import inventory, SourceContext, canonical_identity
-from cpp_contracts.inventory.extract import FUNCTION_KINDS, digest
+from cpp_contracts.inventory import inventory, SourceContext, canonical_identity, function_cursors
+from cpp_contracts.inventory.extract import digest
 
 from .clang import IRClang
 from .identity import implementation_identity
@@ -63,6 +63,8 @@ class Lowerer:
 
     def variable(self, cursor):
         c = self.clang
+        if any(c.kind(child).endswith("Attr") for child in c.children(cursor)):
+            self.fail(cursor, "variable/parameter attribute requires an explicit semantic rule")
         location = self.source.location(c.location(c.getCursorLocation(cursor)))
         key = (location["file"], location["offset"])
         if key not in self.variables:
@@ -364,7 +366,7 @@ def _link(functions):
 
 
 def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, selected_profiles=None,
-               include_prefixes=(".",), exclude_prefixes=(), library=None):
+               include_prefixes=(".",), exclude_prefixes=(), parse_excluded_translation_units=False, library=None):
     """Inventory then extract actual AST bodies under the exact same build inputs.
 
     Failed profiles publish no bodies. Failed functions publish no partial body.
@@ -373,7 +375,8 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
     source_root = Path(source_root).resolve()
     inputs = inventory(source_root, compilation_database, profiles, toolchain_lock,
                        selected_profiles=selected_profiles, include_prefixes=include_prefixes,
-                       exclude_prefixes=exclude_prefixes, library=library)
+                       exclude_prefixes=exclude_prefixes,
+                       parse_excluded_translation_units=parse_excluded_translation_units, library=library)
     report = {"schema_version": SCHEMA_VERSION, "kind": "verification-ir", "semantics": SEMANTICS,
               "source_root": inputs["source_root"],
               "implementation": implementation_identity(),
@@ -399,7 +402,8 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                 if evidence["status"] != "parsed":
                     continue
                 arguments = evidence["arguments"]
-                if any(arg in {"-fwrapv", "-ftrapv", "-fno-strict-overflow", "-fno-exceptions"} for arg in arguments):
+                if any(arg in {"-fwrapv", "-ftrapv", "-fno-strict-overflow", "-fno-exceptions"}
+                       or arg.startswith("-ftrivial-auto-var-init=") for arg in arguments):
                     raise Unsupported("nonstandard arithmetic/exception compiler mode requires an extension", None)
                 filename = source_root / evidence["file"]
                 directories = [arg.split("=", 1)[1] for arg in arguments if arg.startswith("-working-directory=")]
@@ -417,28 +421,18 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                     if actual != evidence["dependencies"]:
                         raise IRError("source/build inputs changed between inventory and IR parse")
 
-                    def visit(cursor):
-                        kind = clang.kind(cursor)
-                        location = clang.location(clang.getCursorLocation(cursor))
-                        if clang.Location_isInSystemHeader(clang.getCursorLocation(cursor)):
-                            return
-                        if kind in FUNCTION_KINDS and not source.exclusion(location["file"]):
-                            identity, _, _ = canonical_identity(clang, cursor, source)
-                            entry = entries.get(identity)
-                            if entry and clang.isCursorDefinition(cursor):
-                                try:
-                                    parameters, result_type, body = Lowerer(clang, tu, source, entry, allocation_replacements).lower(cursor)
-                                    observation = {"parameters": parameters, "result_type": result_type, "body": body,
-                                                   "extraction_status": "extracted", "unsupported": []}
-                                except Unsupported as error:
-                                    observation = {"parameters": [], "result_type": None, "body": None,
-                                                   "extraction_status": "unsupported", "unsupported": [{"reason": error.reason, "source": error.source}]}
-                                observations.setdefault(identity, []).append((context, observation))
-                            return
-                        for child in clang.children(cursor):
-                            if clang.kind(child) not in {"macro definition", "macro expansion", "inclusion directive"}:
-                                visit(child)
-                    visit(clang.getTranslationUnitCursor(tu.handle))
+                    for cursor, _is_lambda in function_cursors(clang, tu, source):
+                        identity, _, _ = canonical_identity(clang, cursor, source)
+                        entry = entries.get(identity)
+                        if entry and clang.isCursorDefinition(cursor):
+                            try:
+                                parameters, result_type, body = Lowerer(clang, tu, source, entry, allocation_replacements).lower(cursor)
+                                observation = {"parameters": parameters, "result_type": result_type, "body": body,
+                                               "extraction_status": "extracted", "unsupported": []}
+                            except Unsupported as error:
+                                observation = {"parameters": [], "result_type": None, "body": None,
+                                               "extraction_status": "unsupported", "unsupported": [{"reason": error.reason, "source": error.source}]}
+                            observations.setdefault(identity, []).append((context, observation))
             for identity, entry in entries.items():
                 items = observations.get(identity, [])
                 if not items:

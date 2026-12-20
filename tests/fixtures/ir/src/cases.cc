@@ -128,5 +128,6 @@ int unspecified_effects(int x) { return plus_one(x) + x; }
 int uninitialized_friendly() { unsigned char x; unsigned char y = x; return 0; }
 int thread_storage() { thread_local int x = 1; return x; }
 int cast_aliasing() { unsigned x = 0; (int&)x = 1; return x; }
+int parameter_attribute(int x __attribute__((unused))) { return x; }
 
 } // namespace specimen
