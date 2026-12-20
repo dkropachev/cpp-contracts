@@ -1,0 +1,118 @@
+# ABI, linking and runtime composition
+
+This development layer captures exact inputs and exposes missing composition
+obligations for the [selected closed Rattle route](../route.md). It produces
+only `unproved` or `unsupported`. No checked ABI/link/runtime composition or
+executable guarantee exists yet. This does not satisfy issue 17 acceptance.
+
+The public API is:
+
+```python
+from cpp_contracts.executable.composition import (
+    LinkInput, capture_composition, revalidate,
+)
+
+report = capture_composition(
+    backend_assessment=backend_report_path,
+    rattle_root=pinned_checkout,
+    ordered_link_inputs=[
+        LinkInput(program_object, "rattle-object"),
+        LinkInput(runtime_object, "rattle-runtime"),
+    ],
+    abi_configuration={
+        "route": "closed-generated-rattle-x86_64-linux",
+        "target": "x86_64-linux",
+        "calling_convention": "rattle-internal",
+        "word_bits": 64,
+        "endianness": "little",
+        "processor": "x86-64-v3",
+    },
+    external_models={},
+    executable=generated_executable,
+    requested_boundaries=["allocation", "system-calls"],
+    directory=fresh_output_directory,
+)
+```
+
+The backend assessment is retained as an opaque input. Its JSON `outcome`
+cannot establish proof success. Integration with the exact current backend
+receipt and shared high-level verifier is still required. `LinkInput.role` is
+an explicit caller classification, not a checked property of the file.
+
+Input capture binds the exact ordered link inputs, repeated inputs, runtime
+bytes, ABI configuration, external-model names and contents, backend report,
+executable and selected Rattle model sources. It records physical targets of
+symlinks, revision and dirty state. The model source index covers nonignored
+files under backend ABI/link/runtime/refinement/codegen, logic and library
+directories. It does not establish a complete build closure or include every
+ignored/generated file. Actual Bazel action inputs, generated objects and
+theorem dependencies must discharge that separate obligation.
+
+`revalidate(report, ...)` requires the current inputs and configuration again.
+Changing an input, its order, its symlink target, model source, ABI setting,
+collector implementation or executable bytes makes the capture stale. Even a
+matching capture returns `unproved`, with no checked composition theorems.
+Historical input equality is not a source, compiler, ABI or loader theorem.
+
+Output directories must be fresh and outside the Rattle checkout. Input
+changes during capture raise an error. Failed attempts leave no report to
+reuse as a successful assessment; use a new directory on a subsequent attempt.
+
+## Checked boundary still required
+
+At Rattle revision `3237c1496bb7566637d2bacf51c67d8c984d4e56`, relevant definitions
+are in the retained checkout:
+
+| Boundary | Actual upstream definition | Project obligation |
+| --- | --- | --- |
+| Internal calls, methods, statics and type heads | `compiler/backend/codegen/specs/Closed.antt`, `IsClosed` | Instantiate this predicate for the actual whole MIR. Every reachable internal body remains required. |
+| Data layout and calling convention | `compiler/backend/abi/layout/specs`, `backend/x86/inst/specs/Abi.antt` and codegen refinement | Check exact MIR types/layouts and call/return conventions for the selected target. The internal ABI is not asserted to be the C++/SysV ABI. |
+| Symbol resolution and linking | `compiler/backend/link/specs/Link.antt`, `CanLink` | Check unique/placeable definitions, exact imported declarations, all relocation targets, runtime start, size and reachability. |
+| ELF loading | `compiler/backend/link/specs/Loading.antt`, `IsStaticPie` and `WhenLoaded` | Bind the checked loader relation to actual final bytes. |
+| Backend and runtime | `compiler/backend/codegen/specs/Program.antt`, `IsBuiltFrom`; `refinement/linux/specs/Executable.antt`, `IsCompiledFrom` | Compose the actual checked backend result with source/IR/MIR evidence. |
+| Main/process claim | `refinement/linux/specs/Claim.antt` | Bind the main contract and process observations under exact environment and progress premises. |
+
+`CanLink.has_imports` requires the complete declaration to match a definition;
+it covers stale layouts and signatures, subject to the compiler importing all
+types it used. `IsClosed` also covers generic method targets, function pointers
+and static function references. A list of ordinary direct-call names is
+insufficient. These predicates are not yet checked by this collector.
+
+The ELF reader only observes the ELF64 little-endian x86-64 envelope, segment
+ranges, interpreter and dynamic entries. A PT_DYNAMIC segment is compatible
+with Rattle's static PIE and is not by itself evidence of foreign libraries.
+A PT_INTERP or DT_NEEDED entry exposes an unsupported dynamic-loader boundary.
+The reader establishes no instruction semantics, link closure or loader proof.
+
+## Runtime and external boundaries
+
+The selected route has no checked adapter for ordinary C++ unwinding, foreign
+objects or user assembly. Requesting one produces `unsupported`; it does not
+add an axiom. Rattle's checked assembly route, `IsBuiltWithRoutines`, would need
+separate integration before this restriction can change. Allocation and system
+calls need the actual runtime/model composition; listing their names cannot
+prove them. Missing internal implementations cannot be external assumptions.
+
+[assumptions.json](../../../cpp_contracts/executable/composition/assumptions.json)
+summarizes the upstream trust, environment, resource and progress conditions.
+The complete retained `refinement/DETAILS.md` remains the authoritative scope;
+the summary is not an additional checked theorem. In particular, the backend
+allows stack/table overflow, does not bound time, and models system-call
+requests/replies rather than effects on the outside world. Fair scheduling,
+system-call responses and source-level progress need their own premises.
+
+## Validation and remaining delivery
+
+`python3 -m unittest discover -s tests -p test_composition.py -v` checks input
+freshness and refusal of unsupported claims, including changed model/runtime,
+link order, ABI, external models, backend inputs and executable bytes. Its
+synthetic input records and ELF envelopes are test stimuli. One test reads the
+actual Python ELF without executing it. These tests are not semantic proofs.
+
+The separate Rattle call fixture at `tests/fixtures/composition` is prepared
+but unexamined. The full environment, actual dev/O3 verdicts and both checked
+composition positives and negative body/signature/missing-definition fixtures
+remain required. The final API must join issue 9's fresh verification output,
+issue 15's actual preservation relation and issue 16's checked backend receipts.
+Current tool/dependency pins must be integrated again before final evidence.
+Mandatory independent reviews and merge remain pending.
