@@ -222,6 +222,60 @@ void consume(Alias, Box<int>, Box<long>);
         failure = next(c for c in result["contracts"] if c["target_id"] == self.entry("sample::fail")["id"])
         self.assertEqual(failure["predicates"]["throws"][0]["exception_type"]["cpp"], "sample::Error")
 
+    def test_scalar_exception_payloads_use_original_ast_widths_and_boolean_predicates(self):
+        header = self.root / "api.hh"
+        header.write_text(header.read_text() + """
+namespace scalar_exceptions {
+using Payload = unsigned int;
+inline void cancelled() { throw Payload{64}; }
+inline void abandoned() { throw 63u; }
+inline void wide() { throw 18446744073709551615ull; }
+inline void flag() { throw true; }
+struct Convertible { explicit operator bool() const noexcept { return true; } };
+}
+""")
+        self.rescan()
+        for name, clause in (
+            ("cancelled", "unsigned int : exception == 64"),
+            ("abandoned", "unsigned   int : exception == 63"),
+            ("wide", "unsigned long long : exception == 18446744073709551615"),
+            ("flag", "bool : exception == true"),
+        ):
+            self.annotate(self.entry("scalar_exceptions::" + name),
+                          "//@ requires true\n//@ ensures false\n//@ throws " + clause + "\n//@ modifies nothing")
+        result = lint(self.report)
+        self.assertEqual(result["status"], "passed", result["diagnostics"])
+        for name, bits, signed, cpp in (("cancelled", 32, False, "unsigned int"),
+                                        ("abandoned", 32, False, "unsigned int"),
+                                        ("wide", 64, False, "unsigned long long"),
+                                        ("flag", 1, False, "bool")):
+            target = self.entry("scalar_exceptions::" + name)["id"]
+            contract = next(c for c in result["contracts"] if c["target_id"] == target)
+            outcome = contract["predicates"]["throws"][0]
+            expected = {"kind": "bool" if name == "flag" else "integer", "bits": bits, "signed": signed, "cpp": cpp}
+            self.assertEqual(outcome["exception_type"], expected)
+            value = outcome["left"]
+            if name != "flag":
+                self.assertEqual(value["op"], "to-math")
+                self.assertEqual(value["type"], {"kind": "mathematical-integer"})
+                value = value["value"]
+            self.assertEqual(value["type"], expected)
+            self.assertEqual(value["name"], "exception")
+            self.assertEqual(contract["proof_status"], "unproved")
+        entry = self.entry("scalar_exceptions::cancelled")
+        path = self.root / (entry["owner"]["file"] + ".contracts.hpp")
+        original = path.read_text()
+        for clause in ("unsigned int : exception", "unsigned int : exception.payload == 64",
+                       "unsigned int : exception == true", "Unknown : exception == 64",
+                       "float : exception == 64", "unsigned : exception == 64"):
+            with self.subTest(clause=clause):
+                path.write_text(original.replace("throws unsigned int : exception == 64", "throws " + clause))
+                failure = lint(self.report)
+                diagnostic = next(d for d in failure["diagnostics"] if d["code"] == "invalid-predicate")
+                self.assertEqual(diagnostic["source"]["file"], path.name)
+                self.assertIn("throws", path.read_text().splitlines()[diagnostic["source"]["line"] - 1])
+        path.write_text(original)
+
     def test_each_invalid_predicate_rejected_independently(self):
         entry = self.entry("sample::Counter::enter")
         path = self.root / (entry["owner"]["file"] + ".contracts.hpp")
