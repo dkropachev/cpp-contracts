@@ -1,6 +1,7 @@
 """Invoke real proof tools and bind their verdicts to fresh source extraction."""
 
 from dataclasses import asdict, dataclass
+from contextlib import ExitStack
 import hashlib
 import json
 import os
@@ -15,7 +16,9 @@ from cpp_contracts.inventory.extract import digest
 from cpp_contracts.ir import current_implementation, extract_ir
 
 from .generate import Unsupported
-from .strategy import (ScalarStrategy, strategy_identity, validate_manifest,
+from .backend import (BackendConfig, DEFAULT_BACKEND, LEGACY_BUILD_FILE, RATTLE_BUILD_FILE,
+                      backend_identity, rattle_build_file, rattle_module_file, validate_verdict_action_graph)
+from .strategy import (ScalarStrategy, select_backend, strategy_identity,
                        verification_input_fingerprint)
 
 
@@ -53,12 +56,14 @@ def snapshot(directory, *, proof_scope="full"):
     return {str(p.relative_to(directory)): file_hash(p) for p in sorted(set(paths))}
 
 
-def invoke(arguments, cwd, log, *, timeout, environment=None):
+def invoke(arguments, cwd, log, *, timeout, environment=None, stderr_log=None):
     """No shell, no inherited proof cache, and no orphan after a time limit."""
     env = {**os.environ, **(environment or {})}
-    with Path(log).open("wb") as output:
+    with ExitStack() as stack:
+        output = stack.enter_context(Path(log).open("wb"))
+        error = stack.enter_context(Path(stderr_log).open("wb")) if stderr_log else subprocess.STDOUT
         process = subprocess.Popen(list(map(str, arguments)), cwd=cwd, env=env, stdout=output,
-                                   stderr=subprocess.STDOUT, start_new_session=True)
+                                   stderr=error, start_new_session=True)
         try:
             code = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
@@ -77,12 +82,14 @@ class ProofTools:
     antt_core: Path
     bazel: Path
     timeout: int = 1800
+    backend: BackendConfig = DEFAULT_BACKEND
 
     @property
     def antt_root(self):
         return self.rattle_root.parent / "antt"
 
     def identity(self, lock, *, proof_scope="full"):
+        config = backend_identity(self.backend)
         repository = self.rattle_root.parent
         revision = subprocess.run(["git", "-C", str(repository), "rev-parse", "HEAD"],
                                   text=True, capture_output=True, check=True).stdout.strip()
@@ -100,6 +107,9 @@ class ProofTools:
                    for path in sorted((self.antt_root / "lib").rglob("*"))
                    if path.is_file() and path.suffix in {".antt", ".json"}}
         return {"repository_revision": revision, "repository_dirty": False, "proof_scope": proof_scope,
+                "backend": config,
+                "backend_rules": {name: file_hash(self.rattle_root / name) for name in
+                                  ("bazel/rules.bzl", "bazel/proofs.bzl", "compiler/backend/build/src/lib.rt")},
                 "antt_library": library,
                 "binaries": identities, "rust_toolchain": lock["rust_toolchain"],
                 "trust": "pinned repository, installed checker binaries, Rust build and Bazel driver"}
@@ -128,6 +138,22 @@ class ProofTools:
 
     def check(self, project, *, manifest=None, proof_scope="full"):
         project = Path(project).resolve()
+        config = backend_identity(self.backend)
+        if manifest is not None and manifest.backend != self.backend:
+            raise VerificationError("generated manifest and concrete proof driver select different backends")
+        build = project / "BUILD.bazel"
+        if build.exists():
+            text = build.read_text()
+            if manifest is None and text in {RATTLE_BUILD_FILE, LEGACY_BUILD_FILE}:
+                # Preserve the low-level development API using only known safe templates.
+                build.write_text(rattle_build_file(self.backend))
+            elif text != rattle_build_file(self.backend):
+                raise VerificationError("build does not select the exact concrete proved backend")
+        elif proof_scope == "full":
+            raise VerificationError("full verification requires a proved executable build")
+        module = project / "MODULE.bazel"
+        if (module.exists() or proof_scope == "full") and (not module.is_file() or module.read_text() != rattle_module_file(self.rattle_root)):
+            raise VerificationError("generated module must use the concrete pinned Rattle repository")
         before = snapshot(project, proof_scope=proof_scope)
         cache = project / "proof-cache"
         cache.mkdir()  # fresh, private: never use a previous accepted theorem
@@ -160,12 +186,31 @@ class ProofTools:
         output = project / "bazel-bin/checked"
         theorem = project / "bazel-bin/checked.theorem"
         if checks["ir_to_rattle_mir"]["status"] == "checked":
-            if not output.is_file() or not theorem.is_file():
-                raise VerificationError("successful Rattle invocation produced no executable/theorem")
-            checks["ir_to_rattle_mir"]["artifacts"] = {str(p.relative_to(project)): file_hash(p) for p in (output, theorem)}
+            verdict = project / "bazel-bin/checked.verdict"
+            if any(not p.is_file() or not p.stat().st_size for p in (output, theorem, verdict)):
+                raise VerificationError("successful Rattle invocation produced no executable/theorem/verdict")
+            if file_hash(output) != file_hash(verdict):
+                raise VerificationError("published executable differs from the checked verdict artifact")
+            graph = project / "rattle-actions.json"
+            stderr = project / "rattle-actions.stderr.log"
+            capture = invoke(
+                [self.bazel, "--batch", "--ignore_all_rc_files", "--output_user_root=" + str(project / "bazel-output"),
+                 "aquery", "--define=checked=off", "--output=jsonproto", "--include_artifacts=true",
+                 "--include_commandline=true", "--include_param_files=true", "deps(//:checked)"],
+                project, graph, timeout=self.timeout, stderr_log=stderr)
+            capture.update(stderr_log=str(stderr), stderr_log_sha256=file_hash(stderr))
+            checks["backend_action_graph"] = capture
+            if capture["status"] == "checked":
+                try:
+                    capture["selected_verdict"] = validate_verdict_action_graph(graph, self.backend)
+                except ValueError as error:
+                    capture.update(status="tool-error", reason=str(error))
+            if before != snapshot(project, proof_scope=proof_scope):
+                raise VerificationError("generated inputs changed during backend capture")
+            checks["ir_to_rattle_mir"]["artifacts"] = {str(p.relative_to(project)): file_hash(p) for p in (output, theorem, verdict)}
         statuses = {c["status"] for c in checks.values()}
         outcome = "tool-error" if "tool-error" in statuses else "unproved" if "unproved" in statuses else "proved"
-        return {"outcome": outcome, "checks": checks, "generated_inputs": before}
+        return {"outcome": outcome, "checks": checks, "generated_inputs": before, "backend": config}
 
 
 def provenance(ir, profile, function, contract, contracts, tools, *, strategy=None):
@@ -241,7 +286,7 @@ def verify(source_root, compilation_database, profiles, toolchain_lock, output_d
         "external_assumptions": sorted(set(strategy_before["external_assumptions"]) | {
             assumption for profile in ir["profiles"] for function in profile["functions"] for assumption in function["assumptions"]}),
         "progress": "no bounded-safety, termination or eventual-completion claims are inferred",
-        "inputs_fingerprint": inputs_fingerprint, "strategy": strategy_before, "profiles": []}
+        "inputs_fingerprint": inputs_fingerprint, "strategy": strategy_before, "backend": identity["backend"], "profiles": []}
     for profile in ir["profiles"]:
         result = {"id": profile["id"], "status": "checked" if profile["status"] == "extracted" else profile["status"], "reason": profile["reason"], "functions": []}
         report["profiles"].append(result)
@@ -273,7 +318,7 @@ def verify(source_root, compilation_database, profiles, toolchain_lock, output_d
                     raise VerificationError("selected strategy has no generator for this proof scope")
                 manifest = generator(ir, profile["id"], function["id"], contract, contracts,
                                      project, tools.rattle_root, tools.antt_root)
-                validate_manifest(manifest, semantics=ir["semantics"], project=project,
+                manifest = select_backend(manifest, backend=tools.backend, semantics=ir["semantics"], project=project,
                                   proof_scope=proof_scope,
                                   input_fingerprint=verification_input_fingerprint(
                                       ir, profile["id"], function["id"], contract, contracts))

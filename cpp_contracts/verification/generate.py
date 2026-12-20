@@ -8,6 +8,8 @@ program to that evaluator for every input in the original target types.
 import json
 from pathlib import Path
 
+from .backend import RATTLE_BUILD_FILE, rattle_module_file
+
 
 class Unsupported(ValueError):
     """A source or contract construct without a checked lowering rule."""
@@ -248,8 +250,8 @@ from std.Path use ◌≡◌
         "src/main.rt": program, "specs/Lib.antt": specs,
         "specs/Scalar.antt": Path(__file__).with_name("Scalar.antt").read_text(),
         "proofs/Lib.antt": "pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic\n",
-        "BUILD.bazel": 'load("@rattle//bazel:rules.bzl", "rattle_binary")\nrattle_binary(name = "checked", deps = ["@rattle//library/std"])\n',
-        "MODULE.bazel": 'bazel_dep(name = "rattle")\nlocal_path_override(module_name = "rattle", path = ' + json.dumps(str(Path(rattle_root).resolve())) + ')\n',
+        "BUILD.bazel": RATTLE_BUILD_FILE,
+        "MODULE.bazel": rattle_module_file(rattle_root),
         "antt/antt-project.json": json.dumps({"name": "obligations", "mounts": {"std": str(Path(antt_root).resolve() / "lib"), "native": str(Path(antt_root).resolve() / "lib/native"), "cpp_contracts_checked": "../specification"}, "native-extensions": ["nat"]}),
         "antt/src/Lib.antt": obligations,
         "specification/antt-project.json": json.dumps({"name": "cpp_contracts_checked", "mounts": {"std": str(Path(antt_root).resolve() / "lib"), "native": str(Path(antt_root).resolve() / "lib/native")}, "native-extensions": ["nat"]}),

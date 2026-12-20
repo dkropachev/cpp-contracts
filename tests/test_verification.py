@@ -20,8 +20,10 @@ from cpp_contracts.inventory import inventory
 from cpp_contracts.ir import extract_ir
 from cpp_contracts.ir.execute import execute
 from cpp_contracts.verification.check import ProofTools, provenance, source_inputs
-from cpp_contracts.verification import assess_source_contracts, GeneratedProject, ScalarStrategy, VerificationError
-from cpp_contracts.verification.strategy import validate_manifest, verification_input_fingerprint
+from cpp_contracts.verification import (assess_source_contracts, BackendConfig, backend_identity,
+                                       GeneratedProject, rattle_build_file, ScalarStrategy, VerificationError)
+from cpp_contracts.verification.backend import validate_verdict_action_graph
+from cpp_contracts.verification.strategy import select_backend, validate_manifest, verification_input_fingerprint
 from cpp_contracts.verification.generate import generate, generate_counterexample, Unsupported
 
 
@@ -130,6 +132,47 @@ class VerificationTests(unittest.TestCase):
         build.write_text(build.read_text().replace('name = "checked",', 'name = "checked", proved = False,'))
         with self.assertRaises(ValueError):
             validate_manifest(manifest, semantics=self.ir["semantics"], input_fingerprint=expected, project=project)
+
+    def test_backend_selection_binds_exact_safe_build_and_rejects_flag_mutations(self):
+        for invalid in ({"preset": "baseline"}, {"preset": "dev", "whole_program": True},
+                        {"fallback": 1}, {"whole_program": "false"}, {"preset": "o3 --unproved"}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                BackendConfig(**invalid)
+        with self.assertRaises(ValueError):
+            backend_identity({"preset": "o3", "status": "checked"})
+        function = self.functions["identity"]
+        contract = self.joined[function["id"]]
+        for config in (BackendConfig(), BackendConfig("o3"), BackendConfig("o3", True), BackendConfig("o3", True, True)):
+            with self.subTest(config=config):
+                project = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "project"
+                manifest = ScalarStrategy.generate(self.ir, self.profile["id"], function["id"], contract,
+                                                   self.contracts, project, RATTLE, RATTLE.parent / "antt")
+                arguments = dict(semantics=self.ir["semantics"], project=project,
+                                 input_fingerprint=manifest.input_fingerprint)
+                selected = select_backend(manifest, backend=config, **arguments)
+                self.assertEqual(selected.backend, config)
+                self.assertEqual((project / "BUILD.bazel").read_text(), rattle_build_file(config))
+                self.assertNotEqual(backend_identity(config)["fingerprint"], backend_identity(replace(config, fallback=not config.fallback))["fingerprint"])
+                for injection in ('proved = False, ', 'axioms = ["Prim.Axiom.lem"], ',
+                                  'unproved = ["verified"], ', 'baseline = True, '):
+                    (project / "BUILD.bazel").write_text(rattle_build_file(config).replace('name = "checked", ', 'name = "checked", ' + injection))
+                    with self.assertRaises(ValueError):
+                        select_backend(selected, backend=config, **arguments)
+                    with self.assertRaises(VerificationError):
+                        ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=config).check(project, manifest=selected)
+                (project / "BUILD.bazel").write_text(rattle_build_file(config))
+                with self.assertRaises(VerificationError):
+                    ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=replace(config, fallback=not config.fallback)).check(project, manifest=selected)
+                module = project / "MODULE.bazel"
+                module.write_text(module.read_text().replace(str(RATTLE.resolve()), "/unrelated/compiler"))
+                with self.assertRaises(VerificationError):
+                    ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=config).check(project, manifest=selected)
+        # Missing or unrelated action captures cannot certify a backend association.
+        graph = Path(self.temporary.name) / "invalid-actions.json"
+        for data in ({}, {"actions": [{"mnemonic": "RattleVerdict", "arguments": ["rattle", "verdict"]}]}):
+            graph.write_text(json.dumps(data))
+            with self.assertRaises(ValueError):
+                validate_verdict_action_graph(graph, BackendConfig())
 
     def antt(self, project, *, counterexample=False):
         tools = ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL)
@@ -258,6 +301,25 @@ class VerificationTests(unittest.TestCase):
                               input_fingerprint=identity["manifest"]["input_fingerprint"], project=project)
 
     @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file(), "requires real pinned AnTT tools")
+    def test_actual_o3_component_assessment_binds_configuration_without_claiming_codegen(self):
+        output = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "o3-assessment"
+        config = BackendConfig("o3", True, False)
+        tools = ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=config)
+        report = assess_source_contracts(*self.inputs, output, tools, **self.options)
+        self.assertEqual(report["status"], "unproved")
+        self.assertEqual(report["backend"], backend_identity(config))
+        identity = next(f for f in report["profiles"][0]["functions"] if f["qualified_name"] == "checked::identity")
+        self.assertEqual(identity["outcome"], "unproved")
+        self.assertEqual(identity["checks"]["source_contract_kernel"]["status"], "checked")
+        self.assertEqual(identity["binding"]["tools"]["backend"], backend_identity(config))
+        self.assertEqual(identity["manifest"]["backend"], {"preset": "o3", "whole_program": True, "fallback": False})
+        self.assertEqual((output / identity["binding"]["fingerprint"] / "BUILD.bazel").read_text(), rattle_build_file(config))
+        self.assertNotIn("backend_action_graph", identity["checks"])
+        self.assertNotIn("artifacts", identity["checks"]["ir_to_rattle_mir"])
+        self.assertNotEqual(tools.identity(json.loads(self.inputs[3].read_text()), proof_scope="source-contracts"),
+                            replace(tools, backend=BackendConfig()).identity(json.loads(self.inputs[3].read_text()), proof_scope="source-contracts"))
+
+    @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file(), "requires real pinned AnTT tools")
     def test_actual_antt_contracts_and_both_kernels(self):
         for name in ("identity", "larger", "increment", "wrap", "product", "conditional", "narrow"):
             with self.subTest(name=name):
@@ -302,6 +364,12 @@ class VerificationTests(unittest.TestCase):
             with self.subTest(correct_fixture=name):
                 checked = tools.check(self.project(name))
                 self.assertEqual(checked["outcome"], "proved", checked)
+                self.assertIn("bazel-bin/checked.verdict", checked["checks"]["ir_to_rattle_mir"]["artifacts"])
+                self.assertEqual(checked["checks"]["backend_action_graph"]["status"], "checked")
+        optimized = replace(tools, backend=BackendConfig("o3", True))
+        checked = optimized.check(self.project("identity"))
+        self.assertEqual(checked["outcome"], "proved", checked)
+        self.assertEqual(checked["backend"], backend_identity(optimized.backend))
         for mutation in ("program", "encoding"):
             with self.subTest(mutation=mutation):
                 project = self.project("identity")

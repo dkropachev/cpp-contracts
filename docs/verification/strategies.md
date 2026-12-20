@@ -49,6 +49,7 @@ GeneratedProject(
         ir_report, profile_id, function_id, contract, contracts_report),
     files=(...),  # every generated input, canonical project-relative paths
     source_contracts=("obligations.source_contract", ...),
+    backend=BackendConfig(),  # core finalizes the caller's selected config
 )
 ```
 
@@ -65,6 +66,56 @@ each named statement with both kernels, explicitly requiring its exact name and
 an `axioms: none` receipt. Rattle's actual whole-program `//:checked` build must
 also produce its executable and theorem. A manifest or passing standalone
 ownership/contract theorem cannot replace universal IR-to-MIR correspondence.
+
+## Proved backend configuration
+
+The concrete shared driver accepts an immutable, constrained configuration:
+
+```python
+from cpp_contracts.verification import BackendConfig, ProofTools
+
+tools = ProofTools(rattle_root, antt, antt_core, bazel,
+                   backend=BackendConfig(preset="o3", whole_program=True,
+                                         fallback=False))
+```
+
+The default is `dev`, `whole_program=False`, `fallback=False`. Only `dev` and
+`o3` are accepted, booleans are exact, and `whole_program=True` requires `o3`.
+There are no arbitrary pass/flag, profile-label, foreign-library, axiom,
+unproved-module or driver-subclass hooks. Presets select the pinned compiler's
+pass policy, whose source revision/rule hashes and installed binary are bound
+in provenance. They do not assert that any individual optimization succeeded.
+`fallback=False` disables retrying the whole build with fewer optimizations;
+individual function code generators may still decline to the baseline generator
+under the pinned compiler's theorem. Whole-program O3 optimization is distinct
+from the proved verdict's whole-program compilation.
+
+Strategy signatures remain unchanged. Generators should emit the shared
+`RATTLE_BUILD_FILE` (or `rattle_build_file`) and ordinary pinned module input.
+The core validates the original manifest, finalizes exactly the selected safe
+BUILD rule, records the config in `GeneratedProject.backend` and revalidates
+before snapshots/checking. Only the previous exact default BUILD template is
+accepted as a compatibility input; it is replaced before any build. The module
+must select the concrete driver's clean pinned Rattle repository. Configuration
+is included in tool identity, per-target binding, manifest and report. Changing
+it invalidates evidence even when source contracts are identical.
+
+A successful full build must retain nonempty `bazel-bin/checked`,
+`checked.theorem` and `checked.verdict`; the published executable must equal the
+verdict artifact. `checked.theorem` is the crate theorem, not an independently
+inspected backend theorem instantiation. The driver retains the actual full
+`deps(//:checked)` Bazel action graph in `rattle-actions.json`, stderr separately,
+and validates that the selected `RattleVerdict` action used the requested
+preset/whole-program/fallback options and output. The graph includes actual
+argv, environment, declared inputs/outputs and dependency ordering for further
+capture by executable-assurance owners. This association check is not itself a
+proof of backend or linking semantics. Logs and graph hashes are receipts;
+deeper MIR/build/ABI/process theorem composition remains separate work.
+
+When the full Rattle tool is unavailable, source-contract assessment may bind a
+selected backend and check real AnTT obligations, but it captures no verdict,
+codegen execution or action graph and remains globally unproved. Development
+configuration tests do not establish that the pending full build succeeded.
 
 The reifier, semantic definitions, typed-contract translation and independent
 emitter are part of the reviewed strategy trust boundary. A manifest binds their
