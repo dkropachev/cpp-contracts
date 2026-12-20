@@ -13,7 +13,7 @@ Actual C++ AST
 
 Contracts will live in adjacent `<source-filename>.contracts.hpp` sidecars containing declarations and typed comment annotations. Implementations stay in the original C++ source. Generated artifacts belong in the build directory.
 
-This repository currently contains project documentation and planning only. Fork synchronization, tool implementation and experiments are deferred to the implementation issues. No verification capability or proof result is claimed yet.
+This repository currently contains project documentation and planning only. The [Seastar baseline](docs/baselines/seastar.md) records the completed fork synchronization. Tool implementation and experiments remain tracked by the implementation issues. No verification capability or proof result is claimed yet.
 
 ## Repository boundaries
 
@@ -34,7 +34,7 @@ Before experiments, synchronize upstream into the fork, preserve fork-only work,
 
 Each child issue defines its objective, deliverables, dependencies, acceptance criteria and repository destinations.
 
-Begin Seastar implementation with [fork synchronization and baseline recording (#3)](https://github.com/dkropachev/cpp-contracts/issues/3). The [full issue backlog](https://github.com/dkropachev/cpp-contracts/issues) tracks subsequent work.
+Seastar work starts from the [recorded baseline](docs/baselines/seastar.md), established by [fork synchronization and baseline recording (#3)](https://github.com/dkropachev/cpp-contracts/issues/3). The [full issue backlog](https://github.com/dkropachev/cpp-contracts/issues) tracks subsequent work.
 
 ## Verification principles
 
