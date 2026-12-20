@@ -150,3 +150,11 @@ AST obligation even with a permissive source contract. Full generation still
 calls the lifetime delegate, which currently raises unsupported because its
 independent Rattle state emitter is missing. No fallback promotes source-only
 checks to MIR or executable proof.
+
+Ordinary non-void functions whose captured control flow may reach the end without
+returning are explicitly unsupported by the independent state reifier. Its
+conservative source control analysis runs before IR reification and does not
+exclude such paths by strengthening preconditions. It admits complete return
+and throwing paths; hosted-main and coroutine special rules are outside this
+unsigned free-function fragment. A fallthrough is never modeled as a normal
+zero result or accepted running-state outcome.

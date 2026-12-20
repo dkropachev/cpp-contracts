@@ -81,6 +81,31 @@ def source_type(value):
     raise Unsupported("source state type lacks rules: " + value["spelling"])
 
 
+def may_fallthrough(node):
+    """Conservative source control analysis, independent of the IR evaluator.
+
+    Only unsigned ordinary functions are admitted, so hosted-main implicit
+    return and coroutine special rules never apply. Unknown control is rejected
+    conservatively; source preconditions are not strengthened to exclude paths.
+    """
+    kind, children = node["kind"], node["children"]
+    if kind in {"ReturnStmt", "CXXThrowExpr"}:
+        return False
+    if kind == "CompoundStmt":
+        completes = True
+        for child in children:
+            if completes:
+                completes = may_fallthrough(child)
+        return completes
+    if kind == "IfStmt" and len(children) == 3:
+        return may_fallthrough(children[1]) or may_fallthrough(children[2])
+    if kind == "CXXCatchStmt" and children:
+        return may_fallthrough(children[-1])
+    if kind == "CXXTryStmt" and children:
+        return any(may_fallthrough(child) for child in children)
+    return True
+
+
 class AstState:
     """Finite scalar-object source model. Addresses are independent of V."""
 
@@ -92,6 +117,8 @@ class AstState:
         bodies = [n for n in tree["children"] if n["kind"] == "CompoundStmt"]
         if len(bodies) != 1 or len(tree["children"]) != len(parameters) + 1:
             raise Unsupported("attributes/templates/function declarations need another AST rule")
+        if may_fallthrough(bodies[0]):
+            raise Unsupported("non-void source function may fall through without a returned value")
         self.result_type = observation["result_type"]
         self.environment, self.active = {}, []
         self.objects, self.allocations, self.inputs, self.exception_types = [], [], [], {}
