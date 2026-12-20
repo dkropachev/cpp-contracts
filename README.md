@@ -13,7 +13,10 @@ Actual C++ AST
 
 Contracts will live in adjacent `<source-filename>.contracts.hpp` sidecars containing declarations and typed comment annotations. Implementations stay in the original C++ source. Generated artifacts belong in the build directory.
 
-This repository currently contains project documentation and planning only. The [Seastar baseline](docs/baselines/seastar.md) records the completed fork synchronization. Tool implementation and experiments remain tracked by the implementation issues. No verification capability or proof result is claimed yet.
+The [Seastar baseline](docs/baselines/seastar.md) records the completed fork synchronization.
+The [development environment](environment/README.md) pins extraction and proof tools and provides
+environment smoke checks. Source-linked C++ verification and executable assurance remain
+implementation work; environment smoke results do not certify C++ functions.
 
 ## Repository boundaries
 
