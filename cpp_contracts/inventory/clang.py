@@ -77,6 +77,10 @@ class Clang:
         self._bind("Type_getCXXRefQualifier", C.c_uint, Type)
         self._bind("getCursorLocation", Location, Cursor)
         self._bind("getCursorExtent", Range, Cursor)
+        self._bind("getCursorPrintingPolicy", C.c_void_p, Cursor)
+        self._bind("PrintingPolicy_setProperty", None, C.c_void_p, C.c_uint, C.c_uint)
+        self._bind("PrintingPolicy_dispose", None, C.c_void_p)
+        self._bind("getCursorPrettyPrinted", String, Cursor, C.c_void_p)
         self._bind("Cursor_getTranslationUnit", C.c_void_p, Cursor)
         self._bind("getRange", Range, Location, Location)
         self._bind("getRangeStart", Location, Range)
@@ -166,6 +170,16 @@ class Clang:
         if not buffer:
             raise RuntimeError(f"Clang has no parsed file buffer for {filename}")
         return C.string_at(buffer, size.value)
+
+    def declaration(self, cursor):
+        """Clang's semantic declaration, expanded and without implementation."""
+        policy = self.getCursorPrintingPolicy(cursor)
+        try:
+            self.PrintingPolicy_setProperty(policy, 6, 1)   # SuppressInitializers
+            self.PrintingPolicy_setProperty(policy, 17, 1)  # TerseOutput
+            return self.string(self.getCursorPrettyPrinted(cursor, policy)).strip()
+        finally:
+            self.PrintingPolicy_dispose(policy)
 
 
 class TranslationUnit:
