@@ -284,6 +284,37 @@ class LifetimeComponentTests(unittest.TestCase):
             self.contracts,project,self.tools.rattle_root,self.tools.antt_root)
         self.check_project(project,manifest.source_contracts)
 
+    def test_return_bridge_supports_context_universes_and_unbounded_selectors(self):
+        # This checks the generic proof utility, not C++/MIR correspondence.
+        # Its context is in Type l while its observation is in Type 0, just
+        # like the actual MIR return goal. Coverage includes an arbitrary tail.
+        from cpp_contracts.lifetime.fullstate import RETURN_BRIDGE_RULES
+        project=self.artifacts/'return-bridge-rules';source=project/'antt/src'
+        source.mkdir(parents=True)
+        (project/'antt/antt-project.json').write_text(json.dumps({'name':'bridge_test',
+            'mounts':{'std':str(self.tools.antt_root/'lib'),
+                      'native':str(self.tools.antt_root/'lib/native')},
+            'native-extensions':['nat']}))
+        (source/'Lib.antt').write_text('''from Prim.Native.Nat use ℕ, zero, suc, ◌<◌, ◌≤◌
+from std.Path use ◌≡◌, refl, ap
+'''+RETURN_BRIDGE_RULES+'''
+pub record Context {𝓁} (A : Type 𝓁) : Type 𝓁 where
+  opaque : A
+  index : ℕ
+abbrev pub goal {𝓁} : (A : Type 𝓁) → Type 𝓁
+goal A = (known : Context A) → known.index ≡ known.index
+pub selected {𝓁} : {A : Type 𝓁} → (index : ℕ) → restricted (goal A) refl (λ known. known.index ≡ index)
+unfolding restricted
+selected index known is = refl
+pub tail {𝓁} : {A : Type 𝓁} → restricted (goal A) refl (λ known. 3 ≤ known.index)
+unfolding restricted
+tail known outside = refl
+pub all_selectors {𝓁} : {A : Type 𝓁} → goal A
+unfolding restricted
+all_selectors known = coverage 3 known.index _ (λ index small is. selected index known is) (λ outside. tail known outside)
+''')
+        self.check_project(project,('bridge_test.all_selectors','bridge_test.coverage'))
+
     def test_parameter_free_source_cleanup_has_checked_full_store_relation(self):
         # This real source entry checks helper/constructor/destructor closure
         # and both allocation outcomes without source-parameter hypotheses.

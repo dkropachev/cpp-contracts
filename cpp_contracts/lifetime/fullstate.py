@@ -50,6 +50,46 @@ def successor(count,tail='zero'):
     return tail
 
 
+RETURN_BRIDGE_RULES = """unfoldable pub restricted {𝓁} : {A : Type 𝓁} {B : A → Type 0} → (goal : Type 𝓁) → goal ≡ ((known : A) → B known) → (A → Type 0) → Type 𝓁
+restricted {A} {B} _ _ condition = (known : A) → condition known → B known
+pub coverage {𝓁} : (limit index : ℕ) → (P : Type 𝓁) → ((cell : ℕ) → cell < limit → index ≡ cell → P) → (limit ≤ index → P) → P
+coverage zero index P at tail = tail grind
+coverage (suc limit) zero P at tail = at 0 grind refl
+coverage (suc limit) (suc index) P at tail = coverage limit index P (λ cell small same. at (suc cell) (grind only (small)) (ap suc same)) (λ large. tail (grind only (large)))
+"""
+
+
+def return_bridge(form, tail, cells):
+    """Factor the same actual MIR goal over every cell and its unbounded tail.
+
+    Definitional equality exposes the compiler's existing context type; no
+    compiler-generated record identifier is guessed. Every helper retains that
+    context. Checked exhaustive coverage removes the local selector premises.
+    """
+    signature='pub verified-returns {𝓁} : verified-returns-goal {𝓁}'
+    proof="""pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+from Rattle.checked.crate.needs use verified-returns-goal
+from Rattle.checked.specs use source_form, bit_range, bit
+from Prim.Native.Nat use ℕ, zero, suc, ◌<◌, ◌≤◌
+from std.Path use ◌≡◌, refl, ap
+from Rattle.checked.specs use source_zero_tail
+"""+RETURN_BRIDGE_RULES
+    for cell in range(cells):
+        proof+=f'pub selector_{cell} {{𝓁}} : restricted (verified-returns-goal {{𝓁}}) refl (λ known. known.args.cell_index ≡ {cell})\nunfolding restricted\n'
+        proof+=f'selector_{cell} known selector_is = rw ({form}) (rw selector_is (grind_qf only (known, selector_is)))\n'
+    proof+=f'pub selector_tail {{𝓁}} : restricted (verified-returns-goal {{𝓁}}) refl (λ known. {cells} ≤ known.args.cell_index)\nunfolding restricted\n'
+    proof+=f'selector_tail known outside = rw ({tail}) (grind_qf only (known, outside))\n'
+    proof+=f'pub in_bounds {{𝓁}} : (index : ℕ) → index < {cells} → restricted (verified-returns-goal {{𝓁}}) refl (λ known. known.args.cell_index ≡ index)\nunfolding restricted\n'
+    for cell in range(cells):
+        proof+=f'in_bounds {successor(cell)} small known selector_is = selector_{cell} known selector_is\n'
+    proof+=f'in_bounds {successor(cells,"rest")} small known selector_is = grind only (small)\n'
+    proof+=signature+'\nunfolding restricted\n'
+    proof+=f'verified-returns known = coverage {cells} known.args.cell_index _ (λ index small same. in_bounds index small known same) (λ outside. selector_tail known outside)\n'
+    return proof
+
+
 def generate(text,inputs,cells):
     if type(cells)is not int or not 4<=cells<2**64:
         raise Unsupported('finite source store must fit the unsigned64 selector domain')
@@ -105,12 +145,6 @@ def generate(text,inputs,cells):
             arguments.append('known.args.p'+str(i))
             if item['kind']=='source-parameter':bounds.append('known.ranges.p'+str(i))
     invocation='source_form '+' '.join(arguments+['known.args.cell_index']+bounds)
-    mirror='''pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
-from RattleGenerated.Prelude use ThisTarget
-mod proofs ⦃this_target : ThisTarget⦄ where
-from Rattle.checked.crate.needs use verified-returns-goal
-from Rattle.checked.specs use source_form, bit_range, bit
-pub verified-returns {𝓁} : verified-returns-goal {𝓁}
-verified-returns known = rw ('''+invocation+''') (grind_qf only known)
-'''
+    tail='source_zero_tail '+' '.join(arguments+['known.args.cell_index']+bounds+['(grind only (outside))'])
+    mirror=return_bridge(invocation,tail,cells)
     return proof,mirror

@@ -158,6 +158,11 @@ store relation retains every cell and all original machine inputs.
 The full-store proof uses checked per-cell lemmas to bound each elaboration task,
 then assembles the same universal `source_form` statement. This factoring changes
 neither the serialized evaluator nor the independently emitted executable.
+The MIR return proof likewise checks each final selector and the arbitrary
+out-of-range tail in separate lemmas. A checked exhaustive natural-number
+coverage lemma assembles the original universal return goal. These local proof
+premises add no executable precondition or public contract restriction, and
+the helpers retain the compiler's complete original context.
 
 Rattle specification modules retain the exact serialized program and generic
 algebra, with only the package qualification changed. The independently traversed
