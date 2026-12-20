@@ -27,6 +27,46 @@ class LifetimeMachine(Machine):
             self.undefined(node, "access outside record lifetime")
         return pointer
 
+    def subobject_pointer(self, node, *, unstarted=False):
+        parent = self.expression(node['receiver'])
+        pointer = self.heap[parent.object]['fields'][node['name']]
+        record = self.heap[pointer.object]
+        if not record['storage_alive'] or (not unstarted and record.get('record_state') not in {'constructing','alive','destroying'}):
+            self.undefined(node, 'record subobject is outside its lifetime')
+        return pointer
+
+    def reserve_record(self, type_, storage, node):
+        pointer = self.reserve(type_, storage, node)
+        record = self.heap[pointer.object]
+        record.update(record_state='unstarted', fields={})
+        for field in type_['fields']:
+            record['fields'][field['name']] = (self.reserve_record(field['type'],'record-field',node)
+                if field['type']['kind']=='record' else self.reserve(field['type'],'record-field',node))
+        return pointer
+
+    def record_members(self, pointer):
+        for field in self.heap[pointer.object]['fields'].values():
+            yield field
+            if self.heap[field.object]['type']['kind']=='record':
+                yield from self.record_members(field)
+
+    def cleanup_members(self, cleanups, node, active, *, completed_only=False):
+        if active is not None and active.kind not in {'return','exception'}:
+            return active
+        for cleanup in cleanups:
+            pointer = self.subobject_pointer(cleanup['receiver'], unstarted=True)
+            if completed_only and not self.heap[pointer.object]['initialized']:
+                continue
+            try:
+                self.expression(cleanup)
+            except Completion as abrupt:
+                if active is not None and active.kind=='exception' and abrupt.kind=='exception':
+                    return Completion('terminate',node=abrupt.node,reason='member destructor threw during exception unwinding')
+                active=abrupt
+                if abrupt.kind not in {'return','exception'}:
+                    return abrupt
+        return active
+
     def field_pointer(self, node):
         receiver = self.expression(node["receiver"])
         obj = self.heap[receiver.object]
@@ -46,6 +86,9 @@ class LifetimeMachine(Machine):
         if node["op"] == "record-reference":
             self.tick(node)
             return self.record_pointer(node)
+        if node['op']=='subobject-reference':
+            self.tick(node)
+            return self.subobject_pointer(node)
         if node["op"] == "destroy":
             self.tick(node)
             pointer = self.expression(node["receiver"])
@@ -57,8 +100,8 @@ class LifetimeMachine(Machine):
             try:
                 self.expression(node["invocation"])
             finally:
-                # Scalar fields have trivial destruction; record subobjects are
-                # rejected at extraction, never silently skipped on unwinding.
+                # Record member destructor calls occur in the source-derived
+                # destructor-body wrapper; these are lifetime-end transitions.
                 for field in reversed(list(record["fields"].values())):
                     if self.heap[field.object]["alive"]:
                         self.end(field, node)
@@ -86,13 +129,49 @@ class LifetimeMachine(Machine):
                     return abrupt
             finally:
                 if cleanup is not None and (active is None or active.kind in {"return", "break", "continue", "exception"}):
-                    for field in self.heap[pointer.object]["fields"].values():
+                    for field in self.record_members(pointer):
                         self.release(field, node)
                     self.release(pointer, node)
                 self.env.pop(variable, None)
         return active
 
     def statement(self, node):
+        if isinstance(node,dict) and node['op'] in {'constructor-body','destructor-body'}:
+            self.tick(node)
+            active=None
+            try:
+                self.statement(node['body'])
+            except Completion as completion:
+                active=completion
+            if node['op']=='constructor-body':
+                if active is None or active.kind=='return':
+                    return
+                active=self.cleanup_members(node['cleanups'],node,active,completed_only=True)
+            else:
+                active=self.cleanup_members(node['cleanups'],node,active)
+            if active is not None:
+                raise active
+            return
+        if isinstance(node,dict) and node['op']=='construct-subobject':
+            self.tick(node)
+            pointer=self.subobject_pointer(node['receiver'],unstarted=True)
+            record=self.heap[pointer.object]
+            if record['record_state']!='unstarted':
+                self.undefined(node,'subobject construction requires unused storage')
+            record['record_state']='constructing'
+            self.event('constructor-begin',node,object=pointer.object)
+            try:
+                self.expression(node['invocation'])
+            except Completion as completion:
+                if completion.kind=='exception':
+                    for field in self.record_members(pointer):
+                        if self.heap[field.object]['alive']:self.end(field,node)
+                    record['record_state']='failed-construction'
+                    self.event('constructor-failed',node,object=pointer.object)
+                raise
+            record.update(record_state='alive',alive=True,initialized=True)
+            self.event('constructor-complete',node,object=pointer.object)
+            return
         if isinstance(node, dict) and node["op"] == "scope":
             self.tick(node)
             self.scopes.append([])
@@ -116,18 +195,16 @@ class LifetimeMachine(Machine):
         if isinstance(node, dict) and node["op"] == "construct":
             self.tick(node)
             variable = node["variable"]
-            pointer = self.reserve(variable["type"], "automatic-record", node)
+            pointer = self.reserve_record(variable["type"], "automatic-record", node)
             record = self.heap[pointer.object]
-            record.update(record_state="constructing", fields={})
-            for field in variable["type"]["fields"]:
-                record["fields"][field["name"]] = self.reserve(field["type"], "record-field", node)
+            record.update(record_state="constructing")
             self.env[variable["id"]] = pointer
             self.event("constructor-begin", node, object=pointer.object)
             try:
                 self.expression(node["invocation"])
             except Completion as completion:
                 if completion.kind == "exception":
-                    for field in reversed(list(record["fields"].values())):
+                    for field in reversed(list(self.record_members(pointer))):
                         if self.heap[field.object]["alive"]:
                             self.end(field, node)
                         self.release(field, node)

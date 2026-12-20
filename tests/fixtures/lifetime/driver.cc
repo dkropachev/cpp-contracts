@@ -7,6 +7,8 @@ unsigned exception_payload(unsigned); unsigned allocation_catch(unsigned); unsig
 unsigned use_after_lifetime(); unsigned constructor_failure();
 unsigned initializer_failure(); unsigned destructor_exception(); unsigned double_exception();
 unsigned default_override(unsigned); unsigned default_catch(unsigned); unsigned default_twice(unsigned);
+unsigned nested_subobject(unsigned); unsigned nested_move(unsigned); unsigned nested_initializer_failure(unsigned);
+unsigned nested_destructor_exception(unsigned); unsigned partial_record();
 unsigned default_defaults(unsigned); unsigned default_observe(unsigned);
 }
 int main(int argc, char** argv) {
@@ -34,6 +36,11 @@ int main(int argc, char** argv) {
         else if (name == "default_twice") result = default_twice(value);
         else if (name == "default_defaults") result = default_defaults(value);
         else if (name == "default_observe") result = default_observe(value);
+        else if (name == "nested_subobject") result = nested_subobject(value);
+        else if (name == "nested_move") result = nested_move(value);
+        else if (name == "nested_initializer_failure") result = nested_initializer_failure(value);
+        else if (name == "nested_destructor_exception") result = nested_destructor_exception(value);
+        else if (name == "partial_record") result = partial_record();
         else return 2;
         std::cout << "normal " << result << '\n';
     } catch (unsigned payload) { std::cout << "exception " << payload << '\n'; }
