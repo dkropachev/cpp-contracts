@@ -16,7 +16,8 @@ from cpp_contracts.ir import extract_ir, IRError, validate
 from cpp_contracts.ir.clang import IRClang
 from cpp_contracts.ir.execute import execute
 from cpp_contracts.ir.identity import implementation_identity
-from cpp_contracts.ir.schema import walk_nodes
+from cpp_contracts.ir.extract import Lowerer
+from cpp_contracts.ir.schema import walk_nodes, SCHEMA_VERSION
 
 
 FIXTURES = Path(__file__).parent / "fixtures" / "ir"
@@ -104,6 +105,7 @@ class IRTests(unittest.TestCase):
             "catch_negative": [[-5], [5]], "catch_all": [[-5], [5]],
             "heap_roundtrip": [[0], [9], [-2]], "heap_zero": [[]], "heap_throw_initializer": [[3], [-3]],
             "macro_add": [[4]],
+            "pointer_unary_plus": [[]], "null_pointer_unary_plus": [[]], "before_lifetime_comparison": [[]],
         }
         for profile in self.report["profiles"]:
             for name, arguments_list in samples.items():
@@ -171,14 +173,43 @@ class IRTests(unittest.TestCase):
         self.assertIn("standard-scalar-allocation-v1", self.report["external_assumptions"])
 
     def test_noexcept_and_progress_are_distinct_outcomes(self):
-        self.assertEqual(self.trace("noexcept_escape", [-1])["outcome"]["kind"], "terminate")
-        native = subprocess.run([str(self.native["c++23-dev"]), "noexcept_escape", "-1", "0"], capture_output=True, text=True, timeout=30)
-        self.assertNotEqual(native.returncode, 0)
-        self.assertIn("terminate", native.stderr)
+        for profile in self.report["profiles"]:
+            with self.subTest(profile=profile["id"]):
+                self.assertEqual(self.trace("noexcept_escape", [-1], profile=profile)["outcome"]["kind"], "terminate")
+                native = subprocess.run([str(self.native[profile["id"]]), "noexcept_escape", "-1", "0"], capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(native.returncode, 0)
+                self.assertIn("terminate", native.stderr)
         bounded = self.trace("recursive", [10000], step_limit=80)
         self.assertEqual(bounded["outcome"]["kind"], "unproved")
         self.assertIn("bound", bounded["outcome"]["reason"])
         self.assertEqual(self.trace("empty_return")["outcome"]["kind"], "undefined")
+
+    def test_invalid_pointer_truth_is_an_explicit_model_boundary(self):
+        for profile in self.report["profiles"]:
+            for name in ("dangling_pointer_bool", "dangling_pointer_not"):
+                with self.subTest(profile=profile["id"], function=name):
+                    outcome = self.trace(name, profile=profile)["outcome"]
+                    self.assertEqual(outcome["kind"], "incomplete")
+                    self.assertIn("invalid pointer value", outcome["reason"])
+
+    def test_main_fallthrough_and_macro_braces_follow_actual_ast_semantics(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepare(root)
+            source = root / "src/cases.cc"
+            source.write_text("#define OPEN {\nint macro_body() OPEN return 1; }\nint main() {}\n")
+            report = extract(root, selected_profiles=["c++23-dev"])
+            functions = {function["qualified_name"]: function for function in report["profiles"][0]["functions"]}
+            for name, expected in (("main", 0), ("macro_body", 1)):
+                self.assertEqual(functions[name]["extraction_status"], "extracted")
+                self.assertEqual(execute(report, "c++23-dev", functions[name]["id"], [])["outcome"], {"kind": "normal", "value": expected})
+            native = root / "main"
+            run(os.environ.get("CLANGXX", "clang++"), "-std=c++23", str(source), "-o", str(native))
+            self.assertEqual(run(str(native)).returncode, 0)
+            source.write_text("#define OPEN {\nint variadic(int n, ...) OPEN return n; }\n")
+            variadic = extract(root, selected_profiles=["c++23-dev"])["profiles"][0]["functions"][0]
+            self.assertEqual(variadic["extraction_status"], "unsupported")
+            self.assertIn("variadic", variadic["unsupported"][0]["reason"])
 
     def test_cxx26_erroneous_behavior_is_not_mislabeled_undefined(self):
         self.assertEqual(self.trace("automatic_uninitialized")["outcome"]["kind"], "undefined")
@@ -252,6 +283,14 @@ int lambdas(int x) {
                 {"directory": str(root), "file": "build/wrapper.cc", "arguments": ["clang++", "-c", "build/wrapper.cc"]}]))
             excluded = extract(root, selected_profiles=["c++23-dev"])
             self.assertEqual(excluded["profiles"][0]["status"], "unexamined")
+            command = [sys.executable, "-m", "cpp_contracts.ir", "--source-root", str(root),
+                       "--compilation-database", str(root / "compile_commands.json"),
+                       "--profiles", str(ENVIRONMENT / "profiles.json"),
+                       "--toolchain-lock", str(ENVIRONMENT / "toolchain.lock.json"),
+                       "--profile", "c++23-dev", "--output", str(root / "unexamined.json")]
+            result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(json.loads((root / "unexamined.json").read_text())["profiles"][0]["status"], "unexamined")
             report = extract(root, selected_profiles=["c++23-dev"], parse_excluded_translation_units=True)
             functions = report["profiles"][0]["functions"]
             self.assertEqual([function["qualified_name"] for function in functions], ["header_function"])
@@ -328,6 +367,52 @@ int lambdas(int x) {
             with self.assertRaisesRegex(IRError, "implementation changed"):
                 execute(after, "c++23-dev", new["id"], [1])
 
+    def test_opt_in_extension_keeps_shared_provenance_linking_and_core_identity(self):
+        class ObservedLowerer(Lowerer):
+            observations = 0
+
+            def lower(self, cursor):
+                type(self).observations += 1
+                return super().lower(cursor)
+
+        class Extension:
+            Lowerer = ObservedLowerer
+            semantics = "cpp-contracts.test-source-extraction.v1"
+            schema_version = SCHEMA_VERSION
+
+            @staticmethod
+            def implementation_identity():
+                return {"fingerprint": "test-extension-version-one", "configuration": "actual-scalar-AST"}
+
+            @staticmethod
+            def validate(report):
+                return validate(report, semantics=Extension.semantics)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepare(root)
+            (root / "src/cases.cc").write_text("int leaf(int x) { return x + 1; } int caller(int x) { return leaf(x); }\n")
+            report = extract(root, selected_profiles=["c++23-dev"], extension=Extension)
+            self.assertEqual(ObservedLowerer.observations, 2)
+            caller = next(function for function in report["profiles"][0]["functions"] if function["qualified_name"] == "caller")
+            self.assertEqual(caller["proof_status"], "unproved")
+            self.assertEqual(caller["dependencies"][0]["status"], "unproved")
+            self.assertFalse(caller["dependencies"][0]["used_as_axiom"])
+            self.assertEqual(report["implementation"]["core"]["fingerprint"], implementation_identity()["fingerprint"])
+            with self.assertRaises(IRError):
+                validate(report)
+            with self.assertRaises(IRError):
+                execute(report, "c++23-dev", caller["id"], [1])
+            changed_core = implementation_identity()
+            changed_core["fingerprint"] = "changed-core-version"
+            with patch("cpp_contracts.ir.extract.implementation_identity", return_value=changed_core):
+                changed = extract(root, selected_profiles=["c++23-dev"], extension=Extension)
+            self.assertNotEqual(report["implementation"]["fingerprint"], changed["implementation"]["fingerprint"])
+            new_caller = next(function for function in changed["profiles"][0]["functions"] if function["id"] == caller["id"])
+            self.assertNotEqual(caller["ir_fingerprint"], new_caller["ir_fingerprint"])
+            with self.assertRaisesRegex(IRError, "extension descriptor"):
+                extract(root, selected_profiles=["c++23-dev"], extension=object())
+
     def test_replacement_allocators_are_not_internal_axioms(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -365,6 +450,15 @@ int lambdas(int x) {
         malformed["semantics"] = "unknown"
         with self.assertRaises(IRError):
             validate(malformed)
+        for level in ("body", "nested"):
+            malformed = copy.deepcopy(self.report)
+            function = next(function for function in malformed["profiles"][0]["functions"] if function["qualified_name"] == "specimen::plus_one")
+            node = function["body"] if level == "body" else function["body"]["statements"][0]["value"]
+            del node["op"]
+            with self.subTest(level=level), self.assertRaisesRegex(IRError, "discriminator"):
+                validate(malformed)
+            with self.assertRaises(IRError):
+                execute(malformed, "c++23-dev", function["id"], [1])
         malformed = copy.deepcopy(self.report)
         function = next(function for function in malformed["profiles"][0]["functions"] if function["body"])
         function["body"]["arbitrary"] = True
@@ -392,6 +486,13 @@ int lambdas(int x) {
             result = subprocess.run(command, capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(output.read_text())["profiles"][0]["functions"][0]["proof_status"], "unproved")
+            previous = output.read_bytes()
+            invalid_arguments = command.copy()
+            index = invalid_arguments.index("--toolchain-lock")
+            del invalid_arguments[index:index + 2]
+            result = subprocess.run(invalid_arguments, capture_output=True, text=True, timeout=30)
+            self.assertEqual(result.returncode, 2)
+            self.assertEqual(output.read_bytes(), previous)
             source.write_text("int malformed( {\n")
             result = subprocess.run(command, capture_output=True, text=True, timeout=30)
             self.assertEqual(result.returncode, 1, result.stderr)
