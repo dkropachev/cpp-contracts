@@ -107,6 +107,7 @@ def _current_inputs(source, dependencies):
 def _type(clang, type_):
     canonical = clang.getCanonicalType(type_)
     result = {"kind": canonical.kind, "cpp": clang.string(clang.getTypeSpelling(canonical)),
+              "spelling": clang.string(clang.getTypeSpelling(type_)),
               "declaration_usr": clang.string(clang.getCursorUSR(clang.getTypeDeclaration(canonical)))}
     if canonical.kind in {103, 104}:
         clang._bind("isConstQualifiedType", C.c_uint, Type)
@@ -166,7 +167,7 @@ def _calls(clang, tu, source, targets, supporting):
                                                       "type": _type(clang, clang.getCursorType(argument))} for argument in arguments],
                                        "storage_class": int(clang.Cursor_getStorageClass(referenced)),
                                        "variadic": bool(clang.isFunctionTypeVariadic(clang.getCursorType(referenced))),
-                                       "parameter_cursors": parameters})
+                                       "parameter_cursors": parameters, "argument_cursors": arguments})
             pending.extend(child for child in clang.children(node)
                            if clang.kind(child) not in {"macro definition", "macro expansion", "inclusion directive"})
     if set(targets) != {item["callee"]["source_id"] for item in result}:
@@ -312,10 +313,19 @@ def _json_call(capture, call, callee, owner, locations):
                 if len(refs) != 1 or refs[0].get("referencedDecl", {}).get("id") != callee["id"]:
                     raise IRError("native builtin JSON selected callee differs")
                 argument = children[1]
+                argument_type = argument.get("type", {})
+                original_type = call["arguments"][0]["type"]
+                # JSON can retain a context-relative qualType without a
+                # desugaredQualType. Bind that exact spelling from the same
+                # CAPI expression; its canonical identity is checked with live
+                # equalTypes, never derived by qualifying or trimming text.
+                argument_type_matches = (
+                    argument_type.get("qualType") in {original_type["spelling"], original_type["cpp"]}
+                    and argument_type.get("desugaredQualType", original_type["cpp"]) == original_type["cpp"])
                 if (_span(argument, location_index) != call["arguments"][0]["source"]
                         or node.get("valueCategory") != "xvalue"
                         or not set(node.get("type", {}).values()).intersection({call["result"]["pointee"]["cpp"]})
-                        or not set(argument.get("type", {}).values()).intersection({call["arguments"][0]["type"]["cpp"]})):
+                        or not argument_type_matches):
                     raise IRError("native builtin JSON argument/type/reference result differs")
                 found.append({"kind": node["kind"], "type": {key: node["type"][key] for key in ("qualType", "desugaredQualType")
                                                                  if key in node["type"]},
@@ -380,6 +390,8 @@ def validate_builtin_call_descriptor(value):
             or value["parameters"][0].get("pointee") != value["result"].get("pointee")
             or value["arguments"][0].get("type", {}).get("cpp") != value["result"].get("pointee", {}).get("cpp")
             or value["arguments"][0].get("type", {}).get("declaration_usr") != value["result"].get("pointee", {}).get("declaration_usr")
+            or not isinstance(value["arguments"][0].get("type", {}).get("spelling"), str)
+            or not value["arguments"][0]["type"]["spelling"]
             or value.get("native_call", {}).get("value_category") != "xvalue"
             or value["callee"].get("kind") != "FunctionDecl"
             or value["callee"].get("storage_class") != 1 or value["callee"].get("variadic") is not False
@@ -503,6 +515,9 @@ def capture_builtin_calls(clang, tu, source, source_context, *, selected_targets
             parameter_pointee = clang.getCanonicalType(clang.getPointeeType(clang.getCursorType(call["parameter_cursors"][0])))
             if not clang.equalTypes(result_pointee, parameter_pointee):
                 raise IRError("native builtin actual canonical pointee types differ")
+            argument_type = clang.getCanonicalType(clang.getCursorType(call["argument_cursors"][0]))
+            if not clang.equalTypes(result_pointee, argument_type):
+                raise IRError("native builtin actual canonical argument type differs")
             call["call_location"] = source.location(clang.location(clang.getCursorLocation(call["cursor"])))
             _text_join(records, call, source)
             facts = _json_join(capture, call, clang, tu, source)

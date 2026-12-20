@@ -61,10 +61,14 @@ Each `NativeBuiltinCall` contains:
 Descriptors use `body_claim="none"` and `proof_status="unproved"`; the actual
 callee's `is_definition=false` is retained. Argument source ranges use exclusive
 token ends. Each canonical CType fact contains `kind`, `cpp` and the genuine
-CAPI `declaration_usr` (empty for types without declarations). Reference facts
+CAPI `declaration_usr` (empty for types without declarations), plus the exact raw
+CAPI `spelling`. JSON's context-relative argument `qualType` must equal that raw
+spelling or the canonical spelling; a present `desugaredQualType` must equal the
+canonical spelling. These are representations of the exact joined expression,
+not rules for resolving a short type name. Reference facts
 also retain canonical pointee kind/spelling/USR and const/volatile qualifiers.
 The live CAPI `clang_equalTypes` join requires identical actual parameter/result
-pointee types. Record/enum pointees require a real declaration USR; the ordinary
+pointee types and the original argument's canonical CType. Record/enum pointees require a real declaration USR; the ordinary
 argument's declaration USR must match it. No spelling-based record identity is
 inferred.
 `owner.selected_usr` identifies an actual supporting instantiation separately

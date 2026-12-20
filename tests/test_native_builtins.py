@@ -30,12 +30,12 @@ class NativeBuiltinTests(unittest.TestCase):
         (root / 'src/cases.cc').write_text(source)
         return root
 
-    def observe(self, root, *, before=None, targets=(TARGET,)):
+    def observe(self, root, *, before=None, targets=(TARGET,), owner='capture_target'):
         calls = []
 
         class Observer(Lowerer):
             def lower(self, cursor):
-                if self.entry['qualified_name'] == 'capture_target':
+                if self.entry['qualified_name'] == owner:
                     if before:
                         before(self)
                     selected = targets(self, cursor) if callable(targets) else targets
@@ -117,6 +117,85 @@ unsigned capture_target() {
             rejected,observed=self.observe(root)
         self.assertEqual(rejected['profiles'][0]['status'],'tool-error')
         self.assertIn('actual canonical pointee types differ',rejected['profiles'][0]['reason'])
+        self.assertFalse(observed)
+
+    def test_nested_namespace_context_relative_argument_types_and_effect_calls(self):
+        root = self.fixture('''#include <utility>
+namespace outer { namespace left {
+struct Ticket { unsigned value; };
+Ticket& changed(Ticket& input) noexcept { ++input.value; return input; }
+Ticket& throwing(Ticket& input) { throw 17u; }
+unsigned capture_target() {
+ Ticket value{3};
+ return std::move(value).value + std::move(changed(value)).value
+        + std::move(throwing(value)).value;
+}
+} namespace right { struct Ticket { unsigned value; }; } }
+''')
+        records = {}
+        def record_types(lowerer):
+            pending = [lowerer.clang.getTranslationUnitCursor(lowerer.tu.handle)]
+            while pending:
+                cursor = pending.pop()
+                if (lowerer.clang.kind(cursor) == 'StructDecl'
+                        and lowerer.clang.string(lowerer.clang.getCursorSpelling(cursor)) == 'Ticket'):
+                    type_ = lowerer.clang.getCanonicalType(lowerer.clang.getCursorType(cursor))
+                    records[lowerer.clang.string(lowerer.clang.getTypeSpelling(type_))] = (
+                        type_, lowerer.clang.string(lowerer.clang.getCursorUSR(cursor)))
+                pending.extend(lowerer.clang.children(cursor))
+        owner = 'outer::left::capture_target'
+        report, calls = self.observe(root, before=record_types, owner=owner)
+        self.assertEqual(report['profiles'][0]['status'], 'extracted', report['profiles'][0].get('reason'))
+        self.assertEqual(len(calls), 3)
+        first, second = self.observe(root, owner=owner)
+        self.assertEqual(report, first)
+        self.assertEqual([item.descriptor for item in calls], [item.descriptor for item in second])
+        for item in calls:
+            validate_builtin_capture_receipt(item.capture_receipt, descriptor=item.descriptor)
+            fact = item.descriptor['arguments'][0]['type']
+            self.assertEqual(fact['spelling'], 'Ticket')
+            self.assertEqual(fact['cpp'], 'outer::left::Ticket')
+            self.assertEqual(fact['declaration_usr'], records['outer::left::Ticket'][1])
+            bad = copy.deepcopy(item.descriptor)
+            bad['arguments'][0]['type']['declaration_usr'] = records['outer::right::Ticket'][1]
+            bad['fingerprint'] = digest({k:v for k,v in bad.items() if k != 'fingerprint'})
+            with self.assertRaisesRegex(IRError, 'reference signature differs'):
+                validate_builtin_call_descriptor(bad)
+        for field in ('qualType', 'desugaredQualType'):
+            bad = copy.deepcopy(calls[0].capture_receipt)
+            def substitute_native_argument(node):
+                if not isinstance(node, dict):
+                    return
+                children = node.get('inner', [])
+                if (node.get('kind') == 'CallExpr' and len(children) == 2
+                        and children[0].get('castKind') == 'BuiltinFnToFnPtr'):
+                    children[1]['type'][field] = 'outer::right::Ticket'
+                for child in children:
+                    substitute_native_argument(child)
+            substitute_native_argument(bad['capture']['ast'])
+            bad['capture']['fingerprint'] = digest({k:v for k,v in bad['capture'].items() if k != 'fingerprint'})
+            bad['fingerprint'] = digest({k:v for k,v in bad.items() if k != 'fingerprint'})
+            with self.subTest(field=field), self.assertRaisesRegex(IRError, 'argument/type/reference result differs'):
+                validate_builtin_capture_receipt(bad, descriptor=calls[0].descriptor)
+        # Even with the same short spelling, another real record's CType cannot
+        # satisfy the live argument/parameter/result equality join.
+        bind = IRClang._bind
+        def substitute_argument(clang, name, *arguments):
+            bind(clang, name, *arguments)
+            if name == 'equalTypes':
+                equal = clang.equalTypes
+                count = 0
+                def check(left, right):
+                    nonlocal count
+                    count += 1
+                    return equal(left, records['outer::right::Ticket'][0] if count == 2 else right)
+                clang.equalTypes = check
+        # Capture the alternate live CType in this same TU, never reuse one
+        # from the earlier disposed original TU.
+        with patch.object(IRClang, '_bind', substitute_argument):
+            rejected, observed = self.observe(root, before=record_types, owner=owner)
+        self.assertEqual(rejected['profiles'][0]['status'], 'tool-error')
+        self.assertIn('actual canonical argument type differs', rejected['profiles'][0]['reason'])
         self.assertFalse(observed)
 
     def test_header_source_context_and_historical_substitutions_refuse(self):
