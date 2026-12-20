@@ -15,7 +15,7 @@ schema_version = 1
 extension = None  # or the explicit opt-in descriptor from cpp_contracts.ir
 external_assumptions = ()
 
-identity() -> dict  # actual installed code/model hashes plus fingerprint
+identity() -> dict  # actual installed code/model/configuration hashes plus fingerprint
 
 generate(ir_report, profile_id, function_id, contract, contracts_report,
          directory, rattle_root, antt_root) -> GeneratedProject
@@ -25,7 +25,8 @@ generate(ir_report, profile_id, function_id, contract, contracts_report,
 not to inventory. It compares the result with the exact public
 `cpp_contracts.ir.current_implementation(extension=...)` identity, which includes
 both core and extension implementations. The selected strategy's schema and
-semantics must match that extracted report. A semantics label alone does not
+semantics must match that extracted report. The core additionally hashes the selected concrete Python strategy module.
+A semantics label alone does not
 permit an unknown validator, older encoding or changed implementation.
 
 Generators receive the whole actual IR and typed contract set, including type
@@ -53,7 +54,9 @@ GeneratedProject(
 
 The common layout is `src/main.rt`, `specs/**`, `proofs/**`, `antt/src/**`,
 `antt/antt-project.json` and `specification/**`, with `BUILD.bazel` and
-`MODULE.bazel`. Inputs must be regular files inside the fresh project. The exact
+`MODULE.bazel`. Inputs must be regular files inside the fresh project. The full scope requires
+all executable/specification/build inputs; the explicit source-contract
+assessment requires the real AnTT project and all formal-model inputs. The exact
 shared build rule is a proved `rattle_binary(name="checked")` with the pinned
 standard library, no custom axioms or unproved modules. The manifest must retain
 `obligations.source_contract`; extra named ownership/safety obligations are
@@ -84,8 +87,11 @@ No counterexample generator means unproved counterevidence, never an assumed
 violation. All generated and original inputs must remain unchanged throughout.
 
 `external_assumptions` lists the strategy's explicitly modeled external
-boundaries. Unknown assumptions make a target unsupported. A successful proof
-with listed external assumptions is conditional and names them; internal
+boundaries. Their union with the actual IR assumptions is retained in every
+target binding and the report, including strategy boundaries that the core IR
+does not discover automatically. Unknown IR assumptions make a target
+unsupported. A successful proof with any such external assumption is conditional
+and names it; internal
 unproved calls are never such a boundary. Safety, bounded execution and progress
 obligations remain distinct.
 
@@ -94,7 +100,16 @@ obligations remain distinct.
 `assess_source_contracts` accepts the same source/tool/strategy arguments as
 `verify`, uses the same fresh extraction, join, generation, real AnTT elaborator,
 both-kernel checks and final freshness guard, and writes an inspectable report.
-It deliberately omits the Rattle invocation. Its report kind is
+A strategy may optionally implement `generate_source_contracts` with the same
+whole-context signature as `generate`. In that development scope its manifest
+may contain only the real `antt` project and semantic inputs, with no executable
+source or build files. This permits honest formal-model development before an
+independent emitter exists. The full `generate` method remains mandatory and
+must reject unsupported translation until it has an actual executable emitter;
+default full verification never calls the component-only method. The scalar
+strategy uses its normal generator as the fallback.
+
+The assessment deliberately omits the Rattle invocation. Its report kind is
 `source-contract-assessment`, its global status is always `unproved`, and a
 checked source contract still has an unproved MIR obligation and unproved target
 outcome. It cannot emit a proved or violated source-linked result. This is

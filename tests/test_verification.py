@@ -20,7 +20,7 @@ from cpp_contracts.inventory import inventory
 from cpp_contracts.ir import extract_ir
 from cpp_contracts.ir.execute import execute
 from cpp_contracts.verification.check import ProofTools, provenance, source_inputs
-from cpp_contracts.verification import assess_source_contracts, ScalarStrategy, VerificationError
+from cpp_contracts.verification import assess_source_contracts, GeneratedProject, ScalarStrategy, VerificationError
 from cpp_contracts.verification.strategy import validate_manifest, verification_input_fingerprint
 from cpp_contracts.verification.generate import generate, generate_counterexample, Unsupported
 
@@ -40,6 +40,23 @@ CONDITIONS = {
     "narrow": ("true", "result < 4294967296"),
     "broken": ("x < 4294967294", "result == x + 1"),
 }
+
+
+class SourceOnlyScalarStrategy(ScalarStrategy):
+    """Exercise honest component-only generation without an executable emitter."""
+
+    @staticmethod
+    def generate(*arguments):
+        raise Unsupported("independent executable emitter is not available")
+
+    @staticmethod
+    def generate_source_contracts(ir, profile_id, function_id, contract, contracts, directory, rattle_root, antt_root):
+        manifest = ScalarStrategy.generate(ir, profile_id, function_id, contract, contracts,
+                                           directory, rattle_root, antt_root)
+        retained = tuple(name for name in manifest.files if name.startswith(("antt/", "specification/")))
+        for name in set(manifest.files) - set(retained):
+            (Path(directory) / name).unlink()
+        return replace(manifest, files=retained)
 
 
 class VerificationTests(unittest.TestCase):
@@ -179,6 +196,11 @@ class VerificationTests(unittest.TestCase):
         self.assertNotEqual(original, binding(profile={**self.profile, "input_fingerprint": "changed"}))
         self.assertNotEqual(original, binding(tools={"checker_binary_sha256": "b"}))
         self.assertNotEqual(original, binding(ir={**self.ir, "implementation": {"fingerprint": "changed"}}))
+        class ConditionalScalarStrategy(ScalarStrategy):
+            external_assumptions = ("explicit-strategy-boundary-v1",)
+        conditional = provenance(self.ir, self.profile, function, contract, self.contracts, {},
+                                 strategy=ConditionalScalarStrategy())
+        self.assertIn("explicit-strategy-boundary-v1", conditional["external_assumptions"])
 
     def test_stale_source_and_contract_join_is_rejected(self):
         root = Path(self.temporary.name) / "changed-source"
@@ -214,6 +236,26 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(report["strategy"]["semantics"], self.ir["semantics"])
         with self.assertRaises(VerificationError):
             assess_source_contracts(*self.inputs, output, tools, **self.options)
+
+    @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file(), "requires real pinned AnTT tools")
+    def test_actual_source_only_strategy_needs_no_placeholder_rattle_program(self):
+        output = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "source-only"
+        strategy = SourceOnlyScalarStrategy()
+        report = assess_source_contracts(*self.inputs, output, ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL),
+                                        strategy=strategy, **self.options)
+        self.assertEqual(report["status"], "unproved")
+        identity = next(f for f in report["profiles"][0]["functions"] if f["qualified_name"] == "checked::identity")
+        project = output / identity["binding"]["fingerprint"]
+        self.assertEqual(identity["outcome"], "unproved")
+        self.assertEqual(identity["checks"]["source_contract_kernel"]["status"], "checked", identity)
+        self.assertFalse((project / "src/main.rt").exists())
+        self.assertFalse((project / "BUILD.bazel").exists())
+        self.assertFalse((project / "rattle.log").exists())
+        with self.assertRaises(Unsupported):
+            strategy.generate()
+        with self.assertRaises(ValueError):
+            validate_manifest(GeneratedProject(**identity["manifest"]), semantics=self.ir["semantics"],
+                              input_fingerprint=identity["manifest"]["input_fingerprint"], project=project)
 
     @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file(), "requires real pinned AnTT tools")
     def test_actual_antt_contracts_and_both_kernels(self):
