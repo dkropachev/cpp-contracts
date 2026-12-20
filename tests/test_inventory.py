@@ -472,6 +472,31 @@ inline auto closure = [] { return 1; };
         literal = f'Value<"(lambda at {self.root}/src/core/../net/shared.hh:3:20)">'
         self.assertEqual(source.normalize(literal), literal)
 
+    def test_nested_macro_constraint_substitutions_have_distinct_stable_identities(self):
+        for name, include in (("first", "../include/macro_constraints.hh"),
+                              ("second", "../include/../include/macro_constraints.hh")):
+            (self.root / f"src/{name}.cc").write_text(f'#include "{include}"\n')
+        original_ids = None
+        for profile in self.run_inventory()["profiles"]:
+            self.assertEqual(profile["status"], "inventoried", profile)
+            entries = [entry for entry in profile["functions"] if entry["qualified_name"] == "nested_macro_constraint::f"]
+            self.assertEqual(len(entries), 2)
+            self.assertEqual(len({entry["id"] for entry in entries}), 2)
+            for entry in entries:
+                self.assertEqual(len(entry["declarations"]), 2)
+                self.assertEqual(len(entry["translation_units"]), 2)
+                self.assertEqual(entry["classification"], "definition")
+            identities = {entry["id"] for entry in entries}
+            if original_ids is None:
+                original_ids = identities
+            self.assertEqual(identities, original_ids)
+        self.assert_source_cursor_bindings()
+        header = self.root / "include/macro_constraints.hh"
+        header.write_text(header.read_text().replace("return N;", "return N + 1;"))
+        after = self.selected()
+        self.assertEqual(after["status"], "inventoried", after)
+        self.assertEqual({entry["id"] for entry in after["functions"]}, original_ids)
+
     def test_defaulted_exception_inference_preserves_source_identity_and_observations(self):
         header = self.root / "include/deferred.hh"
         header.write_text('''

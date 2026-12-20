@@ -169,16 +169,15 @@ def _constraint_key(clang, cursor, source):
     result = []
     if "requires" in spellings:
         result.append({"kind": "requires", "tokens": [normalize(token) for token in tokens[spellings.index("requires"):]]})
-    else:
-        macro_expression = any(clang.kind(child) not in PARAMETER_KINDS | {"ParmDecl", "CompoundStmt", "CXXTryStmt"}
-                               and clang.location(clang.getCursorLocation(child), spelling=True)
-                               != clang.location(clang.getCursorLocation(child)) for child in children)
-        printed = clang.declaration(cursor) if macro_expression else ""
-        if re.search(r"\brequires\b", printed):
-            # Macro expansion can conceal the keyword from physical tokens.
-            # The semantic AST printer expands it while suppressing bodies and
-            # constructor/default-argument initializers.
-            result.append({"kind": "expanded-declaration", "declaration": source.normalize(printed)})
+    macro_expression = any(clang.kind(child) not in PARAMETER_KINDS | {"ParmDecl", "CompoundStmt", "CXXTryStmt"}
+                           and clang.location(clang.getCursorLocation(child), spelling=True)
+                           != clang.location(clang.getCursorLocation(child)) for child in children)
+    printed = clang.declaration(cursor) if macro_expression else ""
+    if re.search(r"\brequires\b", printed):
+        # Physical tokens may expose `requires` yet retain an unexpanded macro
+        # parameter. Semantic printing distinguishes the actual expanded
+        # constraints while suppressing bodies and declaration initializers.
+        result.append({"kind": "expanded-declaration", "declaration": source.normalize(printed)})
     for child in children:
         if clang.kind(child) not in PARAMETER_KINDS | {"ParmDecl"}:
             continue
