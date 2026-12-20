@@ -5,6 +5,7 @@ import hashlib
 from pathlib import Path
 
 from cpp_contracts.inventory import inventory, SourceContext, canonical_identity, function_cursors
+from cpp_contracts.inventory import native_roles
 from cpp_contracts.inventory.extract import digest
 
 from .clang import IRClang
@@ -476,6 +477,7 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                     raise IRError("inventory evidence has no unique working directory")
                 directory = directories[0]
                 source = SourceContext(source_root, include_prefixes, directory, exclude_prefixes)
+                source.native_role_backend = inputs["toolchain"]["native_role_backend"]
                 context = evidence["context"]
                 with clang.parse(filename, arguments) as tu:
                     if any(item["severity"] >= 3 for item in tu.diagnostics()):
@@ -485,6 +487,14 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                                      for path in tu.includes()), key=lambda item: item["path"])
                     if actual != evidence["dependencies"]:
                         raise IRError("source/build inputs changed between inventory and IR parse")
+                    if evidence.get("native_roles", {}).get("kind") == "native-associated-roles":
+                        try:
+                            tu._native_role_facts = native_roles.capture(clang, tu, source)
+                        except native_roles.NativeReplayError as error:
+                            raise IRError(str(error)) from error
+                    actual_roles = getattr(tu, "native_role_receipt", {"status": "not-needed; no role-sensitive declarations"})
+                    if actual_roles != evidence.get("native_roles"):
+                        raise IRError("native source-role evidence changed between inventory and IR parse")
 
                     for cursor, _is_lambda in function_cursors(clang, tu, source):
                         identity, _, _ = canonical_identity(clang, cursor, source)
@@ -496,6 +506,7 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                                     "profile_id": profile["id"], "context": context,
                                     "translation_unit": evidence["file"], "working_directory": directory,
                                     "arguments": list(arguments), "dependencies": copy.deepcopy(evidence["dependencies"]),
+                                    "native_roles": copy.deepcopy(evidence["native_roles"]),
                                     "toolchain": copy.deepcopy(inputs["toolchain"]),
                                     "profile_input_fingerprint": profile["input_fingerprint"],
                                     "source_revision": inputs["source_revision"], "source_dirty": inputs["source_dirty"]}
@@ -506,6 +517,9 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                                 observation = {"parameters": [], "result_type": None, "body": None,
                                                "extraction_status": "unsupported", "unsupported": [{"reason": error.reason, "source": error.source}]}
                             observations.setdefault(identity, []).append((context, observation))
+                    actual_roles = getattr(tu, "native_role_receipt", {"status": "not-needed; no role-sensitive declarations"})
+                    if actual_roles != evidence.get("native_roles"):
+                        raise IRError("native source-role evidence changed between inventory and IR parse")
             for identity, entry in entries.items():
                 items = observations.get(identity, [])
                 if not items:

@@ -6,17 +6,14 @@ declarations receive the inventory's existing canonical callable identity.
 """
 
 import copy
+from contextlib import contextmanager
+from functools import wraps
 import hashlib
 import json
-import os
-from pathlib import Path
-import selectors
-import signal
-import subprocess
-import tempfile
-import time
 
 from cpp_contracts.inventory import canonical_identity, driver_identity, function_cursors
+from cpp_contracts.inventory import native_replay as _replay
+from cpp_contracts.inventory.native_roles import NativeRoleError, backend_identity
 from cpp_contracts.inventory.extract import digest
 
 from .schema import IRError
@@ -27,96 +24,6 @@ def _hash(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def _run(arguments, *, directory, timeout, limit):
-    """Bound both output streams and kill the entire owned process group."""
-    process = subprocess.Popen(arguments, cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                               start_new_session=True)
-    streams = {process.stdout: bytearray(), process.stderr: bytearray()}
-    deadline = time.monotonic() + timeout
-    try:
-        with selectors.DefaultSelector() as selector:
-            for stream in streams:
-                selector.register(stream, selectors.EVENT_READ)
-            while selector.get_map():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise IRError("native AST capture exceeded its execution bound")
-                for key, _ in selector.select(min(remaining, 1)):
-                    chunk = os.read(key.fd, 65536)
-                    if not chunk:
-                        selector.unregister(key.fileobj)
-                        continue
-                    streams[key.fileobj].extend(chunk)
-                    bound = limit if key.fileobj is process.stdout else 65536
-                    if len(streams[key.fileobj]) > bound:
-                        raise IRError("native AST capture exceeded its output bound")
-            try:
-                code = process.wait(timeout=max(0.001, deadline - time.monotonic()))
-            except subprocess.TimeoutExpired as error:
-                raise IRError("native AST capture exceeded its execution bound") from error
-        output, diagnostic = bytes(streams[process.stdout]), bytes(streams[process.stderr])
-        if code:
-            raise IRError("native AST capture driver failed: " + diagnostic.decode("utf-8", errors="replace")[:2000])
-        return output, diagnostic.decode("utf-8", errors="replace")
-    finally:
-        # The group also covers a child surviving after its parent's pipes close.
-        try:
-            os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        process.wait()
-        process.stdout.close()
-        process.stderr.close()
-
-
-def _snapshot(clang, tu, source, expected, limit):
-    buffers, receipt, total = {}, [], 0
-    for filename in tu.includes():
-        path = source.path(filename)
-        data = clang.file_contents(tu.handle, filename)
-        total += len(data)
-        if total > limit:
-            raise IRError("native AST capture exceeded its parsed-buffer bound")
-        absolute = str(source.absolute(filename))
-        if any(character in absolute for character in "\n\r\0"):
-            raise IRError("native AST capture cannot represent this file path")
-        if absolute in buffers and buffers[absolute] != data:
-            raise IRError("native AST capture has conflicting parsed-file aliases")
-        buffers[absolute] = data
-        receipt.append({"path": path, "sha256": _hash(data)})
-    receipt.sort(key=lambda item: item["path"])
-    if receipt != expected:
-        raise IRError("native AST capture parsed buffers differ from the active inventory snapshot")
-    return buffers
-
-
-def _preprocessing(clang, tu, source):
-    branches = [{side: source.location(location) for side, location in extent.items()}
-                for extent in clang.skipped_ranges(tu)]
-    expansions = []
-    for cursor in clang.children(clang.getTranslationUnitCursor(tu.handle)):
-        if clang.kind(cursor) == "macro expansion":
-            name = clang.string(clang.getCursorSpelling(cursor))
-            if name in {"__DATE__", "__TIME__", "__TIMESTAMP__"}:
-                raise IRError("native AST capture cannot replay active volatile preprocessing builtin " + name)
-            expansions.append({"name": name, "location": source.location(clang.location(clang.getCursorLocation(cursor)))})
-    # has_include/has_embed are conditional-directive operators. Changing their
-    # result changes skipped ranges; embedded file reads must also be present in
-    # the driver's dependency closure. No arbitrary filesystem-probe equivalence
-    # follows from this observation.
-    return {"skipped_ranges": branches, "macro_expansions": expansions}
-
-
-def _arguments(arguments):
-    prohibited = ("-fmodules", "-fmodule-", "-include-pch", "-ivfsoverlay", "-vfsoverlay", "-fplugin", "--config",
-                  "-save-temps", "--save-temps", "-ftime-trace", "-fprofile", "-serialize-diagnostics",
-                  "-fopenmp", "-fsycl", "--cuda", "--hip", "-fembed", "-fthinlto", "-fpass-plugin")
-    exact = {"-Xclang", "-Xpreprocessor", "-cc1", "-cc1as", "-###", "--help", "--version", "-load", "-plugin",
-             "-add-plugin", "-o", "-MF", "-MT", "-MQ", "-MJ", "-M", "-MM", "-MD", "-MMD", "-c", "-S", "-E"}
-    if any(argument in exact or argument.startswith(prohibited) or argument.startswith("@") for argument in arguments):
-        raise IRError("native AST capture needs plain, expanded syntax-only compilation arguments")
-
-
 def _context(clang, tu, source, context):
     if not tu.handle or tu.handle.value not in clang._unit_epochs:
         raise IRError("native AST capture requires the original live translation unit")
@@ -124,7 +31,8 @@ def _context(clang, tu, source, context):
             or not all(isinstance(argument, str) for argument in context["arguments"])
             or not isinstance(context.get("translation_unit"), str) or not isinstance(context.get("profile_id"), str)
             or not isinstance(context.get("dependencies"), list) or not isinstance(context.get("toolchain"), dict)
-            or not isinstance(context.get("profile_input_fingerprint"), str)):
+            or not isinstance(context.get("profile_input_fingerprint"), str)
+            or not isinstance(context.get("native_roles"), dict)):
         raise IRError("native AST capture needs verified active source context and toolchain receipts")
     arguments = context["arguments"]
     _arguments(arguments)
@@ -139,45 +47,49 @@ def _context(clang, tu, source, context):
     toolchain = context["toolchain"]
     driver = toolchain.get("driver_executable")
     library = toolchain.get("libclang_library")
+    try:
+        role_backend = backend_identity()
+    except NativeRoleError as error:
+        raise IRError(str(error)) from error
     if (not isinstance(driver, dict) or set(driver) != {"path", "sha256"}
             or not isinstance(library, dict) or set(library) != {"path", "sha256"}
             or any(not isinstance(value, str) or not value for value in [*driver.values(), *library.values()])
             or driver_identity(driver["path"]) != driver or clang.library_identity() != library
+            or role_backend != toolchain.get("native_role_backend")
             or clang.string(clang.getClangVersion()) != toolchain.get("libclang")):
         raise IRError("native AST capture compiler/library identity differs from verified inventory")
     if "22.1.8" not in toolchain["libclang"].split():
         raise IRError("native AST source-location format requires the pinned Clang 22.1.8")
+    actual_roles = getattr(tu, "native_role_receipt", {"status": "not-needed; no role-sensitive declarations"})
+    if actual_roles != context["native_roles"]:
+        raise IRError("native AST original TU role receipt differs from verified inventory")
     return filename, arguments, toolchain
 
 
-def _dependency_paths(content):
-    prefix = "cpp-contracts-native-ast:"
-    if not content.startswith(prefix):
-        raise IRError("native AST capture has no complete driver dependency output")
-    # Clang emits GNU Make escaping, not shell syntax. The target is our fixed
-    # literal; continuation, escaped whitespace/hash and doubled dollars are data.
-    value = content[len(prefix):].replace("\\\n", "")
-    paths, current, index = [], [], 0
-    while index < len(value):
-        character = value[index]
-        if character == "\\":
-            index += 1
-            if index == len(value):
-                raise IRError("native AST capture has malformed dependency escaping")
-            current.append(value[index])
-        elif character == "$" and index + 1 < len(value) and value[index + 1] == "$":
-            current.append("$")
-            index += 1
-        elif character.isspace():
-            if current:
-                paths.append("".join(current))
-                current = []
-        else:
-            current.append(character)
-        index += 1
-    if current:
-        paths.append("".join(current))
-    return paths
+def _adapt_replay(function):
+    @wraps(function)
+    def adapted(*arguments, **options):
+        try:
+            return function(*arguments, **options)
+        except _replay.NativeReplayError as error:
+            raise IRError(str(error)) from error
+    return adapted
+
+
+_run = _adapt_replay(_replay._run)
+_snapshot = _adapt_replay(_replay._snapshot)
+_preprocessing = _adapt_replay(_replay._preprocessing)
+_arguments = _adapt_replay(_replay._arguments)
+_dependency_paths = _adapt_replay(_replay._dependency_paths)
+
+
+@contextmanager
+def _frozen_overlay(*arguments, **options):
+    try:
+        with _replay.frozen_overlay(*arguments, **options) as frozen:
+            yield frozen
+    except _replay.NativeReplayError as error:
+        raise IRError(str(error)) from error
 
 
 def _declarations(clang, tu, source):
@@ -314,6 +226,8 @@ def capture_native_ast(clang, tu, source, source_context, *, timeout=60, max_buf
     buffers = _snapshot(clang, tu, source, context["dependencies"], max_buffer_bytes)
     preprocessing = _preprocessing(clang, tu, source)
     declarations = _declarations(clang, tu, source)
+    availability = getattr(tu, "native_role_availability", {})
+    frozen_buffers = {**buffers, **{str(source.absolute(path)): data for path, data in availability.items()}}
     driver = toolchain["driver_executable"]
     directory = context["working_directory"]
     version, _ = _run([driver["path"], "--version"], directory=directory, timeout=timeout, limit=16384)
@@ -321,37 +235,8 @@ def capture_native_ast(clang, tu, source, source_context, *, timeout=60, max_buf
     if (version.decode().splitlines()[0] != toolchain["driver"] or resources.decode().strip() != toolchain["resource_directory"]
             or "-resource-dir=" + toolchain["resource_directory"] not in arguments):
         raise IRError("native AST capture driver/resource configuration changed")
-    with tempfile.TemporaryDirectory(prefix="cpp-contracts-native-ast-") as temporary:
-        root = Path(temporary)
-        mappings = {}
-        for filename_ in tu.includes():
-            physical = str(source.absolute(filename_))
-            # GCC's standard include search can retain /lib symlink plus ..
-            # components. Freeze every spelling already observed by this TU,
-            # as well as its lexical and physical forms; never add a new file.
-            for virtual in {filename_, os.path.abspath(filename_), physical}:
-                previous = mappings.setdefault(virtual, physical)
-                if previous != physical:
-                    raise IRError("native AST capture has ambiguous virtual-file aliases")
-        backing_files = {}
-        for index, (virtual, data) in enumerate(sorted(buffers.items())):
-            backing = root / ("buffer-" + str(index))
-            backing.write_bytes(data)
-            backing.chmod(0o400)
-            backing_files[virtual] = str(backing)
-        entries = [{"type": "file", "name": virtual, "external-contents": backing_files[physical]}
-                   for virtual, physical in sorted(mappings.items())]
-        overlay = root / "overlay.json"
-        overlay.write_text(json.dumps({"version": 0, "case-sensitive": True, "use-external-names": False,
-                                       "fallthrough": False, "roots": entries}))
-        replay_arguments = [*arguments, "-ivfsoverlay", str(overlay)]
-        with clang.parse(filename, replay_arguments) as replay:
-            diagnostics = [item["message"] for item in replay.diagnostics() if item["severity"] >= 3]
-            if diagnostics:
-                raise IRError("native AST frozen replay was rejected by libclang: " + "; ".join(diagnostics)[:2000])
-            if (_snapshot(clang, replay, source, context["dependencies"], max_buffer_bytes) != buffers
-                    or _preprocessing(clang, replay, source) != preprocessing):
-                raise IRError("native AST frozen replay changed preprocessing branches or parsed buffers")
+    with _frozen_overlay(clang, tu, source, filename, arguments, context["dependencies"],
+                         buffers, preprocessing, max_buffer_bytes, availability=availability) as (root, overlay, mappings):
         dependency_output = root / "dependencies.d"
         added = ["-ivfsoverlay", str(overlay), "-fsyntax-only", "-Xclang", "-ast-dump=json",
                  "-MD", "-MF", str(dependency_output), "-MT", "cpp-contracts-native-ast"]
@@ -360,7 +245,7 @@ def capture_native_ast(clang, tu, source, source_context, *, timeout=60, max_buf
         if not dependency_output.is_file() or dependency_output.stat().st_size > max_buffer_bytes:
             raise IRError("native AST driver dependency evidence is missing or exceeds its bound")
         dependencies = {str(source.absolute(path)) for path in _dependency_paths(dependency_output.read_text())}
-        if dependencies != set(buffers):
+        if dependencies != set(frozen_buffers):
             raise IRError("native AST driver dependency closure differs from the original parsed buffers")
         try:
             ast = json.loads(raw)
@@ -378,12 +263,15 @@ def capture_native_ast(clang, tu, source, source_context, *, timeout=60, max_buf
     # Recheck original buffers and compiler files after every replay operation.
     _context(clang, tu, source, context)
     _snapshot(clang, tu, source, context["dependencies"], max_buffer_bytes)
+    if any(source.absolute(path).read_bytes() != data for path, data in availability.items()):
+        raise IRError("native AST driver-only dependency changed during capture")
     result = {"kind": "native-ast-capture", "schema_version": 1, "proof_status": "unproved",
               "source_context": context, "preprocessing": preprocessing, "declarations": declarations,
               "ast": ast, "source_locations": locations, "declaration_joins": joins,
+              "driver_only_dependencies": getattr(tu, "native_role_receipt", {}).get("driver_only_dependencies", []),
               "driver_diagnostic": diagnostic, "raw_sha256": _hash(raw),
               "capture_flags": added, "vfs": {"fallthrough": False, "use_external_names": False,
-                  "files": [{"virtual_path": virtual, "parsed_path": source.path(physical), "sha256": _hash(buffers[physical])}
+                  "files": [{"virtual_path": virtual, "parsed_path": source.path(physical), "sha256": _hash(frozen_buffers[physical])}
                             for virtual, physical in sorted(mappings.items())]},
               "implementation": implementation, "input_fingerprint": input_fingerprint,
               "trusted_components": ["pinned compiler/runtime environment", "libclang parsed buffers and preprocessing record",
