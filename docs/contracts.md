@@ -26,8 +26,12 @@ Scaffolding creates absent adjacent files with explicit `status pending` entries
 it preserves an existing sidecar, including handwritten changes. It does not
 silently repair stale bindings or promote a contract to ready. Missing entries
 in an existing file must be added using a fresh scaffold in a separate checkout
-and reviewed. Output reports belong under `build/`; the CLI publishes them
-atomically and removes earlier evidence before a failed attempt. Exit 0 means
+and reviewed. Output reports must be JSON files whose resolved paths remain
+under the source root's `build/` directory; an ancestor directory merely named
+`build` does not qualify. Links that escape that directory are rejected.
+The CLI publishes reports atomically. On failure it removes an earlier generated
+report at a validated destination, including when a previously valid input
+becomes unreadable. It preserves unrelated source files. Exit 0 means
 scaffolding or lint succeeded, 1 means source-linked lint diagnostics, and
 2 means an input/tool/output error. A failed inventory cannot be linted as a
 passing partial contract set. Declared unexamined profiles remain explicit.
@@ -47,10 +51,13 @@ API owns its declaration contract. Include repetition does not create another
 contract. Member stubs have explicit `self`; other arguments retain the owning
 declaration's names. Unnamed arguments become `argN`. Parameters named `self`,
 `result` or `exception` become `argN_self`, `argN_result` or `argN_exception`
-to keep specification symbols distinct. Symbolic forward-declared aliases
+to keep specification symbols distinct. If a generated name collides with an
+original parameter, trailing underscores are added until it is unique.
+Symbolic forward-declared aliases
 represent inaccessible, dependent and unnamed types. The comments retain their
-original C++ spelling. A symbolic type can bind an entry while operations on an
-unsupported dependent type produce an explicit typing diagnostic.
+original C++ spelling. A symbolic type can bind an entry and support abstract
+equality; unsupported arithmetic and field access on a dependent type produce
+an explicit typing diagnostic.
 
 Annotation lines form one group attached to the immediately following generated
 declaration. Blank lines are allowed. A continuation line starts with
@@ -168,8 +175,11 @@ evidence belong in the build directory, never in the adjacent source sidecar.
 ## Backend interface and checks
 
 Schema 1 lint output has `kind: contract-lint`, `status`, source-linked
-`diagnostics`, explicit `profiles`, `toolchain_fingerprint`, `contracts` and
-`types`. Each function has `target_id`, `profile_id`, `status: pending|ready`,
+`diagnostics`, `source_root`, explicit `profiles`, `toolchain_fingerprint`,
+`contracts` and `types`, including on source/tool revalidation failure.
+Unavailable tooling has a `tool-error` diagnostic and CLI exit 2; stale source
+has a `stale-inventory` diagnostic and exit 1. Each function has `target_id`,
+`profile_id`, `status: pending|ready`,
 `source`, `annotation_source`, `source_fingerprint`, `dependency_fingerprint`,
 `contract_fingerprint`, `models`, `pure`, optional `proof` with file/hash, and
 `predicates` keyed by `requires`, `ensures`, `throws`, `modifies`,
@@ -198,5 +208,9 @@ and fields, declaration/definition ownership, pure getters, multiline snapshots
 and ternaries, invalid predicates ignored by C++ compilation, missing/detached/
 duplicate/ambiguous/stale entries, typed exceptions, arithmetic domains,
 type-local models/invariants, named predicates, loop anchors, ghost resources
-and six declared profiles. Actual Seastar sidecars and experiment evidence live
+and six declared profiles. Regression inputs also cover incomplete predicates,
+generated-name collisions, qualified pure receivers, const indexed footprints,
+new include dependencies, exceptional ternaries, machine conditional literals,
+malformed inventory shapes and CLI source-file preservation.
+Actual Seastar sidecars and experiment evidence live
 in `dkropachev/seastar`, as required by the repository boundary.
