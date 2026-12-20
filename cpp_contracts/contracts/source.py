@@ -5,7 +5,7 @@ import hashlib
 from pathlib import Path
 import re
 
-from cpp_contracts.inventory import SourceContext, canonical_identity, function_cursors
+from cpp_contracts.inventory import SourceContext, canonical_identity, driver_identity, function_cursors
 from cpp_contracts.inventory.clang import Clang, String, Type
 
 
@@ -42,6 +42,11 @@ def source_types(report, library=None):
     clang = Clang(library)
     if clang.string(clang.getClangVersion()) != report["toolchain"]["libclang"]:
         raise SourceError("libclang differs from inventoried toolchain")
+    def check_toolchain():
+        if (driver_identity() != report["toolchain"].get("driver_executable") or
+                clang.library_identity() != report["toolchain"].get("libclang_library")):
+            raise SourceError("Clang driver or loaded-library file differs from inventory; regenerate inventory")
+    check_toolchain()
     clang._bind("getTypeKindSpelling", String, C.c_uint)
     clang._bind("getPointeeType", Type, Type)
     clang._bind("getArrayElementType", Type, Type)
@@ -175,6 +180,7 @@ def source_types(report, library=None):
         if missing:
             raise SourceError("original AST binding missing: " + ", ".join(sorted(missing)))
         results[profile["id"]] = {"functions": functions, "records": records, "scalar_types": scalar_types, "source_root": str(root)}
+    check_toolchain()
     return results
 
 

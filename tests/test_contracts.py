@@ -8,11 +8,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from cpp_contracts.contracts import SourceError, canonical_record_identity, lint, scaffold
 from cpp_contracts.contracts.sidecars import selector, stub
 from cpp_contracts.contracts.source import parameter_names, source_types
-from cpp_contracts.inventory import SourceContext, inventory
+from cpp_contracts.inventory import SourceContext, driver_identity, inventory
 from cpp_contracts.inventory.clang import Clang
 
 
@@ -275,6 +276,24 @@ struct Convertible { explicit operator bool() const noexcept { return true; } };
                 self.assertEqual(diagnostic["source"]["file"], path.name)
                 self.assertIn("throws", path.read_text().splitlines()[diagnostic["source"]["line"] - 1])
         path.write_text(original)
+
+    def test_same_version_driver_changes_invalidate_revalidation_and_sidecar_bindings(self):
+        executable = self.root / "clang-wrapper"
+        original = driver_identity()["path"]
+        executable.write_text('#!/bin/sh\nexec "' + original + '" "$@"\n')
+        executable.chmod(0o755)
+        native_version = subprocess.run([original, "--version"], check=True, capture_output=True).stdout
+        with patch.dict(os.environ, {"CLANGXX": str(executable)}):
+            self.assertEqual(subprocess.run([str(executable), "--version"], check=True, capture_output=True).stdout, native_version)
+            self.assertIn("stale-inventory", self.errors(lint(self.report)))
+            self.rescan()
+            self.assertEqual(lint(self.report)["status"], "passed")
+            executable.write_text(executable.read_text() + "# changed same-version driver file\n")
+            self.assertEqual(subprocess.run([str(executable), "--version"], check=True, capture_output=True).stdout, native_version)
+            self.assertIn("stale-inventory", self.errors(lint(self.report)))
+            fresh = self.inventory()
+            self.assertEqual(fresh["profiles"][0]["functions"][0]["source_fingerprint"], self.report["profiles"][0]["functions"][0]["source_fingerprint"])
+            self.assertIn("stale", self.errors(lint(fresh)))
 
     def test_each_invalid_predicate_rejected_independently(self):
         entry = self.entry("sample::Counter::enter")
