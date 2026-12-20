@@ -26,8 +26,10 @@ The workflow records actual Docker storage before downloading. It requires the
 accepted 13,937,321,001-byte image size plus 2GiB of headroom. GitHub's
 [standard runner specification](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
 lists 14GB storage; actual available capacity must pass the recorded preflight.
+Compressed downloads and temporary extraction can exceed the2GiB margin;
+passing this initial capacity check does not guarantee that the pull fits.
 Insufficient capacity is a tool error before login or pull, not successful
-consumer acceptance. The pull has a20-minute limit, container execution4minutes,
+consumer acceptance. A later storage failure also remains a tool error. The pull has a20-minute limit, container execution4minutes,
 and individual setup/cleanup commands have local deadlines. The outer helper
 limit is30minutes with90seconds for termination; the job limit is35minutes.
 No toolchain build runs in this workflow.
