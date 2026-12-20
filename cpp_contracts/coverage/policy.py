@@ -60,6 +60,10 @@ def snapshot(report, checked):
             raise CoverageError("duplicate lint binding")
         contracts[key] = item
     functions = []
+    type_inputs = {}
+    for item in checked["types"]:
+        type_inputs.setdefault(item["profile_id"], []).append(item)
+    type_fingerprints = {p["id"]: digest(type_inputs.get(p["id"], [])) for p in profiles}
     for profile in profiles:
         identifiers = set()
         for entry in profile["functions"]:
@@ -80,7 +84,7 @@ def snapshot(report, checked):
             # even when only a shared type rather than this function was edited.
             inputs = {"source": entry["source_fingerprint"], "dependencies": entry["dependency_fingerprint"],
                       "classification": entry["classification"], "contract": item,
-                      "types": [t for t in checked["types"] if t["profile_id"] == profile["id"]],
+                      "types": type_fingerprints[profile["id"]],
                       "profile": profile.get("input_fingerprint"), "definitions": report["profile_definitions"],
                       "toolchain": report["toolchain"]["lock_fingerprint"]}
             functions.append({"target_id": entry["id"], "profile_id": profile["id"], "name": entry["qualified_name"],
@@ -93,8 +97,7 @@ def snapshot(report, checked):
     files = source_files(report)
     scope_profiles = []
     for profile in profiles:
-        observed = {name for entry in profile["functions"] for name in entry.get("dependencies", [])}
-        observed.update(entry["owner"]["file"] for entry in profile["functions"])
+        observed = {entry["owner"]["file"] for entry in profile["functions"]}
         observed.update(d["path"] for tu in profile["translation_units"] for d in tu.get("dependencies", []))
         observed.update(tu["file"] for tu in profile["translation_units"] if tu["status"] == "parsed")
         scope_profiles.append({"id": profile["id"], "status": profile["status"], "reason": profile.get("reason"),
