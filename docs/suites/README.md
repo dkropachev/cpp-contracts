@@ -82,3 +82,26 @@ subobject, object-layout, root-state and ownership-predicate semantics also
 remain required. These are concrete integration diagnostics, not source proofs
 or satisfaction of any required semantic area. Shared source assessments keep
 unsupported and pending states visible and remain globally unproved.
+
+## Published selected-definition integration
+
+The suite branch now consumes the published shared selected-definition and
+lifetime APIs (issue 9 `fe84cfd4`, issue 10 `ba81a618`, additive composition
+`e8a7d62`). Shared owner implementations are preserved exactly. The full suite
+runner still calls full `verify`; component extraction and native observations
+cannot satisfy its positive or negative cases.
+
+The fork's next actual component calls original
+`seastar::deferred_action<CountAction>` constructor, move, cancellation and
+destructor paths. Its four actual callers have ready callback-count statements
+for normal cleanup, cancellation, move and exceptional unwinding. Actual shared
+selection resolves three Seastar definitions with concrete native USRs and
+canonical source IDs. Template rules and authoritative automatic user-destructor
+admission remain unsupported. The native ASan/UBSan supplement observes the
+expected 1/0/1/1 counts; no source theorem or MIR check was invoked.
+
+The fork's `contracts/core-suite/source-obligations.md` maps all seven required
+areas to original source bodies and their state/dependency obligations. It is
+an incomplete source plan, not an accepted suite or model-only substitute.
+Generic fixture results do not fulfill actual Seastar requirements. Full issue
+12 remains incomplete and globally unproved; review cycles remain zero.
