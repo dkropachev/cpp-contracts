@@ -61,6 +61,29 @@ class NativeCaptureTests(unittest.TestCase):
         (root / "src/cases.cc").write_text(source)
         return root
 
+    def test_native_roles_and_driver_only_probe_receipts_remain_bound_during_capture(self):
+        root = self.fixture('''
+#if __has_include("available.hh")
+int capture_target() { return 1; }
+#else
+int capture_target() { return 0; }
+#endif
+template<class T> requires(sizeof(T)>0) T constrained(T value) { return value; }
+''')
+        header = root / "src/available.hh"
+        header.write_text("// availability only\n")
+        profile, evidence = capture(root)
+        self.assertEqual(profile["status"], "extracted", profile.get("reason"))
+        self.assertEqual({item["path"] for item in evidence[0]["driver_only_dependencies"]}, {"src/available.hh"})
+        self.assertFalse(evidence[0]["vfs"]["fallthrough"])
+        for mutate in (lambda lowerer: lowerer.source_context.pop("native_roles"),
+                       lambda lowerer: lowerer.source_context["native_roles"].update(facts_fingerprint="0" * 64),
+                       lambda lowerer: header.write_text("// changed after role replay\n")):
+            header.write_text("// availability only\n")
+            rejected, observations = capture(root, before=mutate)
+            self.assertEqual(rejected["status"], "tool-error")
+            self.assertFalse(observations)
+
     def test_real_coroutine_expansion_and_unique_source_callable_joins(self):
         root = self.fixture((FIXTURES / "native/coroutine.cc").read_text())
         profile, evidence = capture(root, "capture_coroutine")
@@ -121,13 +144,19 @@ class NativeCaptureTests(unittest.TestCase):
         self.assertIn("23", integers)
         self.assertNotIn("91", integers)
 
-    def test_unfrozen_positive_probe_fails_when_branch_evidence_disagrees(self):
+    def test_positive_probe_without_sensitive_declarations_has_frozen_evidence(self):
         root = self.fixture('#if __has_include("optional.hh")\nint capture_target() { return 91; }\n'
                             '#else\nint capture_target() { return 23; }\n#endif\n')
-        (root / "src/optional.hh").write_text("// queried but never parsed\n")
+        header = root / "src/optional.hh"
+        header.write_text("// queried but never parsed\n")
         profile, evidence = capture(root)
+        self.assertEqual(profile["status"], "extracted", profile)
+        self.assertEqual({item["path"] for item in evidence[0]["driver_only_dependencies"]}, {"src/optional.hh"})
+        integers = {node["value"] for node in native_nodes(evidence[0]["ast"]) if node["kind"] == "IntegerLiteral"}
+        self.assertIn("91", integers)
+        self.assertNotIn("23", integers)
+        profile, evidence = capture(root, before=lambda lowerer: header.unlink())
         self.assertEqual(profile["status"], "tool-error", profile)
-        self.assertIn("preprocessing branches", profile["reason"])
         self.assertEqual(evidence, [])
         self.assertEqual(profile["functions"], [])
 
@@ -137,7 +166,7 @@ class NativeCaptureTests(unittest.TestCase):
                        'int capture_target() { return __TIMESTAMP__[0]; }\n'):
             root = self.fixture(source)
             profile, evidence = capture(root)
-            self.assertEqual(profile["status"], "tool-error", profile)
+            self.assertEqual(profile["status"], "unsupported", profile)
             self.assertIn("volatile preprocessing", profile["reason"])
             self.assertEqual(evidence, [])
         root = self.fixture("int capture_target() { return 1; }\n")
