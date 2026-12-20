@@ -40,7 +40,8 @@ NORMAL_VALUES = {"observe_continuation_before": 2, "observe_continuation_after":
 RESOURCE_CASES = {"observe_continuation_before", "observe_continuation_after", "transferred_resource"}
 
 
-def prepare_contracts(root):
+def prepare_contracts(root, *, cases=None):
+    cases = CASES if cases is None else cases
     prepare(root)
     inputs = (root, root / "compile_commands.json", ENVIRONMENT / "profiles.json", ENVIRONMENT / "toolchain.lock.json")
     options = {"selected_profiles": [PROFILE], "include_prefixes": ["src/protocol.cc"]}
@@ -49,9 +50,9 @@ def prepare_contracts(root):
     profile = next(item for item in original["profiles"] if item["id"] == PROFILE)
     for function in profile["functions"]:
         name = function["qualified_name"].removeprefix("async_fixture::")
-        if name not in CASES:
+        if name not in cases:
             continue
-        post, throws, _ = CASES[name]
+        post, throws, _ = cases[name]
         path = root / (function["owner"]["file"] + ".contracts.hpp")
         declaration = stub(function)[0]
         path.write_text(path.read_text().replace("//@ status pending\n" + declaration,
@@ -118,7 +119,7 @@ class AsyncComponentTests(unittest.TestCase):
             cls.addClassCleanup(cls.temporary.cleanup)
             cls.artifacts = Path(cls.temporary.name)
         cls.inputs, cls.options = prepare_contracts(cls.artifacts / "source")
-        cls.tools = ProofTools(RATTLE, ANTT, CORE, Path(os.environ.get("BAZEL", "/usr/local/bin/bazel")), timeout=600)
+        cls.tools = ProofTools(RATTLE, ANTT, CORE, Path(os.environ.get("BAZEL", "/usr/local/bin/bazel")), timeout=120)
         cls.ir, cls.contracts, cls.joined = source_inputs(*cls.inputs, extension=LifetimeStrategy.extension, **cls.options)
         profile = next(item for item in cls.ir["profiles"] if item["id"] == PROFILE)
         cls.functions = {item["qualified_name"].removeprefix("async_fixture::"): item for item in profile["functions"]}
@@ -132,7 +133,8 @@ class AsyncComponentTests(unittest.TestCase):
     def assessment(cls):
         if not hasattr(cls, "report"):
             cls.report = assess_source_contracts(*cls.inputs, cls.artifacts / "assessment", cls.tools,
-                strategy=LifetimeStrategy(expected_outcomes=cls.outcomes), **cls.options)
+                strategy=AsyncProofStrategy(expected_outcomes=cls.outcomes,
+                    factor_targets=[cls.functions[name]["id"] for name in RESOURCE_CASES]), **cls.options)
         return cls.report
 
     def test_actual_source_outcomes_guards_cancellation_and_pending_message(self):
@@ -150,24 +152,16 @@ class AsyncComponentTests(unittest.TestCase):
                     self.assertEqual(item["checks"][check]["status"], "checked", (name, item["checks"]))
                 self.assertEqual(item["checks"]["ir_to_rattle_mir"]["status"], "unproved")
 
-    def test_resource_limited_continuation_and_transfer_obligations_remain_visible(self):
+    def test_checked_continuation_and_transfer_obligations(self):
         report = self.assessment()
         selected = next(item for item in report["profiles"] if item["id"] == PROFILE)
         for name in RESOURCE_CASES:
             item = next(item for item in selected["functions"] if item["target_id"] == self.functions[name]["id"])
             with self.subTest(name=name):
                 self.assertEqual(item["outcome"], "unproved")
-                check = item["checks"]["source_contract"]
-                self.assertIn(check["status"], {"checked", "unproved"})
-                if check["status"] == "unproved":
-                    log = Path(check["log"]).read_text()
-                    self.assertTrue("ResourceLimit" in log or "TacticRefused" in log, log)
-                    self.assertIn("limit", log)
-                    self.assertNotIn("source_contract_kernel", item["checks"])
-                else:
-                    for key in ("source_contract_kernel", "kernel:obligations.safety",
-                                "kernel:obligations.ownership_cleanup", "kernel:obligations.expected_outcomes"):
-                        self.assertEqual(item["checks"][key]["status"], "checked")
+                for key in ("source_contract", "source_contract_kernel", "kernel:obligations.safety",
+                            "kernel:obligations.ownership_cleanup", "kernel:obligations.expected_outcomes"):
+                    self.assertEqual(item["checks"][key]["status"], "checked", item["checks"])
                 self.assertEqual(item["checks"]["ir_to_rattle_mir"]["status"], "unproved")
 
     def test_missing_environmental_choice_cannot_certify_completion(self):
@@ -176,30 +170,37 @@ class AsyncComponentTests(unittest.TestCase):
             generate_component(self.ir, PROFILE, function["id"], self.joined[PROFILE, function["id"]], self.contracts,
                 self.artifacts / "missing-choice", self.tools.antt_root, outcome_cases=self.outcomes[function["id"]][1:])
 
-    def test_literal_choice_lemmas_preserve_propositions_and_check_both_kernels(self):
+    def test_state_factoring_preserves_propositions_and_checks_both_kernels(self):
         function = self.functions["distinct_handles"]
-        project = self.artifacts / "literal-choice-proof"
-        strategy = AsyncProofStrategy(expected_outcomes=self.outcomes, literal_targets=[function["id"]])
+        project = self.artifacts / "state-factored-proof"
+        strategy = AsyncProofStrategy(expected_outcomes=self.outcomes, factor_targets=[function["id"]])
         manifest = strategy.generate_source_contracts(self.ir, PROFILE, function["id"],
             self.joined[PROFILE, function["id"]], self.contracts, project, RATTLE, self.tools.antt_root)
-        original = (project / "antt/original-obligations.antt").read_text()
+        original = (project / "specification/inputs/original-obligations.antt").read_text()
         decomposed = (project / "antt/src/Lib.antt").read_text()
-        receipt = json.loads((project / "specification/inputs/proof-tuning.json").read_text())
+        receipt = json.loads((project / "specification/inputs/proof-factoring.json").read_text())
         self.assertEqual(receipt["strategy"], strategy.identity())
-        self.assertEqual(receipt["vectors"], [case["choices"] for case in self.outcomes[function["id"]]])
-        self.assertEqual(receipt["universal_source_indices"], [0])
+        self.assertEqual([entry["vector"] for entry in receipt["coverage"]],
+                         [case["choices"] for case in self.outcomes[function["id"]]])
+        model_bytes = (project / "specification/src/Lib.antt").read_bytes()
+        import hashlib
+        offset, count = receipt["original_model_offset"], receipt["original_model_bytes"]
+        self.assertEqual(hashlib.sha256(model_bytes[offset:offset + count]).hexdigest(),
+                         receipt["original_model_sha256"])
         for name in manifest.source_contracts:
+            if not name.startswith("obligations."):
+                continue
             prefix = name.removeprefix("obligations.") + " : "
             self.assertEqual([line for line in original.splitlines() if line.startswith(prefix)],
                              [line for line in decomposed.splitlines() if line.startswith(prefix)])
         cache = project / "proof-cache"
         process = subprocess.run([ANTT, "check", "src"], cwd=project / "antt", text=True, capture_output=True,
-            timeout=600, env={**os.environ, "ANTT_CACHE_DIR": str(cache)})
+            timeout=120, env={**os.environ, "ANTT_CACHE_DIR": str(cache)})
         (project / "antt.log").write_text(process.stdout + process.stderr)
         self.assertEqual(process.returncode, 0, process.stdout + process.stderr)
         for index, name in enumerate(manifest.source_contracts):
             kernel = subprocess.run([CORE, "--kernel", "both", "--allow-native-ext", "nat", "--show", name, str(cache)],
-                cwd=project / "antt", text=True, capture_output=True, timeout=600)
+                cwd=project / "antt", text=True, capture_output=True, timeout=120)
             (project / f"antt-core-{index}.log").write_text(kernel.stdout + kernel.stderr)
             self.assertEqual(kernel.returncode, 0, kernel.stderr)
             self.assertIn("axioms: none", kernel.stdout)
@@ -227,7 +228,7 @@ class AsyncComponentTests(unittest.TestCase):
             generate_component(self.ir, PROFILE, function["id"], self.joined[PROFILE, function["id"]], self.contracts,
                 project, self.tools.antt_root, outcome_cases=cases)
             process = subprocess.run([ANTT, "check", "src"], cwd=project / "antt", text=True, capture_output=True,
-                timeout=600, env={**os.environ, "ANTT_CACHE_DIR": str(project / "failed-proof-cache")})
+                timeout=120, env={**os.environ, "ANTT_CACHE_DIR": str(project / "failed-proof-cache")})
             output = process.stdout + process.stderr
             (project / "refused-outcome.log").write_text(output)
             self.assertEqual(process.returncode, 1, output)
@@ -248,12 +249,12 @@ class AsyncComponentTests(unittest.TestCase):
         (root / "antt-project.json").write_text(json.dumps({"name": "async_counterexample", "mounts": mounts, "native-extensions": ["nat"]}))
         (root / "src/Lib.antt").write_text("from Prim.Native.Nat use ℕ\nfrom native.Bool use eqb\nfrom std.Bool use ◌&&◌, true\nfrom std.Path use ◌≡◌, refl\nfrom cpp_contracts_checked use source\n\nchecked_outcome : (" + claim + ") ≡ true\nchecked_outcome = refl\n")
         cache = root / "proof-cache"
-        checked = subprocess.run([ANTT, "check", "src"], cwd=root, text=True, capture_output=True, timeout=600,
+        checked = subprocess.run([ANTT, "check", "src"], cwd=root, text=True, capture_output=True, timeout=120,
             env={**os.environ, "ANTT_CACHE_DIR": str(cache)})
         (root / "antt.log").write_text(checked.stdout + checked.stderr)
         self.assertEqual(checked.returncode, 0, checked.stderr)
         kernel = subprocess.run([CORE, "--kernel", "both", "--allow-native-ext", "nat", "--show",
-            "async_counterexample.checked_outcome", str(cache)], cwd=root, text=True, capture_output=True, timeout=600)
+            "async_counterexample.checked_outcome", str(cache)], cwd=root, text=True, capture_output=True, timeout=120)
         (root / "antt-core.log").write_text(kernel.stdout + kernel.stderr)
         self.assertEqual(kernel.returncode, 0, kernel.stderr)
         self.assertIn("axioms: none", kernel.stdout)

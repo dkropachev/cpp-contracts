@@ -81,20 +81,38 @@ source, with heap cleanup, rather than a general shard-ownership theorem.
 The continuation observers compare the actual callback result with unsigned
 machine addition for every input, including wraparound. A transferred-resource
 entry checks the owner/destination updates and reads the actual scalar allocation.
-Their full source-contract, safety, cleanup and exhaustive expected-outcome
-obligations are generated, but the current checker reaches step/depth limits.
-Those three required proofs remain unproved. The component tests separately
-check this visible resource-limit classification; a passing test run does not
-discharge these pending obligations. Failed projects and bounded proof-tuning
-attempts are retained with unchanged propositions, models and input domains.
-`AsyncProofStrategy` optionally decomposes the shared generator's proof scripts
-into a lemma for every literal environmental vector, then stitches the original
-universally quantified propositions back together with exhaustive cases. It
-retains source parameter quantifiers, original signatures and models, and binds
-the complete vector list, installed code and bounded tactic profile. The real
-checker and both kernels still decide each result. This proof decomposition has
-not resolved the transferred-resource obligation: its successful-allocation
-vectors still reach tactic limits, so no subset is promoted to a full proof.
+Their source-contract, safety, cleanup and exhaustive expected-outcome
+obligations now pass through the shared source assessor and both kernels with
+no axioms. The continuation results equal 2 for every unsigned input, including
+wraparound; transferred storage yields 73. Original source preconditions remain
+`true`. The seven/eight total natural-valued inputs are not restricted to Boolean
+values: exhaustive zero/arbitrary-successor clauses cover all environmental
+Nats (128, 128 and 64 decoder classes respectively). These are source-IR model
+components; target, global and independent MIR correspondence remain unproved.
+
+`AsyncProofStrategy` preserves the exact four public propositions and original
+serialized evaluator. It emits intermediate whole-store equations against that
+same `Code`/`run` and composes them with checked generic sequence, branch, call,
+exception and cleanup equations. Candidate store reductions are proof obligations,
+not trusted source semantics. Input-dependent branches retain both sides and
+temporary-cell effects. Two whole-store case lemmas suffice for each entry:
+allocation succeeds or fails; every other environmental slot remains universally
+quantified. Their allocation decoder premises are discharged inside every original
+public proof clause. No source parameter is split and no source requirement is
+strengthened. The retained receipt maps each original predicate to its observed
+control, result, exception-tag and allocation-storage cells; whole-store case
+lemmas also retain the source effects on all other cells.
+
+The installed strategy binds its Python generator, checked AnTT rules and shared
+lifetime implementation. Generated projects retain the unchanged model bytes,
+original theorem scripts, full environmental coverage and intermediate states.
+A private proof-normalization refusal leaves the original claims for the real
+checker; it does not reclassify supported C++ as an unsupported language feature.
+The real checker rejects a deliberately altered intermediate result (73 to 74).
+Earlier resource-limited projects, including the failed 188-cell independent
+summary attempt, remain retained as failures. The new Code-state equations do not
+discharge that independent summary, actual coroutine transitions, scheduler
+progress or source-to-AST/IR/MIR correspondence.
 
 Run `python3 -m unittest discover -s tests -p test_async_components.py -v` with
 actual `ANTT`, `ANTT_CORE` and `RATTLE_SOURCE` paths. Without those checker
@@ -120,3 +138,10 @@ semantics and checked correspondence, both kernel checks of that full scope, act
 frame transition semantics, ready typed contracts, ownership and cleanup
 negatives, and root inspection of the first complete source-linked theorem.
 Source hashes and captured ASTs bind evidence; they are not that theorem.
+
+`tests/test_async_factoring.py` requires the three original continuation/transfer
+claim groups to pass the shared high-level assessor. It verifies all original
+signatures and natural domains, byte-identical source models, complete decoder
+coverage, both-kernel receipts and the false-intermediate-store rejection. Proof
+calls use a 120-second bound in the accepted image; raising a blanket tactic
+limit is not part of this factoring.
