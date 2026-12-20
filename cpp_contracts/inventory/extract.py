@@ -32,6 +32,7 @@ class Source:
         self.root = Path(root).resolve(strict=True)
         self.working_directory = Path(working_directory or self.root)
         self.constraint_cache = {}
+        self.constraint_epoch = None
         self.prefixes = [Path(prefix) for prefix in include_prefixes]
         self.excludes = [Path(prefix) for prefix in exclude_prefixes]
         if not self.prefixes or any(prefix.is_absolute() or ".." in prefix.parts for prefix in [*self.prefixes, *self.excludes]):
@@ -89,6 +90,10 @@ def _constraint_key(clang, cursor, source):
     libclang USRs and function types omit associated constraints. The canonical
     declaration supplies the shared spelling for all its redeclarations.
     """
+    epoch = clang._unit_epochs[clang.Cursor_getTranslationUnit(cursor)]
+    if source.constraint_epoch != epoch:
+        source.constraint_cache.clear()
+        source.constraint_epoch = epoch
     cache_key = (cursor.kind, cursor.xdata, *cursor.data)
     if cache_key in source.constraint_cache:
         return source.constraint_cache[cache_key]
@@ -104,27 +109,52 @@ def _constraint_key(clang, cursor, source):
         if b"requires" not in head:
             source.constraint_cache[cache_key] = []
             return []
-    tokens = clang.tokens(cursor, extent)
+    tokens = clang.tokens(cursor, extent, annotate=True)
     if clang.kind(cursor) in {"ClassTemplate", "ClassTemplatePartialSpecialization"}:
         name_offset = clang.location(clang.getCursorLocation(cursor))["offset"]
         cutoff = next((index for index, token in enumerate(tokens)
-                       if token["location"]["offset"] > name_offset and token["spelling"] == "{"), len(tokens))
+                       if token["location"]["offset"] > name_offset and token["spelling"] == "{"
+                       and clang.kind(token["cursor"]) in {"ClassTemplate", "ClassTemplatePartialSpecialization", "ClassDecl", "StructDecl"}), len(tokens))
+        tokens = tokens[:cutoff]
+    else:
+        # A constructor's member-initializer list is implementation, not an
+        # associated constraint. Token annotations distinguish this colon from
+        # a conditional-expression colon nested inside a constraint.
+        cutoff = next((index for index, token in enumerate(tokens)
+                       if token["spelling"] == ":" and clang.kind(token["cursor"]) == "CXXConstructor"), len(tokens))
         tokens = tokens[:cutoff]
     spellings = [token["spelling"] for token in tokens]
     if "requires" not in spellings:
         source.constraint_cache[cache_key] = []
         return []
-    names, template_index, parameter_index = {}, 0, 0
-    for child in children:
-        kind = clang.kind(child)
-        name = clang.string(clang.getCursorSpelling(child))
-        if kind in PARAMETER_KINDS:
-            names[name] = "$T" + str(template_index)
-            template_index += 1
-        elif kind == "ParmDecl":
-            names[name] = "$P" + str(parameter_index)
-            parameter_index += 1
-    result = [names.get(token, token) for token in spellings[spellings.index("requires"):]]
+    def key(declaration):
+        canonical = clang.getCanonicalCursor(declaration)
+        return (canonical.kind, canonical.xdata, *canonical.data)
+
+    bindings = {}
+
+    def collect(nodes, prefix, recurse=False):
+        index = 0
+        for child in nodes:
+            kind = clang.kind(child)
+            if kind in PARAMETER_KINDS or kind == "ParmDecl":
+                bindings[key(child)] = prefix + str(index)
+                index += 1
+            elif recurse and kind not in {"CompoundStmt", "CXXTryStmt"}:
+                collect(clang.children(child), prefix + str(index) + ".", True)
+                index += 1
+
+    collect(children, "$B", True)
+    parent, depth = clang.getCursorSemanticParent(cursor), 0
+    while parent.kind and clang.kind(parent) not in {"TranslationUnit", "InvalidFile", "NoDeclFound"}:
+        collect(clang.children(parent), "$C" + str(depth) + ".")
+        parent, depth = clang.getCursorSemanticParent(parent), depth + 1
+    result = []
+    for token in tokens[spellings.index("requires"):]:
+        referenced = clang.getCursorReferenced(token["cursor"])
+        # Replace only AST-bound parameter occurrences. A dependent member with
+        # the same text as its base parameter is a different identifier role.
+        result.append(bindings.get(key(referenced), token["spelling"]))
     source.constraint_cache[cache_key] = result
     return result
 
@@ -248,9 +278,73 @@ def _merge(entries, incoming):
             previous[key] = incoming[key]
 
 
+def _source_nodes(clang, tu, source):
+    """Yield actual source AST nodes with their callable owner and lambda flag."""
+    root = clang.getTranslationUnitCursor(tu.handle)
+    visited_lambdas = set()
+
+    def walk(cursor, owner=None, is_lambda=False):
+        kind = clang.kind(cursor)
+        location = clang.getCursorLocation(cursor)
+        physical = clang.location(location)
+        if clang.Location_isInSystemHeader(location):
+            return
+        exclusion = source.exclusion(physical["file"])
+        if kind in FUNCTION_KINDS:
+            if exclusion:
+                yield cursor, None, is_lambda
+                return
+            owner = cursor
+        elif kind == "LambdaExpr" and not exclusion:
+            lambda_key = (cursor.kind, cursor.xdata, *cursor.data)
+            if lambda_key in visited_lambdas:
+                return
+            visited_lambdas.add(lambda_key)
+            # Lambda call operators are not children of LambdaExpr in libclang.
+            # They ARE children of its actual closure type declaration.
+            closure = clang.getTypeDeclaration(clang.getCursorType(cursor))
+            for child in clang.children(closure):
+                if clang.kind(child) in FUNCTION_KINDS and clang.string(clang.getCursorSpelling(child)) == "operator()":
+                    yield from walk(child, None, True)
+                    body = next((node for node in clang.children(child) if clang.kind(node) == "CompoundStmt"), None)
+                    if body is not None:
+                        captures = clang.getRange(clang.getRangeStart(clang.getCursorExtent(cursor)),
+                                                  clang.getRangeStart(clang.getCursorExtent(body)))
+                        # libclang can flatten a capture-initializer LambdaExpr
+                        # into its body during child visitation. AST annotations
+                        # on its capture tokens still expose the actual cursor.
+                        for token in clang.tokens(cursor, captures, annotate=True):
+                            if clang.kind(token["cursor"]) == "LambdaExpr":
+                                yield from walk(token["cursor"], owner)
+            for child in clang.children(cursor):
+                if clang.kind(child) not in {"ParmDecl", "CompoundStmt"}:
+                    yield from walk(child, owner)
+            return
+        yield cursor, owner, is_lambda
+        for child in clang.children(cursor):
+            # Preprocessor records are handled above, avoiding predefined macros.
+            if clang.kind(child) not in {"macro definition", "macro expansion", "inclusion directive"}:
+                yield from walk(child, owner)
+
+    for cursor in clang.children(root):
+        if clang.kind(cursor) not in {"macro definition", "macro expansion", "inclusion directive"}:
+            yield from walk(cursor)
+
+
+def function_cursors(clang, tu, source):
+    """Yield (cursor, is_lambda) under the same source policy as the inventory.
+
+    Use only while ``tu`` is live. This includes hidden capture-initializer
+    lambdas and never generates a parallel identity/traversal interpretation.
+    """
+    for cursor, owner, is_lambda in _source_nodes(clang, tu, source):
+        if clang.kind(cursor) in FUNCTION_KINDS and not source.exclusion(clang.location(clang.getCursorLocation(cursor))["file"]):
+            yield cursor, is_lambda
+
+
 def _extract(clang, tu, source, translation_unit):
     root = clang.getTranslationUnitCursor(tu.handle)
-    macros, entries, excluded = [], {}, {}
+    macros, entries, excluded, owners = [], {}, {}, {}
     for cursor in clang.children(root):
         if clang.kind(cursor) == "macro expansion":
             location = clang.location(clang.getCursorLocation(cursor))
@@ -262,46 +356,27 @@ def _extract(clang, tu, source, translation_unit):
                            "expansion": source.location(location),
                            "definition": source.location(clang.location(clang.getCursorLocation(referenced))),
                            "begin": extent["begin"]["offset"], "end": extent["end"]["offset"]})
-
-    def walk(cursor, owner=None, is_lambda=False):
+    for cursor, owner, is_lambda in _source_nodes(clang, tu, source):
         kind = clang.kind(cursor)
-        location = clang.getCursorLocation(cursor)
-        physical = clang.location(location)
-        if clang.Location_isInSystemHeader(location):
-            return
-        exclusion = source.exclusion(physical["file"])
+        physical = clang.location(clang.getCursorLocation(cursor))
         if kind in FUNCTION_KINDS:
+            exclusion = source.exclusion(physical["file"])
             if exclusion:
                 excluded[exclusion] = excluded.get(exclusion, 0) + 1
-                return
+                continue
             entry = _function(clang, cursor, source, macros, is_lambda)
             entry["translation_units"] = [translation_unit]
             _merge(entries, entry)
-            owner = entries[entry["id"]]
-        elif kind == "LambdaExpr" and not exclusion:
-            # Lambda call operators are not children of LambdaExpr in libclang.
-            # They ARE children of its actual closure type declaration.
-            closure = clang.getTypeDeclaration(clang.getCursorType(cursor))
-            for child in clang.children(closure):
-                if clang.kind(child) in FUNCTION_KINDS and clang.string(clang.getCursorSpelling(child)) == "operator()":
-                    walk(child, None, True)
-            return
-        if owner is not None and kind in {"CallExpr", "DeclRefExpr", "MemberRefExpr"}:
+            owners[(cursor.kind, cursor.xdata, *cursor.data)] = entries[entry["id"]]
+        elif owner is not None and kind in {"CallExpr", "DeclRefExpr", "MemberRefExpr"}:
             referenced = clang.getCursorReferenced(cursor)
             if clang.kind(referenced) in FUNCTION_KINDS:
                 identifier, usr, _ = _identity(clang, referenced, source)
                 reference = {"id": identifier, "usr": usr, "location": source.location(physical),
                              "external": bool(source.exclusion(clang.location(clang.getCursorLocation(referenced))["file"]))}
-                if reference not in owner["references"]:
-                    owner["references"].append(reference)
-        for child in clang.children(cursor):
-            # Preprocessor records are handled above, avoiding predefined macros.
-            if clang.kind(child) not in {"macro definition", "macro expansion", "inclusion directive"}:
-                walk(child, owner)
-
-    for cursor in clang.children(root):
-        if clang.kind(cursor) not in {"macro definition", "macro expansion", "inclusion directive"}:
-            walk(cursor)
+                entry = owners[(owner.kind, owner.xdata, *owner.data)]
+                if reference not in entry["references"]:
+                    entry["references"].append(reference)
     return entries, excluded
 
 
@@ -314,12 +389,30 @@ def _resource_directory(compiler):
     return str(directory)
 
 
+def _raw_arguments(command):
+    if not isinstance(command, dict) or not all(isinstance(command.get(key), str) and command[key]
+                                               for key in ("directory", "file")):
+        raise InventoryError("each compilation command needs nonempty directory and file strings")
+    if "arguments" in command:
+        arguments = command["arguments"]
+    else:
+        if not isinstance(command.get("command"), str):
+            raise InventoryError("compilation command needs arguments or a command string")
+        try:
+            arguments = shlex.split(command["command"])
+        except ValueError as error:
+            raise InventoryError("invalid compilation command quoting: " + str(error)) from error
+    if not isinstance(arguments, list) or not arguments or not all(isinstance(arg, str) for arg in arguments):
+        raise InventoryError("compilation arguments must be a nonempty array of strings")
+    return arguments
+
+
 def _arguments(command, root, profile, mode_flags, target, cpu, resource_directory=None):
+    arguments = _raw_arguments(command)
     directory = Path(command["directory"])
     directory = (root / directory).resolve() if not directory.is_absolute() else directory.resolve()
     filename = Path(command["file"])
     filename = (directory / filename).resolve() if not filename.is_absolute() else filename.resolve()
-    arguments = command.get("arguments") or shlex.split(command["command"])
     if not arguments or Path(arguments[0]).name in {"ccache", "sccache", "env"}:
         raise InventoryError("compilation database needs an unwrapped compiler command")
     cleaned, skip = [], False
@@ -379,8 +472,22 @@ def inventory(source_root, compilation_database, profiles, toolchain_lock, *, se
     lock = json.loads(Path(toolchain_lock).read_text())
     if not isinstance(commands, list) or not commands:
         raise InventoryError("compilation database must contain at least one translation unit")
+    for command in commands:
+        _raw_arguments(command)
+    if not isinstance(profile_data, dict) or not isinstance(lock, dict):
+        raise InventoryError("profile and toolchain manifests must be JSON objects")
     if profile_data.get("schema_version") != 1 or lock.get("schema_version") != 1:
         raise InventoryError("unsupported profile/toolchain schema version")
+    dialects, modes = profile_data.get("dialects"), profile_data.get("modes")
+    if (not isinstance(dialects, list) or not dialects or not all(isinstance(value, str) and value for value in dialects)
+            or len(set(dialects)) != len(dialects)):
+        raise InventoryError("profile dialects must be a nonempty array of distinct strings")
+    if (not isinstance(modes, dict) or not modes or not all(isinstance(name, str) and name
+            and isinstance(flags, list) and all(isinstance(flag, str) for flag in flags)
+            for name, flags in modes.items())):
+        raise InventoryError("profile modes must map nonempty names to arrays of argument strings")
+    if not isinstance(profile_data.get("cpu"), str) or not isinstance(lock.get("clang_version"), str):
+        raise InventoryError("profile cpu and toolchain clang_version must be strings")
     if (profile_data["os"], profile_data["architecture"], profile_data["target"]) != (
             "linux", "x86_64", "x86_64-unknown-linux-gnu"):
         raise InventoryError("this inventory schema supports Linux x86-64 GNU profiles")

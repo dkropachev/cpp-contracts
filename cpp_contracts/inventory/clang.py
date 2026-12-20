@@ -44,6 +44,7 @@ class Clang:
             raise OSError("libclang unavailable; set LIBCLANG_LIBRARY to the pinned shared library")
         self.library = library
         self.lib = C.CDLL(library)
+        self._unit_epochs = {}
         self._bind("getCString", C.c_char_p, String)
         self._bind("disposeString", None, String)
         self._bind("getClangVersion", String)
@@ -91,6 +92,7 @@ class Clang:
         self._bind("disposeTokens", None, C.c_void_p, C.POINTER(Token), C.c_uint)
         self._bind("getTokenSpelling", String, C.c_void_p, Token)
         self._bind("getTokenLocation", Location, C.c_void_p, Token)
+        self._bind("annotateTokens", None, C.c_void_p, C.POINTER(Token), C.c_uint, C.POINTER(Cursor))
         self._bind("getInclusions", None, C.c_void_p, InclusionVisitor, C.c_void_p)
         self._bind("getNumDiagnostics", C.c_uint, C.c_void_p)
         self._bind("getDiagnostic", C.c_void_p, C.c_void_p, C.c_uint)
@@ -100,7 +102,10 @@ class Clang:
         self._bind("disposeDiagnostic", None, C.c_void_p)
 
     def _bind(self, name, result, *arguments):
-        function = getattr(self.lib, "clang_" + name)
+        try:
+            function = getattr(self.lib, "clang_" + name)
+        except AttributeError as error:
+            raise OSError(f"libclang lacks required C API clang_{name}") from error
         function.restype, function.argtypes = result, list(arguments)
         setattr(self, name, function)
 
@@ -135,14 +140,22 @@ class Clang:
     def parse(self, path, arguments):
         return TranslationUnit(self, path, arguments)
 
-    def tokens(self, cursor, extent=None):
+    def tokens(self, cursor, extent=None, annotate=False):
         tu = self.Cursor_getTranslationUnit(cursor)
         tokens, count = C.POINTER(Token)(), C.c_uint()
         self.tokenize(tu, extent or self.getCursorExtent(cursor), C.byref(tokens), C.byref(count))
         try:
-            return [{"spelling": self.string(self.getTokenSpelling(tu, tokens[index])),
-                     "location": self.location(self.getTokenLocation(tu, tokens[index]))}
-                    for index in range(count.value)]
+            annotations = (Cursor * count.value)() if annotate else None
+            if annotations is not None:
+                self.annotateTokens(tu, tokens, count, annotations)
+            result = []
+            for index in range(count.value):
+                item = {"spelling": self.string(self.getTokenSpelling(tu, tokens[index])),
+                        "location": self.location(self.getTokenLocation(tu, tokens[index]))}
+                if annotations is not None:
+                    item["cursor"] = annotations[index]
+                result.append(item)
+            return result
         finally:
             self.disposeTokens(tu, tokens, count)
 
@@ -158,16 +171,24 @@ class Clang:
 class TranslationUnit:
     def __init__(self, clang, path, arguments):
         self.clang, self.index, self.handle = clang, None, C.c_void_p()
-        self.index = clang.createIndex(0, 0)
+        encoded_path = os.fsencode(path)
         args = (C.c_char_p * len(arguments))(*(os.fsencode(arg) for arg in arguments))
-        error = clang.parseTranslationUnit2(self.index, os.fsencode(path), args, len(args),
-                                           None, 0, 1, C.byref(self.handle))
-        if error or not self.handle:
+        try:
+            self.index = clang.createIndex(0, 0)
+            if not self.index:
+                raise RuntimeError("libclang index allocation failed")
+            error = clang.parseTranslationUnit2(self.index, encoded_path, args, len(args),
+                                               None, 0, 1, C.byref(self.handle))
+            if error or not self.handle:
+                raise RuntimeError(f"libclang parse failed ({error}): {path}")
+            clang._unit_epochs[self.handle.value] = object()
+        except BaseException:
             self.close()
-            raise RuntimeError(f"libclang parse failed ({error}): {path}")
+            raise
 
     def close(self):
         if self.handle:
+            self.clang._unit_epochs.pop(self.handle.value, None)
             self.clang.disposeTranslationUnit(self.handle)
             self.handle = C.c_void_p()
         if self.index:

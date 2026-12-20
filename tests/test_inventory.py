@@ -11,7 +11,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from cpp_contracts.inventory import InventoryError, inventory
+from cpp_contracts.inventory import (InventoryError, SourceContext, canonical_identity,
+                                     compilation_arguments, function_cursors, inventory)
 from cpp_contracts.inventory.clang import Clang
 
 
@@ -54,6 +55,7 @@ class InventoryTests(unittest.TestCase):
             self.assertEqual(names.count("sample::overloaded"), 2)
             self.assertEqual(names.count("sample::identity"), 3)
             self.assertEqual(names.count("sample::constrained"), 2)
+            self.assertEqual(names.count("sample::member_constraint"), 2)
             self.assertEqual(names.count("sample::Box::get"), 2)
             overloads = [entry for entry in entries if entry["qualified_name"] == "sample::overloaded"]
             for entry in overloads:
@@ -64,8 +66,8 @@ class InventoryTests(unittest.TestCase):
             int_overload = next(entry for entry in overloads if entry["signature"] == "int (int)")
             self.assertEqual(int_overload["parameters"][0]["name"], "definition_name")
             lambdas = [entry for entry in entries if entry["kind"] == "LambdaCallOperator"]
-            self.assertEqual(len(lambdas), 4)
-            self.assertEqual(len({entry["id"] for entry in lambdas}), 4)
+            self.assertEqual(len(lambdas), 8)
+            self.assertEqual(len({entry["id"] for entry in lambdas}), 8)
             self.assertTrue(any(entry["template_parameters"] for entry in lambdas))
             self.assertTrue(any(not entry["parameters"] for entry in lambdas))
             self.assertTrue(any(entry["classification"] == "deleted" for entry in entries))
@@ -211,6 +213,63 @@ class InventoryTests(unittest.TestCase):
         failure = subprocess.run(command, capture_output=True, text=True, timeout=30)
         self.assertEqual(failure.returncode, 2)
         self.assertFalse(output.exists())
+
+    def test_constraint_bindings_preserve_member_roles_and_constructor_stability(self):
+        before = self.selected()
+        self.assertEqual(before["status"], "inventoried", before)
+        header = self.root / "include/api.hh"
+        header.write_text(header.read_text().replace("n(1)", "n(2)")
+                          .replace("T left) requires requires { left.left; }", "T renamed) requires requires { renamed.left; }"))
+        after = self.selected()
+        old = next(entry for entry in before["functions"] if entry["kind"] == "CXXConstructor" and "Stable" in entry["qualified_name"])
+        new = next(entry for entry in after["functions"] if entry["id"] == old["id"])
+        self.assertNotEqual(old["source_fingerprint"], new["source_fingerprint"])
+        self.assertEqual({entry["id"] for entry in before["functions"] if entry["qualified_name"] == "sample::member_constraint"},
+                         {entry["id"] for entry in after["functions"] if entry["qualified_name"] == "sample::member_constraint"})
+
+    def test_constructor_failures_dispose_native_resources(self):
+        clang = Clang()
+        with patch.object(clang, "createIndex", wraps=clang.createIndex) as create:
+            with self.assertRaises(TypeError):
+                clang.parse(self.root / "src/first.cc", [None])
+            create.assert_not_called()
+        with patch.object(clang, "parseTranslationUnit2", side_effect=RuntimeError("native call failed")):
+            with patch.object(clang, "disposeIndex", wraps=clang.disposeIndex) as dispose:
+                with self.assertRaisesRegex(RuntimeError, "native call failed"):
+                    clang.parse(self.root / "src/first.cc", [])
+                dispose.assert_called_once()
+
+    def test_source_cursor_bindings_cover_every_inventory_identity(self):
+        profile = self.selected()
+        clang, found = Clang(), set()
+        for command in self.commands:
+            filename, arguments, directory = compilation_arguments(command, self.root, "c++23", ["-O2", "-UNDEBUG"],
+                                                                   "x86_64-unknown-linux-gnu", "x86-64-v3")
+            source = SourceContext(self.root, ["."], directory)
+            with clang.parse(filename, arguments) as tu:
+                for cursor, is_lambda in function_cursors(clang, tu, source):
+                    found.add(canonical_identity(clang, cursor, source)[0])
+        self.assertEqual(found, {entry["id"] for entry in profile["functions"]})
+
+    def test_valid_json_malformed_input_shapes_and_quoting_return_input_error(self):
+        profile_file, database = self.root / "profiles.json", self.root / "commands.json"
+        original_profile = json.loads((ENVIRONMENT / "profiles.json").read_text())
+        variants = [([], self.commands), ({**original_profile, "modes": []}, self.commands),
+                    ({**original_profile, "modes": {"dev": [None]}}, self.commands),
+                    (original_profile, [{"directory": str(self.root), "file": "src/first.cc",
+                                         "command": "clang++ 'unterminated"}])]
+        output = self.root / "build/inventory.json"
+        for profile, commands in variants:
+            with self.subTest(profile=profile, commands=commands):
+                profile_file.write_text(json.dumps(profile))
+                database.write_text(json.dumps(commands))
+                command = [sys.executable, "-m", "cpp_contracts.inventory", "--source-root", str(self.root),
+                           "--compilation-database", str(database), "--profiles", str(profile_file),
+                           "--toolchain-lock", str(ENVIRONMENT / "toolchain.lock.json"), "--output", str(output)]
+                result = subprocess.run(command, capture_output=True, text=True, timeout=30)
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("inventory:", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
 
 
 if __name__ == "__main__":

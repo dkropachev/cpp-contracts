@@ -38,8 +38,9 @@ with repeated root-relative `--exclude-prefix` arguments.
 Exit code 0 means selected profiles were inventoried or explicitly unexamined;
 it is not a whole-library coverage claim. Code 1 means a selected profile is
 `unsupported` or has a `tool-error`, with diagnostics in the JSON. Code 2 means
-input/environment/output handling failed. A failed invocation removes any old
-report at the requested output path; completed reports are published atomically.
+input/environment/output handling failed. After argument parsing and input/output
+path validation, an inventory failure removes the old report at the requested
+output path. Completed reports are published atomically.
 The output path must differ from the input JSON paths.
 
 ## Schema 1
@@ -132,6 +133,10 @@ identity/path/command handling for downstream extraction. `Clang.parse(path,
 arguments)` is a context manager; cursors, types and locations must not outlive
 its translation unit. `Clang.file_contents(handle, path)` reads its parsed
 buffer and `Clang.tokens(cursor, extent=None)` reads actual Clang tokens.
+With `annotate=True`, tokens also expose their raw AST cursors within that TU
+lifetime. `function_cursors(clang, tu, source_context)` yields
+`(cursor, is_lambda)` with the inventory's same traversal and exclusion policy,
+including nested capture-initializer lambdas.
 
 Run integration fixtures inside the pinned environment:
 

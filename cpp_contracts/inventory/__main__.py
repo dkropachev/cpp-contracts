@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-from . import InventoryError, inventory
+from . import inventory
 
 
 def main():
@@ -31,8 +31,8 @@ def main():
         parser.error("output must differ from inventory input files")
     temporary = None
     try:
-        # A failed invocation must not leave yesterday's successful inventory
-        # at the requested output path.
+        # Once arguments and paths are validated, inventory failures must not
+        # leave yesterday's successful report at the requested output path.
         output.unlink(missing_ok=True)
         report = inventory(**arguments)
         output.parent.mkdir(parents=True, exist_ok=True)
@@ -40,7 +40,7 @@ def main():
             temporary = Path(stream.name)
             stream.write(json.dumps(report, indent=2, sort_keys=True) + "\n")
         os.replace(temporary, output)
-    except (InventoryError, OSError, KeyError, TypeError, json.JSONDecodeError, subprocess.SubprocessError) as error:
+    except (ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as error:
         print(f"inventory: {error}", file=sys.stderr)
         return 2
     finally:

@@ -14,6 +14,13 @@ template<class T, int N> T identity(T value) { return value + N; }
 template<> inline int identity<int>(int value) { return value + 1; }
 template<class T> requires (sizeof(T) > 1) int constrained(T value) { return 1; }
 template<class T> requires (sizeof(T) == 1) int constrained(T value) { return 2; }
+template<class T> int member_constraint(T left) requires requires { left.left; } { return 1; }
+template<class T> int member_constraint(T right) requires requires { right.right; } { return 2; }
+
+template<class T> struct Stable {
+    int n;
+    Stable() requires (sizeof(T) > 0) : n(1) {}
+};
 
 template<class T> struct Box {
     T get() const & noexcept { return T{}; }
@@ -39,6 +46,8 @@ inline auto first = [](int value) { return value + 1; };
 inline auto second = [](int value) { return value + 2; };
 inline auto empty = [] { return 3; };
 inline auto generic = []<class T>(T value) { return value; };
+inline auto capture = [nested = [] { return 1; }] { return nested(); };
+inline auto capture_value = [value = [] { return 2; }()] { return value; };
 inline struct { int method() { return 4; } } unnamed;
 MAKE_FUNCTION(from_macro)
 
