@@ -31,9 +31,14 @@ ANTT_CORE = Path(os.environ.get("ANTT_CORE", "/usr/local/bin/antt-core"))
 class PreservationTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.temporary = tempfile.TemporaryDirectory()
-        cls.addClassCleanup(cls.temporary.cleanup)
-        cls.directory = Path(cls.temporary.name)
+        retained = os.environ.get("CPP_CONTRACTS_TEST_ARTIFACTS")
+        if retained:
+            cls.directory = Path(retained).resolve() / "scalar"
+            cls.directory.mkdir(parents=True, exist_ok=False)
+        else:
+            cls.temporary = tempfile.TemporaryDirectory()
+            cls.addClassCleanup(cls.temporary.cleanup)
+            cls.directory = Path(cls.temporary.name)
         cls.root = cls.directory / "source"
         shutil.copytree(Path(__file__).parent / "fixtures/preservation", cls.root)
         cls.database = cls.root / "compile_commands.json"
