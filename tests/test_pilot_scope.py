@@ -7,7 +7,8 @@ import unittest
 
 from cpp_contracts.contracts import scaffold
 from cpp_contracts.contracts.sidecars import stub
-from cpp_contracts.executable.pilot import Target, assess_source_scope, require_current_source_scope
+from cpp_contracts.executable.pilot import (Target, assess_source_scope, require_current_source_scope,
+                                           check_composition_inputs)
 from cpp_contracts.inventory import inventory
 from cpp_contracts.verification import VerificationError
 
@@ -79,6 +80,18 @@ class PilotScopeTests(unittest.TestCase):
                                 **self.options)
         self.assertEqual(json.loads((output / "run.json").read_text())["state"], "tool-error")
         self.assertFalse((output / "scope.json").exists())
+
+
+class PilotCompositionPolicyTests(unittest.TestCase):
+    def test_another_source_target_cannot_supply_the_pilot_relation(self):
+        # Even an asserted top-level proved status cannot rename a source edge.
+        report = {"outcome": "proved", "components": {"source_operand": {"source_binding": {
+            "profile_id": "c++23-dev", "target_id": "clang:" + "a" * 64}}}}
+        target = Target("c++23-dev", "clang:" + "b" * 64, "stateful-pilot")
+        check = check_composition_inputs(report, target=target)
+        self.assertFalse(check["current"])
+        self.assertEqual(check["outcome"], "unproved")
+        self.assertIsNone(check["executable"])
 
 
 if __name__ == "__main__":

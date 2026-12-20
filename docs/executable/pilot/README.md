@@ -33,6 +33,14 @@ run returns 1. `require_current_source_scope` reparses the same inputs and
 selection to check freshness. Neither API invokes proof, backend or native
 execution tools or turns an extracted body into a proof.
 
+`check_composition_inputs` consumes the public #17 `revalidate_composed` API,
+which also invokes #15's public source-operand freshness check. The selected
+canonical target and profile must match the actual retained source relation.
+It reports currentness of scoped scalar source/call/ABI model components only,
+with an always-unproved executable outcome. It does not manufacture missing
+literal `Compiles`/`IsBuiltFrom`, object/link, entry or process witnesses. The
+scalar fixture's source relation cannot fill the stateful gate's source edge.
+
 The current API does not generate an executable, a whole-program verdict or a
 process contract. Required next integrations are the full IR/MIR relation,
 source preservation for actual stateful gate operations, checked dev and O3
