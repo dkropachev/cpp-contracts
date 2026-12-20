@@ -41,6 +41,11 @@ It reports currentness of scoped scalar source/call/ABI model components only,
 with an always-unproved executable outcome. It does not manufacture missing
 literal `Compiles`/`IsBuiltFrom`, object/link, entry or process witnesses. The
 scalar fixture's source relation cannot fill the stateful gate's source edge.
+Saved composition inputs also bind the installed implementation and model path.
+After a normal dependency installation, compose a fresh report through the
+public API from retained evidence; do not rewrite historical paths or identity
+fields. The source component must still pass its public freshness check under
+its actual dependency installation.
 
 The current API does not generate an executable, a whole-program verdict or a
 process contract. Required next integrations are the full IR/MIR relation,
