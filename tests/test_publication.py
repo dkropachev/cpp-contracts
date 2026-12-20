@@ -149,6 +149,78 @@ class PublicationTests(unittest.TestCase):
                     self.assertEqual(state['cleanup_status'], 'failed')
                     command.assert_not_called()
 
+    def test_failed_workflow_is_reported_before_missing_receipt(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            state = {'nonce': 'publication-fixture', 'revision': 'a' * 40, 'ref': 'refs/tags/reviewed',
+                     'run_id': 42, 'accepted_image': {'config': publication.IMAGE}, 'archive_sha256': 'archive'}
+            run = {**self.dispatch(state), 'status': 'completed', 'conclusion': 'failure'}
+            with patch.object(publication, 'api', return_value=run):
+                with self.assertRaisesRegex(publication.PublicationError, 'workflow ended with failure'):
+                    publication.publication_result(Path(temporary), state)
+            self.assertEqual(state['workflow_conclusion'], 'failure')
+
+    def test_successful_workflow_still_requires_matching_receipt(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            state = {'nonce': 'publication-fixture', 'revision': 'a' * 40, 'ref': 'refs/tags/reviewed',
+                     'run_id': 42, 'accepted_image': {'config': publication.IMAGE}, 'archive_sha256': 'archive'}
+            run = {**self.dispatch(state), 'status': 'completed', 'conclusion': 'success'}
+            with patch.object(publication, 'api', return_value=run):
+                with self.assertRaisesRegex(publication.PublicationError, 'no verified publication receipt'):
+                    publication.publication_result(directory, state)
+                (directory / 'receipts').mkdir()
+                receipt = {'status': 'verified', 'accepted_image': state['accepted_image'], 'archive_sha256': 'archive',
+                           'run_id': 41, 'immutable_image': 'fixture-image'}
+                publication.save(directory / 'receipts/publication.json', receipt)
+                with self.assertRaisesRegex(publication.PublicationError, 'matching verified evidence'):
+                    publication.publication_result(directory, state)
+                receipt['run_id'] = 42
+                publication.save(directory / 'receipts/publication.json', receipt)
+                self.assertEqual(publication.publication_result(directory, state), 'fixture-image')
+
+    def test_controller_failed_job_persists_failure_and_still_cleans_up(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            helper_bytes, workflow_bytes = b'fixture-helper', b'fixture-workflow'
+            helper_hash = hashlib.sha256(helper_bytes).hexdigest()
+            state = {'status': 'prepared', 'helper_sha256': helper_hash, 'archive_sha256': 'archive',
+                     'workflow_sha256': hashlib.sha256(workflow_bytes).hexdigest(),
+                     'accepted_image': {'config': publication.IMAGE}, 'runner_image': 'fixture-runner'}
+            publication.save(directory / 'state.json', state)
+            nonce = 'publication-fixture'
+            def api(endpoint, **kwargs):
+                if endpoint == 'repos/' + publication.REPOSITORY:
+                    return {'default_branch': 'main', 'permissions': {'admin': True}}
+                if endpoint.endswith('/jobs'):
+                    return {'jobs': [{'name': 'publish', 'labels': [nonce]}]}
+                if endpoint.endswith('/registration-token'):
+                    return {'token': 'fixture-secret'}
+                if endpoint.endswith('/runs/42'):
+                    return {'status': 'completed', 'conclusion': 'failure'}
+                if '/actions/workflows/' in endpoint and kwargs.get('method', 'GET') == 'GET':
+                    return {'state': 'active', 'path': '.github/workflows/' + publication.WORKFLOW}
+            def command(args, **kwargs):
+                if 'show' in args:
+                    return helper_bytes if args[-1].endswith('.py') else workflow_bytes
+                return b''
+            missing_ref = subprocess.CompletedProcess([], 1, stdout=b'', stderr=b'HTTP 404')
+            with patch.object(publication, 'sha256', side_effect=lambda path: helper_hash if str(path).endswith('.py') else 'archive'), \
+                 patch.object(publication, 'archive_identity', return_value=state['accepted_image']), \
+                 patch.object(publication, 'api', side_effect=api), patch.object(publication, 'command', side_effect=command), \
+                 patch.object(publication.subprocess, 'run', return_value=missing_ref), \
+                 patch.object(publication.uuid, 'uuid4') as uuid, \
+                 patch.object(publication, 'discover_run', return_value={'id': 42}), \
+                 patch.object(publication, 'verify_run'), patch.object(publication, 'listen', return_value=None), \
+                 patch.object(publication, 'cleanup') as cleanup:
+                uuid.return_value.hex = 'fixture'
+                with self.assertRaisesRegex(publication.PublicationError, 'workflow ended with failure'):
+                    publication.run_publication(directory, 'a' * 40)
+                cleanup.assert_called_once()
+            actual = publication.load(directory / 'state.json')
+            self.assertEqual((actual['status'], actual['workflow_conclusion']), ('failed', 'failure'))
+            self.assertEqual(actual['failure']['kind'], 'PublicationError')
+            self.assertNotIn('fixture-secret', json.dumps(actual))
+
     def test_installed_lock_and_later_whiteout_are_checked(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / 'image.tar'
