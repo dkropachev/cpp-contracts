@@ -72,6 +72,9 @@ class Clang:
         self._bind("visitChildren", C.c_uint, Cursor, Visitor, C.c_void_p)
         self._bind("getCursorKindSpelling", String, C.c_uint)
         self._bind("isExpression", C.c_uint, C.c_uint)
+        self._bind("isReference", C.c_uint, C.c_uint)
+        self._bind("getNumOverloadedDecls", C.c_uint, Cursor)
+        self._bind("getOverloadedDecl", Cursor, Cursor, C.c_uint)
         for name in ("getCursorSpelling", "getCursorDisplayName", "getCursorUSR"):
             self._bind(name, String, Cursor)
         for name in ("getCanonicalCursor", "getCursorDefinition", "getCursorSemanticParent",
@@ -106,12 +109,14 @@ class Clang:
         self._bind("Location_isInSystemHeader", C.c_int, Location)
         self._bind("getFileName", String, C.c_void_p)
         self._bind("getFile", C.c_void_p, C.c_void_p, C.c_char_p)
+        self._bind("getLocationForOffset", Location, C.c_void_p, C.c_void_p, C.c_uint)
         self._bind("getFileContents", C.c_void_p, C.c_void_p, C.c_void_p, C.POINTER(C.c_size_t))
         self._bind("tokenize", None, C.c_void_p, Range, C.POINTER(C.POINTER(Token)), C.POINTER(C.c_uint))
         self._bind("disposeTokens", None, C.c_void_p, C.POINTER(Token), C.c_uint)
         self._bind("getTokenSpelling", String, C.c_void_p, Token)
         self._bind("getTokenKind", C.c_uint, Token)
         self._bind("getTokenLocation", Location, C.c_void_p, Token)
+        self._bind("getTokenExtent", Range, C.c_void_p, Token)
         self._bind("annotateTokens", None, C.c_void_p, C.POINTER(Token), C.c_uint, C.POINTER(Cursor))
         self._bind("getInclusions", None, C.c_void_p, InclusionVisitor, C.c_void_p)
         self._bind("getNumDiagnostics", C.c_uint, C.c_void_p)
@@ -207,6 +212,40 @@ class Clang:
             return result
         finally:
             self.disposeTokens(tu, tokens, count)
+
+    def embed_candidates(self, tu, filename, size):
+        """Find raw native lexer #/embed pairs, including skipped source.
+
+        These are candidates only: native raw-token StartOfLine evidence
+        distinguishes directive introducers from macro stringification.
+        """
+        file = self.getFile(tu.handle, os.fsencode(filename))
+        if not file:
+            raise RuntimeError("native lexer cannot resolve the original parsed file")
+        extent = self.getRange(self.getLocationForOffset(tu.handle, file, 0),
+                               self.getLocationForOffset(tu.handle, file, size))
+        tokens, count = C.POINTER(Token)(), C.c_uint()
+        self.tokenize(tu.handle, extent, C.byref(tokens), C.byref(count))
+        candidates, previous = [], None
+        try:
+            for index in range(count.value):
+                token = tokens[index]
+                kind = self.getTokenKind(token)
+                if kind == 4:  # CXToken_Comment does not separate a directive name.
+                    continue
+                if previous is not None and kind == 2:
+                    if self.string(self.getTokenSpelling(tu.handle, token)) == "embed":
+                        candidates.append(previous)
+                previous = None
+                if kind == 0:
+                    spelling = self.string(self.getTokenSpelling(tu.handle, token))
+                    if spelling in {"#", "%:", "??="}:
+                        previous = self.location(self.getTokenLocation(tu.handle, token))
+                        previous["token_spelling"] = spelling
+                        previous["token_end"] = self.location(self.getRangeEnd(self.getTokenExtent(tu.handle, token)))
+            return candidates
+        finally:
+            self.disposeTokens(tu.handle, tokens, count)
 
     def file_contents(self, tu, filename):
         file = self.getFile(tu, os.fsencode(filename))

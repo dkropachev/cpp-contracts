@@ -24,7 +24,7 @@ def _hash(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def _run(arguments, *, directory, timeout, limit):
+def _run(arguments, *, directory, timeout, limit, stderr_limit=65536):
     """Bound both output streams and kill the entire owned process group."""
     process = subprocess.Popen(arguments, cwd=directory, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                start_new_session=True)
@@ -44,7 +44,7 @@ def _run(arguments, *, directory, timeout, limit):
                         selector.unregister(key.fileobj)
                         continue
                     streams[key.fileobj].extend(chunk)
-                    bound = limit if key.fileobj is process.stdout else 65536
+                    bound = limit if key.fileobj is process.stdout else stderr_limit
                     if len(streams[key.fileobj]) > bound:
                         raise NativeReplayError("native AST capture exceeded its output bound")
             try:
@@ -141,25 +141,57 @@ def _dependency_paths(content):
 
 
 @contextmanager
-def frozen_overlay(clang, tu, source, filename, arguments, expected, buffers, preprocessing, limit):
-    """Freeze only already parsed files and verify replayed buffers/branches."""
-    if (tuple(arguments) != getattr(tu, "source_arguments", None)
-            or source.absolute(filename) != source.absolute(getattr(tu, "source_path", ""))):
-        raise NativeReplayError("native replay differs from the original live TU invocation")
+def _buffer_overlay(tu, source, buffers, limit, *, availability=None, fallthrough=False):
+    """Create owned VFS files; only discovery may observe unfrozen existence.
+
+    This low-level helper does not authorize semantic evidence. frozen_overlay
+    supplies the required original-CAPI equality check and disables fallback.
+    """
     with tempfile.TemporaryDirectory(prefix="cpp-contracts-native-ast-") as temporary:
         root = Path(temporary)
         mappings = {}
+        verified_aliases = {}
         for filename_ in tu.includes():
             physical = str(source.absolute(filename_))
+            verified_aliases[filename_] = physical
             # GCC's standard include search can retain /lib symlink plus ..
             # components. Freeze every spelling already observed by this TU,
             # as well as its lexical and physical forms; never add a new file.
-            for virtual in {filename_, os.path.abspath(filename_), physical}:
+            for virtual in {filename_, os.path.abspath(source.working_directory / filename_), physical}:
                 previous = mappings.setdefault(virtual, physical)
                 if previous != physical:
                     raise NativeReplayError("native AST capture has ambiguous virtual-file aliases")
+        availability = availability or {}
+        frozen = dict(buffers)
+        # Native driver and CINDEX can spell the same GCC include directory
+        # through different installed symlinks. Extend only directory aliases
+        # already observed by the original TU, verifying physical equivalence;
+        # no source expression or guessed include-search rule supplies paths.
+        observed_directories = {parent for name in tu.includes() for parent in Path(name).parents}
+        directory_aliases = [(directory, source.absolute(directory)) for directory in observed_directories]
+        for virtual, data in availability.items():
+            physical = str(source.absolute(virtual))
+            verified_aliases[virtual] = physical
+            if physical in frozen and frozen[physical] != data:
+                raise NativeReplayError("native availability evidence conflicts with parsed bytes")
+            frozen[physical] = data
+            for alias in {virtual, os.path.abspath(source.working_directory / virtual), physical}:
+                previous = mappings.setdefault(alias, physical)
+                if previous != physical:
+                    raise NativeReplayError("native availability evidence has conflicting file aliases")
+            for alias, target in directory_aliases:
+                if Path(physical).is_relative_to(target):
+                    spelling = str(alias / Path(physical).relative_to(target))
+                    if str(source.absolute(spelling)) != physical:
+                        raise NativeReplayError("native driver-only dependency directory alias changed")
+                    verified_aliases[spelling] = physical
+                    previous = mappings.setdefault(spelling, physical)
+                    if previous != physical:
+                        raise NativeReplayError("native driver-only dependency aliases are ambiguous")
+        if sum(map(len, frozen.values())) > limit:
+            raise NativeReplayError("native parsed and availability files exceed the frozen-buffer bound")
         backing_files = {}
-        for index, (virtual, data) in enumerate(sorted(buffers.items())):
+        for index, (virtual, data) in enumerate(sorted(frozen.items())):
             backing = root / ("buffer-" + str(index))
             backing.write_bytes(data)
             backing.chmod(0o400)
@@ -168,7 +200,19 @@ def frozen_overlay(clang, tu, source, filename, arguments, expected, buffers, pr
                    for virtual, physical in sorted(mappings.items())]
         overlay = root / "overlay.json"
         overlay.write_text(json.dumps({"version": 0, "case-sensitive": True, "use-external-names": False,
-                                       "fallthrough": False, "roots": entries}))
+                                       "fallthrough": fallthrough, "roots": entries}))
+        yield root, overlay, mappings
+        if any(str(source.absolute(virtual)) != physical for virtual, physical in verified_aliases.items()):
+            raise NativeReplayError("native replay observed file aliases changed during capture")
+
+
+@contextmanager
+def frozen_overlay(clang, tu, source, filename, arguments, expected, buffers, preprocessing, limit, *, availability=None):
+    """Freeze parsed and driver-only files and verify original buffers/branches."""
+    if (tuple(arguments) != getattr(tu, "source_arguments", None)
+            or source.absolute(filename) != source.absolute(getattr(tu, "source_path", ""))):
+        raise NativeReplayError("native replay differs from the original live TU invocation")
+    with _buffer_overlay(tu, source, buffers, limit, availability=availability) as (root, overlay, mappings):
         replay_arguments = [*arguments, "-ivfsoverlay", str(overlay)]
         with clang.parse(filename, replay_arguments) as replay:
             diagnostics = [item["message"] for item in replay.diagnostics() if item["severity"] >= 3]
