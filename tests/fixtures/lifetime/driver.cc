@@ -3,8 +3,9 @@
 #include <string>
 namespace lifetime_fixture {
 unsigned normal(unsigned); unsigned transfer(unsigned); unsigned nested(unsigned); unsigned exceptional(unsigned);
-unsigned allocation_catch(unsigned); unsigned double_cleanup(); unsigned missing_cleanup(); unsigned broken_ownership();
+unsigned exception_payload(unsigned); unsigned allocation_catch(unsigned); unsigned double_cleanup(); unsigned missing_cleanup(); unsigned broken_ownership();
 unsigned use_after_lifetime(); unsigned constructor_failure();
+unsigned initializer_failure(); unsigned destructor_exception(); unsigned double_exception();
 }
 int main(int argc, char** argv) {
     using namespace lifetime_fixture;
@@ -16,12 +17,16 @@ int main(int argc, char** argv) {
         else if (name == "transfer") result = transfer(value);
         else if (name == "nested") result = nested(value);
         else if (name == "exceptional") result = exceptional(value);
+        else if (name == "exception_payload") result = exception_payload(value);
         else if (name == "allocation_catch") result = allocation_catch(value);
         else if (name == "double_cleanup") result = double_cleanup();
         else if (name == "missing_cleanup") result = missing_cleanup();
         else if (name == "broken_ownership") result = broken_ownership();
         else if (name == "use_after_lifetime") result = use_after_lifetime();
         else if (name == "constructor_failure") result = constructor_failure();
+        else if (name == "initializer_failure") result = initializer_failure();
+        else if (name == "destructor_exception") result = destructor_exception();
+        else if (name == "double_exception") result = double_exception();
         else return 2;
         std::cout << "normal " << result << '\n';
     } catch (unsigned payload) { std::cout << "exception " << payload << '\n'; }

@@ -9,6 +9,12 @@ class LifetimeMachine(Machine):
         super().__init__(*arguments, **options)
         self.record_cleanups = {}
 
+    def load(self, pointer, node):
+        obj = self.object(pointer, node, node["type"])
+        if self.dialect == "c++26" and obj["storage"] == "record-field" and not obj["initialized"]:
+            raise Completion("erroneous", node=node, reason="read of erroneous uninitialized automatic record field")
+        return super().load(pointer, node)
+
     def record_pointer(self, node):
         pointer = self.env.get(node["variable"])
         if pointer is None:
@@ -72,9 +78,6 @@ class LifetimeMachine(Machine):
                     self.release(pointer, node)
                 else:
                     self.expression(cleanup)
-                    for field in self.heap[pointer.object]["fields"].values():
-                        self.release(field, node)
-                    self.release(pointer, node)
             except Completion as abrupt:
                 if active is not None and active.kind == "exception" and abrupt.kind == "exception":
                     return Completion("terminate", node=abrupt.node, reason="destructor threw during exception unwinding")
@@ -82,6 +85,10 @@ class LifetimeMachine(Machine):
                 if abrupt.kind not in {"exception", "return", "break", "continue"}:
                     return abrupt
             finally:
+                if cleanup is not None and (active is None or active.kind in {"return", "break", "continue", "exception"}):
+                    for field in self.heap[pointer.object]["fields"].values():
+                        self.release(field, node)
+                    self.release(pointer, node)
                 self.env.pop(variable, None)
         return active
 

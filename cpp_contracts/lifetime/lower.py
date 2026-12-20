@@ -191,7 +191,9 @@ class LifetimeLowerer(Lowerer):
             self.fail(cursor, "member/template requires a specialization rule")
         if self.entry["qualifiers"]["static"]:
             self.fail(cursor, "static member function needs a separate boundary rule")
-        if self.entry["qualifiers"]["exception_specification"] not in {0, 1, 4, 9}:
+        specification = self.entry["qualifiers"]["exception_specification"]
+        literal_may_throw = specification == 5 and c.string(c.getTypeSpelling(c.getCursorType(cursor))).endswith(" noexcept(false)")
+        if specification not in {0, 1, 4, 9} and not literal_may_throw:
             self.fail(cursor, "computed/dynamic exception specification requires an extension")
         record_type = self.record(c.getCursorType(c.getCursorSemanticParent(cursor)), cursor)
         self.self_variable = {"id": self.entry["id"] + "/self", "name": "self",
@@ -232,6 +234,8 @@ class LifetimeLowerer(Lowerer):
                 if field["name"] in assignments:
                     prefix.append(assignments[field["name"]])
                 else:
+                    if field["type"].get("cpp") in {"unsigned char", "char"} and not field["type"].get("signed"):
+                        self.fail(cursor, "uninitialized-friendly record byte requires an extension")
                     field_node = self.node(cursor, "field", type_=field["type"], receiver=self.self_value(cursor), name=field["name"], requires=["record-alive-or-under-construction-or-destruction"])
                     prefix.append(self.node(cursor, "initialize-field", field=field_node, value=None))
             body["statements"] = prefix + body["statements"]

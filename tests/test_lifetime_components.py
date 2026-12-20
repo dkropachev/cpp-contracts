@@ -1,0 +1,145 @@
+"""Real generic-lifetime proofs. Full source/MIR verification remains unproved."""
+import json
+import itertools
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from cpp_contracts.contracts import scaffold
+from cpp_contracts.contracts.sidecars import stub
+from cpp_contracts.inventory import inventory
+from cpp_contracts.lifetime.components import generate_component, generate_counterevidence
+from cpp_contracts.lifetime.verification import LifetimeStrategy
+from cpp_contracts.verification import assess_source_contracts, ProofTools
+from cpp_contracts.verification.check import source_inputs
+from cpp_contracts.verification.generate import Unsupported
+
+ENVIRONMENT=Path(os.environ.get('CPP_CONTRACTS_ENVIRONMENT',Path(__file__).parents[1]/'environment'))
+ANTT=Path(os.environ.get('ANTT','/usr/local/bin/antt'))
+CORE=Path(os.environ.get('ANTT_CORE','/usr/local/bin/antt-core'))
+RATTLE=Path(os.environ.get('RATTLE_SOURCE','/opt/rattle/rattle'))
+POSITIVE=('normal','transfer','nested','exceptional','allocation_catch','exception_payload','initializer_failure','destructor_exception','escaping_payload')
+POST={'normal':'result == 1','transfer':'result == old(value)','nested':'result == 2','exceptional':'result == 1','allocation_catch':'result <= 1','exception_payload':'result == old(value)','initializer_failure':'result == 5','destructor_exception':'result == 1'}
+
+
+
+def expected_cases(name):
+    counts={'normal':1,'transfer':1,'nested':2,'exceptional':2,'exception_payload':2,'allocation_catch':2,'initializer_failure':2,'destructor_exception':1,'escaping_payload':1}
+    cases=[]
+    for choices in itertools.product((0,1),repeat=counts[name]):
+        case={'choices':list(choices)}
+        if name=='escaping_payload':
+            if choices[0]:case.update(kind='terminate')
+            else:case.update(kind='exception',value={'entry':'value'},exception_type={'kind':'integer','bits':32,'signed':False,'cpp':'unsigned int'})
+        elif name=='destructor_exception':
+            case.update(kind='terminate' if choices[0] else 'normal')
+            if not choices[0]:case['value']=1
+        elif choices[0]:
+            if name=='allocation_catch':case.update(kind='normal',value=0)
+            else:case.update(kind='exception',exception_type={'kind':'external-exception','cpp':'std::bad_alloc'})
+        elif name=='nested' and choices[1]:
+            case.update(kind='exception',exception_type={'kind':'external-exception','cpp':'std::bad_alloc'})
+        elif len(choices)==2 and name!='nested' and choices[1]:case.update(kind='terminate')
+        else:
+            values={'normal':1,'transfer':{'entry':'value'},'nested':2,'exceptional':1,'exception_payload':{'entry':'value'},'allocation_catch':1,'initializer_failure':5}
+            case.update(kind='normal',value=values[name])
+        cases.append(case)
+    return cases
+
+
+def prepare_source(root):
+    shutil.copytree(Path(__file__).parent/'fixtures/lifetime',root)
+    database=root/'compile_commands.json'
+    database.write_text(json.dumps([{'directory':str(root),'file':'src/cases.cc','arguments':['clang++','-c','src/cases.cc']}]))
+    inputs=(root,database,ENVIRONMENT/'profiles.json',ENVIRONMENT/'toolchain.lock.json')
+    options={'selected_profiles':['c++23-dev'],'include_prefixes':['src']}
+    original=inventory(*inputs,**options);scaffold(original)
+    path=root/'src/cases.cc.contracts.hpp';text=path.read_text()
+    for function in original['profiles'][0]['functions']:
+        name=function['qualified_name'].split('::')[-1];declaration=stub(function)[0]
+        text=text.replace('//@ status pending\n'+declaration,'//@ status ready\n//@ requires true\n//@ ensures '+POST.get(name,'true')+'\n//@ throws '+('unsigned int : exception == value' if name=='escaping_payload' else 'true')+'\n//@ modifies nothing\n'+declaration)
+    lines=text.splitlines()
+    for i,line in enumerate(lines):
+        if line.startswith('//@ type '):
+            cpp=json.loads(line[len('//@ type '):])['cpp']
+            if cpp=='lifetime_fixture::Owner':lines[i]+='\n//@ invariant self.state <= 1\n//@ ghost owns(self.resource)'
+            elif cpp=='lifetime_fixture::BrokenMove':lines[i]+='\n//@ ghost owns(self.resource)'
+    path.write_text('\n'.join(lines)+'\n')
+    for args in (['git','init','-q',str(root)],['git','-C',str(root),'add','.'],['git','-C',str(root),'-c','user.name=Lifetime proof fixture','-c','user.email=lifetime@example.invalid','-c','commit.gpgsign=false','commit','-qm','Record actual C++ lifetime source and typed contracts']):
+        subprocess.run(args,check=True,capture_output=True)
+    return inputs,options
+
+
+@unittest.skipUnless(ANTT.is_file() and CORE.is_file(),'actual AnTT and both kernels are required')
+class LifetimeComponentTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        retained=os.environ.get('CPP_CONTRACTS_TEST_ARTIFACTS')
+        if retained:
+            cls.artifacts=Path(retained).resolve();cls.artifacts.mkdir(parents=True,exist_ok=False)
+        else:
+            cls.temporary=tempfile.TemporaryDirectory();cls.addClassCleanup(cls.temporary.cleanup);cls.artifacts=Path(cls.temporary.name)
+        cls.inputs,cls.options=prepare_source(cls.artifacts/'source')
+        cls.tools=ProofTools(RATTLE,ANTT,CORE,Path('/usr/local/bin/bazel'),timeout=120)
+        cls.ir,cls.contracts,cls.joined=source_inputs(*cls.inputs,extension=LifetimeStrategy.extension,**cls.options)
+        cls.functions={f['qualified_name'].split('::')[-1]:f for f in cls.ir['profiles'][0]['functions']}
+
+    def test_shared_actual_assessment_keeps_mir_and_global_unproved(self):
+        expectations={self.functions[name]['id']:expected_cases(name) for name in POSITIVE}
+        report=assess_source_contracts(*self.inputs,self.artifacts/'assessment',self.tools,strategy=LifetimeStrategy(expected_outcomes=expectations),**self.options)
+        self.assertEqual(report['status'],'unproved')
+        self.assertIn('cxx-scalar-exception-unwinding-v1',report['external_assumptions'])
+        targets={f['qualified_name'].split('::')[-1]:f for f in report['profiles'][0]['functions']}
+        for name in POSITIVE:
+            item=targets[name]
+            with self.subTest(name=name):
+                self.assertEqual(item['outcome'],'unproved')
+                checks=item['checks']
+                for check in ('source_contract','source_contract_kernel','kernel:obligations.safety','kernel:obligations.ownership_cleanup','kernel:obligations.expected_outcomes'):
+                    self.assertEqual(checks[check]['status'],'checked',checks)
+                self.assertEqual(checks['ir_to_rattle_mir']['status'],'unproved')
+        for name in ('double_cleanup','missing_cleanup','broken_ownership','use_after_lifetime','constructor_failure','parameter_uaf'):
+            self.assertEqual(targets[name]['outcome'],'unproved')
+            self.assertEqual(targets[name]['checks']['source_contract']['status'],'unproved')
+
+    def test_exact_normal_outcome_excludes_always_terminate_vacuity(self):
+        function=self.functions['normal'];contract=self.joined['c++23-dev',function['id']]
+        def outcomes(model,params,state):
+            tag=model.type_tag({'kind':'external-exception','cpp':'std::bad_alloc'})
+            return {'exact_outcome':f'(cond (eqb p1 0) (eqb ({state} 0) 1 && eqb ({state} 1) 1) (eqb ({state} 0) 2 && eqb ({state} 3) {tag}))'}
+        project=self.artifacts/'exact-outcome'
+        files,theorems=generate_component(self.ir,'c++23-dev',function['id'],contract,self.contracts,project,self.tools.antt_root,extra_claims=outcomes)
+        self.check_project(project,theorems)
+
+    def test_double_exception_has_checked_terminating_outcome(self):
+        function=self.functions['double_exception'];contract=self.joined['c++23-dev',function['id']]
+        def outcome(model,params,state):return {'double_unwind_terminates':f'eqb ({state} 0) 3'}
+        project=self.artifacts/'double-unwind'
+        files,theorems=generate_component(self.ir,'c++23-dev',function['id'],contract,self.contracts,project,self.tools.antt_root,extra_claims=outcome)
+        self.check_project(project,theorems)
+
+    def check_project(self,project,theorems,*,negative=False):
+        cache=project/'proof-cache';cwd=project if negative else project/'antt'
+        process=subprocess.run([ANTT,'check','src'],cwd=cwd,env={**os.environ,'ANTT_CACHE_DIR':str(cache)},text=True,capture_output=True,timeout=120)
+        (project/'antt-component.log').write_text(process.stdout+process.stderr)
+        self.assertEqual(process.returncode,0,process.stderr)
+        for index,theorem in enumerate(theorems):
+            checked=subprocess.run([CORE,'--kernel','both','--allow-native-ext','nat','--show',theorem,str(cache)],cwd=project,text=True,capture_output=True,timeout=120)
+            (project/('antt-core-component-'+str(index)+'.log')).write_text(checked.stdout+checked.stderr)
+            self.assertEqual(checked.returncode,0,checked.stderr)
+            self.assertIn('axioms: none',checked.stdout)
+            self.assertIn('"'+theorem+'"',checked.stdout)
+
+    def test_checked_concrete_negative_witnesses(self):
+        for name,status,leak in [('double_cleanup',4,False),('missing_cleanup',1,True),('broken_ownership',5,False),('use_after_lifetime',4,False),('constructor_failure',1,True),('parameter_uaf',4,False)]:
+            with self.subTest(name=name):
+                function=self.functions[name];contract=self.joined['c++23-dev',function['id']];project=self.artifacts/('witness-'+name)
+                generate_component(self.ir,'c++23-dev',function['id'],contract,self.contracts,project,self.tools.antt_root)
+                negative=generate_counterevidence(project,contract,status,source_arguments=tuple(0 for _ in function["parameters"]),require_leak=leak)
+                self.check_project(negative,('counterevidence.checked_lifetime_counterexample',),negative=True)
+
+    def test_full_strategy_requires_independent_rattle_relation(self):
+        with self.assertRaises(Unsupported):LifetimeStrategy.generate()
