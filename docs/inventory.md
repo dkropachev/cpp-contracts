@@ -124,17 +124,23 @@ different types for the same defaulted source declaration reject the profile.
 spellings to downstream AST consumers; native types retain their evaluated state.
 
 Identities combine canonical Clang USRs with canonical types and associated
-constraint records. Records retain AST-bound `requires` tokens, concept
-identities/type-constraint arguments and expanded AST declarations for clauses
-whose keywords are concealed by macros. Clang's USRs alone collide for some
+constraint records. Records retain native expression kinds, canonical types,
+bound declaration roles, operators and literal tokens, plus concept identities
+and type-constraint arguments. When CINDEX flattens a requires-expression and
+omits dependent member names, its expanded semantic declaration supplies the
+requirement body; only that compiler-rendered text is tokenized. Bound names
+come from the AST and member selectors retain their member names. The same key
+representation applies to directly spelled and macro-generated declarations.
+Clang's USRs alone collide for some
 dependent member-pointer overloads and omit associated constraints. Anonymous contexts
 also need a root-relative source anchor because distinct lambdas can have the
 same USR. Internal-linkage functions include their relative source path. Named
 overloads survive body edits and checkout relocation; moving an anonymous
 function's source anchor can change its identity. Implicit template-call
-specializations resolve to their source template when both share the template's
-physical source location. Explicit specializations have distinct declarations
-and retain their own identity.
+specializations resolve to their source template using native declaration
+provenance and matching expansion/spelling locations. Explicit specialization
+declarations retain their own identity even when one macro expansion emits the
+primary template and specialization together.
 
 Anonymous-type location decorations resolve include-path aliases such as
 `src/core/../net/header.hh` to the same physical root-relative file. This
@@ -142,6 +148,19 @@ normalization applies only to Clang's location decorations outside quoted
 semantic literals. Physical declaration anchors and strict qualified-name
 validation remain in force; `type_observations` retain each TU's original
 qualified and display name spellings.
+
+Macro-obscured anonymous contexts additionally retain spelling anchors. If
+distinct canonical declarations in one live TU still share an identity, the
+profile is explicitly unsupported rather than merging them. For example,
+repeating the same inner lambda macro within one outer expansion can make
+Clang's USR, expansion and spelling anchors indistinguishable. No ordinal
+identity is invented for that case.
+
+The corrected constraint representation changes IDs for affected constrained
+functions from earlier development revisions. Those inventories, sidecar
+bindings and cached evidence must be regenerated. Already-correct direct
+unconstrained function/lambda IDs retain their anchors and key representation;
+historical results are never relabelled with a newly computed identity.
 
 Ordinary libclang traversal omits compiler-generated implicit functions.
 Lambda call operators are recovered from the actual closure declaration; this

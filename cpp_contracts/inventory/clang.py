@@ -64,6 +64,7 @@ class Clang:
         self._bind("getTranslationUnitCursor", Cursor, C.c_void_p)
         self._bind("visitChildren", C.c_uint, Cursor, Visitor, C.c_void_p)
         self._bind("getCursorKindSpelling", String, C.c_uint)
+        self._bind("isExpression", C.c_uint, C.c_uint)
         for name in ("getCursorSpelling", "getCursorDisplayName", "getCursorUSR"):
             self._bind(name, String, Cursor)
         for name in ("getCanonicalCursor", "getCursorDefinition", "getCursorSemanticParent",
@@ -102,6 +103,7 @@ class Clang:
         self._bind("tokenize", None, C.c_void_p, Range, C.POINTER(C.POINTER(Token)), C.POINTER(C.c_uint))
         self._bind("disposeTokens", None, C.c_void_p, C.POINTER(Token), C.c_uint)
         self._bind("getTokenSpelling", String, C.c_void_p, Token)
+        self._bind("getTokenKind", C.c_uint, Token)
         self._bind("getTokenLocation", Location, C.c_void_p, Token)
         self._bind("annotateTokens", None, C.c_void_p, C.POINTER(Token), C.c_uint, C.POINTER(Cursor))
         self._bind("getInclusions", None, C.c_void_p, InclusionVisitor, C.c_void_p)
@@ -179,6 +181,7 @@ class Clang:
             result = []
             for index in range(count.value):
                 item = {"spelling": self.string(self.getTokenSpelling(tu, tokens[index])),
+                        "kind": self.getTokenKind(tokens[index]),
                         "location": self.location(self.getTokenLocation(tu, tokens[index]))}
                 if annotations is not None:
                     item["cursor"] = annotations[index]
@@ -210,7 +213,10 @@ class TranslationUnit:
     def __init__(self, clang, path, arguments):
         self.clang, self.index, self.handle = clang, None, C.c_void_p()
         encoded_path = os.fsencode(path)
-        args = (C.c_char_p * len(arguments))(*(os.fsencode(arg) for arg in arguments))
+        encoded_arguments = [os.fsencode(arg) for arg in arguments]
+        if b"\0" in encoded_path or any(b"\0" in arg for arg in encoded_arguments):
+            raise ValueError("libclang paths and arguments must not contain NUL bytes")
+        args = (C.c_char_p * len(arguments))(*encoded_arguments)
         try:
             self.index = clang.createIndex(0, 0)
             if not self.index:
