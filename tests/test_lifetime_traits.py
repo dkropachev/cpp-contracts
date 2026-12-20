@@ -1,6 +1,7 @@
 """Actual selected standard-library bodies exercise generic record rules."""
 import copy
 import json
+import itertools
 import os
 from pathlib import Path
 import tempfile
@@ -27,14 +28,24 @@ class SelectedTrivialTests(unittest.TestCase):
     check_project = LifetimeComponentTests.check_project
 
     def test_actual_selected_handle_body_uses_generic_record_language_rules(self):
+        self.check_selected_case()
+
+    def test_multiple_selected_specializations_have_exact_mangled_native_parent(self):
+        self.check_selected_case(source_text='#include <coroutine>\nunsigned standard_handle(unsigned input) {\n    auto typed = std::coroutine_handle<unsigned>::from_address(nullptr);\n    std::coroutine_handle<> erased = typed;\n    if (typed) return 0u;\n    if (erased) return 0u;\n    return input == input ? 1u : 0u;\n}\n',expected_choices=2)
+
+    def check_selected_case(self, source_text=None, expected_choices=1):
         retained = os.environ.get('CPP_CONTRACTS_TRAIT_ARTIFACTS')
         if retained:
             artifacts = Path(retained);artifacts.mkdir(parents=True,exist_ok=False)
         else:
             temporary = tempfile.TemporaryDirectory();self.addCleanup(temporary.cleanup)
             artifacts = Path(temporary.name)
+        fixture=Path(__file__).parent/'fixtures/lifetime-trivial'
+        if source_text is not None:
+            fixture=artifacts/'fixture';(fixture/'src').mkdir(parents=True)
+            (fixture/'src/cases.cc').write_text(source_text)
         inputs,options=prepare_source(artifacts/'source',
-            fixtures=Path(__file__).parent/'fixtures/lifetime-trivial',
+            fixtures=fixture,
             postconditions={'standard_handle':'result == 1'})
         root=inputs[0];clang=IRClang();source=SourceContext(root,('src',))
         wanted=set();seen=set()
@@ -69,11 +80,11 @@ class SelectedTrivialTests(unittest.TestCase):
         self.assertEqual(model.inputs,emitter.inputs)
         self.assertEqual(model.next_address,emitter.address)
         choices=[item for item in model.inputs if item['kind']=='optional-nrvo-elision']
-        self.assertEqual(len(choices),1,model.inputs)
+        self.assertEqual(len(choices),expected_choices,model.inputs)
         project=artifacts/'component';tools=ProofTools(RATTLE,ANTT,CORE,Path('/usr/local/bin/bazel'),timeout=120)
         _,theorems=generate_component(ir,'c++23-dev',function['id'],joined['c++23-dev',function['id']],
             contracts,project,tools.antt_root,
-            outcome_cases=[{'choices':[n],'kind':'normal','value':1} for n in (0,1)])
+            outcome_cases=[{'choices':list(vector),'kind':'normal','value':1} for vector in itertools.product((0,1),repeat=expected_choices)])
         self.check_project(project,theorems)
         for policy in ('copy','elide'):
             self.assertEqual(execute(ir,'c++23-dev',function['id'],[19],nrvo=policy)['outcome'],
