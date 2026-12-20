@@ -104,6 +104,12 @@ int scope_escape() {
 }
 
 int automatic_uninitialized() { int x; return x; }
+int discarded_comma() { int x; return (x, 7); }
+int discarded_statement() { int x; x; (x); (void)x; return 9; }
+int discarded_conditional(bool choose) { int x; int y; (choose ? x : y); return 11; }
+int discarded_nested() { int x; return ((x, x), 13); }
+int discarded_effects() { int x = 0; (x = 3, x = 4); return x; }
+int discarded_deref() { int* p = new int; *p; delete p; return 17; }
 int empty_return() {}
 
 #define SPECIMEN_ADD_ONE(x) ((x) + 1)

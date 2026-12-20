@@ -24,6 +24,7 @@ NODE_FIELDS = {
     "variable": {"variable"},
     "deref": {"pointer", "requires"},
     "address": {"place"},
+    "discard": {"place", "expression"},
     "convert": {"value", "rule"},
     "binary": {"operator", "left", "right", "domain", "requires", "evaluation"},
     "unary": {"operator", "operand", "domain", "requires"},
@@ -61,6 +62,7 @@ CHILD_FIELDS = {
     "try": {"body": "statement", "handlers": "handlers"}, "catch": {"body": "statement"},
     "throw": {"value": "expression"}, "load": {"place": "place"}, "deref": {"pointer": "expression"},
     "address": {"place": "place"}, "convert": {"value": "expression"},
+    "discard": {"place": "place?", "expression": "expression?"},
     "binary": {"left": "expression", "right": "expression"}, "unary": {"operand": "expression"},
     "assign": {"place": "place", "value": "expression"},
     "conditional": {"condition": "expression", "then": "expression", "else": "expression"},
@@ -119,6 +121,9 @@ def validate_node_descriptors(value, *, type_validator=_type):
             type_validator(value[field])
     if op == "call" and (not isinstance(value["target"], str) or not value["target"]):
         raise IRError("invalid call target")
+    if op == "discard" and ((value["place"] is None) == (value["expression"] is None)
+                            or value["type"] != {"kind": "void"}):
+        raise IRError("discard requires exactly one place or expression and a void result")
     if "domain" in value:
         domain = value["domain"]
         if not isinstance(domain, dict) or set(domain) != {"arithmetic", "type", "overflow"}:
@@ -226,8 +231,40 @@ def validate(report, *, semantics=SEMANTICS, schema_version=SCHEMA_VERSION, node
                 or not isinstance(profile.get("id"), str) or not isinstance(profile.get("status"), str)
                 or profile["status"] not in {"extracted", "unexamined", "unsupported", "tool-error"}):
             raise IRError("invalid IR profile")
+        supporting = profile.get("supporting_definitions", [])
+        if not isinstance(supporting, list):
+            raise IRError("invalid supporting definition list")
+        selected = report.get("selected_definitions", [])
+        if (not isinstance(selected, list) or any(not isinstance(item, str) for item in selected)
+                or len(set(selected)) != len(selected)
+                or (profile["status"] == "extracted" and {item.get("id") for item in supporting
+                    if isinstance(item, dict)} != set(selected))):
+            raise IRError("supporting definitions differ from the explicit selection")
+        for function in supporting:
+            record = function.get("selected_definition") if isinstance(function, dict) else None
+            if (not isinstance(record, dict) or record.get("id") != function.get("id")
+                    or type(record.get("is_definition")) is not bool or not record.get("selected_usr")
+                    or not record.get("annotation_exclusion") or record.get("usr") != function.get("usr")):
+                raise IRError("supporting definition has no native selection evidence")
+            fields = {"id", "usr", "kind", "selected_usr", "canonical_selected_usr", "specialized_template_usr",
+                      "signature", "canonical_signature", "location", "spelling_location", "extent",
+                      "annotation_exclusion", "is_definition", "defaulted", "deleted", "definition_buffer"}
+            if (set(record) != fields or any(not isinstance(record[key], str) or not record[key] for key in (
+                    "id", "usr", "kind", "selected_usr", "canonical_selected_usr", "signature",
+                    "canonical_signature", "annotation_exclusion"))
+                    or not isinstance(record["specialized_template_usr"], str)
+                    or type(record["defaulted"]) is not bool or type(record["deleted"]) is not bool
+                    or (not record["is_definition"] and not (record["defaulted"] and not record["deleted"]))):
+                raise IRError("invalid supporting native definition facts")
+            _source(record["extent"])
+            _source({"begin": record["location"], "end": record["spelling_location"]})
+            buffer = record["definition_buffer"]
+            if (not isinstance(buffer, dict) or set(buffer) != {"path", "sha256"}
+                    or buffer["path"] != record["location"]["file"] or not isinstance(buffer["sha256"], str)
+                    or len(buffer["sha256"]) != 64 or any(c not in "0123456789abcdef" for c in buffer["sha256"])):
+                raise IRError("invalid supporting parsed definition buffer")
         identities = set()
-        for function in profile["functions"]:
+        for function in [*profile["functions"], *supporting]:
             if not isinstance(function, dict) or not isinstance(function.get("id"), str) or not function["id"]:
                 raise IRError("invalid function identity")
             if (not isinstance(function.get("closure_status"), str)
@@ -242,6 +279,8 @@ def validate(report, *, semantics=SEMANTICS, schema_version=SCHEMA_VERSION, node
                 raise IRError("invalid function extraction state")
             if function["extraction_status"] != "extracted" and function["body"] is not None:
                 raise IRError("partial unsupported bodies must not escape extraction")
+            if function["closure_status"] == "extracted" and function["extraction_status"] != "extracted":
+                raise IRError("extracted dependency closure requires an extracted function body")
             if function["extraction_status"] == "extracted":
                 if not isinstance(function.get("parameters"), list):
                     raise IRError("invalid function parameters")

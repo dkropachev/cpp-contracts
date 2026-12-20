@@ -1,6 +1,8 @@
 """Integration checks against the pinned real Clang AST, not mock cursors."""
 
 import copy
+from contextlib import contextmanager
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,12 +14,19 @@ import unittest
 from unittest.mock import patch
 
 from cpp_contracts.inventory import (InventoryError, SourceContext, canonical_identity,
-                                     compilation_arguments, function_cursors, inventory, source_function_type)
+                                     compilation_arguments, driver_identity, function_cursors, inventory, source_function_type)
 from cpp_contracts.inventory.clang import Clang
 
 
 FIXTURES = Path(__file__).parent / "fixtures" / "inventory"
 ENVIRONMENT = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", Path(__file__).parents[1] / "environment"))
+
+
+@contextmanager
+def parsed_with_mutation(parse, clang, path, arguments, mutation):
+    with parse(clang, path, arguments) as unit:
+        mutation()
+        yield unit
 
 
 class InventoryTests(unittest.TestCase):
@@ -44,6 +53,19 @@ class InventoryTests(unittest.TestCase):
 
     def by_name(self, profile):
         return {entry["qualified_name"]: entry for entry in profile["functions"]}
+
+    def copy_driver(self):
+        original = driver_identity()
+        resource = Path(subprocess.run([original["path"], "-print-resource-dir"],
+                                       capture_output=True, text=True, check=True).stdout.strip()).resolve()
+        directory = self.root / "driver"
+        (directory / "bin").mkdir(parents=True)
+        # Preserve the native driver's runtime/resource layout in this temporary
+        # prefix without changing the pinned installed executable or libraries.
+        (directory / "lib64").symlink_to(resource.parents[1], target_is_directory=True)
+        executable = directory / "bin/clang-test"
+        shutil.copy2(original["path"], executable)
+        return executable
 
     def test_all_profiles_and_core_constructs(self):
         report = self.run_inventory()
@@ -165,6 +187,55 @@ class InventoryTests(unittest.TestCase):
         self.assertNotEqual(old["dependency_fingerprint"], new["dependency_fingerprint"])
         self.assertTrue(any(ref["usr"].endswith("@F@overloaded#I#") and not ref["external"] for ref in new["references"]))
 
+    def test_actual_driver_selection_and_same_version_mutation_invalidate_receipts(self):
+        executable = self.copy_driver()
+        environment = {"CLANGXX": executable.name,
+                       "PATH": str(executable.parent) + os.pathsep + os.environ.get("PATH", "")}
+        with patch.dict(os.environ, environment):
+            selected = driver_identity()
+            self.assertEqual(selected["path"], str(executable.resolve()))
+            run = subprocess.run
+            with patch("cpp_contracts.inventory.extract.subprocess.run", wraps=run) as calls:
+                before = self.run_inventory(selected_profiles=["c++23-dev"])
+                with executable.open("ab") as stream:
+                    stream.write(b"\0inventory-driver-mutation\0")
+                after = self.run_inventory(selected_profiles=["c++23-dev"])
+                resource_queries = [call for call in calls.call_args_list if call.args[0][-1] == "-print-resource-dir"]
+                self.assertEqual(len(resource_queries), 2)
+        self.assertEqual(before["toolchain"]["driver_executable"], selected)
+        self.assertNotEqual(selected["sha256"], after["toolchain"]["driver_executable"]["sha256"])
+        self.assertEqual(before["toolchain"]["driver"], after["toolchain"]["driver"])
+        old, new = before["profiles"][0], after["profiles"][0]
+        self.assertEqual(old["status"], "inventoried", old)
+        self.assertEqual(new["status"], "inventoried", new)
+        self.assertNotEqual(old["input_fingerprint"], new["input_fingerprint"])
+        self.assertEqual({entry["id"] for entry in old["functions"]}, {entry["id"] for entry in new["functions"]})
+        old_dependencies = {entry["id"]: entry["dependency_fingerprint"] for entry in old["functions"]}
+        self.assertEqual(old_dependencies, {entry["id"]: entry["dependency_fingerprint"] for entry in new["functions"]})
+        receipt = after["toolchain"]["libclang_library"]
+        self.assertIn("path", receipt)
+        with Path(receipt["path"]).open("rb") as stream:
+            self.assertEqual(receipt["sha256"], hashlib.file_digest(stream, "sha256").hexdigest())
+
+    def test_driver_mutation_during_extraction_prevents_report_publication(self):
+        executable = self.copy_driver()
+        parse = Clang.parse
+        changed = False
+
+        def parse_then_mutate(clang, path, arguments):
+            def mutate():
+                nonlocal changed
+                if not changed:
+                    with executable.open("ab") as stream:
+                        stream.write(b"\0changed-during-extraction\0")
+                    changed = True
+            return parsed_with_mutation(parse, clang, path, arguments, mutate)
+
+        with patch.dict(os.environ, {"CLANGXX": str(executable)}):
+            with patch.object(Clang, "parse", parse_then_mutate):
+                with self.assertRaisesRegex(InventoryError, "changed during inventory"):
+                    self.selected()
+
     def test_internal_linkage_same_basename_stays_distinct(self):
         self.commands = []
         for directory in ("src/a", "src/b"):
@@ -184,10 +255,10 @@ class InventoryTests(unittest.TestCase):
         source = self.root / "src/first.cc"
 
         def parse_then_edit(clang, path, arguments):
-            unit = parse(clang, path, arguments)
-            if Path(path) == source:
-                source.write_text(source.read_text().replace("definition_name + dependency_value", "definition_name + dependency_value + 1"))
-            return unit
+            def edit():
+                if Path(path) == source:
+                    source.write_text(source.read_text().replace("definition_name + dependency_value", "definition_name + dependency_value + 1"))
+            return parsed_with_mutation(parse, clang, path, arguments, edit)
 
         with patch.object(Clang, "parse", parse_then_edit):
             during = self.selected()
@@ -235,6 +306,80 @@ class InventoryTests(unittest.TestCase):
         self.assertNotEqual(old["source_fingerprint"], new["source_fingerprint"])
         self.assertEqual({entry["id"] for entry in before["functions"] if entry["qualified_name"] == "sample::member_constraint"},
                          {entry["id"] for entry in after["functions"] if entry["qualified_name"] == "sample::member_constraint"})
+
+    def test_constructor_templates_separate_constraints_from_initializers(self):
+        header = self.root / "include/constructor.hh"
+        header.write_text('''
+#include <functional>
+struct Base {};
+struct Constructor : Base {
+    int n;
+    template<class T> requires (sizeof(T) > 0 ? true : false)
+    Constructor(T);
+    template<class T> requires (sizeof(T) > 1 ? true : false)
+    Constructor(T);
+};
+template<class U> requires (sizeof(U) > 0 ? true : false)
+Constructor::Constructor(U) : Base(), n(1) {}
+template<class V> requires (sizeof(V) > 1 ? true : false)
+Constructor::Constructor(V) : Base(), n(1) {}
+inline std::function<void()> callback([] {});
+''')
+        for name in ("first", "second"):
+            (self.root / f"src/{name}.cc").write_text('#include "constructor.hh"\n')
+        before = self.run_inventory()
+        for profile in before["profiles"]:
+            self.assertEqual(profile["status"], "inventoried", profile)
+            constructors = [entry for entry in profile["functions"]
+                            if entry["qualified_name"] == "Constructor::Constructor"]
+            self.assertEqual(len(constructors), 2)
+            self.assertEqual(len({entry["id"] for entry in constructors}), 2)
+            self.assertTrue(all(len(entry["translation_units"]) == 2 for entry in constructors))
+            self.assertTrue(all(len(entry["declarations"]) == 2 for entry in constructors))
+        header.write_text(header.read_text().replace("Base(), n(1)", "Base{}, n(2)"))
+        after = self.run_inventory()
+        for old, new in zip(before["profiles"], after["profiles"]):
+            self.assertEqual(new["status"], "inventoried", new)
+            old_entries = {entry["id"]: entry for entry in old["functions"]
+                           if entry["qualified_name"] == "Constructor::Constructor"}
+            new_entries = {entry["id"]: entry for entry in new["functions"]
+                           if entry["qualified_name"] == "Constructor::Constructor"}
+            self.assertEqual(old_entries.keys(), new_entries.keys())
+            self.assertTrue(all(old_entries[key]["source_fingerprint"] != new_entries[key]["source_fingerprint"]
+                                for key in old_entries))
+        header.write_text(header.read_text().replace("sizeof(T) > 1", "sizeof(T) > 2")
+                          .replace("sizeof(V) > 1", "sizeof(V) > 2"))
+        changed = self.selected()
+        self.assertEqual(changed["status"], "inventoried", changed)
+        old_ids = {entry["id"] for entry in before["profiles"][0]["functions"]
+                   if entry["qualified_name"] == "Constructor::Constructor"}
+        new_ids = {entry["id"] for entry in changed["functions"]
+                   if entry["qualified_name"] == "Constructor::Constructor"}
+        self.assertEqual(len(old_ids & new_ids), 1)
+
+    def test_instantiated_out_of_line_constructor_initializer_ownership(self):
+        header = self.root / "include/instantiated.hh"
+        header.write_text('''
+#include <boost/program_options/parsers.hpp>
+template<class T> struct Base { Base(T) {} };
+template<class T> struct Instantiated : Base<T> { Instantiated(T); };
+template<class U> Instantiated<U>::Instantiated(U value) : Base<U>(value) {}
+inline void use_instantiated() { Instantiated<int> value(1); }
+inline void use_parser(int argc, const char* const argv[]) {
+    boost::program_options::command_line_parser parser(argc, argv);
+}
+''')
+        for name in ("first", "second"):
+            (self.root / f"src/{name}.cc").write_text('#include "instantiated.hh"\n')
+        before = self.run_inventory()
+        for profile in before["profiles"]:
+            self.assertEqual(profile["status"], "inventoried", profile)
+        header.write_text(header.read_text().replace("Base<U>(value)", "Base<U>(value ? value : U{})"))
+        after = self.run_inventory()
+        for old, new in zip(before["profiles"], after["profiles"]):
+            self.assertEqual(new["status"], "inventoried", new)
+            self.assertEqual({entry["id"] for entry in old["functions"]},
+                             {entry["id"] for entry in new["functions"]})
 
     def test_constructor_failures_dispose_native_resources(self):
         clang = Clang()
@@ -408,6 +553,172 @@ inline auto closure = [] { return 1; };
         source = SourceContext(self.root, ["."])
         literal = f'Value<"(lambda at {self.root}/src/core/../net/shared.hh:3:20)">'
         self.assertEqual(source.normalize(literal), literal)
+
+    def test_nested_macro_constraint_substitutions_have_distinct_stable_identities(self):
+        for name, include in (("first", "../include/macro_constraints.hh"),
+                              ("second", "../include/../include/macro_constraints.hh")):
+            (self.root / f"src/{name}.cc").write_text(f'#include "{include}"\n')
+        original_ids = None
+        for profile in self.run_inventory()["profiles"]:
+            self.assertEqual(profile["status"], "inventoried", profile)
+            entries = [entry for entry in profile["functions"] if entry["qualified_name"] == "nested_macro_constraint::f"]
+            self.assertEqual(len(entries), 2)
+            self.assertEqual(len({entry["id"] for entry in entries}), 2)
+            for entry in entries:
+                self.assertEqual(len(entry["declarations"]), 2)
+                self.assertEqual(len(entry["translation_units"]), 2)
+                self.assertEqual(entry["classification"], "definition")
+            identities = {entry["id"] for entry in entries}
+            if original_ids is None:
+                original_ids = identities
+            self.assertEqual(identities, original_ids)
+        self.assert_source_cursor_bindings()
+        header = self.root / "include/macro_constraints.hh"
+        header.write_text(header.read_text().replace("return N;", "return N + 1;"))
+        after = self.selected()
+        self.assertEqual(after["status"], "inventoried", after)
+        self.assertEqual({entry["id"] for entry in after["functions"]}, original_ids)
+
+    def test_direct_macro_declaration_orders_share_constraint_identity(self):
+        (self.root / "include/declaration.hh").write_text('''
+#pragma once
+template<class T> requires(sizeof(T) > 1) int f(T x);
+template<class T> int h(T left) requires requires { left.left; };
+template<class T, class Mapper> requires requires(T value, Mapper mapper) { mapper(value); } int local(Mapper mapper);
+''')
+        (self.root / "include/definition.hh").write_text('''
+#pragma once
+#define DEFINE_F template<class U> requires(sizeof(U) > 1) int f(U value) { return 0; }
+#define DEFINE_H template<class V> int h(V right) requires requires { right.left; } { return 0; }
+#define DEFINE_LOCAL template<class A, class B> requires requires(A item, B operation) { operation(item); } int local(B mapper) { return 0; }
+DEFINE_F
+DEFINE_H
+DEFINE_LOCAL
+''')
+        self.commands = []
+        sources = {'first': '#include "declaration.hh"\n#include "definition.hh"\n',
+                   'second': '#include "../include/../include/definition.hh"\n',
+                   'third': '#include "../include/declaration.hh"\n'}
+        for name, text in sources.items():
+            file = self.root / f"src/{name}.cc"
+            file.write_text(text)
+            self.commands.append({"directory": str(self.root), "file": str(file),
+                                  "arguments": ["clang++", "-Iinclude", "-c", str(file)]})
+        self.write_commands()
+        identities = None
+        for profile in self.run_inventory()["profiles"]:
+            self.assertEqual(profile["status"], "inventoried", profile)
+            self.assertEqual(len(profile["functions"]), 3)
+            for entry in profile["functions"]:
+                self.assertEqual(len(entry["declarations"]), 2)
+                self.assertEqual(len(entry["translation_units"]), 3)
+                self.assertEqual(entry["classification"], "definition")
+            actual = {entry["id"] for entry in profile["functions"]}
+            identities = identities or actual
+            self.assertEqual(actual, identities)
+        self.assert_source_cursor_bindings()
+
+    def test_macro_generated_specialization_retains_separate_annotation_identity(self):
+        header = self.root / "include/specialization.hh"
+        header.write_text('''
+#pragma once
+#define BOTH template<class T> int f(T) { return 0; } \\
+             template<> int f<int>(int) { return 1; }
+BOTH
+#define DECL(PARAMETERS, TYPE) template<PARAMETERS> int g(TYPE) { return 0; }
+#define GENS DECL(class U, U) DECL(, int)
+GENS
+inline int call_g() { return g(2.0); }
+''')
+        for name in ("first", "second"):
+            (self.root / f"src/{name}.cc").write_text('#include "specialization.hh"\n')
+        for profile in self.run_inventory()["profiles"]:
+            self.assertEqual(profile["status"], "inventoried", profile)
+            entries = [entry for entry in profile["functions"] if entry["qualified_name"] == "f"]
+            self.assertEqual(len(entries), 2)
+            self.assertEqual({entry["kind"] for entry in entries}, {"FunctionTemplate", "FunctionDecl"})
+            self.assertEqual(len({entry["id"] for entry in entries}), 2)
+            self.assertEqual(len({entry["declarations"][0]["location"]["offset"] for entry in entries}), 1)
+            self.assertEqual(len({entry["declarations"][0]["spelling_location"]["offset"] for entry in entries}), 2)
+            self.assertTrue(all(entry["annotation_required"] and entry["ownership"] == "definition" for entry in entries))
+            generated = [entry for entry in profile["functions"] if entry["qualified_name"] == "g"]
+            self.assertEqual(len(generated), 2)
+            self.assertEqual({entry["kind"] for entry in generated}, {"FunctionTemplate", "FunctionDecl"})
+            primary = next(entry for entry in generated if entry["kind"] == "FunctionTemplate")
+            call = self.by_name(profile)["call_g"]
+            self.assertTrue(call["references"])
+            self.assertTrue(all(reference["id"] == primary["id"] for reference in call["references"]))
+        self.assert_source_cursor_bindings()
+
+    def test_macro_lambda_spelling_anchors_and_ambiguous_nested_expansions(self):
+        header = self.root / "include/lambda_macros.hh"
+        header.write_text('''
+#pragma once
+#define LAMBDAS inline auto one = [] { return 1; }; inline auto two = [] { return 2; };
+LAMBDAS
+''')
+        for name in ("first", "second"):
+            (self.root / f"src/{name}.cc").write_text('#include "lambda_macros.hh"\n')
+        for profile in self.run_inventory()["profiles"]:
+            self.assertEqual(profile["status"], "inventoried", profile)
+            entries = profile["functions"]
+            self.assertEqual(len(entries), 2)
+            self.assertEqual(len({entry["id"] for entry in entries}), 2)
+            self.assertTrue(all(any("spelling_anchor" in context for context in entry["contexts"]) for entry in entries))
+        self.assert_source_cursor_bindings()
+        header.write_text('''
+#pragma once
+#define INNER [] { return 1; }
+#define LAMBDAS inline auto one = INNER; inline auto two = INNER;
+LAMBDAS
+''')
+        profile = self.selected()
+        self.assertEqual(profile["status"], "unsupported")
+        self.assertIn("distinct canonical Clang declarations", profile["reason"])
+        self.assertEqual(profile["functions"], [])
+
+    def test_native_nul_arguments_are_rejected_before_allocation(self):
+        clang = Clang()
+        for path, arguments in ((self.root / "src/first.cc", ["-DVALUE=1\0junk"]),
+                                (str(self.root / "src/first.cc") + "\0junk", [])):
+            with patch.object(clang, "createIndex", wraps=clang.createIndex) as create:
+                with self.assertRaisesRegex(ValueError, "NUL"):
+                    clang.parse(path, arguments)
+                create.assert_not_called()
+        self.commands[0]["arguments"].append("-DVALUE=1\0junk")
+        self.write_commands()
+        with self.assertRaisesRegex(InventoryError, "NUL"):
+            self.selected()
+
+    def test_empty_driver_version_is_a_clean_environment_error(self):
+        driver = self.root / "empty-driver"
+        driver.write_text('#!/bin/sh\nexit 0\n')
+        driver.chmod(0o755)
+        output = self.root / "inventory.json"
+        output.write_text("stale result")
+        command = [sys.executable, "-m", "cpp_contracts.inventory", "--source-root", str(self.root),
+                   "--compilation-database", str(self.database), "--profiles", str(ENVIRONMENT / "profiles.json"),
+                   "--toolchain-lock", str(ENVIRONMENT / "toolchain.lock.json"), "--output", str(output)]
+        result = subprocess.run(command, capture_output=True, text=True, timeout=30,
+                                env={**os.environ, "CLANGXX": str(driver)})
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("no version output", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse(output.exists())
+
+    def test_post_parse_mutation_failure_closes_native_resources(self):
+        clang = Clang()
+        def fail():
+            raise OSError("mutation failed")
+        with patch.object(clang, "disposeTranslationUnit", wraps=clang.disposeTranslationUnit) as unit_dispose:
+            with patch.object(clang, "disposeIndex", wraps=clang.disposeIndex) as index_dispose:
+                with self.assertRaisesRegex(OSError, "mutation failed"):
+                    with parsed_with_mutation(Clang.parse, clang, self.root / "src/first.cc",
+                                              ["-I" + str(self.root / "include"), "-std=c++23"], fail):
+                        self.fail("mutation failure must precede the yielded TU")
+                unit_dispose.assert_called_once()
+                index_dispose.assert_called_once()
+                self.assertEqual(clang._unit_epochs, {})
 
     def test_defaulted_exception_inference_preserves_source_identity_and_observations(self):
         header = self.root / "include/deferred.hh"

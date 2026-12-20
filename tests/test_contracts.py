@@ -8,11 +8,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from cpp_contracts.contracts import SourceError, canonical_record_identity, lint, scaffold
 from cpp_contracts.contracts.sidecars import selector, stub
 from cpp_contracts.contracts.source import parameter_names, source_types
-from cpp_contracts.inventory import SourceContext, inventory
+from cpp_contracts.inventory import SourceContext, driver_identity, inventory
 from cpp_contracts.inventory.clang import Clang
 
 
@@ -275,6 +276,149 @@ struct Convertible { explicit operator bool() const noexcept { return true; } };
                 self.assertEqual(diagnostic["source"]["file"], path.name)
                 self.assertIn("throws", path.read_text().splitlines()[diagnostic["source"]["line"] - 1])
         path.write_text(original)
+
+    def test_same_version_driver_changes_invalidate_revalidation_and_sidecar_bindings(self):
+        executable = self.root / "clang-wrapper"
+        original = driver_identity()["path"]
+        executable.write_text('#!/bin/sh\nexec "' + original + '" "$@"\n')
+        executable.chmod(0o755)
+        native_version = subprocess.run([original, "--version"], check=True, capture_output=True).stdout
+        with patch.dict(os.environ, {"CLANGXX": str(executable)}):
+            self.assertEqual(subprocess.run([str(executable), "--version"], check=True, capture_output=True).stdout, native_version)
+            self.assertIn("stale-inventory", self.errors(lint(self.report)))
+            self.rescan()
+            self.assertEqual(lint(self.report)["status"], "passed")
+            executable.write_text(executable.read_text() + "# changed same-version driver file\n")
+            self.assertEqual(subprocess.run([str(executable), "--version"], check=True, capture_output=True).stdout, native_version)
+            self.assertIn("stale-inventory", self.errors(lint(self.report)))
+            fresh = self.inventory()
+            self.assertEqual(fresh["profiles"][0]["functions"][0]["source_fingerprint"], self.report["profiles"][0]["functions"][0]["source_fingerprint"])
+            self.assertIn("stale", self.errors(lint(fresh)))
+
+    def test_symbolic_models_preserve_distinct_original_template_parameters(self):
+        header = self.root / "api.hh"
+        header.write_text(header.read_text() + "\nnamespace sample { template<class T, class U> void distinct(T x, U y) {} }\n")
+        self.rescan()
+        entry = self.entry("sample::distinct")
+        self.annotate(entry, "//@ model accepts(x) -> bool = x == x\n//@ requires accepts(x)\n//@ ensures y == y\n//@ throws false\n//@ modifies nothing")
+        self.assertEqual(lint(self.report)["status"], "passed")
+        path = self.root / (entry["owner"]["file"] + ".contracts.hpp")
+        original = path.read_text()
+        for before, after in (("requires accepts(x)", "requires accepts(y)"), ("ensures y == y", "ensures x == y")):
+            with self.subTest(after=after):
+                path.write_text(original.replace(before, after))
+                self.assertIn("invalid-predicate", self.errors(lint(self.report)))
+
+    def test_pure_reference_receivers_preserve_constness_and_value_category(self):
+        header = self.root / "api.hh"
+        header.write_text(header.read_text().replace("    Counter copy() const", "    Counter& alias() { return *this; }\n    const Counter& view() const { return *this; }\n    Counter&& moved() { return static_cast<Counter&&>(*this); }\n    int const_get() const & { return 3; }\n    int mut_get() { return 4; }\n    Counter copy() const"))
+        self.rescan()
+        getters = [e for e in self.entries if e["qualified_name"] == "sample::Counter::get"]
+        for entry in getters:
+            self.pure(entry)
+        for name in ("alias", "view", "moved", "const_get", "mut_get"):
+            self.pure(self.entry("sample::Counter::" + name))
+        target = self.entry("sample::Counter::enter")
+        self.annotate(target, "//@ requires true\n//@ ensures self.alias().get() == 1\n//@ ensures self.moved().get() == 2\n//@ ensures self.view().const_get() == 3\n//@ ensures (true ? self.alias() : self.alias()).get() == 1\n//@ ensures old(self.view()).const_get() == 3\n//@ throws false\n//@ modifies nothing")
+        result = lint(self.report)
+        self.assertEqual(result["status"], "passed", result["diagnostics"])
+        typed = next(c for c in result["contracts"] if c["target_id"] == target["id"])
+        calls = [e["left"]["value"] for e in typed["predicates"]["ensures"]]
+        self.assertEqual(calls[0]["dependency"], next(e["id"] for e in getters if e["qualifiers"]["ref"] == "&"))
+        self.assertEqual(calls[1]["dependency"], next(e["id"] for e in getters if e["qualifiers"]["ref"] == "&&"))
+        self.assertTrue(calls[0]["self"]["lvalue"])
+        self.assertTrue(calls[2]["self"]["readonly"])
+        self.assertEqual(calls[3]["dependency"], calls[0]["dependency"])
+        self.assertTrue(calls[4]["self"]["readonly"])
+        path = self.root / (target["owner"]["file"] + ".contracts.hpp")
+        original = path.read_text()
+        for expression in ("self.view().mut_get() == 4", "old(self.view()).mut_get() == 4",
+                           "(true ? self.alias() : self.view()).mut_get() == 4"):
+            with self.subTest(expression=expression):
+                path.write_text(original.replace("self.view().const_get() == 3", expression))
+                self.assertIn("invalid-predicate", self.errors(lint(self.report)))
+
+    def test_pointer_constness_distinguishes_object_from_pointee(self):
+        header = self.root / "api.hh"
+        header.write_text(header.read_text() + "\nnamespace sample { inline void pointer_slots(int *const *fixed, const int **writable) {} }\n")
+        self.rescan()
+        entry = self.entry("sample::pointer_slots")
+        self.annotate(entry, "//@ requires true\n//@ ensures true\n//@ throws false\n//@ modifies writable[0]\n//@ modifies fixed[0][0]")
+        result = lint(self.report)
+        self.assertEqual(result["status"], "passed", result["diagnostics"])
+        path = self.root / (entry["owner"]["file"] + ".contracts.hpp")
+        path.write_text(path.read_text().replace("modifies writable[0]", "modifies fixed[0]"))
+        self.assertIn("invalid-predicate", self.errors(lint(self.report)))
+
+    def test_result_receivers_preserve_original_return_reference_category(self):
+        header = self.root / "api.hh"
+        header.write_text(header.read_text() + """
+namespace sample {
+inline Counter& acquire(Counter& value) { return value; }
+inline Counter&& acquire_move(Counter& value) { return static_cast<Counter&&>(value); }
+inline Counter acquire_copy(Counter value) { return value; }
+inline const Counter& acquire_const(const Counter& value) { return value; }
+}
+""")
+        self.rescan()
+        getters = [e for e in self.entries if e["qualified_name"] == "sample::Counter::get"]
+        for entry in getters:
+            self.pure(entry)
+        for name, expected in (("acquire", 1), ("acquire_move", 2), ("acquire_copy", 2), ("acquire_const", 1)):
+            self.annotate(self.entry("sample::" + name), f"//@ requires true\n//@ ensures result.get() == {expected}\n//@ throws false\n//@ modifies nothing")
+        result = lint(self.report)
+        self.assertEqual(result["status"], "passed", result["diagnostics"])
+        for name, ref in (("acquire", "&"), ("acquire_move", "&&"), ("acquire_copy", "&&"), ("acquire_const", "&")):
+            target = self.entry("sample::" + name)["id"]
+            contract = next(c for c in result["contracts"] if c["target_id"] == target)
+            call = contract["predicates"]["ensures"][0]["left"]["value"]
+            self.assertEqual(call["dependency"], next(e["id"] for e in getters if e["qualifiers"]["ref"] == ref))
+            self.assertEqual(call["self"]["lvalue"], ref == "&")
+
+    def test_purity_permission_does_not_change_original_overload_selection(self):
+        header = self.root / "api.hh"
+        header.write_text(header.read_text().replace("    Counter copy() const", "    int observe() { return 4; }\n    int observe() const { return 5; }\n    Counter copy() const"))
+        self.rescan()
+        observers = [e for e in self.entries if e["qualified_name"] == "sample::Counter::observe"]
+        const = next(e for e in observers if e["qualifiers"]["const"])
+        mutable = next(e for e in observers if not e["qualifiers"]["const"])
+        self.pure(const)
+        entry = self.entry("sample::Counter::enter")
+        self.annotate(entry, "//@ requires true\n//@ ensures self.observe() == 5\n//@ throws false\n//@ modifies nothing")
+        self.assertIn("invalid-predicate", self.errors(lint(self.report)))
+        self.pure(mutable)
+        path = self.root / (entry["owner"]["file"] + ".contracts.hpp")
+        path.write_text(path.read_text().replace("self.observe() == 5", "self.observe() == 4"))
+        result = lint(self.report)
+        self.assertEqual(result["status"], "passed", result["diagnostics"])
+        contract = next(c for c in result["contracts"] if c["target_id"] == entry["id"])
+        self.assertEqual(contract["predicates"]["ensures"][0]["left"]["value"]["dependency"], mutable["id"])
+        getters = [e for e in self.entries if e["qualified_name"] == "sample::Counter::get"]
+        self.pure(next(e for e in getters if e["qualifiers"]["ref"] == "&"))
+        self.pure(self.entry("sample::Counter::copy"))
+        path.write_text(path.read_text().replace("self.observe() == 4", "self.copy().get() == 1"))
+        self.assertIn("invalid-predicate", self.errors(lint(self.report)))
+        rvalue = next(e for e in getters if e["qualifiers"]["ref"] == "&&")
+        self.pure(rvalue)
+        path.write_text(path.read_text().replace("self.copy().get() == 1", "self.copy().get() == 2"))
+        result = lint(self.report)
+        self.assertEqual(result["status"], "passed", result["diagnostics"])
+        contract = next(c for c in result["contracts"] if c["target_id"] == entry["id"])
+        self.assertEqual(contract["predicates"]["ensures"][0]["left"]["value"]["dependency"], rvalue["id"])
+
+    def test_handwritten_proof_symlink_cannot_escape_adjacent_directory(self):
+        entry = self.entry("sample::Counter::enter")
+        self.annotate(entry, "//@ requires true\n//@ ensures true\n//@ throws false\n//@ modifies nothing\n//@ proof linked.antt")
+        proofs = self.root / "other"
+        proofs.mkdir()
+        (proofs / "external.antt").write_text("-- unproved input outside adjacent directory\n")
+        (self.root / "linked.antt").symlink_to(proofs / "external.antt")
+        result = lint(self.report)
+        self.assertIn("invalid-predicate", self.errors(result))
+        (self.root / "linked.antt").unlink()
+        (self.root / "local.antt").write_text("-- adjacent unproved input\n")
+        (self.root / "linked.antt").symlink_to(self.root / "local.antt")
+        self.assertEqual(lint(self.report)["status"], "passed")
 
     def test_each_invalid_predicate_rejected_independently(self):
         entry = self.entry("sample::Counter::enter")

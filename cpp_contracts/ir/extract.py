@@ -4,8 +4,11 @@ import copy
 import hashlib
 from pathlib import Path
 
-from cpp_contracts.inventory import inventory, SourceContext, canonical_identity, function_cursors
-from cpp_contracts.inventory.extract import digest
+from cpp_contracts.inventory import (inventory, SourceContext, canonical_identity, function_cursors,
+                                     selected_definition_cursors, InventoryError)
+from cpp_contracts.inventory import native_roles
+from cpp_contracts.inventory.native_replay import _snapshot, NativeReplayError
+from cpp_contracts.inventory.extract import digest, _function, _definition_selection, FUNCTION_KINDS
 
 from .clang import IRClang
 from .identity import implementation_identity
@@ -19,6 +22,11 @@ class Unsupported(IRError):
 
 
 class Lowerer:
+    @staticmethod
+    def accepts_declaration(clang, cursor, entry):
+        """Opt-in extension boundary; the scalar core requires a native body."""
+        return False
+
     def __init__(self, clang, tu, source, entry, allocation_replacements=False):
         self.clang, self.tu, self.source, self.entry = clang, tu, source, entry
         self.counter = 0
@@ -119,11 +127,34 @@ class Lowerer:
             self.fail(cursor, "conversion requires an extension")
         return self.node(cursor, "convert", type_=type_, value=value, rule=rule)
 
+    def discarded(self, cursor):
+        """Evaluate effects without imposing an lvalue-to-rvalue conversion."""
+        c, children = self.clang, self.clang.children(cursor)
+        kind = c.kind(cursor)
+        type_ = self.type(c.getCursorType(cursor), cursor)
+        if kind == "ParenExpr" or (kind in {"CXXStaticCastExpr", "CStyleCastExpr"} and type_["kind"] == "void"):
+            expressions = [child for child in children if c.kind(child) not in {"TypeRef", "TemplateRef", "NamespaceRef"}]
+            if len(expressions) != 1:
+                self.fail(cursor, "discarded expression has no unique operand")
+            return self.discarded(expressions[0])
+        if kind == "DeclRefExpr" or (kind == "UnaryOperator" and c.operator(cursor, "Unary") == "*"):
+            return self.node(cursor, "discard", place=self.expression(cursor, True), expression=None)
+        if kind == "BinaryOperator" and c.operator(cursor, "Binary") == ",":
+            left, right = (self.discarded(child) for child in children)
+            return self.node(cursor, "binary", operator=",", left=left, right=right,
+                             domain=self.domain(left["type"]), requires=[], evaluation="left-before-right")
+        if kind == "ConditionalOperator":
+            return self.node(cursor, "conditional", condition=self.expression(children[0]),
+                             then=self.discarded(children[1]), **{"else": self.discarded(children[2])})
+        return self.node(cursor, "discard", place=None, expression=self.expression(cursor))
+
     def expression(self, cursor, place=False):
         c, children = self.clang, self.clang.children(cursor)
         kind = c.kind(cursor)
         type_ = self.type(c.getCursorType(cursor), cursor)
         if kind in {"UnexposedExpr", "ParenExpr", "CXXStaticCastExpr", "CStyleCastExpr"}:
+            if not place and kind in {"CXXStaticCastExpr", "CStyleCastExpr"} and type_["kind"] == "void":
+                return self.discarded(cursor)
             expressions = [child for child in children if c.kind(child) not in {"TypeRef", "TemplateRef", "NamespaceRef"}]
             if len(expressions) != 1:
                 self.fail(cursor, "unexposed or cast expression has no unique operand")
@@ -172,7 +203,8 @@ class Lowerer:
                 return self.node(cursor, "assign", type_=type_, place=target, value=value, operator=operator,
                                  domain=self.domain(target["type"]), requires=self.guards(operator[:-1], target["type"]),
                                  evaluation="right-before-left")
-            left, right = (self.expression(child) for child in children)
+            left = self.discarded(children[0]) if operator == "," else self.expression(children[0])
+            right = self.expression(children[1])
             if operator not in {"+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^", "==", "!=", "<", "<=", ">", ">=", "&&", "||", ","}:
                 self.fail(cursor, "binary operator requires an extension: " + operator)
             if operator not in {"&&", "||", ","} and (self.effectful(left) or self.effectful(right)):
@@ -299,7 +331,7 @@ class Lowerer:
             return self.node(cursor, "nop")
         if kind.endswith("Stmt"):
             self.fail(cursor, "statement requires a control-flow extension: " + kind)
-        return self.node(cursor, "evaluate", expression=self.expression(cursor))
+        return self.node(cursor, "evaluate", expression=self.discarded(cursor))
 
     def substatement(self, cursor):
         body = self.statement(cursor)
@@ -399,20 +431,34 @@ def _extension_configuration(extension):
     return lowerer, semantics, version, implementation, validator, [name]
 
 
-def current_implementation(*, extension=None):
+def _selected_implementation(implementation, selected_definitions):
+    try:
+        _definition_selection(selected_definitions)
+    except InventoryError as error:
+        raise IRError(str(error)) from error
+    if not selected_definitions:
+        return implementation
+    result = {**copy.deepcopy(implementation), "selected_definitions": list(selected_definitions)}
+    result["fingerprint"] = digest(result)
+    return result
+
+
+def current_implementation(*, extension=None, selected_definitions=()):
     """Return the exact installed identity used by extraction and evidence joins."""
-    return _extension_configuration(extension)[3]
+    return _selected_implementation(_extension_configuration(extension)[3], selected_definitions)
 
 
 def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, selected_profiles=None,
                include_prefixes=(".",), exclude_prefixes=(), parse_excluded_translation_units=False,
-               library=None, extension=None):
+               library=None, extension=None, selected_definitions=()):
     """Inventory then extract actual AST bodies under the exact same build inputs.
 
     Failed profiles publish no bodies. Failed functions publish no partial body.
     All internal functions remain unproved; extraction never introduces axioms.
     """
     lowerer_class, semantics, schema_version, implementation, validator, extension_trust = _extension_configuration(extension)
+    # Configuration validation does not depend on any profile/TU being examined.
+    implementation = _selected_implementation(implementation, selected_definitions)
     source_root = Path(source_root).resolve()
     inputs = inventory(source_root, compilation_database, profiles, toolchain_lock,
                        selected_profiles=selected_profiles, include_prefixes=include_prefixes,
@@ -426,6 +472,8 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
               "scope": inputs["scope"],
               "trusted_components": ["pinned Clang parser/type checker", "cpp-contracts AST extractor", semantics, *extension_trust],
               "external_assumptions": [], "profiles": []}
+    if selected_definitions:
+        report["selected_definitions"] = list(selected_definitions)
     clang = IRClang(library)
     for profile in inputs["profiles"]:
         result = {"id": profile["id"], "status": profile["status"], "reason": profile["reason"], "functions": []}
@@ -435,6 +483,9 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
         result["status"] = "extracted"
         result["input_fingerprint"] = profile["input_fingerprint"]
         entries = {entry["id"]: entry for entry in profile["functions"]}
+        supporting_entries, supporting_records, supporting_inputs = {}, {}, {}
+        if selected_definitions:
+            result["supporting_definitions"] = []
         allocation_replacements = any(entry["qualified_name"] in {"operator new", "operator delete"}
                                       for entry in entries.values())
         observations = {}
@@ -452,6 +503,7 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                     raise IRError("inventory evidence has no unique working directory")
                 directory = directories[0]
                 source = SourceContext(source_root, include_prefixes, directory, exclude_prefixes)
+                source.native_role_backend = inputs["toolchain"]["native_role_backend"]
                 context = evidence["context"]
                 with clang.parse(filename, arguments) as tu:
                     if any(item["severity"] >= 3 for item in tu.diagnostics()):
@@ -461,17 +513,78 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                                      for path in tu.includes()), key=lambda item: item["path"])
                     if actual != evidence["dependencies"]:
                         raise IRError("source/build inputs changed between inventory and IR parse")
+                    if evidence.get("native_roles", {}).get("kind") == "native-associated-roles":
+                        try:
+                            tu._native_role_facts = native_roles.capture(clang, tu, source)
+                        except native_roles.NativeReplayError as error:
+                            raise IRError(str(error)) from error
+                    actual_roles = getattr(tu, "native_role_receipt", {"status": "not-needed; no role-sensitive declarations"})
+                    if actual_roles != evidence.get("native_roles"):
+                        raise IRError("native source-role evidence changed between inventory and IR parse")
 
-                    for cursor, _is_lambda in function_cursors(clang, tu, source):
+                    supporting = selected_definition_cursors(clang, tu, source, selected_definitions)
+                    if supporting:
+                        _snapshot(clang, tu, source, evidence["dependencies"], 64 * 1024 * 1024)
+                    for cursor, record in supporting:
+                        identity = record["id"]
+                        if identity in entries:
+                            raise IRError("supporting definition duplicates first-party inventory identity")
+                        if identity in supporting_records and supporting_records[identity] != record:
+                            raise IRError("selected native instantiation differs across compilation contexts")
+                        supporting_records[identity] = record
+                        entry = _function(clang, cursor, source, [])
+                        entry["annotation_required"] = False
+                        entry["selected_definition"] = copy.deepcopy(record)
+                        entry["owner"] = record["location"]
+                        entry["source_fingerprint"] = digest({"selection": record, "buffer": hashlib.sha256(
+                            clang.file_contents(tu.handle, source.absolute(record["location"]["file"]))).hexdigest()})
+                        pending = list(clang.children(cursor))
+                        while pending:
+                            node = pending.pop()
+                            if clang.kind(node) in {"CallExpr", "DeclRefExpr", "MemberRefExpr"}:
+                                target = clang.getCursorReferenced(node)
+                                if clang.kind(target) in FUNCTION_KINDS:
+                                    target_id, usr, _ = canonical_identity(clang, target, source)
+                                    ref = {"id": target_id, "usr": usr,
+                                           "location": source.location(clang.location(clang.getCursorLocation(node))),
+                                           "external": bool(source.exclusion(clang.location(clang.getCursorLocation(target))["file"]))}
+                                    if ref not in entry["references"]:
+                                        entry["references"].append(ref)
+                            pending.extend(clang.children(node))
+                        previous = supporting_entries.get(identity)
+                        if previous is not None and any(previous[key] != entry[key] for key in (
+                                "canonical_signature", "parameters", "result_type", "qualifiers", "references")):
+                            raise IRError("selected definition facts differ across compilation contexts")
+                        supporting_inputs.setdefault(identity, []).append({"context": context, "evidence": digest(evidence)})
+                        entry["dependency_fingerprint"] = digest({"profile": profile["input_fingerprint"],
+                            "toolchain": inputs["toolchain"], "contexts": sorted(supporting_inputs[identity],
+                                                                                key=lambda item: item["context"])})
+                        if previous is None:
+                            supporting_entries[identity] = entry
+                        else:
+                            previous["dependency_fingerprint"] = entry["dependency_fingerprint"]
+                    for cursor, _is_lambda in [*function_cursors(clang, tu, source),
+                                               *((cursor, False) for cursor, _ in supporting)]:
                         identity, _, _ = canonical_identity(clang, cursor, source)
-                        entry = entries.get(identity)
-                        if entry and clang.isCursorDefinition(cursor):
+                        entry = entries.get(identity) or supporting_entries.get(identity)
+                        admitted = bool(clang.isCursorDefinition(cursor))
+                        if entry and not admitted:
+                            admitted = lowerer_class.accepts_declaration(clang, cursor, entry)
+                            if type(admitted) is not bool:
+                                raise IRError("declaration admission hook must return a boolean")
+                        if entry and admitted:
                             try:
                                 lowerer = lowerer_class(clang, tu, source, entry, allocation_replacements)
                                 lowerer.source_context = {
                                     "profile_id": profile["id"], "context": context,
                                     "translation_unit": evidence["file"], "working_directory": directory,
-                                    "arguments": list(arguments), "dependencies": copy.deepcopy(evidence["dependencies"])}
+                                    "arguments": list(arguments), "dependencies": copy.deepcopy(evidence["dependencies"]),
+                                    "native_roles": copy.deepcopy(evidence["native_roles"]),
+                                    "toolchain": copy.deepcopy(inputs["toolchain"]),
+                                    "profile_input_fingerprint": profile["input_fingerprint"],
+                                    "source_revision": inputs["source_revision"], "source_dirty": inputs["source_dirty"]}
+                                if selected_definitions:
+                                    lowerer.source_context["selected_definitions"] = list(selected_definitions)
                                 parameters, result_type, body = lowerer.lower(cursor)
                                 observation = {"parameters": parameters, "result_type": result_type, "body": body,
                                                "extraction_status": "extracted", "unsupported": []}
@@ -479,7 +592,12 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                                 observation = {"parameters": [], "result_type": None, "body": None,
                                                "extraction_status": "unsupported", "unsupported": [{"reason": error.reason, "source": error.source}]}
                             observations.setdefault(identity, []).append((context, observation))
-            for identity, entry in entries.items():
+                    actual_roles = getattr(tu, "native_role_receipt", {"status": "not-needed; no role-sensitive declarations"})
+                    if actual_roles != evidence.get("native_roles"):
+                        raise IRError("native source-role evidence changed between inventory and IR parse")
+                    if supporting:
+                        _snapshot(clang, tu, source, evidence["dependencies"], 64 * 1024 * 1024)
+            for identity, entry in {**entries, **supporting_entries}.items():
                 items = observations.get(identity, [])
                 if not items:
                     selected = {"parameters": [], "result_type": None, "body": None,
@@ -510,17 +628,26 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                     function["assumptions"].append(assumption)
                     if assumption not in report["external_assumptions"]:
                         report["external_assumptions"].append(assumption)
-                result["functions"].append(function)
-            _link(result["functions"])
-            for function in result["functions"]:
+                if identity in supporting_entries:
+                    function["selected_definition"] = copy.deepcopy(supporting_records[identity])
+                    result["supporting_definitions"].append(function)
+                else:
+                    result["functions"].append(function)
+            combined = [*result["functions"], *result.get("supporting_definitions", [])]
+            _link(combined)
+            for function in combined:
                 function["ir_fingerprint"] = digest({"semantics": semantics, "profile": profile["id"],
                                                      "implementation": report["implementation"]["fingerprint"],
                                                      "toolchain": report["toolchain"], "input_fingerprint": profile["input_fingerprint"],
                                                      "source_revision": report["source_revision"], "function": function})
         except Unsupported as error:
             result.update(status="unsupported", reason=str(error), functions=[])
-        except (IRError, OSError, RuntimeError) as error:
+            if selected_definitions:
+                result["supporting_definitions"] = []
+        except (IRError, InventoryError, NativeReplayError, OSError, RuntimeError) as error:
             result.update(status="tool-error", reason=str(error), functions=[])
+            if selected_definitions:
+                result["supporting_definitions"] = []
     if validator(report) is not report:
         raise IRError("extension validator must return the validated report")
     return report

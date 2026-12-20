@@ -2,7 +2,7 @@
 
 import ctypes as C
 
-from cpp_contracts.inventory.clang import Clang, Cursor, String, Type
+from cpp_contracts.inventory.clang import Clang, Cursor, String, Type, Range, SourceRangeList
 
 
 class IRClang(Clang):
@@ -25,6 +25,7 @@ class IRClang(Clang):
         self._bind("EvalResult_getAsLongLong", C.c_longlong, C.c_void_p)
         self._bind("EvalResult_getAsUnsigned", C.c_ulonglong, C.c_void_p)
         self._bind("EvalResult_dispose", None, C.c_void_p)
+        self._bind("Cursor_getMangling", String, Cursor)
 
     def token_spellings(self, cursor):
         return [token["spelling"] for token in self.tokens(cursor)]

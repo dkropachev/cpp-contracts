@@ -77,9 +77,20 @@ the linter rejects the block. A canonical ID cannot have duplicate blocks.
 Full original signatures, source ownership and fingerprints are checked again
 when lint runs. The original source is reparsed with the exact inventoried
 commands, and parsed dependency bytes must still match the inventory.
+The selected driver and loaded libclang files must match the inventory's exact
+file receipts before and after revalidation; matching version text alone is
+insufficient. Each sidecar profile binding includes the inventory's complete
+input fingerprint, including those tool identities and compile contexts.
 Source, dependency, macro, compile-option, profile and toolchain changes require
 fresh inventory and reviewed bindings. Diagnostics carry sidecar or original
 source locations.
+
+Revalidation also checks the native role backend's query/frontend/helper receipts
+and replays each TU's exact native role evidence, including separately hashed
+driver-only availability dependencies. Missing legacy receipts or changed role
+facts require a fresh inventory and reviewed bindings. Existing handwritten
+clauses remain unchanged when bindings are refreshed; matching IDs alone do not
+authorize a stale binding.
 
 ## Annotation language
 
@@ -172,7 +183,11 @@ predicate and an unproved proof obligation; it supplies no trusted axiom.
 A source member is callable from specifications only when its own canonical
 contract has the explicit argument-free `//@ pure` marker. Calls resolve one
 matching original overload and emit the canonical callee dependency and an
-unproved `model-correspondence` obligation. The marker permits typing a call;
+unproved `model-correspondence` obligation. Overload selection considers
+original declarations before checking whether the
+selected declaration is marked pure. A less-preferred pure overload cannot
+replace an unmarked original winner. Function `result` receivers also retain
+the original reference return category. The marker permits typing a call;
 it does not establish purity, contract readiness or correctness. In particular,
 an internal pending/unproved getter cannot become a trusted dependency in the
 proof backend. `on_owner_shard` can be declared beside its type as a named AnTT
@@ -214,6 +229,16 @@ the profile input and toolchain fingerprints, contract/model fingerprints,
 type invariants and handwritten proof byte hashes. Every obligation and
 `proof_status` starts unproved. Annotation state and proof success remain
 separate. No Rattle/AnTT proof is claimed by this module.
+
+Source metadata records native Clang top-level const qualification separately
+from type spellings in `readonly_types`. The expression parser accepts this
+set through its `readonly_types` keyword; direct callers using source-derived
+types must supply it and the function's `result_category` for postconditions.
+Pure source calls retain reference result categories and
+constness, including through snapshots and compatible conditional branches.
+Distinct dependent/symbolic types retain their original canonical spelling for
+model argument compatibility. Handwritten proof links must resolve within the
+same adjacent directory; links to another directory are rejected.
 
 Run the real Clang fixtures in the pinned container:
 

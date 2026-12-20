@@ -5,11 +5,13 @@ import hashlib
 from pathlib import Path
 import re
 
-from cpp_contracts.inventory import SourceContext, canonical_identity, function_cursors
+from cpp_contracts.inventory import InventoryError, SourceContext, canonical_identity, driver_identity, function_cursors
 from cpp_contracts.inventory.clang import Clang, String, Type
+from cpp_contracts.inventory.extract import FUNCTION_KINDS
+from cpp_contracts.inventory.native_roles import NativeRoleError, backend_identity, capture as capture_roles
+from cpp_contracts.inventory.native_replay import NativeReplayError
 
 
-FUNCTIONS = {"FunctionDecl", "CXXMethod", "CXXConstructor", "CXXDestructor", "CXXConversion", "FunctionTemplate"}
 RECORDS = {"StructDecl", "ClassDecl", "UnionDecl", "ClassTemplate", "ClassTemplatePartialSpecialization"}
 
 
@@ -42,13 +44,27 @@ def source_types(report, library=None):
     clang = Clang(library)
     if clang.string(clang.getClangVersion()) != report["toolchain"]["libclang"]:
         raise SourceError("libclang differs from inventoried toolchain")
+    def check_toolchain():
+        if "native_role_backend" not in report["toolchain"]:
+            raise SourceError("legacy inventory has no native role backend receipt; regenerate inventory")
+        try:
+            roles = backend_identity()
+        except NativeRoleError as error:
+            raise SourceError(str(error)) from error
+        if (driver_identity() != report["toolchain"].get("driver_executable") or
+                clang.library_identity() != report["toolchain"].get("libclang_library") or
+                roles != report["toolchain"].get("native_role_backend")):
+            raise SourceError("Clang driver, library or native role backend differs from inventory; regenerate inventory")
+    check_toolchain()
     clang._bind("getTypeKindSpelling", String, C.c_uint)
     clang._bind("getPointeeType", Type, Type)
     clang._bind("getArrayElementType", Type, Type)
     clang._bind("getArraySize", C.c_longlong, Type)
     clang._bind("Type_getSizeOf", C.c_longlong, Type)
-    records, functions, scalar_types = {}, {}, {}
+    clang._bind("isConstQualifiedType", C.c_uint, Type)
+    records, functions, scalar_types, readonly_types = {}, {}, {}, set()
     source = SourceContext(root, report["scope"]["include_prefixes"], exclude_prefixes=report["scope"].get("exclude_prefixes", ()))
+    source.native_role_backend = report["toolchain"]["native_role_backend"]
 
     def remember_scalar(type_):
         spelling = re.sub(r"^(?:(?:const|volatile)\s+)+", "", type_["cpp"])
@@ -62,6 +78,8 @@ def source_types(report, library=None):
         type_ = clang.getCanonicalType(type_)
         kind = clang.string(clang.getTypeKindSpelling(type_.kind))
         cpp = source.normalize(clang.string(clang.getTypeSpelling(type_)))
+        if clang.isConstQualifiedType(type_):
+            readonly_types.add(cpp)
         if kind == "Void":
             return {"kind": "void"}
         if kind == "Bool":
@@ -108,12 +126,17 @@ def source_types(report, library=None):
             # Rethrow has no operand and supplies no new exception type.
             for operand in clang.children(cursor):
                 type_data(clang.getCursorType(operand))
-        if not only_records and kind in FUNCTIONS and not source.exclusion(clang.location(location)["file"]):
-            identifier, _, _ = canonical_identity(clang, cursor, source)
+        if not only_records and not source.exclusion(clang.location(location)["file"]):
+            try:
+                identifier, _, _ = canonical_identity(clang, cursor, source)
+            except InventoryError as error:
+                raise SourceError(str(error)) from error
             if identifier in entries:
                 entry = entries[identifier]
                 parameters = [type_data(clang.getCursorType(c)) for c in clang.children(cursor) if clang.kind(c) == "ParmDecl"]
-                result = type_data(clang.getCursorResultType(cursor))
+                result_type = clang.getCanonicalType(clang.getCursorResultType(cursor))
+                result = type_data(result_type)
+                result_category = "lvalue" if clang.string(clang.getTypeKindSpelling(result_type.kind)) == "LValueReference" else "rvalue"
                 symbols = dict(zip(parameter_names(entry["parameters"]), parameters))
                 if result["kind"] != "void":
                     symbols["result"] = result
@@ -124,7 +147,8 @@ def source_types(report, library=None):
                     symbols["self"] = self_type
                     if entry["qualifiers"]["const"]:
                         symbols["self"] = {**self_type, "cpp": "const " + self_type.get("cpp", "self")}
-                data = {"symbols": symbols, "parameters": parameters, "result": result, "self": self_type,
+                        readonly_types.add(symbols["self"]["cpp"])
+                data = {"symbols": symbols, "parameters": parameters, "result": result, "result_category": result_category, "self": self_type,
                         "source": entry["owner"], "loops": []}
                 # Definition names and body own the contract, even after an
                 # earlier declaration was visited in this translation unit.
@@ -132,12 +156,12 @@ def source_types(report, library=None):
                     functions[identifier] = data
                 if self_type and self_type["kind"] == "record":
                     method = {"target_id": identifier, "parameters": parameters, "result": result,
-                              "qualifiers": entry["qualifiers"], "pure": False}
+                              "result_category": result_category, "qualifiers": entry["qualifiers"], "pure": False}
                     methods = records[self_type["id"]]["methods"].setdefault(clang.string(clang.getCursorSpelling(cursor)), [])
                     if not any(m["target_id"] == identifier for m in methods):
                         methods.append(method)
                 def loops(child):
-                    if child is not cursor and clang.kind(child) in FUNCTIONS | {"LambdaExpr"}:
+                    if child is not cursor and clang.kind(child) in FUNCTION_KINDS | {"LambdaExpr"}:
                         return
                     if clang.kind(child) in {"ForStmt", "WhileStmt", "DoStmt", "CXXForRangeStmt"}:
                         data["loops"].append(source.location(clang.location(clang.getCursorLocation(child))))
@@ -153,11 +177,16 @@ def source_types(report, library=None):
     for profile in report["profiles"]:
         if profile["status"] != "inventoried":
             continue
-        functions, records, scalar_types = {}, {}, {}
+        functions, records, scalar_types, readonly_types = {}, {}, {}, set()
         entries = {entry["id"]: entry for entry in profile["functions"]}
         for command in profile["translation_units"]:
             if command["status"] != "parsed":
                 continue
+            directories = [argument[len("-working-directory="):] for argument in command["arguments"]
+                           if argument.startswith("-working-directory=")]
+            if len(directories) != 1:
+                raise SourceError("inventory has no exact original working directory; regenerate inventory")
+            source.working_directory = Path(directories[0])
             source.constraint_cache.clear()
             with clang.parse(root / command["file"], command["arguments"]) as tu:
                 if any(d["severity"] >= 3 for d in tu.diagnostics()):
@@ -168,13 +197,23 @@ def source_types(report, library=None):
                     content = clang.file_contents(tu.handle, root / dependency["path"])
                     if hashlib.sha256(content).hexdigest() != dependency["sha256"]:
                         raise SourceError(f"stale inventory input: {dependency['path']}")
+                if command.get("native_roles", {}).get("kind") == "native-associated-roles":
+                    try:
+                        tu._native_role_facts = capture_roles(clang, tu, source)
+                    except NativeReplayError as error:
+                        raise SourceError(str(error)) from error
                 visit(clang.getTranslationUnitCursor(tu.handle), entries, only_records=True)
                 for cursor, _ in function_cursors(clang, tu, source):
                     visit(cursor, entries)
+                actual_roles = getattr(tu, "native_role_receipt", {"status": "not-needed; no role-sensitive declarations"})
+                if actual_roles != command.get("native_roles"):
+                    raise SourceError("native source-role evidence differs from inventory; regenerate inventory")
         missing = entries.keys() - functions.keys()
         if missing:
             raise SourceError("original AST binding missing: " + ", ".join(sorted(missing)))
-        results[profile["id"]] = {"functions": functions, "records": records, "scalar_types": scalar_types, "source_root": str(root)}
+        results[profile["id"]] = {"functions": functions, "records": records, "scalar_types": scalar_types,
+                                 "readonly_types": sorted(readonly_types), "source_root": str(root)}
+    check_toolchain()
     return results
 
 

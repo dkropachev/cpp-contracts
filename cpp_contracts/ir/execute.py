@@ -7,7 +7,6 @@ does not discharge source correspondence, safety for all inputs, or progress.
 from dataclasses import dataclass, asdict
 
 from .schema import IRError, validate
-from .identity import implementation_identity
 
 
 @dataclass(frozen=True)
@@ -171,6 +170,12 @@ class Machine:
             return self.load(self.place(node["place"]), node)
         if op == "address":
             return self.place(node["place"])
+        if op == "discard":
+            if node["place"] is not None:
+                self.place(node["place"])
+            else:
+                self.expression(node["expression"])
+            return None
         if op == "convert":
             value = self.expression(node["value"])
             if node["rule"] in {"nonzero", "nonnull"}:
@@ -333,7 +338,7 @@ class Machine:
 
     def call(self, identity, arguments, node=None):
         function = self.functions.get(identity)
-        if not function or function["closure_status"] != "extracted":
+        if not function or function["closure_status"] != "extracted" or function["extraction_status"] != "extracted":
             raise Completion("incomplete", node=node, reason="callee has no complete extracted dependency closure")
         if len(arguments) != len(function["parameters"]):
             raise IRError("incorrect argument count")
@@ -377,14 +382,18 @@ def execute(report, profile_id, function_id, arguments, *, step_limit=10000, all
     object identities and lifetimes. Allocation failure can be injected explicitly.
     """
     validate(report)
-    if report["implementation"]["fingerprint"] != implementation_identity()["fingerprint"]:
+    from .extract import current_implementation
+    if report["implementation"]["fingerprint"] != current_implementation(
+            selected_definitions=tuple(report.get("selected_definitions", [])))["fingerprint"]:
         raise IRError("IR extractor/semantics implementation changed; re-extract before execution")
-    if step_limit <= 0 or (allocation_failure_at is not None and allocation_failure_at < 1):
+    if (type(step_limit) is not int or step_limit <= 0
+            or (allocation_failure_at is not None and (type(allocation_failure_at) is not int or allocation_failure_at < 1))):
         raise IRError("invalid execution bound or allocation failure index")
     profile = next((profile for profile in report["profiles"] if profile["id"] == profile_id), None)
     if profile is None or profile["status"] != "extracted":
         raise IRError("profile was not extracted")
-    machine = Machine(profile["functions"], step_limit, allocation_failure_at, profile_id.rsplit("-", 1)[0])
+    machine = Machine([*profile["functions"], *profile.get("supporting_definitions", [])],
+                      step_limit, allocation_failure_at, profile_id.rsplit("-", 1)[0])
     function = machine.functions.get(function_id)
     if function is None:
         raise IRError("unknown canonical function identity")

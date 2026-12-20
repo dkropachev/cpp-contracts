@@ -56,6 +56,73 @@ Revision and dirty status are `null` when Git cannot determine them. Byte
 fingerprints describe the actual parsed inputs even if the worktree is dirty or
 changes after parsing. The revision alone does not identify those bytes.
 
+`toolchain.driver_executable` contains the selected driver's resolved executable
+`path` and `sha256`. The public `driver_identity(compiler=None)` helper resolves
+the supplied driver or `CLANGXX`/default PATH selection and computes this receipt
+without caching its bytes. Version and resource-directory queries use that exact
+resolved executable; the resource cache also includes its byte hash. This is
+the driver selected for inventory queries and subsequent explicit replay, not
+evidence that compilation-database commands were executed.
+`toolchain.libclang_library` identifies the on-disk file supplying the actual
+bound Clang version symbol through `dladdr`; `Clang.library_identity()` exposes
+the same receipt. An unavailable identity is explicit as
+`{"status": "unresolved", "reason": ...}` and cannot support exact-library replay.
+
+Both file receipts are checked before and after extraction. They cover the
+observed executable/DSO files, not an immutable execution snapshot, interpreter,
+dynamic runtime dependency closure, plugins or complete filesystem probe set.
+The pinned environment remains a separate trust input. Profile
+`input_fingerprint` includes these toolchain receipts; canonical function IDs
+and source/dependency-file fingerprints keep their existing meanings. Consumers
+that require tool identity must join the report's toolchain receipt to the
+function and TU context. Historical reports without receipts remain historical
+evidence; exact-driver/library replay needs a fresh inventory and cannot infer
+those bytes from a matching version string.
+
+`toolchain.native_role_backend` additionally identifies the pinned `clang-query`
+binary, its resolved frontend/runtime library files, the exact query and diagnostic
+serialization commands, and every installed inventory Python module. These bytes
+are checked before and after role capture and enter each profile input fingerprint.
+Moving replay logic into a helper therefore does not hide it from invalidation.
+The native diagnostic format is restricted to Clang 22.1.8 and bounded in time and
+output size. Unexpected, truncated, unresolved or ambiguous evidence fails the
+profile; it cannot supply an empty successful constraint key.
+Native command failures identify their capture phase, configured execution
+budget and executable. A timeout remains a failed profile; it does not establish
+source coverage or successful role extraction.
+Repeated physical source anchors are retained in the native facts. An owner
+actually needed for a callable identity must have an unambiguous role join;
+unrelated external declarations do not establish a global location-uniqueness rule.
+
+Every parsed TU records a verified `native_roles` receipt, including wrappers
+with no functions or role-sensitive declarations. Receipts bind exact original arguments, parsed dependency buffers,
+preprocessing branches/macro expansions, verified file aliases and native
+owner/root/part facts. Source traversal plus a lambda-source supplement exclude
+implicit template instances. The role transport supplies no callable IDs.
+
+Native driver dependency emission also records successful availability probes,
+such as `__has_include`, that libclang did not parse. These are labelled
+`driver_only_dependencies`, separately from the TU's parsed `dependencies`. Their
+paths and bytes are frozen and hashed, and enter observing functions' dependency
+fingerprints. Discovery freezes original parsed bytes while collecting this
+additional native closure. Acceptance uses a new VFS with `fallthrough: false`,
+requires identical original/replayed parsed buffers and preprocessing, and requires
+the native driver closure to equal exactly the frozen parsed and driver-only files.
+Directory aliases create only individual frozen-file entries; they never
+redirect a virtual directory into the live filesystem.
+
+Driver-only dependencies cannot authorize semantic reads whose original bytes
+libclang did not expose. A native raw-lexer guard rejects `#embed`, including
+empty embedded files, macro-expanded filenames and inactive directives. It uses
+CINDEX lexer candidates from the original buffers and bounded native raw-token
+`StartOfLine` evidence; it does not infer embedded paths from source text.
+Ordinary macro stringification remains supported when its hash has a unique
+non-directive native record. Clean `#` and `%:` introducers are supported by the
+guard; cleaned or ambiguous introducer evidence fails explicitly. Inactive embed
+directives remain unsupported because repeated includes can have different
+active branches at the same physical offset. The guard format/flags and its
+implementation bytes enter the backend receipt and profile fingerprints.
+
 A profile result has `id`, `status`, `reason`, `translation_units`, `excluded`
 counts and `functions`. Status is `inventoried`, `unexamined`, `unsupported` or
 `tool-error`. A rejected or failed translation unit prevents publication of a
@@ -101,17 +168,67 @@ different types for the same defaulted source declaration reject the profile.
 spellings to downstream AST consumers; native types retain their evaluated state.
 
 Identities combine canonical Clang USRs with canonical types and associated
-constraint records. Records retain AST-bound `requires` tokens, concept
-identities/type-constraint arguments and expanded AST declarations for clauses
-whose keywords are concealed by macros. Clang's USRs alone collide for some
+constraint records. Records retain native expression kinds, canonical types,
+bound declaration roles, operators and literal tokens, plus concept identities
+and type-constraint arguments. When CINDEX flattens a requires-expression and
+omits dependent member names, its expanded semantic declaration supplies the
+requirement body; only that compiler-rendered text is tokenized. Bound names
+come from the AST and member selectors retain their member names. The same key
+representation applies to directly spelled and macro-generated declarations.
+Source-anchored compilation warnings must match the original
+CAPI parse in order, location and message. The closed native driver and query
+must produce identical warning and note records after resolving only captured
+VFS file aliases. Those records enter each TU receipt. Errors, unknown output,
+unfrozen paths and changed or missing diagnostics remain unsupported.
+
+`capture_query(clang, tu, source, *, queries, transport_id, timeout=120,
+max_bytes=134217728, expected=None)` is the public transaction for additional
+native matcher transports. `queries` must be a bounded immutable tuple of single
+commands: the existing traversal/output settings and balanced `match` commands.
+Clang interprets matcher semantics. Command files, control characters and other
+commands are rejected. A versioned transport identifier and the actual calling
+module's file identity bind the static producer. The result contains
+`raw_output` bytes and a schema 1 `native-query-transaction` receipt. The receipt
+binds the exact commands, framing format, original TU arguments and working
+directory, parsed and driver-only bytes, preprocessing, diagnostics, native
+tools and output digest. The same closed transaction supplies associated roles;
+there is no second replay policy for a custom matcher.
+
+An optional `expected` previous result must retain its raw bytes and complete
+receipt. Their digest and receipt fingerprint must agree. Every deterministic
+input field must match the fresh transaction. A native dump's temporary pointer
+addresses can change between processes, so fresh raw bytes have their own
+digest. Consumers must validate their typed records, original source context
+and unique canonical joins; a query-local pointer is never a persistent callable
+identity. Generic framing checks do not assign endpoint semantics. A selected
+constructor or owning-record destructor observation alone proves no cleanup
+schedule. Existing associated-role receipts keep exact normalized-role and
+historical replay checks; changed producer receipts require fresh inventory.
+
+Associated roles come from native AST ownership, not from the presence of a
+direct CINDEX expression: return-type `decltype`, default arguments, `noexcept`,
+conditional `explicit` and constructor initializers are excluded. Native Expr
+and TypeLoc ownership also recovers constraints CINDEX flattened into reference
+children. Reference candidates retain native canonical USRs and bound argument
+order; missing, ambiguous or uncovered roots fail explicitly. Already represented
+expressions and opaque RequiresExpr records keep their existing key form.
+Clang's USRs alone collide for some
 dependent member-pointer overloads and omit associated constraints. Anonymous contexts
 also need a root-relative source anchor because distinct lambdas can have the
 same USR. Internal-linkage functions include their relative source path. Named
 overloads survive body edits and checkout relocation; moving an anonymous
 function's source anchor can change its identity. Implicit template-call
-specializations resolve to their source template when both share the template's
-physical source location. Explicit specializations have distinct declarations
-and retain their own identity.
+specializations resolve to their source template using native declaration
+provenance and matching expansion/spelling locations. Explicit specialization
+declarations retain their own identity even when one macro expansion emits the
+primary template and specialization together.
+For an out-of-line implicit member, CINDEX may place the instance's canonical
+cursor at its definition while the source template canonicalizes at an earlier
+declaration. If both native definitions exist, their declaration-name expansion
+and spelling anchors must agree to use the same source pattern. An extent or
+borrowed return-type location cannot establish that correspondence. The existing
+explicit-source-specialization exclusion still applies. This corrects affected
+implicit reference targets; no historical failed inventory receives fabricated IDs.
 
 Anonymous-type location decorations resolve include-path aliases such as
 `src/core/../net/header.hh` to the same physical root-relative file. This
@@ -119,6 +236,23 @@ normalization applies only to Clang's location decorations outside quoted
 semantic literals. Physical declaration anchors and strict qualified-name
 validation remain in force; `type_observations` retain each TU's original
 qualified and display name spellings.
+
+Macro-obscured anonymous contexts additionally retain spelling anchors. If
+distinct canonical declarations in one live TU still share an identity, the
+profile is explicitly unsupported rather than merging them. For example,
+repeating the same inner lambda macro within one outer expansion can make
+Clang's USR, expansion and spelling anchors indistinguishable. No ordinal
+identity is invented for that case.
+
+The corrected constraint representation changes IDs for affected constrained
+functions from earlier development revisions. Those inventories, sidecar
+bindings and cached evidence must be regenerated. Already-correct direct
+unconstrained function/lambda IDs retain their anchors and key representation;
+historical results are never relabelled with a newly computed identity.
+Formerly omitted variable-template constraints on standard-library constructors
+now contribute to their keys. Formerly misclassified declarator or initializer
+expressions no longer contribute. These are intentional identity corrections,
+requiring fresh inventories and reviewed downstream bindings.
 
 Ordinary libclang traversal omits compiler-generated implicit functions.
 Lambda call operators are recovered from the actual closure declaration; this
