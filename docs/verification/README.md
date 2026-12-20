@@ -141,6 +141,12 @@ is published only after all final freshness checks. These are immutable run
 artifacts, not a mutable shared success cache. A failed run returns no previous
 success and does not read previous generated projects.
 
+Each completed generated target also retains `result.json`. Successful full
+checks copy the actual executable, crate theorem and verdict into regular files
+under `checked-artifacts/`, checking their hashes against the original outputs.
+These copies remain readable outside the container, where Bazel's absolute
+convenience symlinks may no longer resolve.
+
 Bindings include source revision and dirty state, source/dependency/IR
 fingerprints, the full typed contract including models and optional handwritten
 proof hash, type contracts, profile input/definitions, original toolchain,
