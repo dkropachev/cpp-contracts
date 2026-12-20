@@ -4,6 +4,7 @@ import copy
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -14,6 +15,73 @@ from cpp_contracts.executable.codegen.actions import (
 from cpp_contracts.executable.codegen.check import assess, implementation_identity, require_current_artifacts
 from cpp_contracts.verification.check import snapshot
 from cpp_contracts.executable.codegen import EntryConfig, ObservableScalarStrategy, kernel_cache_closure
+from cpp_contracts.executable.codegen.certificate import prepare_compilation_certificate
+
+
+class CertificateBindingTests(unittest.TestCase):
+    """Artifact reification tests, not Compiles witnesses or semantic acceptance."""
+
+    @staticmethod
+    def literal_values(text):
+        definitions = {}
+        for line in text.splitlines():
+            if " = " not in line:
+                continue
+            name, body = line.split(" = ", 1)
+            if body.startswith("["):
+                definitions[name] = bytes(map(int, re.findall(r"\d+", body)))
+            elif " ++ " in body:
+                first, second = body.split(" ++ ")
+                definitions[name] = definitions[first] + definitions[second]
+            else:
+                definitions[name] = definitions[body]
+        return definitions
+
+    def test_literal_goal_binds_every_byte_and_cannot_reuse_changed_artifact(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            models = root / "models"
+            models.mkdir()
+            (models / "antt-project.json").write_text('{"name":"synthetic_model"}')
+            tools = SimpleNamespace(antt_root=root / "antt")
+            for name in ("lib", "lib/native"):
+                (tools.antt_root / name).mkdir(parents=True, exist_ok=True)
+            mir, elf = root / "input.mir", root / "output.elf"
+            # Cross literal and append boundaries; include all possible byte values.
+            mir.write_bytes(bytes(range(256)) * 5 + b"\x00\xff")
+            elf.write_bytes(b"\x7fELF" + bytes(range(255, -1, -1)) * 3)
+            inputs = []
+            for index in range(3):
+                plan = prepare_compilation_certificate(mir, elf, "record {}",
+                    {"Rattle.codegen": models}, root / str(index), tools)
+                self.assertEqual(plan["outcome"], "unproved")
+                text = (root / str(index) / "inputs/src/Lib.antt").read_text()
+                values = self.literal_values(text)
+                self.assertEqual(values["mir_bytes"], mir.read_bytes())
+                self.assertEqual(values["elf_bytes"], elf.read_bytes())
+                inputs.append(text)
+                gate = (root / str(index) / "gate/src/Lib.antt").read_text()
+                self.assertIn("pub checked_compiles : Compiles mir_bytes elf_bytes", gate)
+                self.assertIn("checked_compiles = compiled", gate)
+                self.assertIn("pub checked_built : IsBuiltFrom", gate)
+                self.assertNotIn("record {}", gate)
+                if index == 0:
+                    mir.write_bytes(mir.read_bytes()[:-1] + b"\xfe")
+                else:
+                    elf.write_bytes(elf.read_bytes()[:-1] + b"\x01")
+            self.assertNotEqual(inputs[0], inputs[1])
+            self.assertNotEqual(inputs[1], inputs[2])
+
+    def test_certificate_cannot_replace_goal_modules_or_standard_library(self):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for name in ("std", "native", "artifact_inputs", "artifact_gate", "artifact_candidate"):
+                with self.subTest(name=name), self.assertRaises(BackendError):
+                    prepare_compilation_certificate(root / "mir", root / "elf", "record {}",
+                        {name: root}, root / "output", SimpleNamespace(antt_root=root))
+            self.assertFalse((root / "output").exists())
 
 
 def graph_fixture():

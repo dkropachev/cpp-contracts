@@ -42,9 +42,17 @@ collector retained actual verified MIR and an ELF whose noted replay matched
 the published verdict bytes. A separate complete-cache inspection ran both
 kernels but returned 3: the proved kernel reached its default 50-million-step
 task limit in a heap lemma. It emitted no requested theorem statements or
-transitive censuses. This result supplies no completed independent kernel
-receipt for the selected function, entry or whole-program theorem. O3 and the
-artifact-specific backend refinement remain unproved.
+transitive censuses. That failed result is retained unchanged.
+
+A finite 200-million-step retry used the same complete producer DAG and exact
+17 cache inventories. Both kernels completed without limited tasks and printed
+all 11 requested roots with axiom-free transitive censuses. The selected
+function has 18,461 dependencies, main has 18,575, and `Program.theorem` has
+46,461. The latter states `IsVerified` for the actual quoted crates and entry.
+The whole command still returned 1: its final global guard rejected loaded
+`Prim.Axiom.ac` and `Prim.Axiom.lem`. The raw failure and scoped root statements
+are retained separately. No axiom allowlist or dependency removal was used.
+O3 and the artifact-specific backend refinement remain unproved.
 
 After a successful shared full check, the collector reads its actual Bazel
 `RattleVerdict` action and transitive inputs. Sliced, trial, foreign-image,
@@ -88,6 +96,12 @@ or cycles are rejected. The caller must preserve the raw graph and all cache
 bytes and run the real checker. This helper neither checks proof terms nor
 certifies that mathematical dependencies are complete.
 
+The development [certificate checker](certificate.md) reifies literal MIR and
+ELF bytes into a mandatory `Compiles` goal. Its derived `IsBuiltFrom` root
+requires an actual proof of that goal. It does not extract erased compiler
+postconditions into proof terms. The concrete backend witness, typed compiler
+model environment, and equality to the quoted program remain missing.
+
 ## Remaining acceptance
 
 - Complete O3 checks and regenerate both presets using the accepted environment and final
@@ -95,8 +109,8 @@ certifies that mathematical dependencies are complete.
   remain development dependencies in this branch.
 - Retain and independently inspect the actual source/IR/MIR relation, build
   theorem instantiation, kernel evidence and exact emitted bytes.
-- Check the generated observable entry's MIR and establish its process claim
-  through an artifact-specific backend refinement theorem.
+- Retain the generated observable entry's checked MIR relation and establish
+  its process claim through an artifact-specific backend refinement theorem.
 - Compose source-to-compiler-IR evidence with the selected backend theorem and
   issue 17's ABI/link/runtime/process treatment.
 - Exercise incorrect transformation/body fixtures with real proof failures;
