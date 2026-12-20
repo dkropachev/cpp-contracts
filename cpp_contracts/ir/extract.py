@@ -471,7 +471,10 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                                 lowerer.source_context = {
                                     "profile_id": profile["id"], "context": context,
                                     "translation_unit": evidence["file"], "working_directory": directory,
-                                    "arguments": list(arguments), "dependencies": copy.deepcopy(evidence["dependencies"])}
+                                    "arguments": list(arguments), "dependencies": copy.deepcopy(evidence["dependencies"]),
+                                    "toolchain": copy.deepcopy(inputs["toolchain"]),
+                                    "profile_input_fingerprint": profile["input_fingerprint"],
+                                    "source_revision": inputs["source_revision"], "source_dirty": inputs["source_dirty"]}
                                 parameters, result_type, body = lowerer.lower(cursor)
                                 observation = {"parameters": parameters, "result_type": result_type, "body": body,
                                                "extraction_status": "extracted", "unsupported": []}
