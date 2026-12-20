@@ -10,14 +10,17 @@ import shlex
 import subprocess
 
 from .clang import Clang
+from .toolchain import driver_identity
 
 
 FUNCTION_KINDS = {"FunctionDecl", "CXXMethod", "CXXConstructor", "CXXDestructor",
-                  "ConversionFunction", "FunctionTemplate"}
+                  "CXXConversion", "FunctionTemplate"}
 TEMPLATE_KINDS = {"ClassTemplate", "ClassTemplatePartialSpecialization", "FunctionTemplate"}
 PARAMETER_KINDS = {"TemplateTypeParameter", "NonTypeTemplateParameter", "TemplateTemplateParameter"}
 EXCLUDED_PARTS = {"test", "tests", "app", "apps", "vendor", "vendored", "third_party",
                   "third-party", "external", "generated", "build", "_build", ".git"}
+ANONYMOUS_LOCATION = re.compile(
+    r'''"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|\((?P<decoration>lambda|unnamed struct|unnamed class|unnamed union|anonymous struct|anonymous class|anonymous union) at (?P<filename>.*?):(?P<line>[0-9]+):(?P<column>[0-9]+)\)''')
 
 
 class InventoryError(ValueError):
@@ -60,10 +63,15 @@ class Source:
     def normalize(self, value):
         # Normalize Clang's anonymous-type location decorations, not arbitrary
         # command defines or template string values which can affect semantics.
-        for decoration in ("lambda", "unnamed struct", "unnamed class", "unnamed union",
-                           "anonymous struct", "anonymous class", "anonymous union"):
-            value = value.replace(f"({decoration} at {self.root}/", f"({decoration} at ")
-        return value
+        def location(match):
+            if match["filename"] is None or not Path(match["filename"]).is_absolute():
+                return match[0]
+            physical = self.absolute(match["filename"])
+            if not physical.is_relative_to(self.root):
+                return match[0]
+            return f"({match['decoration']} at {self.path(physical)}:{match['line']}:{match['column']})"
+
+        return ANONYMOUS_LOCATION.sub(location, value)
 
     def location(self, location):
         return {**location, "file": self.path(location["file"]) if location["file"] else None}
@@ -343,6 +351,11 @@ def _function(clang, cursor, source, macros, is_lambda=False):
                                         "name": clang.string(clang.getCursorSpelling(child)),
                                         "extent": source.extent(clang, child)})
     qualified = "::".join([item["name"] or "(anonymous)" for item in contexts] + [name])
+    observed_parents, parent = [], clang.getCursorSemanticParent(cursor)
+    while parent.kind and clang.kind(parent) not in {"TranslationUnit", "InvalidFile", "NoDeclFound"}:
+        observed_parents.append(clang.string(clang.getCursorSpelling(parent)) or "(anonymous)")
+        parent = clang.getCursorSemanticParent(parent)
+    observed_qualified = "::".join([*reversed(observed_parents), name])
     # The public deleted predicate applies only to CXXMethodDecl. Clang's
     # semantic declaration printer also retains deletion of a free function,
     # including deletion introduced by a macro or a C++26 diagnostic reason.
@@ -378,6 +391,8 @@ def _function(clang, cursor, source, macros, is_lambda=False):
             "implicit_defaulted_exception": source_type["implicit_defaulted_exception"],
             "type_observations": [{"signature": source.normalize(clang.string(clang.getTypeSpelling(type_))),
                                    "canonical_signature": source.normalize(clang.string(clang.getTypeSpelling(clang.getCanonicalType(type_)))),
+                                   "qualified_name": observed_qualified,
+                                   "display_name": clang.string(clang.getCursorDisplayName(cursor)),
                                    "exception_specification": clang.getCursorExceptionSpecificationType(cursor)}],
             "access": {0: "none", 1: "public", 2: "protected", 3: "private"}[clang.getCXXAccessSpecifier(cursor)],
             "annotation_required": True, "declarations": [declaration],
@@ -526,7 +541,7 @@ def _extract(clang, tu, source, translation_unit):
 
 
 @lru_cache(maxsize=8)
-def _resource_directory(compiler):
+def _resource_directory(compiler, executable_sha256):
     result = subprocess.run([compiler, "-print-resource-dir"], capture_output=True, text=True, check=True)
     directory = Path(result.stdout.strip()).resolve(strict=True)
     if not (directory / "include/stddef.h").is_file():
@@ -577,7 +592,9 @@ def _arguments(command, root, profile, mode_flags, target, cpu, resource_directo
         if argument.startswith(("-fmodules", "-fmodule-", "-include-pch")) or argument.startswith("@"):
             raise InventoryError("modules, PCH and response files require an expanded compilation database")
         cleaned.append(argument)
-    resource_directory = resource_directory or _resource_directory(os.environ.get("CLANGXX", "clang++"))
+    if resource_directory is None:
+        driver = driver_identity()
+        resource_directory = _resource_directory(driver["path"], driver["sha256"])
     cleaned += ["-resource-dir=" + resource_directory, "-working-directory=" + str(directory), "-x", "c++", "-std=" + profile,
                 "--target=" + target, "-march=" + cpu, *mode_flags]
     return filename, cleaned, directory
@@ -642,11 +659,12 @@ def inventory(source_root, compilation_database, profiles, toolchain_lock, *, se
     if not selected <= declared.keys():
         raise InventoryError("unknown profile(s): " + ", ".join(sorted(selected - declared.keys())))
     clang = Clang(library)
+    library_receipt = clang.library_identity()
     clang_version = clang.string(clang.getClangVersion())
     if lock["clang_version"] not in clang_version.split():
         raise InventoryError(f"libclang version {clang_version!r} differs from lock {lock['clang_version']}")
-    driver = os.environ.get("CLANGXX", "clang++")
-    driver_version = subprocess.run([driver, "--version"], capture_output=True, text=True, check=True).stdout.splitlines()[0]
+    driver = driver_identity()
+    driver_version = subprocess.run([driver["path"], "--version"], capture_output=True, text=True, check=True).stdout.splitlines()[0]
     if lock["clang_version"] not in driver_version.split():
         raise InventoryError(f"Clang driver version {driver_version!r} differs from lock {lock['clang_version']}")
     git = ["git", "--no-optional-locks", "-c", "safe.directory=" + str(source.root), "-C", str(source.root)]
@@ -654,11 +672,14 @@ def inventory(source_root, compilation_database, profiles, toolchain_lock, *, se
                               capture_output=True, text=True, check=False)
     dirty = subprocess.run([*git, "status", "--porcelain", "--", "."],
                            capture_output=True, text=True, check=False)
+    toolchain = {"libclang": clang_version, "driver": driver_version,
+                 "driver_executable": driver, "libclang_library": library_receipt,
+                 "resource_directory": _resource_directory(driver["path"], driver["sha256"]),
+                 "lock_fingerprint": digest(lock)}
     report = {"schema_version": 1, "kind": "source-inventory", "source_root": str(source.root),
               "source_revision": revision.stdout.strip() if revision.returncode == 0 else None,
               "source_dirty": bool(dirty.stdout.strip()) if dirty.returncode == 0 else None,
-              "toolchain": {"libclang": clang_version, "driver": driver_version,
-                            "resource_directory": _resource_directory(driver), "lock_fingerprint": digest(lock)},
+              "toolchain": toolchain,
               "profile_definitions": profile_data,
               "scope": {"include_prefixes": list(include_prefixes), "exclude_prefixes": list(exclude_prefixes),
                         "parse_excluded_translation_units": parse_excluded_translation_units,
@@ -677,7 +698,8 @@ def inventory(source_root, compilation_database, profiles, toolchain_lock, *, se
         try:
             for command in commands:
                 filename, arguments, directory = _arguments(command, source.root, dialect, flags,
-                                                             profile_data["target"], profile_data["cpu"])
+                                                             profile_data["target"], profile_data["cpu"],
+                                                             toolchain["resource_directory"])
                 tu_source = Source(source.root, include_prefixes, directory, exclude_prefixes)
                 exclusion = source.exclusion(filename)
                 if exclusion and not parse_excluded_translation_units:
@@ -710,12 +732,14 @@ def inventory(source_root, compilation_database, profiles, toolchain_lock, *, se
                 else:
                     _finish(entries, dependencies, source)
                     result["functions"] = sorted(entries.values(), key=lambda item: item["id"])
-                    result["input_fingerprint"] = digest({"profile": profile_data, "lock": lock,
+                    result["input_fingerprint"] = digest({"profile": profile_data, "lock": lock, "toolchain": toolchain,
                                                           "translation_units": result["translation_units"]})
         except InventoryError as error:
             result.update(status="unsupported", reason=str(error), functions=[])
         except (OSError, RuntimeError) as error:
             result.update(status="tool-error", reason=str(error), functions=[])
+    if driver_identity(driver["path"]) != driver or clang.library_identity() != library_receipt:
+        raise InventoryError("Clang driver or loaded-library file changed during inventory")
     visibility = {}
     for result in report["profiles"]:
         for entry in result["functions"]:

@@ -56,6 +56,29 @@ Revision and dirty status are `null` when Git cannot determine them. Byte
 fingerprints describe the actual parsed inputs even if the worktree is dirty or
 changes after parsing. The revision alone does not identify those bytes.
 
+`toolchain.driver_executable` contains the selected driver's resolved executable
+`path` and `sha256`. The public `driver_identity(compiler=None)` helper resolves
+the supplied driver or `CLANGXX`/default PATH selection and computes this receipt
+without caching its bytes. Version and resource-directory queries use that exact
+resolved executable; the resource cache also includes its byte hash. This is
+the driver selected for inventory queries and subsequent explicit replay, not
+evidence that compilation-database commands were executed.
+`toolchain.libclang_library` identifies the on-disk file supplying the actual
+bound Clang version symbol through `dladdr`; `Clang.library_identity()` exposes
+the same receipt. An unavailable identity is explicit as
+`{"status": "unresolved", "reason": ...}` and cannot support exact-library replay.
+
+Both file receipts are checked before and after extraction. They cover the
+observed executable/DSO files, not an immutable execution snapshot, interpreter,
+dynamic runtime dependency closure, plugins or complete filesystem probe set.
+The pinned environment remains a separate trust input. Profile
+`input_fingerprint` includes these toolchain receipts; canonical function IDs
+and source/dependency-file fingerprints keep their existing meanings. Consumers
+that require tool identity must join the report's toolchain receipt to the
+function and TU context. Historical reports without receipts remain historical
+evidence; exact-driver/library replay needs a fresh inventory and cannot infer
+those bytes from a matching version string.
+
 A profile result has `id`, `status`, `reason`, `translation_units`, `excluded`
 counts and `functions`. Status is `inventoried`, `unexamined`, `unsupported` or
 `tool-error`. A rejected or failed translation unit prevents publication of a
@@ -64,6 +87,11 @@ launcher wrappers require an expanded compilation database and are reported
 unsupported. Clang diagnostics retain severity and original source locations.
 
 Function records contain:
+
+Conversion operators use libclang's `CXXConversion` cursor kind; conversion
+function templates use `FunctionTemplate`. Both use the shared function cursor
+traversal and canonical identity scheme, including references to instantiated
+conversion templates.
 
 | Field | Meaning |
 | --- | --- |
@@ -76,7 +104,7 @@ Function records contain:
 | `macro_provenance` | Macro expansion and definition locations for generated function declarations. |
 | `references` | Referenced function identities and call/reference locations; `external` marks symbols outside the annotation scope. This is not permission to assume their contracts. |
 | `translation_units` | Observing compile-command contexts, retaining distinct flags for the same source file. |
-| `implicit_defaulted_exception`, `type_observations` | Whether an implicit defaulted exception specification was normalized to its unevaluated source declaration; raw function types and exception-specification values for each observing TU context. |
+| `implicit_defaulted_exception`, `type_observations` | Whether an implicit defaulted exception specification was normalized to its unevaluated source declaration; observed types, exception values and unnormalized qualified/display names for each observing TU context. |
 | `source_fingerprint`, `dependency_fingerprint` | Conservative source and transitive-input hashes. |
 | `profile_visibility` | Visible/absent for inventoried profiles; otherwise the profile's explicit status. |
 
@@ -107,6 +135,13 @@ function's source anchor can change its identity. Implicit template-call
 specializations resolve to their source template when both share the template's
 physical source location. Explicit specializations have distinct declarations
 and retain their own identity.
+
+Anonymous-type location decorations resolve include-path aliases such as
+`src/core/../net/header.hh` to the same physical root-relative file. This
+normalization applies only to Clang's location decorations outside quoted
+semantic literals. Physical declaration anchors and strict qualified-name
+validation remain in force; `type_observations` retain each TU's original
+qualified and display name spellings.
 
 Ordinary libclang traversal omits compiler-generated implicit functions.
 Lambda call operators are recovered from the actual closure declaration; this

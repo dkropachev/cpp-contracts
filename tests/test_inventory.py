@@ -1,6 +1,7 @@
 """Integration checks against the pinned real Clang AST, not mock cursors."""
 
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from cpp_contracts.inventory import (InventoryError, SourceContext, canonical_identity,
-                                     compilation_arguments, function_cursors, inventory, source_function_type)
+                                     compilation_arguments, driver_identity, function_cursors, inventory, source_function_type)
 from cpp_contracts.inventory.clang import Clang
 
 
@@ -44,6 +45,19 @@ class InventoryTests(unittest.TestCase):
 
     def by_name(self, profile):
         return {entry["qualified_name"]: entry for entry in profile["functions"]}
+
+    def copy_driver(self):
+        original = driver_identity()
+        resource = Path(subprocess.run([original["path"], "-print-resource-dir"],
+                                       capture_output=True, text=True, check=True).stdout.strip()).resolve()
+        directory = self.root / "driver"
+        (directory / "bin").mkdir(parents=True)
+        # Preserve the native driver's runtime/resource layout in this temporary
+        # prefix without changing the pinned installed executable or libraries.
+        (directory / "lib64").symlink_to(resource.parents[1], target_is_directory=True)
+        executable = directory / "bin/clang-test"
+        shutil.copy2(original["path"], executable)
+        return executable
 
     def test_all_profiles_and_core_constructs(self):
         report = self.run_inventory()
@@ -101,6 +115,9 @@ class InventoryTests(unittest.TestCase):
             method_template = next(entry for entry in entries if entry["qualified_name"] == "sample::Hidden::method_template")
             self.assertEqual(method_template["qualifiers"]["ref"], "&&")
             self.assertTrue(method_template["qualifiers"]["const"])
+            conversion = next(entry for entry in entries if entry["qualified_name"] == "sample::Hidden::operator bool")
+            self.assertEqual(conversion["kind"], "CXXConversion")
+            self.assertEqual(conversion["result_type"], "bool")
             if profile["id"].endswith("release"):
                 self.assertIn("sample::release_only", names)
             else:
@@ -161,6 +178,55 @@ class InventoryTests(unittest.TestCase):
         new = self.by_name(after)["sample::invoke"]
         self.assertNotEqual(old["dependency_fingerprint"], new["dependency_fingerprint"])
         self.assertTrue(any(ref["usr"].endswith("@F@overloaded#I#") and not ref["external"] for ref in new["references"]))
+
+    def test_actual_driver_selection_and_same_version_mutation_invalidate_receipts(self):
+        executable = self.copy_driver()
+        environment = {"CLANGXX": executable.name,
+                       "PATH": str(executable.parent) + os.pathsep + os.environ.get("PATH", "")}
+        with patch.dict(os.environ, environment):
+            selected = driver_identity()
+            self.assertEqual(selected["path"], str(executable.resolve()))
+            run = subprocess.run
+            with patch("cpp_contracts.inventory.extract.subprocess.run", wraps=run) as calls:
+                before = self.run_inventory(selected_profiles=["c++23-dev"])
+                with executable.open("ab") as stream:
+                    stream.write(b"\0inventory-driver-mutation\0")
+                after = self.run_inventory(selected_profiles=["c++23-dev"])
+                resource_queries = [call for call in calls.call_args_list if call.args[0][-1] == "-print-resource-dir"]
+                self.assertEqual(len(resource_queries), 2)
+        self.assertEqual(before["toolchain"]["driver_executable"], selected)
+        self.assertNotEqual(selected["sha256"], after["toolchain"]["driver_executable"]["sha256"])
+        self.assertEqual(before["toolchain"]["driver"], after["toolchain"]["driver"])
+        old, new = before["profiles"][0], after["profiles"][0]
+        self.assertEqual(old["status"], "inventoried", old)
+        self.assertEqual(new["status"], "inventoried", new)
+        self.assertNotEqual(old["input_fingerprint"], new["input_fingerprint"])
+        self.assertEqual({entry["id"] for entry in old["functions"]}, {entry["id"] for entry in new["functions"]})
+        old_dependencies = {entry["id"]: entry["dependency_fingerprint"] for entry in old["functions"]}
+        self.assertEqual(old_dependencies, {entry["id"]: entry["dependency_fingerprint"] for entry in new["functions"]})
+        receipt = after["toolchain"]["libclang_library"]
+        self.assertIn("path", receipt)
+        with Path(receipt["path"]).open("rb") as stream:
+            self.assertEqual(receipt["sha256"], hashlib.file_digest(stream, "sha256").hexdigest())
+
+    def test_driver_mutation_during_extraction_prevents_report_publication(self):
+        executable = self.copy_driver()
+        parse = Clang.parse
+        changed = False
+
+        def parse_then_mutate(clang, path, arguments):
+            nonlocal changed
+            unit = parse(clang, path, arguments)
+            if not changed:
+                with executable.open("ab") as stream:
+                    stream.write(b"\0changed-during-extraction\0")
+                changed = True
+            return unit
+
+        with patch.dict(os.environ, {"CLANGXX": str(executable)}):
+            with patch.object(Clang, "parse", parse_then_mutate):
+                with self.assertRaisesRegex(InventoryError, "changed during inventory"):
+                    self.selected()
 
     def test_internal_linkage_same_basename_stays_distinct(self):
         self.commands = []
@@ -245,7 +311,7 @@ class InventoryTests(unittest.TestCase):
                     clang.parse(self.root / "src/first.cc", [])
                 dispose.assert_called_once()
 
-    def test_source_cursor_bindings_cover_every_inventory_identity(self):
+    def assert_source_cursor_bindings(self):
         profile = self.selected()
         clang, found = Clang(), set()
         entries = {entry["id"]: entry for entry in profile["functions"]}
@@ -260,6 +326,9 @@ class InventoryTests(unittest.TestCase):
                     self.assertEqual(source_function_type(clang, cursor, source)["canonical_signature"],
                                      entries[identifier]["canonical_signature"])
         self.assertEqual(found, {entry["id"] for entry in profile["functions"]})
+
+    def test_source_cursor_bindings_cover_every_inventory_identity(self):
+        self.assert_source_cursor_bindings()
 
     def test_generated_wrapper_tus_parse_in_scope_headers_without_annotations(self):
         generated = self.root / "build/checkheaders/api.hh.cc"
@@ -305,6 +374,103 @@ const char* body_text(const char* text = "= delete") {
         profile = next(item for item in report["profiles"] if item["id"] == "c++26-dev")
         self.assertEqual(profile["status"], "inventoried", profile)
         self.assertEqual(profile["functions"][0]["classification"], "deleted")
+
+    def test_conversion_operators_share_discovery_identity_and_references(self):
+        (self.root / "include/conversions.hh").write_text('''
+#pragma once
+struct Convert {
+    explicit operator bool() const & noexcept { return true; }
+    operator int() && { return 1; }
+    operator double() const = delete;
+    template<class T> explicit operator T*() const { return nullptr; }
+    template<class T> operator T() const = delete;
+};
+struct Declared { explicit operator bool() const; };
+template<class T> struct BoxConvert { explicit operator T() const noexcept { return T{}; } };
+#define BOOL_CONVERSION explicit operator bool() const noexcept { return true; }
+struct MacroConvert { BOOL_CONVERSION };
+''')
+        (self.root / "src/first.cc").write_text('''
+#include "conversions.hh"
+Declared::operator bool() const { return true; }
+bool use(const Convert& value) { return static_cast<bool>(value); }
+int* use_template(const Convert& value) { return static_cast<int*>(value); }
+bool use_box(const BoxConvert<bool>& value) { return static_cast<bool>(value); }
+''')
+        (self.root / "src/second.cc").write_text('#include "conversions.hh"\n')
+        for profile in self.run_inventory()["profiles"]:
+            self.assertEqual(profile["status"], "inventoried", profile)
+            entries = profile["functions"]
+            conversions = [entry for entry in entries if "::operator " in entry["qualified_name"]]
+            self.assertEqual(len(conversions), 8)
+            names = self.by_name(profile)
+            boolean = names["Convert::operator bool"]
+            self.assertEqual(boolean["kind"], "CXXConversion")
+            self.assertEqual(boolean["signature"], "bool () const & noexcept")
+            self.assertEqual(boolean["result_type"], "bool")
+            self.assertTrue(boolean["qualifiers"]["const"])
+            self.assertEqual(boolean["qualifiers"]["ref"], "&")
+            self.assertEqual(names["Convert::operator int"]["qualifiers"]["ref"], "&&")
+            self.assertEqual(names["Convert::operator double"]["classification"], "deleted")
+            templates = [entry for entry in conversions if entry["kind"] == "FunctionTemplate"]
+            self.assertEqual(len(templates), 2)
+            self.assertEqual({entry["classification"] for entry in templates}, {"definition", "deleted"})
+            self.assertTrue(all(entry["qualifiers"]["const"] for entry in templates))
+            declared = names["Declared::operator bool"]
+            self.assertEqual(declared["owner"]["file"], "src/first.cc")
+            self.assertEqual(len(declared["declarations"]), 2)
+            self.assertEqual(len(declared["translation_units"]), 2)
+            self.assertEqual(names["MacroConvert::operator bool"]["macro_provenance"][0]["name"], "BOOL_CONVERSION")
+            for name in ("use", "use_template", "use_box"):
+                references = names[name]["references"]
+                self.assertTrue(references)
+                self.assertTrue(all(reference["id"] in {entry["id"] for entry in conversions}
+                                    and not reference["external"] for reference in references))
+        self.assert_source_cursor_bindings()
+
+    def test_anonymous_context_paths_follow_physical_header_identity(self):
+        (self.root / "src/net").mkdir()
+        (self.root / "src/core").mkdir()
+        (self.root / "src/net/shared.hh").write_text('''
+#pragma once
+template<class Visitor> void visit(Visitor&& visitor) {
+    auto generic = [&](auto* value) { return visitor(*value); };
+    int value = 0;
+    generic(&value);
+}
+inline auto closure = [] { return 1; };
+''')
+        self.commands = []
+        for directory, include in (("net", "shared.hh"), ("core", "../net/shared.hh")):
+            file = self.root / f"src/{directory}/unit.cc"
+            file.write_text(f'#include "{include}"\n')
+            self.commands.append({"directory": str(self.root), "file": str(file),
+                                  "arguments": ["clang++", "-c", str(file)]})
+        self.write_commands()
+        original_ids = None
+        for profile in self.run_inventory()["profiles"]:
+            self.assertEqual(profile["status"], "inventoried", profile)
+            lambdas = [entry for entry in profile["functions"] if entry["kind"] == "LambdaCallOperator"]
+            self.assertEqual(len(lambdas), 2)
+            for entry in lambdas:
+                self.assertEqual(len(entry["translation_units"]), 2)
+                self.assertNotIn("../", entry["qualified_name"])
+                self.assertTrue(all(context.get("anonymous_anchor", {}).get("file", "src/net/shared.hh") == "src/net/shared.hh"
+                                    for context in entry["contexts"]))
+                observed = {observation["qualified_name"] for observation in entry["type_observations"]}
+                self.assertEqual(len(observed), 2)
+                self.assertTrue(any("/src/core/../net/shared.hh" in name for name in observed))
+            identities = {entry["id"] for entry in profile["functions"]}
+            if original_ids is None:
+                original_ids = identities
+            self.assertEqual(identities, original_ids)
+        self.assert_source_cursor_bindings()
+        self.commands = self.commands[:1]
+        self.write_commands()
+        self.assertEqual({entry["id"] for entry in self.selected()["functions"]}, original_ids)
+        source = SourceContext(self.root, ["."])
+        literal = f'Value<"(lambda at {self.root}/src/core/../net/shared.hh:3:20)">'
+        self.assertEqual(source.normalize(literal), literal)
 
     def test_defaulted_exception_inference_preserves_source_identity_and_observations(self):
         header = self.root / "include/deferred.hh"
