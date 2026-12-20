@@ -372,7 +372,7 @@ def capture_native_ast(clang, tu, source, source_context, *, timeout=60, max_buf
         joins = _joins(nodes, locations, declarations)
         joined = {item["target_id"] for item in joins if item["status"] == "joined"}
         required = {item["id"] for item in declarations if item["is_definition"] and not item["defaulted"]
-                    and not item["deleted"] and item["kind"] != "FunctionTemplate"}
+                    and not item["deleted"]}
         if not required <= joined:
             raise IRError("native AST source declarations differ in location/type from the original parsed definitions")
     # Recheck original buffers and compiler files after every replay operation.

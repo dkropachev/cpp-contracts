@@ -119,11 +119,34 @@ class Lowerer:
             self.fail(cursor, "conversion requires an extension")
         return self.node(cursor, "convert", type_=type_, value=value, rule=rule)
 
+    def discarded(self, cursor):
+        """Evaluate effects without imposing an lvalue-to-rvalue conversion."""
+        c, children = self.clang, self.clang.children(cursor)
+        kind = c.kind(cursor)
+        type_ = self.type(c.getCursorType(cursor), cursor)
+        if kind == "ParenExpr" or (kind in {"CXXStaticCastExpr", "CStyleCastExpr"} and type_["kind"] == "void"):
+            expressions = [child for child in children if c.kind(child) not in {"TypeRef", "TemplateRef", "NamespaceRef"}]
+            if len(expressions) != 1:
+                self.fail(cursor, "discarded expression has no unique operand")
+            return self.discarded(expressions[0])
+        if kind == "DeclRefExpr" or (kind == "UnaryOperator" and c.operator(cursor, "Unary") == "*"):
+            return self.node(cursor, "discard", place=self.expression(cursor, True), expression=None)
+        if kind == "BinaryOperator" and c.operator(cursor, "Binary") == ",":
+            left, right = (self.discarded(child) for child in children)
+            return self.node(cursor, "binary", operator=",", left=left, right=right,
+                             domain=self.domain(left["type"]), requires=[], evaluation="left-before-right")
+        if kind == "ConditionalOperator":
+            return self.node(cursor, "conditional", condition=self.expression(children[0]),
+                             then=self.discarded(children[1]), **{"else": self.discarded(children[2])})
+        return self.node(cursor, "discard", place=None, expression=self.expression(cursor))
+
     def expression(self, cursor, place=False):
         c, children = self.clang, self.clang.children(cursor)
         kind = c.kind(cursor)
         type_ = self.type(c.getCursorType(cursor), cursor)
         if kind in {"UnexposedExpr", "ParenExpr", "CXXStaticCastExpr", "CStyleCastExpr"}:
+            if not place and kind in {"CXXStaticCastExpr", "CStyleCastExpr"} and type_["kind"] == "void":
+                return self.discarded(cursor)
             expressions = [child for child in children if c.kind(child) not in {"TypeRef", "TemplateRef", "NamespaceRef"}]
             if len(expressions) != 1:
                 self.fail(cursor, "unexposed or cast expression has no unique operand")
@@ -172,7 +195,8 @@ class Lowerer:
                 return self.node(cursor, "assign", type_=type_, place=target, value=value, operator=operator,
                                  domain=self.domain(target["type"]), requires=self.guards(operator[:-1], target["type"]),
                                  evaluation="right-before-left")
-            left, right = (self.expression(child) for child in children)
+            left = self.discarded(children[0]) if operator == "," else self.expression(children[0])
+            right = self.expression(children[1])
             if operator not in {"+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^", "==", "!=", "<", "<=", ">", ">=", "&&", "||", ","}:
                 self.fail(cursor, "binary operator requires an extension: " + operator)
             if operator not in {"&&", "||", ","} and (self.effectful(left) or self.effectful(right)):
@@ -299,7 +323,7 @@ class Lowerer:
             return self.node(cursor, "nop")
         if kind.endswith("Stmt"):
             self.fail(cursor, "statement requires a control-flow extension: " + kind)
-        return self.node(cursor, "evaluate", expression=self.expression(cursor))
+        return self.node(cursor, "evaluate", expression=self.discarded(cursor))
 
     def substatement(self, cursor):
         body = self.statement(cursor)
