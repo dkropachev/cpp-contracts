@@ -219,6 +219,15 @@ type invariants and handwritten proof byte hashes. Every obligation and
 `proof_status` starts unproved. Annotation state and proof success remain
 separate. No Rattle/AnTT proof is claimed by this module.
 
+Source metadata records native Clang top-level const qualification separately
+from type spellings in `readonly_types`. The expression parser accepts this
+set through its `readonly_types` keyword; direct callers using source-derived
+types must supply it. Pure source calls retain reference result categories and
+constness, including through snapshots and compatible conditional branches.
+Distinct dependent/symbolic types retain their original canonical spelling for
+model argument compatibility. Handwritten proof links must resolve within the
+same adjacent directory; links to another directory are rejected.
+
 Run the real Clang fixtures in the pinned container:
 
 ```sh

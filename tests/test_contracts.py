@@ -295,6 +295,75 @@ struct Convertible { explicit operator bool() const noexcept { return true; } };
             self.assertEqual(fresh["profiles"][0]["functions"][0]["source_fingerprint"], self.report["profiles"][0]["functions"][0]["source_fingerprint"])
             self.assertIn("stale", self.errors(lint(fresh)))
 
+    def test_symbolic_models_preserve_distinct_original_template_parameters(self):
+        header = self.root / "api.hh"
+        header.write_text(header.read_text() + "\nnamespace sample { template<class T, class U> void distinct(T x, U y) {} }\n")
+        self.rescan()
+        entry = self.entry("sample::distinct")
+        self.annotate(entry, "//@ model accepts(x) -> bool = x == x\n//@ requires accepts(x)\n//@ ensures y == y\n//@ throws false\n//@ modifies nothing")
+        self.assertEqual(lint(self.report)["status"], "passed")
+        path = self.root / (entry["owner"]["file"] + ".contracts.hpp")
+        original = path.read_text()
+        for before, after in (("requires accepts(x)", "requires accepts(y)"), ("ensures y == y", "ensures x == y")):
+            with self.subTest(after=after):
+                path.write_text(original.replace(before, after))
+                self.assertIn("invalid-predicate", self.errors(lint(self.report)))
+
+    def test_pure_reference_receivers_preserve_constness_and_value_category(self):
+        header = self.root / "api.hh"
+        header.write_text(header.read_text().replace("    Counter copy() const", "    Counter& alias() { return *this; }\n    const Counter& view() const { return *this; }\n    Counter&& moved() { return static_cast<Counter&&>(*this); }\n    int const_get() const & { return 3; }\n    int mut_get() { return 4; }\n    Counter copy() const"))
+        self.rescan()
+        getters = [e for e in self.entries if e["qualified_name"] == "sample::Counter::get"]
+        for entry in getters:
+            self.pure(entry)
+        for name in ("alias", "view", "moved", "const_get", "mut_get"):
+            self.pure(self.entry("sample::Counter::" + name))
+        target = self.entry("sample::Counter::enter")
+        self.annotate(target, "//@ requires true\n//@ ensures self.alias().get() == 1\n//@ ensures self.moved().get() == 2\n//@ ensures self.view().const_get() == 3\n//@ ensures (true ? self.alias() : self.alias()).get() == 1\n//@ ensures old(self.view()).const_get() == 3\n//@ throws false\n//@ modifies nothing")
+        result = lint(self.report)
+        self.assertEqual(result["status"], "passed", result["diagnostics"])
+        typed = next(c for c in result["contracts"] if c["target_id"] == target["id"])
+        calls = [e["left"]["value"] for e in typed["predicates"]["ensures"]]
+        self.assertEqual(calls[0]["dependency"], next(e["id"] for e in getters if e["qualifiers"]["ref"] == "&"))
+        self.assertEqual(calls[1]["dependency"], next(e["id"] for e in getters if e["qualifiers"]["ref"] == "&&"))
+        self.assertTrue(calls[0]["self"]["lvalue"])
+        self.assertTrue(calls[2]["self"]["readonly"])
+        self.assertEqual(calls[3]["dependency"], calls[0]["dependency"])
+        self.assertTrue(calls[4]["self"]["readonly"])
+        path = self.root / (target["owner"]["file"] + ".contracts.hpp")
+        original = path.read_text()
+        for expression in ("self.view().mut_get() == 4", "old(self.view()).mut_get() == 4",
+                           "(true ? self.alias() : self.view()).mut_get() == 4"):
+            with self.subTest(expression=expression):
+                path.write_text(original.replace("self.view().const_get() == 3", expression))
+                self.assertIn("invalid-predicate", self.errors(lint(self.report)))
+
+    def test_pointer_constness_distinguishes_object_from_pointee(self):
+        header = self.root / "api.hh"
+        header.write_text(header.read_text() + "\nnamespace sample { inline void pointer_slots(int *const *fixed, const int **writable) {} }\n")
+        self.rescan()
+        entry = self.entry("sample::pointer_slots")
+        self.annotate(entry, "//@ requires true\n//@ ensures true\n//@ throws false\n//@ modifies writable[0]\n//@ modifies fixed[0][0]")
+        result = lint(self.report)
+        self.assertEqual(result["status"], "passed", result["diagnostics"])
+        path = self.root / (entry["owner"]["file"] + ".contracts.hpp")
+        path.write_text(path.read_text().replace("modifies writable[0]", "modifies fixed[0]"))
+        self.assertIn("invalid-predicate", self.errors(lint(self.report)))
+
+    def test_handwritten_proof_symlink_cannot_escape_adjacent_directory(self):
+        entry = self.entry("sample::Counter::enter")
+        self.annotate(entry, "//@ requires true\n//@ ensures true\n//@ throws false\n//@ modifies nothing\n//@ proof linked.antt")
+        proofs = self.root / "other"
+        proofs.mkdir()
+        (proofs / "external.antt").write_text("-- unproved input outside adjacent directory\n")
+        (self.root / "linked.antt").symlink_to(proofs / "external.antt")
+        result = lint(self.report)
+        self.assertIn("invalid-predicate", self.errors(result))
+        (self.root / "linked.antt").unlink()
+        (self.root / "local.antt").write_text("-- adjacent unproved input\n")
+        (self.root / "linked.antt").symlink_to(self.root / "local.antt")
+        self.assertEqual(lint(self.report)["status"], "passed")
+
     def test_each_invalid_predicate_rejected_independently(self):
         entry = self.entry("sample::Counter::enter")
         path = self.root / (entry["owner"]["file"] + ".contracts.hpp")

@@ -52,7 +52,8 @@ def source_types(report, library=None):
     clang._bind("getArrayElementType", Type, Type)
     clang._bind("getArraySize", C.c_longlong, Type)
     clang._bind("Type_getSizeOf", C.c_longlong, Type)
-    records, functions, scalar_types = {}, {}, {}
+    clang._bind("isConstQualifiedType", C.c_uint, Type)
+    records, functions, scalar_types, readonly_types = {}, {}, {}, set()
     source = SourceContext(root, report["scope"]["include_prefixes"], exclude_prefixes=report["scope"].get("exclude_prefixes", ()))
 
     def remember_scalar(type_):
@@ -67,6 +68,8 @@ def source_types(report, library=None):
         type_ = clang.getCanonicalType(type_)
         kind = clang.string(clang.getTypeKindSpelling(type_.kind))
         cpp = source.normalize(clang.string(clang.getTypeSpelling(type_)))
+        if clang.isConstQualifiedType(type_):
+            readonly_types.add(cpp)
         if kind == "Void":
             return {"kind": "void"}
         if kind == "Bool":
@@ -118,7 +121,9 @@ def source_types(report, library=None):
             if identifier in entries:
                 entry = entries[identifier]
                 parameters = [type_data(clang.getCursorType(c)) for c in clang.children(cursor) if clang.kind(c) == "ParmDecl"]
-                result = type_data(clang.getCursorResultType(cursor))
+                result_type = clang.getCanonicalType(clang.getCursorResultType(cursor))
+                result = type_data(result_type)
+                result_category = "lvalue" if clang.string(clang.getTypeKindSpelling(result_type.kind)) == "LValueReference" else "rvalue"
                 symbols = dict(zip(parameter_names(entry["parameters"]), parameters))
                 if result["kind"] != "void":
                     symbols["result"] = result
@@ -129,6 +134,7 @@ def source_types(report, library=None):
                     symbols["self"] = self_type
                     if entry["qualifiers"]["const"]:
                         symbols["self"] = {**self_type, "cpp": "const " + self_type.get("cpp", "self")}
+                        readonly_types.add(symbols["self"]["cpp"])
                 data = {"symbols": symbols, "parameters": parameters, "result": result, "self": self_type,
                         "source": entry["owner"], "loops": []}
                 # Definition names and body own the contract, even after an
@@ -137,7 +143,7 @@ def source_types(report, library=None):
                     functions[identifier] = data
                 if self_type and self_type["kind"] == "record":
                     method = {"target_id": identifier, "parameters": parameters, "result": result,
-                              "qualifiers": entry["qualifiers"], "pure": False}
+                              "result_category": result_category, "qualifiers": entry["qualifiers"], "pure": False}
                     methods = records[self_type["id"]]["methods"].setdefault(clang.string(clang.getCursorSpelling(cursor)), [])
                     if not any(m["target_id"] == identifier for m in methods):
                         methods.append(method)
@@ -158,7 +164,7 @@ def source_types(report, library=None):
     for profile in report["profiles"]:
         if profile["status"] != "inventoried":
             continue
-        functions, records, scalar_types = {}, {}, {}
+        functions, records, scalar_types, readonly_types = {}, {}, {}, set()
         entries = {entry["id"]: entry for entry in profile["functions"]}
         for command in profile["translation_units"]:
             if command["status"] != "parsed":
@@ -179,7 +185,8 @@ def source_types(report, library=None):
         missing = entries.keys() - functions.keys()
         if missing:
             raise SourceError("original AST binding missing: " + ", ".join(sorted(missing)))
-        results[profile["id"]] = {"functions": functions, "records": records, "scalar_types": scalar_types, "source_root": str(root)}
+        results[profile["id"]] = {"functions": functions, "records": records, "scalar_types": scalar_types,
+                                 "readonly_types": sorted(readonly_types), "source_root": str(root)}
     check_toolchain()
     return results
 

@@ -17,15 +17,18 @@ class ExpressionError(ValueError):
 
 
 def same(left, right):
-    """Ignore source spelling, but preserve record identity and machine width."""
+    """Preserve symbolic identity; concrete types use record IDs and machine width."""
+    if left.get("kind") == "symbolic" or right.get("kind") == "symbolic":
+        return left == right
     return {k: v for k, v in left.items() if k != "cpp"} == {k: v for k, v in right.items() if k != "cpp"}
 
 
 class Parser:
-    def __init__(self, text, symbols, records, models=None, *, phase="ensures", domain="mathematical", location=None):
+    def __init__(self, text, symbols, records, models=None, *, phase="ensures", domain="mathematical", location=None, readonly_types=()):
         self.text, self.symbols, self.records = text, symbols, records
         self.models, self.phase, self.domain = models or {}, phase, domain
         self.location = location or {}
+        self.readonly_types = frozenset(readonly_types)
         self.tokens, offset = [], 0
         while offset < len(text):
             if not text[offset:].strip():
@@ -52,6 +55,9 @@ class Parser:
 
     def node(self, op, type_, **data):
         return {"op": op, "type": type_, "source": self.location, **data}
+
+    def readonly(self, type_):
+        return type_.get("cpp") in self.readonly_types
 
     def require(self, node, kind):
         if node["type"]["kind"] != kind:
@@ -114,7 +120,9 @@ class Parser:
                     yes, no = self.machine_pair(yes, no)
             if not same(yes["type"], no["type"]):
                 raise ExpressionError("conditional branches have incompatible types")
-            left = self.node("conditional", yes["type"], condition=left, then=yes, otherwise=no)
+            left = self.node("conditional", yes["type"], condition=left, then=yes, otherwise=no,
+                             lvalue=bool(yes.get("lvalue")) and bool(no.get("lvalue")),
+                             readonly=bool(yes.get("readonly")) or bool(no.get("readonly")))
         return left
 
     def machine_pair(self, left, right):
@@ -158,7 +166,7 @@ class Parser:
             if token == "exception" and self.snapshot:
                 raise ExpressionError("exception does not exist in the entry snapshot")
             node = self.node("symbol", self.symbols[token], name=token, lvalue=token != "result",
-                             readonly=self.symbols[token].get("cpp", "").startswith("const "))
+                             readonly=self.readonly(self.symbols[token]))
         else:
             raise ExpressionError(f"unknown symbol {token!r}")
         while self.peek() in {".", "->", "["}:
@@ -169,7 +177,7 @@ class Parser:
                 if node["type"]["kind"] not in {"array", "pointer"}:
                     raise ExpressionError("indexing requires an array or pointer")
                 node = self.node("index", node["type"]["pointee"], base=node, index=index, lvalue=True,
-                                 readonly=node["type"]["pointee"].get("cpp", "").startswith("const ") or
+                                 readonly=self.readonly(node["type"]["pointee"]) or
                                  (node["type"]["kind"] == "array" and bool(node.get("readonly"))),
                                  obligations=[{"kind": "valid-index-and-lifetime", "status": "unproved"}])
             else:
@@ -179,7 +187,7 @@ class Parser:
                         raise ExpressionError("-> requires pointer")
                     type_ = type_["pointee"]
                     node = self.node("dereference", type_, value=node, lvalue=True,
-                                     readonly=type_.get("cpp", "").startswith("const "),
+                                     readonly=self.readonly(type_),
                                      obligations=[{"kind": "valid-pointer-and-lifetime", "status": "unproved"}])
                 record = self.records.get(type_.get("id"))
                 if record is None:
@@ -191,7 +199,7 @@ class Parser:
                     if name not in record["fields"]:
                         raise ExpressionError(f"unknown field {name!r}")
                     node = self.node("field", record["fields"][name], base=node, name=name, lvalue=bool(node.get("lvalue")),
-                                     readonly=bool(node.get("readonly")) or record["fields"][name].get("cpp", "").startswith("const "))
+                                     readonly=bool(node.get("readonly")) or self.readonly(record["fields"][name]))
         return node
 
     def arguments(self):
@@ -220,6 +228,7 @@ class Parser:
             self.domain, self.snapshot = previous_domain, previous_snapshot
             if name == "old":
                 return self.node("old", value["type"], value=value, snapshot="function-entry",
+                                 lvalue=bool(value.get("lvalue")), readonly=bool(value.get("readonly")),
                                  obligations=[{"kind": "snapshot-value-and-reachable-heap", "status": "unproved"}])
             if name == "math":
                 if value["type"]["kind"] not in {"integer", "mathematical-integer"}:
@@ -243,6 +252,7 @@ class Parser:
             raise ExpressionError(f"model {name!r} argument types do not match")
         return self.node("antt-predicate" if model.get("antt") else "model-call", model["result"],
                          name=name, arguments=args, dependency=model.get("target_id"),
+                         lvalue=model.get("result_category") == "lvalue", readonly=self.readonly(model["result"]),
                          trust="unproved", obligations=[{"kind": "model-correspondence", "status": "unproved"}])
 
     def member_call(self, base, record, name):
