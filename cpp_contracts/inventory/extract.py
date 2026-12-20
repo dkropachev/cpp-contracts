@@ -121,19 +121,22 @@ def _constraint_key(clang, cursor, source):
     cache_key = (cursor.kind, cursor.xdata, *cursor.data)
     if cache_key in source.constraint_cache:
         return source.constraint_cache[cache_key]
-    children = clang.children(cursor)
-    initializer_boundary = None
-    if clang.kind(cursor) == "CXXConstructor":
-        # A constructor's member-initializer list is implementation, not an
-        # associated constraint. Token annotations distinguish this colon from
-        # a conditional-expression colon nested inside a constraint.
-        colon = next((token for token in clang.tokens(cursor, annotate=True)
-                      if token["spelling"] == ":" and clang.kind(token["cursor"]) == "CXXConstructor"), None)
-        if colon is not None:
-            initializer_boundary = source.location(colon["location"])
     def key(declaration):
         canonical = clang.getCanonicalCursor(declaration)
         return (canonical.kind, canonical.xdata, *canonical.data)
+
+    children = clang.children(cursor)
+    initializer_boundary = None
+    if clang.kind(cursor) in {"CXXConstructor", "FunctionTemplate"}:
+        # A constructor's member-initializer list is implementation, not an
+        # associated constraint. Token annotations distinguish this colon from
+        # a conditional-expression colon nested inside a constraint. CINDEX
+        # exposes a constructor template and its initializer colon as
+        # FunctionTemplate, without an intervening CXXConstructor cursor.
+        colon = next((token for token in clang.tokens(cursor, annotate=True)
+                      if token["spelling"] == ":" and key(token["cursor"]) == key(cursor)), None)
+        if colon is not None:
+            initializer_boundary = source.location(colon["location"])
 
     bindings = {}
     binding_names = {}

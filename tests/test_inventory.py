@@ -307,6 +307,56 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual({entry["id"] for entry in before["functions"] if entry["qualified_name"] == "sample::member_constraint"},
                          {entry["id"] for entry in after["functions"] if entry["qualified_name"] == "sample::member_constraint"})
 
+    def test_constructor_templates_separate_constraints_from_initializers(self):
+        header = self.root / "include/constructor.hh"
+        header.write_text('''
+#include <functional>
+struct Base {};
+struct Constructor : Base {
+    int n;
+    template<class T> requires (sizeof(T) > 0 ? true : false)
+    Constructor(T);
+    template<class T> requires (sizeof(T) > 1 ? true : false)
+    Constructor(T);
+};
+template<class U> requires (sizeof(U) > 0 ? true : false)
+Constructor::Constructor(U) : Base(), n(1) {}
+template<class V> requires (sizeof(V) > 1 ? true : false)
+Constructor::Constructor(V) : Base(), n(1) {}
+inline std::function<void()> callback([] {});
+''')
+        for name in ("first", "second"):
+            (self.root / f"src/{name}.cc").write_text('#include "constructor.hh"\n')
+        before = self.run_inventory()
+        for profile in before["profiles"]:
+            self.assertEqual(profile["status"], "inventoried", profile)
+            constructors = [entry for entry in profile["functions"]
+                            if entry["qualified_name"] == "Constructor::Constructor"]
+            self.assertEqual(len(constructors), 2)
+            self.assertEqual(len({entry["id"] for entry in constructors}), 2)
+            self.assertTrue(all(len(entry["translation_units"]) == 2 for entry in constructors))
+            self.assertTrue(all(len(entry["declarations"]) == 2 for entry in constructors))
+        header.write_text(header.read_text().replace("Base(), n(1)", "Base{}, n(2)"))
+        after = self.run_inventory()
+        for old, new in zip(before["profiles"], after["profiles"]):
+            self.assertEqual(new["status"], "inventoried", new)
+            old_entries = {entry["id"]: entry for entry in old["functions"]
+                           if entry["qualified_name"] == "Constructor::Constructor"}
+            new_entries = {entry["id"]: entry for entry in new["functions"]
+                           if entry["qualified_name"] == "Constructor::Constructor"}
+            self.assertEqual(old_entries.keys(), new_entries.keys())
+            self.assertTrue(all(old_entries[key]["source_fingerprint"] != new_entries[key]["source_fingerprint"]
+                                for key in old_entries))
+        header.write_text(header.read_text().replace("sizeof(T) > 1", "sizeof(T) > 2")
+                          .replace("sizeof(V) > 1", "sizeof(V) > 2"))
+        changed = self.selected()
+        self.assertEqual(changed["status"], "inventoried", changed)
+        old_ids = {entry["id"] for entry in before["profiles"][0]["functions"]
+                   if entry["qualified_name"] == "Constructor::Constructor"}
+        new_ids = {entry["id"] for entry in changed["functions"]
+                   if entry["qualified_name"] == "Constructor::Constructor"}
+        self.assertEqual(len(old_ids & new_ids), 1)
+
     def test_constructor_failures_dispose_native_resources(self):
         clang = Clang()
         with patch.object(clang, "createIndex", wraps=clang.createIndex) as create:
