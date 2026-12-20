@@ -61,3 +61,24 @@ source/contract/dependency/model/profile/toolchain invalidation, supported profi
 and trust reports, annotation backlog, and separate progress premises are still
 mandatory. The eventual suite must integrate issue 13's retained CLI/CI artifacts.
 The scalar integration probe is useful development evidence only.
+
+## Configured stateful-source integration checkpoint
+
+The fork now retains actual configured include-only contexts and adjacent
+sidecars for the gate and semaphore headers. The configuration adapter checks
+the original header-probe manifest, full compilation context and original
+header/probe hashes. It refreshes generated bindings with the shared parser and
+canonical identity APIs; it does not alter ready clauses or model meanings.
+Two pending gate constructor identities were explicitly migrated because the
+real `SEASTAR_SSTRING` configuration uses a different canonical string type than
+the earlier standalone smoke context. The fork retains that migration record.
+
+Actual lifetime extraction found 41 gate and 77 semaphore functions and passed
+annotation lint for both headers, while reporting every complete function
+unsupported. The first source-located gate blocker is its default member
+initializer at `gate.hh:76`. Semaphore members require template specialization
+rules, including `try_wait` at `semaphore.hh:453`. Subsequent generic record
+subobject, object-layout, root-state and ownership-predicate semantics also
+remain required. These are concrete integration diagnostics, not source proofs
+or satisfaction of any required semantic area. Shared source assessments keep
+unsupported and pending states visible and remain globally unproved.
