@@ -25,11 +25,14 @@ def implementation_identity():
     modules = [{"module": "cpp_contracts.lifetime." + path.stem,
                 "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
                for path in sorted(Path(__file__).parent.glob("*")) if path.suffix in {".py", ".antt"}]
+    import cpp_contracts.contracts as contracts_package
+    contract_root = Path(contracts_package.__file__).parent
+    helpers = {name: hashlib.sha256((contract_root / name).read_bytes()).hexdigest() for name in ("__init__.py", "source.py")}
     doc = Path(__file__).resolve().parents[2] / "docs/lifetime/README.md"
     specification = {"sha256": hashlib.sha256(doc.read_bytes()).hexdigest()} if doc.is_file() else {"state": "not-packaged"}
     return {"extractor": "cpp_contracts.lifetime", "semantics": SEMANTICS,
-            "modules": modules, "specification": specification,
-            "fingerprint": digest({"modules": modules, "specification": specification, "semantics": SEMANTICS})}
+            "modules": modules, "shared_record_helpers": helpers, "specification": specification,
+            "fingerprint": digest({"modules": modules, "shared_record_helpers": helpers, "specification": specification, "semantics": SEMANTICS})}
 
 
 def validate_type(value):
