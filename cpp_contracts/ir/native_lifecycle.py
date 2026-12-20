@@ -194,6 +194,11 @@ def _span(node, locations):
     if not location:
         raise IRError("native lifecycle node has no captured source range")
     value = copy.deepcopy(location["range"])
+    # Native ordinary locations share the same underlying point for spelling
+    # and expansion. deepcopy preserves that alias; each coordinate needs its
+    # own endpoint before adding the final token length exactly once.
+    value["end"] = {key: dict(point) if isinstance(point, dict) else point
+                    for key, point in value["end"].items()}
     raw = node.get("range", {}).get("end", {})
     for key in ("spelling", "expansion"):
         endpoint = value.get("end", {}).get(key)
