@@ -154,7 +154,10 @@ def _snapshot(positive_run, kernel_audit, rattle_root, abi, external_models):
     audit = _read(kernel_audit)
     return {"positive_receipt": _file(positive_run / "status.json"), "actual_graph": _file(positive_run / "actions.json"),
             "kernel_audit": _file(kernel_audit), "program": _program_context(audit),
-            "abi": asdict(abi), "signatures": {name: asdict(signature) for name, signature in signatures.items()},
+            "abi": asdict(abi),
+            "signatures": {name: {"parameters": [asdict(parameter) for parameter in signature.parameters],
+                                   "result": asdict(signature.result)}
+                           for name, signature in signatures.items()},
             "generated_inputs": generated, "source_generated_inputs": observed,
             "source_binding": materialization["source_binding"], "source_manifest": materialization["source_manifest"],
             "ordered_actual_MIR_link_inputs": ordered, "actual_verdict_action": action,

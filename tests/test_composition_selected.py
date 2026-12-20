@@ -109,6 +109,21 @@ class SelectedCompositionTests(unittest.TestCase):
         self.assertEqual(revalidate_selected(report, **self.arguments)["outcome"], "unproved")
         self.assertTrue(any("CanLink" in edge for edge in report["conditional_edges"]))
 
+    def test_saved_report_round_trip_preserves_freshness_and_rejects_changes(self):
+        report = self.prepare()
+        saved = json.loads((self.root / "assessment/report.json").read_text())
+        self.assertEqual(report, saved)
+        self.assertEqual(saved["inputs"]["signatures"], {
+            "leaf": {"parameters": [{"bits": 32}], "result": {"bits": 32}},
+            "bridge": {"parameters": [{"bits": 32}], "result": {"bits": 32}},
+            "main": {"parameters": [], "result": {"bits": 8}},
+        })
+        self.assertTrue(revalidate_selected(saved, **self.arguments)["current"])
+        self.assertFalse(revalidate_selected(saved, **self.arguments,
+                                            abi=replace(SelectedAbi(), stack_pointer_mod_16=0))["current"])
+        saved["inputs"]["signatures"]["leaf"]["parameters"][0]["bits"] = 8
+        self.assertFalse(revalidate_selected(saved, **self.arguments)["current"])
+
     def test_actual_runtime_bytes_link_order_abi_and_external_model_invalidate(self):
         report = self.prepare()
         runtime = self.execution / "runtime/core.rtb"
