@@ -77,6 +77,10 @@ the linter rejects the block. A canonical ID cannot have duplicate blocks.
 Full original signatures, source ownership and fingerprints are checked again
 when lint runs. The original source is reparsed with the exact inventoried
 commands, and parsed dependency bytes must still match the inventory.
+The selected driver and loaded libclang files must match the inventory's exact
+file receipts before and after revalidation; matching version text alone is
+insufficient. Each sidecar profile binding includes the inventory's complete
+input fingerprint, including those tool identities and compile contexts.
 Source, dependency, macro, compile-option, profile and toolchain changes require
 fresh inventory and reviewed bindings. Diagnostics carry sidecar or original
 source locations.
@@ -102,14 +106,23 @@ an unproved bounds/lifetime obligation. `modifies` accepts addressable original
 parameters, fields or indexed footprints, or the explicit empty footprint
 `nothing`. Each line names one footprint; repeat the line for multiple entries.
 
-Typed exceptional outcomes can name an original record type:
+Typed exceptional outcomes can name an original record type or a canonical
+integer/bool type observed in the original AST:
 
 ```cpp
 //@ throws project::Error : exception.code != 0
+//@ throws unsigned int : exception == 64
 ```
 
 The `exception` symbol has that original type only within this outcome.
-Unknown or ambiguous exception types fail. A plain boolean `throws` clause
+Scalar payloads retain their original Clang width and signedness, including
+types recovered directly from throw operands. Use the observed canonical C++
+spelling (`unsigned int`, for example); guessed widths, unobserved spellings,
+unsupported scalar kinds and unknown or ambiguous exception types fail.
+Comparing an integer payload uses the same explicit `to-math` conversion as
+other mathematical predicates. Source metadata exposes these exact types in
+`scalar_types`; each typed outcome retains `exception_type` on its boolean
+predicate AST and binds `exception` with that type. A plain boolean `throws` clause
 specifies the exceptional outcome without binding an exception object.
 Exceptional guarantees, `noexcept` consistency, frame validity and all other
 truth claims remain proof obligations.
@@ -163,7 +176,11 @@ predicate and an unproved proof obligation; it supplies no trusted axiom.
 A source member is callable from specifications only when its own canonical
 contract has the explicit argument-free `//@ pure` marker. Calls resolve one
 matching original overload and emit the canonical callee dependency and an
-unproved `model-correspondence` obligation. The marker permits typing a call;
+unproved `model-correspondence` obligation. Overload selection considers
+original declarations before checking whether the
+selected declaration is marked pure. A less-preferred pure overload cannot
+replace an unmarked original winner. Function `result` receivers also retain
+the original reference return category. The marker permits typing a call;
 it does not establish purity, contract readiness or correctness. In particular,
 an internal pending/unproved getter cannot become a trusted dependency in the
 proof backend. `on_owner_shard` can be declared beside its type as a named AnTT
@@ -206,6 +223,16 @@ type invariants and handwritten proof byte hashes. Every obligation and
 `proof_status` starts unproved. Annotation state and proof success remain
 separate. No Rattle/AnTT proof is claimed by this module.
 
+Source metadata records native Clang top-level const qualification separately
+from type spellings in `readonly_types`. The expression parser accepts this
+set through its `readonly_types` keyword; direct callers using source-derived
+types must supply it and the function's `result_category` for postconditions.
+Pure source calls retain reference result categories and
+constness, including through snapshots and compatible conditional branches.
+Distinct dependent/symbolic types retain their original canonical spelling for
+model argument compatibility. Handwritten proof links must resolve within the
+same adjacent directory; links to another directory are rejected.
+
 Run the real Clang fixtures in the pinned container:
 
 ```sh
@@ -221,6 +248,6 @@ type-local models/invariants, named predicates, loop anchors, ghost resources
 and six declared profiles. Regression inputs also cover incomplete predicates,
 generated-name collisions, qualified pure receivers, const indexed footprints,
 new include dependencies, exceptional ternaries, machine conditional literals,
-malformed inventory shapes and CLI source-file preservation.
+malformed inventory shapes, exact scalar exceptional payloads and CLI source-file preservation.
 Actual Seastar sidecars and experiment evidence live
 in `dkropachev/seastar`, as required by the repository boundary.

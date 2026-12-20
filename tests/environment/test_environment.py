@@ -68,9 +68,14 @@ class EvidenceTests(unittest.TestCase):
             with self.subTest(blocked=blocked), tempfile.TemporaryDirectory() as directory:
                 path = Path(directory)
                 docker = path / "docker"
-                docker.write_text(f"#!{sys.executable}\nimport sys, time\n"
+                docker.write_text(f"#!{sys.executable}\nimport sys, time, json\nfrom pathlib import Path\n"
                                   f"if sys.argv[1] == {blocked!r}: time.sleep(30)\n"
-                                  "if sys.argv[1] == 'image': print('sha256:test')\n")
+                                  "if sys.argv[1] == 'image': print('sha256:test')\n"
+                                  "if sys.argv[1] == 'run':\n"
+                                  f"    directory = Path({str(path / 'output')!r})\n"
+                                  "    report = json.loads((directory / 'environment-report.json').read_text())\n"
+                                  "    report['status'] = 'partial'\n"
+                                  "    (directory / sys.argv[sys.argv.index('--report-name') + 1]).write_text(json.dumps(report))\n")
                 docker.chmod(0o755)
                 args = SimpleNamespace(output=path / "output", extraction_only=True, seastar=None)
                 with patch.dict(os.environ, {"PATH": str(path) + os.pathsep + os.environ["PATH"]}), \
@@ -84,6 +89,64 @@ class EvidenceTests(unittest.TestCase):
                 self.assertNotIn("environment_cache_key", report)
                 self.assertEqual(len(report["profile_results"]), 6)
 
+    def test_late_container_success_cannot_replace_cancellation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            args = SimpleNamespace(output=path, extraction_only=True, seastar=None)
+            receipt = None
+
+            def docker(command, **kwargs):
+                nonlocal receipt
+                if command[1] == "run":
+                    receipt = path / command[command.index("--report-name") + 1]
+                    self.assertEqual(command[command.index("--user") + 1], f"{os.getuid()}:{os.getgid()}")
+                    self.assertNotIn("--rm", command)
+                    raise subprocess.TimeoutExpired(command, 1)
+                self.assertEqual(command[1], "rm")
+                # Simulate the independent container writer completing during host cleanup.
+                saved = json.loads((path / "environment-report.json").read_text())
+                self.assertEqual(saved["status"], "running")
+                saved["profile_results"][0]["status"] = "running"
+                saved.update(status="passed", environment_cache_key="late-success")
+                receipt.write_text(json.dumps(saved))
+                return subprocess.CompletedProcess(command, 0, "removed", "")
+
+            with patch.object(cli.subprocess, "check_output", return_value="test"), \
+                    patch.object(cli.subprocess, "run", side_effect=docker):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    cli.smoke(args, {"base_image": "test", "platform": "linux/amd64"}, "test")
+            saved = json.loads((path / "environment-report.json").read_text())
+            self.assertEqual(saved["status"], "tool-error")
+            self.assertNotIn("environment_cache_key", saved)
+            self.assertEqual(saved["profile_results"][0]["status"], "tool-error")
+            # Further independent receipt publication still cannot alter the current report.
+            receipt.write_text('{"status":"passed"}')
+            self.assertEqual(json.loads((path / "environment-report.json").read_text())["status"], "tool-error")
+
+    def test_prompt_docker_cleanup_error_invalidates_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            args = SimpleNamespace(output=path, extraction_only=True, seastar=None)
+
+            def docker(command, **kwargs):
+                if command[1] == "run":
+                    receipt = path / command[command.index("--report-name") + 1]
+                    saved = json.loads((path / "environment-report.json").read_text())
+                    saved.update(status="partial", environment_cache_key="candidate")
+                    receipt.write_text(json.dumps(saved))
+                    return subprocess.CompletedProcess(command, 0)
+                self.assertEqual(command[1], "rm")
+                return subprocess.CompletedProcess(command, 1, "", "Cannot connect to the Docker daemon")
+
+            with patch.object(cli.subprocess, "check_output", return_value="test"), \
+                    patch.object(cli.subprocess, "run", side_effect=docker):
+                with self.assertRaisesRegex(RuntimeError, "Container cleanup failed"):
+                    cli.smoke(args, {"base_image": "test", "platform": "linux/amd64"}, "test")
+            saved = json.loads((path / "environment-report.json").read_text())
+            self.assertEqual(saved["status"], "tool-error")
+            self.assertIn("Cannot connect to the Docker daemon", saved["error"])
+            self.assertNotIn("environment_cache_key", saved)
+
     def test_rejection_cannot_be_replaced_by_a_tool_error(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)
@@ -91,6 +154,36 @@ class EvidenceTests(unittest.TestCase):
             self.assertEqual(evidence["exit_code"], 1)
             with self.assertRaisesRegex(RuntimeError, "received 2"):
                 runner.run([sys.executable, "-c", "raise SystemExit(2)"], path, "tool-error", expected=1)
+
+    def test_malformed_setup_never_publishes_null_report(self):
+        for malformed in ["modes", "lock", "receipt"]:
+            with self.subTest(malformed=malformed), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory)
+                (path / "environment").mkdir()
+                profiles = json.loads((ROOT / "environment/profiles.json").read_text())
+                if malformed == "modes":
+                    profiles["modes"] = None
+                (path / "environment/profiles.json").write_text(json.dumps(profiles))
+                lock = {"base_image": "test", "platform": "linux/amd64"}
+                if malformed == "lock":
+                    del lock["base_image"]
+                args = SimpleNamespace(output=path, extraction_only=True, seastar=None)
+
+                def docker(command, **kwargs):
+                    if command[1] == "run":
+                        (path / command[command.index("--report-name") + 1]).write_text("null")
+                        return subprocess.CompletedProcess(command, 0)
+                    return subprocess.CompletedProcess(command, 1, "", "Error response from daemon: No such container: test")
+
+                with patch.object(cli, "ROOT", path), \
+                        patch.object(cli.subprocess, "check_output", return_value="test"), \
+                        patch.object(cli.subprocess, "run", side_effect=docker):
+                    with self.assertRaises((TypeError, KeyError, RuntimeError)):
+                        cli.smoke(args, lock, "test")
+                saved = json.loads((path / "environment-report.json").read_text())
+                self.assertIsInstance(saved, dict)
+                self.assertEqual(saved["status"], "tool-error")
+                self.assertNotIn("environment_cache_key", saved)
 
     def test_success_exit_required_and_failure_output_preserved(self):
         with tempfile.TemporaryDirectory() as directory:

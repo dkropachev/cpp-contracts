@@ -75,6 +75,7 @@ def entries_by_id(report):
             if binding(previous["entry"]) != binding(entry) or stub(previous["entry"])[0] != stub(entry)[0]:
                 raise ContractError("profile-dependent declaration requires separate source configurations: " + entry["qualified_name"])
             previous["profiles"][profile["id"]] = {key: entry[key] for key in ("source_fingerprint", "dependency_fingerprint")}
+            previous["profiles"][profile["id"]]["input_fingerprint"] = profile["input_fingerprint"]
     if not entries:
         raise ContractError("no inventoried functions to bind")
     return entries
@@ -264,7 +265,7 @@ def single(annotations, name, default=None):
     return values[0][0] if values else default
 
 
-def models_for(annotations, symbols, records, location, existing=None):
+def models_for(annotations, symbols, records, location, existing=None, *, readonly_types=()):
     models = dict(existing or {})
     declarations = sorted((line, kind, text) for kind in ("model", "antt") for text, line in annotations.get(kind, []))
     for line, kind, text in declarations:
@@ -280,7 +281,7 @@ def models_for(annotations, symbols, records, location, existing=None):
             raise ContractError("pure models require typed definitions; named AnTT predicates declare an external proof obligation")
         model = {"parameters": [symbols[n] for n in names], "result": type_, "antt": kind == "antt", "source": {**location, "line": line}}
         if body is not None:
-            expression = parse_expression(body, {n: symbols[n] for n in names}, records, models, phase="model", location=model["source"])
+            expression = parse_expression(body, {n: symbols[n] for n in names}, records, models, phase="model", location=model["source"], readonly_types=readonly_types)
             if expression["type"]["kind"] != type_["kind"]:
                 raise ContractError("model body has wrong result type")
             model["definition"] = expression
@@ -302,20 +303,25 @@ def check_function(identifier, annotations, location, item, metadata, profile_id
         raise ContractError("ready contracts must state requires, ensures, throws and modifies explicitly")
     function = metadata["functions"][identifier]
     symbols, records = function["symbols"], metadata["records"]
-    models = models_for(annotations, symbols, records, location, type_models)
+    models = models_for(annotations, symbols, records, location, type_models, readonly_types=metadata["readonly_types"])
     predicates = {key: [] for key in ("requires", "ensures", "throws", "modifies", "loop-invariant", "ghost")}
     for kind in predicates:
         for text, line in annotations.get(kind, []):
             expression_location = {**location, "line": line}
             exception_type = None
             expression_symbols = symbols
-            exceptional = re.fullmatch(r"\s*([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\s*:(?!:)\s*(.*)", text) if kind == "throws" else None
+            exceptional = re.fullmatch(r"\s*([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*(?:\s+[A-Za-z_]\w*)*)\s*:(?!:)\s*(.*)", text) if kind == "throws" else None
             if exceptional:
                 exception_name, text = exceptional.groups()
+                exception_name = " ".join(exception_name.split())
                 candidates = [r for r in records.values() if r["cpp"] == exception_name]
-                if len(candidates) != 1:
-                    raise ContractError("exception outcome needs one named original AST record type", expression_location)
-                exception_type = {"kind": "record", "id": candidates[0]["id"], "cpp": candidates[0]["cpp"]}
+                scalar = metadata["scalar_types"].get(exception_name)
+                if len(candidates) == 1 and scalar is None:
+                    exception_type = {"kind": "record", "id": candidates[0]["id"], "cpp": candidates[0]["cpp"]}
+                elif not candidates and scalar is not None:
+                    exception_type = scalar
+                else:
+                    raise ContractError("exception outcome needs one original AST record or observed canonical integer/bool type", expression_location)
                 expression_symbols = {**symbols, "exception": exception_type}
             if kind == "modifies" and text == "nothing":
                 predicates[kind].append({"op": "empty-footprint", "source": expression_location})
@@ -326,7 +332,8 @@ def check_function(identifier, annotations, location, item, metadata, profile_id
                 if not separator or not anchor.isdecimal() or int(anchor) >= len(function["loops"]):
                     raise ContractError("loop-invariant needs original AST loop ordinal: N : predicate", expression_location)
                 loop = function["loops"][int(anchor)]
-            expression = parse_expression(text, expression_symbols, records, models, phase=kind, location=expression_location)
+            expression = parse_expression(text, expression_symbols, records, models, phase=kind, location=expression_location,
+                                          readonly_types=metadata["readonly_types"], result_category=function["result_category"])
             if kind in {"requires", "ensures", "throws", "loop-invariant"} and expression["type"]["kind"] != "bool":
                 raise ContractError(kind + " must have boolean type", expression_location)
             if kind == "modifies" and (not expression.get("lvalue") or expression.get("readonly") or expression["op"] not in {"field", "index", "symbol"}):
@@ -350,7 +357,12 @@ def proof_path(path, location, root):
     if Path(path).name != path or not path.endswith(".antt"):
         raise ContractError("handwritten proof must be an adjacent .antt filename")
     relative = Path(location["file"]).parent / path
-    content = (Path(root) / relative).read_bytes()
+    root = Path(root).resolve()
+    adjacent = (root / relative).parent.resolve()
+    resolved = (root / relative).resolve(strict=True)
+    if not adjacent.is_relative_to(root) or resolved.parent != adjacent:
+        raise ContractError("handwritten proof must resolve beside its source sidecar")
+    content = resolved.read_bytes()
     return {"file": str(relative), "sha256": hashlib.sha256(content).hexdigest(), "status": "unproved"}
 
 
@@ -368,12 +380,12 @@ def check_type(annotations, block, location, metadata):
         if block["declaration"] != "struct record_" + record["id"][:20] + ";":
             raise ContractError("type annotations must immediately precede their generated symbolic declaration")
         symbols = {"self": {"kind": "record", "id": record["id"], "cpp": record["cpp"]}}
-        models = models_for(annotations, symbols, profile["records"], location)
+        models = models_for(annotations, symbols, profile["records"], location, readonly_types=profile["readonly_types"])
         predicates = {}
         for kind in ("invariant", "ghost"):
             predicates[kind] = []
             for text, line in annotations.get(kind, []):
-                expression = parse_expression(text, symbols, profile["records"], models, phase=kind, location={**location, "line": line})
+                expression = parse_expression(text, symbols, profile["records"], models, phase=kind, location={**location, "line": line}, readonly_types=profile["readonly_types"])
                 if expression["type"]["kind"] != ("bool" if kind == "invariant" else "ownership-resource"):
                     raise ContractError("incorrect type invariant/ghost predicate type")
                 predicates[kind].append(expression)
