@@ -15,8 +15,10 @@ Contracts will live in adjacent `<source-filename>.contracts.hpp` sidecars conta
 
 The [Seastar baseline](docs/baselines/seastar.md) records the completed fork synchronization.
 The [development environment](environment/README.md) pins extraction and proof tools and provides
-environment smoke checks. Source-linked C++ verification and executable assurance remain
-implementation work; environment smoke results do not certify C++ functions.
+environment smoke checks. The [Clang source inventory](docs/inventory.md) describes the supplied
+translation units and declared profiles. Whole-library Seastar coverage, contracts and verification
+remain tracked by the implementation issues. Environment smoke results do not certify C++ functions;
+no proof result is claimed.
 
 ## Repository boundaries
 
