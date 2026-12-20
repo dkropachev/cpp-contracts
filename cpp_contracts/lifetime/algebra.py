@@ -208,6 +208,12 @@ class Reify:
         pre = code('skip')
         if node['op'] == 'record-result':
             binding = self.result_destination
+        elif node['op']=='record-alias-call':
+            invocation=node['invocation']
+            pre,binding=self.record(invocation['arguments'][0])
+            destination=self.temporary(node)
+            pre=seq(pre,code('invoke',self.function(invocation['target'],[binding],invocation),destination),
+                code('require',equal(cell(destination),lit(binding.address))))
         elif node['op'] in {'materialize-record','record-argument'}:
             if self.temporary_active is None:
                 raise Unsupported('record temporary lacks a full-expression cleanup boundary')
@@ -266,7 +272,7 @@ class Reify:
 
     def expression(self, node):
         op = node["op"]
-        if op in {'materialize-record','record-argument'}:
+        if op in {'materialize-record','record-argument','record-alias-call'}:
             pre, record = self.record(node)
             return pre, lit(record.address)
         if op == "discard":
@@ -555,6 +561,9 @@ class Reify:
         if op == "return":
             pre,value = self.expression(node["value"]) if node["value"] is not None else (code("skip"),lit(0))
             return seq(pre,code("checkpoint"),code("finish",1,value,lit(0)))
+        if op=='record-reference-return':
+            pre,binding=self.record(node['receiver'])
+            return seq(pre,code('checkpoint'),code('finish',1,lit(binding.address),lit(0)))
         if op == "if":
             pre,condition=self.expression(node["condition"])
             return seq(pre,code("branch",condition,self.statement(node["then"]),self.statement(node["else"])))

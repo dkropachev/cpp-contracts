@@ -147,6 +147,14 @@ class LifetimeMachine(Machine):
         return super().place(node)
 
     def expression(self, node):
+        if node['op']=='record-alias-call':
+            invocation=node['invocation'];argument=self.expression(invocation['arguments'][0])
+            result=self.call(invocation['target'],[argument],invocation)
+            if result!=argument:self.undefined(node,'record reference helper returned a different object')
+            obj=self.heap[argument.object]
+            if not obj['storage_alive']or obj.get('record_state')not in{'constructing','alive','destroying'}:
+                self.undefined(node,'record reference helper returned outside object lifetime')
+            return result
         if node['op'] == 'record-result':
             if self.result_destination is None:
                 self.undefined(node, 'record return has no caller-owned result destination')
@@ -255,6 +263,8 @@ class LifetimeMachine(Machine):
         return active
 
     def statement(self, node):
+        if isinstance(node,dict)and node['op']=='record-reference-return':
+            raise Completion('return',node=node,value=self.expression(node['receiver']))
         if isinstance(node,dict) and node['op']=='nrvo-body':return self.statement(node['body'])
         if isinstance(node,dict) and node['op']=='nrvo-return':
             if self.nrvo is None:raise Completion('incomplete',node=node,reason='NRVO alternative context absent')

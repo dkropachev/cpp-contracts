@@ -12,6 +12,8 @@ SCHEMA_VERSION = 4
 SEMANTICS = "cpp-contracts.record-lifetime-cpp23.v4"
 FIELDS = {**NODE_FIELDS,
           "record-reference": {"variable"},
+          "record-reference-return": {"receiver"},
+          "record-alias-call": {"invocation"},
           "field": {"receiver", "name", "requires"},
           "construct": {"variable", "invocation", "cleanup", "partial_construction"},
           "destroy": {"receiver", "invocation", "requires"},
@@ -32,6 +34,8 @@ FIELDS = {**NODE_FIELDS,
           "defaulted-body": {"body", "declaration"},
           "initialize-field": {"field", "value"}}
 CHILDREN = {**CHILD_FIELDS, "field": {"receiver": "expression"},
+            "record-reference-return": {"receiver":"expression"},
+            "record-alias-call": {"invocation":"expression"},
             "construct": {"invocation": "expression", "cleanup": "expression"},
             "destroy": {"receiver": "expression", "invocation": "expression?"},
             "subobject-reference": {"receiver": "expression"},
@@ -184,8 +188,8 @@ def _roles(value, seen, role="statement", function=None, full_expression=False, 
     if not isinstance(value, dict) or not isinstance(value.get("op"), str):
         raise IRError("lifetime child missing node discriminator")
     op = value["op"]
-    allowed = {"statement": STATEMENTS | {"construct", "initialize-field", "construct-subobject", "constructor-body", "destructor-body", "record-return", "full-expression", "defaulted-body", "nrvo-body", "nrvo-return"},
-               "expression": EXPRESSIONS | {"record-reference", "destroy", "subobject-reference", "record-result", "record-initializer", "materialize-record", "record-argument", "aggregate-initialize", "trivial-copy"},
+    allowed = {"statement": STATEMENTS | {"construct", "initialize-field", "construct-subobject", "constructor-body", "destructor-body", "record-return", "full-expression", "defaulted-body", "nrvo-body", "nrvo-return", "record-reference-return"},
+               "expression": EXPRESSIONS | {"record-reference", "destroy", "subobject-reference", "record-result", "record-initializer", "materialize-record", "record-argument", "aggregate-initialize", "trivial-copy", "record-alias-call"},
                "place": PLACES | {"field"}, "handler": {"catch"}}
     rule = node_rules.get(op)
     if op not in allowed.get(role, set()) and not (rule and role in rule.roles):
@@ -212,6 +216,23 @@ def _roles(value, seen, role="statement", function=None, full_expression=False, 
     if op == 'record-result' and (function is None or function['result_type'] != value['type']
                                   or value['type']['kind'] != 'record'):
         raise IRError('record destination must be the owning function result type')
+    if op=='record-reference-return':
+        parameters=function['parameters']if function else []
+        if (function is None or function['result_type']['kind']!='reference' or len(parameters)!=1
+                or parameters[0]['type']['kind']!='reference'
+                or parameters[0]['type']['referent']!=function['result_type']['referent']
+                or value['receiver'].get('op')!='record-reference'
+                or value['receiver'].get('variable')!=parameters[0]['id']
+                or value['receiver']['type']!=function['result_type']['referent']):
+            raise IRError('record reference return must retain its exact sole parameter alias')
+    if op=='return' and function and function['result_type']['kind']=='reference':
+        raise IRError('reference helper requires an explicit record alias return')
+    if op=='record-alias-call':
+        invocation=value['invocation']
+        if (invocation.get('op')!='call' or invocation['type']['kind']!='reference'
+                or invocation['type']['referent']!=value['type'] or len(invocation['arguments'])!=1
+                or invocation['arguments'][0]['type']!=value['type']):
+            raise IRError('record alias call must retain its actual reference invocation/argument')
     if op == 'record-initializer':
         fact = value['prvalue']
         if (value['receiver']['op'] not in {'record-reference','record-result','subobject-reference'}
@@ -435,6 +456,13 @@ def validate(report, *, semantics=SEMANTICS, schema_version=SCHEMA_VERSION, node
                 _roles(function["body"], set(), function=function, node_rules=rules)
                 from cpp_contracts.ir.schema import walk_nodes
                 for node in walk_nodes(function['body']):
+                    if node['op']=='record-alias-call':
+                        invocation=node['invocation'];callee=functions.get(invocation['target'])
+                        if callee and callee['extraction_status']=='extracted':
+                            if (callee['result_type']!=invocation['type'] or len(callee['parameters'])!=1
+                                    or callee['parameters'][0]['type']['kind']!='reference'
+                                    or callee['parameters'][0]['type']['referent']!=node['type']):
+                                raise IRError('record alias call differs from its exact canonical callee')
                     if node['op']!='call':continue
                     if 'native_lifecycle_definition' in function:
                         callee=functions.get(node['target'])
