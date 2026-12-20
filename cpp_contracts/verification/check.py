@@ -95,6 +95,8 @@ class ProofTools:
 
     def check_counterexample(self, project):
         project = Path(project).resolve()
+        paths = (project / "src/Lib.antt", project / "antt-project.json")
+        before = {str(path): file_hash(path) for path in paths}
         cache = project / "proof-cache"
         cache.mkdir()
         checks = {"elaboration": invoke([self.antt, "check", "src"], project, project / "antt.log",
@@ -102,7 +104,10 @@ class ProofTools:
         if checks["elaboration"]["status"] == "checked":
             checks["kernels"] = invoke([self.antt_core, "--kernel", "both", "--allow-native-ext", "nat",
                 "--show", "counterevidence.checked_counterexample", cache], project, project / "antt-core.log", timeout=self.timeout)
-        return {"status": "checked" if all(c["status"] == "checked" for c in checks.values()) else "unproved", "checks": checks}
+        if before != {str(path): file_hash(path) for path in paths}:
+            raise VerificationError("counterexample inputs changed during checking")
+        return {"status": "checked" if all(c["status"] == "checked" for c in checks.values()) else "unproved", "checks": checks,
+                "generated_inputs": before}
 
     def check(self, project):
         project = Path(project).resolve()
@@ -216,6 +221,8 @@ def verify(source_root, compilation_database, profiles, toolchain_lock, output_d
             if witness is not None and item["outcome"] == "unproved" and item["checks"]["ir_to_rattle_mir"]["status"] == "checked":
                 evidence_project = generate_counterexample(function, contract, project, witness, tools.antt_root)
                 evidence = tools.check_counterexample(evidence_project)
+                if item["generated_inputs"] != snapshot(project):
+                    raise VerificationError("generated IR/program changed during counterexample checking")
                 item["counterevidence"] = {"arguments": witness, **evidence}
                 if evidence["status"] == "checked":
                     item["outcome"] = "violated"
