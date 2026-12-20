@@ -90,7 +90,8 @@ and fresh review. Scalar progress alone does not close #15.
 
 `assess_stateful` is a separate, explicit development entry point using #10's
 installed lifetime IR extension. It captures the original AST independently and
-checks it against the actual `Reify`/`Lifetime.antt` IR interpreter. `AstState`
+checks it against the actual `Reify`/`Lifetime.antt` IR interpreter. `AstState`,
+`AstClosure` and `AstRecords`
 never reads IR, invokes the IR Lowerer, or uses `Reify` to infer source behavior.
 Its own `AstState.antt` defines stateful evaluation independently. The IR side
 alone uses the existing lifetime reifier and semantics.
@@ -99,13 +100,26 @@ The admitted additional fragment covers initialized unsigned/bool/pointer
 locals, assignment, scalar parameter/local reads, scalar allocation with an
 explicit initializer, dereference, scalar delete, terminal/general if-else,
 throwing unsigned scalar payloads, scalar by-value/catch-all handlers, and
-noexcept termination. Every static allocation-failure and exception-storage
-failure choice is explicit and universally quantified over its entire boolean
-domain. Original source parameters remain universally quantified over their
+noexcept termination, ordinary finite internal calls, explicit flat records,
+constructors, move constructors, methods, destructors, default member
+initializers and reverse completed-object cleanup on normal and exceptional
+paths. Each call body comes from its original canonical source definition.
+Recursion, virtual/implicit/defaulted members, record subobjects, bases,
+temporaries, arrays, placement allocation and source loop induction remain
+pending. The additional `loop_cleanup` fixture is explicitly unsupported;
+the 16 checked record representatives mean the original 15 plus
+`zero_argument_cleanup`, and do not include that loop.
+
+Every static allocation-failure and exception-storage choice is explicit.
+The v2 relation quantifies **all natural environmental values**, with zero
+meaning success and every successor meaning failure. This is the exact public
+IR interpreter domain and includes every u64 environment argument of the
+generated MIR contract. The generic checked `failure_nonzero` lemma supports
+these exhaustive constructor cases. No environmental `< 2` premise or unchecked
+normalization bridge is used. Original source parameters remain universally quantified over their
 actual machine domains. No failure choice or source input is excluded to make
-the check pass. Unsupported calls, records/RAII, arrays, placement allocation,
-loops and other constructs remain pending; this component does not implement
-the full ownership/constructor/destructor source bridge required by #15.
+the check pass. The full subobject/partial-construction, loop and compiler-MIR
+source bridge required by #15 is not complete.
 
 Source-object addresses deliberately differ from IR addresses. The checked
 relation covers outcome status, normal/exception payload, canonical exception
@@ -113,7 +127,12 @@ type, every source object's lifetime/initialization/storage cells, and its value
 when alive, initialized and stored. Pointer values are related through a
 source-declaration/allocation-site bijection; the generator rejects ambiguous,
 missing or non-injective mappings and requires coverage of every IR source
-object and allocation. Internal interpreter temporaries are not observable
+object and allocation. Call contexts join original canonical callers/callees
+and exact source call sites to unique IR occurrences. Parameters retain their
+original declaration/index; fields join canonical record identity and the
+original FieldDecl, without inferring addresses from field order or type.
+The source model uses lifecycle phases 11–14 and explicitly relates them to
+the IR's phases 1–4. It checks record phases even after destruction. Internal interpreter temporaries are not observable
 source objects. Dead/uninitialized values are not claimed to be readable.
 Root parameter value cells are additionally related after cleanup because the
 installed contract model retains them as postcondition observations. This does
@@ -130,12 +149,13 @@ The declared standard scalar allocation and scalar C++ exception-unwinding
 models remain explicit assumptions. The assessment remains globally unproved.
 
 Actual IR-to-Rattle MIR composition is still required. The IR state operand is
-#10's exact `Reify`/`Lifetime.run` encoding; a future adapter must place the AST
-relation alongside the actual source-contract interpreter and relate it to the
+#10's exact `Reify`/`Lifetime.run` encoding; the installed strategy places the AST
+relation alongside the actual source-contract interpreter and must relate it to the
 same `specs.source` used in the universal generated MIR contract. A matching
 encoding hash, separate successful component statuses, or this development
-report cannot replace that checked semantic composition. No full Rattle state
-emitter or MIR proof is available yet.
+report cannot replace that checked semantic composition. The lifetime delegate
+now emits independent imperative Rattle and its all-store correspondence
+obligations. This preservation increment has not checked that MIR composition.
 
 AST capture retains type kind and spelling for unsupported dependent, record,
 function and pseudo types, with a null byte width. It queries actual target
@@ -152,10 +172,12 @@ interpreter used in the source-contract/ownership obligations. They do not
 substitute a copied interpreter function or a separate successful receipt.
 The shared driver checks every added theorem with both kernels and includes its
 model/capture inputs in the manifest. Mutating the shared IR program breaks the
-AST obligation even with a permissive source contract. Full generation still
-calls the lifetime delegate, which currently raises unsupported because its
-independent Rattle state emitter is missing. No fallback promotes source-only
-checks to MIR or executable proof.
+AST obligation even with a permissive source contract. Full generation delegates
+the independent lifetime emitter and retains the extra AST obligations against
+the same public source operand. Generating this manifest is not a proof result:
+all source, extra AST, full-store and actual MIR checks must pass. No fallback
+promotes source-only checks to MIR or executable proof. Backend/process
+instantiation and the empty generated main remain separate pending boundaries.
 
 Ordinary non-void functions whose captured control flow may reach the end without
 returning are explicitly unsupported by the independent state reifier. Its

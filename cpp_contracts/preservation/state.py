@@ -9,7 +9,37 @@ from pathlib import Path
 
 from .generate import Unsupported, position, unsigned
 
-SEMANTICS = "cpp-contracts.ast-state.v1"
+SEMANTICS = "cpp-contracts.ast-state.v2"
+
+
+def source_ranges(inputs):
+    return [f"p{i} < {2 ** data['type']['bits']}" for i, data in enumerate(inputs) if data["kind"] == "source-parameter"]
+
+
+def source_proof_clauses(name, inputs):
+    """Exact public V domain: zero succeeds, every successor fails.
+
+    Every environmental Nat is covered, including every u64 MIR argument.
+    No boolean-bound premise or stronger source precondition is added.
+    """
+    params = ["p" + str(i) for i in range(len(inputs))]
+    hypotheses = ["h" + str(i) for i, data in enumerate(inputs) if data["kind"] == "source-parameter"]
+    choices = [i for i, data in enumerate(inputs) if data["kind"] != "source-parameter"]
+    clauses = []
+    def descend(offset, patterns, nonzero):
+        if offset == len(choices):
+            lemmas = ["equal_self", *("failure_nonzero failure" + str(i) for i in nonzero)]
+            tactic = "grind only (" + ", ".join(hypotheses) + ")" if hypotheses else "grind"
+            clauses.append(name + " " + " ".join(patterns + hypotheses)
+                           + " = simplify_reflexivity (λ witness. simp (" + ", ".join(lemmas) + ") (" + tactic + "))")
+            return
+        index = choices[offset]
+        zero = list(patterns); zero[index] = "zero"
+        descend(offset + 1, zero, nonzero)
+        successor = list(patterns); successor[index] = "(suc failure" + str(index) + ")"
+        descend(offset + 1, successor, [*nonzero, index])
+    descend(0, params, [])
+    return "\n".join(clauses) + "\n"
 
 
 def term(name, *args):
@@ -198,6 +228,8 @@ class AstState:
             return term("unsigned_value", 2 ** (8 * destination["bytes"]), value)
         if source["clang_kind"] == 24 and destination["clang_kind"] == 101:
             return number(0)
+        if source["clang_kind"] == destination["clang_kind"] == 101 and source_type(source) == source_type(destination):
+            return value  # Top-level pointer qualification changes no address.
         raise Unsupported("source state conversion needs another semantic rule")
 
     def place(self, node):
@@ -235,6 +267,14 @@ class AstState:
         if kind == "UnaryOperator" and len(children) == 1 and node["operator"] == "!":
             pre, value = self.expression(children[0])
             return pre, term("logical_inverse", value)
+        if kind == "ConditionalOperator" and len(children) == 3:
+            pre, condition = self.expression(children[0])
+            left_pre, left = self.expression(children[1])
+            right_pre, right = self.expression(children[2])
+            destination = self.fresh_address()
+            return followed(pre, action("choose_action", condition,
+                followed(left_pre, save(destination, self.convert(left, children[1]["type"], type_))),
+                followed(right_pre, save(destination, self.convert(right, children[2]["type"], type_))))), read(destination)
         if kind == "BinaryOperator" and len(children) == 2:
             operator = node["operator"]
             if operator == "=":
@@ -361,6 +401,9 @@ class AstState:
 def related_objects(source, ir_model):
     """Join independently reified objects by actual source declarations/sites."""
     from cpp_contracts.ir.schema import walk_nodes
+    if hasattr(source, "definitions"):
+        from .closure import closure_objects
+        return closure_objects(source, ir_model)
     nodes = list(walk_nodes(ir_model.root["body"]))
     pairs = []
     for obj in source.objects:
@@ -408,12 +451,15 @@ def state_relation(source, ir_model, pairs, ast_state, ir_state):
             values = [f"(eqb ({ast_state} {a}) 0 && eqb ({ir_state} {b}) 0)"]
             values.extend(f"(eqb ({ast_state} {a}) {target['ast']} && eqb ({ir_state} {b}) {target['ir']})" for target in pairs)
             relation = " || ".join(values)
+        elif pair["type"]["kind"] == "record":
+            phases = [(0, 0), (source.constructing, 1), (source.alive, 2), (source.destroying, 3), (source.dead, 4)]
+            relation = " || ".join(f"(eqb ({ast_state} {a}) {left} && eqb ({ir_state} {b}) {right})" for left, right in phases)
         else:
             relation = f"eqb ({ast_state} {a}) ({ir_state} {b})"
         valid = f"(not (eqb ({ast_state} {a + 1}) 0) && not (eqb ({ast_state} {a + 2}) 0) && not (eqb ({ast_state} {a + 3}) 0))"
         # Root parameters remain observable in the installed contract model's
         # postconditions, even after their source lifetime/storage has ended.
-        claims.append(f"({relation})" if pair["kind"] == "parameter" else f"((not {valid}) || ({relation}))")
+        claims.append(f"({relation})" if pair["kind"] in {"parameter", "record"} else f"((not {valid}) || ({relation}))")
     return "(" + " && ".join(claims) + ")"
 
 
@@ -426,7 +472,12 @@ def related_inputs(source, target):
         if entry["kind"] == "source-parameter":
             candidates = [index] if target.inputs[index]["kind"] == "source-parameter" and target.inputs[index]["type"] == entry["type"] else []
         else:
-            candidates = [i for i, data in enumerate(target.inputs) if data["kind"] == entry["kind"] and data["source"] == entry["source"]]
+            context = None
+            if "call_context" in entry:
+                from .closure import ir_context
+                context = ir_context(entry["call_context"], target)
+            candidates = [i for i, data in enumerate(target.inputs) if data["kind"] == entry["kind"] and data["source"] == entry["source"]
+                          and (context is None or data["call_context"] == context)]
         if len(candidates) != 1:
             raise Unsupported("source/IR input or environmental site relation is ambiguous")
         input_map.append(candidates[0])
@@ -438,12 +489,13 @@ def related_inputs(source, target):
 def generate_state(observation, ir, profile, function, contract, contracts, directory, antt_root):
     """Write an obligation, never a verdict; both source and V remain inspectable."""
     from cpp_contracts.lifetime.algebra import Reify, Unsupported as IRUnsupported
-    from cpp_contracts.lifetime.components import OPERATIONS, proof_clauses
+    from cpp_contracts.lifetime.components import OPERATIONS
     if observation["target_id"] != function["id"] or contract["target_id"] != function["id"]:
         raise ValueError("canonical state relation target differs")
-    if function["closure_status"] != "extracted" or function["dependencies"]:
-        raise Unsupported("internal calls/records require an independently captured AST closure rule")
-    source = AstState(observation)  # Does not consult ir, function or contracts.
+    if function["closure_status"] != "extracted":
+        raise Unsupported("actual IR source closure is incomplete")
+    from .records import AstRecords
+    source = AstRecords(observation)  # Does not consult ir, function or contracts.
     try:
         target = Reify(ir, profile["id"], function["id"], contracts)
     except IRUnsupported as error:
@@ -458,11 +510,13 @@ def generate_state(observation, ir, profile, function, contract, contracts, dire
         return result
     header = '''pub mod AstState
 pub mod Lifetime
+pub mod ProofLemmas
+from preservation.ProofLemmas use equal_self, simplify_reflexivity
 from Prim.Native.Nat use ℕ, zero, suc, ◌<◌
 from native.Bool use eqb
 from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
 from std.Path use ◌≡◌, refl
-from preservation.AstState use Term, number, argument_value, memory_value, unsigned_sum, unsigned_difference, unsigned_product, same, earlier, no_later, conjunction, disjunction, logical_inverse, to_boolean, unsigned_value, choose_value, Action, nothing, followed_by, save_value, defined_when, choose_action, exit_with, finally_do, handle_exception, noexcept_body, execute
+from preservation.AstState use failure_nonzero, Term, number, argument_value, memory_value, unsigned_sum, unsigned_difference, unsigned_product, same, earlier, no_later, conjunction, disjunction, logical_inverse, to_boolean, unsigned_value, choose_value, Action, nothing, followed_by, save_value, defined_when, choose_action, exit_with, finally_do, handle_exception, noexcept_body, call_function, execute
 from preservation.Lifetime use ''' + OPERATIONS + '\n\n'
     text = header + f"abbrev pub actual_ast : Action\nactual_ast = {render(source.program)}\n\n"
     text += f"abbrev pub actual_ir : Code\nactual_ir = {target.encoded()}\n\n"
@@ -471,10 +525,10 @@ from preservation.Lifetime use ''' + OPERATIONS + '\n\n'
     text += f"abbrev pub ast_result : {function_type}\nast_result {arguments} = execute actual_ast (λ index. {environment(input_map)}) (λ _. 0)\n\n"
     text += f"abbrev pub ir_result : {function_type}\nir_result {arguments} = run actual_ir (λ index. {environment(list(range(len(params))))}) (λ _. 0)\n\n"
     claim = state_relation(source, target, pairs, "(ast_result " + arguments + ")", "(ir_result " + arguments + ")")
-    ranges = [f"{p} < {2 ** data['type']['bits']}" if data["kind"] == "source-parameter" else f"{p} < 2" for p, data in zip(params, target.inputs)]
+    ranges = source_ranges(target.inputs)
     binders = " ".join(f"({p} : ℕ) →" for p in params)
     text += "ast_to_ir : " + binders + " " + " → ".join(ranges + [claim + " ≡ true"]) + "\n"
-    text += proof_clauses("ast_to_ir", target.inputs, ["h" + str(i) for i in range(len(ranges))])
+    text += source_proof_clauses("ast_to_ir", target.inputs)
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=False)
     (directory / "src").mkdir()
@@ -482,6 +536,7 @@ from preservation.Lifetime use ''' + OPERATIONS + '\n\n'
     (directory / "src/AstState.antt").write_bytes(Path(__file__).with_name("AstState.antt").read_bytes())
     import cpp_contracts.lifetime as lifetime
     (directory / "src/Lifetime.antt").write_bytes(Path(lifetime.__file__).with_name("Lifetime.antt").read_bytes())
+    (directory / "src/ProofLemmas.antt").write_bytes(Path(lifetime.__file__).with_name("ProofLemmas.antt").read_bytes())
     (directory / "antt-project.json").write_text(json.dumps({"name": "preservation", "mounts": {
         "std": str(Path(antt_root).resolve() / "lib"), "native": str(Path(antt_root).resolve() / "lib/native")}, "native-extensions": ["nat"]}))
     (directory / "inputs.json").write_text(json.dumps({"ast_observation": observation, "ir": ir, "source_contract": contract,
@@ -491,5 +546,5 @@ from preservation.Lifetime use ''' + OPERATIONS + '\n\n'
         "ir_exception_types": target.exception_types, "relation": SEMANTICS,
         "trust": ["Clang/AST capture", "restricted stateful AST model adequacy", "IR reification and declared lifetime semantics", "AnTT/checkers/driver"],
         "external_assumptions": ["standard-scalar-allocation-v1", "cxx-scalar-exception-unwinding-v1"],
-        "pending": ["record RAII/constructor/destructor source bridge", "actual IR-to-Rattle MIR correspondence", "executable composition"]}, indent=2))
+        "pending": ["nested record subobject/partial-construction preservation", "source loop induction correspondence", "actual IR-to-Rattle MIR correspondence", "executable composition"]}, indent=2))
     return directory

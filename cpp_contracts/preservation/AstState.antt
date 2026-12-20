@@ -1,8 +1,12 @@
 -- Independently defined restricted C++ AST state semantics v1.
 -- ISO C++ adequacy and actual Clang AST interpretation remain explicit trust.
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌%◌
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌-◌, ◌*◌, ◌%◌
 from native.Bool use eqb, leb, ltb
-from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.Bool use Bool, false, cond, not, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌
+
+pub failure_nonzero : (value : ℕ) → eqb (suc value) 0 ≡ false
+failure_nonzero value = grind
 
 pub data Term : Type 0 where
   number argument_value : ℕ → Term

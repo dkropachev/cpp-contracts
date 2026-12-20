@@ -68,6 +68,11 @@ def _tree(clang, source, cursor, records=None):
         node["operator"] = clang.operator(cursor, "Unary" if kind == "UnaryOperator" else "Binary")
     if kind in {"IntegerLiteral", "CXXBoolLiteralExpr"}:
         node["literal"] = clang.integer(cursor)
+    if kind == "FieldDecl":
+        node["bit_field"] = bool(clang.Cursor_isBitField(cursor))
+    if kind == "VarDecl":
+        node["storage_class"] = clang.Cursor_getStorageClass(cursor)
+        node["tls_kind"] = clang.getCursorTLSKind(cursor)
     if kind in {"ParmDecl", "VarDecl", "FieldDecl", "DeclRefExpr", "MemberRef", "MemberRefExpr"}:
         target = clang.getCursorReferenced(cursor) if kind in {"DeclRefExpr", "MemberRef", "MemberRefExpr"} else cursor
         node["declaration"] = source.location(clang.location(clang.getCursorLocation(target)))
@@ -136,6 +141,7 @@ def capture(source_root, compilation_database, profiles, toolchain_lock, **optio
     inputs = inventory(source_root, compilation_database, profiles, toolchain_lock, **options)
     clang = IRClang(options.get("library"))
     clang._bind("CXXMethod_isVirtual", C.c_uint, Cursor)
+    clang._bind("Cursor_isBitField", C.c_uint, Cursor)
     output = {"schema_version": 1, "kind": "clang-ast-observations", "inventory": inputs, "profiles": []}
     for profile in inputs["profiles"]:
         result = {"id": profile["id"], "status": profile["status"], "observations": []}

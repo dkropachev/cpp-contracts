@@ -32,7 +32,7 @@ class StatePreservationTests(unittest.TestCase):
     def setUpClass(cls):
         retained = os.environ.get("CPP_CONTRACTS_TEST_ARTIFACTS")
         if retained:
-            cls.directory = Path(retained).resolve()
+            cls.directory = Path(retained).resolve() / "state"
             cls.directory.mkdir(parents=True, exist_ok=False)
         else:
             cls.temporary = tempfile.TemporaryDirectory()
@@ -120,7 +120,7 @@ class StatePreservationTests(unittest.TestCase):
         report = assess_source_contracts(*self.inputs, self.directory / "shared-source", tools,
                                          strategy=strategy, **self.options)
         self.assertEqual(report["status"], "unproved")
-        self.assertIn("restricted-cpp-ast-state-model-v1", report["external_assumptions"])
+        self.assertIn("restricted-cpp-ast-state-model-v2", report["external_assumptions"])
         for item in report["profiles"][0]["functions"]:
             self.assertEqual(item["outcome"], "unproved")
             self.assertEqual(item["checks"]["source_contract_kernel"]["status"], "checked")
@@ -129,8 +129,12 @@ class StatePreservationTests(unittest.TestCase):
         function = next(f for f in self.ir["profiles"][0]["functions"] if f["qualified_name"].endswith("::escaping"))
         contract = next(c for c in self.contracts["contracts"] if c["target_id"] == function["id"])
         arguments = (self.ir, "c++23-dev", function["id"], contract, self.contracts)
-        with self.assertRaises(BackendUnsupported):
-            strategy.generate(*arguments, self.directory / "unavailable-mir", RATTLE_SOURCE, self.tools.antt_root)
+        full_project = self.directory / "pending-mir"
+        full_manifest = strategy.generate(*arguments, full_project, RATTLE_SOURCE, self.tools.antt_root)
+        self.assertIn("obligations.ast_to_ir_context_0", full_manifest.source_contracts)
+        self.assertIn("specification/src/ActualAst0.antt", full_manifest.files)
+        self.assertIn("specs.source", (full_project / "src/main.rt").read_text())
+        self.assertFalse((full_project / "result.json").exists())
         project = self.directory / "wrong-shared-source"
         manifest = strategy.generate_source_contracts(*arguments, project, RATTLE_SOURCE, self.tools.antt_root)
         theorem = (project / "antt/src/Lib.antt").read_text()

@@ -52,7 +52,7 @@ class AnTTTools:
         return {"revision": revision, "library": library, "binaries": {
             "antt": {"file": str(Path(self.antt).resolve()), "sha256": file_hash(self.antt)},
             "antt_core": {"file": str(Path(self.antt_core).resolve()), "sha256": file_hash(self.antt_core)}},
-            "environment_acceptance": "development-host-checkers; not the accepted full Rattle environment"}
+            "environment_acceptance": "not assessed by this component API; installed checker identities are recorded"}
 
     def check(self, project):
         project = Path(project).resolve()
@@ -102,7 +102,8 @@ def _assess(source_root, compilation_database, profiles, toolchain_lock, output_
                                   "installed checker binaries, driver, artifact publication and digest implementation"],
               "external_assumptions": list(external_assumptions),
               "required_pending": ["AST model adequacy beyond declared trust", "IR-to-Rattle-MIR checked relation",
-                                   "heap/lifetime/exception preservation", "backend/executable composition"]}
+                                   "full heap/lifetime/exception coverage including nested subobjects and loop induction",
+                                   "backend/executable composition"]}
     for profile in ir["profiles"]:
         result = {"id": profile["id"], "status": profile["status"], "functions": []}
         report["profiles"].append(result)

@@ -1,7 +1,8 @@
 """Attach actual AST correspondence to the same lifetime source interpreter.
 
 The full shared verifier still requires an actual universal Rattle MIR theorem.
-The current lifetime strategy has no full emitter and raises Unsupported.
+Full generation adds the AST theorem to the lifetime delegate's actual shared
+source operand. Every theorem and the independent emitter's MIR check must pass.
 """
 
 from dataclasses import replace
@@ -16,7 +17,8 @@ from cpp_contracts.verification.generate import Unsupported as BackendUnsupporte
 from .ast import capture
 from .check import implementation_identity
 from .generate import Unsupported
-from .state import AstState, related_objects, related_inputs, render, state_relation, SEMANTICS as AST_SEMANTICS
+from .records import AstRecords
+from .state import related_objects, related_inputs, render, state_relation, source_ranges, source_proof_clauses, SEMANTICS as AST_SEMANTICS
 
 
 class StateCorrespondenceStrategy:
@@ -25,7 +27,7 @@ class StateCorrespondenceStrategy:
     semantics = LifetimeStrategy.semantics
     schema_version = LifetimeStrategy.schema_version
     extension = LifetimeStrategy.extension
-    external_assumptions = (*LifetimeStrategy.external_assumptions, "restricted-cpp-ast-state-model-v1")
+    external_assumptions = (*LifetimeStrategy.external_assumptions, "restricted-cpp-ast-state-model-v2")
 
     def __init__(self, source_root, compilation_database, profiles, toolchain_lock, *,
                  selected_profiles=None, include_prefixes=(".",), exclude_prefixes=(),
@@ -56,14 +58,14 @@ class StateCorrespondenceStrategy:
             raise BackendUnsupported(str(error)) from error
 
     def _append_checked_inputs(self, manifest, ir, profile_id, function_id, contract, contracts, directory):
-        from cpp_contracts.lifetime.components import IMPORTS, proof_clauses
+        from cpp_contracts.lifetime.components import IMPORTS
         ast = capture(*self.inputs, **self.options)
         actual_profile = next(p for p in ast["profiles"] if p["id"] == profile_id)
         inventory_profile = next(p for p in ast["inventory"]["profiles"] if p["id"] == profile_id)
         profile = next(p for p in ir["profiles"] if p["id"] == profile_id)
         function = next(f for f in profile["functions"] if f["id"] == function_id)
-        if function["dependencies"] or function["closure_status"] != "extracted":
-            raise Unsupported("independent AST closure rules for internal calls/records are pending")
+        if function["closure_status"] != "extracted":
+            raise Unsupported("actual IR source closure is incomplete")
         entry = next(f for f in inventory_profile["functions"] if f["id"] == function_id)
         if (actual_profile["status"] != "inventoried" or inventory_profile["input_fingerprint"] != profile["input_fingerprint"]
                 or any(entry[k] != function[k] for k in ("source_fingerprint", "dependency_fingerprint"))):
@@ -78,18 +80,18 @@ class StateCorrespondenceStrategy:
         # Import the shared public source interpretation directly. No duplicate
         # IR function, encoding digest or report status stands in for it.
         additions = "\n"
-        extra_imports = []
+        extra_imports = ["from cpp_contracts_checked.AstState use failure_nonzero\n"]
         paths, theorems = [], []
         (root / "specification/src/AstState.antt").write_bytes(Path(__file__).with_name("AstState.antt").read_bytes())
         paths.append("specification/src/AstState.antt")
         specification.write_text("pub mod AstState\n" + specification.read_text())
-        terms = "Term, number, argument_value, memory_value, unsigned_sum, unsigned_difference, unsigned_product, same, earlier, no_later, conjunction, disjunction, logical_inverse, to_boolean, unsigned_value, choose_value, Action, nothing, followed_by, save_value, defined_when, choose_action, exit_with, finally_do, handle_exception, noexcept_body, execute"
+        terms = "failure_nonzero, Term, number, argument_value, memory_value, unsigned_sum, unsigned_difference, unsigned_product, same, earlier, no_later, conjunction, disjunction, logical_inverse, to_boolean, unsigned_value, choose_value, Action, nothing, followed_by, save_value, defined_when, choose_action, exit_with, finally_do, handle_exception, noexcept_body, call_function, execute"
         params = ["p" + str(i) for i in range(len(target.inputs))]
         arguments = " ".join(params)
-        ranges = [f"{p} < {2**data['type']['bits']}" if data["kind"] == "source-parameter" else f"{p} < 2" for p, data in zip(params, target.inputs)]
+        ranges = source_ranges(target.inputs)
         binders = " ".join(f"({p} : ℕ) →" for p in params)
         for ordinal, observation in enumerate(observations):
-            source = AstState(observation)
+            source = AstRecords(observation)
             pairs = related_objects(source, target)
             mapping = related_inputs(source, target)
             env = "0"
@@ -109,12 +111,12 @@ class StateCorrespondenceStrategy:
             theorem = "ast_to_ir_context_" + str(ordinal)
             claim = state_relation(source, target, pairs, "(" + name + " " + arguments + ")", "(source " + arguments + ")")
             additions += theorem + " : " + binders + " " + " → ".join(ranges + [claim + " ≡ true"]) + "\n"
-            additions += proof_clauses(theorem, target.inputs, ["h" + str(i) for i in range(len(ranges))]) + "\n"
+            additions += source_proof_clauses(theorem, target.inputs) + "\n"
             theorems.append("obligations." + theorem)
             metadata = "specification/inputs/ast-context-" + str(ordinal) + ".json"
             (root / metadata).write_text(json.dumps({"observation": observation, "source_program": source.program,
                 "objects": source.objects, "object_relation": pairs, "input_relation": mapping,
-                "shared_ir_operand": "cpp_contracts_checked.source", "ast_model": "cpp-contracts.ast-state.v1"}, indent=2))
+                "shared_ir_operand": "cpp_contracts_checked.source", "ast_model": AST_SEMANTICS}, indent=2))
             paths.append(metadata)
         obligations.write_text("".join(extra_imports) + obligations.read_text() + additions)
         return replace(manifest, files=tuple(dict.fromkeys((*manifest.files, *paths))),
