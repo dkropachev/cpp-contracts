@@ -25,14 +25,15 @@ definitions = capture_lifecycle_definitions(
 )
 ```
 
-Each `NativeLifecycleDefinition` contains a serializable `descriptor` and the
-genuine live specialization `owner_type`. The type is valid only during that
+Each `NativeLifecycleDefinition` contains a stable serializable `descriptor`, a
+separately sealed `capture_receipt`, and the genuine live specialization
+`owner_type`. The type is valid only during that
 original TU's lifetime. The helper reuses `capture_native_ast` and its frozen
 buffers, closed overlay, preprocessing, dependencies, diagnostics and tool
 receipts. Empty selections perform no native capture. The default inventory
 and ordinary CAPI extraction path do not opt in.
 
-Descriptors have kind `native-lifecycle-definition`, schema 1. Their distinct
+Descriptors have kind `native-lifecycle-definition`, schema 2. Their distinct
 `native-lifecycle:` ID identifies the compiler endpoint using its canonical
 source key/USR, concrete record USR, native declaration kind, mangling and prototype.
 It is not a Clang canonical ID. The genuine primary Clang `source_id/source_usr`
@@ -44,7 +45,7 @@ establish identity provenance only. `is_native_definition=true` and
 - Actual native body structure, kinds, types, operators and source ranges.
 - CAPI/native instantiated field joins and canonical callable reference joins.
 - Original header bytes, source/body spans, source context, profile, tools,
-  capture receipts and the installed producer implementation identity, including
+  stable capture input identity and the installed producer implementation identity, including
   the public record-identity implementation dependency.
 
 Process-local dump addresses become local body-node references or explicit
@@ -55,11 +56,35 @@ currently accepts only void/no-argument destructor spellings, including explicit
 nonthrowing and potentially throwing variants. This does not select a target by
 its name or type spelling.
 
-An optional `expected` descriptor list checks fresh normalized evidence against
-historical evidence. Each observation retains its raw capture hashes; those
-hashes can differ with fresh compiler pointer addresses. All normalized body,
-identity, file, caller, context and producer facts must agree. Descriptor seals
-detect mutations; they are not signatures or independent compiler proofs.
+An optional `expected` descriptor list compares the complete stable descriptors
+with historical evidence. Schema 1 descriptors require regeneration. All body,
+identity, file, caller, context and producer facts remain in the stable seal.
+Unchanged inputs yield identical complete semantic IR across fresh captures;
+neither replay nor correspondence checking removes fields before comparison.
+
+Raw compiler addresses and temporary capture paths vary across observations.
+Each separate schema 1 `native-lifecycle-capture-receipt` retains the complete
+existing native capture document: AST, source joins, preprocessing, VFS, tools,
+diagnostics, raw-output hash and full capture seal. Its own seal binds that
+document to every stable descriptor ID/fingerprint from the observing context.
+`validate_lifecycle_capture_receipt(receipt, descriptor=descriptor)` checks the
+seals and input/context/producer binding. These seals detect mutations; they are
+not signatures or independent compiler proofs.
+
+Lifecycle extraction requires an explicit caller-owned empty receipt list:
+
+```python
+receipts = []
+report = extract_ir(..., selected_definitions=selected,
+                    native_lifecycle_owners=owners,
+                    native_lifecycle_receipts=receipts)
+```
+
+Persist `receipts` beside the semantic IR as separate evidence. There is one
+full-document receipt per observing context, shared by its returned definitions.
+It remains available if later lowering fails. Receipts never enter semantic IR
+or its fingerprints, and the default path requires no receipt sink. Missing,
+non-list or nonempty sinks are rejected when this new opt-in path is requested.
 
 ## Explicit semantic admission
 

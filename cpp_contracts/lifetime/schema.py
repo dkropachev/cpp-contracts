@@ -421,8 +421,11 @@ def validate(report, *, semantics=SEMANTICS, schema_version=SCHEMA_VERSION, node
                             or [(f['usr'],f['name'],f['source'])for f in value['fields']] !=
                                [(f['usr'],f['name'],f['source'])for f in descriptor['fields']]):
                         raise IRError('record destructor lacks its exact installed native lifecycle owner/fields')
-                    if endpoint['extraction_status']=='extracted' and value!=endpoint['parameters'][0]['type']['referent']:
-                        raise IRError('record differs from the exact native destructor receiver')
+                    if endpoint['extraction_status']=='extracted':
+                        parameters=endpoint['parameters']
+                        if (len(parameters)!=1 or parameters[0]['type'].get('kind')!='reference'
+                                or value!=parameters[0]['type']['referent']):
+                            raise IRError('record differs from the exact native destructor receiver')
                 for child in value.values():native_records(child)
             elif isinstance(value,list):
                 for child in value:native_records(child)
