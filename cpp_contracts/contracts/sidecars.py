@@ -377,7 +377,7 @@ def check_type(annotations, block, location, metadata):
                 if expression["type"]["kind"] != ("bool" if kind == "invariant" else "ownership-resource"):
                     raise ContractError("incorrect type invariant/ghost predicate type")
                 predicates[kind].append(expression)
-        results.append({"type_id": record["id"], "profile_id": profile_id, "source": record["location"],
+        results.append({"type_id": record["id"], "usr": record["usr"], "profile_id": profile_id, "source": record["location"],
                         "predicates": predicates, "models": models, "proof": proof_path(single(annotations, "proof"), location, profile["source_root"]),
                         "contract_fingerprint": digest(annotations), "proof_status": "unproved"})
     if not results:
