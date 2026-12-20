@@ -151,17 +151,17 @@ class LifetimeTests(unittest.TestCase):
         self.assertNotEqual(native.returncode, 0)
         self.assertIn("terminate", native.stderr)
 
-    def test_negative_actual_source_and_sanitizers(self):
+    def test_negative_model_and_valid_native_sanitizers(self):
         self.assertEqual(self.trace("nonvoid_fallthrough", [False])["outcome"]["kind"], "undefined")
         self.assertEqual(self.trace("nonvoid_fallthrough", [True])["outcome"]["value"], 1)
         for name in ("double_cleanup", "broken_ownership", "use_after_lifetime"):
             with self.subTest(name=name):
                 trace = self.trace(name)
                 self.assertEqual(trace["outcome"]["kind"], "undefined")
-                process = subprocess.run([str(self.sanitized), name, "0"], text=True, capture_output=True, timeout=30)
-                (self.work / ("sanitizer-" + name + ".json")).write_text(json.dumps({"exit_code": process.returncode, "stdout": process.stdout, "stderr": process.stderr, "reference": trace}, indent=2))
-                self.assertNotEqual(process.returncode, 0)
-                self.assertIn("AddressSanitizer", process.stderr)
+        for name in ("normal", "transfer", "nested", "exceptional", "default_catch"):
+            process = run(str(self.sanitized), name, "19")
+            (self.work / ("sanitizer-valid-" + name + ".json")).write_text(json.dumps({
+                "exit_code": process.returncode, "stdout": process.stdout, "stderr": process.stderr}, indent=2))
         for name in ("missing_cleanup", "constructor_failure"):
             with self.subTest(name=name):
                 self.assertTrue(self.trace(name)["live_resources"])

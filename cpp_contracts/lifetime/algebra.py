@@ -193,6 +193,12 @@ class Reify:
 
     def expression(self, node):
         op = node["op"]
+        if op == "discard":
+            # A discarded glvalue identifies storage without reading its value.
+            # Value expressions still perform their original effects/guards.
+            pre, _ = (self.place(node["place"]) if node["place"] is not None
+                      else self.expression(node["expression"]))
+            return pre, lit(0)
         if op == "literal":
             value = node["value"]
             if value is None:
