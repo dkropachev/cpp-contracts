@@ -30,8 +30,9 @@ remain outside annotation scope. An empty lowered dependency list does not
 establish closure when source lowering stopped. Missing source references stay
 explicit. The output has no checked theorems or executable, and its completed
 run returns 1. `require_current_source_scope` reparses the same inputs and
-selection to check freshness. Neither API invokes proof, backend or native
-execution tools or turns an extracted body into a proof.
+selection to check freshness. The shared source APIs use Clang/native AST
+tooling. Neither pilot API checks a theorem, builds Rattle MIR/backend artifacts
+or executes the pilot, and an extracted body is not a proof.
 
 `check_composition_inputs` consumes the public #17 `revalidate_composed` API,
 which also invokes #15's public source-operand freshness check. The selected

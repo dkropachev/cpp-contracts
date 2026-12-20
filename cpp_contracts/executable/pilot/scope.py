@@ -52,8 +52,9 @@ def assess_source_scope(source_root, compilation_database, profiles, toolchain_l
                         output_directory, *, targets, **options):
     """Retain fresh public lifetime extraction and exact typed source contracts.
 
-    No proof checker, compiler build, native program or historical proof report
-    is invoked. A supported extracted body is still not a checked source theorem.
+    The public source APIs invoke Clang/native AST tooling. No proof checker,
+    Rattle build, pilot execution or historical proof report is invoked.
+    A supported extracted body is still not a checked source theorem.
     Explicit selected definitions expand supporting scope, never annotation scope.
     """
     targets = _selection(targets)
