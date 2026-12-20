@@ -309,13 +309,18 @@ def check_function(identifier, annotations, location, item, metadata, profile_id
             expression_location = {**location, "line": line}
             exception_type = None
             expression_symbols = symbols
-            exceptional = re.fullmatch(r"\s*([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*)\s*:(?!:)\s*(.*)", text) if kind == "throws" else None
+            exceptional = re.fullmatch(r"\s*([A-Za-z_]\w*(?:::[A-Za-z_]\w*)*(?:\s+[A-Za-z_]\w*)*)\s*:(?!:)\s*(.*)", text) if kind == "throws" else None
             if exceptional:
                 exception_name, text = exceptional.groups()
+                exception_name = " ".join(exception_name.split())
                 candidates = [r for r in records.values() if r["cpp"] == exception_name]
-                if len(candidates) != 1:
-                    raise ContractError("exception outcome needs one named original AST record type", expression_location)
-                exception_type = {"kind": "record", "id": candidates[0]["id"], "cpp": candidates[0]["cpp"]}
+                scalar = metadata["scalar_types"].get(exception_name)
+                if len(candidates) == 1 and scalar is None:
+                    exception_type = {"kind": "record", "id": candidates[0]["id"], "cpp": candidates[0]["cpp"]}
+                elif not candidates and scalar is not None:
+                    exception_type = scalar
+                else:
+                    raise ContractError("exception outcome needs one original AST record or observed canonical integer/bool type", expression_location)
                 expression_symbols = {**symbols, "exception": exception_type}
             if kind == "modifies" and text == "nothing":
                 predicates[kind].append({"op": "empty-footprint", "source": expression_location})
