@@ -63,8 +63,15 @@ def invoke(arguments, cwd, log, *, timeout, environment=None, stderr_log=None):
     with ExitStack() as stack:
         output = stack.enter_context(Path(log).open("wb"))
         error = stack.enter_context(Path(stderr_log).open("wb")) if stderr_log else subprocess.STDOUT
-        process = subprocess.Popen(list(map(str, arguments)), cwd=cwd, env=env, stdout=output,
-                                   stderr=error, start_new_session=True)
+        try:
+            process = subprocess.Popen(list(map(str, arguments)), cwd=cwd, env=env, stdout=output,
+                                       stderr=error, start_new_session=True)
+        except OSError as failure:
+            output.write((str(failure) + "\n").encode())
+            output.flush()
+            return {"status": "tool-error", "reason": "checker could not start", "errno": failure.errno,
+                    "exit_code": None, "log": str(log), "log_sha256": file_hash(log),
+                    "command": list(map(str, arguments)), "cwd": str(cwd)}
         try:
             code = process.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
