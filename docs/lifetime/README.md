@@ -56,6 +56,20 @@ without a resolved explicit constructor call remains unsupported.
 
 ## Record results, parameters and full-expressions
 
+Free functions returning a record reference currently require one same-record
+reference parameter. Each `record-reference-return` retains that exact parameter
+alias. `record-alias-call` invokes the actual canonical callee body, including
+its effects and exceptions, and checks the returned address against the caller's
+existing record before exposing the alias. It allocates no new owner or cleanup.
+The algebra reifier and independent emitter perform this invocation separately;
+neither replaces a helper with an identity axiom. A sole effectful subobject
+constructor argument is sequenced normally. Multiple effectful arguments still
+need evaluation-order rules. Member reference results, local-object reference
+escapes and unavailable concrete template bodies remain unsupported or incomplete
+at their actual extraction/dependency boundary. In particular, the pinned frontend
+does not expose an instantiated `std::move` body for the current Seastar guard
+constructor context. A body observed in another context cannot discharge it.
+
 A record-returning callee receives its caller's exact result allocation through
 `Reify.function(..., result_destination=binding)` and independently through
 `Emit.function(..., result_destination=storage)`. `record-result` aliases that
@@ -420,6 +434,14 @@ all-Nat environmental domains. They do not by themselves establish MIR
 correspondence or close the complete issue. In particular, the original Seastar
 `deferred_action` destructor can be lowered through the native endpoint, while
 its actual `std::move` constructor helpers still need ordinary reference-result
-semantics and explicit supporting-definition closure before its callers can be
+concrete instantiated bodies and explicit supporting-definition closure before its callers can be
 proved. Functional record construction and `decltype` category casts retain
 source-bound native occurrence joins; no type-name special case supplies them.
+
+Native-owner extraction requires an initially empty explicit
+`native_lifecycle_receipts` list. Persist its full sealed capture documents beside
+the report, including both original and final freshness observations. The stable
+schema 2 descriptors retain source, body, fields, callees, context, tools and
+producer binding; raw capture receipts stay outside semantic IR. Fresh semantic
+reports compare in full without filtering volatile fields. Validate each sidecar
+with the shared `validate_lifecycle_capture_receipt` helper and its descriptor.

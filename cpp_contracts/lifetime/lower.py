@@ -294,6 +294,11 @@ class LifetimeLowerer(Lowerer):
             descriptor = next(f for f in field['receiver']['type']['fields'] if f['name'] == field['name'])
             return self.node(cursor, 'subobject-reference', type_=field['type'], receiver=field['receiver'],
                              name=field['name'], field_usr=descriptor['usr'])
+        if kind=='CallExpr' and c.kind(c.getCursorReferenced(cursor))in{'FunctionDecl','FunctionTemplate'}:
+            result=c.getCanonicalType(c.getCursorResultType(c.getCursorReferenced(cursor)))
+            if result.kind in {103,104}:
+                invocation=self.ordinary_call(cursor)
+                return self.node(cursor,'record-alias-call',type_=invocation['type']['referent'],invocation=invocation)
         if kind in {'CallExpr','InitListExpr','CXXFunctionalCastExpr'} and c.getCanonicalType(c.getCursorType(cursor)).kind == 105:
             return self.materialize_record(cursor)
         self.fail(cursor, "record expression needs an explicit alias/lifetime rule: " + kind)
@@ -333,6 +338,10 @@ class LifetimeLowerer(Lowerer):
         if canonical.kind in {105, 103, 104} and kind != "CallExpr":
             return self.record_value(cursor)
         if kind == "CallExpr":
+            target=c.getCursorReferenced(cursor)
+            if (c.kind(target)in{'FunctionDecl','FunctionTemplate'}
+                    and c.getCanonicalType(c.getCursorResultType(target)).kind in{103,104}):
+                return self.record_value(cursor)
             if canonical.kind == 105:
                 return self.materialize_record(cursor)
             return self.ordinary_call(cursor)
@@ -387,7 +396,7 @@ class LifetimeLowerer(Lowerer):
                 arguments=self.call_arguments(cursor,target)
                 if len(arguments)>1 and any(self.effectful(arg) for arg in arguments):
                     self.fail(cursor,'multiple effectful call arguments require sequencing alternatives')
-                return self.node(cursor,'call',type_=self.type(c.getCursorType(cursor),cursor),
+                return self.node(cursor,'call',type_=self.type(c.getCursorResultType(target),cursor),
                     target=canonical_identity(c,target,self.source)[0],arguments=arguments,
                     outcomes=['normal','exception','terminate','undefined','incomplete'],evaluation='pure-arguments')
         return super().expression(cursor)
@@ -451,7 +460,7 @@ class LifetimeLowerer(Lowerer):
             invocation=self.trivial_copy(value,target,self.subobject(member,field))
             return self.node(member,'construct-subobject',receiver=self.subobject(member,field),invocation=invocation)
         arguments = [self.expression(c.Cursor_getArgument(value, i)) for i in range(c.Cursor_getNumArguments(value))]
-        if any(self.effectful(arg) for arg in arguments):
+        if len(arguments)>1 and any(self.effectful(arg) for arg in arguments):
             self.fail(value, 'effectful subobject constructor arguments require sequencing rules')
         invocation = self.node(value, 'call', target=canonical_identity(c, target, self.source)[0],
             arguments=[self.subobject(member, field)] + arguments,
@@ -474,7 +483,16 @@ class LifetimeLowerer(Lowerer):
         full_expression = kind in {'DeclStmt', 'ReturnStmt'} or bool(c.isExpression(cursor.kind))
         if full_expression:self.full_expression_depth += 1
         try:
-            if kind == 'ReturnStmt' and self.result_type['kind'] == 'record':
+            if kind=='ReturnStmt' and self.result_type['kind']=='reference':
+                children=c.children(cursor)
+                if len(children)!=1:self.fail(cursor,'record reference return needs one actual operand')
+                receiver=self.record_value(children[0])
+                if (len(self.reference_parameters)!=1 or receiver['op']!='record-reference'
+                        or receiver['variable']!=self.reference_parameters[0]['id']
+                        or receiver['type']!=self.result_type['referent']):
+                    self.fail(cursor,'record reference return must alias its sole actual reference parameter')
+                result=self.node(cursor,'record-reference-return',receiver=receiver)
+            elif kind == 'ReturnStmt' and self.result_type['kind'] == 'record':
                 children = c.children(cursor)
                 if len(children) != 1:
                     self.fail(cursor, 'record return needs one source prvalue')
@@ -529,10 +547,36 @@ class LifetimeLowerer(Lowerer):
     def lower(self, cursor):
         c = self.clang
         kind = c.kind(cursor)
-        if kind == "FunctionDecl":
-            return self.finish_nrvo(*super().lower(cursor),cursor)
         selected=self.entry.get('selected_definition')
         concrete_selected=(selected and selected['selected_usr']==c.string(c.getCursorUSR(cursor)))
+        if kind=='FunctionDecl':
+            result=self.type(c.getCursorResultType(cursor),cursor)
+            if result['kind']!='reference':
+                return self.finish_nrvo(*super().lower(cursor),cursor)
+            if (self.entry['template_context']or self.entry['template_parameters'])and not concrete_selected:
+                self.fail(cursor,'reference-result template needs an exact selected concrete definition')
+            if self.entry['qualifiers']['exception_specification']not in{0,1,4,9}:
+                self.fail(cursor,'reference helper exception specification requires a rule')
+            if c.isFunctionTypeVariadic(c.getCursorType(cursor)):
+                self.fail(cursor,'variadic reference helper requires an ABI rule')
+            self.result_type=result;self.local_ids=set();parameters=[]
+            children=c.children(cursor)
+            for child in children:
+                child_kind=c.kind(child)
+                if child_kind.endswith('Attr')or child_kind.startswith('attribute('):
+                    # These affect diagnostics/inlining, not abstract execution.
+                    if not(child_kind=='attribute(warn_unused_result)'or
+                            (child_kind=='UnexposedAttr'and c.token_spellings(child)==['__gnu__','::','__always_inline__'])):
+                        self.fail(child,'reference helper attribute requires an explicit rule')
+                if child_kind=='ParmDecl':
+                    variable=self.variable(child);self.local_ids.add(variable['id']);parameters.append(variable)
+            if (len(parameters)!=1 or parameters[0]['type'].get('kind')!='reference'
+                    or parameters[0]['type']['referent']!=result['referent']):
+                self.fail(cursor,'reference helper needs one same-record reference parameter')
+            self.reference_parameters=parameters
+            bodies=[child for child in children if c.kind(child)=='CompoundStmt']
+            if len(bodies)!=1:self.fail(cursor,'reference helper requires its actual unique source body')
+            return parameters,result,self.statement(bodies[0])
         if kind not in {"CXXConstructor", "CXXDestructor", "CXXMethod", "CXXConversion"} or ((self.entry["template_context"] or self.entry["template_parameters"]) and not concrete_selected):
             self.fail(cursor, "member/template requires a specialization rule")
         static = self.entry['qualifiers']['static']
@@ -550,6 +594,8 @@ class LifetimeLowerer(Lowerer):
                               "source": self.source.extent(c, cursor)}
         self.local_ids = set() if static else {self.self_variable["id"]}
         self.result_type = {"kind": "void"} if kind in {"CXXConstructor", "CXXDestructor"} else self.type(c.getCursorResultType(cursor), cursor)
+        if self.result_type['kind']=='reference':
+            self.fail(cursor,'member reference results need an explicit receiver alias rule')
         parameters = [] if static else [self.self_variable]
         children = c.children(cursor)
         for child in children:
