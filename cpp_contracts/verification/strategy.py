@@ -8,6 +8,7 @@ universal IR-to-Rattle MIR proof checks in the shared verifier.
 
 from dataclasses import dataclass
 import hashlib
+import inspect
 from pathlib import Path, PurePosixPath
 import re
 
@@ -48,6 +49,11 @@ def strategy_identity(strategy):
             or not callable(getattr(strategy, "generate", None))):
         raise ValueError("invalid verification strategy protocol")
     identity = strategy.identity()
+    module = inspect.getsourcefile(type(strategy))
+    if not module or not Path(module).is_file():
+        raise ValueError("strategy must have an inspectable installed Python implementation")
+    implementation_source = {"module": type(strategy).__module__, "class": type(strategy).__qualname__,
+                             "sha256": hashlib.sha256(Path(module).read_bytes()).hexdigest()}
     assumptions = getattr(strategy, "external_assumptions", ())
     if type(assumptions) is not tuple or any(not isinstance(item, str) or not item for item in assumptions):
         raise ValueError("strategy external assumptions must be explicit named boundaries")
@@ -55,10 +61,11 @@ def strategy_identity(strategy):
             or not re.fullmatch(r"[a-f0-9]{64}", identity["fingerprint"])):
         raise ValueError("strategy must identify its installed implementation and semantics")
     return {"protocol_version": PROTOCOL_VERSION, "semantics": strategy.semantics,
-            "schema_version": strategy.schema_version, "external_assumptions": assumptions, "implementation": identity}
+            "schema_version": strategy.schema_version, "external_assumptions": assumptions,
+            "implementation_source": implementation_source, "implementation": identity}
 
 
-def validate_manifest(manifest, *, semantics, input_fingerprint, project):
+def validate_manifest(manifest, *, semantics, input_fingerprint, project, proof_scope="full"):
     if type(manifest) is not GeneratedProject:
         raise ValueError("generator must return a GeneratedProject, never a proof verdict")
     if (type(manifest.protocol_version) is not int or manifest.protocol_version != PROTOCOL_VERSION or manifest.semantics != semantics
@@ -69,7 +76,7 @@ def validate_manifest(manifest, *, semantics, input_fingerprint, project):
             or type(manifest.source_contracts) is not tuple or not manifest.source_contracts
             or any(not isinstance(name, str) for name in manifest.source_contracts)
             or len(set(manifest.source_contracts)) != len(manifest.source_contracts)
-            or "obligations.source_contract" not in manifest.source_contracts):
+            or manifest.source_contracts[0] != "obligations.source_contract"):
         raise ValueError("manifest must retain every source contract and generated input")
     if any(not isinstance(name, str) or not THEOREM_NAME.fullmatch(name) for name in manifest.source_contracts):
         raise ValueError("invalid fully qualified AnTT obligation name")
@@ -82,7 +89,14 @@ def validate_manifest(manifest, *, semantics, input_fingerprint, project):
         path = root / name
         if not path.is_file() or path.is_symlink() or not path.resolve().is_relative_to(root):
             raise ValueError("generated input is missing or escapes its project")
-    if (root / "BUILD.bazel").read_text() != RATTLE_BUILD_FILE:
+    required = {"antt/antt-project.json", "antt/src/Lib.antt"}
+    if proof_scope == "full":
+        required |= {"BUILD.bazel", "MODULE.bazel", "src/main.rt", "specs/Lib.antt", "proofs/Lib.antt"}
+    elif proof_scope != "source-contracts":
+        raise ValueError("unknown generated proof scope")
+    if not required <= set(manifest.files):
+        raise ValueError("generated project lacks required inputs for its proof scope")
+    if (root / "BUILD.bazel").exists() and (root / "BUILD.bazel").read_text() != RATTLE_BUILD_FILE:
         raise ValueError("verification requires the shared proved whole-program build rule")
     return manifest
 
