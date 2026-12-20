@@ -1,0 +1,41 @@
+-- Unbounded trace semantics for independently captured source while loops.
+-- Only the generic mathematical Tick/Trace library is shared with the V side.
+from Prim.Native.Nat use ℕ, zero, suc
+from native.Bool use eqb
+from std.Bool use true, not, cond
+from std.Path use ◌≡◌, refl, sym, subst
+from preservation.AstState use Action, Term, execute, evaluate, holds, set_outcome,
+  followed_by, choose_action, save_value, number, nothing
+from preservation.Loops use Tick, done, again, Trace, bounded, adequate
+
+abbrev pub source_test : Action → Term → (ℕ → ℕ) → (ℕ → ℕ) → Tick (ℕ → ℕ)
+source_test pre condition inputs memory =
+  let next = execute pre inputs memory in
+  cond (eqb (next 0) 0)
+    (cond (holds (evaluate condition inputs next)) (again next) (done next)) (done next)
+
+abbrev pub source_step : Action → Term → Action → (ℕ → ℕ) → (ℕ → ℕ) → Tick (ℕ → ℕ)
+source_step pre condition body inputs memory =
+  let next = execute body inputs memory in
+  cond (eqb (next 0) 0) (source_test pre condition inputs next) (done next)
+
+abbrev pub source_unroll : ℕ → Action → Term → Action → Action
+source_unroll zero pre condition body = followed_by pre (choose_action condition (save_value (number 0) (number 7)) nothing)
+source_unroll (suc fuel) pre condition body = followed_by pre (choose_action condition (followed_by body (source_unroll fuel pre condition body)) nothing)
+
+pub source_expansion : (fuel : ℕ) → (pre : Action) → (condition : Term) → (body : Action) →
+  (inputs memory : ℕ → ℕ) → execute (source_unroll fuel pre condition body) inputs memory ≡
+  bounded (source_step pre condition body inputs) (λ state. set_outcome state 7) fuel (source_test pre condition inputs memory)
+source_expansion zero pre condition body inputs memory = grind
+source_expansion (suc fuel) pre condition body inputs memory = grind only (source_expansion fuel pre condition body inputs)
+
+pub source_adequate : (fuel : ℕ) → (pre : Action) → (condition : Term) → (body : Action) →
+  (inputs memory : ℕ → ℕ) → not (eqb (execute (source_unroll fuel pre condition body) inputs memory 0) 7) ≡ true →
+  Trace (source_step pre condition body inputs) (source_test pre condition inputs memory)
+    (execute (source_unroll fuel pre condition body) inputs memory)
+source_adequate fuel pre condition body inputs memory safe =
+  subst (Trace (source_step pre condition body inputs) (source_test pre condition inputs memory))
+    (sym (source_expansion fuel pre condition body inputs memory))
+    (adequate (source_step pre condition body inputs) (λ state. set_outcome state 7)
+      (λ state. eqb (state 0) 7) (λ state. refl) fuel (source_test pre condition inputs memory)
+      (subst (λ state. not (eqb (state 0) 7) ≡ true) (source_expansion fuel pre condition body inputs memory) safe))
