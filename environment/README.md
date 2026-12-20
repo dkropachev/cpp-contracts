@@ -9,8 +9,10 @@ runs during image creation.
 Use Docker on an x86-64 Linux machine with AVX2, network access, at least
 32 GiB of available memory, and approximately 100 GiB of free disk for the
 image, bootstrap, and cold proof build. The upstream bootstrap normally takes
-four to six hours. This setup limits Cargo and stage-one jobs to four;
-later bootstrap stages can use more cores. Docker and the host kernel are
+four to six hours. This setup requests four Cargo jobs where the upstream
+scripts preserve that setting and limits stage-one jobs to four. The
+embedded AnTT image build clears that setting; it and later bootstrap
+stages can use more cores. Docker and the host kernel are
 prerequisites outside the image.
 
 From the repository root:
@@ -84,6 +86,11 @@ on exit and reports failed communication with Docker. Image builds have a
 24-hour limit. Each declared extraction profile has an individual status;
 a failed profile retains earlier evidence and leaves later profiles
 explicitly unexamined.
+
+The container runs as the invoking host user's UID/GID, so logs remain
+accessible even if the container is forcibly stopped. It writes a separate
+receipt; only the host publishes the current report after cleanup. A late
+container write cannot replace a failed invocation's current report.
 
 The six profiles in `profiles.json` combine C++23/C++26 with dev, debug and
 release compilation flags. These are standalone extraction profiles,

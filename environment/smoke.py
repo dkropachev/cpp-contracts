@@ -27,19 +27,6 @@ def write_report(path, report):
     temporary.replace(path)
 
 
-def restore_output_owner(directory, report_path):
-    """Let the invoking host user read, replace and remove container output."""
-    if os.getuid() != 0:
-        return
-    owner = int(os.environ.get("CPP_CONTRACTS_OUTPUT_UID", "0"))
-    group = int(os.environ.get("CPP_CONTRACTS_OUTPUT_GID", "0"))
-    for current, directories, files in os.walk(directory, followlinks=False):
-        for name in [*directories, *files]:
-            os.chown(Path(current) / name, owner, group, follow_symlinks=False)
-    os.chown(directory, owner, group)
-    os.chown(report_path, owner, group)
-
-
 def run(command, directory, label, *, cwd=None, env=None, timeout=60, expected=0):
     """Preserve output even on failure; refusal must have its exact expected status."""
     stdout = directory / f"{label}.stdout"
@@ -146,6 +133,7 @@ def proof_smokes(directory):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--report-name", default="environment-report.json")
     parser.add_argument("--image-id", required=True)
     parser.add_argument("--infrastructure-revision", required=True)
     parser.add_argument("--seastar", type=Path)
@@ -153,11 +141,14 @@ def main():
     parser.add_argument("--extraction-only", action="store_true")
     args = parser.parse_args()
     args.output.mkdir(parents=True, exist_ok=True)
-    report_path = args.output / "environment-report.json"
+    if Path(args.report_name).name != args.report_name:
+        parser.error("--report-name must be a filename")
+    report_path = args.output / args.report_name
     directory = Path(tempfile.mkdtemp(prefix="run-", dir=args.output))
     report = {"schema_version": 1, "purpose": "environment-smoke", "status": "running",
               "image_id": args.image_id, "infrastructure_revision": args.infrastructure_revision,
               "seastar_revision": args.seastar_revision, "checks": [],
+              "execution_identity": {"uid": os.getuid(), "gid": os.getgid()},
               "full_library_verification": "unexamined"}
     write_report(report_path, report)
     try:
@@ -205,7 +196,6 @@ def main():
         report["error"] = str(error)
     finally:
         write_report(report_path, report)
-        restore_output_owner(directory, report_path)
     print(json.dumps({"status": report["status"], "report": str(report_path)}))
     return 0 if report["status"] in {"passed", "partial"} else 2
 
