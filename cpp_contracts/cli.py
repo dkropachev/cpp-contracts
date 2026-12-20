@@ -28,8 +28,7 @@ def parser():
         sub.add_argument("--include-prefix", action="append", default=[])
         sub.add_argument("--exclude-prefix", action="append", default=[])
         sub.add_argument("--libclang", dest="library")
-        if command != "verify":
-            sub.add_argument("--parse-excluded-translation-units", action="store_true")
+        sub.add_argument("--parse-excluded-translation-units", action="store_true")
         if command == "check":
             sub.add_argument("--base-revision", required=True)
             sub.add_argument("--baseline-path", required=True)

@@ -34,6 +34,9 @@ def main():
             expected = ROOT / "environment/toolchain.lock.json"
             if not installed.is_file() or installed.read_bytes() != expected.read_bytes():
                 raise ValueError("proof CI requires the accepted locked toolchain image; installed lock differs or is missing")
+            # The verification suite retains its actual source inputs, generated
+            # obligations and checker receipts under the uploaded run directory.
+            os.environ["CPP_CONTRACTS_TEST_ARTIFACTS"] = str(run.directory / "proof-evidence")
         suite = unittest.TestSuite()
         loader = unittest.TestLoader()
         for pattern in SUITES[options.suite]:
@@ -44,6 +47,9 @@ def main():
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         files = {name: hashlib.sha256((ROOT / "tests" / name).read_bytes()).hexdigest()
                  for name in SUITES[options.suite]}
+        proof_evidence = {path.relative_to(run.directory).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
+                          for path in sorted((run.directory / "proof-evidence").rglob("*"))
+                          if path.is_file() and ".git" not in path.relative_to(run.directory).parts}
         git = ["git", "--no-optional-locks", "-c", "safe.directory=" + str(ROOT), "-C", str(ROOT)]
         revision = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True, timeout=30).stdout.strip()
         dirty = subprocess.run([*git, "status", "--porcelain"], capture_output=True, text=True, check=True, timeout=30).stdout.strip()
@@ -53,6 +59,7 @@ def main():
                     "toolchain_lock_sha256": hashlib.sha256((ROOT / "environment/toolchain.lock.json").read_bytes()).hexdigest(),
                     "execution_image_claim": os.environ.get("CPP_CONTRACTS_EXECUTION_IMAGE"),
                     "tests_selected": count, "tests_run": result.testsRun, "test_files": files,
+                    "proof_evidence": proof_evidence,
                     "skipped": [{"test": str(test), "reason": reason} for test, reason in result.skipped],
                     "expected_failures": [{"test": str(test), "traceback": trace} for test, trace in result.expectedFailures],
                     "failures": [{"test": str(test), "traceback": trace} for test, trace in result.failures],

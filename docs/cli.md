@@ -200,6 +200,13 @@ acceptance, and publication of that exact image. A missing image fails the job;
 it does not disable the job or satisfy #13 acceptance. No accepted image or
 successful hosted run has been established by this draft.
 
+The proof runner sets `CPP_CONTRACTS_TEST_ARTIFACTS` to its fresh
+`proof-evidence` directory. The verification tests retain their actual source
+inputs, generated obligations and checker receipts there. `tests.json` records
+the retained file hashes, excluding fixture Git metadata. Retained files remain
+evidence of those particular test invocations; the regression summary does not
+promote a source-component assessment to a full proof.
+
 The workflow bounds source execution to 10 minutes and proof execution to 15
 minutes, with overall job limits covering setup. It uploads the available run
 records for 14 days even when a check fails. Missing setup or interrupted runs
