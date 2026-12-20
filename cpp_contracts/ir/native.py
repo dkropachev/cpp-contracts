@@ -11,7 +11,7 @@ from functools import wraps
 import hashlib
 import json
 
-from cpp_contracts.inventory import canonical_identity, driver_identity, function_cursors
+from cpp_contracts.inventory import canonical_identity, driver_identity, function_cursors, selected_definition_cursors, InventoryError
 from cpp_contracts.inventory import native_replay as _replay
 from cpp_contracts.inventory.native_roles import NativeRoleError, backend_identity
 from cpp_contracts.inventory.extract import digest
@@ -92,9 +92,9 @@ def _frozen_overlay(*arguments, **options):
         raise IRError(str(error)) from error
 
 
-def _declarations(clang, tu, source):
+def _declarations(clang, tu, source, supporting=()):
     result, identities = [], {}
-    for cursor, _is_lambda in function_cursors(clang, tu, source):
+    for cursor, _is_lambda in [*function_cursors(clang, tu, source), *((cursor, False) for cursor, _ in supporting)]:
         identity, usr, _ = canonical_identity(clang, cursor, source)
         canonical = clang.getCanonicalCursor(cursor)
         key = (canonical.kind, canonical.xdata, *canonical.data)
@@ -203,7 +203,7 @@ def _joins(nodes, locations, declarations):
 
 
 def capture_native_ast(clang, tu, source, source_context, *, timeout=60, max_buffer_bytes=64 * 1024 * 1024,
-                       max_output_bytes=128 * 1024 * 1024):
+                       max_output_bytes=128 * 1024 * 1024, selected_definitions=None):
     """Capture raw source evidence during an original IRClang TU's lifetime.
 
     Every original semantic argument is retained. Added flags only select a VFS,
@@ -217,15 +217,26 @@ def capture_native_ast(clang, tu, source, source_context, *, timeout=60, max_buf
         raise IRError("invalid native AST capture bounds")
     context = copy.deepcopy(source_context)
     filename, arguments, toolchain = _context(clang, tu, source, context)
+    configured = context.get("selected_definitions", [])
+    if selected_definitions is None:
+        selected_definitions = tuple(configured) if isinstance(configured, list) else configured
+    try:
+        supporting = selected_definition_cursors(clang, tu, source, selected_definitions)
+    except InventoryError as error:
+        raise IRError(str(error)) from error
+    if "selected_definitions" in context and list(selected_definitions) != configured:
+        raise IRError("native AST supporting selection differs from the extraction context")
     implementation = implementation_identity()
-    input_fingerprint = digest({"context": context, "implementation": implementation["fingerprint"]})
+    selection = [record for _, record in supporting]
+    input_fingerprint = digest({"context": context, "implementation": implementation["fingerprint"],
+                                "selected_definitions": selection})
     cache_key = digest({"input": input_fingerprint, "buffer_bound": max_buffer_bytes, "output_bound": max_output_bytes})
     cached = getattr(tu, "_ir_native_captures", {}).get(cache_key)
     if cached is not None:
         return copy.deepcopy(cached)
     buffers = _snapshot(clang, tu, source, context["dependencies"], max_buffer_bytes)
     preprocessing = _preprocessing(clang, tu, source)
-    declarations = _declarations(clang, tu, source)
+    declarations = _declarations(clang, tu, source, supporting)
     availability = getattr(tu, "native_role_availability", {})
     frozen_buffers = {**buffers, **{str(source.absolute(path)): data for path, data in availability.items()}}
     driver = toolchain["driver_executable"]
@@ -258,6 +269,7 @@ def capture_native_ast(clang, tu, source, source_context, *, timeout=60, max_buf
         joined = {item["target_id"] for item in joins if item["status"] == "joined"}
         required = {item["id"] for item in declarations if item["is_definition"] and not item["defaulted"]
                     and not item["deleted"]}
+        required.update(item["id"] for item in selection)
         if not required <= joined:
             raise IRError("native AST source declarations differ in location/type from the original parsed definitions")
     # Recheck original buffers and compiler files after every replay operation.
@@ -267,6 +279,7 @@ def capture_native_ast(clang, tu, source, source_context, *, timeout=60, max_buf
         raise IRError("native AST driver-only dependency changed during capture")
     result = {"kind": "native-ast-capture", "schema_version": 1, "proof_status": "unproved",
               "source_context": context, "preprocessing": preprocessing, "declarations": declarations,
+              "supporting_definitions": selection,
               "ast": ast, "source_locations": locations, "declaration_joins": joins,
               "driver_only_dependencies": getattr(tu, "native_role_receipt", {}).get("driver_only_dependencies", []),
               "driver_diagnostic": diagnostic, "raw_sha256": _hash(raw),
