@@ -42,9 +42,9 @@ def validate_type(value):
         if value["referent"]["kind"] != "record":
             raise IRError("only record references supported")
     elif value.get("kind") == "record":
-        if set(value) != {"kind", "id", "cpp", "fields", "destructor"}:
+        if set(value) != {"kind", "id", "usr", "cpp", "fields", "destructor"}:
             raise IRError("invalid record descriptor")
-        if any(not isinstance(value[k], str) or not value[k] for k in ("id", "cpp", "destructor")) or not isinstance(value["fields"], list):
+        if any(not isinstance(value[k], str) or not value[k] for k in ("id", "usr", "cpp", "destructor")) or not isinstance(value["fields"], list):
             raise IRError("invalid record identity/fields")
         names = set()
         for field in value["fields"]:
@@ -88,6 +88,8 @@ def _roles(value, seen, role="statement"):
     if value["id"] in seen:
         raise IRError("duplicate lifetime node identity")
     seen.add(value["id"])
+    for field, child_role in CHILDREN.get(op, {}).items():
+        _roles(value[field], seen, child_role)
     if op == "construct":
         _variable(value["variable"], validate_type)
         if (value["variable"]["type"]["kind"] != "record" or value["invocation"].get("op") != "call"
@@ -106,8 +108,6 @@ def _roles(value, seen, role="statement"):
             raise IRError("field differs from exact receiver record")
     if op == "initialize-field" and value["field"].get("op") != "field":
         raise IRError("initializer does not target a field")
-    for field, child_role in CHILDREN.get(op, {}).items():
-        _roles(value[field], seen, child_role)
 
 
 def validate_node_descriptors(node, *, type_validator=validate_type):
