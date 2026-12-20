@@ -72,7 +72,9 @@ def materialize_closed_calls(source_project, directory, *, wrong_leaf=False):
         "src/main.rt": ('#![targets("x86_64-linux")]\n\n' + entry.replace("verified(41u32)", "bridge::forward(41u32)")).encode(),
         "specs/Lib.antt": b'pub from Rattle.leaf.specs use entry_status\n',
         "proofs/Lib.antt": captured["proofs/Lib.antt"],
-        "BUILD.bazel": b'load("@rattle//bazel:rules.bzl", "rattle_binary")\nrattle_binary(name = "calls", deps = ["//bridge", "@rattle//library/std"], o3 = False, whole_program = False, fallback = False)\n',
+        # The entry specification imports leaf.entry_status directly. Its
+        # module must be a declared dependency even though code calls bridge.
+        "BUILD.bazel": b'load("@rattle//bazel:rules.bzl", "rattle_binary")\nrattle_binary(name = "calls", deps = ["//bridge", "//leaf", "@rattle//library/std"], o3 = False, whole_program = False, fallback = False)\n',
     }
     directory.mkdir(parents=True, exist_ok=False)
     for name, data in files.items():

@@ -130,6 +130,10 @@ bytes remain the same. The fresh Rattle check must establish each relocated
 specification and caller/callee contract. The adapter is explicitly restricted
 to this shape and introduces no callee axiom.
 
+The caller declares both bridge and leaf dependencies: its code calls bridge,
+while its specification imports the original entry result from leaf. Rattle
+requires this explicit dependency to resolve the specification module.
+
 The `wrong_leaf=True` candidate changes the actual increment to add two while
 leaving the encoded source specification and caller contracts unchanged. Only
 a semantic proof rejection counts as negative evidence; a parser, missing-tool
