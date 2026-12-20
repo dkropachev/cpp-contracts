@@ -50,8 +50,8 @@ def expected_cases(name):
     return cases
 
 
-def prepare_source(root):
-    shutil.copytree(Path(__file__).parent/'fixtures/lifetime',root)
+def prepare_source(root, *, fixtures=None, postconditions=None):
+    shutil.copytree(fixtures or Path(__file__).parent/'fixtures/lifetime',root)
     database=root/'compile_commands.json'
     database.write_text(json.dumps([{'directory':str(root),'file':'src/cases.cc','arguments':['clang++','-c','src/cases.cc']}]))
     inputs=(root,database,ENVIRONMENT/'profiles.json',ENVIRONMENT/'toolchain.lock.json')
@@ -60,7 +60,7 @@ def prepare_source(root):
     path=root/'src/cases.cc.contracts.hpp';text=path.read_text()
     for function in original['profiles'][0]['functions']:
         name=function['qualified_name'].split('::')[-1];declaration=stub(function)[0]
-        text=text.replace('//@ status pending\n'+declaration,'//@ status ready\n//@ requires true\n//@ ensures '+POST.get(name,'true')+'\n//@ throws '+('unsigned int : exception == value' if name=='escaping_payload' else 'true')+'\n//@ modifies nothing\n'+declaration)
+        text=text.replace('//@ status pending\n'+declaration,'//@ status ready\n//@ requires true\n//@ ensures '+(postconditions or POST).get(name,'true')+'\n//@ throws '+('unsigned int : exception == value' if name=='escaping_payload' else 'true')+'\n//@ modifies nothing\n'+declaration)
     lines=text.splitlines()
     for i,line in enumerate(lines):
         if line.startswith('//@ type '):

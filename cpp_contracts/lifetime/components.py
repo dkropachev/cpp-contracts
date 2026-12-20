@@ -1,15 +1,17 @@
 """Generate actual source-IR component obligations; never issue a proof verdict."""
 import json
 import itertools
+import hashlib
 from pathlib import Path
 from .algebra import Reify, Unsupported
+from .adapters import BASE_OPERATIONS, installed_adapter
 
 IMPORTS = '''from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌*◌, ◌%◌, ◌<◌
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, true, false, cond, not, beq, ◌&&◌, ◌||◌
 from std.Path use ◌≡◌, refl
 '''
-OPERATIONS = "Expr, literal, input, cell, add, subtract, multiply, equal, less, less_equal, both, either, negate, nonzero, convert, select, Code, skip, sequence, write, require, assertion, pointer_guard, branch, finish, cleanup, invoke, recover, nonthrowing, run"
+OPERATIONS = ", ".join(BASE_OPERATIONS)
 
 def predicate(node, current, entry, result):
     op=node['op']
@@ -63,9 +65,27 @@ def proof_clauses(name, inputs, hypotheses):
     descend(0,params)
     return '\n'.join(clauses)+'\n'
 
-def generate_component(ir,profile_id,function_id,contract,contracts,directory,antt_root,*,extra_claims=None,outcome_cases=None):
+def generate_component(ir,profile_id,function_id,contract,contracts,directory,antt_root,*,extra_claims=None,outcome_cases=None,adapter=None):
     """Return emitted input paths and theorem names, never a checked status."""
-    model=Reify(ir,profile_id,function_id,contracts);function=model.root
+    from cpp_contracts.verification.strategy import verification_input_fingerprint
+    selected=installed_adapter(adapter) if adapter is not None else None
+    identity=selected.implementation_identity() if selected else None
+    input_fingerprint=verification_input_fingerprint(ir,profile_id,function_id,contract,contracts)
+    profile=next((p for p in ir['profiles'] if p['id']==profile_id),None)
+    root_function=next((f for f in profile['functions'] if f['id']==function_id),None) if profile else None
+    if root_function is None:raise Unsupported('source profile/canonical function is absent')
+    context={'protocol_version':1,'profile_id':profile_id,'function_id':function_id,
+        'input_fingerprint':input_fingerprint,'adapter':identity,
+        'configuration':json.loads(json.dumps(selected.configuration)) if selected else {},
+        'source_revision':ir['source_revision'],'source_root':ir['source_root'],
+        'profile_input_fingerprint':profile['input_fingerprint'],
+        'observing_contexts':list(root_function['observing_contexts']),
+        'source_references':json.loads(json.dumps(root_function['source_references']))}
+    algebra_files=selected.algebra_files() if selected else {'Lifetime.antt':Path(__file__).with_name('Lifetime.antt').read_bytes()}
+    operations=', '.join(selected.operations) if selected else OPERATIONS
+    options={'validator':selected.validate,'implementation':selected.current_implementation} if selected else {}
+    model=(selected.Reifier if selected else Reify)(ir,profile_id,function_id,contracts,context=context,**options)
+    function=model.root
     if contracts.get('status')!='passed' or contract.get('status')!='ready':raise Unsupported('contract lint/annotation state is not ready')
     if contract['target_id']!=function_id or contract['profile_id']!=profile_id:raise Unsupported('canonical contract target/profile differs')
     if any(contract[k]!=function[k] for k in ('source_fingerprint','dependency_fingerprint')):raise Unsupported('stale source/contract join')
@@ -96,20 +116,32 @@ def generate_component(ir,profile_id,function_id,contract,contracts,directory,an
         'safety':f'(not (eqb ({state} 0) 4) && not (eqb ({state} 0) 6))',
         'ownership_cleanup':f'(not (eqb ({state} 0) 5) && (eqb ({state} 0) 3 || ({clean})))'}
     if outcome_cases is not None:claims["expected_outcomes"]=expected_outcomes(model,params,state,outcome_cases)
-    if extra_claims:claims.update(extra_claims(model,params,state))
+    if extra_claims:
+        additional=extra_claims(model,params,state)
+        if not isinstance(additional,dict) or set(additional)&{'source_contract','safety','ownership_cleanup','expected_outcomes'}:raise Unsupported('extra claims cannot replace required component obligations')
+        claims.update(additional)
     environment='0'
     for i,p in reversed(list(enumerate(params))):environment=f'cond (eqb index {i}) {p} ({environment})'
-    specification=IMPORTS+'pub mod Lifetime\nfrom cpp_contracts_checked.Lifetime use '+OPERATIONS+'\n\nabbrev pub program : Code\nprogram = '+model.encoded()+'\n\nabbrev pub source : '+'ℕ → '*len(params)+'(ℕ → ℕ)\nsource '+' '.join(params)+' = run program (λ index. '+environment+') (λ _. 0)\n'
+    encoded=model.encoded()
+    if not isinstance(encoded,str) or not encoded:raise Unsupported('adapter encoder must emit an actual algebra term')
+    declarations=''.join('pub mod '+Path(name).stem+'\n' for name in sorted(algebra_files))
+    specification=IMPORTS+declarations+'from cpp_contracts_checked.Lifetime use '+operations+'\n\nabbrev pub program : Code\nprogram = '+encoded+'\n\nabbrev pub source : '+'ℕ → '*len(params)+'(ℕ → ℕ)\nsource '+' '.join(params)+' = run program (λ index. '+environment+') (λ _. 0)\n'
     ranges=[f'{p} < {2**data["type"]["bits"]}' if data['kind']=='source-parameter' else f'{p} < 2' for p,data in zip(params,model.inputs)]
     hypotheses=['h'+str(i) for i in range(len(ranges))]+['pre'];obligations=IMPORTS+'from cpp_contracts_checked use source\n\n'
     for name,claim in claims.items():
         obligations+=name+' : '+(binders+' → ' if binders else '')+' → '.join(ranges+[f'({pre}) ≡ true',f'({claim}) ≡ true'])+'\n'+proof_clauses(name,model.inputs,hypotheses)+'\n'
     root=Path(directory);modules={'std':str(Path(antt_root).resolve()/'lib'),'native':str(Path(antt_root).resolve()/'lib/native')}
-    files={'specification/src/Lib.antt':specification,'specification/src/Lifetime.antt':Path(__file__).with_name('Lifetime.antt').read_text(),
+    files={'specification/src/Lib.antt':specification,
+        **{'specification/src/'+name:content.decode('utf-8') for name,content in algebra_files.items()},
         'specification/antt-project.json':json.dumps({'name':'cpp_contracts_checked','mounts':modules,'native-extensions':['nat']}),
         'antt/src/Lib.antt':obligations,'antt/antt-project.json':json.dumps({'name':'obligations','mounts':{**modules,'cpp_contracts_checked':'../specification'},'native-extensions':['nat']}),
         'specification/inputs/ir.json':json.dumps(ir,sort_keys=True,indent=2),'specification/inputs/contracts.json':json.dumps(contracts,sort_keys=True,indent=2),
-        'specification/inputs/encoding.json':json.dumps({'inputs':model.inputs,'origins':model.origins,'allocations':model.allocations,'exception_types':model.exception_types,'program':model.program},indent=2)}
+        'specification/inputs/encoding.json':json.dumps({'inputs':model.inputs,'origins':model.origins,'allocations':model.allocations,'exception_types':model.exception_types,'program':model.program,'encoded':encoded,'context':context},indent=2)}
+    if selected:files['specification/inputs/adapter.json']=json.dumps(identity,sort_keys=True,indent=2)
+    if (input_fingerprint!=verification_input_fingerprint(ir,profile_id,function_id,contract,contracts)
+            or model.context!=context or (selected and (identity!=selected.implementation_identity()
+                or identity['algebra_files']!={name:hashlib.sha256(content).hexdigest() for name,content in algebra_files.items()}))):
+        raise Unsupported('component adapter or actual source inputs changed during generation')
     for name,content in files.items():
         path=root/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_text(content)
     return tuple(files),tuple('obligations.'+name for name in claims)
