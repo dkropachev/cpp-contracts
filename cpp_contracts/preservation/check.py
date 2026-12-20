@@ -1,0 +1,167 @@
+"""Fresh source-linked AST-model checks. Full #15 preservation remains unproved."""
+
+from dataclasses import dataclass
+import json
+from pathlib import Path
+import subprocess
+
+from cpp_contracts.inventory.extract import digest
+from cpp_contracts.verification.check import file_hash, invoke, provenance, source_inputs, VerificationError
+
+from .ast import capture
+from .generate import generate, Unsupported
+
+
+SEMANTICS = "cpp-contracts.ast-scalar.v1"
+
+
+def implementation_identity():
+    directory = Path(__file__).parent
+    files = {p.name: file_hash(p) for p in sorted(directory.iterdir()) if p.suffix in {".py", ".antt"}}
+    specification = directory.parents[1] / "docs/preservation/README.md"
+    files["specification"] = file_hash(specification) if specification.is_file() else "not-packaged"
+    return {"semantics": SEMANTICS, "files": files, "fingerprint": digest(files)}
+
+
+def snapshot(project):
+    project = Path(project)
+    paths = [project / "antt-project.json", project / "inputs.json", *sorted((project / "src").rglob("*.antt"))]
+    return {str(path.relative_to(project)): file_hash(path) for path in paths}
+
+
+@dataclass(frozen=True)
+class AnTTTools:
+    antt_root: Path
+    antt: Path
+    antt_core: Path
+    timeout: int = 120
+
+    def identity(self, lock):
+        root = Path(self.antt_root).resolve()
+        revision = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], check=True,
+                                  capture_output=True, text=True).stdout.strip()
+        dirty = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no"], check=True,
+                               capture_output=True, text=True).stdout
+        if revision != lock["antt"]["revision"] or dirty:
+            raise VerificationError("AnTT repository must be clean and match the pinned revision")
+        # Include the actual mounted standard/native modules. Even an untracked
+        # module that changes import resolution invalidates this observation.
+        library = {str(p.relative_to(root)): file_hash(p) for p in sorted((root / "lib").rglob("*"))
+                   if p.is_file() and p.suffix in {".antt", ".json"}}
+        return {"revision": revision, "library": library, "binaries": {
+            "antt": {"file": str(Path(self.antt).resolve()), "sha256": file_hash(self.antt)},
+            "antt_core": {"file": str(Path(self.antt_core).resolve()), "sha256": file_hash(self.antt_core)}},
+            "environment_acceptance": "development-host-checkers; not the accepted full Rattle environment"}
+
+    def check(self, project):
+        project = Path(project).resolve()
+        before = snapshot(project)
+        cache = project / "proof-cache"
+        cache.mkdir()  # A previous proof result cannot survive this operation.
+        checks = {"elaboration": invoke([self.antt, "check", "src"], project, project / "antt.log",
+            timeout=self.timeout, environment={"ANTT_CACHE_DIR": str(cache)})}
+        if checks["elaboration"]["status"] == "checked":
+            checks["both_kernels"] = invoke([self.antt_core, "--kernel", "both", "--allow-native-ext", "nat",
+                "--show", "preservation.ast_to_ir", cache], project, project / "antt-core.log", timeout=self.timeout)
+        if before != snapshot(project):
+            raise VerificationError("preservation inputs changed during checking")
+        if checks.get("both_kernels", {}).get("status") == "checked":
+            kernel_log = (project / "antt-core.log").read_text()
+            if '"preservation.ast_to_ir"' not in kernel_log or "axioms: none" not in kernel_log:
+                checks["both_kernels"].update(status="tool-error", reason="missing exact theorem or no-axioms receipt")
+        statuses = {entry["status"] for entry in checks.values()}
+        status = "tool-error" if "tool-error" in statuses else "unproved" if "unproved" in statuses else "checked"
+        return {"status": status, "scope": "AST-model-to-IR only", "project": str(project), "checks": checks, "generated_inputs": before}
+
+
+def assess(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, **options):
+    """Re-extract original source and check every matching AST observation.
+
+    This development API never emits a proved executable/source-preservation
+    result. Its successful checks cover only the stated AST-model→IR relation.
+    Source contracts are retained/bound, not established by this equality check.
+    """
+    directory = Path(output_directory).resolve()
+    directory.mkdir(parents=True, exist_ok=False)
+    ir, contracts, joined = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
+    ast = capture(source_root, compilation_database, profiles, toolchain_lock, **options)
+    lock = json.loads(Path(toolchain_lock).read_text())
+    tool_identity, implementation = tools.identity(lock), implementation_identity()
+    input_fingerprint = digest({"ir": ir, "contracts": contracts, "ast": ast})
+    for name, value in (("ir", ir), ("contracts", contracts), ("ast", ast)):
+        (directory / ("input-" + name + ".json")).write_text(json.dumps(value, indent=2) + "\n")
+    report = {"schema_version": 1, "kind": "preservation-development-assessment", "outcome": "unproved",
+              "semantics": SEMANTICS, "implementation": implementation, "tools": tool_identity,
+              "inputs_fingerprint": input_fingerprint, "profiles": [],
+              "trusted_bridges": ["Clang parsing/type checking and actual AST capture", "restricted C++ AST-model adequacy",
+                                  "verification-IR reification and declared Scalar semantics", "AnTT elaborator/kernels/native Nat",
+                                  "installed checker binaries, driver, artifact publication and digest implementation"],
+              "external_assumptions": [],
+              "required_pending": ["AST model adequacy beyond declared trust", "IR-to-Rattle-MIR checked relation",
+                                   "heap/lifetime/exception preservation", "backend/executable composition"]}
+    for profile in ir["profiles"]:
+        result = {"id": profile["id"], "status": profile["status"], "functions": []}
+        report["profiles"].append(result)
+        if profile["status"] != "extracted":
+            continue
+        actual = next(p for p in ast["profiles"] if p["id"] == profile["id"])
+        inventory_profile = next(p for p in ast["inventory"]["profiles"] if p["id"] == profile["id"])
+        if actual["status"] != "inventoried" or inventory_profile["input_fingerprint"] != profile["input_fingerprint"]:
+            raise VerificationError("AST and IR parse context inputs differ")
+        entries = {e["id"]: e for e in inventory_profile["functions"]}
+        for function in profile["functions"]:
+            contract = joined[profile["id"], function["id"]]
+            observations = [o for o in actual["observations"] if o["target_id"] == function["id"]]
+            entry = entries[function["id"]]
+            if any(entry[key] != function[key] for key in ("source_fingerprint", "dependency_fingerprint")):
+                raise VerificationError("AST and IR source identities differ")
+            item = {"target_id": function["id"], "qualified_name": function["qualified_name"], "outcome": "unproved",
+                    "binding": {"verification": provenance(ir, profile, function, contract, contracts, tool_identity),
+                                "preservation": implementation, "ast_observations": digest(observations)}, "relations": []}
+            result["functions"].append(item)
+            if function["closure_status"] != "extracted":
+                item.update(outcome=function["closure_status"], reason="IR dependency closure is incomplete or unsupported")
+                continue
+            contexts = sorted(o["context"] for o in observations)
+            if not contexts or contexts != sorted(function["observing_contexts"]):
+                raise VerificationError("missing or duplicated AST definition contexts")
+            for observation in observations:
+                project = directory / digest({"target": function["id"], "context": observation["context"]})
+                try:
+                    generate(observation, function, contract, project, tools.antt_root)
+                    relation = tools.check(project)
+                    relation["context"] = observation["context"]
+                    item["relations"].append(relation)
+                    if relation["status"] == "tool-error":
+                        item["outcome"] = "tool-error"
+                except Unsupported as error:
+                    item.update(outcome="unsupported", reason=str(error))
+                    break
+    current_ir, current_contracts, _ = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
+    current_ast = capture(source_root, compilation_database, profiles, toolchain_lock, **options)
+    if (digest({"ir": current_ir, "contracts": current_contracts, "ast": current_ast}) != input_fingerprint
+            or tools.identity(lock) != tool_identity or implementation_identity() != implementation):
+        raise VerificationError("source/contract/profile/model/implementation/checker changed during preservation checking")
+    if any(f["outcome"] == "tool-error" for p in report["profiles"] for f in p["functions"]):
+        report["outcome"] = "tool-error"
+    (directory / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    return report
+
+
+def require_current_inputs(report, source_root, compilation_database, profiles, toolchain_lock, tools, **options):
+    """Reject stale provenance; this is not a semantic proof or receipt verifier."""
+    ir, contracts, _ = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
+    ast = capture(source_root, compilation_database, profiles, toolchain_lock, **options)
+    lock = json.loads(Path(toolchain_lock).read_text())
+    if (digest({"ir": ir, "contracts": contracts, "ast": ast}) != report["inputs_fingerprint"]
+            or implementation_identity() != report["implementation"] or tools.identity(lock) != report["tools"]):
+        raise VerificationError("preservation assessment inputs are stale")
+    for profile in report["profiles"]:
+        for function in profile["functions"]:
+            for relation in function["relations"]:
+                if snapshot(relation["project"]) != relation["generated_inputs"]:
+                    raise VerificationError("generated preservation model or theorem inputs are stale")
+                for check in relation["checks"].values():
+                    if file_hash(check["log"]) != check["log_sha256"]:
+                        raise VerificationError("retained checker log changed")
+    return True
