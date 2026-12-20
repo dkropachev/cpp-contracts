@@ -114,6 +114,33 @@ The explicit
 `assess_source_contracts` development API runs genuine source/kernel component
 checks while always leaving MIR and source-linked outcomes unproved.
 
+The Python API accepts scheduling limits through
+`dataclasses.replace(tools, build_resources=BuildResources(jobs=1, memory_mb=12000))`.
+`BuildResources` is exported by `cpp_contracts.verification`. Its defaults preserve
+the existing `--jobs=2 --local_resources=memory=12000` invocation and tool-identity
+fields. Nondefault settings appear in tool identity, target results and the actual
+Bazel command. Implementation hashes still change when checker code changes;
+historical proof bindings must not be relabeled. Jobs must be an integer in
+1..256 and scheduler memory an integer in 128..1048576 MB. These are Bazel
+scheduling hints; the launcher must separately enforce its process/container
+memory limit. They do not alter proof obligations, backend flags or time limits.
+This API does not enable a shared disk cache or accept arbitrary Bazel options.
+
+The verification test suite reads `CPP_CONTRACTS_TEST_BUILD_JOBS` and
+`CPP_CONTRACTS_TEST_BUILD_MEMORY_MB` through that same validated configuration.
+Every test-created `ProofTools`, including the two during-proof freshness races,
+uses these settings. Their defaults are 2 and 12000 respectively.
+
+`verify`, `assess_source_contracts` and `source_inputs` also accept an explicit
+`selected_definitions` tuple of canonical function IDs for compiler-selected
+supporting definitions. The installed extractor validates this selection and
+binds its actual source contexts and implementation identity. Only extraction
+receives the selection: inventory and annotation scope stay unchanged. The same
+selection is used for final source re-extraction. Supporting definitions remain
+actual bodies in the complete IR supplied to the strategy; selecting a body
+does not prove it or permit an internal-call axiom. The scalar strategy still
+rejects calls. `None` preserves the default extractor call.
+
 ## Results and artifacts
 
 Annotation state `pending`/`ready` is separate from these proof outcomes:
@@ -184,7 +211,10 @@ an overall proved report. Failures do not narrow the scope to passing functions.
 `tests/fixtures/verification/src/cases.cc` is the actual compiled source input.
 Its fixtures include identity, maximum, bounded increment, unsigned wraparound,
 multiplication, conditionals, narrowing, an incorrect increment, a caller,
-missing dependencies and a loop. The native driver invokes those bodies.
+missing dependencies and a loop. The native driver invokes the eight scalar
+fixtures from identity through the incorrect increment. The caller,
+missing-dependency cases and loop are compiled and checked for unsupported
+propagation; their bodies are not invoked by the native driver.
 
 `tests/test_verification.py` checks real Clang generation and canonical joins,
 compiled C++/IR trace agreement, provenance invalidation, unsupported propagation,
