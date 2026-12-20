@@ -1,6 +1,7 @@
 """Integration checks against the pinned real Clang AST, not mock cursors."""
 
 import copy
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,7 +13,7 @@ import unittest
 from unittest.mock import patch
 
 from cpp_contracts.inventory import (InventoryError, SourceContext, canonical_identity,
-                                     compilation_arguments, function_cursors, inventory, source_function_type)
+                                     compilation_arguments, driver_identity, function_cursors, inventory, source_function_type)
 from cpp_contracts.inventory.clang import Clang
 
 
@@ -44,6 +45,19 @@ class InventoryTests(unittest.TestCase):
 
     def by_name(self, profile):
         return {entry["qualified_name"]: entry for entry in profile["functions"]}
+
+    def copy_driver(self):
+        original = driver_identity()
+        resource = Path(subprocess.run([original["path"], "-print-resource-dir"],
+                                       capture_output=True, text=True, check=True).stdout.strip()).resolve()
+        directory = self.root / "driver"
+        (directory / "bin").mkdir(parents=True)
+        # Preserve the native driver's runtime/resource layout in this temporary
+        # prefix without changing the pinned installed executable or libraries.
+        (directory / "lib64").symlink_to(resource.parents[1], target_is_directory=True)
+        executable = directory / "bin/clang-test"
+        shutil.copy2(original["path"], executable)
+        return executable
 
     def test_all_profiles_and_core_constructs(self):
         report = self.run_inventory()
@@ -164,6 +178,55 @@ class InventoryTests(unittest.TestCase):
         new = self.by_name(after)["sample::invoke"]
         self.assertNotEqual(old["dependency_fingerprint"], new["dependency_fingerprint"])
         self.assertTrue(any(ref["usr"].endswith("@F@overloaded#I#") and not ref["external"] for ref in new["references"]))
+
+    def test_actual_driver_selection_and_same_version_mutation_invalidate_receipts(self):
+        executable = self.copy_driver()
+        environment = {"CLANGXX": executable.name,
+                       "PATH": str(executable.parent) + os.pathsep + os.environ.get("PATH", "")}
+        with patch.dict(os.environ, environment):
+            selected = driver_identity()
+            self.assertEqual(selected["path"], str(executable.resolve()))
+            run = subprocess.run
+            with patch("cpp_contracts.inventory.extract.subprocess.run", wraps=run) as calls:
+                before = self.run_inventory(selected_profiles=["c++23-dev"])
+                with executable.open("ab") as stream:
+                    stream.write(b"\0inventory-driver-mutation\0")
+                after = self.run_inventory(selected_profiles=["c++23-dev"])
+                resource_queries = [call for call in calls.call_args_list if call.args[0][-1] == "-print-resource-dir"]
+                self.assertEqual(len(resource_queries), 2)
+        self.assertEqual(before["toolchain"]["driver_executable"], selected)
+        self.assertNotEqual(selected["sha256"], after["toolchain"]["driver_executable"]["sha256"])
+        self.assertEqual(before["toolchain"]["driver"], after["toolchain"]["driver"])
+        old, new = before["profiles"][0], after["profiles"][0]
+        self.assertEqual(old["status"], "inventoried", old)
+        self.assertEqual(new["status"], "inventoried", new)
+        self.assertNotEqual(old["input_fingerprint"], new["input_fingerprint"])
+        self.assertEqual({entry["id"] for entry in old["functions"]}, {entry["id"] for entry in new["functions"]})
+        old_dependencies = {entry["id"]: entry["dependency_fingerprint"] for entry in old["functions"]}
+        self.assertEqual(old_dependencies, {entry["id"]: entry["dependency_fingerprint"] for entry in new["functions"]})
+        receipt = after["toolchain"]["libclang_library"]
+        self.assertIn("path", receipt)
+        with Path(receipt["path"]).open("rb") as stream:
+            self.assertEqual(receipt["sha256"], hashlib.file_digest(stream, "sha256").hexdigest())
+
+    def test_driver_mutation_during_extraction_prevents_report_publication(self):
+        executable = self.copy_driver()
+        parse = Clang.parse
+        changed = False
+
+        def parse_then_mutate(clang, path, arguments):
+            nonlocal changed
+            unit = parse(clang, path, arguments)
+            if not changed:
+                with executable.open("ab") as stream:
+                    stream.write(b"\0changed-during-extraction\0")
+                changed = True
+            return unit
+
+        with patch.dict(os.environ, {"CLANGXX": str(executable)}):
+            with patch.object(Clang, "parse", parse_then_mutate):
+                with self.assertRaisesRegex(InventoryError, "changed during inventory"):
+                    self.selected()
 
     def test_internal_linkage_same_basename_stays_distinct(self):
         self.commands = []

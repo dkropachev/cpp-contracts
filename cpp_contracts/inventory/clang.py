@@ -8,6 +8,8 @@ import ctypes as C
 import ctypes.util
 import os
 
+from .toolchain import file_identity
+
 
 class Cursor(C.Structure):
     _fields_ = [("kind", C.c_uint), ("xdata", C.c_int), ("data", C.c_void_p * 3)]
@@ -31,6 +33,11 @@ class Range(C.Structure):
 
 class Token(C.Structure):
     _fields_ = [("int_data", C.c_uint * 4), ("ptr_data", C.c_void_p)]
+
+
+class DlInfo(C.Structure):
+    _fields_ = [("filename", C.c_char_p), ("base", C.c_void_p),
+                ("symbol", C.c_char_p), ("symbol_address", C.c_void_p)]
 
 
 Visitor = C.CFUNCTYPE(C.c_uint, Cursor, Cursor, C.c_void_p)
@@ -112,6 +119,23 @@ class Clang:
             raise OSError(f"libclang lacks required C API clang_{name}") from error
         function.restype, function.argtypes = result, list(arguments)
         setattr(self, name, function)
+
+    def library_identity(self):
+        """Identify the file supplying the bound Clang version function.
+
+        A loader search name alone does not identify the loaded DSO. dladdr
+        resolves the actual symbol provider; unresolved receipts stay explicit.
+        This hashes the on-disk file, not all its dynamic runtime dependencies.
+        """
+        try:
+            dladdr = C.CDLL(None).dladdr
+            dladdr.argtypes, dladdr.restype = [C.c_void_p, C.POINTER(DlInfo)], C.c_int
+            info = DlInfo()
+            if not dladdr(C.cast(self.getClangVersion, C.c_void_p), C.byref(info)) or not info.filename:
+                raise OSError("dladdr did not resolve the bound Clang version function")
+            return file_identity(os.fsdecode(info.filename))
+        except (AttributeError, OSError) as error:
+            return {"status": "unresolved", "reason": str(error)}
 
     def string(self, value):
         try:

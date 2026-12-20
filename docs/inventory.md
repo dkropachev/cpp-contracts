@@ -56,6 +56,29 @@ Revision and dirty status are `null` when Git cannot determine them. Byte
 fingerprints describe the actual parsed inputs even if the worktree is dirty or
 changes after parsing. The revision alone does not identify those bytes.
 
+`toolchain.driver_executable` contains the selected driver's resolved executable
+`path` and `sha256`. The public `driver_identity(compiler=None)` helper resolves
+the supplied driver or `CLANGXX`/default PATH selection and computes this receipt
+without caching its bytes. Version and resource-directory queries use that exact
+resolved executable; the resource cache also includes its byte hash. This is
+the driver selected for inventory queries and subsequent explicit replay, not
+evidence that compilation-database commands were executed.
+`toolchain.libclang_library` identifies the on-disk file supplying the actual
+bound Clang version symbol through `dladdr`; `Clang.library_identity()` exposes
+the same receipt. An unavailable identity is explicit as
+`{"status": "unresolved", "reason": ...}` and cannot support exact-library replay.
+
+Both file receipts are checked before and after extraction. They cover the
+observed executable/DSO files, not an immutable execution snapshot, interpreter,
+dynamic runtime dependency closure, plugins or complete filesystem probe set.
+The pinned environment remains a separate trust input. Profile
+`input_fingerprint` includes these toolchain receipts; canonical function IDs
+and source/dependency-file fingerprints keep their existing meanings. Consumers
+that require tool identity must join the report's toolchain receipt to the
+function and TU context. Historical reports without receipts remain historical
+evidence; exact-driver/library replay needs a fresh inventory and cannot infer
+those bytes from a matching version string.
+
 A profile result has `id`, `status`, `reason`, `translation_units`, `excluded`
 counts and `functions`. Status is `inventoried`, `unexamined`, `unsupported` or
 `tool-error`. A rejected or failed translation unit prevents publication of a
