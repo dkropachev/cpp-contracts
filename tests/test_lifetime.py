@@ -152,6 +152,8 @@ class LifetimeTests(unittest.TestCase):
         self.assertIn("terminate", native.stderr)
 
     def test_negative_actual_source_and_sanitizers(self):
+        self.assertEqual(self.trace("nonvoid_fallthrough", [False])["outcome"]["kind"], "undefined")
+        self.assertEqual(self.trace("nonvoid_fallthrough", [True])["outcome"]["value"], 1)
         for name in ("double_cleanup", "broken_ownership", "use_after_lifetime"):
             with self.subTest(name=name):
                 trace = self.trace(name)

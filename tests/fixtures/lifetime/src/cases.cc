@@ -81,6 +81,8 @@ struct FailedConstruction {
 unsigned constructor_failure() { try { FailedConstruction owner; } catch (...) { return 0; } return 1; }
 unsigned* dangling_parameter(unsigned value) { return &value; }
 unsigned parameter_uaf(unsigned value) { return *dangling_parameter(value); }
+unsigned missing_return(bool return_value) { if (return_value) return 1u; }
+unsigned nonvoid_fallthrough(bool return_value) { return missing_return(return_value); }
 unsigned escaping_payload(unsigned value) { throw value; }
 unsigned explode(unsigned value) { throw value; }
 unsigned initializer_failure() {

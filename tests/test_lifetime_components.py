@@ -69,7 +69,7 @@ def prepare_source(root):
             elif cpp=='lifetime_fixture::BrokenMove':lines[i]+='\n//@ ghost owns(self.resource)'
     path.write_text('\n'.join(lines)+'\n')
     for args in (['git','init','-q',str(root)],['git','-C',str(root),'add','.'],['git','-C',str(root),'-c','user.name=Lifetime proof fixture','-c','user.email=lifetime@example.invalid','-c','commit.gpgsign=false','commit','-qm','Record actual C++ lifetime source and typed contracts']):
-        subprocess.run(args,check=True,capture_output=True)
+        subprocess.run(args,check=True,capture_output=True,timeout=60)
     return inputs,options
 
 
@@ -101,7 +101,7 @@ class LifetimeComponentTests(unittest.TestCase):
                 for check in ('source_contract','source_contract_kernel','kernel:obligations.safety','kernel:obligations.ownership_cleanup','kernel:obligations.expected_outcomes'):
                     self.assertEqual(checks[check]['status'],'checked',checks)
                 self.assertEqual(checks['ir_to_rattle_mir']['status'],'unproved')
-        for name in ('double_cleanup','missing_cleanup','broken_ownership','use_after_lifetime','constructor_failure','parameter_uaf'):
+        for name in ('double_cleanup','missing_cleanup','broken_ownership','use_after_lifetime','constructor_failure','parameter_uaf','nonvoid_fallthrough'):
             self.assertEqual(targets[name]['outcome'],'unproved')
             self.assertEqual(targets[name]['checks']['source_contract']['status'],'unproved')
 
@@ -134,12 +134,23 @@ class LifetimeComponentTests(unittest.TestCase):
             self.assertIn('"'+theorem+'"',checked.stdout)
 
     def test_checked_concrete_negative_witnesses(self):
-        for name,status,leak in [('double_cleanup',4,False),('missing_cleanup',1,True),('broken_ownership',5,False),('use_after_lifetime',4,False),('constructor_failure',1,True),('parameter_uaf',4,False)]:
+        for name,status,leak in [('double_cleanup',4,False),('missing_cleanup',1,True),('broken_ownership',5,False),('use_after_lifetime',4,False),('constructor_failure',1,True),('parameter_uaf',4,False),('nonvoid_fallthrough',4,False)]:
             with self.subTest(name=name):
                 function=self.functions[name];contract=self.joined['c++23-dev',function['id']];project=self.artifacts/('witness-'+name)
                 generate_component(self.ir,'c++23-dev',function['id'],contract,self.contracts,project,self.tools.antt_root)
                 negative=generate_counterevidence(project,contract,status,source_arguments=tuple(0 for _ in function["parameters"]),require_leak=leak)
                 self.check_project(negative,('counterevidence.checked_lifetime_counterexample',),negative=True)
+
+    def test_nonvoid_fallthrough_rejects_normal_completion_claim(self):
+        function=self.functions['nonvoid_fallthrough'];contract=self.joined['c++23-dev',function['id']]
+        project=self.artifacts/'wrong-fallthrough-outcome'
+        generate_component(self.ir,'c++23-dev',function['id'],contract,self.contracts,project,self.tools.antt_root,
+            outcome_cases=[{'choices':[],'kind':'normal','value':0}])
+        process=subprocess.run([ANTT,'check','src'],cwd=project/'antt',
+            env={**os.environ,'ANTT_CACHE_DIR':str(project/'proof-cache')},text=True,capture_output=True,timeout=120)
+        (project/'antt-rejected.log').write_text(process.stdout+process.stderr)
+        self.assertNotEqual(process.returncode,0,'undefined fallthrough must not satisfy a normal outcome')
+        self.assertIn('NoProofFound: in `expected_outcomes`',process.stdout+process.stderr)
 
     def test_full_strategy_requires_independent_rattle_relation(self):
         with self.assertRaises(Unsupported):LifetimeStrategy.generate()
