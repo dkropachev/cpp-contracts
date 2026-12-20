@@ -41,8 +41,33 @@ guessed to be the active context.
 Distinct Promise and Future fixture records also share borrowed local scalar
 storage through explicit pointer fields. Their constructors, destructors,
 completion, cancellation, abandonment and consume-once guards are ordinary
-source bodies. This allocation-free fixture is a candidate for the first
-universal functional theorem; no such theorem is claimed by this package.
+source bodies. The shared lifetime strategy can check their source-IR model
+components, while the full source-level theorem remains unproved.
+
+The component tests use the shared actual-source assessment API and generic
+lifetime algebra. They check `distinct_handles(input)` returns `input` for every
+unsigned machine input, cancellation throws unsigned payload 64, and promise
+abandonment throws payload 63. All environmental vectors are covered, including
+the guarded throw sites that never execute on successful completion: 32, 32 and
+16 vectors respectively. Exception-storage failure must terminate; successful
+storage must produce the declared exception. These are explicit completion
+obligations alongside safety and cleanup, rather than implications conditional
+on a normal return. Source parameters remain universal and require no stronger
+precondition than `true`.
+
+Both kernels check these IR-model obligations with no axioms. The suite also
+asks the real checker to prove deliberately incorrect outcomes (always terminate
+and cancellation payload 63), and checks concrete counterexamples in the same
+generated model. These checks do not establish IR-to-Rattle correspondence or a
+source-level violated result. The assessment always reports global and target
+outcomes `unproved`, with MIR explicitly unproved. The checked component profile
+is C++23 debug; the other profiles are unexamined for these proofs. The report
+lists the shared strategy's scalar-allocation and scalar-exception-unwinding
+assumptions. None supplies an unproved internal callee body or scheduler fact.
+
+Run `python3 -m unittest discover -s tests -p test_async_components.py -v` with
+actual `ANTT`, `ANTT_CORE` and `RATTLE_SOURCE` paths. Without those checker
+binaries the component tests explicitly skip; that run is not proof evidence.
 
 Safety obligations and eventual-completion obligations are separate. The
 `never_dispatched` fixture may leave a pending message without performing an
@@ -58,9 +83,9 @@ runtime bodies propagate through the canonical call closure. No internal callee
 is an axiom. Profiles are the pinned Linux x86-64 C++23/26 dev/debug/release
 profiles; actual Seastar runtime behavior remains outside these miniature tests.
 
-Remaining acceptance work includes genuine universal safety obligations over
-actual source IR and scheduler/store states, independent generated Rattle
-semantics and checked correspondence, both AnTT kernel checks, actual coroutine
+Remaining acceptance work includes complete universal async safety obligations
+over actual source IR and scheduler/store states, independent generated Rattle
+semantics and checked correspondence, both kernel checks of that full scope, actual coroutine
 frame transition semantics, ready typed contracts, ownership and cleanup
 negatives, and root inspection of the first complete source-linked theorem.
 Source hashes and captured ASTs bind evidence; they are not that theorem.
