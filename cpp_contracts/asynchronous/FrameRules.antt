@@ -3,7 +3,7 @@ from Prim.Native.Nat use ℕ
 from native.Bool use eqb
 from std.Bool use true, false
 from std.Path use ◌≡◌, refl, fun_ext
-from cpp_contracts_checked.Lifetime use Code, skip, run, frame_scope_cleanup, frame_resume, frame_await_suspend_bool, frame_await_suspend_void, frame_done, frame_destroy, frame_step
+from cpp_contracts_checked.Lifetime use Code, skip, run, frame_scope_cleanup, frame_resume, frame_await_suspend_bool, frame_await_suspend_void, frame_done, frame_destroy, frame_step, frame_await_suspend_bool_at, frame_await_suspend_void_at
 from cpp_contracts_checked.ScalarLifetime use put
 
 pub retained_suspended : (body : Code) (inputs memory : ℕ → ℕ) → eqb (memory 9) 2 ≡ true → run (frame_scope_cleanup 9 body) inputs memory ≡ memory
@@ -61,3 +61,15 @@ step_advances_unchanged_running_pc body inputs memory after active pc call retur
 
 pub step_retains_reentered_pc : (body : Code) (inputs memory after : ℕ → ℕ) → memory 9 ≡ 3 → memory 10 ≡ 0 → run body inputs memory ≡ after → after 0 ≡ 0 → after 9 ≡ 3 → after 10 ≡ 2 → run (frame_step 9 10 0 1 body) inputs memory ≡ after
 step_retains_reentered_pc body inputs memory after active pc call returned running advanced = rw (active) (rw (pc) (rw (call) (fun_ext (λ index. grind only (returned, running, advanced)))))
+
+pub false_resumes_same_continuation : (invocation : Code) (inputs memory after : ℕ → ℕ) → run invocation inputs memory ≡ after → after 0 ≡ 0 → after 12 ≡ 0 → after 9 ≡ 2 → after 10 ≡ 3 → run (frame_await_suspend_bool_at 9 10 3 12 invocation) inputs memory ≡ put after 9 3
+false_resumes_same_continuation invocation inputs memory after call normal returned suspended pc = rw (call) (fun_ext (λ index. grind only (normal, returned, suspended, pc)))
+
+pub false_cannot_resume_later_continuation : (invocation : Code) (inputs memory after : ℕ → ℕ) → run invocation inputs memory ≡ after → after 0 ≡ 0 → after 12 ≡ 0 → after 9 ≡ 2 → after 10 ≡ 4 → (run (frame_await_suspend_bool_at 9 10 3 12 invocation) inputs memory) 0 ≡ 4
+false_cannot_resume_later_continuation invocation inputs memory after call normal returned suspended pc = rw (call) (grind only (normal, returned, suspended, pc))
+
+pub true_leaves_published_frame_untouched : (invocation : Code) (inputs memory after : ℕ → ℕ) → run invocation inputs memory ≡ after → after 0 ≡ 0 → after 12 ≡ 1 → run (frame_await_suspend_bool_at 9 10 3 12 invocation) inputs memory ≡ after
+true_leaves_published_frame_untouched invocation inputs memory after call normal returned = rw (call) (fun_ext (λ index. grind only (normal, returned)))
+
+pub throw_cannot_resume_later_continuation : (invocation : Code) (inputs memory after : ℕ → ℕ) → run invocation inputs memory ≡ after → after 0 ≡ 2 → after 9 ≡ 2 → after 10 ≡ 4 → (run (frame_await_suspend_void_at 9 10 3 invocation) inputs memory) 0 ≡ 4
+throw_cannot_resume_later_continuation invocation inputs memory after call threw suspended pc = rw (call) (grind only (threw, suspended, pc))

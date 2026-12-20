@@ -65,6 +65,25 @@ frame_await_suspend_void state invocation =
       (sequence (write (literal state) (literal 3))
         (finish 2 (cell (literal 1)) (cell (literal 3)))))
 
+-- A callback may publish the handle, resume it and suspend at a later await.
+-- False/exception routes must still refer to this exact saved continuation.
+-- Normal void/true routes do not inspect the frame after publishing the handle.
+abbrev pub frame_await_suspend_void_at : ℕ → ℕ → ℕ → Code → Code
+frame_await_suspend_void_at state pc continuation invocation =
+  recover invocation
+    (sequence (require (both (equal (cell (literal state)) (literal 2))
+                            (equal (cell (literal pc)) (literal continuation))))
+      (sequence (write (literal state) (literal 3))
+        (finish 2 (cell (literal 1)) (cell (literal 3)))))
+
+abbrev pub frame_await_suspend_bool_at : ℕ → ℕ → ℕ → ℕ → Code → Code
+frame_await_suspend_bool_at state pc continuation result invocation =
+  sequence (frame_await_suspend_void_at state pc continuation invocation)
+    (branch (negate (cell (literal result)))
+      (sequence (require (both (equal (cell (literal state)) (literal 2))
+                              (equal (cell (literal pc)) (literal continuation))))
+        (write (literal state) (literal 3))) skip)
+
 -- done() is defined only for a live suspended frame, including final suspend.
 abbrev pub frame_done : ℕ → ℕ → ℕ → Code
 frame_done storage state result =

@@ -15,7 +15,9 @@ ROOTS=('retained_suspended','retained_final','destroyed_resume_refused','final_r
        'resume_changes_lifecycle','suspend_false_resumes','suspend_throw_resumes_and_rethrows',
        'active_scope_destroys','suspend_true_retains','suspend_void_retains','done_at_final_suspend',
        'done_at_body_suspend','done_while_running_refused','false_cannot_resume_destroyed','destroyed_destroy_refused',
-       'step_retains_suspended_pc','step_advances_unchanged_running_pc','step_retains_reentered_pc')
+       'step_retains_suspended_pc','step_advances_unchanged_running_pc','step_retains_reentered_pc',
+       'false_resumes_same_continuation','false_cannot_resume_later_continuation',
+       'true_leaves_published_frame_untouched','throw_cannot_resume_later_continuation')
 
 
 class FrameSlotTests(unittest.TestCase):
@@ -27,6 +29,8 @@ class FrameSlotTests(unittest.TestCase):
         for continuation in [-1,7,True]:
             with self.assertRaises(Unsupported):slots.suspend(continuation)
         with self.assertRaises(Unsupported):slots.await_suspend(code('skip'),result_cell=9)
+        for continuation in [-1,8,True]:
+            with self.assertRaises(Unsupported):slots.await_suspend(code('skip'),continuation=continuation)
 
 
 @unittest.skipUnless(Path('/usr/local/bin/antt').is_file() and Path('/usr/local/bin/antt-core').is_file(),
@@ -94,6 +98,16 @@ class FrameRuleTests(unittest.TestCase):
         checked=self.check(root,proof)
         self.assertNotEqual(checked.returncode,0)
         self.assertIn('step_retains_suspended_pc',checked.stdout+checked.stderr)
+
+    def test_discarding_the_await_continuation_binding_is_refused(self):
+        root,proof=self.project('bad-await-continuation')
+        path=root/'model/src/Lifetime.antt';text=path.read_text()
+        guard='(equal (cell (literal pc)) (literal continuation))'
+        self.assertEqual(text.count(guard),2)
+        path.write_text(text.replace(guard,'(literal 1)'))
+        checked=self.check(root,proof)
+        self.assertNotEqual(checked.returncode,0)
+        self.assertIn('false_cannot_resume_later_continuation',checked.stdout+checked.stderr)
 
 
 if __name__=='__main__':unittest.main()

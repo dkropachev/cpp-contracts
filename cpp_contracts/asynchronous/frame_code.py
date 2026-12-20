@@ -10,7 +10,8 @@ from dataclasses import dataclass
 from cpp_contracts.lifetime.algebra import Unsupported, code
 
 FRAME_OPERATIONS = ('frame_step', 'frame_suspend', 'frame_resume', 'frame_scope_cleanup',
-                    'frame_destroy', 'frame_await_suspend_bool', 'frame_await_suspend_void', 'frame_done')
+                    'frame_destroy', 'frame_await_suspend_bool', 'frame_await_suspend_void', 'frame_done',
+                    'frame_await_suspend_bool_at', 'frame_await_suspend_void_at')
 
 
 @dataclass(frozen=True)
@@ -50,11 +51,17 @@ class FrameSlots:
     def destroy(self, completed_objects, release):
         return code('frame_destroy',self.storage,self.lifecycle,completed_objects,release)
 
-    def await_suspend(self, invocation, *, result_cell=None):
+    def await_suspend(self, invocation, *, result_cell=None, continuation=None):
+        if continuation is not None and (type(continuation) is not int or not 0 <= continuation <= self.final_pc):
+            raise Unsupported('await suspension must name its exact source continuation')
         if result_cell is None:
+            if continuation is not None:
+                return code('frame_await_suspend_void_at',self.lifecycle,self.pc,continuation,invocation)
             return code('frame_await_suspend_void',self.lifecycle,invocation)
         if type(result_cell) is not int or result_cell < 8 or result_cell in {self.storage,self.lifecycle,self.pc}:
             raise Unsupported('await_suspend result needs a distinct reserved Boolean cell')
+        if continuation is not None:
+            return code('frame_await_suspend_bool_at',self.lifecycle,self.pc,continuation,result_cell,invocation)
         return code('frame_await_suspend_bool',self.lifecycle,result_cell,invocation)
 
     def done(self, result_cell):

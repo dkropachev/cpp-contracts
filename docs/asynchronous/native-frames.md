@@ -115,6 +115,13 @@ The generic `frame_step` advances its PC only if the body returns normally with
 that same PC and lifecycle still running. A body that suspends or reenters a
 later continuation keeps the new saved PC. Three full-store equations quantify
 over the body `Code`, all natural inputs and stores, with explicit before/after
-conditions. The frame-rule test checks all 18 named roots with both kernels and
+conditions. The frame-rule test checks all 22 named roots with both kernels and
 rejects the old unconditional PC overwrite. These generic equations do not yet
 establish the complete source coroutine or an independent MIR correspondence.
+
+The continuation-bound `frame_await_suspend_*_at` rules retain the exact source
+PC across a published handle. A false result or exception can resume only that
+same saved continuation. A normal void or true result does not inspect frame
+storage after the callback, which may already have resumed or destroyed it. Four
+universal equations check these routes; a disabled PC guard is rejected by the
+actual checker. Complete source lowering must use the continuation-bound rules.
