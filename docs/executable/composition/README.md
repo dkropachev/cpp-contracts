@@ -116,3 +116,23 @@ remain required. The final API must join issue 9's fresh verification output,
 issue 15's actual preservation relation and issue 16's checked backend receipts.
 Current tool/dependency pins must be integrated again before final evidence.
 Mandatory independent reviews and merge remain pending.
+
+## Source-derived cross-crate call prototype
+
+`composition.calls.materialize_closed_calls(source_project, fresh_directory)`
+accepts the current generated single-u32 observable-entry shape. It retains the
+actual `verified` body and encoded IR/evaluator from that source-linked project,
+moves the function to a leaf crate, adds a universally contracted forwarding
+crate and changes the nonempty main to call through that forwarding crate at
+the original input 41. The specification module qualification changes from
+`Rattle.checked.specs` to `Rattle.leaf.specs`; the encoded program and evaluator
+bytes remain the same. The fresh Rattle check must establish each relocated
+specification and caller/callee contract. The adapter is explicitly restricted
+to this shape and introduces no callee axiom.
+
+The `wrong_leaf=True` candidate changes the actual increment to add two while
+leaving the encoded source specification and caller contracts unchanged. Only
+a semantic proof rejection counts as negative evidence; a parser, missing-tool
+or resource failure does not. Materialization returns `unproved`. A successful
+cross-crate MIR check still leaves the concrete ABI/backend/process theorem and
+the final C++ source-preservation composition open.
