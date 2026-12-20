@@ -14,8 +14,11 @@ from cpp_contracts.ir.clang import IRClang
 
 def _type(clang, type_):
     type_ = clang.getCanonicalType(type_)
+    # Layout of dependent/pseudo/record/function types is outside the model;
+    # asking libclang for it can crash on valid bound-member expressions.
+    size = clang.Type_getSizeOf(type_) if type_.kind in {*range(3, 21), 101} else None
     return {"clang_kind": type_.kind, "spelling": clang.string(clang.getTypeSpelling(type_)),
-            "bytes": clang.Type_getSizeOf(type_), "volatile": bool(clang.isVolatileQualifiedType(type_))}
+            "bytes": size, "volatile": bool(clang.isVolatileQualifiedType(type_))}
 
 
 def _tree(clang, source, cursor):
