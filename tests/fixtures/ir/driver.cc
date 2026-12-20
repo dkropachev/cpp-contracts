@@ -7,8 +7,10 @@ namespace specimen {
 int branch_loop(int); unsigned wrap(unsigned); unsigned long long wide(unsigned long long);
 int narrow(unsigned); int quotient(int, int); int remainder(int, int); int shift(int, int);
 int arithmetic_right(int, int); bool logical(bool, int); int conditional(bool, int);
+int discarded_comma(); int discarded_statement(); int discarded_conditional(bool);
+int discarded_nested(); int discarded_effects(); int discarded_deref();
 int internal_call(int); int recursive(int); int throw_negative(int); int catch_negative(int);
-int catch_all(int); int noexcept_escape(int); int heap_roundtrip(int); int heap_zero();
+int catch_all(int); int noexcept_escape(int) noexcept; int heap_roundtrip(int); int heap_zero();
 int heap_throw_initializer(int); int heap_use_after_delete(int); int double_delete(int);
 int macro_add(int); int plus_one(int);
 int macro_parameters(int, int); int macro_locals(); int macro_shadow();
@@ -38,6 +40,12 @@ int main(int argc, char** argv) {
         else if (name == "arithmetic_right") result = arithmetic_right(x, y);
         else if (name == "logical") result = logical(x != 0, y);
         else if (name == "conditional") result = conditional(x != 0, y);
+        else if (name == "discarded_comma") result = discarded_comma();
+        else if (name == "discarded_statement") result = discarded_statement();
+        else if (name == "discarded_conditional") result = discarded_conditional(x != 0);
+        else if (name == "discarded_nested") result = discarded_nested();
+        else if (name == "discarded_effects") result = discarded_effects();
+        else if (name == "discarded_deref") result = discarded_deref();
         else if (name == "internal_call") result = internal_call(x);
         else if (name == "plus_one") result = plus_one(x);
         else if (name == "recursive") result = recursive(x);

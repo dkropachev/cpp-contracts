@@ -24,6 +24,7 @@ NODE_FIELDS = {
     "variable": {"variable"},
     "deref": {"pointer", "requires"},
     "address": {"place"},
+    "discard": {"place", "expression"},
     "convert": {"value", "rule"},
     "binary": {"operator", "left", "right", "domain", "requires", "evaluation"},
     "unary": {"operator", "operand", "domain", "requires"},
@@ -61,6 +62,7 @@ CHILD_FIELDS = {
     "try": {"body": "statement", "handlers": "handlers"}, "catch": {"body": "statement"},
     "throw": {"value": "expression"}, "load": {"place": "place"}, "deref": {"pointer": "expression"},
     "address": {"place": "place"}, "convert": {"value": "expression"},
+    "discard": {"place": "place?", "expression": "expression?"},
     "binary": {"left": "expression", "right": "expression"}, "unary": {"operand": "expression"},
     "assign": {"place": "place", "value": "expression"},
     "conditional": {"condition": "expression", "then": "expression", "else": "expression"},
@@ -119,6 +121,9 @@ def validate_node_descriptors(value, *, type_validator=_type):
             type_validator(value[field])
     if op == "call" and (not isinstance(value["target"], str) or not value["target"]):
         raise IRError("invalid call target")
+    if op == "discard" and ((value["place"] is None) == (value["expression"] is None)
+                            or value["type"] != {"kind": "void"}):
+        raise IRError("discard requires exactly one place or expression and a void result")
     if "domain" in value:
         domain = value["domain"]
         if not isinstance(domain, dict) or set(domain) != {"arithmetic", "type", "overflow"}:
@@ -242,6 +247,8 @@ def validate(report, *, semantics=SEMANTICS, schema_version=SCHEMA_VERSION, node
                 raise IRError("invalid function extraction state")
             if function["extraction_status"] != "extracted" and function["body"] is not None:
                 raise IRError("partial unsupported bodies must not escape extraction")
+            if function["closure_status"] == "extracted" and function["extraction_status"] != "extracted":
+                raise IRError("extracted dependency closure requires an extracted function body")
             if function["extraction_status"] == "extracted":
                 if not isinstance(function.get("parameters"), list):
                     raise IRError("invalid function parameters")
