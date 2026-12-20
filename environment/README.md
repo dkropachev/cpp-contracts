@@ -105,6 +105,10 @@ bundles disabled. This checks real Rattle contracts, including a maximum
 function, through the tool's normal checked build. It does not establish
 correspondence to a C++ implementation.
 
+The [recorded acceptance run](validation.md) identifies a completed image
+recreation and full smoke check. Generated reports remain local; rerun the
+commands above to obtain evidence for your environment.
+
 For a quick Clang-only check while the full compiler builds:
 
 ```sh
