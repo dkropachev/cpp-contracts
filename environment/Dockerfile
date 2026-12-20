@@ -38,4 +38,6 @@ RUN cargo build --locked --release -p antt -p antt-core \
     && install target/release/antt target/release/antt-core /usr/local/bin/
 
 COPY toolchain.lock.json /opt/cpp-contracts/toolchain.lock.json
+# Bazel creates workspace symlinks while smoke execution uses the host user's UID.
+RUN chmod 1777 /opt/rattle/rattle
 WORKDIR /workspace

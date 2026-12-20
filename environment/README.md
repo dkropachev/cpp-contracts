@@ -9,8 +9,10 @@ runs during image creation.
 Use Docker on an x86-64 Linux machine with AVX2, network access, at least
 32 GiB of available memory, and approximately 100 GiB of free disk for the
 image, bootstrap, and cold proof build. The upstream bootstrap normally takes
-four to six hours. This setup limits Cargo and stage-one jobs to four;
-later bootstrap stages can use more cores. Docker and the host kernel are
+four to six hours. This setup requests four Cargo jobs where the upstream
+scripts preserve that setting and limits stage-one jobs to four. The
+embedded AnTT image build clears that setting; it and later bootstrap
+stages can use more cores. Docker and the host kernel are
 prerequisites outside the image.
 
 From the repository root:
@@ -35,6 +37,30 @@ stages, compares its last two optimized outputs byte for byte, and builds
 AnTT and its separate core checker. That comparison is a bootstrap check;
 it does not prove the final compiler executable. Network services must
 retain the pinned objects; the lock does not provide an offline mirror.
+
+The upstream stage-one bootstrap deliberately leaves some functions
+uncompiled and prints their names. Those functions trap if called; the
+bootstrap's `skipped` and `uncompiled` lists define its permitted omissions.
+The upstream build checks those lists before continuing to stage two. This
+message is an expected bootstrap limitation, not evidence that every
+compiler function was compiled or verified. See the pinned
+[bootstrap backend limits](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/bootstrap/BACKEND.md#what-it-leaves-out).
+
+For builds that must continue after a terminal or agent session closes,
+run the build command under a persistent job manager. On a Linux host
+with a user systemd manager, for example:
+
+```sh
+systemd-run --user --unit=cpp-contracts-toolchain-build --remain-after-exit \
+  --working-directory="$PWD" \
+  --property=StandardOutput=append:/tmp/cpp-contracts-toolchain-build.log \
+  --property=StandardError=inherit \
+  /usr/bin/python3 "$PWD/scripts/environment.py" build
+systemctl --user status cpp-contracts-toolchain-build.service
+```
+
+The unit retains its exit result. A running job is not successful build
+evidence; require its successful exit and the complete smoke report.
 
 `identity` exposes lock data and a lock checksum for downstream report/cache
 consumers. The image tag also incorporates the Dockerfile, so a recipe edit
@@ -61,6 +87,11 @@ on exit and reports failed communication with Docker. Image builds have a
 a failed profile retains earlier evidence and leaves later profiles
 explicitly unexamined.
 
+The container runs as the invoking host user's UID/GID, so logs remain
+accessible even if the container is forcibly stopped. It writes a separate
+receipt; only the host publishes the current report after cleanup. A late
+container write cannot replace a failed invocation's current report.
+
 The six profiles in `profiles.json` combine C++23/C++26 with dev, debug and
 release compilation flags. These are standalone extraction profiles,
 including the declared target and CPU, rather than complete Seastar build
@@ -80,6 +111,10 @@ the pinned Rattle `tests/programs/separate/a` target, with prechecked proof
 bundles disabled. This checks real Rattle contracts, including a maximum
 function, through the tool's normal checked build. It does not establish
 correspondence to a C++ implementation.
+
+The [recorded acceptance run](validation.md) identifies a completed image
+recreation and full smoke check. Generated reports remain local; rerun the
+commands above to obtain evidence for your environment.
 
 For a quick Clang-only check while the full compiler builds:
 
