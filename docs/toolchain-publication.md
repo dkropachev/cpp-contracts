@@ -76,6 +76,11 @@ The helper also requires the workflow to be discoverable on the default branch,
 as [required for workflow_dispatch](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch).
 No PR-triggered runner job is part of this route.
 
+The intent is journaled before the dispatch request. Recovery discovers a run
+from that nonce even if GitHub accepted the request before its numeric ID was
+saved. An unresolved dispatch leaves cleanup failed for later recovery. Both
+workflow discovery and fallback runner discovery consume all returned API pages.
+
 For an execution that must survive an agent turn, use a new local user unit.
 Replace the absolute checkout path and reviewed SHA in this command:
 
@@ -94,8 +99,10 @@ Preserve the unit journal and attempt directory until the real terminal result i
 Do not infer success from a started service, queued job or Docker client exit.
 
 Dispatch and job discovery each have120-second polling bounds; assignment has
-a 300-second bound. Runner registration is bounded 120 seconds, the job 75 minutes,
-the listener 75 minutes after assignment, and each registry copy 30 minutes.
+a 300-second bound. Runner registration is bounded 120 seconds and the job
+75 minutes. The worker's listener limit is 75 minutes from listener startup,
+including assignment time; the parent's post-assignment wait cannot extend it.
+Each registry copy has a 30-minute limit.
 Individual GitHub/Docker operations have local deadlines. API calls can consume
 up to 60 seconds beyond a polling deadline. Normal exception/interrupt handling
 removes only the owned container and runner; an external hard kill needs recovery.

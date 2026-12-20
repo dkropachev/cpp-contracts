@@ -13,8 +13,9 @@ RUN mkdir -p /opt/actions-runner /publication && \
     tar -xzf /tmp/runner.tar.gz -C /opt/actions-runner && rm /tmp/runner.tar.gz && \
     useradd --uid 1003 --create-home runner && chown -R 1003:1003 /opt/actions-runner
 COPY publish_toolchain.py guard.sh /publication/
-RUN chmod 755 /publication/guard.sh
+RUN chmod 644 /publication/publish_toolchain.py && chmod 755 /publication/guard.sh
 USER 1003:1003
 WORKDIR /opt/actions-runner
 ENV PYTHONDONTWRITEBYTECODE=1
-ENTRYPOINT ["python3", "/publication/publish_toolchain.py", "_worker"]
+ENTRYPOINT ["python3", "/publication/publish_toolchain.py"]
+CMD ["_worker"]

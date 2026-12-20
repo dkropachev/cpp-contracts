@@ -89,7 +89,7 @@ class PublicationTests(unittest.TestCase):
             result = subprocess.CompletedProcess([], 0, stdout=json.dumps([foreign]).encode(), stderr=b'')
             with patch.object(publication.subprocess, 'run', return_value=result), \
                  patch.object(publication, 'command') as mutate, \
-                 patch.object(publication, 'api', return_value={'runners': []}):
+                 patch.object(publication, 'api_pages', return_value=[]):
                 with self.assertRaises(publication.PublicationError):
                     publication.cleanup(directory, state)
                 mutate.assert_not_called()
@@ -121,15 +121,15 @@ class PublicationTests(unittest.TestCase):
     def test_failure_cleanup_cancels_only_the_matching_dispatch(self):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            state = {'nonce': 'publication-' + 'b' * 32, 'revision': 'a' * 40, 'run_id': 42, 'status': 'running'}
+            state = {'nonce': 'publication-' + 'b' * 32, 'revision': 'a' * 40, 'run_id': 42, 'status': 'running', 'ref': 'refs/tags/reviewed'}
             run = {'event': 'workflow_dispatch', 'head_sha': state['revision'], 'display_title': state['nonce'],
                    'actor': {'login': 'dkropachev'}, 'repository': {'full_name': publication.REPOSITORY},
-                   'path': '.github/workflows/' + publication.WORKFLOW, 'status': 'queued'}
-            with patch.object(publication, 'api', side_effect=[run, None, {'runners': []}]) as api:
+                   'path': '.github/workflows/' + publication.WORKFLOW, 'status': 'queued', 'head_branch': 'reviewed'}
+            with patch.object(publication, 'api', side_effect=[run, None]) as api, patch.object(publication, 'api_pages', return_value=[]):
                 publication.cleanup(directory, state)
                 self.assertEqual(api.call_args_list[1].kwargs, {'method': 'POST'})
                 self.assertTrue(api.call_args_list[1].args[0].endswith('/42/cancel'))
-            with patch.object(publication, 'api', side_effect=[{**run, 'head_sha': 'c' * 40}, {'runners': []}]) as api:
+            with patch.object(publication, 'api', side_effect=[{**run, 'head_sha': 'c' * 40}]) as api, patch.object(publication, 'api_pages', return_value=[]):
                 with self.assertRaises(publication.PublicationError):
                     publication.cleanup(directory, state)
                 self.assertTrue(all(call.kwargs.get('method') != 'POST' for call in api.call_args_list))
@@ -156,6 +156,58 @@ class PublicationTests(unittest.TestCase):
                     publication.listen(directory, state, 'registration-secret')
                 child.kill.assert_called_once_with()
                 child.wait.assert_called_once_with(timeout=30)
+
+    def dispatch(self, state):
+        return {'id': 42, 'event': 'workflow_dispatch', 'head_sha': state['revision'],
+                'head_branch': state['ref'].removeprefix('refs/tags/'), 'display_title': state['nonce'],
+                'actor': {'login': 'dkropachev'}, 'repository': {'full_name': publication.REPOSITORY},
+                'path': '.github/workflows/' + publication.WORKFLOW, 'status': 'queued'}
+
+    def test_queued_run_rejects_wrong_ref_before_registration(self):
+        state = {'nonce': 'publication-' + 'b' * 32, 'revision': 'a' * 40, 'ref': 'refs/tags/reviewed'}
+        run = self.dispatch(state)
+        publication.verify_run(run, state)
+        with self.assertRaises(publication.PublicationError):
+            publication.verify_run({**run, 'head_branch': 'another-ref'}, state)
+
+    def test_cleanup_discovers_dispatch_accepted_before_run_id_save(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            state = {'nonce': 'publication-' + 'b' * 32, 'revision': 'a' * 40, 'ref': 'refs/tags/reviewed',
+                     'status': 'dispatching', 'dispatch_requested': True}
+            run = self.dispatch(state)
+            with patch.object(publication, 'api_pages', side_effect=[[run], []]), \
+                 patch.object(publication, 'api', side_effect=[run, None]) as api:
+                publication.cleanup(directory, state)
+                self.assertEqual(state['run_id'], 42)
+                self.assertTrue(api.call_args_list[1].args[0].endswith('/42/cancel'))
+            self.assertEqual(publication.load(directory / 'state.json')['cleanup_status'], 'completed')
+
+    def test_unresolved_dispatch_does_not_claim_completed_cleanup(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            state = {'nonce': 'publication-' + 'b' * 32, 'revision': 'a' * 40, 'ref': 'refs/tags/reviewed',
+                     'status': 'dispatching', 'dispatch_requested': True}
+            with patch.object(publication, 'api_pages', return_value=[]), \
+                 patch.object(publication.time, 'monotonic', side_effect=[0, 121]):
+                with self.assertRaises(publication.PublicationError):
+                    publication.cleanup(directory, state)
+            self.assertEqual(publication.load(directory / 'state.json')['cleanup_status'], 'failed')
+
+    def test_fallback_runner_recovery_reads_every_api_page(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            nonce = 'publication-' + 'b' * 32
+            owned = {'id': 123, 'name': nonce, 'labels': [{'name': nonce}]}
+            first = [{'id': i, 'name': 'other-' + str(i), 'labels': []} for i in range(100)]
+            pages = json.dumps([{'runners': first}, {'runners': [owned]}]).encode()
+            response = subprocess.CompletedProcess([], 0, stdout=json.dumps(owned).encode())
+            with patch.object(publication, 'command', return_value=pages) as command, \
+                 patch.object(publication.subprocess, 'run', return_value=response), patch.object(publication, 'api') as api:
+                publication.cleanup(directory, {'nonce': nonce})
+                self.assertIn('--paginate', command.call_args.args[0])
+                self.assertIn('--slurp', command.call_args.args[0])
+                api.assert_called_once_with('repos/' + publication.REPOSITORY + '/actions/runners/123', method='DELETE')
 
 
 if __name__ == '__main__':

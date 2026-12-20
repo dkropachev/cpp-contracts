@@ -56,6 +56,13 @@ def api(endpoint, *, method='GET', data=None):
     return json.loads(result) if result.strip() else None
 
 
+def api_pages(endpoint, field):
+    pages = json.loads(command(['gh', 'api', '--paginate', '--slurp', endpoint]))
+    require(isinstance(pages, list) and all(isinstance(page, dict) and isinstance(page.get(field), list)
+                                          for page in pages), 'invalid paginated GitHub response')
+    return [row for page in pages for row in page[field]]
+
+
 def sha256(path):
     with Path(path).open('rb') as stream:
         return hashlib.file_digest(stream, 'sha256').hexdigest()
@@ -155,6 +162,9 @@ def prepare(directory):
     inspect_image(runner_image)
     version = command(['docker', 'run', '--rm', '--network', 'none', '--entrypoint', '/opt/actions-runner/bin/Runner.Listener', runner_image, '--version']).decode().strip()
     require(version == RUNNER_VERSION, 'runner binary version differs')
+    entrypoint = json.loads(command(['docker', 'run', '--rm', '--network', 'none', runner_image, '_selftest']))
+    require(entrypoint == {'uid': 1003, 'helper_sha256': sha256(context / 'publish_toolchain.py')},
+            'unprivileged transport entrypoint differs')
     packages = command(['docker', 'run', '--rm', '--network', 'none', '--entrypoint', 'dpkg-query', runner_image, '-W']).decode()
     (directory / 'runner-packages.txt').write_text(packages)
     state = {'schema_version': 1, 'kind': 'accepted-toolchain-publication', 'status': 'prepared',
@@ -169,10 +179,25 @@ def prepare(directory):
 
 def verify_run(run, state):
     require(run['event'] == 'workflow_dispatch' and run['head_sha'] == state['revision']
+            and run['head_branch'] == state['ref'].removeprefix('refs/tags/')
             and run['display_title'] == state['nonce'] and run['actor']['login'] == 'dkropachev'
             and run['repository']['full_name'] == REPOSITORY
             and run['path'].split('@')[0] == '.github/workflows/' + WORKFLOW,
             'queued workflow is not the requested publication')
+
+
+def discover_run(state):
+    endpoint = ('repos/' + REPOSITORY + '/actions/workflows/' + WORKFLOW
+                + '/runs?event=workflow_dispatch&head_sha=' + state['revision'] + '&per_page=100')
+    deadline = time.monotonic() + 120
+    while True:
+        matches = [row for row in api_pages(endpoint, 'workflow_runs') if row.get('display_title') == state['nonce']]
+        require(len(matches) <= 1, 'ambiguous workflow dispatch')
+        if matches:
+            verify_run(matches[0], state)
+            return matches[0]
+        require(time.monotonic() < deadline, 'dispatch identity remains unresolved; retain journal for recovery')
+        time.sleep(2)
 
 
 def listen(directory, state, token):
@@ -204,6 +229,12 @@ def listen(directory, state, token):
 def cleanup(directory, state):
     """Remove only the journaled container and the exactly matching runner ID."""
     errors = []
+    if state.get('dispatch_requested') and not state.get('run_id'):
+        try:
+            state['run_id'] = discover_run(state)['id']
+            save(directory / 'state.json', state)
+        except Exception as error:
+            errors.append(type(error).__name__ + ': dispatch discovery unresolved')
     if state.get('run_id') and state.get('status') != 'verified':
         try:
             run = api('repos/' + REPOSITORY + '/actions/runs/' + str(state['run_id']))
@@ -235,7 +266,7 @@ def cleanup(directory, state):
         else:
             # A hard stop can occur between registration and receipt publication.
             # Recover only an exact nonce name AND the exclusive nonce label.
-            candidates = [r for r in api('repos/' + REPOSITORY + '/actions/runners?per_page=100')['runners']
+            candidates = [r for r in api_pages('repos/' + REPOSITORY + '/actions/runners?per_page=100', 'runners')
                           if r['name'] == state['nonce'] and {l['name'] for l in r['labels']} == {state['nonce']}]
             require(len(candidates) <= 1, 'ambiguous runner recovery')
         for identity in candidates:
@@ -285,19 +316,12 @@ def run_publication(directory, revision):
         else:
             existing = json.loads(reference.stdout)
             require(existing['object']['type'] == 'commit' and existing['object']['sha'] == revision, 'existing publication tag differs')
+        state['dispatch_requested'] = True
+        save(directory / 'state.json', state)
         api('repos/' + REPOSITORY + '/actions/workflows/' + WORKFLOW + '/dispatches', method='POST',
             data={'ref': state['ref'].removeprefix('refs/tags/'), 'inputs': {
                 'nonce': state['nonce'], 'revision': revision, 'archive_sha256': state['archive_sha256']}})
-        deadline = time.monotonic() + 120
-        while True:
-            rows = api('repos/' + REPOSITORY + '/actions/workflows/' + WORKFLOW + '/runs?event=workflow_dispatch&per_page=100')['workflow_runs']
-            matches = [row for row in rows if row.get('display_title') == state['nonce']]
-            require(len(matches) <= 1, 'ambiguous workflow dispatch')
-            if matches:
-                run = matches[0]
-                break
-            require(time.monotonic() < deadline, 'workflow dispatch did not become visible')
-            time.sleep(2)
+        run = discover_run(state)
         verify_run(run, state)
         state['run_id'] = run['id']
         save(directory / 'state.json', state)
@@ -403,9 +427,11 @@ def main():
     def interrupted(signum, frame):
         raise KeyboardInterrupt('publication interrupted')
     signal.signal(signal.SIGTERM, interrupted)
-    if len(sys.argv) == 2 and sys.argv[1] in {'_worker', '_guard', '_publish'}:
+    if len(sys.argv) == 2 and sys.argv[1] in {'_worker', '_guard', '_publish', '_selftest'}:
         if sys.argv[1] == '_guard':
             guard(load('/tmp/publication-expected.json'), os.environ)
+        elif sys.argv[1] == '_selftest':
+            print(json.dumps({'uid': os.getuid(), 'helper_sha256': sha256(__file__)}))
         else:
             {'_worker': worker, '_publish': publish}[sys.argv[1]]()
         return
