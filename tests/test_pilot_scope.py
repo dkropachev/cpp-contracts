@@ -57,14 +57,21 @@ class PilotScopeTests(unittest.TestCase):
             selected_definitions=self.selected, **self.options))
         with self.assertRaises(VerificationError):
             require_current_source_scope(output, *self.inputs, **self.options)
-        original = self.header.read_text()
-        try:
-            self.header.write_text(original.replace("2u", "3u"))
-            with self.assertRaises(VerificationError):
-                require_current_source_scope(output, *self.inputs,
-                    selected_definitions=self.selected, **self.options)
-        finally:
-            self.header.write_text(original)
+        for path, change in (
+            (self.root / "src/entry.cc", lambda s: s.replace("plus(n)", "plus(n) + 1u")),
+            (self.header, lambda s: s.replace("2u", "3u")),
+            (self.sidecar, lambda s: s.replace("ensures true", "ensures false")),
+            (self.inputs[1], lambda s: s.replace('"-c"', '"-DCHANGED=1", "-c"')),
+        ):
+            with self.subTest(path=path):
+                original = path.read_text()
+                try:
+                    path.write_text(change(original))
+                    with self.assertRaises(VerificationError):
+                        require_current_source_scope(output, *self.inputs,
+                            selected_definitions=self.selected, **self.options)
+                finally:
+                    path.write_text(original)
 
     def test_missing_support_is_unselected_instead_of_an_assumed_callee(self):
         report = assess_source_scope(*self.inputs, self.root / "build/missing", targets=self.targets, **self.options)
