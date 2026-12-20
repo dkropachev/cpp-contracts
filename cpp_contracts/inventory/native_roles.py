@@ -7,9 +7,11 @@ The transport parser reads native diagnostic records, never C++ source syntax.
 from collections import defaultdict
 import hashlib
 import json
+import math
 from pathlib import Path
 import re
 import shutil
+import sys
 
 from . import native_replay as replay
 from .native_replay import NativeReplayError
@@ -226,8 +228,104 @@ def _semantic_read_guard(clang, tu, source, buffers, arguments, driver, timeout,
             "non_directive_candidates": sorted(records, key=lambda item: (item["source"], item["line"], item["column"]))}
 
 
-def capture(clang, tu, source, *, timeout=120, max_bytes=128 * 1024 * 1024):
-    """Replay exact original buffers and bind compact native role evidence."""
+_QUERY_SETTINGS = frozenset({"set bind-root false", "set traversal AsIs",
+                             "set traversal IgnoreUnlessSpelledInSource", "set output diag",
+                             "set output print", "set output dump"})
+
+
+def _query_commands(queries, transport_id):
+    """Restrict command transport; Clang alone interprets matcher semantics."""
+    if (not isinstance(transport_id, str) or not re.fullmatch(r"[a-z][a-z0-9-]{0,95}-v[1-9][0-9]*", transport_id)
+            or not isinstance(queries, tuple) or not 1 <= len(queries) <= 128
+            or any(not isinstance(query, str) or len(query) > 65536 for query in queries)
+            or sum(map(len, queries)) > 256 * 1024):
+        raise NativeRoleError("native query transport metadata is malformed or unbounded")
+    matches = 0
+    for query in queries:
+        if query in _QUERY_SETTINGS:
+            continue
+        if not query.startswith("match ") or not query.endswith(")"):
+            raise NativeRoleError("native query transport command is unsupported")
+        quoted, escaped, depth = False, False, 0
+        for character in query[6:]:
+            if ord(character) < 32 or ord(character) == 127:
+                raise NativeRoleError("native query transport contains a control character")
+            if quoted:
+                if escaped:
+                    escaped = False
+                elif character == "\\":
+                    escaped = True
+                elif character == '"':
+                    quoted = False
+            elif character == '"':
+                quoted = True
+            elif character == "(":
+                depth += 1
+            elif character == ")":
+                depth -= 1
+                if depth < 0:
+                    raise NativeRoleError("native query transport has unbalanced matcher delimiters")
+            elif character not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_., -":
+                raise NativeRoleError("native query transport contains an unsupported command token")
+        if quoted or escaped or depth:
+            raise NativeRoleError("native query transport has an incomplete matcher")
+        matches += 1
+    if not matches:
+        raise NativeRoleError("native query transport has no matcher result")
+
+
+_QUERY_RECEIPT_FIELDS = frozenset({"kind", "schema_version", "backend_fingerprint", "toolchain", "transport",
+                                    "raw_output_sha256", "source_root", "working_directory", "source", "arguments",
+                                    "dependencies", "driver_only_dependencies", "semantic_read_guard",
+                                    "compilation_diagnostics", "preprocessing", "vfs", "fingerprint"})
+
+
+def _check_query_result(expected):
+    if expected is None:
+        return
+    if (not isinstance(expected, dict) or set(expected) != {"raw_output", "receipt"}
+            or not isinstance(expected["raw_output"], bytes) or not isinstance(expected["receipt"], dict)):
+        raise NativeRoleError("native query historical result has an unknown schema")
+    receipt = expected["receipt"]
+    if (set(receipt) != _QUERY_RECEIPT_FIELDS or receipt.get("kind") != "native-query-transaction"
+            or type(receipt.get("schema_version")) is not int or receipt["schema_version"] != 1):
+        raise NativeRoleError("native query historical receipt has an unknown schema")
+    try:
+        fingerprint = _digest({key: value for key, value in receipt.items() if key != "fingerprint"})
+    except (TypeError, ValueError) as error:
+        raise NativeRoleError("native query historical receipt is malformed") from error
+    if (receipt["fingerprint"] != fingerprint
+            or receipt["raw_output_sha256"] != hashlib.sha256(expected["raw_output"]).hexdigest()):
+        raise NativeRoleError("native query historical raw bytes or receipt fingerprint differ")
+
+
+def capture_query(clang, tu, source, *, queries, transport_id, timeout=120, max_bytes=128 * 1024 * 1024, expected=None):
+    """Run a static native matcher transport against the exact original TU.
+
+    Returns ``{raw_output: bytes, receipt: dict}``. The caller owns typed parsing
+    and canonical joins; output addresses remain local to this observation.
+    The actual calling module bytes, commands and framing version are bound.
+    ``expected`` may be a previous result: its raw bytes and full receipt must
+    agree, and all deterministic input fields must match the fresh capture.
+    Fresh output addresses/hashes are never treated as cross-process identity.
+    """
+    _query_commands(queries, transport_id)
+    _check_query_result(expected)
+    if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout) or timeout <= 0
+            or isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0):
+        raise NativeRoleError("native query capture requires finite positive execution/output bounds")
+    frame = sys._getframe(1)
+    try:
+        module, filename_ = frame.f_globals.get("__name__"), frame.f_globals.get("__file__")
+    finally:
+        del frame
+    if not isinstance(module, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_][A-Za-z_0-9]*)*", module):
+        raise NativeRoleError("native query caller has no module implementation identity")
+    try:
+        caller = {"module": module, "implementation": file_identity(filename_)}
+    except (OSError, TypeError, ValueError) as error:
+        raise NativeRoleError("native query caller implementation is unavailable") from error
     if not tu.handle or tu.handle.value not in clang._unit_epochs:
         raise NativeRoleError("native roles require the original live translation unit")
     filename, arguments = tu.source_path, list(tu.source_arguments)
@@ -237,9 +335,9 @@ def capture(clang, tu, source, *, timeout=120, max_bytes=128 * 1024 * 1024):
     if backend != expected_backend:
         raise NativeRoleError("native role backend differs from inventoried toolchain")
     driver, library = driver_identity(), clang.library_identity()
-    expected = sorted(({"path": source.path(path), "sha256": hashlib.sha256(clang.file_contents(tu.handle, path)).hexdigest()}
+    parsed_dependencies = sorted(({"path": source.path(path), "sha256": hashlib.sha256(clang.file_contents(tu.handle, path)).hexdigest()}
                        for path in tu.includes()), key=lambda item: item["path"])
-    buffers = replay._snapshot(clang, tu, source, expected, max_bytes)
+    buffers = replay._snapshot(clang, tu, source, parsed_dependencies, max_bytes)
     preprocessing = replay._preprocessing(clang, tu, source)
     semantic_reads = _semantic_read_guard(clang, tu, source, buffers, arguments, driver, timeout, max_bytes)
     # Clang's native dependency collector includes successful __has_include
@@ -274,7 +372,7 @@ def capture(clang, tu, source, *, timeout=120, max_bytes=128 * 1024 * 1024):
             if sum(map(len, buffers.values())) + sum(map(len, availability.values())) > max_bytes:
                 raise NativeRoleError("native availability files exceed the frozen-buffer bound")
     frozen_buffers = {**buffers, **{str(source.absolute(path)): data for path, data in availability.items()}}
-    with replay.frozen_overlay(clang, tu, source, filename, arguments, expected, buffers,
+    with replay.frozen_overlay(clang, tu, source, filename, arguments, parsed_dependencies, buffers,
                                preprocessing, max_bytes, availability=availability) as (root, overlay, mappings):
         frozen = [*arguments, "-ivfsoverlay", str(overlay)]
         # clang-query intentionally removes dependency-generation flags. Use
@@ -289,7 +387,7 @@ def capture(clang, tu, source, *, timeout=120, max_bytes=128 * 1024 * 1024):
         dependencies = {str(source.absolute(path)) for path in replay._dependency_paths(dependency_file.read_text())}
         if dependencies != set(frozen_buffers):
             raise NativeRoleError("native role driver closure differs from frozen parsed/availability files")
-        command = [backend["executable"]["path"], *[arg for query in QUERIES for arg in ("-c", query)],
+        command = [backend["executable"]["path"], *[arg for query in queries for arg in ("-c", query)],
                    str(filename), "--", *frozen, *TRANSPORT_FLAGS]
         output, diagnostic = replay._run(command, directory=source.working_directory, timeout=timeout, limit=max_bytes,
                                          phase="native associated-role query")
@@ -304,27 +402,62 @@ def capture(clang, tu, source, *, timeout=120, max_bytes=128 * 1024 * 1024):
         compilation_diagnostics = _compilation_diagnostics(diagnostic, original_diagnostics, source, diagnostic_paths)
         if compilation_diagnostics != _compilation_diagnostics(driver_diagnostic, original_diagnostics, source, diagnostic_paths, driver=True):
             raise NativeRoleError("native role query compilation diagnostics differ from closed driver replay")
-        evidence = parse_transport(output.decode())
-        facts = RoleFacts(evidence, source, buffers=buffers)
+        try:
+            _sections(output.decode(), expected_sections=sum(query.startswith("match ") for query in queries))
+        except UnicodeDecodeError as error:
+            raise NativeRoleError("native query transport is not UTF-8") from error
         availability_receipt = sorted(({"path": source.path(path), "sha256": hashlib.sha256(data).hexdigest()}
                                        for path, data in frozen_buffers.items() if path not in buffers),
                                       key=lambda item: item["path"])
-        receipt = {"kind": "native-associated-roles", "backend_fingerprint": _digest(backend),
-                   "source": source.path(filename), "arguments": arguments, "dependencies": expected,
+        receipt = {"kind": "native-query-transaction", "schema_version": 1,
+                   "backend_fingerprint": _digest(backend), "toolchain": {"driver": driver, "libclang": library},
+                   "transport": {"id": transport_id, "queries": list(queries), "caller": caller,
+                                 "framing": "clang-query-match-sections-v1", "flags": list(TRANSPORT_FLAGS)},
+                   "raw_output_sha256": hashlib.sha256(output).hexdigest(),
+                   "source_root": str(source.root), "working_directory": str(source.working_directory),
+                   "source": source.path(filename), "arguments": arguments, "dependencies": parsed_dependencies,
                    "driver_only_dependencies": availability_receipt,
                    "semantic_read_guard": semantic_reads,
                    "compilation_diagnostics": compilation_diagnostics,
-                   "preprocessing": preprocessing, "facts_fingerprint": _digest(facts.normalized()),
+                   "preprocessing": preprocessing,
                    "vfs": {"fallthrough": False, "files": [
                        {"virtual_path": virtual, "parsed_path": source.path(physical),
                         "sha256": hashlib.sha256(frozen_buffers[physical]).hexdigest()}
                        for virtual, physical in sorted(mappings.items())]}}
+    try:
+        caller_after = file_identity(caller["implementation"]["path"])
+    except (OSError, TypeError, ValueError) as error:
+        raise NativeRoleError("native query caller implementation became unavailable during capture") from error
+    if caller_after != caller["implementation"]:
+        raise NativeRoleError("native query caller implementation changed during capture")
     if (backend_identity() != backend or driver_identity(driver["path"]) != driver
             or clang.library_identity() != library):
         raise NativeRoleError("native role compiler/runtime files changed during capture")
-    replay._snapshot(clang, tu, source, expected, max_bytes)
+    replay._snapshot(clang, tu, source, parsed_dependencies, max_bytes)
     if any(source.absolute(path).read_bytes() != data for path, data in availability.items()):
         raise NativeRoleError("native availability target changed during capture")
+    receipt["fingerprint"] = _digest(receipt)
+    if expected is not None:
+        inputs = lambda value: {key: item for key, item in value.items()
+                                if key not in {"fingerprint", "raw_output_sha256"}}
+        if _digest(inputs(expected["receipt"])) != _digest(inputs(receipt)):
+            raise NativeRoleError("native query replay inputs differ from historical transport/context evidence")
+    # Ephemeral original-buffer ownership stays on the live TU. It is not
+    # serialized as a second source snapshot or exposed as ambient fallback.
+    tu._native_query_snapshot = receipt["fingerprint"], buffers, availability
+    return {"raw_output": output, "receipt": receipt}
+
+
+def capture(clang, tu, source, *, timeout=120, max_bytes=128 * 1024 * 1024):
+    """Bind associated roles using the shared native query transaction."""
+    result = capture_query(clang, tu, source, queries=QUERIES, transport_id="associated-roles-v1",
+                           timeout=timeout, max_bytes=max_bytes)
+    fingerprint, buffers, availability = tu._native_query_snapshot
+    if fingerprint != result["receipt"]["fingerprint"]:
+        raise NativeRoleError("native role query snapshot differs from its transaction")
+    facts = RoleFacts(parse_transport(result["raw_output"].decode()), source, buffers=buffers)
+    receipt = {**result["receipt"], "kind": "native-associated-roles", "facts_fingerprint": _digest(facts.normalized())}
+    receipt.pop("fingerprint")
     receipt["fingerprint"] = _digest(receipt)
     tu.native_role_receipt = receipt
     tu.native_role_availability = availability
@@ -346,7 +479,7 @@ _NOTE = re.compile(r"(.*):([0-9]+):([0-9]+): note: (.*)")
 _BINDING = re.compile(r'"([a-z-]+)" binds here')
 
 
-def _sections(text):
+def _sections(text, *, expected_sections=8):
     if "\0" in text or "\x1b" in text:
         raise NativeRoleError("native role transport contains unsupported control characters")
     sections, records, current = [], [], None
@@ -369,8 +502,8 @@ def _sections(text):
             current.append(line)
         elif line:
             raise NativeRoleError("native role transport has unexpected output outside a match")
-    if current is not None or records or len(sections) != 8:
-        raise NativeRoleError("native role transport needs eight complete query sections")
+    if current is not None or records or len(sections) != expected_sections:
+        raise NativeRoleError(f"native role transport needs {expected_sections} complete query sections")
     return sections
 
 

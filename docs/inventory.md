@@ -181,6 +181,30 @@ must produce identical warning and note records after resolving only captured
 VFS file aliases. Those records enter each TU receipt. Errors, unknown output,
 unfrozen paths and changed or missing diagnostics remain unsupported.
 
+`capture_query(clang, tu, source, *, queries, transport_id, timeout=120,
+max_bytes=134217728, expected=None)` is the public transaction for additional
+native matcher transports. `queries` must be a bounded immutable tuple of single
+commands: the existing traversal/output settings and balanced `match` commands.
+Clang interprets matcher semantics. Command files, control characters and other
+commands are rejected. A versioned transport identifier and the actual calling
+module's file identity bind the static producer. The result contains
+`raw_output` bytes and a schema 1 `native-query-transaction` receipt. The receipt
+binds the exact commands, framing format, original TU arguments and working
+directory, parsed and driver-only bytes, preprocessing, diagnostics, native
+tools and output digest. The same closed transaction supplies associated roles;
+there is no second replay policy for a custom matcher.
+
+An optional `expected` previous result must retain its raw bytes and complete
+receipt. Their digest and receipt fingerprint must agree. Every deterministic
+input field must match the fresh transaction. A native dump's temporary pointer
+addresses can change between processes, so fresh raw bytes have their own
+digest. Consumers must validate their typed records, original source context
+and unique canonical joins; a query-local pointer is never a persistent callable
+identity. Generic framing checks do not assign endpoint semantics. A selected
+constructor or owning-record destructor observation alone proves no cleanup
+schedule. Existing associated-role receipts keep exact normalized-role and
+historical replay checks; changed producer receipts require fresh inventory.
+
 Associated roles come from native AST ownership, not from the presence of a
 direct CINDEX expression: return-type `decltype`, default arguments, `noexcept`,
 conditional `explicit` and constructor initializers are excluded. Native Expr
