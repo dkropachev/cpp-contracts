@@ -7,7 +7,8 @@ been produced. Issue 16 remains open. The accepted route is
 `cpp_contracts.executable.codegen.assess` orchestrates the existing fresh-source
 verifier and AST-model preservation assessment. It accepts the source root,
 compilation database, profiles, toolchain lock, fresh output directory, concrete
-`ProofTools` and source/profile selection options. It accepts no saved report,
+`ProofTools`, explicit `entry=EntryConfig((41,))` machine-domain arguments and
+source/profile selection options. It accepts no saved report,
 handwritten Rattle counterpart, command or claimed proof status as its input.
 
 Two independent full-verification runs use dev and O3 with whole-program
@@ -15,6 +16,25 @@ optimization. Both disable whole-build retries. Individual generator declines
 can still select another generator; actual notes must remain visible. A preset
 describes the pinned policy, not proof that every function was optimized. The
 shared verifier owns bounded backend configuration, generation and checking.
+
+`ObservableScalarStrategy` implements that verifier's public adapter protocol.
+It delegates the independent source serializer and executable emitter to
+`ScalarStrategy`; the selected function keeps its original universal
+`result ≡ specs.source ...` contract. The generated `main() -> u8` calls that
+function on the configured arguments and returns its result modulo 256. Its
+postcondition states equality to the same encoded source computation modulo
+256. The entry adds checked source-precondition and source-contract instances;
+it cannot narrow the original function's input domain or assume its contract.
+An entry outside the original precondition fails the actual checker.
+
+Actual accepted-image development checks are retained under
+`build/observable-entry-7702-v2`: 11 tests passed with no skips, including actual
+Clang extraction and AnTT plus both kernels for the universal source contract
+and concrete entry obligations. The selected entry-contract proof has 199
+transitive dependencies, 16 native answers and no axioms. The source body is
+`return x + 1`, the entry argument is 41, and the precondition excludes unsigned
+overflow. Argument 4294967295 fails with `NoProofFound`. These source checks do
+not yet check the generated entry's MIR or its emitted machine code.
 
 After a successful shared full check, the collector reads its actual Bazel
 `RattleVerdict` action and transitive inputs. Sliced, trial, foreign-image,
@@ -52,12 +72,12 @@ optimization proof or successful Rattle invocation.
 ## Remaining acceptance
 
 - Run actual dev and O3 full checks using the accepted environment and final
-  dependencies. The current full bootstrap is still running.
+  dependencies. The accepted bootstrap image is now available; issues 9 and 15
+  remain development dependencies in this branch.
 - Retain and independently inspect the actual source/IR/MIR relation, build
   theorem instantiation, kernel evidence and exact emitted bytes.
-- Establish a nontrivial entry/process claim reaching the source target. The
-  scalar verifier's empty `main` cannot demonstrate that the source function
-  contributes to an executable pilot.
+- Check the generated observable entry's MIR and establish its process claim
+  through an artifact-specific backend refinement theorem.
 - Compose source-to-compiler-IR evidence with the selected backend theorem and
   issue 17's ABI/link/runtime/process treatment.
 - Exercise incorrect transformation/body fixtures with real proof failures;

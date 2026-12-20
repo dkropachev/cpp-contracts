@@ -77,7 +77,7 @@ def _collect(project, tools, directory):
             "scope": "verdict/MIR/artifact capture; build-theorem composition remains unproved"}
 
 
-def assess(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, **options):
+def assess(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, *, entry=None, **options):
     """Re-extract source through owners' checkers; accept no claimed report.
 
     Both presets use the concrete shared full-verification driver. AST-model
@@ -86,15 +86,20 @@ def assess(source_root, compilation_database, profiles, toolchain_lock, output_d
     from cpp_contracts.preservation.check import AnTTTools, assess as assess_preservation, require_current_inputs
     from cpp_contracts.verification import ProofTools, verify
     from cpp_contracts.verification.backend import BackendConfig
+    from .entry import EntryConfig, ObservableScalarStrategy
 
     if type(tools) is not ProofTools or tools.timeout < 1:
         raise BackendError("the concrete full proof driver and positive timeout are required")
+    if type(entry) is not EntryConfig:
+        raise BackendError("explicit source-domain entry arguments are required")
+    strategy = ObservableScalarStrategy(entry)
     if set(options) - {"selected_profiles", "include_prefixes", "exclude_prefixes", "library", "parse_excluded_translation_units"}:
         raise BackendError("unsupported source/codegen option")
     directory = Path(output_directory).resolve()
     directory.mkdir(parents=True, exist_ok=False)
     report = {"schema_version": 1, "kind": "codegen-development-assessment", "outcome": "unproved",
               "implementation": implementation_identity(), "configurations": [],
+              "entry": strategy.identity(),
               "source_examination": "not-started; all profiles unexamined",
               "source_inputs": {"source_root": str(Path(source_root).resolve()),
                   "compilation_database": str(Path(compilation_database).resolve()),
@@ -115,7 +120,7 @@ def assess(source_root, compilation_database, profiles, toolchain_lock, output_d
             identities.append((selected_tools, identity))
             source_directory = directory / preset
             source = verify(source_root, compilation_database, profiles, toolchain_lock,
-                            source_directory, selected_tools, **options)
+                            source_directory, selected_tools, strategy=strategy, **options)
             report["source_examination"] = "see per-configuration profile states"
             configuration = {"preset": preset, "outcome": "unproved", "source_report": str(source_directory / "report.json"),
                              "source_inputs_fingerprint": source["inputs_fingerprint"], "tools": identity,

@@ -2,7 +2,10 @@
 
 import copy
 import json
+import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -10,6 +13,7 @@ from cpp_contracts.executable.codegen.actions import (
     BackendError, action_graph, input_snapshot, mir_arguments, notes_arguments, sha256, verdict_action)
 from cpp_contracts.executable.codegen.check import assess, implementation_identity, require_current_artifacts
 from cpp_contracts.verification.check import snapshot
+from cpp_contracts.executable.codegen import EntryConfig, ObservableScalarStrategy
 
 
 def graph_fixture():
@@ -29,6 +33,14 @@ def graph_fixture():
 
 
 class CodegenActionsTests(unittest.TestCase):
+    def test_entry_has_only_explicit_machine_domain_values(self):
+        for arguments in ([41], (True,), (-1,), ("41",)):
+            with self.subTest(arguments=arguments), self.assertRaises(ValueError):
+                EntryConfig(arguments)
+        strategy = ObservableScalarStrategy(EntryConfig((41,)))
+        other = ObservableScalarStrategy(EntryConfig((42,)))
+        self.assertNotEqual(strategy.identity(), other.identity())
+
     def test_public_assessment_requires_the_real_concrete_driver(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -137,6 +149,91 @@ class CodegenActionsTests(unittest.TestCase):
             report["outcome"] = "proved"
             with self.assertRaises(BackendError):
                 require_current_artifacts(report)
+
+
+@unittest.skipUnless(os.environ.get("CODEGEN_REAL_TOOLS") == "1", "requires pinned real Clang/AnTT environment")
+class ObservableEntryProofTests(unittest.TestCase):
+    """Actual extraction and kernel checks; these do not check machine code."""
+
+    @classmethod
+    def setUpClass(cls):
+        from cpp_contracts.contracts import lint, scaffold
+        from cpp_contracts.contracts.sidecars import stub
+        from cpp_contracts.inventory import inventory
+        from cpp_contracts.ir import extract_ir
+        from cpp_contracts.verification import ProofTools
+        artifacts = Path(os.environ["CPP_CONTRACTS_TEST_ARTIFACTS"])
+        artifacts.mkdir(parents=True, exist_ok=False)
+        cls.root = artifacts / "source"
+        shutil.copytree(Path(__file__).parent / "fixtures/codegen", cls.root)
+        database = cls.root / "compile_commands.json"
+        database.write_text(json.dumps([{"directory": str(cls.root), "file": "observable.cc",
+                                        "arguments": ["clang++", "-c", "observable.cc"]}]))
+        environment = Path(os.environ["CPP_CONTRACTS_ENVIRONMENT"])
+        cls.inputs = (cls.root, database, environment / "profiles.json", environment / "toolchain.lock.json")
+        cls.options = {"selected_profiles": ["c++23-dev"], "include_prefixes": ["."]}
+        captured = inventory(*cls.inputs, **cls.options)
+        scaffold(captured)
+        for function in captured["profiles"][0]["functions"]:
+            path = cls.root / (function["owner"]["file"] + ".contracts.hpp")
+            declaration = stub(function)[0]
+            path.write_text(path.read_text().replace("//@ status pending\n" + declaration,
+                "//@ status ready\n//@ requires x < 4294967295\n//@ ensures result == x + 1\n"
+                "//@ throws false\n//@ modifies nothing\n" + declaration))
+        cls.contracts = lint(captured)
+        if cls.contracts["status"] != "passed":
+            raise AssertionError(cls.contracts)
+        subprocess.run(["git", "init", "-q", cls.root], check=True)
+        subprocess.run(["git", "-C", cls.root, "add", "."], check=True)
+        subprocess.run(["git", "-C", cls.root, "-c", "commit.gpgsign=false", "-c", "user.name=Codegen fixture",
+                        "-c", "user.email=codegen@example.invalid", "commit", "-qm", "Record observable source contract"], check=True)
+        cls.ir = extract_ir(*cls.inputs, **cls.options)
+        cls.profile = cls.ir["profiles"][0]
+        cls.function = cls.profile["functions"][0]
+        cls.contract = next(c for c in cls.contracts["contracts"] if c["target_id"] == cls.function["id"])
+        cls.artifacts = artifacts
+        cls.tools = ProofTools(Path(os.environ["RATTLE_SOURCE"]), Path(os.environ["ANTT"]),
+                               Path(os.environ["ANTT_CORE"]), Path(os.environ["BAZEL"]), timeout=120)
+        for name, data in (("input-ir.json", cls.ir), ("input-contracts.json", cls.contracts)):
+            (artifacts / name).write_text(json.dumps(data, indent=2) + "\n")
+        cls.identity = cls.tools.identity(json.loads(cls.inputs[3].read_text()), proof_scope="source-contracts")
+
+    def generate(self, name, arguments):
+        project = self.artifacts / name
+        manifest = ObservableScalarStrategy(EntryConfig(arguments)).generate(
+            self.ir, self.profile["id"], self.function["id"], self.contract,
+            self.contracts, project, self.tools.rattle_root, self.tools.antt_root)
+        return project, manifest
+
+    def test_entry_source_contract_is_checked_by_both_kernels(self):
+        project, manifest = self.generate("valid-entry", (41,))
+        result = self.tools.check(project, manifest=manifest, proof_scope="source-contracts")
+        (project / "result.json").write_text(json.dumps({"tools": self.identity, **result}, indent=2) + "\n")
+        for name in ("source_contract", "source_contract_kernel", "kernel:obligations.entry_precondition",
+                     "kernel:obligations.entry_contract"):
+            self.assertEqual(result["checks"][name]["status"], "checked", result)
+        self.assertEqual(result["outcome"], "unproved")
+        program = (project / "src/main.rt").read_text()
+        self.assertIn("let observed = verified(41u32)", program)
+        self.assertIn("ensures { result ≡ specs.source p0 }", program)
+        self.assertNotIn("fn main() {}", program)
+
+    def test_entry_outside_source_precondition_is_rejected_by_actual_checker(self):
+        project, manifest = self.generate("false-entry-precondition", (4294967295,))
+        result = self.tools.check(project, manifest=manifest, proof_scope="source-contracts")
+        (project / "result.json").write_text(json.dumps({"tools": self.identity, **result}, indent=2) + "\n")
+        self.assertEqual(result["outcome"], "unproved")
+        self.assertEqual(result["checks"]["source_contract"]["exit_code"], 1)
+        diagnostic = (project / "antt.log").read_text()
+        self.assertIn("NoProofFound", diagnostic)
+        self.assertNotIn("Scope:", diagnostic)
+        self.assertNotIn("source_contract_kernel", result["checks"])
+
+    def test_entry_cannot_narrow_original_argument_domain(self):
+        with self.assertRaises(ValueError):
+            self.generate("out-of-domain-entry", (2 ** 32,))
+        with self.assertRaises(ValueError):
+            self.generate("missing-entry-argument", ())
 
 
 if __name__ == "__main__":
