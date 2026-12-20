@@ -99,6 +99,8 @@ class Serialize:
         raise Unsupported("no checked expression rule for " + op)
 
     def code(self, node):
+        if isinstance(node, list):
+            raise Unsupported("declaration groups need checked local/lifetime semantics")
         op = node["op"]
         if op == "scope":
             if len(node["statements"]) != 1 or node["cleanup"] != {
@@ -135,7 +137,12 @@ class Emit:
             value = self.expr(node["value"])
             if node["type"]["kind"] == "bool":
                 return f"({value} != 0)"
-            return f"core::intrinsics::truncating_cast::<_, {rattle_type(node['type'])}>({value})"
+            # Rattle's public cast is checked, while C++ unsigned narrowing
+            # reduces modulo the destination width on the full source domain.
+            source_type = node["value"]["type"]
+            if source_type["bits"] > node["type"]["bits"]:
+                value = f"({value} % {2 ** node['type']['bits']}{rattle_type(source_type)})"
+            return f"({value} as {rattle_type(node['type'])})"
         if op == "binary":
             left, right, operator = self.expr(node["left"]), self.expr(node["right"]), node["operator"]
             methods = {"+": "wrapping_add", "-": "wrapping_sub", "*": "wrapping_mul"}
