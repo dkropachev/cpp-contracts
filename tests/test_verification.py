@@ -26,7 +26,7 @@ from cpp_contracts.inventory import inventory
 from cpp_contracts.ir import extract_ir
 from cpp_contracts.ir.execute import execute
 from cpp_contracts.verification.check import ProofTools, provenance, source_inputs
-from cpp_contracts.verification import (assess_source_contracts, BackendConfig, backend_identity,
+from cpp_contracts.verification import (assess_source_contracts, BackendConfig, backend_identity, BuildResources,
                                        GeneratedProject, rattle_build_file, ScalarStrategy, VerificationError, verify)
 from cpp_contracts.verification.backend import validate_verdict_action_graph
 from cpp_contracts.verification.strategy import select_backend, validate_manifest, verification_input_fingerprint
@@ -38,6 +38,16 @@ RATTLE = Path(os.environ.get("RATTLE_SOURCE", "/opt/rattle/rattle"))
 ANTT = Path(os.environ.get("ANTT", "/usr/local/bin/antt"))
 ANTT_CORE = Path(os.environ.get("ANTT_CORE", "/usr/local/bin/antt-core"))
 BAZEL = Path(os.environ.get("BAZEL", "/usr/local/bin/bazel"))
+TEST_BUILD_RESOURCES = BuildResources(
+    jobs=int(os.environ.get("CPP_CONTRACTS_TEST_BUILD_JOBS", "2")),
+    memory_mb=int(os.environ.get("CPP_CONTRACTS_TEST_BUILD_MEMORY_MB", "12000")))
+
+
+def proof_tools(*arguments, **keywords):
+    """One explicit scheduling policy for every real tool invocation in this suite."""
+    return ProofTools(*arguments, build_resources=TEST_BUILD_RESOURCES, **keywords)
+
+
 CONDITIONS = {
     "identity": ("true", "result == old(x)"),
     "larger": ("true", "result >= x && result >= y"),
@@ -165,14 +175,14 @@ class VerificationTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         select_backend(selected, backend=config, **arguments)
                     with self.assertRaises(VerificationError):
-                        ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=config).check(project, manifest=selected)
+                        proof_tools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=config).check(project, manifest=selected)
                 (project / "BUILD.bazel").write_text(rattle_build_file(config))
                 with self.assertRaises(VerificationError):
-                    ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=replace(config, fallback=not config.fallback)).check(project, manifest=selected)
+                    proof_tools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=replace(config, fallback=not config.fallback)).check(project, manifest=selected)
                 module = project / "MODULE.bazel"
                 module.write_text(module.read_text().replace(str(RATTLE.resolve()), "/unrelated/compiler"))
                 with self.assertRaises(VerificationError):
-                    ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=config).check(project, manifest=selected)
+                    proof_tools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=config).check(project, manifest=selected)
         # Missing or unrelated action captures cannot certify a backend association.
         graph = Path(self.temporary.name) / "invalid-actions.json"
         for data in ({}, {"actions": [{"mnemonic": "RattleVerdict", "arguments": ["rattle", "verdict"]}]}):
@@ -181,7 +191,7 @@ class VerificationTests(unittest.TestCase):
                 validate_verdict_action_graph(graph, BackendConfig())
 
     def antt(self, project, *, counterexample=False):
-        tools = ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL)
+        tools = proof_tools(RATTLE, ANTT, ANTT_CORE, BAZEL)
         if counterexample:
             return tools.check_counterexample(project)
         cache = project / "proof-cache"
@@ -272,7 +282,7 @@ class VerificationTests(unittest.TestCase):
             with self.subTest(function=function["qualified_name"]), self.assertRaisesRegex(Unsupported, "declaration groups"):
                 generate(function, joined["c++23-dev", function["id"]], directory / function["qualified_name"],
                          RATTLE, RATTLE.parent / "antt")
-        report = verify(*inputs, directory / "verification", ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL), **self.options)
+        report = verify(*inputs, directory / "verification", proof_tools(RATTLE, ANTT, ANTT_CORE, BAZEL), **self.options)
         self.assertEqual(report["status"], "incomplete")
         self.assertEqual([f["outcome"] for f in report["profiles"][0]["functions"]], ["unsupported", "unsupported"])
         self.assertTrue((directory / "verification/report.json").is_file())
@@ -290,7 +300,7 @@ class VerificationTests(unittest.TestCase):
             identity = staticmethod(ScalarStrategy.identity)
             generate = staticmethod(ScalarStrategy.generate)
 
-        tools = ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL)
+        tools = proof_tools(RATTLE, ANTT, ANTT_CORE, BAZEL)
         completed = tools.check(self.project("broken"), proof_scope="source-contracts")
         self.assertEqual(completed["outcome"], "unproved")
         self.assertEqual(completed["checks"]["source_contract"]["exit_code"], 1)
@@ -386,7 +396,7 @@ class VerificationTests(unittest.TestCase):
     @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file(), "requires real pinned AnTT tools")
     def test_actual_high_level_component_assessment_never_certifies_missing_mir(self):
         output = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "assessment"
-        tools = ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL)
+        tools = proof_tools(RATTLE, ANTT, ANTT_CORE, BAZEL)
         report = assess_source_contracts(*self.inputs, output, tools, **self.options,
                                         counterexamples={self.functions["broken"]["id"]: [0]})
         self.assertEqual(report["kind"], "source-contract-assessment")
@@ -411,7 +421,7 @@ class VerificationTests(unittest.TestCase):
     def test_actual_source_only_strategy_needs_no_placeholder_rattle_program(self):
         output = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "source-only"
         strategy = SourceOnlyScalarStrategy()
-        report = assess_source_contracts(*self.inputs, output, ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL),
+        report = assess_source_contracts(*self.inputs, output, proof_tools(RATTLE, ANTT, ANTT_CORE, BAZEL),
                                         strategy=strategy, **self.options)
         self.assertEqual(report["status"], "unproved")
         identity = next(f for f in report["profiles"][0]["functions"] if f["qualified_name"] == "checked::identity")
@@ -431,7 +441,7 @@ class VerificationTests(unittest.TestCase):
     def test_actual_o3_component_assessment_binds_configuration_without_claiming_codegen(self):
         output = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "o3-assessment"
         config = BackendConfig("o3", True, False)
-        tools = ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=config)
+        tools = proof_tools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=config)
         report = assess_source_contracts(*self.inputs, output, tools, **self.options)
         self.assertEqual(report["status"], "unproved")
         self.assertEqual(report["backend"], backend_identity(config))
@@ -554,7 +564,7 @@ class VerificationTests(unittest.TestCase):
         def mutation():
             source.write_text(source.read_text().replace("return x;", "return 0u;"))
         self._check_actual_freshness_race(inputs, output,
-            ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, timeout=3600), mutation)
+            proof_tools(RATTLE, ANTT, ANTT_CORE, BAZEL, timeout=3600), mutation)
         self.assertIn("return 0u;", source.read_text())
 
     @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file() and (RATTLE / "build/rattle").is_file() and BAZEL.is_file(), "requires fully bootstrapped pinned Rattle")
@@ -571,7 +581,7 @@ class VerificationTests(unittest.TestCase):
             replacement.chmod(copied_tool.stat().st_mode & 0o777)
             replacement.replace(copied_tool)
         self._check_actual_freshness_race(inputs, output,
-            ProofTools(RATTLE, copied_tool, ANTT_CORE, BAZEL, timeout=3600), mutation)
+            proof_tools(RATTLE, copied_tool, ANTT_CORE, BAZEL, timeout=3600), mutation)
         self.assertNotEqual(before, file_hash(copied_tool))
         self.assertEqual(before, file_hash(ANTT))
         (output / "tool-mutation.json").write_text(json.dumps({"original_sha256": before,
@@ -581,7 +591,7 @@ class VerificationTests(unittest.TestCase):
     def test_missing_checker_reports_tool_error_without_proof(self):
         project = self.project("identity")
         absent = project / "absent-antt"
-        result = ProofTools(RATTLE, absent, ANTT_CORE, BAZEL).check(project, proof_scope="source-contracts")
+        result = proof_tools(RATTLE, absent, ANTT_CORE, BAZEL).check(project, proof_scope="source-contracts")
         self.assertEqual(result["outcome"], "tool-error")
         self.assertEqual(result["checks"]["source_contract"]["status"], "tool-error")
         self.assertIsNone(result["checks"]["source_contract"]["exit_code"])
@@ -592,7 +602,7 @@ class VerificationTests(unittest.TestCase):
 
     @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file() and (RATTLE / "build/rattle").is_file() and BAZEL.is_file(), "requires fully bootstrapped pinned Rattle")
     def test_actual_rattle_correspondence_and_program_encoding_mutations(self):
-        tools = ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, timeout=3600)
+        tools = proof_tools(RATTLE, ANTT, ANTT_CORE, BAZEL, timeout=3600)
         report_directory = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "full-verification"
         report = verify(*self.inputs, report_directory, tools, **self.options)
         results = {f["qualified_name"].split("::")[-1]: f for f in report["profiles"][0]["functions"]}

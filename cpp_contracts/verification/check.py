@@ -21,6 +21,8 @@ from .backend import (BackendConfig, DEFAULT_BACKEND, LEGACY_BUILD_FILE, RATTLE_
                       backend_identity, rattle_build_file, rattle_module_file, validate_verdict_action_graph)
 from .strategy import (ScalarStrategy, select_backend, strategy_identity,
                        verification_input_fingerprint)
+from .resources import (BuildResources, DEFAULT_BUILD_RESOURCES, build_resource_arguments,
+                        build_resource_settings)
 
 
 class VerificationError(ValueError):
@@ -100,6 +102,7 @@ class ProofTools:
     bazel: Path
     timeout: int = 1800
     backend: BackendConfig = DEFAULT_BACKEND
+    build_resources: BuildResources = DEFAULT_BUILD_RESOURCES
 
     @property
     def antt_root(self):
@@ -107,6 +110,7 @@ class ProofTools:
 
     def identity(self, lock, *, proof_scope="full"):
         config = backend_identity(self.backend)
+        resources = build_resource_settings(self.build_resources)
         repository = self.rattle_root.parent
         git = ["git", "-c", "safe.directory=" + str(repository.resolve()), "-C", str(repository)]
         revision = subprocess.run([*git, "rev-parse", "HEAD"],
@@ -126,6 +130,7 @@ class ProofTools:
                    if path.is_file() and path.suffix in {".antt", ".json"}}
         return {"repository_revision": revision, "repository_dirty": False, "proof_scope": proof_scope,
                 "backend": config,
+                **({"build_resources": resources} if self.build_resources != DEFAULT_BUILD_RESOURCES else {}),
                 "backend_rules": {name: file_hash(self.rattle_root / name) for name in
                                   ("bazel/rules.bzl", "bazel/proofs.bzl", "compiler/backend/build/src/lib.rt")},
                 "antt_library": library,
@@ -157,6 +162,7 @@ class ProofTools:
     def check(self, project, *, manifest=None, proof_scope="full"):
         project = Path(project).resolve()
         config = backend_identity(self.backend)
+        resources = build_resource_settings(self.build_resources)
         if manifest is not None and manifest.backend != self.backend:
             raise VerificationError("generated manifest and concrete proof driver select different backends")
         build = project / "BUILD.bazel"
@@ -195,7 +201,8 @@ class ProofTools:
         if proof_scope == "full":
             checks["ir_to_rattle_mir"] = invoke(
                 [self.bazel, "--batch", "--ignore_all_rc_files", "--output_user_root=" + str(project / "bazel-output"),
-                 "build", "--repo_contents_cache=", "--define=checked=off", "--jobs=2", "--local_resources=memory=12000", "//:checked"],
+                 "build", "--repo_contents_cache=", "--define=checked=off",
+                 *build_resource_arguments(self.build_resources), "//:checked"],
                 project, project / "rattle.log", timeout=self.timeout)
         else:
             checks["ir_to_rattle_mir"] = {"status": "unproved", "reason": "source-contract assessment only; MIR was not checked"}
@@ -242,7 +249,8 @@ class ProofTools:
             checks["ir_to_rattle_mir"]["retained_artifacts"] = receipts
         statuses = {c["status"] for c in checks.values()}
         outcome = "tool-error" if "tool-error" in statuses else "unproved" if "unproved" in statuses else "proved"
-        return {"outcome": outcome, "checks": checks, "generated_inputs": before, "backend": config}
+        return {"outcome": outcome, "checks": checks, "generated_inputs": before, "backend": config,
+                **({"build_resources": resources} if self.build_resources != DEFAULT_BUILD_RESOURCES else {})}
 
 
 def provenance(ir, profile, function, contract, contracts, tools, *, strategy=None):
