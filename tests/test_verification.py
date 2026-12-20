@@ -5,6 +5,7 @@ never acceptance evidence for #9; final acceptance requires the pinned image.
 """
 
 import copy
+import errno
 from dataclasses import replace
 import json
 import os
@@ -12,6 +13,8 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 import unittest
 
 from cpp_contracts.contracts import lint, scaffold
@@ -20,8 +23,10 @@ from cpp_contracts.inventory import inventory
 from cpp_contracts.ir import extract_ir
 from cpp_contracts.ir.execute import execute
 from cpp_contracts.verification.check import ProofTools, provenance, source_inputs
-from cpp_contracts.verification import assess_source_contracts, GeneratedProject, ScalarStrategy, VerificationError
-from cpp_contracts.verification.strategy import validate_manifest, verification_input_fingerprint
+from cpp_contracts.verification import (assess_source_contracts, BackendConfig, backend_identity,
+                                       GeneratedProject, rattle_build_file, ScalarStrategy, VerificationError, verify)
+from cpp_contracts.verification.backend import validate_verdict_action_graph
+from cpp_contracts.verification.strategy import select_backend, validate_manifest, verification_input_fingerprint
 from cpp_contracts.verification.generate import generate, generate_counterexample, Unsupported
 
 
@@ -131,6 +136,47 @@ class VerificationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             validate_manifest(manifest, semantics=self.ir["semantics"], input_fingerprint=expected, project=project)
 
+    def test_backend_selection_binds_exact_safe_build_and_rejects_flag_mutations(self):
+        for invalid in ({"preset": "baseline"}, {"preset": "dev", "whole_program": True},
+                        {"fallback": 1}, {"whole_program": "false"}, {"preset": "o3 --unproved"}):
+            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                BackendConfig(**invalid)
+        with self.assertRaises(ValueError):
+            backend_identity({"preset": "o3", "status": "checked"})
+        function = self.functions["identity"]
+        contract = self.joined[function["id"]]
+        for config in (BackendConfig(), BackendConfig("o3"), BackendConfig("o3", True), BackendConfig("o3", True, True)):
+            with self.subTest(config=config):
+                project = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "project"
+                manifest = ScalarStrategy.generate(self.ir, self.profile["id"], function["id"], contract,
+                                                   self.contracts, project, RATTLE, RATTLE.parent / "antt")
+                arguments = dict(semantics=self.ir["semantics"], project=project,
+                                 input_fingerprint=manifest.input_fingerprint)
+                selected = select_backend(manifest, backend=config, **arguments)
+                self.assertEqual(selected.backend, config)
+                self.assertEqual((project / "BUILD.bazel").read_text(), rattle_build_file(config))
+                self.assertNotEqual(backend_identity(config)["fingerprint"], backend_identity(replace(config, fallback=not config.fallback))["fingerprint"])
+                for injection in ('proved = False, ', 'axioms = ["Prim.Axiom.lem"], ',
+                                  'unproved = ["verified"], ', 'baseline = True, '):
+                    (project / "BUILD.bazel").write_text(rattle_build_file(config).replace('name = "checked", ', 'name = "checked", ' + injection))
+                    with self.assertRaises(ValueError):
+                        select_backend(selected, backend=config, **arguments)
+                    with self.assertRaises(VerificationError):
+                        ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=config).check(project, manifest=selected)
+                (project / "BUILD.bazel").write_text(rattle_build_file(config))
+                with self.assertRaises(VerificationError):
+                    ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=replace(config, fallback=not config.fallback)).check(project, manifest=selected)
+                module = project / "MODULE.bazel"
+                module.write_text(module.read_text().replace(str(RATTLE.resolve()), "/unrelated/compiler"))
+                with self.assertRaises(VerificationError):
+                    ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=config).check(project, manifest=selected)
+        # Missing or unrelated action captures cannot certify a backend association.
+        graph = Path(self.temporary.name) / "invalid-actions.json"
+        for data in ({}, {"actions": [{"mnemonic": "RattleVerdict", "arguments": ["rattle", "verdict"]}]}):
+            graph.write_text(json.dumps(data))
+            with self.assertRaises(ValueError):
+                validate_verdict_action_graph(graph, BackendConfig())
+
     def antt(self, project, *, counterexample=False):
         tools = ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL)
         if counterexample:
@@ -173,7 +219,7 @@ class VerificationTests(unittest.TestCase):
     def test_native_differential_traces_are_from_original_compiled_bodies(self):
         samples = {"identity": [[0], [4294967295]], "larger": [[0, 1], [9, 2], [5, 5]],
                    "increment": [[0], [4294967294]], "wrap": [[4294967295]], "product": [[7, 9]],
-                   "conditional": [[0, 7], [4, 9]], "narrow": [[4294967297]], "broken": [[0]]}
+                   "conditional": [[0, 7], [4, 9]], "narrow": [[0], [4294967295], [4294967296], [4294967297], [18446744073709551615]], "broken": [[0]]}
         for name, inputs in samples.items():
             for values in inputs:
                 with self.subTest(name=name, inputs=values):
@@ -258,6 +304,25 @@ class VerificationTests(unittest.TestCase):
                               input_fingerprint=identity["manifest"]["input_fingerprint"], project=project)
 
     @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file(), "requires real pinned AnTT tools")
+    def test_actual_o3_component_assessment_binds_configuration_without_claiming_codegen(self):
+        output = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "o3-assessment"
+        config = BackendConfig("o3", True, False)
+        tools = ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=config)
+        report = assess_source_contracts(*self.inputs, output, tools, **self.options)
+        self.assertEqual(report["status"], "unproved")
+        self.assertEqual(report["backend"], backend_identity(config))
+        identity = next(f for f in report["profiles"][0]["functions"] if f["qualified_name"] == "checked::identity")
+        self.assertEqual(identity["outcome"], "unproved")
+        self.assertEqual(identity["checks"]["source_contract_kernel"]["status"], "checked")
+        self.assertEqual(identity["binding"]["tools"]["backend"], backend_identity(config))
+        self.assertEqual(identity["manifest"]["backend"], {"preset": "o3", "whole_program": True, "fallback": False})
+        self.assertEqual((output / identity["binding"]["fingerprint"] / "BUILD.bazel").read_text(), rattle_build_file(config))
+        self.assertNotIn("backend_action_graph", identity["checks"])
+        self.assertNotIn("artifacts", identity["checks"]["ir_to_rattle_mir"])
+        self.assertNotEqual(tools.identity(json.loads(self.inputs[3].read_text()), proof_scope="source-contracts"),
+                            replace(tools, backend=BackendConfig()).identity(json.loads(self.inputs[3].read_text()), proof_scope="source-contracts"))
+
+    @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file(), "requires real pinned AnTT tools")
     def test_actual_antt_contracts_and_both_kernels(self):
         for name in ("identity", "larger", "increment", "wrap", "product", "conditional", "narrow"):
             with self.subTest(name=name):
@@ -295,13 +360,169 @@ class VerificationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             generate_counterexample(function, self.joined[function["id"]], project, [2 ** 32], RATTLE.parent / "antt")
 
+    def _fresh_race_inputs(self):
+        directory = Path(tempfile.mkdtemp(dir=self.temporary.name))
+        root = directory / "source"
+        (root / "src").mkdir(parents=True)
+        source = root / "src/identity.cc"
+        source.write_text("unsigned identity(unsigned x) noexcept { return x; }\n")
+        database = root / "compile_commands.json"
+        database.write_text(json.dumps([{"directory": str(root), "file": "src/identity.cc",
+                                         "arguments": ["clang++", "-c", "src/identity.cc"]}]))
+        subprocess.run(["git", "init", "-q", root], check=True)
+        subprocess.run(["git", "-C", root, "add", "."], check=True)
+        subprocess.run(["git", "-C", root, "-c", "commit.gpgsign=false", "-c", "user.name=Verification fixture",
+                        "-c", "user.email=verification@example.invalid", "commit", "-qm", "Record source freshness fixture"], check=True)
+        inputs = (root, database, *self.inputs[2:])
+        report = inventory(*inputs, **self.options)
+        scaffold(report)
+        entry = report["profiles"][0]["functions"][0]
+        annotation = root / (entry["owner"]["file"] + ".contracts.hpp")
+        declaration = stub(entry)[0]
+        annotation.write_text(annotation.read_text().replace("//@ status pending\n" + declaration,
+            "//@ status ready\n//@ requires true\n//@ ensures result == old(x)\n//@ throws false\n//@ modifies nothing\n" + declaration))
+        self.assertEqual(lint(report)["status"], "passed")
+        return inputs, source, directory / "verification"
+
+    def _check_actual_freshness_race(self, inputs, output, tools, mutation):
+        stop, triggered = threading.Event(), threading.Event()
+        failures = []
+        def watch_actual_checker():
+            deadline = time.monotonic() + tools.timeout
+            while not stop.wait(0.05):
+                try:
+                    started = any("Analyzing:" in path.read_text(errors="replace")
+                                  for path in output.glob("*/rattle.log"))
+                    if started:
+                        mutation()
+                        triggered.set()
+                        return
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("actual Rattle invocation did not reach analysis")
+                except Exception as error:
+                    failures.append(repr(error))
+                    return
+        watcher = threading.Thread(target=watch_actual_checker, daemon=True)
+        watcher.start()
+        try:
+            with self.assertRaises(VerificationError):
+                verify(*inputs, output, tools, **self.options)
+        finally:
+            stop.set()
+            watcher.join(timeout=10)
+        self.assertFalse(watcher.is_alive())
+        self.assertTrue(triggered.is_set(), failures)
+        self.assertFalse(failures)
+        self.assertFalse((output / "report.json").exists())
+        results = [json.loads(path.read_text()) for path in output.glob("*/result.json")]
+        # The actual proof checked the captured input; the final freshness
+        # check refused to issue a report for the changed input or tool.
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["outcome"], "proved", results)
+        self.assertEqual(results[0]["checks"]["ir_to_rattle_mir"]["status"], "checked")
+        (output / "freshness-test.json").write_text(json.dumps({"mutation_during_actual_rattle_analysis": True,
+            "final_verification_rejected": True, "global_report_exists": False,
+            "captured_input_result": results[0]["binding"]["fingerprint"]}, indent=2))
+
+    @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file() and (RATTLE / "build/rattle").is_file() and BAZEL.is_file(), "requires fully bootstrapped pinned Rattle")
+    def test_actual_during_proof_source_change_invalidates_fresh_report(self):
+        inputs, source, output = self._fresh_race_inputs()
+        def mutation():
+            source.write_text(source.read_text().replace("return x;", "return 0u;"))
+        self._check_actual_freshness_race(inputs, output,
+            ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, timeout=3600), mutation)
+        self.assertIn("return 0u;", source.read_text())
+
+    @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file() and (RATTLE / "build/rattle").is_file() and BAZEL.is_file(), "requires fully bootstrapped pinned Rattle")
+    def test_actual_during_proof_tool_change_invalidates_fresh_report(self):
+        from cpp_contracts.verification.check import file_hash
+        inputs, source, output = self._fresh_race_inputs()
+        copied_tool = output.parent / "antt-private-copy"
+        shutil.copy2(ANTT, copied_tool)
+        before = file_hash(copied_tool)
+        self.assertEqual(before, file_hash(ANTT))
+        def mutation():
+            replacement = copied_tool.with_suffix(".replacement")
+            replacement.write_bytes(copied_tool.read_bytes() + b"\0")
+            replacement.chmod(copied_tool.stat().st_mode & 0o777)
+            replacement.replace(copied_tool)
+        self._check_actual_freshness_race(inputs, output,
+            ProofTools(RATTLE, copied_tool, ANTT_CORE, BAZEL, timeout=3600), mutation)
+        self.assertNotEqual(before, file_hash(copied_tool))
+        self.assertEqual(before, file_hash(ANTT))
+        (output / "tool-mutation.json").write_text(json.dumps({"original_sha256": before,
+            "mutated_copy_sha256": file_hash(copied_tool), "shared_original_unchanged": True}, indent=2))
+
+    @unittest.skipUnless(RATTLE.is_dir(), "requires pinned Rattle source")
+    def test_missing_checker_reports_tool_error_without_proof(self):
+        project = self.project("identity")
+        absent = project / "absent-antt"
+        result = ProofTools(RATTLE, absent, ANTT_CORE, BAZEL).check(project, proof_scope="source-contracts")
+        self.assertEqual(result["outcome"], "tool-error")
+        self.assertEqual(result["checks"]["source_contract"]["status"], "tool-error")
+        self.assertIsNone(result["checks"]["source_contract"]["exit_code"])
+        self.assertEqual(result["checks"]["source_contract"]["errno"], errno.ENOENT)
+        self.assertNotIn("source_contract_kernel", result["checks"])
+        self.assertEqual(result["checks"]["ir_to_rattle_mir"]["status"], "unproved")
+        (project / "result.json").write_text(json.dumps(result, indent=2))
+
     @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file() and (RATTLE / "build/rattle").is_file() and BAZEL.is_file(), "requires fully bootstrapped pinned Rattle")
     def test_actual_rattle_correspondence_and_program_encoding_mutations(self):
         tools = ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, timeout=3600)
+        report_directory = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "full-verification"
+        report = verify(*self.inputs, report_directory, tools, **self.options)
+        results = {f["qualified_name"].split("::")[-1]: f for f in report["profiles"][0]["functions"]}
         for name in ("identity", "larger", "increment", "wrap", "product", "conditional", "narrow"):
             with self.subTest(correct_fixture=name):
-                checked = tools.check(self.project(name))
+                checked = results[name]
                 self.assertEqual(checked["outcome"], "proved", checked)
+                self.assertIn("bazel-bin/checked.verdict", checked["checks"]["ir_to_rattle_mir"]["artifacts"])
+                self.assertEqual(checked["checks"]["backend_action_graph"]["status"], "checked")
+                for relative, expected in checked["checks"]["ir_to_rattle_mir"]["retained_artifacts"].items():
+                    from cpp_contracts.verification.check import file_hash
+                    artifact = report_directory / checked["binding"]["fingerprint"] / relative
+                    self.assertFalse(artifact.is_symlink())
+                    self.assertEqual(file_hash(artifact), expected)
+        self.assertEqual(results["broken"]["outcome"], "unproved")
+        self.assertEqual(results["broken"]["checks"]["ir_to_rattle_mir"]["status"], "checked")
+        for name in ("caller", "incomplete", "missing", "loop"):
+            self.assertEqual(results[name]["outcome"], "unsupported", results[name])
+        self.assertEqual(report["status"], "incomplete")
+
+        # A failed contract alone did not establish a violation. Check the same
+        # original body again with a concrete, kernel-checked counterexample.
+        annotations = list(self.root.rglob("*.contracts.hpp"))
+        saved = {path: path.read_bytes() for path in annotations}
+        try:
+            for path in annotations:
+                text = path.read_text()
+                for function in self.inventory["profiles"][0]["functions"]:
+                    if function["id"] != self.functions["broken"]["id"]:
+                        declaration = stub(function)[0]
+                        # Only annotation readiness changes; no target is
+                        # removed from inventory or the global report.
+                        start = text.find(declaration)
+                        if start >= 0:
+                            marker = text.rfind("//@ status ready", 0, start)
+                            if marker >= 0:
+                                text = text[:marker] + text[marker:].replace("//@ status ready", "//@ status pending", 1)
+                path.write_text(text)
+            negative_directory = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "checked-counterexample"
+            negative = verify(*self.inputs, negative_directory, tools, **self.options,
+                              counterexamples={self.functions["broken"]["id"]: [0]})
+            broken = next(f for f in negative["profiles"][0]["functions"] if f["target_id"] == self.functions["broken"]["id"])
+            self.assertEqual(broken["outcome"], "violated", broken)
+            self.assertEqual(broken["counterevidence"]["status"], "checked")
+            self.assertEqual(negative["status"], "incomplete")
+        finally:
+            for path, content in saved.items():
+                path.write_bytes(content)
+        optimized = replace(tools, backend=BackendConfig("o3", True))
+        project = self.project("identity")
+        checked = optimized.check(project)
+        (project / "result.json").write_text(json.dumps(checked, indent=2))
+        self.assertEqual(checked["outcome"], "proved", checked)
+        self.assertEqual(checked["backend"], backend_identity(optimized.backend))
         for mutation in ("program", "encoding"):
             with self.subTest(mutation=mutation):
                 project = self.project("identity")
@@ -312,6 +533,7 @@ class VerificationTests(unittest.TestCase):
                     for path in (project / "specs/Lib.antt", project / "specification/src/Lib.antt"):
                         path.write_text(path.read_text().replace("(parameter 0)", "(literal 0)"))
                 checked = tools.check(project)
+                (project / "result.json").write_text(json.dumps(checked, indent=2))
                 self.assertEqual(checked["outcome"], "proved" if mutation is None else "unproved", checked)
                 self.assertEqual(checked["checks"]["ir_to_rattle_mir"]["status"], "checked" if mutation is None else "unproved")
 

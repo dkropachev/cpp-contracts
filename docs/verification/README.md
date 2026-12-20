@@ -107,7 +107,10 @@ environment acceptance.
 The [versioned strategy protocol](strategies.md) lets reviewed lifetime and
 other semantic extensions use this same fresh-source verifier and proof driver.
 It receives complete actual call closures, cannot return proof-status flags,
-and must preserve the universal IR-to-MIR relation. The explicit
+and must preserve the universal IR-to-MIR relation. Its constrained
+`BackendConfig` supports proved dev/O3 presets with explicit whole-program and
+fallback settings, bound to the manifest and actual artifact/action capture.
+The explicit
 `assess_source_contracts` development API runs genuine source/kernel component
 checks while always leaving MIR and source-linked outcomes unproved.
 
@@ -137,6 +140,17 @@ both-kernel statement output and checked Rattle artifacts. A successful report
 is published only after all final freshness checks. These are immutable run
 artifacts, not a mutable shared success cache. A failed run returns no previous
 success and does not read previous generated projects.
+
+Each completed generated target also retains `result.json`. Successful full
+checks copy the actual executable, crate theorem and verdict into regular files
+under `checked-artifacts/`, checking their hashes against the original outputs.
+These copies remain readable outside the container, where Bazel's absolute
+convenience symlinks may no longer resolve. A per-target result concerns its
+captured inputs. It cannot replace the final report's successful freshness
+checks: changing the original source or a checker during an actual proof run
+must prevent publication of the global report, even if the captured-input
+proof succeeded. Failure to start a checker produces a tool-error receipt,
+with no claim that any obligation was checked.
 
 Bindings include source revision and dirty state, source/dependency/IR
 fingerprints, the full typed contract including models and optional handwritten
@@ -179,3 +193,5 @@ concrete counterevidence, and real Rattle body/encoding mutations. Tests which
 lack the actual proof executables are marked skipped; a partial run is not
 acceptance evidence. Final acceptance requires running all proof checks against
 the fully bootstrapped pinned environment and reviewing the retained artifacts.
+
+Unsigned narrowing reduces the original source value modulo the destination width before the public checked Rattle cast. The correspondence obligation retains every original unsigned input; it does not add a cast-range precondition. Boundary differential checks include `2^32`, `2^32+1`, and `2^64-1`.

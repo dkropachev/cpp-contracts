@@ -6,7 +6,7 @@ Every successful strategy still requires the same actual source-contract and
 universal IR-to-Rattle MIR proof checks in the shared verifier.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 import inspect
 from pathlib import Path, PurePosixPath
@@ -16,11 +16,11 @@ from cpp_contracts.inventory.extract import digest
 from cpp_contracts.ir import SCHEMA_VERSION, SEMANTICS
 
 from .generate import generate, generate_counterexample
+from .backend import (BackendConfig, DEFAULT_BACKEND, LEGACY_BUILD_FILE, RATTLE_BUILD_FILE,
+                      backend_identity, rattle_build_file)
 
 
 PROTOCOL_VERSION = 1
-RATTLE_BUILD_FILE = ('load("@rattle//bazel:rules.bzl", "rattle_binary")\n'
-                     'rattle_binary(name = "checked", deps = ["@rattle//library/std"])\n')
 THEOREM_NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9-]*(?:\.[A-Za-z_][A-Za-z_0-9-]*)+")
 
 
@@ -31,6 +31,7 @@ class GeneratedProject:
     input_fingerprint: str
     files: tuple[str, ...]
     source_contracts: tuple[str, ...] = ("obligations.source_contract",)
+    backend: BackendConfig = DEFAULT_BACKEND
 
 
 def verification_input_fingerprint(ir, profile_id, function_id, contract, contracts):
@@ -65,9 +66,10 @@ def strategy_identity(strategy):
             "implementation_source": implementation_source, "implementation": identity}
 
 
-def validate_manifest(manifest, *, semantics, input_fingerprint, project, proof_scope="full"):
+def validate_manifest(manifest, *, semantics, input_fingerprint, project, proof_scope="full", _allow_legacy_build=False):
     if type(manifest) is not GeneratedProject:
         raise ValueError("generator must return a GeneratedProject, never a proof verdict")
+    backend_identity(manifest.backend)
     if (type(manifest.protocol_version) is not int or manifest.protocol_version != PROTOCOL_VERSION or manifest.semantics != semantics
             or manifest.input_fingerprint != input_fingerprint):
         raise ValueError("generated project does not match its selected semantics and actual inputs")
@@ -96,9 +98,22 @@ def validate_manifest(manifest, *, semantics, input_fingerprint, project, proof_
         raise ValueError("unknown generated proof scope")
     if not required <= set(manifest.files):
         raise ValueError("generated project lacks required inputs for its proof scope")
-    if (root / "BUILD.bazel").exists() and (root / "BUILD.bazel").read_text() != RATTLE_BUILD_FILE:
-        raise ValueError("verification requires the shared proved whole-program build rule")
+    if (root / "BUILD.bazel").exists():
+        build = (root / "BUILD.bazel").read_text()
+        if build != rattle_build_file(manifest.backend) and not (_allow_legacy_build and build == LEGACY_BUILD_FILE):
+            raise ValueError("verification requires the exact selected proved whole-program build rule")
     return manifest
+
+
+def select_backend(manifest, *, backend, **validation):
+    """Core-owned finalization; adapters never choose arbitrary build flags."""
+    backend_identity(backend)
+    validate_manifest(manifest, _allow_legacy_build=True, **validation)
+    path = Path(validation["project"]) / "BUILD.bazel"
+    if path.exists():
+        path.write_text(rattle_build_file(backend))
+    configured = replace(manifest, backend=backend)
+    return validate_manifest(configured, **validation)
 
 
 class ScalarStrategy:
