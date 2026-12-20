@@ -14,7 +14,7 @@ class Storage:
     fields: dict | None = None
 
 class Emit:
-    def __init__(self, ir, profile_id, function_id, contracts):
+    def __init__(self, ir, profile_id, function_id, contracts, *, loop_bounds=None, loop_invariants=()):
         profile=next(p for p in ir['profiles'] if p['id']==profile_id)
         self.functions={f['id']:f for f in profile['functions']}
         self.root=self.functions[function_id]
@@ -22,6 +22,8 @@ class Emit:
         self.address=8; self.serial=0; self.lines=[]; self.environment={}; self.scopes=[]
         self.records=[]; self.allocations=[]; self.origins=[]; self.inputs=[]
         self.stack=[];self.sites=[]
+        from .loops import admitted
+        self.loop_policies=admitted(self.root,loop_bounds or {},loop_invariants)
         for p in self.root['parameters']:
             self.scalar(p['type']);self.inputs.append({'kind':'source-parameter','parameter':p['id'],'name':p['name'],'type':p['type']})
         self.function(function_id,[f'(p{i} as u64)' if p['type']['kind']!='bool' else f'(if p{i} {{1u64}} else {{0u64}})' for i,p in enumerate(self.root['parameters'])],None)
@@ -230,6 +232,19 @@ class Emit:
             value=self.expression(n['value'])if n['value']is not None else'0u64';self.checked();self.finish(1,value)
         elif op=='if':
             value=self.expression(n['condition']);self.branch(f'{value} != 0u64',lambda:self.statement(n['then']),lambda:self.statement(n['else']))
+        elif op=='while':
+            if len(self.stack)!=1 or n['id']not in self.loop_policies:
+                raise Unsupported('Rattle callee loop needs another entry-state induction rule')
+            policy=self.loop_policies[n['id']];condition=[]
+            def header():
+                for invariant in policy['predicates']:
+                    self.require(f'{self.scalar_policy(invariant)} != 0u64',status=5)
+                condition.append(self.expression(n['condition']))
+            pre=self.capture(header);body=self.capture(lambda:self.statement(n['body']))
+            def expand(bound):
+                iteration='m0 = 7u64;' if bound==0 else body+'\nif m0 == 0u64 {\n'+expand(bound-1)+'\n}'
+                return pre+'\nif m0 == 0u64 {\nif '+condition[0]+' != 0u64 {\n'+iteration+'\n}\n}'
+            self.guarded(expand(policy['bound']))
         elif op=='try':
             self.statement(n['body']);clauses=[]
             for clause in reversed(n['handlers']):
@@ -270,6 +285,25 @@ class Emit:
             self.cleanup(self.capture(exit))
             if f['noexcept']:self.line('if m0 == 2u64 {m0=3u64;}')
         finally:self.environment,self.scopes=previous,scopes;self.stack.pop();self.sites.pop()
+
+    def scalar_policy(self,n,*,entry=False):
+        op=n['op']
+        if op=='literal'and isinstance(n['value'],(int,bool))and n['value']>=0:return str(int(n['value']))+'u64'
+        if op=='symbol':
+            for index,parameter in enumerate(self.root['parameters']):
+                if parameter['name']==n['name']:
+                    if entry:return f'(if p{index} {{1u64}} else {{0u64}})' if parameter['type']['kind']=='bool' else f'(p{index} as u64)'
+                    return self.read(self.environment[parameter['id']].address)
+        if op=='old':return self.scalar_policy(n['value'],entry=True)
+        if op=='to-math':return self.scalar_policy(n['value'],entry=entry)
+        if op=='unary!':return f'(if {self.scalar_policy(n["value"],entry=entry)} == 0u64 {{1u64}} else {{0u64}})'
+        if 'left'in n and'right'in n:
+            left=self.scalar_policy(n['left'],entry=entry);right=self.scalar_policy(n['right'],entry=entry)
+            if op in {'==','!=','<','>','<=','>='}:test=f'{left} {op} {right}'
+            elif op in {'&&','||'}:test=f'({left} != 0u64) {op} ({right} != 0u64)'
+            else:raise Unsupported('Rattle scalar invariant needs a checked predicate rule')
+            return f'(if {test} {{1u64}} else {{0u64}})'
+        raise Unsupported('Rattle loop invariant needs a checked scalar rule: '+op)
 
     def policy(self,n,r):
         op=n['op']
@@ -345,7 +379,7 @@ class Emit:
         return '#![targets("x86_64-linux")]\n\n#[total]\npub fn verified('+', '.join(args)+') -> u64\n ensures { result ≡ specs.source '+' '.join(spec)+' }\n{\n'+'\n'.join(f'let mut m{i} = 0u64;'for i in range(self.address))+'\n'+body+'\n'+result+'\n}\n\n#[total]\nfn main() {}\n'
 
 
-def generate(ir, profile_id, function_id, contract, contracts, directory, rattle_root, antt_root, *, outcome_cases=None):
+def generate(ir, profile_id, function_id, contract, contracts, directory, rattle_root, antt_root, *, outcome_cases=None, loop_bounds=None):
     """Independent executable traversal plus the exact existing V specification.
 
     An emitted contract is an obligation. Only the shared actual proof pipeline
@@ -356,10 +390,11 @@ def generate(ir, profile_id, function_id, contract, contracts, directory, rattle
     from .components import generate_component
     from cpp_contracts.verification.backend import RATTLE_BUILD_FILE, rattle_module_file
     paths, theorems = generate_component(ir, profile_id, function_id, contract, contracts,
-        directory, antt_root, outcome_cases=outcome_cases)
+        directory, antt_root, outcome_cases=outcome_cases,loop_bounds=loop_bounds)
     root = Path(directory)
     encoding = json.loads((root/'specification/inputs/encoding.json').read_text())
-    emitter = Emit(ir, profile_id, function_id, contracts)
+    emitter = Emit(ir, profile_id, function_id, contracts,loop_bounds=loop_bounds,
+                   loop_invariants=contract['predicates']['loop-invariant'])
     if (emitter.origins != encoding['origins'] or emitter.inputs != encoding['inputs']
             or getattr(emitter,'tags',{}) != encoding['exception_types']):
         raise Unsupported('independent executable/source allocation or input association differs')

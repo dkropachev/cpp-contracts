@@ -67,7 +67,9 @@ def prepare_source(root, *, fixtures=None, postconditions=None):
     for function in original['profiles'][0]['functions']:
         name=function['qualified_name'].split('::')[-1];declaration=stub(function)[0]
         throws='unsigned int : exception == value' if name=='escaping_payload' else 'false' if name in {'default_override','default_defaults','default_observe','default_observe_twice','default_catch','default_twice'} else 'true'
-        text=text.replace('//@ status pending\n'+declaration,'//@ status ready\n//@ requires true\n//@ ensures '+(postconditions or POST).get(name,'true')+'\n//@ throws '+throws+'\n//@ modifies nothing\n'+declaration)
+        invariant='//@ loop-invariant 0 : value <= 2\n' if name=='loop_cleanup' else ''
+        postcondition='result == 1 && value == 2' if name=='loop_cleanup' else (postconditions or POST).get(name,'true')
+        text=text.replace('//@ status pending\n'+declaration,'//@ status ready\n//@ requires true\n//@ ensures '+postcondition+'\n//@ throws '+throws+'\n//@ modifies nothing\n'+invariant+declaration)
     lines=text.splitlines()
     for i,line in enumerate(lines):
         if line.startswith('//@ type '):

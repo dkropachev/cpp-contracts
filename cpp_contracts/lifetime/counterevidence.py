@@ -56,6 +56,9 @@ def generate(ir, profile_id, function_id, contract, contracts, project, argument
                f' || (eqb {status} 1 && not ({post}))'
                f' || (eqb {status} 2 && not ({throws}))'
                f' || (not (eqb {status} 3) && ({live}))')
+    # An exhausted induction expansion is unproved, never a source violation.
+    if encoding.get('loops'):
+        failure=f'(not (eqb {status} 7) && ({failure}))'
     claim = ' && '.join(ranges + [f'({pre})', f'({failure})'])
     root = project / 'counterexample'
     root.mkdir()

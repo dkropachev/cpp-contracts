@@ -35,7 +35,8 @@ eval (nonzero value) inputs memory = bit (truth (eval value inputs memory))
 eval (convert modulus value) inputs memory = eval value inputs memory % modulus
 eval (select condition consequent alternative) inputs memory = cond (truth (eval condition inputs memory)) (eval consequent inputs memory) (eval alternative inputs memory)
 
--- 0 status: 0 running, 1 return, 2 exception, 3 terminate, 4 undefined, 5 invariant/ownership failure, 6 incomplete pointer boundary.
+-- 0 status: 0 running, 1 return, 2 exception, 3 terminate, 4 undefined,
+-- 5 invariant/ownership failure, 6 incomplete pointer boundary, 7 proof expansion cutoff (unproved).
 -- 1 return/exception value (selected by status); 2 reserved; 3 canonical exception type tag.
 -- Each object is a four-cell block: value, lifetime, initialization, storage.
 abbrev pub put : (ℕ → ℕ) → ℕ → ℕ → (ℕ → ℕ)

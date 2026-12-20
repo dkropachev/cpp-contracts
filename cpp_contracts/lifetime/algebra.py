@@ -109,12 +109,22 @@ class Reify:
         self.call_bindings = []
         self.exception_types = {}
         self.inputs = []
+        from .loops import admitted
+        self.loop_policies = admitted(self.root, self.context.get('loop_bounds', {}),
+                                      self.context.get('loop_invariants', []))
+        self.loops = []
         for parameter in self.root["parameters"]:
             self.scalar(parameter["type"])
             self.inputs.append({"kind": "source-parameter", "parameter": parameter["id"], "name": parameter["name"], "type": parameter["type"]})
         self.root_arguments = [expr("input", i) for i in range(len(self.inputs))]
         self.program = self.function(function_id, self.root_arguments, None)
         self.program = self.resolve_allocated(self.program)
+        if self.loops:
+            from .loops import prefix
+            for loop in self.loops:
+                for key in ('program', 'pre', 'condition', 'body'):
+                    loop[key] = self.resolve_allocated(loop[key])
+                loop['prefix'] = prefix(self.program, loop['program'])
 
     @staticmethod
     def scalar(type_):
@@ -376,6 +386,23 @@ class Reify:
         if op == "if":
             pre,condition=self.expression(node["condition"])
             return seq(pre,code("branch",condition,self.statement(node["then"]),self.statement(node["else"])))
+        if op == 'while':
+            from .loops import condition as invariant
+            if len(self.call_stack) != 1 or node['id'] not in self.loop_policies:
+                raise Unsupported('callee loop needs its own entry-state induction rule')
+            policy = self.loop_policies[node['id']]
+            current = {parameter['name']: cell(self.root_bindings[parameter['id']].address)
+                       for parameter in self.root['parameters']}
+            entry = {parameter['name']: self.root_arguments[index]
+                     for index, parameter in enumerate(self.root['parameters'])}
+            pre, test = self.expression(node['condition'])
+            pre = seq(*(code('assertion', invariant(item, current, entry))
+                        for item in policy['predicates']), pre)
+            body = self.statement(node['body'])
+            program = code('unroll', policy['bound'], pre, test, body)
+            self.loops.append({'node': node['id'], 'source': node['source'], 'bound': policy['bound'],
+                               'program': program, 'pre': pre, 'condition': test, 'body': body})
+            return program
         if op == "try":
             body=self.statement(node["body"])
             handler=code("finish",2,cell(1),cell(3))

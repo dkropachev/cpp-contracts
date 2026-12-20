@@ -96,8 +96,28 @@ supported for this closed scalar-input subset: effects are confined to source
 locals and fresh allocations; external-memory inputs, globals and external calls
 have no entry model. Nonempty footprints, multiple typed exception alternatives,
 borrowed-resource ghost predicates, named models and handwritten proof adapters
-need further rules and are rejected. Typed loop invariants retain their actual
-source anchors and produce an explicit induction requirement.
+need further rules and are rejected.
+
+Typed loop invariants join the original while location. The initial loop rule
+admits one lexical root while with stationary scalar storage, with an explicit
+`LifetimeStrategy(loop_bounds={canonical_loop_node_id: bound})`. Bounds range
+from zero through eight. Declarations, allocation, calls, nested loops, nonlocal
+loop control and conditional/callee loop entry need further rules and are rejected.
+The invariant is checked before the condition at entry and every backedge,
+including the final condition test. It uses the accepted contract grammar;
+`old()` remains a postcondition operator.
+
+The finite expansion is an obligation, rather than a source termination premise.
+Its cutoff has status 7 and leaves the result unproved; it cannot establish a
+source counterexample. `Loops.antt` checks generic equality between expansion and
+a fuel evaluator, then constructs an inductive, unbounded iteration trace when
+the result has no cutoff. Each source loop retains its actual body, condition,
+canonical node and entry prefix. Separate checked statements prove no cutoff
+at that entry and instantiate the trace theorem. Entry reachability is a local
+theorem premise when earlier allocation can fail; the source `requires` and
+complete normal/exceptional outcome obligations keep every original input and
+environmental choice. This establishes the admitted loop's execution without
+inferring scheduler progress or eventual completion from a safety check.
 
 Both kernels check the source contract, defined-behavior safety and ownership/
 cleanup statements. Every positive fixture also checks expected normal/caught/escaping/terminating
@@ -119,6 +139,9 @@ storage or control cell; the universal Rattle contract equates it with the exact
 same `source` evaluator used by all four source obligations. Environmental slots
 accept every `u64` value in this relation; the source claims exhaust their original
 boolean domain. There is no strengthened source precondition.
+The loop emitter traverses the original while and typed invariant independently;
+it expands the selected bound without reading the algebra program. Its final
+store relation retains every cell and all original machine inputs.
 
 Rattle specification modules retain the exact serialized program and generic
 algebra, with only the package qualification changed. The independently traversed

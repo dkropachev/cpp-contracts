@@ -1,0 +1,60 @@
+-- Finite expansion requires a checked absence of cutoff and unbounded adequacy.
+from Prim.Native.Nat use ℕ, zero, suc
+from std.Bool use Bool, true, false, not, false≢true
+from std.Path use ◌≡◌, refl, subst, sym
+from native.Bool use eqb
+from cpp_contracts_checked.Lifetime use Code, Expr, run, eval, truth, control, sequence, branch, write, skip, literal
+from std.Bool use cond
+
+pub data Tick (A : Type 0) : Type 0 where
+  done again : A → Tick A
+
+pub data Trace {A : Type 0} (step : A → Tick A) : Tick A → A → Type 0 where
+  stopped : {value : A} → Trace step (done value) value
+  continued : {state final : A} → Trace step (step state) final → Trace step (again state) final
+
+mod _ {A : Type 0} (step : A → Tick A) (cutoff : A → A) where
+  abbrev pub bounded : ℕ → Tick A → A
+  bounded fuel (done final) = final
+  bounded zero (again state) = cutoff state
+  bounded (suc fuel) (again state) = bounded fuel (step state)
+
+  pub adequate : (bad : A → Bool) → ((state : A) → bad (cutoff state) ≡ true) →
+    (fuel : ℕ) → (tick : Tick A) → not (bad (bounded fuel tick)) ≡ true →
+    Trace step tick (bounded fuel tick)
+  adequate bad cutoff_bad fuel (done final) safe = stopped
+  adequate bad cutoff_bad zero (again state) safe = absurd (false≢true (subst (λ value. not value ≡ true) (cutoff_bad state) safe))
+  adequate bad cutoff_bad (suc fuel) (again state) safe = continued (adequate bad cutoff_bad fuel (step state) safe)
+
+
+abbrev pub test_condition : Code → Expr → (ℕ → ℕ) → (ℕ → ℕ) → Tick (ℕ → ℕ)
+test_condition pre condition inputs memory =
+  let next = run pre inputs memory in
+  cond (eqb (next 0) 0)
+    (cond (truth (eval condition inputs next)) (again next) (done next)) (done next)
+
+abbrev pub loop_step : Code → Expr → Code → (ℕ → ℕ) → (ℕ → ℕ) → Tick (ℕ → ℕ)
+loop_step pre condition body inputs memory =
+  let next = run body inputs memory in
+  cond (eqb (next 0) 0) (test_condition pre condition inputs next) (done next)
+
+abbrev pub unroll : ℕ → Code → Expr → Code → Code
+unroll zero pre condition body = sequence pre (branch condition (write (literal 0) (literal 7)) skip)
+unroll (suc fuel) pre condition body = sequence pre (branch condition (sequence body (unroll fuel pre condition body)) skip)
+
+pub unroll_relation : (fuel : ℕ) → (pre : Code) → (condition : Expr) → (body : Code) →
+  (inputs memory : ℕ → ℕ) → run (unroll fuel pre condition body) inputs memory ≡
+  bounded (loop_step pre condition body inputs) (λ state. control state 7) fuel (test_condition pre condition inputs memory)
+unroll_relation zero pre condition body inputs memory = grind
+unroll_relation (suc fuel) pre condition body inputs memory = grind only (unroll_relation fuel pre condition body inputs)
+
+pub unroll_adequate : (fuel : ℕ) → (pre : Code) → (condition : Expr) → (body : Code) →
+  (inputs memory : ℕ → ℕ) → not (eqb (run (unroll fuel pre condition body) inputs memory 0) 7) ≡ true →
+  Trace (loop_step pre condition body inputs) (test_condition pre condition inputs memory)
+    (run (unroll fuel pre condition body) inputs memory)
+unroll_adequate fuel pre condition body inputs memory safe =
+  subst (Trace (loop_step pre condition body inputs) (test_condition pre condition inputs memory))
+    (sym (unroll_relation fuel pre condition body inputs memory))
+    (adequate (loop_step pre condition body inputs) (λ state. control state 7)
+      (λ state. eqb (state 0) 7) (λ state. refl) fuel (test_condition pre condition inputs memory)
+      (subst (λ state. not (eqb (state 0) 7) ≡ true) (unroll_relation fuel pre condition body inputs memory) safe))

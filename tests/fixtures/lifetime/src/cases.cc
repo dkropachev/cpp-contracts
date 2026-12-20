@@ -169,4 +169,13 @@ struct BitFieldRecord {
     ~BitFieldRecord() {}
 };
 unsigned bitfield_record() { BitFieldRecord owner; return owner.value; }
+unsigned loop_cleanup(unsigned value) {
+    unsigned count = 0;
+    {
+        Owner owner(value, &count);
+        value = 0u;
+        while (value < 2u) { value = value + 1u; }
+    }
+    return count;
+}
 }
