@@ -9,7 +9,7 @@ from cpp_contracts.inventory import SourceContext, canonical_identity, function_
 from cpp_contracts.inventory.clang import Clang, String, Type
 
 
-FUNCTIONS = {"FunctionDecl", "CXXMethod", "CXXConstructor", "CXXDestructor", "ConversionFunction", "FunctionTemplate"}
+FUNCTIONS = {"FunctionDecl", "CXXMethod", "CXXConstructor", "CXXDestructor", "CXXConversion", "FunctionTemplate"}
 RECORDS = {"StructDecl", "ClassDecl", "UnionDecl", "ClassTemplate", "ClassTemplatePartialSpecialization"}
 
 
@@ -47,8 +47,16 @@ def source_types(report, library=None):
     clang._bind("getArrayElementType", Type, Type)
     clang._bind("getArraySize", C.c_longlong, Type)
     clang._bind("Type_getSizeOf", C.c_longlong, Type)
-    records, functions = {}, {}
+    records, functions, scalar_types = {}, {}, {}
     source = SourceContext(root, report["scope"]["include_prefixes"], exclude_prefixes=report["scope"].get("exclude_prefixes", ()))
+
+    def remember_scalar(type_):
+        spelling = re.sub(r"^(?:(?:const|volatile)\s+)+", "", type_["cpp"])
+        unqualified = {**type_, "cpp": spelling}
+        if spelling in scalar_types and scalar_types[spelling] != unqualified:
+            raise SourceError("inconsistent original scalar type across translation units: " + spelling)
+        scalar_types[spelling] = unqualified
+        return type_
 
     def type_data(type_):
         type_ = clang.getCanonicalType(type_)
@@ -57,14 +65,14 @@ def source_types(report, library=None):
         if kind == "Void":
             return {"kind": "void"}
         if kind == "Bool":
-            return {"kind": "bool", "bits": 1, "signed": False, "cpp": cpp}
+            return remember_scalar({"kind": "bool", "bits": 1, "signed": False, "cpp": cpp})
         if kind in {"Char_S", "SChar", "Short", "Int", "Long", "LongLong", "Int128",
                     "Char_U", "UChar", "UShort", "UInt", "ULong", "ULongLong", "UInt128", "WChar", "Char16", "Char32"}:
             size = clang.Type_getSizeOf(type_)
             if size <= 0:
                 raise SourceError(f"unknown integer width: {cpp}")
-            return {"kind": "integer", "bits": size * 8,
-                    "signed": kind in {"Char_S", "SChar", "Short", "Int", "Long", "LongLong", "Int128", "WChar"}, "cpp": cpp}
+            return remember_scalar({"kind": "integer", "bits": size * 8,
+                                    "signed": kind in {"Char_S", "SChar", "Short", "Int", "Long", "LongLong", "Int128", "WChar"}, "cpp": cpp})
         if kind in {"LValueReference", "RValueReference"}:
             return type_data(clang.getPointeeType(type_))
         if kind == "Pointer":
@@ -95,6 +103,11 @@ def source_types(report, library=None):
         kind = clang.kind(cursor)
         if kind in RECORDS and not source.exclusion(clang.location(location)["file"]) and clang.isCursorDefinition(cursor):
             type_data(clang.getCursorType(cursor))
+        if kind == "CXXThrowExpr" and not source.exclusion(clang.location(location)["file"]):
+            # Native operand types include C++ conversions before throwing.
+            # Rethrow has no operand and supplies no new exception type.
+            for operand in clang.children(cursor):
+                type_data(clang.getCursorType(operand))
         if not only_records and kind in FUNCTIONS and not source.exclusion(clang.location(location)["file"]):
             identifier, _, _ = canonical_identity(clang, cursor, source)
             if identifier in entries:
@@ -140,7 +153,7 @@ def source_types(report, library=None):
     for profile in report["profiles"]:
         if profile["status"] != "inventoried":
             continue
-        functions, records = {}, {}
+        functions, records, scalar_types = {}, {}, {}
         entries = {entry["id"]: entry for entry in profile["functions"]}
         for command in profile["translation_units"]:
             if command["status"] != "parsed":
@@ -161,7 +174,7 @@ def source_types(report, library=None):
         missing = entries.keys() - functions.keys()
         if missing:
             raise SourceError("original AST binding missing: " + ", ".join(sorted(missing)))
-        results[profile["id"]] = {"functions": functions, "records": records, "source_root": str(root)}
+        results[profile["id"]] = {"functions": functions, "records": records, "scalar_types": scalar_types, "source_root": str(root)}
     return results
 
 

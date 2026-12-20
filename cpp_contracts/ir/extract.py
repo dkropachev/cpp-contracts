@@ -25,6 +25,9 @@ class Lowerer:
         self.variables = {}
         self.loop_depth = 0
         self.allocation_replacements = allocation_replacements
+        # Filled by the shared extractor before lower(), never inferred from a
+        # function entry merged across observing translation units.
+        self.source_context = None
 
     def fail(self, cursor, reason):
         raise Unsupported(reason, self.source.extent(self.clang, cursor))
@@ -464,7 +467,12 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                         entry = entries.get(identity)
                         if entry and clang.isCursorDefinition(cursor):
                             try:
-                                parameters, result_type, body = lowerer_class(clang, tu, source, entry, allocation_replacements).lower(cursor)
+                                lowerer = lowerer_class(clang, tu, source, entry, allocation_replacements)
+                                lowerer.source_context = {
+                                    "profile_id": profile["id"], "context": context,
+                                    "translation_unit": evidence["file"], "working_directory": directory,
+                                    "arguments": list(arguments), "dependencies": copy.deepcopy(evidence["dependencies"])}
+                                parameters, result_type, body = lowerer.lower(cursor)
                                 observation = {"parameters": parameters, "result_type": result_type, "body": body,
                                                "extraction_status": "extracted", "unsupported": []}
                             except Unsupported as error:

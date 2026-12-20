@@ -480,6 +480,75 @@ int lambdas(int x) {
             with self.assertRaisesRegex(IRError, "extension descriptor"):
                 extract(root, selected_profiles=["c++23-dev"], extension=object())
 
+    def test_extension_source_context_identifies_actual_tu_and_profile(self):
+        observations = []
+
+        class ContextLowerer(Lowerer):
+            def lower(self, cursor):
+                observations.append({"id": self.entry["id"], "name": self.entry["qualified_name"],
+                                     "merged_contexts": list(self.entry["translation_units"]),
+                                     "active": copy.deepcopy(self.source_context)})
+                if self.entry["qualified_name"] == "shared":
+                    # Adapter-owned retained data cannot corrupt later parses or
+                    # another function's evidence in the same translation unit.
+                    self.source_context["arguments"].clear()
+                    self.source_context["dependencies"].clear()
+                return super().lower(cursor)
+
+        class Extension:
+            Lowerer = ContextLowerer
+            semantics = "cpp-contracts.test-active-context.v1"
+            schema_version = SCHEMA_VERSION
+
+            @staticmethod
+            def implementation_identity():
+                return {"fingerprint": "test-active-context-lowerer"}
+
+            @staticmethod
+            def validate(report):
+                return validate(report, semantics=Extension.semantics)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepare(root)
+            (root / "src/cases.cc").unlink()
+            (root / "src/shared.hh").write_text("inline int shared(int value) { return value + 1; }\n")
+            commands = []
+            for name, define in (("first", 1), ("second", 2)):
+                (root / ("src/" + name + ".cc")).write_text('#include "shared.hh"\nint ' + name + '() { return shared(OBSERVER); }\n')
+                commands.append({"directory": str(root), "file": "src/" + name + ".cc",
+                                 "arguments": ["clang++", "-DOBSERVER=" + str(define), "-c", "src/" + name + ".cc"]})
+            (root / "compile_commands.json").write_text(json.dumps(commands))
+            expected = inventory(root, root / "compile_commands.json", ENVIRONMENT / "profiles.json",
+                                 ENVIRONMENT / "toolchain.lock.json", include_prefixes=["src"])
+            report = extract(root, extension=Extension)
+            self.assertTrue(all(profile["status"] == "extracted" for profile in report["profiles"]), report)
+            expected_by_context = {(profile["id"], tu["context"]): tu for profile in expected["profiles"]
+                                   for tu in profile["translation_units"] if tu["status"] == "parsed"}
+            self.assertEqual(len(observations), 24)
+            shared = [item for item in observations if item["name"] == "shared"]
+            self.assertEqual(len(shared), 12)
+            self.assertEqual(len({item["id"] for item in shared}), 1)
+            self.assertEqual({(item["active"]["profile_id"], item["active"]["context"]) for item in observations}, set(expected_by_context))
+            for item in observations:
+                active = item["active"]
+                evidence = expected_by_context[(active["profile_id"], active["context"])]
+                self.assertEqual(active["translation_unit"], evidence["file"])
+                self.assertEqual(active["arguments"], evidence["arguments"])
+                self.assertEqual(active["dependencies"], evidence["dependencies"])
+                self.assertIn("-working-directory=" + active["working_directory"], active["arguments"])
+                define = "-DOBSERVER=1" if active["translation_unit"] == "src/first.cc" else "-DOBSERVER=2"
+                self.assertIn(define, active["arguments"])
+                self.assertEqual(len(item["merged_contexts"]), 2 if item["name"] == "shared" else 1)
+                self.assertIn(active["context"], item["merged_contexts"])
+                self.assertEqual(json.loads(json.dumps(active)), active)
+                profile = next(profile for profile in report["profiles"] if profile["id"] == active["profile_id"])
+                function = next(function for function in profile["functions"] if function["id"] == item["id"])
+                self.assertEqual(function["extraction_status"], "extracted")
+                self.assertEqual(set(function["observing_contexts"]), set(item["merged_contexts"]))
+                expected_profile = next(candidate for candidate in expected["profiles"] if candidate["id"] == profile["id"])
+                self.assertEqual(profile["input_fingerprint"], expected_profile["input_fingerprint"])
+
     def test_replacement_allocators_are_not_internal_axioms(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
