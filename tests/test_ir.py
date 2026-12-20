@@ -1,0 +1,346 @@
+"""Real Clang integration and differential checks against the original C++ bodies."""
+
+import copy
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from cpp_contracts.inventory import inventory
+from cpp_contracts.ir import extract_ir, IRError, validate
+from cpp_contracts.ir.clang import IRClang
+from cpp_contracts.ir.execute import execute
+from cpp_contracts.ir.schema import walk_nodes
+
+
+FIXTURES = Path(__file__).parent / "fixtures" / "ir"
+ENVIRONMENT = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", Path(__file__).parents[1] / "environment"))
+
+
+def run(*arguments, **options):
+    return subprocess.run(arguments, text=True, capture_output=True, check=True, **options)
+
+
+def prepare(root):
+    shutil.copytree(FIXTURES, root, dirs_exist_ok=True)
+    (root / ".gitignore").write_text("_build/\n")
+    (root / "compile_commands.json").write_text(json.dumps([
+        {"directory": str(root), "file": "src/cases.cc", "arguments": ["clang++", "-c", "src/cases.cc"]}]))
+
+
+def extract(root, **options):
+    return extract_ir(root, root / "compile_commands.json", ENVIRONMENT / "profiles.json",
+                      ENVIRONMENT / "toolchain.lock.json", include_prefixes=["src"], **options)
+
+
+class IRTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temporary = tempfile.TemporaryDirectory()
+        cls.root = Path(cls.temporary.name)
+        prepare(cls.root)
+        run("git", "init", "-q", str(cls.root))
+        run("git", "-C", str(cls.root), "add", ".")
+        run("git", "-C", str(cls.root), "-c", "user.name=IR fixture", "-c", "user.email=ir@example.invalid",
+            "commit", "-qm", "Record actual C++ fixtures")
+        cls.revision = run("git", "-C", str(cls.root), "rev-parse", "HEAD").stdout.strip()
+        cls.report = extract(cls.root)
+        cls.native = {}
+        cls.build = cls.root / "_build"
+        cls.build.mkdir()
+        definitions = json.loads((ENVIRONMENT / "profiles.json").read_text())
+        for profile in cls.report["profiles"]:
+            dialect, mode = profile["id"].rsplit("-", 1)
+            output = cls.build / profile["id"]
+            run(os.environ.get("CLANGXX", "clang++"), "-std=" + dialect, "--target=" + definitions["target"],
+                "-march=" + definitions["cpu"], *definitions["modes"][mode], str(cls.root / "src/cases.cc"),
+                str(cls.root / "driver.cc"), "-o", str(output))
+            cls.native[profile["id"]] = output
+        cls.sanitized = cls.build / "sanitized"
+        run(os.environ.get("CLANGXX", "clang++"), "-std=c++23", "-O1", "-g", "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all", "-fno-omit-frame-pointer", str(cls.root / "src/cases.cc"),
+            str(cls.root / "driver.cc"), "-o", str(cls.sanitized))
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.temporary.cleanup()
+
+    def functions(self, profile=None):
+        selected = profile or self.report["profiles"][0]
+        return {function["qualified_name"].removeprefix("specimen::"): function for function in selected["functions"]}
+
+    def trace(self, name, arguments=(), *, profile=None, **options):
+        selected = profile or self.report["profiles"][0]
+        return execute(self.report, selected["id"], self.functions(selected)[name]["id"], list(arguments), **options)
+
+    def test_source_revision_profiles_and_inventory_identities(self):
+        self.assertEqual(self.report["source_revision"], self.revision)
+        self.assertFalse(self.report["source_dirty"])
+        self.assertEqual(len(self.report["profiles"]), 6)
+        original = inventory(self.root, self.root / "compile_commands.json", ENVIRONMENT / "profiles.json",
+                             ENVIRONMENT / "toolchain.lock.json", include_prefixes=["src"])
+        for profile, source in zip(self.report["profiles"], original["profiles"]):
+            self.assertEqual(profile["status"], "extracted", profile)
+            self.assertEqual({function["id"] for function in profile["functions"]}, {function["id"] for function in source["functions"]})
+            for function in profile["functions"]:
+                self.assertNotEqual(function["proof_status"], "proved")
+                self.assertFalse(any(dep["used_as_axiom"] for dep in function["dependencies"]))
+                for node in walk_nodes(function["body"]):
+                    self.assertEqual(node["source"]["begin"]["file"], "src/cases.cc")
+                    self.assertGreater(node["source"]["begin"]["line"], 0)
+
+    def test_compiled_differential_normal_and_exceptional_outcomes_all_profiles(self):
+        samples = {
+            "branch_loop": [[-3], [0], [1], [5], [10]], "wrap": [[0], [4294967295]],
+            "wide": [[0], [18446744073709551615]], "narrow": [[127], [128], [255], [256]],
+            "quotient": [[-7, 3], [7, -3], [-7, -3]], "remainder": [[-7, 3], [7, -3]],
+            "shift": [[1, 3], [-1, 1], [1, 31]], "arithmetic_right": [[-7, 1], [7, 1]],
+            "logical": [[0, 0], [1, 2]], "conditional": [[0, 7], [1, 7]],
+            "internal_call": [[9]], "recursive": [[7]], "throw_negative": [[-4], [4]],
+            "catch_negative": [[-5], [5]], "catch_all": [[-5], [5]],
+            "heap_roundtrip": [[0], [9], [-2]], "heap_zero": [[]], "heap_throw_initializer": [[3], [-3]],
+            "macro_add": [[4]],
+        }
+        for profile in self.report["profiles"]:
+            for name, arguments_list in samples.items():
+                for arguments in arguments_list:
+                    with self.subTest(profile=profile["id"], function=name, arguments=arguments):
+                        trace = self.trace(name, arguments, profile=profile)
+                        outcome = trace["outcome"]
+                        self.assertIn(outcome["kind"], {"normal", "exception"}, trace)
+                        expected = outcome["kind"] + ":" + ("int:" if outcome["kind"] == "exception" else "") + str(outcome["value"])
+                        padded = arguments + [0] * (2 - len(arguments))
+                        native = run(str(self.native[profile["id"]]), name, *map(str, padded)).stdout
+                        self.assertEqual(native, expected)
+                        self.assertEqual(trace["proof_status"], "unproved")
+
+    def test_explicit_machine_domains_and_overflow_guards(self):
+        functions = self.functions()
+        signed = next(node for node in walk_nodes(functions["plus_one"]["body"]) if node["op"] == "binary")
+        unsigned = next(node for node in walk_nodes(functions["wrap"]["body"]) if node["op"] == "binary")
+        self.assertEqual(signed["domain"]["arithmetic"], "machine")
+        self.assertEqual(signed["domain"]["overflow"], "undefined")
+        self.assertIn("signed-result-representable", signed["requires"])
+        self.assertEqual(unsigned["domain"]["overflow"], "modulo-2^bits")
+        self.assertEqual(unsigned["type"]["bits"], 32)
+        self.assertTrue(any(obligation["kind"] == "defined-behavior" and obligation["status"] == "unproved"
+                            for obligation in functions["plus_one"]["obligations"]))
+
+    def test_undefined_fixtures_rejected_by_ir_and_native_sanitizers(self):
+        cases = [("plus_one", [2147483647], "signed integer overflow"),
+                 ("quotient", [1, 0], "division by zero"),
+                 ("quotient", [-2147483648, -1], "cannot be represented"),
+                 ("shift", [1, 32], "shift exponent"),
+                 ("heap_use_after_delete", [3], "heap-use-after-free"),
+                 ("double_delete", [3], "double-free")]
+        for name, arguments, diagnostic in cases:
+            with self.subTest(function=name):
+                trace = self.trace(name, arguments)
+                self.assertEqual(trace["outcome"]["kind"], "undefined", trace)
+                self.assertEqual(trace["outcome"]["source"]["begin"]["file"], "src/cases.cc")
+                padded = arguments + [0] * (2 - len(arguments))
+                result = subprocess.run([str(self.sanitized), name, *map(str, padded)], capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(diagnostic, result.stderr)
+
+    def test_lifetime_cleanup_exception_initialization_and_allocation_failure(self):
+        trace = self.trace("catch_negative", [-4])
+        self.assertEqual(trace["outcome"], {"kind": "normal", "value": -4})
+        self.assertFalse(any(obj["alive"] for obj in trace["heap"].values()))
+        events = [event["event"] for event in trace["trace"]]
+        throw = events.index("throw")
+        catch = events.index("catch")
+        self.assertIn("end-lifetime", events[throw:catch])
+        for name in ("scope_escape", "heap_indeterminate"):
+            self.assertEqual(self.trace(name)["outcome"]["kind"], "undefined")
+        thrown = self.trace("heap_throw_initializer", [-3])
+        allocations = {key: value for key, value in thrown["heap"].items() if value["storage"] == "scalar-new"}
+        self.assertEqual(len(allocations), 1)
+        self.assertFalse(next(iter(allocations.values()))["alive"])
+        allocation_id = next(iter(allocations))
+        self.assertFalse(any(event["event"] == "begin-lifetime" and event.get("object") == allocation_id for event in thrown["trace"]))
+        self.assertTrue(any(event["event"] == "deallocate" and event.get("object") == allocation_id for event in thrown["trace"]))
+        failure = self.trace("heap_roundtrip", [3], allocation_failure_at=1)
+        self.assertEqual(failure["outcome"]["kind"], "exception")
+        self.assertEqual(failure["outcome"]["exception_type"]["cpp"], "std::bad_alloc")
+        self.assertFalse(any(obj["storage"] == "scalar-new" for obj in failure["heap"].values()))
+        self.assertIn("standard-scalar-allocation-v1", self.report["external_assumptions"])
+
+    def test_noexcept_and_progress_are_distinct_outcomes(self):
+        self.assertEqual(self.trace("noexcept_escape", [-1])["outcome"]["kind"], "terminate")
+        native = subprocess.run([str(self.native["c++23-dev"]), "noexcept_escape", "-1", "0"], capture_output=True, text=True)
+        self.assertNotEqual(native.returncode, 0)
+        self.assertIn("terminate", native.stderr)
+        bounded = self.trace("recursive", [10000], step_limit=80)
+        self.assertEqual(bounded["outcome"]["kind"], "unproved")
+        self.assertIn("bound", bounded["outcome"]["reason"])
+        self.assertEqual(self.trace("empty_return")["outcome"]["kind"], "undefined")
+
+    def test_cxx26_erroneous_behavior_is_not_mislabeled_undefined(self):
+        self.assertEqual(self.trace("automatic_uninitialized")["outcome"]["kind"], "undefined")
+        profile = next(profile for profile in self.report["profiles"] if profile["id"] == "c++26-dev")
+        self.assertEqual(self.trace("automatic_uninitialized", profile=profile)["outcome"]["kind"], "erroneous")
+
+    def test_transitive_missing_unsupported_and_unproved_dependencies(self):
+        functions = self.functions()
+        for name in ("missing", "missing_caller", "missing_outer"):
+            self.assertEqual(functions[name]["closure_status"], "incomplete")
+        for name in ("unsupported_switch", "unsupported_caller", "unsupported_outer"):
+            self.assertEqual(functions[name]["closure_status"], "unsupported")
+        self.assertEqual(functions["internal_call"]["proof_status"], "unproved")
+        self.assertEqual(functions["recursive"]["proof_status"], "unproved")
+        self.assertTrue(functions["internal_call"]["dependencies"])
+        self.assertEqual(self.trace("missing_outer", [1])["outcome"]["kind"], "incomplete")
+        self.assertEqual(self.trace("unsupported_outer", [1])["outcome"]["kind"], "incomplete")
+        for name in ("nontrivial_lifetime", "arrays", "floating", "unspecified_effects", "computed_noexcept", "uninitialized_friendly", "thread_storage", "cast_aliasing"):
+            self.assertEqual(functions[name]["extraction_status"], "unsupported", functions[name])
+            self.assertIsNone(functions[name]["body"])
+            self.assertTrue(functions[name]["unsupported"][0]["reason"])
+
+    def test_external_dependency_requires_an_explicit_assumption(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepare(root)
+            (root / "vendor").mkdir()
+            (root / "vendor/external.hh").write_text("int external_value(int);\n")
+            (root / "src/cases.cc").write_text('#include "../vendor/external.hh"\nint caller(int x) { return external_value(x); }\n')
+            report = extract(root, selected_profiles=["c++23-dev"])
+            caller = report["profiles"][0]["functions"][0]
+            self.assertEqual(caller["extraction_status"], "extracted")
+            self.assertEqual(caller["closure_status"], "incomplete")
+            self.assertEqual(caller["dependencies"][0]["status"], "assumption-required")
+            self.assertFalse(caller["dependencies"][0]["used_as_axiom"])
+
+    def test_source_edit_invalidates_same_revision_and_identity(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepare(root)
+            before = extract(root, selected_profiles=["c++23-dev"])
+            path = root / "src/cases.cc"
+            path.write_text(path.read_text().replace("int plus_one(int x) { return x + 1; }", "int plus_one(int x) { return x + 2; }"))
+            after = extract(root, selected_profiles=["c++23-dev"])
+            old = next(function for function in before["profiles"][0]["functions"] if function["qualified_name"] == "specimen::plus_one")
+            new = next(function for function in after["profiles"][0]["functions"] if function["id"] == old["id"])
+            self.assertNotEqual(old["source_fingerprint"], new["source_fingerprint"])
+            self.assertNotEqual(old["ir_fingerprint"], new["ir_fingerprint"])
+            self.assertNotEqual(old["dependency_fingerprint"], new["dependency_fingerprint"])
+
+    def test_source_race_fails_without_publishing_partial_bodies(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepare(root)
+            original = IRClang.parse
+
+            def changed(clang, path, arguments):
+                source = root / "src/cases.cc"
+                source.write_text(source.read_text() + "\nint changed_during_extraction() { return 1; }\n")
+                return original(clang, path, arguments)
+
+            with patch.object(IRClang, "parse", changed):
+                report = extract(root, selected_profiles=["c++23-dev"])
+            profile = report["profiles"][0]
+            self.assertEqual(profile["status"], "tool-error")
+            self.assertEqual(profile["functions"], [])
+            self.assertIn("changed", profile["reason"])
+
+    def test_separately_compiled_callee_invalidates_caller_ir_key(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepare(root)
+            (root / "src/cases.cc").write_text("int callee(int); int caller(int x) { return callee(x); }\n")
+            callee = root / "src/other.cc"
+            callee.write_text("int callee(int x) { return x + 1; }\n")
+            database = root / "compile_commands.json"
+            commands = json.loads(database.read_text())
+            commands.append({"directory": str(root), "file": "src/other.cc", "arguments": ["clang++", "-c", "src/other.cc"]})
+            database.write_text(json.dumps(commands))
+            before = extract(root, selected_profiles=["c++23-dev"])
+            old = next(function for function in before["profiles"][0]["functions"] if function["qualified_name"] == "caller")
+            self.assertEqual(old["closure_status"], "extracted")
+            callee.write_text("int callee(int x) { return x + 2; }\n")
+            after = extract(root, selected_profiles=["c++23-dev"])
+            new = next(function for function in after["profiles"][0]["functions"] if function["id"] == old["id"])
+            self.assertEqual(old["source_fingerprint"], new["source_fingerprint"])
+            self.assertEqual(old["dependency_fingerprint"], new["dependency_fingerprint"])
+            self.assertNotEqual(old["ir_fingerprint"], new["ir_fingerprint"])
+
+    def test_replacement_allocators_are_not_internal_axioms(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepare(root)
+            path = root / "src/cases.cc"
+            path.write_text(path.read_text() + "\nvoid* operator new(unsigned long size) { throw 1; }\n")
+            report = extract(root, selected_profiles=["c++23-dev"])
+            function = next(function for function in report["profiles"][0]["functions"] if function["qualified_name"] == "specimen::heap_roundtrip")
+            self.assertEqual(function["extraction_status"], "unsupported")
+            self.assertIn("replacement", function["unsupported"][0]["reason"])
+
+    def test_unexamined_invalid_parse_and_nonstandard_arithmetic_profiles(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepare(root)
+            report = extract(root, selected_profiles=["c++23-dev"])
+            self.assertEqual(sum(profile["status"] == "unexamined" for profile in report["profiles"]), 5)
+            database = root / "compile_commands.json"
+            commands = json.loads(database.read_text())
+            commands[0]["arguments"].append("-fwrapv")
+            database.write_text(json.dumps(commands))
+            report = extract(root, selected_profiles=["c++23-dev"])
+            self.assertEqual(report["profiles"][0]["status"], "unsupported")
+            self.assertEqual(report["profiles"][0]["functions"], [])
+            commands[0]["arguments"].pop()
+            database.write_text(json.dumps(commands))
+            (root / "src/cases.cc").write_text("int malformed( {\n")
+            report = extract(root, selected_profiles=["c++23-dev"])
+            self.assertEqual(report["profiles"][0]["status"], "unsupported")
+            self.assertEqual(report["profiles"][0]["functions"], [])
+
+    def test_schema_and_entry_domain_errors_are_explicit(self):
+        malformed = copy.deepcopy(self.report)
+        malformed["semantics"] = "unknown"
+        with self.assertRaises(IRError):
+            validate(malformed)
+        malformed = copy.deepcopy(self.report)
+        function = next(function for function in malformed["profiles"][0]["functions"] if function["body"])
+        function["body"]["arbitrary"] = True
+        with self.assertRaises(IRError):
+            validate(malformed)
+        with self.assertRaises(IRError):
+            self.trace("plus_one", [2147483648])
+        with self.assertRaises(IRError):
+            self.trace("wrap", [-1])
+        with self.assertRaises(IRError):
+            self.trace("plus_one", [], step_limit=0)
+
+    def test_cli_writes_inspectable_ir_and_never_reuses_stale_success(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepare(root)
+            source = root / "src/cases.cc"
+            source.write_text("int plus(int x) { return x + 1; }\n")
+            output = root / "_build/ir.json"
+            command = [sys.executable, "-m", "cpp_contracts.ir", "--source-root", str(root),
+                       "--compilation-database", str(root / "compile_commands.json"),
+                       "--profiles", str(ENVIRONMENT / "profiles.json"),
+                       "--toolchain-lock", str(ENVIRONMENT / "toolchain.lock.json"),
+                       "--profile", "c++23-dev", "--output", str(output)]
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(json.loads(output.read_text())["profiles"][0]["functions"][0]["proof_status"], "unproved")
+            source.write_text("int malformed( {\n")
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertEqual(json.loads(output.read_text())["profiles"][0]["functions"], [])
+            command[command.index("--toolchain-lock") + 1] = str(root / "missing-lock.json")
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2)
+            self.assertFalse(output.exists())
+
+
+if __name__ == "__main__":
+    unittest.main()
