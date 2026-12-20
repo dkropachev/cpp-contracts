@@ -2,7 +2,7 @@
 
 On 2026-12-20, the locked image build and a fresh full smoke invocation
 completed successfully at infrastructure revision
-`9ede0593882233bc0008863d072fe3f957f31747`. The subsequent documentation
+`0bbff2f405a0a0c8403ef820c663d743f5ce0d5b`. The subsequent documentation
 record does not change the environment recipe or smoke inputs.
 
 ```sh
@@ -20,13 +20,14 @@ substitute proof checker was supplied.
 | Identity | Observed value |
 |---|---|
 | Lock SHA256 | `3dc01e39609ed624352dac6c73b427b646636acd61dcd4ef2fc2196e701ea2e9` |
-| Image tag | `cpp-contracts-toolchain:a5bd92a0591c0ec8` |
-| Image ID | `sha256:fa2897c36897036314b1b3386012dd358085048a27583008ce01793eac1950e2` |
+| Image tag | `cpp-contracts-toolchain:2a0efe4a04f4d5a1` |
+| Image ID | `sha256:7702c5d1fda92a5c02e6f19d70c5f1f631a4b0a5e52f6f3b3fbdd5c6d4d0b04d` |
 | Clang | `22.1.8`, target `x86_64-unknown-linux-gnu` |
 | Python | `3.14.8` |
 | Rattle/AnTT source revision | `3237c1496bb7566637d2bacf51c67d8c984d4e56` |
 | Rattle binary SHA256 | `f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0` |
-| Environment cache key | `1a73b61dbd9a8d953be036eec2d2c96f81b751a4d005085e6689f2de6dfb4c09` |
+| Environment cache key | `befe2e6831f348f4aaab08c032964edb574e55d76977989d0b377efa96b06619` |
+| Container execution UID/GID | `1003:1003`, matching the invoking host user |
 
 The bootstrap completed stages one through five. Its last two optimized
 outputs matched byte for byte. The bootstrap explicitly states that no
@@ -51,10 +52,12 @@ Direct C++ input to Rattle remains unsupported. This run does not establish
 complete C++26 conformance or correctness of the trusted toolchain.
 
 The generated report is `build/environment/environment-report.json`; its
-command logs are in `build/environment/run-cnjp89r3/` for this invocation.
+command logs are in `build/environment/run-uzroa_y_/` for this invocation.
 These local artifacts are ignored by Git. The build log and generated
 report are evidence of this run, not a promise of byte-identical future
 Docker images. See [README.md](README.md) for the trusted components and
-recreation commands. Nine evidence-runner regression tests also passed,
-including Docker timeouts, stale-result invalidation and partial-profile
-failure publication.
+recreation commands. Eleven evidence-runner regression tests also passed,
+including Docker timeouts, stale-result invalidation, partial-profile
+failure publication, late container receipts after cancellation, and prompt
+Docker cleanup errors. An additional actual forced-stop check confirmed
+that command logs stayed readable and owned by the host user.
