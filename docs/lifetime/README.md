@@ -393,3 +393,33 @@ natural environmental values and cell indices. All allocated cells fit below
 machine cells below 2^64 and returns zero above that domain. This describes the
 closed, initially zero store used here; it supplies no arbitrary initial-heap
 or external-record entry guarantee.
+
+### Opt-in compiler-instantiated lifecycle bodies
+
+The lifetime extension consumes the shared `native_lifecycle_owners` selection.
+A record's exact canonical record ID and concrete USR must match one sealed
+`NativeLifecycleDefinition`. Its destructor is the distinct `native-lifecycle:`
+endpoint, with the genuine primary Clang source key retained as provenance.
+The selected native body is never replaced with a template-pattern CAPI body.
+
+The initial typed-body rule admits compound scopes, empty statements, boolean
+field reads and logical negation, boolean `if`, and a no-argument void member
+operator call with an exact canonical declaration join. Other native constructs
+remain unsupported and propagate through callers. The additive
+`native-lifecycle-body` NodeRule rederives the entire admitted ordinary IR body
+from the sealed typed native tree, exact receiver and joined fields; altered
+conditions, calls or bindings fail validation. Exact native source offsets are
+retained; unavailable line/column positions are explicitly zero. Reverse record
+member destruction uses the existing `destructor-body`/`destroy` rules, including
+exception unwinding and termination. The reference executor, generic Code
+reifier and independent Rattle emitter all index native supporting definitions.
+No internal constructor, callback or destructor is assumed as an axiom.
+
+These source components use the unchanged generic `Lifetime.run` algebra and
+all-Nat environmental domains. They do not by themselves establish MIR
+correspondence or close the complete issue. In particular, the original Seastar
+`deferred_action` destructor can be lowered through the native endpoint, while
+its actual `std::move` constructor helpers still need ordinary reference-result
+semantics and explicit supporting-definition closure before its callers can be
+proved. Functional record construction and `decltype` category casts retain
+source-bound native occurrence joins; no type-name special case supplies them.
