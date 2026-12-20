@@ -13,6 +13,7 @@ import json
 
 from cpp_contracts.inventory import canonical_identity, driver_identity, function_cursors
 from cpp_contracts.inventory import native_replay as _replay
+from cpp_contracts.inventory.native_roles import NativeRoleError, backend_identity
 from cpp_contracts.inventory.extract import digest
 
 from .schema import IRError
@@ -30,7 +31,8 @@ def _context(clang, tu, source, context):
             or not all(isinstance(argument, str) for argument in context["arguments"])
             or not isinstance(context.get("translation_unit"), str) or not isinstance(context.get("profile_id"), str)
             or not isinstance(context.get("dependencies"), list) or not isinstance(context.get("toolchain"), dict)
-            or not isinstance(context.get("profile_input_fingerprint"), str)):
+            or not isinstance(context.get("profile_input_fingerprint"), str)
+            or not isinstance(context.get("native_roles"), dict)):
         raise IRError("native AST capture needs verified active source context and toolchain receipts")
     arguments = context["arguments"]
     _arguments(arguments)
@@ -45,14 +47,22 @@ def _context(clang, tu, source, context):
     toolchain = context["toolchain"]
     driver = toolchain.get("driver_executable")
     library = toolchain.get("libclang_library")
+    try:
+        role_backend = backend_identity()
+    except NativeRoleError as error:
+        raise IRError(str(error)) from error
     if (not isinstance(driver, dict) or set(driver) != {"path", "sha256"}
             or not isinstance(library, dict) or set(library) != {"path", "sha256"}
             or any(not isinstance(value, str) or not value for value in [*driver.values(), *library.values()])
             or driver_identity(driver["path"]) != driver or clang.library_identity() != library
+            or role_backend != toolchain.get("native_role_backend")
             or clang.string(clang.getClangVersion()) != toolchain.get("libclang")):
         raise IRError("native AST capture compiler/library identity differs from verified inventory")
     if "22.1.8" not in toolchain["libclang"].split():
         raise IRError("native AST source-location format requires the pinned Clang 22.1.8")
+    actual_roles = getattr(tu, "native_role_receipt", {"status": "not-needed; no role-sensitive declarations"})
+    if actual_roles != context["native_roles"]:
+        raise IRError("native AST original TU role receipt differs from verified inventory")
     return filename, arguments, toolchain
 
 
@@ -216,6 +226,8 @@ def capture_native_ast(clang, tu, source, source_context, *, timeout=60, max_buf
     buffers = _snapshot(clang, tu, source, context["dependencies"], max_buffer_bytes)
     preprocessing = _preprocessing(clang, tu, source)
     declarations = _declarations(clang, tu, source)
+    availability = getattr(tu, "native_role_availability", {})
+    frozen_buffers = {**buffers, **{str(source.absolute(path)): data for path, data in availability.items()}}
     driver = toolchain["driver_executable"]
     directory = context["working_directory"]
     version, _ = _run([driver["path"], "--version"], directory=directory, timeout=timeout, limit=16384)
@@ -224,7 +236,7 @@ def capture_native_ast(clang, tu, source, source_context, *, timeout=60, max_buf
             or "-resource-dir=" + toolchain["resource_directory"] not in arguments):
         raise IRError("native AST capture driver/resource configuration changed")
     with _frozen_overlay(clang, tu, source, filename, arguments, context["dependencies"],
-                         buffers, preprocessing, max_buffer_bytes) as (root, overlay, mappings):
+                         buffers, preprocessing, max_buffer_bytes, availability=availability) as (root, overlay, mappings):
         dependency_output = root / "dependencies.d"
         added = ["-ivfsoverlay", str(overlay), "-fsyntax-only", "-Xclang", "-ast-dump=json",
                  "-MD", "-MF", str(dependency_output), "-MT", "cpp-contracts-native-ast"]
@@ -233,7 +245,7 @@ def capture_native_ast(clang, tu, source, source_context, *, timeout=60, max_buf
         if not dependency_output.is_file() or dependency_output.stat().st_size > max_buffer_bytes:
             raise IRError("native AST driver dependency evidence is missing or exceeds its bound")
         dependencies = {str(source.absolute(path)) for path in _dependency_paths(dependency_output.read_text())}
-        if dependencies != set(buffers):
+        if dependencies != set(frozen_buffers):
             raise IRError("native AST driver dependency closure differs from the original parsed buffers")
         try:
             ast = json.loads(raw)
@@ -251,12 +263,15 @@ def capture_native_ast(clang, tu, source, source_context, *, timeout=60, max_buf
     # Recheck original buffers and compiler files after every replay operation.
     _context(clang, tu, source, context)
     _snapshot(clang, tu, source, context["dependencies"], max_buffer_bytes)
+    if any(source.absolute(path).read_bytes() != data for path, data in availability.items()):
+        raise IRError("native AST driver-only dependency changed during capture")
     result = {"kind": "native-ast-capture", "schema_version": 1, "proof_status": "unproved",
               "source_context": context, "preprocessing": preprocessing, "declarations": declarations,
               "ast": ast, "source_locations": locations, "declaration_joins": joins,
+              "driver_only_dependencies": getattr(tu, "native_role_receipt", {}).get("driver_only_dependencies", []),
               "driver_diagnostic": diagnostic, "raw_sha256": _hash(raw),
               "capture_flags": added, "vfs": {"fallthrough": False, "use_external_names": False,
-                  "files": [{"virtual_path": virtual, "parsed_path": source.path(physical), "sha256": _hash(buffers[physical])}
+                  "files": [{"virtual_path": virtual, "parsed_path": source.path(physical), "sha256": _hash(frozen_buffers[physical])}
                             for virtual, physical in sorted(mappings.items())]},
               "implementation": implementation, "input_fingerprint": input_fingerprint,
               "trusted_components": ["pinned compiler/runtime environment", "libclang parsed buffers and preprocessing record",
