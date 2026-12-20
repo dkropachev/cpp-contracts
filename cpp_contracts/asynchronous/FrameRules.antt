@@ -3,7 +3,7 @@ from Prim.Native.Nat use ℕ
 from native.Bool use eqb
 from std.Bool use true, false
 from std.Path use ◌≡◌, refl, fun_ext
-from cpp_contracts_checked.Lifetime use Code, skip, run, frame_scope_cleanup, frame_resume, frame_await_suspend_bool, frame_await_suspend_void
+from cpp_contracts_checked.Lifetime use Code, skip, run, frame_scope_cleanup, frame_resume, frame_await_suspend_bool, frame_await_suspend_void, frame_done, frame_destroy
 from cpp_contracts_checked.ScalarLifetime use put
 
 pub retained_suspended : (body : Code) (inputs memory : ℕ → ℕ) → eqb (memory 9) 2 ≡ true → run (frame_scope_cleanup 9 body) inputs memory ≡ memory
@@ -21,11 +21,11 @@ final_resume_refused body inputs memory allocated final = rw (allocated) (rw (fi
 pub resume_changes_lifecycle : (inputs memory : ℕ → ℕ) → memory 0 ≡ 0 → memory 8 ≡ 1 → memory 9 ≡ 2 → eqb (memory 10) 7 ≡ false → run (frame_resume 8 9 10 7 skip) inputs memory ≡ put memory 9 3
 resume_changes_lifecycle inputs memory running allocated suspended nonfinal = fun_ext (λ index. grind only (running, allocated, suspended, nonfinal))
 
-pub suspend_false_resumes : (invocation : Code) (inputs memory after : ℕ → ℕ) → run invocation inputs memory ≡ after → after 0 ≡ 0 → after 12 ≡ 0 → run (frame_await_suspend_bool 9 12 invocation) inputs memory ≡ put after 9 3
-suspend_false_resumes invocation inputs memory after call running returned = rw (call) (fun_ext (λ index. grind only (running, returned)))
+pub suspend_false_resumes : (invocation : Code) (inputs memory after : ℕ → ℕ) → run invocation inputs memory ≡ after → after 0 ≡ 0 → after 12 ≡ 0 → after 9 ≡ 2 → run (frame_await_suspend_bool 9 12 invocation) inputs memory ≡ put after 9 3
+suspend_false_resumes invocation inputs memory after call running returned suspended = rw (call) (fun_ext (λ index. grind only (running, returned, suspended)))
 
-pub suspend_throw_resumes_and_rethrows : (invocation : Code) (inputs memory after : ℕ → ℕ) → run invocation inputs memory ≡ after → after 0 ≡ 2 → run (frame_await_suspend_void 9 invocation) inputs memory ≡ put after 9 3
-suspend_throw_resumes_and_rethrows invocation inputs memory after call threw = rw (call) (fun_ext (λ index. grind only (threw)))
+pub suspend_throw_resumes_and_rethrows : (invocation : Code) (inputs memory after : ℕ → ℕ) → run invocation inputs memory ≡ after → after 0 ≡ 2 → after 9 ≡ 2 → run (frame_await_suspend_void 9 invocation) inputs memory ≡ put after 9 3
+suspend_throw_resumes_and_rethrows invocation inputs memory after call threw suspended = rw (call) (fun_ext (λ index. grind only (threw, suspended)))
 
 pub active_scope_destroys : (body : Code) (inputs memory : ℕ → ℕ) → memory 9 ≡ 3 → run (frame_scope_cleanup 9 body) inputs memory ≡ run body inputs memory
 active_scope_destroys body inputs memory active = rw (active) refl
@@ -35,3 +35,18 @@ suspend_true_retains invocation inputs memory after call running returned = rw (
 
 pub suspend_void_retains : (invocation : Code) (inputs memory after : ℕ → ℕ) → run invocation inputs memory ≡ after → after 0 ≡ 0 → run (frame_await_suspend_void 9 invocation) inputs memory ≡ after
 suspend_void_retains invocation inputs memory after call running = rw (call) (rw (running) refl)
+
+pub done_at_final_suspend : (inputs memory : ℕ → ℕ) → memory 0 ≡ 0 → memory 8 ≡ 1 → memory 9 ≡ 4 → run (frame_done 8 9 12) inputs memory ≡ put memory 12 1
+done_at_final_suspend inputs memory running allocated final = fun_ext (λ index. grind only (running, allocated, final))
+
+pub done_at_body_suspend : (inputs memory : ℕ → ℕ) → memory 0 ≡ 0 → memory 8 ≡ 1 → memory 9 ≡ 2 → run (frame_done 8 9 12) inputs memory ≡ put memory 12 0
+done_at_body_suspend inputs memory running allocated suspended = fun_ext (λ index. grind only (running, allocated, suspended))
+
+pub done_while_running_refused : (inputs memory : ℕ → ℕ) → memory 8 ≡ 1 → memory 9 ≡ 3 → (run (frame_done 8 9 12) inputs memory) 0 ≡ 4
+done_while_running_refused inputs memory allocated active = rw (allocated) (rw (active) refl)
+
+pub false_cannot_resume_destroyed : (invocation : Code) (inputs memory after : ℕ → ℕ) → run invocation inputs memory ≡ after → after 0 ≡ 0 → after 12 ≡ 0 → after 9 ≡ 6 → (run (frame_await_suspend_bool 9 12 invocation) inputs memory) 0 ≡ 4
+false_cannot_resume_destroyed invocation inputs memory after call normal returned dead = rw (call) (grind only (normal, returned, dead))
+
+pub destroyed_destroy_refused : (body release : Code) (inputs memory : ℕ → ℕ) → memory 8 ≡ 0 → (run (frame_destroy 8 9 body release) inputs memory) 0 ≡ 4
+destroyed_destroy_refused body release inputs memory dead = rw (dead) refl

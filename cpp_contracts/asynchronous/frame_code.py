@@ -10,7 +10,7 @@ from dataclasses import dataclass
 from cpp_contracts.lifetime.algebra import Unsupported, code
 
 FRAME_OPERATIONS = ('frame_step', 'frame_suspend', 'frame_resume', 'frame_scope_cleanup',
-                    'frame_destroy', 'frame_await_suspend_bool', 'frame_await_suspend_void')
+                    'frame_destroy', 'frame_await_suspend_bool', 'frame_await_suspend_void', 'frame_done')
 
 
 @dataclass(frozen=True)
@@ -56,3 +56,8 @@ class FrameSlots:
         if type(result_cell) is not int or result_cell < 8 or result_cell in {self.storage,self.lifecycle,self.pc}:
             raise Unsupported('await_suspend result needs a distinct reserved Boolean cell')
         return code('frame_await_suspend_bool',self.lifecycle,result_cell,invocation)
+
+    def done(self, result_cell):
+        if type(result_cell) is not int or result_cell < 8 or result_cell in {self.storage,self.lifecycle,self.pc}:
+            raise Unsupported('done result needs a distinct reserved Boolean cell')
+        return code('frame_done',self.storage,self.lifecycle,result_cell)

@@ -47,12 +47,23 @@ abbrev pub frame_await_suspend_bool : ℕ → ℕ → Code → Code
 frame_await_suspend_bool state result invocation =
   sequence
     (recover invocation
-      (sequence (write (literal state) (literal 3))
-        (finish 2 (cell (literal 1)) (cell (literal 3)))))
-    (branch (negate (cell (literal result))) (write (literal state) (literal 3)) skip)
+      (sequence (require (equal (cell (literal state)) (literal 2)))
+        (sequence (write (literal state) (literal 3))
+          (finish 2 (cell (literal 1)) (cell (literal 3))))))
+    (branch (negate (cell (literal result)))
+      (sequence (require (equal (cell (literal state)) (literal 2))) (write (literal state) (literal 3))) skip)
 
 abbrev pub frame_await_suspend_void : ℕ → Code → Code
 frame_await_suspend_void state invocation =
   recover invocation
-    (sequence (write (literal state) (literal 3))
-      (finish 2 (cell (literal 1)) (cell (literal 3))))
+    (sequence (require (equal (cell (literal state)) (literal 2)))
+      (sequence (write (literal state) (literal 3))
+        (finish 2 (cell (literal 1)) (cell (literal 3)))))
+
+-- done() is defined only for a live suspended frame, including final suspend.
+abbrev pub frame_done : ℕ → ℕ → ℕ → Code
+frame_done storage state result =
+  sequence (require (both (equal (cell (literal storage)) (literal 1))
+    (either (equal (cell (literal state)) (literal 2))
+            (equal (cell (literal state)) (literal 4)))))
+    (write (literal result) (equal (cell (literal state)) (literal 4)))

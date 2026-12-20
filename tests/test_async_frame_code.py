@@ -13,7 +13,8 @@ from cpp_contracts.lifetime.algebra import Unsupported, code
 PACKAGE=Path(__file__).resolve().parents[1]/'cpp_contracts'
 ROOTS=('retained_suspended','retained_final','destroyed_resume_refused','final_resume_refused',
        'resume_changes_lifecycle','suspend_false_resumes','suspend_throw_resumes_and_rethrows',
-       'active_scope_destroys','suspend_true_retains','suspend_void_retains')
+       'active_scope_destroys','suspend_true_retains','suspend_void_retains','done_at_final_suspend',
+       'done_at_body_suspend','done_while_running_refused','false_cannot_resume_destroyed','destroyed_destroy_refused')
 
 
 class FrameSlotTests(unittest.TestCase):

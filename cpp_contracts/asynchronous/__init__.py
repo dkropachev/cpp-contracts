@@ -54,9 +54,9 @@ def extension(captures=None):
     return Extension
 
 
-def current_implementation():
+def current_implementation(*, selected_definitions=()):
     from cpp_contracts.ir import current_implementation as core_implementation
-    return core_implementation(extension=extension())
+    return core_implementation(extension=extension(), selected_definitions=selected_definitions)
 
 
 def extract_async(*arguments, **options):
@@ -79,7 +79,7 @@ def validate(analysis):
     if digest({key: value for key, value in analysis.items() if key != "fingerprint"}) != analysis["fingerprint"]:
         raise IRError("async source development artifact changed")
     lifetime_validate(analysis["ir"])
-    if analysis["ir"]["implementation"] != current_implementation():
+    if analysis["ir"]["implementation"] != current_implementation(selected_definitions=tuple(analysis["ir"].get("selected_definitions", []))):
         raise IRError("async/lifetime/core implementation changed; re-extract")
     if not isinstance(analysis["coroutine_evidence"], list):
         raise IRError("invalid coroutine source evidence")
@@ -110,6 +110,7 @@ def validate(analysis):
             if context["status"] == "captured":
                 if (set(context) != {"status", "profile_id", "context", "translation_unit", "working_directory", "arguments", "dependencies",
                                             "native_roles", "toolchain", "profile_input_fingerprint", "source_revision", "source_dirty"}
+                                    | ({"selected_definitions"} if analysis["ir"].get("selected_definitions") else set())
                         or any(not isinstance(context[key], str) or not context[key] for key in ("profile_id", "context", "translation_unit", "working_directory"))
                         or not isinstance(context["arguments"], list) or any(not isinstance(arg, str) for arg in context["arguments"])
                         or not isinstance(context["dependencies"], list) or not isinstance(context["native_roles"], dict)):
@@ -121,6 +122,7 @@ def validate(analysis):
                         or context["source_revision"] != analysis["ir"]["source_revision"]
                         or type(context["source_dirty"]) is not bool
                         or context["source_dirty"] != analysis["ir"]["source_dirty"]
+                        or context.get("selected_definitions", []) != analysis["ir"].get("selected_definitions", [])
                         or context["context"] != context["translation_unit"] + "#" + digest(context["arguments"])[:16]
                         or [arg for arg in context["arguments"] if arg.startswith("-working-directory=")]
                             != ["-working-directory=" + context["working_directory"]]):
@@ -177,6 +179,8 @@ def execute(analysis, profile_id, function_id, arguments, **options):
     from cpp_contracts.lifetime.execute import execute_with_machine
     from cpp_contracts.lifetime.schema import validate as lifetime_validate
     validate(analysis)
+    if analysis["ir"].get("selected_definitions"):
+        raise IRError("selected supporting record execution requires the shared lifetime consumer API")
     result = execute_with_machine(analysis["ir"], profile_id, function_id, arguments,
                                   validator=lifetime_validate, implementation=current_implementation, **options)
     result["progress"] = {"status": "unproved", "checked": False, "scheduling_assumptions": []}

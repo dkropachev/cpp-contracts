@@ -8,11 +8,12 @@ one retained JSON observation. Pointer identities never cross observations.
 import base64
 import copy
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 
-from cpp_contracts.inventory import canonical_identity, function_cursors
+from cpp_contracts.inventory import canonical_identity, function_cursors, selected_definition_cursors
 from cpp_contracts.inventory.extract import digest
 from cpp_contracts.ir import IRError
 
@@ -28,6 +29,23 @@ _KINDS = {"FunctionDecl": "FunctionDecl", "CXXMethodDecl": "CXXMethod",
 
 class EndpointError(IRError):
     """Missing, ambiguous or stale native selected-declaration evidence."""
+
+
+def queries_for(native, source_root):
+    """Observe source roots and exact selected-file envelopes, not guessed callees."""
+    names = {Path(record["definition_buffer"]["path"]).name for record in native.get("supporting_definitions", [])}
+    if not names:
+        return QUERIES
+    # Clang may retain a relative include-search spelling instead of its VFS
+    # canonical path. This filename envelope only limits observation. Exact
+    # original source/type/canonical joins and complete JSON coverage admit it.
+    def literal(name):
+        if any(character in name for character in "\\[]\n\r"):
+            raise EndpointError("selected filename needs an explicit native regex transport")
+        return ''.join('[' + c + ']' if c in '.+*?^$(){}|' else c for c in name)
+    envelope = ','.join(['isExpansionInMainFile()', *("isExpansionInFileMatching(" + json.dumps("(^|/)" + literal(name) + "$") + ")" for name in sorted(names))])
+    matcher = 'match cxxConstructExpr(hasAncestor(functionDecl(anyOf(' + envelope + ')).bind("owner")),hasDeclaration(cxxConstructorDecl().bind("callee"))).bind("expression")'
+    return (*QUERIES[:3], matcher, QUERIES[4], matcher)
 
 
 def implementation_identity():
@@ -185,7 +203,7 @@ def _join_decl(header, anchor, declarations):
     return next(iter(matching), None)
 
 
-def join_output(raw, native, declarations, buffers):
+def join_output(raw, native, declarations, buffers, *, complete=False):
     """Join two observations using source/canonical anchors, never pointer IDs."""
     diag, dumps = _sections(raw)
     locations = {}
@@ -204,13 +222,23 @@ def join_output(raw, native, declarations, buffers):
     for node in _nodes(native["ast"]):
         if node.get("kind") in _KINDS and node.get("id") in joined and "inner" in node:
             functions.setdefault(joined[node["id"]], []).append(node)
-    rows, query_ids, json_ids = [], {}, {}
+    rows, ignored, query_ids, json_ids = [], [], {}, {}
     for diagnostic, dump in zip(diag, dumps):
-        anchors, headers = _diagnostics(diagnostic), _headers(dump)
-        anchors = {label: buffers.point(point) for label, point in anchors.items()}
-        owner = _join_decl(headers["owner"], anchors["owner"], declarations)
+        headers = _headers(dump)
+        owner_notes = [match for line in diagnostic if (match := re.fullmatch(
+            r'(/[^\n]+):([1-9][0-9]*):([1-9][0-9]*): note: "owner" binds here', line))]
+        if len(owner_notes) != 1:
+            raise EndpointError("native endpoint owner diagnostic is missing or ambiguous")
+        note = owner_notes[0]
+        owner_anchor = buffers.point((note[1], int(note[2]), int(note[3])))
+        owner = _join_decl(headers["owner"], owner_anchor, declarations)
         if owner is None:
-            raise EndpointError("native endpoint owner has no original canonical declaration")
+            if not complete:
+                raise EndpointError("native endpoint owner has no original canonical declaration")
+            ignored.append({"owner": owner_anchor, "kind": headers["owner"]["kind"],
+                            "types": headers["owner"]["types"], "status": "outside-explicit-declaration-index"})
+            continue
+        anchors = {label: buffers.point(point) for label, point in _diagnostics(diagnostic).items()}
         span = _range(headers["expression"]["header"], buffers)
         if span["begin"] != anchors["expression"]:
             raise EndpointError("native endpoint diagnostic and expression range differ")
@@ -241,13 +269,24 @@ def join_output(raw, native, declarations, buffers):
         if query_id not in query_ids:
             rows.append(row)
         query_ids[query_id], json_ids[json_id] = row, query_id
-    return {"raw_matches": len(diag), "endpoints": rows}
+    if complete:
+        required = {node["id"] for owners in functions.values() for owner in owners for node in _nodes(owner)
+                    if node.get("kind") in {"CXXConstructExpr", "CXXTemporaryObjectExpr"}}
+        if required != set(json_ids):
+            raise EndpointError("native endpoint selected-body constructor coverage differs: " + str(len(required - set(json_ids))) + " missing")
+    result = {"raw_matches": len(diag), "endpoints": rows}
+    if complete:
+        result["ignored_owner_matches"] = ignored
+    return result
 
 
 def _declarations(clang, tu, source, native):
     originals = native["declarations"]
     result = []
-    for cursor, _ in function_cursors(clang, tu, source):
+    supporting = selected_definition_cursors(clang, tu, source, tuple(native["source_context"].get("selected_definitions", [])))
+    if [record for _, record in supporting] != native.get("supporting_definitions", []):
+        raise EndpointError("native endpoint supporting definition selection changed")
+    for cursor, _ in [*function_cursors(clang, tu, source), *((cursor, False) for cursor, _ in supporting)]:
         identifier = canonical_identity(clang, cursor, source)[0]
         type_ = clang.getCursorType(cursor)
         observed = {"id": identifier, "kind": clang.kind(cursor),
@@ -274,7 +313,7 @@ def _binding(result, native, source_root):
             or receipt["backend_fingerprint"] != digest(context["toolchain"]["native_role_backend"])
             or receipt["toolchain"] != {"driver": context["toolchain"]["driver_executable"],
                                          "libclang": context["toolchain"]["libclang_library"]}
-            or receipt["transport"]["id"] != TRANSPORT_ID or receipt["transport"]["queries"] != list(QUERIES)
+            or receipt["transport"]["id"] != TRANSPORT_ID or receipt["transport"]["queries"] != list(queries_for(native, source_root))
             or receipt["transport"]["caller"]["module"] != __name__
             or receipt["transport"]["caller"]["implementation"] != {"path": str(Path(__file__).resolve()), "sha256": implementation_identity()["sha256"]}
             or receipt["raw_output_sha256"] != hashlib.sha256(result["raw_output"]).hexdigest()
@@ -291,7 +330,7 @@ def capture_endpoints(clang, tu, source, native, *, timeout=60, max_bytes=128 * 
         raise EndpointError("native endpoint JSON is not a current installed native capture")
     if digest({k: v for k, v in native.items() if k != "fingerprint"}) != native.get("fingerprint"):
         raise EndpointError("native endpoint JSON capture fingerprint differs")
-    result = capture_query(clang, tu, source, queries=QUERIES, transport_id=TRANSPORT_ID,
+    result = capture_query(clang, tu, source, queries=queries_for(native, source.root), transport_id=TRANSPORT_ID,
                            timeout=timeout, max_bytes=max_bytes, expected=expected)
     _binding(result, native, source.root)
     original = _declarations(clang, tu, source, native)
@@ -311,8 +350,12 @@ def capture_endpoints(clang, tu, source, native, *, timeout=60, max_bytes=128 * 
         previous = aliases.setdefault(row["virtual_path"], row["parsed_path"])
         if previous != row["parsed_path"]:
             raise EndpointError("native endpoint has ambiguous frozen-file aliases")
-    joined = join_output(result["raw_output"], native, original,
-                         _Buffers(str(source.root), str(source.working_directory), frozen, aliases))
+    try:
+        joined = join_output(result["raw_output"], native, original,
+                             _Buffers(str(source.root), str(source.working_directory), frozen, aliases), complete=True)
+    except EndpointError as error:
+        error.transaction = result
+        raise
     value = {"kind": "async-native-endpoints", "schema_version": 1, "proof_status": "unproved",
              "native_capture": native["fingerprint"], "implementation": implementation_identity(),
              "source_context": copy.deepcopy(native["source_context"]),

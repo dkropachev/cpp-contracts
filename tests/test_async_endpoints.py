@@ -107,6 +107,7 @@ from cpp_contracts.lifetime.lower import LifetimeLowerer
 from cpp_contracts.inventory.extract import digest
 from cpp_contracts.asynchronous.native_endpoints import capture_endpoints, _binding
 from cpp_contracts.asynchronous.frame_source import lower_frame_prefix
+from cpp_contracts.asynchronous.intrinsics import CompilerBuiltins
 from test_asynchronous import ENVIRONMENT, FIXTURES, run
 try:
     from cpp_contracts.inventory import capture_query as _installed_capture_query
@@ -126,16 +127,17 @@ class ActualEndpointTests(unittest.TestCase):
             cls.temporary = tempfile.TemporaryDirectory(); cls.addClassCleanup(cls.temporary.cleanup)
             cls.artifacts = Path(cls.temporary.name)
 
-    def capture(self, name):
+    def capture(self, name, *, selected_definitions=()):
         root = self.artifacts / name; root.mkdir()
-        source = FIXTURES / ('src/coroutines.cc' if name == 'coroutines' else 'endpoints/' + name + '.cc')
+        source = FIXTURES / ('src/coroutines.cc' if name.startswith('coroutines') else 'endpoints/' + name + '.cc')
         (root/'unit.cc').write_bytes(source.read_bytes())
         (root/'compile_commands.json').write_text(json.dumps([{'directory':str(root),'file':'unit.cc',
             'arguments':['clang++','-c','unit.cc']}]))
         run('git','init','-q',str(root)); run('git','-C',str(root),'add','.')
         run('git','-C',str(root),'-c','commit.gpgsign=false','-c','user.name=Endpoint fixture',
             '-c','user.email=endpoint@example.invalid','commit','-qm','Record actual native endpoint source')
-        captures, failures, prefixes = [], [], []
+        captures, failures, prefixes, builtins, alignments, compilers, builtin_negatives = [], [], [], [], [], [], []
+        testcase=self
         class Capturing(LifetimeLowerer):
             def lower(self, cursor):
                 if not captures:
@@ -143,8 +145,38 @@ class ActualEndpointTests(unittest.TestCase):
                     try:
                         endpoint = capture_endpoints(self.clang,self.tu,self.source,native)
                     except EndpointError as error:
+                        (root/'failed-native.json').write_text(json.dumps(native,indent=2)+'\n')
+                        if hasattr(error,'transaction'):
+                            (root/'failed-query.txt').write_bytes(error.transaction['raw_output'])
+                            (root/'failed-query-receipt.json').write_text(json.dumps(error.transaction['receipt'],indent=2)+'\n')
                         failures.append(str(error)); raise
                     captures.append((native,endpoint))
+                if name.startswith('coroutines'):
+                    if not compilers:
+                        compilers.append(CompilerBuiltins(self.clang,self.tu,self.source,captures[0][0]))
+                    compiler = compilers[0]
+                    pending = [cursor]
+                    while pending:
+                        current = pending.pop()
+                        primitive = compiler.classify(current)
+                        if primitive is not None:
+                            builtins.append(primitive)
+                            if not builtin_negatives:
+                                altered=copy.deepcopy(captures[0][0])
+                                pending_json=[altered['ast']]
+                                while pending_json:
+                                    declaration=pending_json.pop()
+                                    if declaration.get('id')==primitive['native_declaration']:
+                                        declaration['inner']=[child for child in declaration.get('inner',[]) if child.get('kind')!='BuiltinAttr']
+                                    pending_json.extend(declaration.get('inner',[]))
+                                altered['fingerprint']=digest({k:v for k,v in altered.items() if k!='fingerprint'})
+                                rejected=CompilerBuiltins(self.clang,self.tu,self.source,altered)
+                                with testcase.assertRaisesRegex(EndpointError.__bases__[0],'BuiltinAttr'):
+                                    rejected.classify(current)
+                                builtin_negatives.append(primitive['operation'])
+                        if self.entry.get('selected_definition') and self.clang.kind(current)=='UnaryExpr':
+                            alignments.append(compiler.alignment(current,owner=cursor))
+                        pending.extend(self.clang.children(current))
                 if self.clang.string(self.clang.getCursorSpelling(cursor)) in {"suspend_with_owner", "suspend_with_temporary"}:
                     try:
                         prefixes.append(lower_frame_prefix(self,cursor,*captures[0]))
@@ -159,7 +191,7 @@ class ActualEndpointTests(unittest.TestCase):
             Lowerer=Capturing; semantics=lifetime_schema.SEMANTICS; schema_version=lifetime_schema.SCHEMA_VERSION
             implementation_identity=staticmethod(identity); validate=staticmethod(lifetime_schema.validate)
         ir=extract_ir(root,root/'compile_commands.json',ENVIRONMENT/'profiles.json',ENVIRONMENT/'toolchain.lock.json',
-                      selected_profiles=['c++23-debug'],extension=Extension)
+                      selected_profiles=['c++23-debug'],extension=Extension,selected_definitions=selected_definitions)
         if failures:
             raise EndpointError(failures[0])
         self.assertEqual(len(captures),1,ir)
@@ -179,8 +211,11 @@ class ActualEndpointTests(unittest.TestCase):
         (root/'native.json').write_text(json.dumps(native,indent=2)+'\n')
         (root/'endpoints.json').write_text(json.dumps(endpoint,indent=2)+'\n')
         (root/'ir.json').write_text(json.dumps(ir,indent=2)+'\n')
+        (root/'builtins.json').write_text(json.dumps(builtins,indent=2)+'\n')
+        (root/'alignments.json').write_text(json.dumps(alignments,indent=2)+'\n')
+        self.builtins,self.alignments=builtins,alignments
         (root/'prefixes.json').write_text(json.dumps(prefixes,indent=2)+'\n')
-        if name == "coroutines":
+        if name.startswith("coroutines"):
             selected=next(profile for profile in ir["profiles"] if profile["id"]=="c++23-debug")
             self.assertEqual(selected["status"],"extracted",selected)
             functions={item["id"]:item for item in selected["functions"]}
@@ -231,6 +266,17 @@ class ActualEndpointTests(unittest.TestCase):
             self.assertEqual(functions[prefix["promise"]["cleanup"]["invocation"]["target"]]["kind"],"CXXDestructor")
         self.assertGreater(endpoint['raw_matches'],len(endpoint['endpoints']))
         self.assertEqual(len({row['json_id'] for row in endpoint['endpoints']}),len(endpoint['endpoints']))
+
+    def test_explicit_supporting_definition_has_original_native_join(self):
+        selected='clang:09d8acfe43243aee48f030bd5e59dd91bc974c121da8217db07345d100f014ef'
+        native,endpoint=self.capture('coroutines-selected',selected_definitions=(selected,))
+        self.assertEqual([item['id'] for item in native['supporting_definitions']],[selected])
+        self.assertTrue(any(row['owner_id']==selected for row in endpoint['endpoints']))
+        self.assertEqual(native['supporting_definitions'][0]['definition_buffer']['path'],'/usr/include/c++/16/coroutine')
+        self.assertTrue(native['supporting_definitions'][0]['selected_usr'])
+        self.assertTrue({'promise','current-frame','allocation-size','allocation-address'} <= {item['operation'] for item in self.builtins})
+        self.assertTrue(self.alignments)
+        self.assertEqual({item['value'] for item in self.alignments},{1})
 
     def test_macro_source_stack_is_explicitly_rejected(self):
         with self.assertRaisesRegex(EndpointError,'source stack|nonmacro|unique owner'):
