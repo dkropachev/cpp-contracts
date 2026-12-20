@@ -2,5 +2,6 @@
 
 from .expressions import ExpressionError, parse_expression
 from .sidecars import ContractError, lint, scaffold
+from .source import SourceError, canonical_record_identity
 
-__all__ = ["ContractError", "ExpressionError", "lint", "parse_expression", "scaffold"]
+__all__ = ["ContractError", "ExpressionError", "SourceError", "canonical_record_identity", "lint", "parse_expression", "scaffold"]

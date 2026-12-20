@@ -32,7 +32,7 @@ class LifetimeMachine(Machine):
         if node["op"] == "field":
             self.tick(node)
             pointer = self.field_pointer(node)
-            self.object(pointer, node, node["type"])
+            self.object(pointer, node, node["type"], require_lifetime=False)
             return pointer
         return super().place(node)
 
@@ -69,8 +69,12 @@ class LifetimeMachine(Machine):
                 cleanup = self.record_cleanups.pop(pointer.object, None)
                 if cleanup is None:
                     self.end(pointer, node)
+                    self.release(pointer, node)
                 else:
                     self.expression(cleanup)
+                    for field in self.heap[pointer.object]["fields"].values():
+                        self.release(field, node)
+                    self.release(pointer, node)
             except Completion as abrupt:
                 if active is not None and active.kind == "exception" and abrupt.kind == "exception":
                     return Completion("terminate", node=abrupt.node, reason="destructor threw during exception unwinding")
@@ -119,6 +123,8 @@ class LifetimeMachine(Machine):
                     for field in reversed(list(record["fields"].values())):
                         if self.heap[field.object]["alive"]:
                             self.end(field, node)
+                        self.release(field, node)
+                    self.release(pointer, node)
                     record["record_state"] = "failed-construction"
                     self.event("constructor-failed", node, object=pointer.object)
                 self.env.pop(variable["id"], None)
@@ -131,17 +137,19 @@ class LifetimeMachine(Machine):
         return super().statement(node)
 
 
-def execute(report, profile_id, function_id, arguments, *, step_limit=10000, allocation_failure_at=None):
-    from .schema import validate, implementation_identity
-    validate(report)
-    if report["implementation"]["fingerprint"] != implementation_identity()["fingerprint"]:
+def execute_with_machine(report, profile_id, function_id, arguments, *, machine_class=LifetimeMachine,
+                         validator=None, implementation=None, step_limit=10000, allocation_failure_at=None):
+    from .schema import validate
+    from . import current_implementation
+    (validator or validate)(report)
+    if report["implementation"]["fingerprint"] != (implementation or current_implementation)()["fingerprint"]:
         raise IRError("lifetime implementation changed; re-extract before execution")
     if step_limit <= 0 or (allocation_failure_at is not None and allocation_failure_at < 1):
         raise IRError("invalid execution bound or allocation failure index")
     profile = next((p for p in report["profiles"] if p["id"] == profile_id), None)
     if profile is None or profile["status"] != "extracted":
         raise IRError("profile was not extracted")
-    machine = LifetimeMachine(profile["functions"], step_limit, allocation_failure_at, profile_id.rsplit("-", 1)[0])
+    machine = machine_class(profile["functions"], step_limit, allocation_failure_at, profile_id.rsplit("-", 1)[0])
     function = machine.functions.get(function_id)
     if function is None:
         raise IRError("unknown canonical function identity")
@@ -173,3 +181,7 @@ def execute(report, profile_id, function_id, arguments, *, step_limit=10000, all
             "function": function_id, "source_revision": report["source_revision"],
             "ir_fingerprint": function["ir_fingerprint"], "outcome": outcome, "trace": machine.trace, "heap": heap,
             "live_resources": [key for key, obj in machine.heap.items() if obj["storage"] == "scalar-new" and obj["alive"]]}
+
+
+def execute(report, profile_id, function_id, arguments, **options):
+    return execute_with_machine(report, profile_id, function_id, arguments, **options)
