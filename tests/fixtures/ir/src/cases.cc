@@ -129,5 +129,10 @@ int uninitialized_friendly() { unsigned char x; unsigned char y = x; return 0; }
 int thread_storage() { thread_local int x = 1; return x; }
 int cast_aliasing() { unsigned x = 0; (int&)x = 1; return x; }
 int parameter_attribute(int x __attribute__((unused))) { return x; }
+bool pointer_unary_plus() { int x = 1; int* p = &x; return +p == p; }
+bool null_pointer_unary_plus() { int* p = nullptr; return +p == p; }
+int before_lifetime_comparison() { int x = (&x == &x); return x; }
+bool dangling_pointer_bool() { int* p = new int(1); delete p; return p; }
+bool dangling_pointer_not() { int* p = new int(1); delete p; return !p; }
 
 } // namespace specimen

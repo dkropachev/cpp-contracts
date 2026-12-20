@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from cpp_contracts.inventory import (InventoryError, SourceContext, canonical_identity,
-                                     compilation_arguments, function_cursors, inventory)
+                                     compilation_arguments, function_cursors, inventory, source_function_type)
 from cpp_contracts.inventory.clang import Clang
 
 
@@ -248,13 +248,17 @@ class InventoryTests(unittest.TestCase):
     def test_source_cursor_bindings_cover_every_inventory_identity(self):
         profile = self.selected()
         clang, found = Clang(), set()
+        entries = {entry["id"]: entry for entry in profile["functions"]}
         for command in self.commands:
             filename, arguments, directory = compilation_arguments(command, self.root, "c++23", ["-O2", "-UNDEBUG"],
                                                                    "x86_64-unknown-linux-gnu", "x86-64-v3")
             source = SourceContext(self.root, ["."], directory)
             with clang.parse(filename, arguments) as tu:
                 for cursor, is_lambda in function_cursors(clang, tu, source):
-                    found.add(canonical_identity(clang, cursor, source)[0])
+                    identifier = canonical_identity(clang, cursor, source)[0]
+                    found.add(identifier)
+                    self.assertEqual(source_function_type(clang, cursor, source)["canonical_signature"],
+                                     entries[identifier]["canonical_signature"])
         self.assertEqual(found, {entry["id"] for entry in profile["functions"]})
 
     def test_generated_wrapper_tus_parse_in_scope_headers_without_annotations(self):
@@ -301,6 +305,57 @@ const char* body_text(const char* text = "= delete") {
         profile = next(item for item in report["profiles"] if item["id"] == "c++26-dev")
         self.assertEqual(profile["status"], "inventoried", profile)
         self.assertEqual(profile["functions"][0]["classification"], "deleted")
+
+    def test_defaulted_exception_inference_preserves_source_identity_and_observations(self):
+        header = self.root / "include/deferred.hh"
+        header.write_text('''
+struct Member { Member() noexcept(MEMBER_NOTHROW) {} };
+struct Deferred { Member member; Deferred() = default; virtual ~Deferred() = default; };
+''')
+        self.commands = []
+        for name, body in (("declaration", ""), ("evaluation", "void use() { Deferred object; }")):
+            file = self.root / f"src/{name}.cc"
+            file.write_text('#include "deferred.hh"\n' + body)
+            self.commands.append({"directory": str(self.root), "file": str(file),
+                                  "arguments": ["clang++", "-Iinclude", "-DMEMBER_NOTHROW=0", "-c", str(file)]})
+        for nothrow in (0, 1):
+            for command in self.commands:
+                command["arguments"][2] = f"-DMEMBER_NOTHROW={nothrow}"
+            self.write_commands()
+            for profile in self.run_inventory()["profiles"]:
+                self.assertEqual(profile["status"], "inventoried", profile)
+                entry = self.by_name(profile)["Deferred::Deferred"]
+                self.assertTrue(entry["implicit_defaulted_exception"])
+                self.assertEqual(entry["qualifiers"]["exception_specification"], 6)
+                self.assertEqual(entry["canonical_signature"], "void ()")
+                self.assertEqual(len(entry["translation_units"]), 2)
+                observations = entry["type_observations"]
+                self.assertEqual(len(observations), 2)
+                self.assertEqual({item["exception_specification"] for item in observations}, {4 if nothrow else 5, 6})
+                self.assertEqual({item["translation_unit"] for item in observations}, set(entry["translation_units"]))
+        self.commands[0]["arguments"][2] = "-DMEMBER_NOTHROW=0"
+        self.commands[1]["arguments"][2] = "-DMEMBER_NOTHROW=1"
+        (self.root / "src/declaration.cc").write_text('#include "deferred.hh"\nvoid use2() { Deferred object; }')
+        self.write_commands()
+        profile = self.selected()
+        self.assertEqual(profile["status"], "unsupported")
+        self.assertIn("conflicting inferred exception specification", profile["reason"])
+        self.assertEqual(profile["functions"], [])
+
+    def test_explicit_macro_defaulted_exception_differences_are_rejected(self):
+        (self.root / "include/explicit.hh").write_text(
+            '#define EXCEPTION noexcept(NOTHROW)\nstruct Explicit { Explicit() EXCEPTION = default; };\n')
+        self.commands = []
+        for value in (0, 1):
+            file = self.root / f"src/explicit{value}.cc"
+            file.write_text('#include "explicit.hh"\nvoid use() { Explicit object; }\n')
+            self.commands.append({"directory": str(self.root), "file": str(file),
+                                  "arguments": ["clang++", "-Iinclude", f"-DNOTHROW={value}", "-c", str(file)]})
+        self.write_commands()
+        profile = self.selected()
+        self.assertEqual(profile["status"], "unsupported")
+        self.assertIn("conflicting defaulted declaration type", profile["reason"])
+        self.assertEqual(profile["functions"], [])
 
     def test_valid_json_malformed_input_shapes_and_quoting_return_input_error(self):
         profile_file, database = self.root / "profiles.json", self.root / "commands.json"
