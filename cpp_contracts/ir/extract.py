@@ -8,6 +8,7 @@ from cpp_contracts.inventory import inventory, SourceContext, canonical_identity
 from cpp_contracts.inventory.extract import FUNCTION_KINDS, digest
 
 from .clang import IRClang
+from .identity import implementation_identity
 from .schema import IRError, SCHEMA_VERSION, SEMANTICS, validate, walk_nodes
 
 
@@ -375,6 +376,7 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                        exclude_prefixes=exclude_prefixes, library=library)
     report = {"schema_version": SCHEMA_VERSION, "kind": "verification-ir", "semantics": SEMANTICS,
               "source_root": inputs["source_root"],
+              "implementation": implementation_identity(),
               "source_revision": inputs["source_revision"], "source_dirty": inputs["source_dirty"],
               "toolchain": inputs["toolchain"], "profile_definitions": inputs["profile_definitions"],
               "scope": inputs["scope"],
@@ -472,6 +474,7 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
             _link(result["functions"])
             for function in result["functions"]:
                 function["ir_fingerprint"] = digest({"semantics": SEMANTICS, "profile": profile["id"],
+                                                     "implementation": report["implementation"]["fingerprint"],
                                                      "toolchain": report["toolchain"], "input_fingerprint": profile["input_fingerprint"],
                                                      "source_revision": report["source_revision"], "function": function})
         except Unsupported as error:

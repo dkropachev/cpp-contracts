@@ -15,6 +15,7 @@ from cpp_contracts.inventory import inventory
 from cpp_contracts.ir import extract_ir, IRError, validate
 from cpp_contracts.ir.clang import IRClang
 from cpp_contracts.ir.execute import execute
+from cpp_contracts.ir.identity import implementation_identity
 from cpp_contracts.ir.schema import walk_nodes
 
 
@@ -268,6 +269,23 @@ class IRTests(unittest.TestCase):
             self.assertEqual(old["source_fingerprint"], new["source_fingerprint"])
             self.assertEqual(old["dependency_fingerprint"], new["dependency_fingerprint"])
             self.assertNotEqual(old["ir_fingerprint"], new["ir_fingerprint"])
+
+    def test_implementation_change_invalidates_ir_under_same_schema(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepare(root)
+            (root / "src/cases.cc").write_text("int plus(int x) { return x + 1; }\n")
+            before = extract(root, selected_profiles=["c++23-dev"])
+            identity = implementation_identity()
+            identity["fingerprint"] = "changed-extractor-implementation"
+            with patch("cpp_contracts.ir.extract.implementation_identity", return_value=identity):
+                after = extract(root, selected_profiles=["c++23-dev"])
+            old, new = before["profiles"][0]["functions"][0], after["profiles"][0]["functions"][0]
+            self.assertEqual(before["schema_version"], after["schema_version"])
+            self.assertEqual(old["source_fingerprint"], new["source_fingerprint"])
+            self.assertNotEqual(old["ir_fingerprint"], new["ir_fingerprint"])
+            with self.assertRaisesRegex(IRError, "implementation changed"):
+                execute(after, "c++23-dev", new["id"], [1])
 
     def test_replacement_allocators_are_not_internal_axioms(self):
         with tempfile.TemporaryDirectory() as temporary:
