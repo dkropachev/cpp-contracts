@@ -13,7 +13,12 @@ Actual C++ AST
 
 Contracts will live in adjacent `<source-filename>.contracts.hpp` sidecars containing declarations and typed comment annotations. Implementations stay in the original C++ source. Generated artifacts belong in the build directory.
 
-This repository currently contains project documentation and planning only. The [Seastar baseline](docs/baselines/seastar.md) records the completed fork synchronization. Tool implementation and experiments remain tracked by the implementation issues. No verification capability or proof result is claimed yet.
+The [Seastar baseline](docs/baselines/seastar.md) records the completed fork synchronization.
+The [development environment](environment/README.md) pins extraction and proof tools and provides
+environment smoke checks. The [Clang source inventory](docs/inventory.md) describes the supplied
+translation units and declared profiles. Whole-library Seastar coverage, contracts and verification
+remain tracked by the implementation issues. Environment smoke results do not certify C++ functions;
+no proof result is claimed.
 
 ## Repository boundaries
 
@@ -33,6 +38,10 @@ Before experiments, synchronize upstream into the fork, preserve fork-only work,
 | [Executable-level assurance (#2)](https://github.com/dkropachev/cpp-contracts/issues/2) | Five dependent child issues covering route assessment, compiler IR preservation, optimization/code generation, ABI/linking/runtime boundaries and a Seastar executable pilot. |
 
 Each child issue defines its objective, deliverables, dependencies, acceptance criteria and repository destinations.
+
+The [executable assurance route assessment](docs/executable/route.md) selects a
+restricted generated-program pilot, compares alternatives, and defines the
+preservation evidence still required before any executable guarantee.
 
 Seastar work starts from the [recorded baseline](docs/baselines/seastar.md), established by [fork synchronization and baseline recording (#3)](https://github.com/dkropachev/cpp-contracts/issues/3). The [full issue backlog](https://github.com/dkropachev/cpp-contracts/issues) tracks subsequent work.
 
