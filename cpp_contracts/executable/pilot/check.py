@@ -37,7 +37,9 @@ def implementation_identity():
     data = {"component": "cpp_contracts.executable.pilot", "files": files,
             "verification": verification_identity(), "preservation": preservation_identity(),
             "strategy": strategy_identity(ScalarStrategy())}
-    return {**data, "fingerprint": digest(data)}
+    # Strategy identities contain immutable tuples in process. Persist and
+    # compare the same JSON representation when revalidating retained runs.
+    return {**json.loads(json.dumps(data)), "fingerprint": digest(data)}
 
 
 def evidence_files(directory):

@@ -17,7 +17,8 @@ The fresh output must be inside the source repository's build directory. It
 contains both complete component reports, encoded models/theorems, checker logs
 and a `pilot.json` join. The shared run manifest finishes with exit code 1 and
 the executable outcome remains `unproved`, even when both component obligations
-check. Interrupted, stale or failed invocations cannot reuse earlier outputs.
+check. Component tool errors retain exit code 2. Interrupted, stale or failed
+invocations cannot reuse earlier outputs.
 `require_current_components` rechecks current inputs and retained bytes; this is
 freshness checking, not proof authentication or a new semantic theorem.
 
