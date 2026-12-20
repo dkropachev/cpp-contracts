@@ -72,6 +72,8 @@ class PilotScopeTests(unittest.TestCase):
                             selected_definitions=self.selected, **self.options)
                 finally:
                     path.write_text(original)
+        self.assertTrue(require_current_source_scope(output, *self.inputs,
+            selected_definitions=self.selected, **self.options))
 
     def test_missing_support_is_unselected_instead_of_an_assumed_callee(self):
         report = assess_source_scope(*self.inputs, self.root / "build/missing", targets=self.targets, **self.options)
