@@ -219,8 +219,8 @@ def _roles(value, seen, role="statement", function=None, full_expression=False, 
                 or value['mode'] not in {'constructor', 'prvalue-call','aggregate','trivial-copy'}
                 or not isinstance(fact, dict) or set(fact) != {'native_kind','value_category','elision','source'}
                 or fact['native_kind'] not in ({'InitListExpr'} if value['mode']=='aggregate' else
-                    {'CXXTemporaryObjectExpr','CallExpr','CXXMemberCallExpr','CXXConstructExpr'}
-                    if parameter_initializer or value['mode']=='trivial-copy' else {'CXXTemporaryObjectExpr','CallExpr','CXXMemberCallExpr'})
+                    {'CXXTemporaryObjectExpr','CallExpr','CXXMemberCallExpr','CXXConstructExpr','CXXFunctionalCastExpr'}
+                    if parameter_initializer or value['mode']=='trivial-copy' else {'CXXTemporaryObjectExpr','CallExpr','CXXMemberCallExpr','CXXFunctionalCastExpr'})
                 or fact['value_category'] != 'prvalue'
                 or fact['elision'] != ('parameter-object' if parameter_initializer else
                     'memberwise-copy' if value['mode']=='trivial-copy' else 'mandatory-same-record-prvalue')
@@ -289,7 +289,7 @@ def _roles(value, seen, role="statement", function=None, full_expression=False, 
                     or not isinstance(parameter['function_id'],str) or type(parameter['index']) is not int
                     or parameter['index']<0):raise IRError('record argument lacks its actual callee parameter')
             _source(parameter['source'])
-    if op == 'defaulted-body':
+    if op in {'defaulted-body','native-lifecycle-body'}:
         declaration=value['declaration']
         rules={'defaulted-member-destructor','defaulted-scalar-copy','defaulted-scalar-move','defaulted-default-constructor'}
         if (function is None or value is not function['body'] or not isinstance(declaration,dict)
@@ -403,16 +403,43 @@ def validate(report, *, semantics=SEMANTICS, schema_version=SCHEMA_VERSION, node
     rules = _node_rules(node_rules)
     if rules and semantics == SEMANTICS:
         raise IRError('additional lifetime operations require a distinct dialect identity')
+    from .native import validate_native_body
+    native_rule=NodeRule('native-lifecycle-body',frozenset({'body','definition_id','definition_fingerprint'}),
+        {'body':'statement'},frozenset({'statement'}),validate_native_body)
+    if native_rule.operation in rules:raise IRError('native lifecycle rule cannot be overridden')
+    rules={**rules,native_rule.operation:native_rule}
     fields = {**FIELDS, **{op:set(rule.fields) for op,rule in rules.items()}}
     core_validate(report, semantics=semantics, schema_version=schema_version, node_fields=fields, type_validator=validate_type, node_descriptor_validator=validate_node_descriptors)
     for profile in report["profiles"]:
-        functions={function['id']:function for function in [*profile['functions'],*profile.get('supporting_definitions',[])]}
+        functions={function['id']:function for function in [*profile['functions'],*profile.get('supporting_definitions',[]),*profile.get('native_supporting_definitions',[])]}
+        def native_records(value):
+            if isinstance(value,dict):
+                if value.get('kind')=='record' and str(value.get('destructor')).startswith('native-lifecycle:'):
+                    endpoint=functions.get(value['destructor'])
+                    descriptor=endpoint.get('native_lifecycle_definition') if endpoint else None
+                    if (not descriptor or value['id']!=descriptor['owner']['id'] or value['usr']!=descriptor['owner']['usr']
+                            or [(f['usr'],f['name'],f['source'])for f in value['fields']] !=
+                               [(f['usr'],f['name'],f['source'])for f in descriptor['fields']]):
+                        raise IRError('record destructor lacks its exact installed native lifecycle owner/fields')
+                    if endpoint['extraction_status']=='extracted' and value!=endpoint['parameters'][0]['type']['referent']:
+                        raise IRError('record differs from the exact native destructor receiver')
+                for child in value.values():native_records(child)
+            elif isinstance(value,list):
+                for child in value:native_records(child)
         for function in functions.values():
+            for key in ('parameters','result_type','body'):native_records(function[key])
             if function["extraction_status"] == "extracted":
                 _roles(function["body"], set(), function=function, node_rules=rules)
                 from cpp_contracts.ir.schema import walk_nodes
                 for node in walk_nodes(function['body']):
                     if node['op']!='call':continue
+                    if 'native_lifecycle_definition' in function:
+                        callee=functions.get(node['target'])
+                        if callee and callee['extraction_status']=='extracted':
+                            if (callee['result_type']!=node['type'] or len(callee['parameters'])!=len(node['arguments'])
+                                    or any(p['type'].get('referent',p['type'])!=a['type']
+                                           for p,a in zip(callee['parameters'],node['arguments']))):
+                                raise IRError('native body call differs from canonical callee signature/receiver')
                     for index,argument in enumerate(node['arguments']):
                         if argument['op']!='record-argument':continue
                         parameter=argument['parameter'];callee=functions.get(node['target'])

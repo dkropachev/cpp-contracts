@@ -80,9 +80,9 @@ class ComponentAdapter:
     def schema_version(self):
         return self.extension.schema_version
 
-    def current_implementation(self, *, selected_definitions=()):
+    def current_implementation(self, *, selected_definitions=(), native_lifecycle_owners=()):
         try:
-            return current_implementation(extension=self.extension, selected_definitions=selected_definitions)
+            return current_implementation(extension=self.extension, selected_definitions=selected_definitions, native_lifecycle_owners=native_lifecycle_owners)
         except IRError as error:
             raise Unsupported("invalid adapter extraction extension") from error
 
@@ -91,7 +91,7 @@ class ComponentAdapter:
             raise Unsupported("adapter does not match the exact source IR dialect")
         self.extension.validate(report)
         if report["implementation"] != self.current_implementation(
-                selected_definitions=tuple(report.get('selected_definitions', []))):
+                selected_definitions=tuple(report.get('selected_definitions', [])), native_lifecycle_owners=tuple(report.get('native_lifecycle_owners', []))):
             raise Unsupported("adapter source extractor implementation changed")
 
     def algebra_files(self):

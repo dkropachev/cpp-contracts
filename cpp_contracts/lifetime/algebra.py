@@ -82,7 +82,7 @@ class Reify:
         if (validator is None) != (implementation is None):
             raise Unsupported("source adapter requires both validation and implementation callbacks")
         validator = validate if validator is None else validator
-        implementation = (lambda:current_implementation(selected_definitions=tuple(report.get('selected_definitions',[])))) if implementation is None else implementation
+        implementation = (lambda:current_implementation(selected_definitions=tuple(report.get('selected_definitions',[])),native_lifecycle_owners=tuple(report.get('native_lifecycle_owners',[])))) if implementation is None else implementation
         if not callable(validator) or not callable(implementation):
             raise Unsupported("source adapter callbacks must be installed callables")
         validator(report)
@@ -92,8 +92,10 @@ class Reify:
         profile = next((p for p in report["profiles"] if p["id"] == profile_id), None)
         if not profile or profile["status"] != "extracted":
             raise Unsupported("profile was not extracted")
-        self.functions = {f["id"]: f for f in [*profile["functions"],*profile.get('supporting_definitions',[])]}
+        self.functions = {f["id"]: f for f in [*profile["functions"],*profile.get('supporting_definitions',[]),*profile.get('native_supporting_definitions',[])]}
         self.root = self.functions[function_id]
+        if self.root['closure_status']!='extracted':
+            raise Unsupported('source root has no complete extracted dependency closure: '+str(self.root.get('unsupported',[])))
         self.scalar(self.root["result_type"])
         self.profile_id = profile_id
         self.root_bindings = {}
@@ -443,7 +445,7 @@ class Reify:
             action,_=self.expression(node['copy']);record=self.result_destination
             return seq(action,write(record.address,lit(2)),write(record.address+1,lit(1)),
                 write(record.address+2,lit(1)),code('checkpoint'),code('finish',1,lit(0),lit(0)))
-        if op == 'defaulted-body':return self.statement(node['body'])
+        if op in {'defaulted-body','native-lifecycle-body'}:return self.statement(node['body'])
         if op == 'full-expression':
             previous = self.temporary_active
             self.temporary_active = []

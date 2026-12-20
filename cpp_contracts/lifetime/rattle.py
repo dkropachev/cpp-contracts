@@ -20,7 +20,7 @@ class Storage:
 class Emit:
     def __init__(self, ir, profile_id, function_id, contracts, *, loop_bounds=None, loop_invariants=()):
         profile=next(p for p in ir['profiles'] if p['id']==profile_id)
-        self.functions={f['id']:f for f in [*profile['functions'],*profile.get('supporting_definitions',[])]}
+        self.functions={f['id']:f for f in [*profile['functions'],*profile.get('supporting_definitions',[]),*profile.get('native_supporting_definitions',[])]}
         self.root=self.functions[function_id]
         self.types={t['type_id']:t for t in contracts.get('types',[]) if t['profile_id']==profile_id}
         self.address=8; self.serial=0; self.lines=[]; self.environment={}; self.scopes=[]
@@ -275,7 +275,7 @@ class Emit:
             for child in n:self.statement(child)
             return
         op=n['op']
-        if op in{'defaulted-body','nrvo-body'}:self.statement(n['body'])
+        if op in{'defaulted-body','nrvo-body','native-lifecycle-body'}:self.statement(n['body'])
         elif op=='nrvo-return':
             if self.nrvo is None:raise Unsupported('Rattle NRVO return lacks its alternative context')
             r=self.result_destination

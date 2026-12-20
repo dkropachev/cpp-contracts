@@ -191,7 +191,7 @@ class LifetimeLowerer(Lowerer):
         fields, destructor = [], None
         for child in c.children(declaration):
             kind = c.kind(child)
-            if kind in {"CXXBaseSpecifier", "ClassTemplate"} or kind.endswith("Attr"):
+            if kind in {"CXXBaseSpecifier", "ClassTemplate"} or (kind.endswith("Attr") and kind != "WarnUnusedResultAttr"):
                 self.fail(child, "base subobjects/record attributes require partial-construction rules")
             if kind in {"CXXMethod", "CXXDestructor"} and c.CXXMethod_isVirtual(child):
                 self.fail(child, "virtual dispatch requires an object-layout extension")
@@ -207,12 +207,42 @@ class LifetimeLowerer(Lowerer):
             fields.append({'name':c.string(c.getCursorSpelling(child)),'usr':c.string(c.getCursorUSR(child)),
                            'type':field_type,'source':self.source.extent(c,child)})
         result={"kind": "record", **identity, "fields": fields, "destructor": destructor}
+        native=[d for d in self.native_lifecycle_definitions if d['owner']['id']==identity['id'] and d['owner']['usr']==identity['usr']]
+        if len(native)>1:self.fail(cursor,'multiple native lifecycle definitions for concrete record')
+        if native:
+            if destructor is not None:self.fail(cursor,'native and CAPI destructor definitions overlap')
+            result['destructor']=native[0]['id']
+            return result
         if destructor is None:
             fact=record_fact(self,c.getCursorType(declaration),cursor)
             if not fact['trivial_destructor'] or any(field['type']['kind']=='record'for field in fields):
                 self.fail(cursor,'implicit record cleanup needs an authoritative flat trivial destructor rule')
             result['trivial_destruction']=fact
         return result
+
+    def lower_native(self, native_definition, *, owner_type):
+        from .native import NativeBody
+        record_type=self.record(owner_type,self.clang.getTypeDeclaration(owner_type))
+        self.self_variable={'id':self.entry['id']+'/self','name':'self',
+            'type':{'kind':'reference','referent':record_type,'category':'lvalue'},
+            'source':native_definition['pattern']['source']}
+        self.result_type={'kind':'void'}
+        body=NativeBody(native_definition,self.self_variable).body()
+        body={'id':self.entry['id']+'/native-body','op':'native-lifecycle-body',
+            'source':body['source'],'type':{'kind':'void'},'body':body,
+            'definition_id':native_definition['id'],
+            'definition_fingerprint':native_definition['fingerprint']}
+        from .traits import fields as instantiated_fields
+        declarations={self.clang.string(self.clang.getCursorUSR(ch)):ch for ch in instantiated_fields(self.clang,owner_type)}
+        cleanups,origins=[],[]
+        for field in reversed(record_type['fields']):
+            if field['type']['kind']=='record':
+                cleanup,origin=self.member_cleanup(declarations[field['usr']],field)
+                cleanups.append(cleanup);origins.append(origin)
+        if cleanups:
+            body=self.node(self.clang.getTypeDeclaration(owner_type),'destructor-body',
+                body=body,cleanups=cleanups,cleanup_origins=origins)
+        return [self.self_variable],self.result_type,body
 
     def type(self, type_, cursor):
         c = self.clang
@@ -237,9 +267,16 @@ class LifetimeLowerer(Lowerer):
         c = self.clang
         children = [child for child in c.children(cursor) if c.kind(child) not in {"TypeRef", "NamespaceRef"}]
         kind = c.kind(cursor)
+        if kind=='CXXStaticCastExpr' and len(children)!=1:
+            from .results import record_cast_operand
+            children=[record_cast_operand(self,cursor,children)]
         if kind in {"UnexposedExpr", "ParenExpr", "CXXStaticCastExpr"} and len(children) == 1:
             # This is an alias/category conversion, never a copy or new owner.
-            return self.record_value(children[0])
+            result=self.record_value(children[0])
+            target=self.type(c.getCursorType(cursor),cursor)
+            if target.get('referent',target)!=result['type']:
+                self.fail(cursor,'record category conversion changes its exact record type')
+            return result
         if kind == "DeclRefExpr":
             variable = self.variable(c.getCursorReferenced(cursor))
             if variable["id"] not in self.local_ids:
@@ -325,8 +362,15 @@ class LifetimeLowerer(Lowerer):
                 arguments = [receiver] + self.call_arguments(cursor,target,1)
                 if len(arguments) > 2 and any(self.effectful(arg) for arg in arguments[1:]):
                     self.fail(cursor, "effectful member arguments require sequencing rules")
+                target_id=canonical_identity(c,target,self.source)[0]
+                if target_kind=='CXXDestructor' and receiver['type']['destructor'].startswith('native-lifecycle:'):
+                    matches=[d for d in self.native_lifecycle_definitions if d['id']==receiver['type']['destructor']
+                        and d['owner']['id']==receiver['type']['id'] and d['owner']['usr']==receiver['type']['usr']
+                        and d['source_id']==target_id]
+                    if len(matches)!=1:self.fail(cursor,'explicit destructor lacks exact native owner/source declaration join')
+                    target_id=matches[0]['id']
                 call = self.node(cursor, "call", type_=self.type(c.getCursorResultType(target), cursor),
-                                 target=canonical_identity(c, target, self.source)[0], arguments=arguments,
+                                 target=target_id, arguments=arguments,
                                  outcomes=["normal", "exception", "terminate", "undefined", "incomplete"], evaluation="pure-arguments")
                 if target_kind == "CXXDestructor":
                     if receiver['op']=='materialize-record':
@@ -360,12 +404,16 @@ class LifetimeLowerer(Lowerer):
             self.fail(cursor, "record storage must be automatic")
         variable = self.variable(cursor)
         self.local_ids.add(variable["id"])
-        children = [ch for ch in c.children(cursor) if c.kind(ch) not in {"TypeRef", "NamespaceRef"}]
+        children = [ch for ch in c.children(cursor) if c.kind(ch) not in {"TypeRef", "NamespaceRef", "TemplateRef"}]
         if len(children) != 1 or c.kind(children[0]) != "CallExpr":
             # Native/CIndex wrappers may hide the prvalue's cleanup boundary.
             if len(children) != 1:
                 self.fail(cursor, 'record declaration requires a unique initializer')
         constructor = children[0]
+        while c.kind(constructor) in {'UnexposedExpr','ParenExpr'}:
+            operands=[child for child in c.children(constructor) if c.kind(child) not in {'TypeRef','NamespaceRef','TemplateRef'}]
+            if len(operands)!=1:self.fail(constructor,'record initializer wrapper needs one actual operand')
+            constructor=operands[0]
         target = c.getCursorReferenced(constructor)
         if c.kind(target) != 'CXXConstructor':
             receiver = self.node(cursor, 'record-reference', type_=variable['type'], variable=variable['id'])
