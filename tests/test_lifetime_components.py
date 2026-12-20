@@ -21,17 +21,21 @@ ENVIRONMENT=Path(os.environ.get('CPP_CONTRACTS_ENVIRONMENT',Path(__file__).paren
 ANTT=Path(os.environ.get('ANTT','/usr/local/bin/antt'))
 CORE=Path(os.environ.get('ANTT_CORE','/usr/local/bin/antt-core'))
 RATTLE=Path(os.environ.get('RATTLE_SOURCE','/opt/rattle/rattle'))
-POSITIVE=('normal','transfer','nested','exceptional','allocation_catch','exception_payload','initializer_failure','destructor_exception','escaping_payload')
-POST={'normal':'result == 1','transfer':'result == old(value)','nested':'result == 2','exceptional':'result == 1','allocation_catch':'result <= 1','exception_payload':'result == old(value)','initializer_failure':'result == 5','destructor_exception':'result == 1'}
+POSITIVE=('normal','transfer','nested','exceptional','allocation_catch','exception_payload','initializer_failure','destructor_exception','escaping_payload','default_override','default_defaults','default_catch','default_twice')
+POST={'normal':'result == 1','transfer':'result == old(value)','nested':'result == 2','exceptional':'result == 1','allocation_catch':'result <= 1','exception_payload':'result == old(value)','initializer_failure':'result == 5','destructor_exception':'result == 1','default_override':'result == old(value)','default_catch':'result == 41','default_twice':'result == 4','default_defaults':'result == 2','default_observe':'result == 1','default_observe_twice':'result == 2'}
 
 
 
 def expected_cases(name):
-    counts={'normal':1,'transfer':1,'nested':2,'exceptional':2,'exception_payload':2,'allocation_catch':2,'initializer_failure':2,'destructor_exception':1,'escaping_payload':1}
+    counts={'normal':1,'transfer':1,'nested':2,'exceptional':2,'exception_payload':2,'allocation_catch':2,'initializer_failure':2,'destructor_exception':1,'escaping_payload':1,'default_override':0,'default_catch':1,'default_twice':0,'default_defaults':0}
     cases=[]
     for choices in itertools.product((0,1),repeat=counts[name]):
         case={'choices':list(choices)}
-        if name=='escaping_payload':
+        if name in {'default_override','default_defaults','default_twice'}:case.update(kind='normal',value={'entry':'value'} if name=='default_override' else 2 if name=='default_defaults' else 4)
+        elif name=='default_catch':
+            case.update(kind='terminate' if choices[0] else 'normal')
+            if not choices[0]:case['value']=41
+        elif name=='escaping_payload':
             if choices[0]:case.update(kind='terminate')
             else:case.update(kind='exception',value={'entry':'value'},exception_type={'kind':'integer','bits':32,'signed':False,'cpp':'unsigned int'})
         elif name=='destructor_exception':
@@ -60,7 +64,8 @@ def prepare_source(root, *, fixtures=None, postconditions=None):
     path=root/'src/cases.cc.contracts.hpp';text=path.read_text()
     for function in original['profiles'][0]['functions']:
         name=function['qualified_name'].split('::')[-1];declaration=stub(function)[0]
-        text=text.replace('//@ status pending\n'+declaration,'//@ status ready\n//@ requires true\n//@ ensures '+(postconditions or POST).get(name,'true')+'\n//@ throws '+('unsigned int : exception == value' if name=='escaping_payload' else 'true')+'\n//@ modifies nothing\n'+declaration)
+        throws='unsigned int : exception == value' if name=='escaping_payload' else 'false' if name in {'default_override','default_defaults','default_observe','default_observe_twice','default_catch','default_twice'} else 'true'
+        text=text.replace('//@ status pending\n'+declaration,'//@ status ready\n//@ requires true\n//@ ensures '+(postconditions or POST).get(name,'true')+'\n//@ throws '+throws+'\n//@ modifies nothing\n'+declaration)
     lines=text.splitlines()
     for i,line in enumerate(lines):
         if line.startswith('//@ type '):
@@ -101,9 +106,31 @@ class LifetimeComponentTests(unittest.TestCase):
                 for check in ('source_contract','source_contract_kernel','kernel:obligations.safety','kernel:obligations.ownership_cleanup','kernel:obligations.expected_outcomes'):
                     self.assertEqual(checks[check]['status'],'checked',checks)
                 self.assertEqual(checks['ir_to_rattle_mir']['status'],'unproved')
-        for name in ('double_cleanup','missing_cleanup','broken_ownership','use_after_lifetime','constructor_failure','parameter_uaf','nonvoid_fallthrough'):
+        for name in ('double_cleanup','missing_cleanup','broken_ownership','use_after_lifetime','constructor_failure','parameter_uaf','nonvoid_fallthrough','default_uninitialized'):
             self.assertEqual(targets[name]['outcome'],'unproved')
             self.assertEqual(targets[name]['checks']['source_contract']['status'],'unproved')
+
+    def test_source_layout_and_repeated_call_contexts_are_explicit(self):
+        from cpp_contracts.lifetime.algebra import Reify
+        model=Reify(self.ir,'c++23-dev',self.functions['default_twice']['id'],self.contracts)
+        records=[record for record in model.record_layout() if record['usr'].endswith('@DefaultMembers')]
+        self.assertEqual(len(records),2)
+        self.assertEqual(records[0]['node'],records[1]['node'])
+        self.assertNotEqual(records[0]['call_context']['sites'],records[1]['call_context']['sites'])
+        for record in records:
+            self.assertEqual(list(record['fields']),['first','second','cleanups','value'])
+            self.assertEqual(record['call_context']['functions'][0],self.functions['default_twice']['id'])
+            for field in record['fields'].values():
+                self.assertEqual(field['source']['begin']['file'],'src/cases.cc')
+                origin=next(origin for origin in model.origins if origin['address']==field['address'])
+                self.assertEqual(origin['call_context'],record['call_context'])
+        for binding in model.call_bindings:
+            for parameter in binding['parameters']:
+                if parameter['alias']:continue
+                origin=next(origin for origin in model.origins if origin['address']==parameter['address'])
+                self.assertEqual(origin['parameter']['parameter_id'],parameter['id'])
+                self.assertEqual(origin['parameter']['index'],parameter['index'])
+                self.assertEqual(origin['call_context'],binding['call_context'])
 
     def test_exact_normal_outcome_excludes_always_terminate_vacuity(self):
         function=self.functions['normal'];contract=self.joined['c++23-dev',function['id']]
@@ -134,7 +161,7 @@ class LifetimeComponentTests(unittest.TestCase):
             self.assertIn('"'+theorem+'"',checked.stdout)
 
     def test_checked_concrete_negative_witnesses(self):
-        for name,status,leak in [('double_cleanup',4,False),('missing_cleanup',1,True),('broken_ownership',5,False),('use_after_lifetime',4,False),('constructor_failure',1,True),('parameter_uaf',4,False),('nonvoid_fallthrough',4,False)]:
+        for name,status,leak in [('double_cleanup',4,False),('missing_cleanup',1,True),('broken_ownership',5,False),('use_after_lifetime',4,False),('constructor_failure',1,True),('parameter_uaf',4,False),('nonvoid_fallthrough',4,False),('default_uninitialized',4,False)]:
             with self.subTest(name=name):
                 function=self.functions[name];contract=self.joined['c++23-dev',function['id']];project=self.artifacts/('witness-'+name)
                 generate_component(self.ir,'c++23-dev',function['id'],contract,self.contracts,project,self.tools.antt_root)

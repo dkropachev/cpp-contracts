@@ -106,6 +106,7 @@ class Reify:
         self.origins = []
         self.call_stack = []
         self.call_sites = []
+        self.call_bindings = []
         self.exception_types = {}
         self.inputs = []
         for parameter in self.root["parameters"]:
@@ -128,8 +129,21 @@ class Reify:
         self.next_address += 4
         binding = Binding(address, type_, {} if fields else None)
         self.origins.append({"address": address, "type": type_, "node": node["id"] if node else None,
-                             "source": node["source"] if node else None})
+                             "source": node["source"] if node else None,
+                             "call_context": {"functions": list(self.call_stack), "sites": list(self.call_sites)}})
         return binding
+
+    def record_layout(self):
+        origins = {origin['address']: origin for origin in self.origins}
+        layouts = []
+        for record in self.records:
+            defining_fields = {field['name']: field for field in record.type['fields']}
+            origin = origins[record.address]
+            layouts.append({'address':record.address,'type_id':record.type['id'],'usr':record.type['usr'],
+                'node':origin['node'],'source':origin['source'],'call_context':origin['call_context'],
+                'fields':{name:{'address':field.address,'type':field.type,'source':defining_fields[name]['source']}
+                          for name,field in record.fields.items()}})
+        return layouts
 
     def temporary(self, node):
         return self.fresh({"kind": "integer", "bits": 64, "signed": False, "cpp": "unsigned long"}, node).address
@@ -391,7 +405,7 @@ class Reify:
         prefix=[]
         parameter_cleanup=[]
         try:
-            for parameter,value in zip(function["parameters"],arguments):
+            for index,(parameter,value) in enumerate(zip(function["parameters"],arguments)):
                 if parameter["type"]["kind"]=="reference":
                     if not isinstance(value,Binding):raise Unsupported("record alias argument missing")
                     self.environment[parameter["id"]]=value
@@ -399,9 +413,15 @@ class Reify:
                     if isinstance(value,Binding):raise Unsupported("record passed to scalar parameter")
                     if parameter["type"]["kind"]!="pointer":self.scalar(parameter["type"])
                     binding=self.fresh(parameter["type"],node)
+                    self.origins[-1]['parameter']={'function_id':identity,'parameter_id':parameter['id'],
+                        'index':index,'source':parameter['source']}
                     self.environment[parameter["id"]]=binding
                     prefix += [block(binding.address,alive=1,initialized=1),write(binding.address,value)]
                     parameter_cleanup.append(seq(write(binding.address+1,lit(0)),write(binding.address+3,lit(0))))
+            self.call_bindings.append({'function_id':identity,
+                'call_context':{'functions':list(self.call_stack),'sites':list(self.call_sites)},
+                'parameters':[{'id':parameter['id'],'index':index,'address':self.environment[parameter['id']].address,
+                    'alias':parameter['type']['kind']=='reference'} for index,parameter in enumerate(function['parameters'])]})
             if identity == self.root["id"]:
                 self.root_bindings = dict(self.environment)
             body=self.statement(function["body"])

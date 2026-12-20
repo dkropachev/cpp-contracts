@@ -136,7 +136,9 @@ def generate_component(ir,profile_id,function_id,contract,contracts,directory,an
         'specification/antt-project.json':json.dumps({'name':'cpp_contracts_checked','mounts':modules,'native-extensions':['nat']}),
         'antt/src/Lib.antt':obligations,'antt/antt-project.json':json.dumps({'name':'obligations','mounts':{**modules,'cpp_contracts_checked':'../specification'},'native-extensions':['nat']}),
         'specification/inputs/ir.json':json.dumps(ir,sort_keys=True,indent=2),'specification/inputs/contracts.json':json.dumps(contracts,sort_keys=True,indent=2),
-        'specification/inputs/encoding.json':json.dumps({'inputs':model.inputs,'origins':model.origins,'allocations':model.allocations,'exception_types':model.exception_types,'program':model.program,'encoded':encoded,'context':context},indent=2)}
+        'specification/inputs/encoding.json':json.dumps({'inputs':model.inputs,'origins':model.origins,'records':model.record_layout(),
+            'root_bindings':{name:binding.address for name,binding in model.root_bindings.items()},'call_bindings':model.call_bindings,
+            'allocations':model.allocations,'exception_types':model.exception_types,'program':model.program,'encoded':encoded,'context':context},indent=2)}
     if selected:files['specification/inputs/adapter.json']=json.dumps(identity,sort_keys=True,indent=2)
     if (input_fingerprint!=verification_input_fingerprint(ir,profile_id,function_id,contract,contracts)
             or model.context!=context or (selected and (identity!=selected.implementation_identity()

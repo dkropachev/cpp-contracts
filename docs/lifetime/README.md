@@ -16,6 +16,17 @@ continue and exception propagation. A destructor exception replaces a pending
 return; a second exception during unwinding terminates. No final heap or cleanup
 guarantee is made after termination or undefined behavior.
 
+Scalar default member initializers come from their original Clang `FieldDecl`
+expressions. A constructor's explicit member initializer suppresses that field's
+default expression, including its calls and possible exceptions. Otherwise the
+default runs in declaration order and can read already initialized fields. Calls
+remain canonical dependencies. Reading a later field before initialization is
+checked as undefined; bit fields still require a separate storage/arithmetic rule.
+Direct-value, default-field and cleanup fixtures have separate source-linked
+obligations. The more comparison-heavy default observers remain candidates:
+current tactic resource limits can leave them unproved even when their native
+results agree. No input restriction or native result substitutes for that proof.
+
 The source rules cover scalar/pointer-field records, references to local records,
 explicit special members, statically dispatched calls and explicit destruction.
 Moves execute the original constructor body: copying a pointer and nulling its
@@ -43,6 +54,14 @@ initialization and storage cells. Status distinguishes return, exception,
 termination, undefined behavior, ownership/invariant failure and an incomplete
 invalid-pointer-value boundary. Exception payloads
 share the result cell selected by status; handlers preserve the payload.
+
+Every origin retains its canonical call path and call-site IDs. Record layouts
+map the canonical defining record and declared field names/source extents to actual
+store cells; repeated calls to the same constructor remain distinct. Parameter
+origins include their canonical parameter ID and index. Retained `call_bindings`
+also distinguish parameter storage from reference/receiver aliases, while
+`root_bindings` identifies the cells observed by postconditions. These mappings
+support independent correspondence checks; they do not establish correspondence.
 
 The current proof subset has unsigned 32/64-bit or boolean scalar source inputs,
 finite acyclic calls, initialized locals/fields, scalar heap allocation and the supported

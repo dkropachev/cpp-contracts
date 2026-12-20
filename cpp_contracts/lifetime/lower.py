@@ -17,8 +17,9 @@ class LifetimeLowerer(Lowerer):
     def __init__(self, *arguments, **options):
         super().__init__(*arguments, **options)
         self.clang._bind("CXXMethod_isVirtual", C.c_uint, Cursor)
+        self.clang._bind("Cursor_isBitField", C.c_uint, Cursor)
 
-    def record(self, type_, cursor):
+    def record_declaration(self, type_, cursor):
         c = self.clang
         declaration = c.getTypeDeclaration(c.getCanonicalType(type_))
         definition = c.getCursorDefinition(declaration)
@@ -26,6 +27,24 @@ class LifetimeLowerer(Lowerer):
             declaration = definition
         if c.kind(declaration) not in {"StructDecl", "ClassDecl"}:
             self.fail(cursor, "record specialization/union requires a lifetime extension")
+        return declaration
+
+    def default_member_initializer(self, field):
+        c = self.clang
+        if c.Cursor_isBitField(field):
+            self.fail(field, "bit-field storage/arithmetic requires a dedicated rule")
+        children = c.children(field)
+        for child in children:
+            if c.kind(child).endswith("Attr"):
+                self.fail(child, "field attribute requires an explicit lifetime rule")
+        values = [child for child in children if c.kind(child) not in {"TypeRef", "NamespaceRef", "TemplateRef"}]
+        if len(values) > 1:
+            self.fail(field, "field needs a unique original-AST default initializer")
+        return values[0] if values else None
+
+    def record(self, type_, cursor):
+        c = self.clang
+        declaration = self.record_declaration(type_, cursor)
         fields, destructor = [], None
         for child in c.children(declaration):
             kind = c.kind(child)
@@ -34,8 +53,7 @@ class LifetimeLowerer(Lowerer):
             if kind in {"CXXMethod", "CXXDestructor"} and c.CXXMethod_isVirtual(child):
                 self.fail(child, "virtual dispatch requires an object-layout extension")
             if kind == "FieldDecl":
-                if c.children(child):
-                    self.fail(child, "bit-fields/default member initializers require partial-construction rules")
+                self.default_member_initializer(child)
                 field_type = super().type(c.getCursorType(child), child)
                 if field_type["kind"] not in {"integer", "bool", "pointer"}:
                     self.fail(child, "record subobjects require partial-construction rules")
@@ -230,10 +248,21 @@ class LifetimeLowerer(Lowerer):
                                                value=self.convert(value, self.expression(value), field["type"]))
             # C++ initializes fields in declaration order, regardless of spelling order.
             prefix = []
+            defining_fields = {c.string(c.getCursorSpelling(child)): child
+                               for child in c.children(self.record_declaration(c.getCursorType(c.getCursorSemanticParent(cursor)), cursor))
+                               if c.kind(child) == "FieldDecl"}
             for field in record_type["fields"]:
                 if field["name"] in assignments:
                     prefix.append(assignments[field["name"]])
                 else:
+                    defining_field = defining_fields[field["name"]]
+                    default = self.default_member_initializer(defining_field)
+                    if default is not None:
+                        field_node = self.node(defining_field, "field", type_=field["type"], receiver=self.self_value(defining_field),
+                                               name=field["name"], requires=["record-alive-or-under-construction-or-destruction"])
+                        prefix.append(self.node(defining_field, "initialize-field", field=field_node,
+                                                value=self.convert(default, self.expression(default), field["type"])))
+                        continue
                     if field["type"].get("cpp") in {"unsigned char", "char"} and not field["type"].get("signed"):
                         self.fail(cursor, "uninitialized-friendly record byte requires an extension")
                     field_node = self.node(cursor, "field", type_=field["type"], receiver=self.self_value(cursor), name=field["name"], requires=["record-alive-or-under-construction-or-destruction"])

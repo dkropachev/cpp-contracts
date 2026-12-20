@@ -178,6 +178,39 @@ class LifetimeTests(unittest.TestCase):
             self.assertIsNone(functions[name]["body"])
             self.assertTrue(functions[name]["unsupported"])
 
+    def test_default_member_initialization_uses_original_fields_and_overrides(self):
+        for profile in self.report['profiles']:
+            functions=self.functions(profile);by_id={f['id']:f for f in profile['functions']}
+            for name,expected in (('default_override',None),('default_defaults',2),('default_observe',1),('default_catch',41)):
+                function=functions[name]
+                self.assertEqual(function['closure_status'],'extracted',function['unsupported'])
+                construct=next(n for n in walk_nodes(function['body']) if n['op']=='construct')
+                constructor=by_id[construct['invocation']['target']]
+                fields=[n for n in constructor['body']['statements'] if n['op']=='initialize-field']
+                self.assertEqual([n['field']['name'] for n in fields],['first','second','cleanups','value'])
+                calls=[n for n in walk_nodes(constructor['body']) if n['op']=='call' and n['target']==functions['default_value']['id']]
+                self.assertEqual(len(calls),1 if name=='default_catch' else 0)
+                for value in (0,19,4294967295):
+                    trace=self.trace(name,[value],profile=profile)
+                    native=run(str(self.native[profile['id']]),name,str(value))
+                    self.assertEqual(trace['outcome'],{'kind':'normal','value':value if expected is None else expected})
+                    self.assertEqual(native.stdout.strip(),'normal '+str(value if expected is None else expected))
+                    self.assertEqual(trace['live_resources'],[])
+                    directory=self.work/'default-traces'/profile['id'];directory.mkdir(parents=True,exist_ok=True)
+                    (directory/(name+'-'+str(value)+'.json')).write_text(json.dumps({'arguments':[value],'reference':trace,
+                        'native_stdout':native.stdout,'native_stderr':native.stderr},indent=2))
+            for value in (0,19,4294967295):
+                trace=self.trace('default_twice',[value],profile=profile)
+                native=run(str(self.native[profile['id']]),'default_twice',str(value))
+                self.assertEqual(trace['outcome'],{'kind':'normal','value':4})
+                self.assertEqual(native.stdout.strip(),'normal 4')
+                directory=self.work/'default-traces'/profile['id'];directory.mkdir(parents=True,exist_ok=True)
+                (directory/('default_twice-'+str(value)+'.json')).write_text(json.dumps({'arguments':[value],
+                    'reference':trace,'native_stdout':native.stdout,'native_stderr':native.stderr},indent=2))
+        self.assertEqual(self.trace('default_uninitialized')['outcome']['kind'],'undefined')
+        self.assertEqual(self.functions()['bitfield_record']['closure_status'],'unsupported')
+        self.assertTrue(any('bit-field' in item['reason'] for item in self.functions()['BitFieldRecord::BitFieldRecord']['unsupported']))
+
     def test_scalar_consumers_reject_extension_and_schema_rejects_mutations(self):
         with self.assertRaises(IRError):
             validate_scalar(self.report)
