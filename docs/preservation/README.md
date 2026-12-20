@@ -72,6 +72,31 @@ generated model copies, both during assessment and on a later freshness check.
 Artifacts must remain immutable; publication and
 the digest/checking implementation remain trusted.
 
+`cpp_contracts.preservation.operand.assess_scalar_operand` joins a fresh scalar
+source assessment to an existing literal AnTT operand. Alongside the four source
+input paths, output directory and concrete `AnTTTools`, it requires
+`operand_directory` (actual `Lib.antt` and `Scalar.antt`), `operand_namespace`,
+`original_ir`, `original_binding`, `profile_id` and canonical `target_id`.
+The original IR and binding must match the freshly extracted entire function,
+typed contract, source revision, machine types, toolchain and observing context.
+All original source targets remain in the embedded source assessment.
+
+The actual operand modules are copied unchanged under their original namespace;
+only package declarations needed to import that namespace are generated. The
+scalar interpretation must be the installed public semantics. Three mandatory
+roots check AST→V, AST→imported operand and V→imported operand, universally over
+the original unsigned machine domains. The independent AST reifier supplies the
+source term; the existing serializer supplies V. Hashes identify the imported
+bytes while actual AnTT and both kernels establish equality with no axioms.
+The report remains globally `unproved`. It does not establish machine ABI,
+backend, process or compiler composition, or prove the retained source contract.
+
+`require_current_scalar_operand_inputs` additionally checks literal operand,
+original IR/binding, imported package, theorem, log and source freshness. A
+changed operand or observing command cannot reuse the previous relation.
+Wrong operands that do not satisfy the equality remain rejected obligations;
+their rejection is not a checked negative theorem or a source violation.
+
 The trusted base explicitly includes Clang parsing/type checking, low-level AST
 capture, the adequacy of this restricted C++ AST model, IR reification and the
 declared interpreter semantics, AnTT elaboration/kernels/native Nat, installed
