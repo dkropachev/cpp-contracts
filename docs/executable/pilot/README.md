@@ -34,6 +34,13 @@ selection to check freshness. The shared source APIs use Clang/native AST
 tooling. Neither pilot API checks a theorem, builds Rattle MIR/backend artifacts
 or executes the pilot, and an extracted body is not a proof.
 
+The [actual gate source map 003](gate-source-scope-003.md) completed under its
+frozen configured context with both source-input passes and all joins. It
+retains unsupported gate/optional bodies and the unselected engagement helper.
+The producer/Run exited 1 with an unproved map; the controller separately
+failed cleanup parsing with exit 2, preserved alongside an independent absence
+receipt. No source-to-executable edge was proved.
+
 `check_composition_inputs` consumes the public #17 `revalidate_composed` API,
 which also invokes #15's public source-operand freshness check. The selected
 canonical target and profile must match the actual retained source relation.
