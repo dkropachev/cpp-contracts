@@ -72,3 +72,39 @@ explicitly invalid/stale, and its earlier raw logs are historical evidence.
 The new CPU fixture uses a fresh output; subsequent runners enforce resolved
 output ownership and absence before elaboration. The pinned model inputs and
 original DEV source, MIR and ELF were unchanged.
+
+`reify_mir_function` extracts a bounded candidate `Named<PackedFunction>` from
+the retained MIR. `mir_interface_goal(candidate, expected_id=...)` emits
+independent reference-decoder obligations. The actual selected main occupies
+119 bytes at offset112, including its 97-byte packed item at offset134.
+Its canonical `without_body` interface is 12 bytes. The checked roots establish
+the pinned `format.read` results for these literals, the independently fixed
+main identifier, no parameters, unsigned8 result, and the canonical header's
+ABI signature. They instantiate the structural `HasBody` with that literal
+name and interface. All nine roots passed both kernels without transitive
+axioms; the complete command still exited1 at the loaded global `ac`/`lem`
+guard. Coherent candidate mutations to unsigned32 result or a different
+function identifier were rejected at the fixed result or identity goal.
+
+This extractor is untrusted. The bounded goals contain the selected bytes,
+not the whole 9,381,708-byte MIR. The outer scanner supplies offsets and a
+candidate crate position; it does not prove full-file `read_file`, membership
+in the 14-crate `Program.theorem`, or the compiler's emitted object interface.
+The body remains an opaque literal `Raw` value at this stage. The Python API
+always reports `unproved`; consumers must check emitted goals and retain
+these missing joins. Only nongeneric primitive scalar headers with `Start`
+entry are supported. Larger than64KiB spans and other headers are rejected.
+
+The next semantic obligation is stronger than a fixed return-register result.
+Upstream `HasCrate` requires `HasCompiled` for every function and declaration.
+Its `IsCode` premise contains an actual source plan and `Runs` for programs
+with the relevant function and declaration bindings. `HoldsFunction.runs`
+similarly requires the baseline `FunctionCode` relation or the optimizing
+`RunsWhenLinked` simulation. The selected source main calls another function;
+a local main lookup alone does not fix that callee's behavior. Replacing it
+with a constant-return function requires the actual global rewrite relation,
+not just the source contract's result. The bounded next step is to decode this
+small body's MIR instructions, bind its callee to the unchanged verified
+function, and construct the corresponding typed rewrite/plan relation before
+attempting `HasCrate`/`IsPiece`. Full-file membership, whole-program simulation,
+runtime/load composition and the concrete closed build theorem remain open.

@@ -20,6 +20,59 @@ from cpp_contracts.executable.codegen.certificate import prepare_compilation_cer
 from cpp_contracts.executable.codegen.elf import (
     elf_parser_goal, raw_instruction_goal, reify_elf, scalar_abi_goal,
     scalar_body_goal, scalar_cpu_goal, scalar_fragment_sources, scalar_object_goal)
+from cpp_contracts.executable.codegen.mir import mir_interface_goal, reify_mir_function
+
+
+class LiteralMirInterfaceTests(unittest.TestCase):
+    """Untrusted span extraction, not full-file or Program proof fixtures."""
+
+    @staticmethod
+    def envelope(function_id=123, copies=1):
+        # Nongeneric []→u8; one packed u32 variable uses encoded count2.
+        payload = bytes([0, 0, 0, 6, 0, 2, 2, 0, 0, 0, 6, 2, 0, 0])
+        named = (function_id.to_bytes(8, "little") + bytes([4]) + b"main"
+                 + len(payload).to_bytes(4, "little") + payload)
+        return (bytes([128, 0, 0, 0]) + function_id.to_bytes(8, "little")
+                + bytes([1, copies]) + named * copies + bytes(10))
+
+    def test_raw_count_and_canonical_header_use_exact_pinned_conventions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.mir"
+            path.write_bytes(self.envelope())
+            candidate = reify_mir_function(path, function_id=123)
+            self.assertEqual(candidate["variables"], ["Ty.Int IntTy.U32"])
+            self.assertEqual(candidate["body_count"], 0)
+            self.assertEqual(candidate["interface_bytes"], [8, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0])
+            goal = mir_interface_goal(candidate, expected_id=123)
+            self.assertIn("selected.result ≡ Ty.Int IntTy.U8", goal)
+            self.assertIn("format.read item_bytes ≡ some (selected, [])", goal)
+            self.assertEqual(candidate["status"], "unproved")
+
+    def test_duplicate_truncated_and_oversized_selected_spans_fail(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.mir"
+            for data, limit in ((self.envelope(copies=2), 65536),
+                                (self.envelope()[:25], 65536),
+                                (self.envelope(), 10)):
+                path.write_bytes(data)
+                with self.subTest(length=len(data), limit=limit), self.assertRaises(BackendError):
+                    reify_mir_function(path, function_id=123, max_span=limit)
+
+    def test_other_file_bytes_do_not_become_proved_membership(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.mir"
+            data = bytearray(self.envelope())
+            path.write_bytes(data)
+            before = reify_mir_function(path, function_id=123)
+            data[-1] = 255
+            path.write_bytes(data)
+            after = reify_mir_function(path, function_id=123)
+            self.assertNotEqual(before["sha256"], after["sha256"])
+            self.assertEqual(before["named_bytes"], after["named_bytes"])
+            self.assertEqual(after["status"], "unproved")
+            goal = mir_interface_goal(after, expected_id=124)
+            self.assertIn("named.id ≡ 124", goal)
+            self.assertIn("id = 123;", goal)
 
 
 class LiteralElfTests(unittest.TestCase):
