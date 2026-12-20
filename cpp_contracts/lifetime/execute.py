@@ -1,0 +1,175 @@
+"""Concrete record transitions; differential evidence only, never a proof verdict."""
+
+from cpp_contracts.ir.execute import Machine, Completion, Pointer, _json
+from cpp_contracts.ir.schema import IRError
+
+
+class LifetimeMachine(Machine):
+    def __init__(self, *arguments, **options):
+        super().__init__(*arguments, **options)
+        self.record_cleanups = {}
+
+    def record_pointer(self, node):
+        pointer = self.env.get(node["variable"])
+        if pointer is None:
+            self.undefined(node, "record reference before storage reservation")
+        obj = self.heap[pointer.object]
+        if obj["type"]["kind"] == "reference":
+            pointer = self.load(pointer, {**node, "type": obj["type"]})
+            obj = self.heap[pointer.object]
+        if obj.get("record_state") not in {"constructing", "alive", "destroying"}:
+            self.undefined(node, "access outside record lifetime")
+        return pointer
+
+    def field_pointer(self, node):
+        receiver = self.expression(node["receiver"])
+        obj = self.heap[receiver.object]
+        if obj.get("record_state") not in {"constructing", "alive", "destroying"}:
+            self.undefined(node, "field access outside record lifetime")
+        return obj["fields"][node["name"]]
+
+    def place(self, node):
+        if node["op"] == "field":
+            self.tick(node)
+            pointer = self.field_pointer(node)
+            self.object(pointer, node, node["type"])
+            return pointer
+        return super().place(node)
+
+    def expression(self, node):
+        if node["op"] == "record-reference":
+            self.tick(node)
+            return self.record_pointer(node)
+        if node["op"] == "destroy":
+            self.tick(node)
+            pointer = self.expression(node["receiver"])
+            record = self.heap[pointer.object]
+            if record.get("record_state") != "alive":
+                self.undefined(node, "destructor requires a live completed object")
+            record.update(record_state="destroying", alive=False)
+            self.event("destructor-begin", node, object=pointer.object)
+            try:
+                self.expression(node["invocation"])
+            finally:
+                # Scalar fields have trivial destruction; record subobjects are
+                # rejected at extraction, never silently skipped on unwinding.
+                for field in reversed(list(record["fields"].values())):
+                    if self.heap[field.object]["alive"]:
+                        self.end(field, node)
+                record["record_state"] = "dead"
+                self.event("destructor-end", node, object=pointer.object)
+            return None
+        return super().expression(node)
+
+    def cleanup_scope(self, objects, node, active):
+        if active is not None and active.kind not in {"return", "break", "continue", "exception"}:
+            return active
+        for variable, pointer in reversed(objects):
+            try:
+                cleanup = self.record_cleanups.pop(pointer.object, None)
+                if cleanup is None:
+                    self.end(pointer, node)
+                else:
+                    self.expression(cleanup)
+            except Completion as abrupt:
+                if active is not None and active.kind == "exception" and abrupt.kind == "exception":
+                    return Completion("terminate", node=abrupt.node, reason="destructor threw during exception unwinding")
+                active = abrupt
+                if abrupt.kind not in {"exception", "return", "break", "continue"}:
+                    return abrupt
+            finally:
+                self.env.pop(variable, None)
+        return active
+
+    def statement(self, node):
+        if isinstance(node, dict) and node["op"] == "scope":
+            self.tick(node)
+            self.scopes.append([])
+            active = None
+            try:
+                for statement in node["statements"]:
+                    self.statement(statement)
+            except Completion as completion:
+                active = completion
+            objects = self.scopes.pop()
+            active = self.cleanup_scope(objects, node, active)
+            if active is not None:
+                raise active
+            return
+        if isinstance(node, dict) and node["op"] == "initialize-field":
+            self.tick(node)
+            pointer = self.field_pointer(node["field"])
+            value = self.expression(node["value"]) if node["value"] is not None else None
+            self.begin(pointer, value, node["value"] is not None, node)
+            return
+        if isinstance(node, dict) and node["op"] == "construct":
+            self.tick(node)
+            variable = node["variable"]
+            pointer = self.reserve(variable["type"], "automatic-record", node)
+            record = self.heap[pointer.object]
+            record.update(record_state="constructing", fields={})
+            for field in variable["type"]["fields"]:
+                record["fields"][field["name"]] = self.reserve(field["type"], "record-field", node)
+            self.env[variable["id"]] = pointer
+            self.event("constructor-begin", node, object=pointer.object)
+            try:
+                self.expression(node["invocation"])
+            except Completion as completion:
+                if completion.kind == "exception":
+                    for field in reversed(list(record["fields"].values())):
+                        if self.heap[field.object]["alive"]:
+                            self.end(field, node)
+                    record["record_state"] = "failed-construction"
+                    self.event("constructor-failed", node, object=pointer.object)
+                self.env.pop(variable["id"], None)
+                raise
+            record.update(record_state="alive", alive=True, initialized=True)
+            self.record_cleanups[pointer.object] = node["cleanup"]
+            self.scopes[-1].append((variable["id"], pointer))
+            self.event("constructor-complete", node, object=pointer.object)
+            return
+        return super().statement(node)
+
+
+def execute(report, profile_id, function_id, arguments, *, step_limit=10000, allocation_failure_at=None):
+    from .schema import validate, implementation_identity
+    validate(report)
+    if report["implementation"]["fingerprint"] != implementation_identity()["fingerprint"]:
+        raise IRError("lifetime implementation changed; re-extract before execution")
+    if step_limit <= 0 or (allocation_failure_at is not None and allocation_failure_at < 1):
+        raise IRError("invalid execution bound or allocation failure index")
+    profile = next((p for p in report["profiles"] if p["id"] == profile_id), None)
+    if profile is None or profile["status"] != "extracted":
+        raise IRError("profile was not extracted")
+    machine = LifetimeMachine(profile["functions"], step_limit, allocation_failure_at, profile_id.rsplit("-", 1)[0])
+    function = machine.functions.get(function_id)
+    if function is None:
+        raise IRError("unknown canonical function identity")
+    if function["extraction_status"] == "extracted":
+        if len(arguments) != len(function["parameters"]):
+            raise IRError("incorrect argument count")
+        for parameter, value in zip(function["parameters"], arguments):
+            type_ = parameter["type"]
+            if type_["kind"] in {"integer", "bool"}:
+                if not isinstance(value, int) or machine.integral(value, type_, None) != value:
+                    raise IRError("entry argument outside its machine domain")
+            else:
+                raise IRError("entry aliases/records require an explicit external-memory model")
+    try:
+        value = machine.call(function_id, arguments)
+        outcome = {"kind": "normal", "value": _json(value)}
+    except Completion as completion:
+        outcome = {"kind": completion.kind, "value": _json(completion.value), "reason": completion.reason,
+                   "exception_type": completion.exception_type, "node": completion.node["id"] if completion.node else None,
+                   "source": completion.node["source"] if completion.node else None}
+    except RecursionError:
+        outcome = {"kind": "unproved", "reason": "reference executor stack bound exhausted"}
+    heap = {}
+    for key, value in machine.heap.items():
+        heap[key] = {k: _json(v) for k, v in value.items() if k != "fields"}
+        if "fields" in value:
+            heap[key]["fields"] = {name: _json(ptr) for name, ptr in value["fields"].items()}
+    return {"kind": "reference-trace", "proof_status": "unproved", "profile": profile_id,
+            "function": function_id, "source_revision": report["source_revision"],
+            "ir_fingerprint": function["ir_fingerprint"], "outcome": outcome, "trace": machine.trace, "heap": heap,
+            "live_resources": [key for key, obj in machine.heap.items() if obj["storage"] == "scalar-new" and obj["alive"]]}
