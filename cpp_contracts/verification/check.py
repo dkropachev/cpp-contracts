@@ -268,13 +268,16 @@ def provenance(ir, profile, function, contract, contracts, tools, *, strategy=No
     return {**data, "fingerprint": digest(data)}
 
 
-def source_inputs(source_root, compilation_database, profiles, toolchain_lock, *, extension=None, **options):
+def source_inputs(source_root, compilation_database, profiles, toolchain_lock, *, extension=None,
+                  selected_definitions=None, **options):
+    selection = {} if selected_definitions is None else {"selected_definitions": selected_definitions}
+    expected_implementation = current_implementation(extension=extension, **selection)
     original = inventory(source_root, compilation_database, profiles, toolchain_lock, **options)
     contracts = lint(original, library=options.get("library"))
     if contracts["status"] != "passed":
         raise VerificationError("contract lint failed: " + json.dumps(contracts["diagnostics"]))
-    ir = extract_ir(source_root, compilation_database, profiles, toolchain_lock, extension=extension, **options)
-    expected_implementation = current_implementation(extension=extension)
+    ir = extract_ir(source_root, compilation_database, profiles, toolchain_lock,
+                    extension=extension, **selection, **options)
     if ir["implementation"] != expected_implementation:
         raise VerificationError("extractor implementation changed")
     joined = {(entry["profile_id"], entry["target_id"]): entry for entry in contracts["contracts"]}
@@ -288,7 +291,7 @@ def source_inputs(source_root, compilation_database, profiles, toolchain_lock, *
 
 def verify(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, *,
            selected_profiles=None, include_prefixes=(".",), exclude_prefixes=(), library=None, counterexamples=None,
-           parse_excluded_translation_units=False, strategy=None, proof_scope="full"):
+           parse_excluded_translation_units=False, strategy=None, proof_scope="full", selected_definitions=None):
     """Extract actual current C++ and check generated obligations with real tools.
 
     No API accepts a handwritten Rattle program as evidence for original source.
@@ -310,7 +313,7 @@ def verify(source_root, compilation_database, profiles, toolchain_lock, output_d
     options = {"selected_profiles": selected_profiles, "include_prefixes": include_prefixes,
                "exclude_prefixes": exclude_prefixes, "library": library,
                "parse_excluded_translation_units": parse_excluded_translation_units,
-               "extension": getattr(strategy, "extension", None)}
+               "extension": getattr(strategy, "extension", None), "selected_definitions": selected_definitions}
     ir, contracts, joined = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
     if ir["semantics"] != strategy.semantics or ir["schema_version"] != strategy.schema_version:
         raise VerificationError("verification strategy does not match the extracted IR dialect")
@@ -327,6 +330,8 @@ def verify(source_root, compilation_database, profiles, toolchain_lock, output_d
             assumption for profile in ir["profiles"] for function in profile["functions"] for assumption in function["assumptions"]}),
         "progress": "no bounded-safety, termination or eventual-completion claims are inferred",
         "inputs_fingerprint": inputs_fingerprint, "strategy": strategy_before, "backend": identity["backend"], "profiles": []}
+    if "selected_definitions" in ir:
+        report["selected_definitions"] = ir["selected_definitions"]
     for profile in ir["profiles"]:
         result = {"id": profile["id"], "status": "checked" if profile["status"] == "extracted" else profile["status"], "reason": profile["reason"], "functions": []}
         report["profiles"].append(result)

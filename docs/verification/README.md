@@ -131,6 +131,16 @@ The verification test suite reads `CPP_CONTRACTS_TEST_BUILD_JOBS` and
 Every test-created `ProofTools`, including the two during-proof freshness races,
 uses these settings. Their defaults are 2 and 12000 respectively.
 
+`verify`, `assess_source_contracts` and `source_inputs` also accept an explicit
+`selected_definitions` tuple of canonical function IDs for compiler-selected
+supporting definitions. The installed extractor validates this selection and
+binds its actual source contexts and implementation identity. Only extraction
+receives the selection: inventory and annotation scope stay unchanged. The same
+selection is used for final source re-extraction. Supporting definitions remain
+actual bodies in the complete IR supplied to the strategy; selecting a body
+does not prove it or permit an internal-call axiom. The scalar strategy still
+rejects calls. `None` preserves the default extractor call.
+
 ## Results and artifacts
 
 Annotation state `pending`/`ready` is separate from these proof outcomes:
