@@ -2,8 +2,9 @@
 
 Issue [#15](https://github.com/dkropachev/cpp-contracts/issues/15) remains open.
 This component checks an actual-source-linked **AST-model → verification-IR**
-relation for a restricted scalar fragment. It does not establish ISO C++ model
-adequacy, IR-to-Rattle-MIR correspondence, heap/lifetime/exception preservation,
+relation for declared scalar, stateful, call, flat-record and loop fragments.
+It does not establish ISO C++ model adequacy, IR-to-Rattle-MIR correspondence,
+complete heap/lifetime/exception preservation,
 backend preservation or an executable guarantee. These remain required work,
 including the semantic extensions from #10 and actual MIR checks from #9.
 
@@ -53,9 +54,9 @@ wrong translations; its output is an obligation, never an assurance verdict.
 
 The assessment always remains `unproved` (or a more specific unsupported/tool
 failure), even when its AST-model relation is `checked`. It is not a source or
-executable proof report. Current checker support identifies standalone host
-AnTT binaries as development tools, without claiming the accepted full Rattle
-environment. No proof cache or previous success is reused. Time limits, failed
+executable proof report. Current integration checks use accepted image `7702c5d1…`,
+AnTT `4e11af36…` and core `6db11133…`. Using those tools does not supply the
+missing actual MIR theorem. No proof cache or previous success is reused. Time limits, failed
 proofs and tool errors remain distinct; no failure alone establishes violation.
 
 Reports retain exact commands, exit codes, logs and their hashes, both-kernel
@@ -105,10 +106,10 @@ constructors, move constructors, methods, destructors, default member
 initializers and reverse completed-object cleanup on normal and exceptional
 paths. Each call body comes from its original canonical source definition.
 Recursion, virtual/implicit/defaulted members, record subobjects, bases,
-temporaries, arrays, placement allocation and source loop induction remain
-pending. The additional `loop_cleanup` fixture is explicitly unsupported;
-the 16 checked record representatives mean the original 15 plus
-`zero_argument_cleanup`, and do not include that loop.
+temporaries, arrays and placement allocation remain pending. The stateful
+entry point keeps loops unsupported; the explicit loop entry point below also
+checks the unchanged `loop_cleanup` representative. The original 15 record
+representatives plus `zero_argument_cleanup` remain checked.
 
 Every static allocation-failure and exception-storage choice is explicit.
 The v2 relation quantifies **all natural environmental values**, with zero
@@ -118,7 +119,7 @@ generated MIR contract. The generic checked `failure_nonzero` lemma supports
 these exhaustive constructor cases. No environmental `< 2` premise or unchecked
 normalization bridge is used. Original source parameters remain universally quantified over their
 actual machine domains. No failure choice or source input is excluded to make
-the check pass. The full subobject/partial-construction, loop and compiler-MIR
+the check pass. The full subobject/partial-construction and compiler-MIR
 source bridge required by #15 is not complete.
 
 Source-object addresses deliberately differ from IR addresses. The checked
@@ -186,3 +187,44 @@ exclude such paths by strengthening preconditions. It admits complete return
 and throwing paths; hosted-main and coroutine special rules are outside this
 unsigned free-function fragment. A fallthrough is never modeled as a normal
 zero result or accepted running-state outcome.
+
+## Independent source loops
+
+`assess_loops(..., loop_bounds={canonical_while_id: 2}, source_bound=2)` and
+`LoopCorrespondenceStrategy` opt into one lexical root `while` with stationary
+scalar storage and its actual typed source invariant. The original AST rule
+reifies the condition, body, parameter declarations and invariant independently
+of V. It joins the original while extent and canonical call context to the
+public V while. Loops in callees or conditional/nested entries, loop-local
+allocation/declarations, abrupt control and calls inside the body are explicitly
+unsupported by this rule. The unchanged `loop_cleanup` has flat-record
+construction/cleanup around its scalar loop; all original sixteen record
+representatives are retained alongside this seventeenth representative.
+
+The generated obligations include the whole-function AST→V relation, loop entry
+and result relations, invariant establishment, an arbitrary-store backedge
+invariant theorem, independent source and V no-cutoff theorems, and both
+unbounded traces. Source parameters keep their full machine domains and every
+environmental argument ranges over all Nat. A running-entry premise in the
+local loop lemmas describes control reaching that loop; the whole-function
+relation retains the original input domain and requires no such premise.
+
+`AstLoops.antt` defines source transitions with the independent AST evaluator.
+Its generic `source_expansion` and `source_adequate` lemmas are checked by both
+kernels: for arbitrary fuel, source condition/body, inputs and store, a
+non-cutoff source expansion constructs an inductive unbounded `Trace` of the
+source transitions. Only the generic `Tick`/`Trace` mathematics is shared with
+the V loop library. The V trace uses the public V interpreter's separate
+adequacy theorem. Thus expansion bounds are proof search configuration, not
+execution limits or additional source preconditions. Equal source/V cutoff
+results cannot certify a loop because both no-cutoff roots are mandatory.
+
+Every generated named root is independently checked by both kernels and is
+retained in the shared verifier manifest. Actual wrong-loop translation,
+insufficient bounds on both sides and a fresh false source backedge invariant
+reject elaboration. These are failed obligations, not checked negative
+theorems or claims of invalid native execution. `require_current_inputs`
+requires the same explicit source and V bound configuration in addition to
+all existing source/model/tool freshness checks. The loop component and its
+shared source obligations remain globally unproved until the actual selected
+Rattle MIR composition and remaining original #15 criteria are checked.

@@ -51,6 +51,15 @@ class StateCorrespondenceStrategy:
         manifest = self.delegate.generate_source_contracts(*arguments, **options)
         return self._append(manifest, *arguments, **options)
 
+    def source_model(self, observation, contract):
+        return AstRecords(observation)
+
+    def target_model(self, ir, profile_id, function_id, contract, contracts):
+        return Reify(ir, profile_id, function_id, contracts)
+
+    def extra_relations(self, source, target, pairs, mapping, ordinal, root):
+        return (), ()
+
     def _append(self, manifest, ir, profile_id, function_id, contract, contracts, directory, rattle_root, antt_root):
         try:
             return self._append_checked_inputs(manifest, ir, profile_id, function_id, contract, contracts, directory)
@@ -73,8 +82,11 @@ class StateCorrespondenceStrategy:
         observations = [o for o in actual_profile["observations"] if o["target_id"] == function_id]
         if not observations or sorted(o["context"] for o in observations) != sorted(function["observing_contexts"]):
             raise Unsupported("missing or duplicated original AST contexts")
-        target = Reify(ir, profile_id, function_id, contracts)
+        target = self.target_model(ir, profile_id, function_id, contract, contracts)
         root = Path(directory)
+        encoding = json.loads((root / "specification/inputs/encoding.json").read_text())
+        if encoding["program"] != json.loads(json.dumps(target.program)) or encoding["inputs"] != target.inputs:
+            raise Unsupported("relation target differs from the actual shared public source encoding")
         specification = root / "specification/src/Lib.antt"
         obligations = root / "antt/src/Lib.antt"
         # Import the shared public source interpretation directly. No duplicate
@@ -91,7 +103,7 @@ class StateCorrespondenceStrategy:
         ranges = source_ranges(target.inputs)
         binders = " ".join(f"({p} : ℕ) →" for p in params)
         for ordinal, observation in enumerate(observations):
-            source = AstRecords(observation)
+            source = self.source_model(observation, contract)
             pairs = related_objects(source, target)
             mapping = related_inputs(source, target)
             env = "0"
@@ -118,6 +130,9 @@ class StateCorrespondenceStrategy:
                 "objects": source.objects, "object_relation": pairs, "input_relation": mapping,
                 "shared_ir_operand": "cpp_contracts_checked.source", "ast_model": AST_SEMANTICS}, indent=2))
             paths.append(metadata)
+            extra_paths, extra_theorems = self.extra_relations(source, target, pairs, mapping, ordinal, root)
+            paths.extend(extra_paths)
+            theorems.extend(extra_theorems)
         obligations.write_text("".join(extra_imports) + obligations.read_text() + additions)
         return replace(manifest, files=tuple(dict.fromkeys((*manifest.files, *paths))),
                        source_contracts=(*manifest.source_contracts, *theorems))

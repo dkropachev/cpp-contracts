@@ -16,14 +16,14 @@ def source_ranges(inputs):
     return [f"p{i} < {2 ** data['type']['bits']}" for i, data in enumerate(inputs) if data["kind"] == "source-parameter"]
 
 
-def source_proof_clauses(name, inputs):
+def source_proof_clauses(name, inputs, extra=()):
     """Exact public V domain: zero succeeds, every successor fails.
 
     Every environmental Nat is covered, including every u64 MIR argument.
     No boolean-bound premise or stronger source precondition is added.
     """
     params = ["p" + str(i) for i in range(len(inputs))]
-    hypotheses = ["h" + str(i) for i, data in enumerate(inputs) if data["kind"] == "source-parameter"]
+    hypotheses = ["h" + str(i) for i, data in enumerate(inputs) if data["kind"] == "source-parameter"] + list(extra)
     choices = [i for i, data in enumerate(inputs) if data["kind"] != "source-parameter"]
     clauses = []
     def descend(offset, patterns, nonzero):
@@ -500,6 +500,12 @@ def generate_state(observation, ir, profile, function, contract, contracts, dire
         target = Reify(ir, profile["id"], function["id"], contracts)
     except IRUnsupported as error:
         raise Unsupported(str(error)) from error
+    return write_state_project(observation, ir, profile, function, contract, contracts, source, target, directory, antt_root)
+
+
+def write_state_project(observation, ir, profile, function, contract, contracts, source, target, directory, antt_root):
+    """Emit already independently constructed interpretations, never a verdict."""
+    from cpp_contracts.lifetime.components import OPERATIONS
     pairs = related_objects(source, target)
     input_map = related_inputs(source, target)
     params = ["p" + str(i) for i in range(len(target.inputs))]
