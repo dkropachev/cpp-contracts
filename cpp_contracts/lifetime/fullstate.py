@@ -81,7 +81,7 @@ def generate(text,inputs,cells):
             index=successor(address) if address<cells else far
             selected=['summary_equal_self']+lemmas
             if address==cells:selected+=['summary_far rest']
-            tactic='summary_simplify (λ witness trivial. simp ('+', '.join(selected)+') (grind only ('+', '.join(hypotheses)+')))'
+            tactic='summary_simplify (λ witness trivial. simp ('+', '.join(selected)+') (grind only ('+', '.join(hypotheses or ['trivial'])+')))'
             proof+='source_form '+' '.join(patterns+[index]+hypotheses)+' = '+tactic+'\n'
     proof+='pub source_zero_tail : '+binders+' → '+' → '.join(ranges+[f'ltb cell_index {cells} ≡ false','source '+call+' ≡ 0'])+'\n'
     proof+='source_zero_tail '+' '.join(params+['cell_index']+hypotheses+['outside'])+' = rw (source_form '+' '.join(params+['cell_index']+hypotheses)+') (summary_simplify (λ witness trivial. simp (summary_equal_self, summary_outside cell_index outside) (grind only (outside))))\n'

@@ -21,12 +21,14 @@ ENVIRONMENT=Path(os.environ.get('CPP_CONTRACTS_ENVIRONMENT',Path(__file__).paren
 ANTT=Path(os.environ.get('ANTT','/usr/local/bin/antt'))
 CORE=Path(os.environ.get('ANTT_CORE','/usr/local/bin/antt-core'))
 RATTLE=Path(os.environ.get('RATTLE_SOURCE','/opt/rattle/rattle'))
-POSITIVE=('normal','transfer','nested','exceptional','allocation_catch','exception_payload','initializer_failure','destructor_exception','escaping_payload','default_override','default_defaults','default_catch','default_twice','default_observe','default_observe_twice')
-POST={'normal':'result == 1','transfer':'result == old(value)','nested':'result == 2','exceptional':'result == 1','allocation_catch':'result <= 1','exception_payload':'result == old(value)','initializer_failure':'result == 5','destructor_exception':'result == 1','default_override':'result == old(value)','default_catch':'result == 41','default_twice':'result == 4','default_defaults':'result == 2','default_observe':'result == 1','default_observe_twice':'result == 2'}
+POSITIVE=('normal','transfer','nested','exceptional','allocation_catch','exception_payload','initializer_failure','destructor_exception','escaping_payload','default_override','default_defaults','default_catch','default_twice','default_observe','default_observe_twice','zero_argument_cleanup')
+POST={'zero_argument_cleanup':'result == 1','normal':'result == 1','transfer':'result == old(value)','nested':'result == 2','exceptional':'result == 1','allocation_catch':'result <= 1','exception_payload':'result == old(value)','initializer_failure':'result == 5','destructor_exception':'result == 1','default_override':'result == old(value)','default_catch':'result == 41','default_twice':'result == 4','default_defaults':'result == 2','default_observe':'result == 1','default_observe_twice':'result == 2'}
 
 
 
 def expected_cases(name):
+    if name == 'zero_argument_cleanup':
+        name = 'normal'
     counts={'normal':1,'transfer':1,'nested':2,'exceptional':2,'exception_payload':2,'allocation_catch':2,'initializer_failure':2,'destructor_exception':1,'escaping_payload':1,'default_override':0,'default_catch':1,'default_twice':0,'default_defaults':0,'default_observe':0,'default_observe_twice':0}
     cases=[]
     for choices in itertools.product((0,1),repeat=counts[name]):
@@ -231,6 +233,17 @@ class LifetimeComponentTests(unittest.TestCase):
                 manifest=LifetimeStrategy(expected_outcomes={function['id']:expected_cases(name)}).generate(
                     self.ir,'c++23-dev',function['id'],contract,self.contracts,project,self.tools.rattle_root,self.tools.antt_root)
                 self.check_project(project,manifest.source_contracts)
+
+    def test_parameter_free_source_cleanup_has_checked_full_store_relation(self):
+        # This real source entry checks helper/constructor/destructor closure
+        # and both allocation outcomes without source-parameter hypotheses.
+        function = self.functions['zero_argument_cleanup']
+        self.assertEqual(function['parameters'], [])
+        project = self.artifacts/'full-state-zero-argument'
+        manifest = LifetimeStrategy(expected_outcomes={function['id']:expected_cases('zero_argument_cleanup')}).generate(
+            self.ir, 'c++23-dev', function['id'], self.joined['c++23-dev', function['id']],
+            self.contracts, project, self.tools.rattle_root, self.tools.antt_root)
+        self.check_project(project, manifest.source_contracts)
 
     def test_wrong_full_store_summary_is_rejected(self):
         function=self.functions['normal'];contract=self.joined['c++23-dev',function['id']]
