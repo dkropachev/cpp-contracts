@@ -9,6 +9,8 @@ import errno
 from dataclasses import replace
 import json
 import os
+import signal
+import sys
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from cpp_contracts.contracts import lint, scaffold
 from cpp_contracts.contracts.sidecars import stub
@@ -186,6 +189,127 @@ class VerificationTests(unittest.TestCase):
         process = subprocess.run([ANTT, "check", "src"], cwd=project / "antt", capture_output=True, text=True,
                                  env={**os.environ, "ANTT_CACHE_DIR": str(cache)}, timeout=120)
         return process, cache
+
+    def test_interrupted_checker_is_terminated_with_its_descendant(self):
+        directory = Path(tempfile.mkdtemp(dir=self.temporary.name))
+        marker = directory / "processes.json"
+        checker = directory / "checker.py"
+        checker.write_text("import json, os, pathlib, subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "pathlib.Path(sys.argv[1]).write_text(json.dumps([os.getpid(), child.pid]))\n"
+            "time.sleep(60)\n")
+        driver = directory / "driver.py"
+        driver.write_text("import pathlib, sys\nfrom cpp_contracts.verification.check import invoke\n"
+            "try:\n    invoke([sys.executable, sys.argv[1], sys.argv[2]], pathlib.Path(sys.argv[1]).parent, "
+            "pathlib.Path(sys.argv[1]).with_suffix('.log'), timeout=30)\n"
+            "except KeyboardInterrupt:\n    raise SystemExit(42)\n")
+        processes = []
+        process = subprocess.Popen([sys.executable, driver, checker, marker], start_new_session=True,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        def running(pid):
+            try:
+                text = Path(f"/proc/{pid}/stat").read_text()
+            except FileNotFoundError:
+                return False
+            return text[text.rfind(")") + 2:].split()[0] != "Z"
+        try:
+            deadline = time.monotonic() + 10
+            while not marker.exists() and time.monotonic() < deadline:
+                if process.poll() is not None:
+                    self.fail("checker driver exited before starting its child")
+                time.sleep(0.01)
+            self.assertTrue(marker.exists(), "checker did not start within the local bound")
+            processes = json.loads(marker.read_text())
+            self.assertEqual(os.getpgid(processes[0]), processes[0])
+            process.send_signal(signal.SIGINT)
+            self.assertEqual(process.wait(timeout=10), 42)
+            deadline = time.monotonic() + 5
+            while any(running(pid) for pid in processes) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertFalse(any(running(pid) for pid in processes), processes)
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait(timeout=5)
+            if not processes and marker.exists():
+                processes = json.loads(marker.read_text())
+            if processes:
+                try:
+                    os.killpg(processes[0], signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+
+    @unittest.skipUnless(RATTLE.is_dir(), "requires pinned proof repository identity")
+    def test_actual_declaration_groups_are_unsupported_at_top_and_nested_scopes(self):
+        directory = Path(tempfile.mkdtemp(dir=self.temporary.name))
+        root = directory / "source"
+        (root / "src").mkdir(parents=True)
+        source = root / "src/declarations.cc"
+        source.write_text("unsigned top(unsigned x) { unsigned y = (throw x, 0u); }\n"
+                          "unsigned nested(unsigned x) { { unsigned y = (throw x, 0u); } }\n")
+        subprocess.run(["clang++", "-std=c++23", "-fsyntax-only", source], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        database = root / "compile_commands.json"
+        database.write_text(json.dumps([{"directory": str(root), "file": "src/declarations.cc",
+                                         "arguments": ["clang++", "-c", "src/declarations.cc"]}]))
+        inputs = (root, database, *self.inputs[2:])
+        original = inventory(*inputs, **self.options)
+        scaffold(original)
+        for function in original["profiles"][0]["functions"]:
+            path = root / (function["owner"]["file"] + ".contracts.hpp")
+            declaration = stub(function)[0]
+            path.write_text(path.read_text().replace("//@ status pending\n" + declaration,
+                "//@ status ready\n//@ requires true\n//@ ensures true\n//@ throws false\n//@ modifies nothing\n" + declaration))
+        ir, contracts, joined = source_inputs(*inputs, **self.options)
+        functions = ir["profiles"][0]["functions"]
+        self.assertEqual(len(functions), 2)
+        for function in functions:
+            self.assertEqual(function["closure_status"], "extracted")
+            body = function["body"]
+            if function["qualified_name"] == "nested":
+                body = body["statements"][0]
+            self.assertIsInstance(body["statements"][0], list)
+            with self.subTest(function=function["qualified_name"]), self.assertRaisesRegex(Unsupported, "declaration groups"):
+                generate(function, joined["c++23-dev", function["id"]], directory / function["qualified_name"],
+                         RATTLE, RATTLE.parent / "antt")
+        report = verify(*inputs, directory / "verification", ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL), **self.options)
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual([f["outcome"] for f in report["profiles"][0]["functions"]], ["unsupported", "unsupported"])
+        self.assertTrue((directory / "verification/report.json").is_file())
+
+    @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file(), "requires actual source checker receipt")
+    def test_missing_optional_counterexample_generator_retains_completed_receipt(self):
+        # UNIT control flow only: the synthetic MIR marker below is not proof
+        # evidence. It never contributes to genuine MIR acceptance counts.
+        class NoCounterexampleStrategy:
+            protocol_version = ScalarStrategy.protocol_version
+            semantics = ScalarStrategy.semantics
+            schema_version = ScalarStrategy.schema_version
+            extension = None
+            external_assumptions = ()
+            identity = staticmethod(ScalarStrategy.identity)
+            generate = staticmethod(ScalarStrategy.generate)
+
+        tools = ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL)
+        completed = tools.check(self.project("broken"), proof_scope="source-contracts")
+        self.assertEqual(completed["outcome"], "unproved")
+        self.assertEqual(completed["checks"]["source_contract"]["exit_code"], 1)
+        self.assertEqual(completed["checks"]["ir_to_rattle_mir"]["status"], "unproved")
+        completed["checks"]["ir_to_rattle_mir"] = {
+            "status": "checked", "reason": "UNIT-ONLY synthetic branch marker; no MIR proof ran"}
+        directory = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "unit-only-report"
+        with patch.object(ProofTools, "check", side_effect=lambda *args, **kwargs: copy.deepcopy(completed)):
+            report = verify(*self.inputs, directory, tools, strategy=NoCounterexampleStrategy(),
+                            counterexamples={self.functions["broken"]["id"]: [0]}, **self.options)
+        target = next(f for f in report["profiles"][0]["functions"] if f["target_id"] == self.functions["broken"]["id"])
+        self.assertEqual(target["outcome"], "unproved")
+        self.assertEqual(target["counterevidence"], {"status": "unproved", "reason": "strategy has no counterexample generator"})
+        retained = json.loads((directory / target["binding"]["fingerprint"] / "result.json").read_text())
+        self.assertEqual(retained["checks"], completed["checks"])
+        self.assertEqual(retained["outcome"], "unproved")
+        self.assertEqual(retained["counterevidence"], target["counterevidence"])
+        self.assertIn("obligations", retained)
+        self.assertEqual(report["status"], "incomplete")
 
     def test_generate_exact_ir_and_universal_correspondence_clause(self):
         for name in CONDITIONS:

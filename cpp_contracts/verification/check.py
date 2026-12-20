@@ -79,6 +79,15 @@ def invoke(arguments, cwd, log, *, timeout, environment=None, stderr_log=None):
             process.wait()
             return {"status": "unproved", "reason": "checker time limit", "exit_code": None,
                     "log": str(log), "log_sha256": file_hash(log), "command": list(map(str, arguments)), "cwd": str(cwd)}
+        except BaseException:
+            # The checker has its own session, so terminal interruption of the
+            # caller does not terminate it or its descendants.
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            process.wait()
+            raise
     return {"status": "checked" if code == 0 else "unproved" if code in {1, 3} else "tool-error",
             "exit_code": code, "log": str(log), "log_sha256": file_hash(log), "command": list(map(str, arguments)), "cwd": str(cwd)}
 
@@ -363,15 +372,15 @@ def verify(source_root, compilation_database, profiles, toolchain_lock, output_d
                 counterexample_generator = getattr(strategy, "generate_counterexample", None)
                 if not callable(counterexample_generator):
                     item["counterevidence"] = {"status": "unproved", "reason": "strategy has no counterexample generator"}
-                    continue
-                evidence_project = counterexample_generator(ir, profile["id"], function["id"], contract, contracts,
-                                                            project, witness, tools.antt_root)
-                evidence = tools.check_counterexample(evidence_project)
-                if item["generated_inputs"] != snapshot(project):
-                    raise VerificationError("generated IR/program changed during counterexample checking")
-                item["counterevidence"] = {"arguments": witness, **evidence}
-                if evidence["status"] == "checked":
-                    item["outcome"] = "violated"
+                else:
+                    evidence_project = counterexample_generator(ir, profile["id"], function["id"], contract, contracts,
+                                                                project, witness, tools.antt_root)
+                    evidence = tools.check_counterexample(evidence_project)
+                    if item["generated_inputs"] != snapshot(project):
+                        raise VerificationError("generated IR/program changed during counterexample checking")
+                    item["counterevidence"] = {"arguments": witness, **evidence}
+                    if evidence["status"] == "checked":
+                        item["outcome"] = "violated"
             item["obligations"] = {"source_contract": str(project / "antt/src/Lib.antt"),
                                    "ir_to_rattle_mir": str(project / "src/main.rt") if (project / "src/main.rt").is_file() else None}
             (project / "result.json").write_text(json.dumps(item, indent=2) + "\n")

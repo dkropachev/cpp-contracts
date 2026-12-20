@@ -184,7 +184,10 @@ an overall proved report. Failures do not narrow the scope to passing functions.
 `tests/fixtures/verification/src/cases.cc` is the actual compiled source input.
 Its fixtures include identity, maximum, bounded increment, unsigned wraparound,
 multiplication, conditionals, narrowing, an incorrect increment, a caller,
-missing dependencies and a loop. The native driver invokes those bodies.
+missing dependencies and a loop. The native driver invokes the eight scalar
+fixtures from identity through the incorrect increment. The caller,
+missing-dependency cases and loop are compiled and checked for unsupported
+propagation; their bodies are not invoked by the native driver.
 
 `tests/test_verification.py` checks real Clang generation and canonical joins,
 compiled C++/IR trace agreement, provenance invalidation, unsupported propagation,
