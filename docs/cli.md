@@ -6,9 +6,10 @@ verification APIs. Existing component CLIs remain available. No handwritten
 verification program is accepted as a substitute for original C++ source.
 
 This is development work for [#13](https://github.com/dkropachev/cpp-contracts/issues/13).
-Full acceptance still requires the accepted proof image, successful configured
-PR checks, high-level verification regressions, ownership/async support and the
-core Seastar suite. The current bounded source checks do not establish those
+The accepted image has been published and its hosted runtime consumer passed.
+The user authorized the existing public image, pinned by manifest digest.
+`CPP_CONTRACTS_PROOF_IMAGE` is configured to the verified publication below. Full acceptance still requires successful configured PR checks,
+source-linked CLI verification, ownership/async and core Seastar regression integration. The current bounded source checks do not establish those
 deliverables. No source-linked proved result is reported by this document.
 
 ## Fresh runs and exit codes
@@ -154,12 +155,31 @@ python3 -m cpp_contracts verify \
 ```
 
 The actual backend subset and trust boundary are defined in
-[verification](verification/README.md). The initial backend's unsupported records,
-cleanup, async or internal callees do not become assumed implementations through
-this command. In particular, the example does not promise to prove Seastar's
+[verification](verification/README.md). `--strategy` selects only installed
+`scalar` (default), `lifetime`, `async` or `state-preservation` integrations.
+The lifetime, async and independent AST-state integrations are published
+development snapshots, with their original acceptance still pending. An
+unsupported record, cleanup path, coroutine or internal callee remains explicit
+in the actual selected strategy; it cannot become an assumed implementation
+through this command. In particular, the example does not promise to prove Seastar's
 whole library. `--counterexamples` accepts the backend's JSON mapping from
 canonical function IDs to unsigned arguments; a failed proof becomes `violated`
 only after the backend has checked the required counterevidence and correspondence.
+
+`--backend dev|o3` selects the concrete compiler preset. `--whole-program`
+requires `--backend o3`; fallback requires explicit `--allow-backend-fallback`.
+The backend configuration participates in the generated manifest and proof-tool
+identity. There are no arbitrary compiler flags or dynamic plugin imports.
+
+`--source-components` explicitly selects the shared source-component assessment
+instead of the full MIR gate. It always returns a non-proved outcome and exit1
+unless an input/tool error requires exit2. Checked source/kernel/safety/ownership
+or AST component receipts are retained without becoming full proofs. The report
+keeps the available per-function outcomes and all actual check statuses.
+`--expected-outcomes PATH` supplies an installed non-scalar strategy's explicit
+canonical-ID outcome map; `--async-factor-target ID` selects the async strategy's
+checked proof factoring. Neither option supplies a verdict or replaces source.
+The default remains full verification, including actual Rattle/MIR checking.
 
 Each verification run retains actual IR, typed contracts, provenance bindings,
 checker logs, generated obligations and fresh checker outputs. A source-contract
@@ -185,8 +205,11 @@ The JSON report preserves the component artifacts rather than flattening away
 meaning. Source revisions/dirty state, exact profiles and toolchain, typed
 contracts, source-located diagnostics/obligations, internal dependency states,
 trusted components and external assumptions remain in the original artifact
-fields. Text output summarizes annotation and proof counts separately, with
-explicit profile statuses. Digests establish identities, not semantic proofs.
+fields. Text output shows separate annotation/proof counts and explicit profile statuses,
+then each target's source/revision, outcome, assumptions, dependency closure,
+check statuses and generated obligation paths. The JSON preserves the complete
+underlying artifacts. Missing matching IR dependency evidence is labelled
+`not-recorded`; display does not manufacture a closure claim. Digests establish identities, not semantic proofs.
 
 ## Bounded PR regressions and manual full verification
 
@@ -202,31 +225,57 @@ published immutable `ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:…` dige
 Its installed lock must exactly match the checked-out lock. That variable must
 be configured only after #4's actual bootstrap, stage comparison and smoke
 acceptance, and publication of that exact image. A missing image fails the job;
-it does not disable the job or satisfy #13 acceptance. No accepted image or
-successful hosted run has been established by this draft.
+it does not disable the job or satisfy #13 acceptance. Publication and the distinct hosted runtime consumer have succeeded for the
+accepted image, but source-linked hosted proof CI has not run successfully.
+The user selected the existing public publication at
+`ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e`.
+The workflow requires that exact manifest and accepted config
+`sha256:7702c5d1fda92a5c02e6f19d70c5f1f631a4b0a5e52f6f3b3fbdd5c6d4d0b04d`.
+Its public pull requires no registry login or package-access grant.
 
-The proof runner sets `CPP_CONTRACTS_TEST_ARTIFACTS` to its fresh
-`proof-evidence` directory. The verification tests retain their actual source
-inputs, generated obligations and checker receipts there. `tests.json` records
-the retained file hashes, excluding fixture Git metadata. Retained files remain
-evidence of those particular test invocations; the regression summary does not
-promote a source-component assessment to a full proof.
+The proof runner sets `CPP_CONTRACTS_TEST_ARTIFACTS` to a fresh evidence directory.
+The bounded `proof` selection names three required tests: actual CLI positive
+and checked wrong-contract verification, a source change during the actual MIR
+checker, and missing-tool classification. This entails three fresh MIR traversals
+(two CLI invocations plus one race), source-component checks, original-source
+invalidation and explicit unexamined profiles. Tests cannot skip or become
+expected failures. `tests.json` records exact selected IDs, hashes, failures and
+the full test files deferred by this bounded selection. This selection does not
+certify the complete scalar, lifetime, async or preservation matrix.
 
-The workflow bounds source execution to 10 minutes and proof execution to 15
-minutes, with overall job limits covering setup. It uploads the available run
-records for 14 days even when a check fails. Missing setup or interrupted runs
-remain visibly incomplete. Local equivalents are:
+Actual original inputs, generated obligations, command/log receipts and regular
+checked executable/theorem/verdict copies are staged under `retained/` with
+SHA256s. Git metadata, symlinks and private `bazel-*` output/cache trees are
+excluded from the hosted artifact; original local evidence remains on disk.
+The regression summary does not promote a source-component assessment to a full
+proof. A failed or interrupted run remains incomplete or failed.
+
+The source workflow limits execution to10minutes. Proof execution is bounded to
+90minutes with a120-minute job limit, a20-minute image-pull limit and time for retention. These
+bounds allow multiple cold traversals; actual local/hosted costs must still be
+recorded. The workflow uploads manifests, test summaries and staged proof evidence
+for14days even after a failure. Missing setup remains visibly incomplete. The
+image guard rejects an absent or non-immutable repository variable before any
+proof image pull. The user authorized this existing public digest; no visibility or token-scope
+change is performed by this code. The configured variable alone does not prove
+that a source-linked CI run passed.
+
+Local equivalents inside the accepted environment are:
 
 ```sh
 python3 scripts/ci.py source --output-directory build/ci/source-local-001
 python3 scripts/ci.py proof --output-directory build/ci/proof-local-001
+python3 scripts/ci.py full --output-directory build/ci/full-local-001
 ```
 
-These are regression commands, not the full Seastar proof suite. Full verification
-runs manually on local compute with explicit actual profile databases, the source
-suite inputs and fresh run directories. It dispatches no upstream workflow.
-Ownership/exception, async/shard and core Seastar regressions must join the strict
-proof suite when #10–#12 deliver them. High-level `verify` success/failure and all
-relevant freshness mutations must also run through the actual accepted backend
-before this issue is complete. Current source-only tests and standalone AnTT
-checks do not discharge those remaining criteria.
+`full` runs the entire verification, CLI proof, lifetime/adapter/loop,
+async/shard/component, and independent AST-preservation regression files in the
+current checkout. It retains the same real evidence and rejects required skips,
+expected failures and errors. Run it manually on local compute with an outer
+resource/deadline supervisor suitable for the whole matrix; it dispatches no
+upstream workflow. An installed snapshot whose full corpus fails remains
+incomplete, even if its bounded subset passes. Core Seastar #12 integration and
+the actual fork policy invocation remain required; current local fixtures and
+component APIs do not discharge those deliverables. Manual original-source
+`verify` can additionally use the actual selected profile database and fresh
+run directories shown above.

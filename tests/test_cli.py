@@ -290,6 +290,27 @@ class CliTests(unittest.TestCase):
         with self.assertRaises(RunError):
             Run(self.root / "outside", self.root, "inventory")
 
+    def test_backend_and_strategy_arguments_fail_before_proof_execution(self):
+        for extra in (("--whole-program",), ("--async-factor-target", "function-id")):
+            output = self.output()
+            result = self.invoke("verify", *self.source_args(output), "--rattle-root", self.root,
+                "--antt", self.root / "absent", "--antt-core", self.root / "absent-core",
+                "--bazel", self.root / "absent-bazel", *extra, expected=2)
+            self.assertIn("tool-error", result.stderr)
+            manifest, artifacts = load_run(output)
+            self.assertEqual(manifest["state"], "tool-error")
+            self.assertFalse(artifacts)
+
+    def test_annotation_baseline_requires_commit_object_not_tag_identity(self):
+        self.git("-c", "tag.gpgsign=false", "tag", "-a", "policy-base", "-m", "Annotated policy base", self.base)
+        tag = self.git("rev-parse", "refs/tags/policy-base").strip()
+        self.assertNotEqual(tag, self.base)
+        output = self.output()
+        result = self.invoke("check", *self.source_args(output), "--base-revision", tag,
+                             "--baseline-path", "annotations.json", expected=2)
+        self.assertIn("commit object", result.stderr)
+        self.assertEqual(load_run(output)[0]["state"], "tool-error")
+
 
 if __name__ == "__main__":
     unittest.main()

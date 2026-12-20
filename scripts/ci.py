@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import unittest
@@ -17,9 +18,34 @@ sys.path.insert(0, str(ROOT))
 from cpp_contracts.runs import Run
 
 
-SUITES = {"source": ("test_inventory.py", "test_contracts.py", "test_coverage.py", "test_ir.py", "test_cli.py"),
-          "proof": ("test_verification.py",)}
-SUPPORT = {"source": ("contract_fixture.py",), "proof": ()}
+SOURCE_FILES = ("test_inventory.py", "test_contracts.py", "test_coverage.py", "test_ir.py", "test_cli.py")
+FULL_PROOF_FILES = ("test_verification.py", "test_cli_proof.py", "test_lifetime.py", "test_lifetime_adapters.py",
+    "test_lifetime_components.py", "test_lifetime_loops.py", "test_asynchronous.py", "test_async_components.py",
+    "test_async_factoring.py", "test_preservation.py", "test_preservation_state.py", "test_preservation_calls.py",
+    "test_preservation_records.py", "test_preservation_loops.py", "test_preservation_capture.py")
+# Three actual fresh MIR traversals: CLI positive, checked wrong contract, and
+# source mutation during the real checker. The full matrix remains manual.
+BOUNDED_PROOF_TESTS = ("test_cli_proof.CliProofTests.test_real_cli_positive_checked_violation_and_freshness",
+    "test_verification.VerificationTests.test_actual_during_proof_source_change_invalidates_fresh_report",
+    "test_verification.VerificationTests.test_missing_checker_reports_tool_error_without_proof")
+SUITES = {"source": SOURCE_FILES, "proof": ("test_cli_proof.py", "test_verification.py"), "full": FULL_PROOF_FILES}
+SUPPORT = {"source": ("contract_fixture.py",), "proof": (), "full": ()}
+
+
+def retained_proof_evidence(run):
+    """Preserve actual inputs/logs/checked artifacts without copying Bazel caches."""
+    evidence = {}
+    origin = run.directory / "proof-evidence"
+    for path in sorted(origin.rglob("*")):
+        relative = path.relative_to(run.directory)
+        if (not path.is_file() or path.is_symlink() or ".git" in relative.parts
+                or any(part.startswith("bazel-") for part in relative.parts)):
+            continue
+        destination = run.directory / "retained" / relative
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(path, destination)
+        evidence[destination.relative_to(run.directory).as_posix()] = hashlib.sha256(destination.read_bytes()).hexdigest()
+    return evidence
 
 
 def main():
@@ -30,7 +56,7 @@ def main():
     run = None
     try:
         run = Run(options.output_directory, ROOT, options.suite + "-regressions")
-        if options.suite == "proof":
+        if options.suite in {"proof", "full"}:
             installed = Path("/opt/cpp-contracts/toolchain.lock.json")
             expected = ROOT / "environment/toolchain.lock.json"
             if not installed.is_file() or installed.read_bytes() != expected.read_bytes():
@@ -40,17 +66,19 @@ def main():
             os.environ["CPP_CONTRACTS_TEST_ARTIFACTS"] = str(run.directory / "proof-evidence")
         suite = unittest.TestSuite()
         loader = unittest.TestLoader()
-        for pattern in SUITES[options.suite]:
-            suite.addTests(loader.discover(str(ROOT / "tests"), pattern=pattern))
+        if options.suite == "proof":
+            sys.path.insert(0, str(ROOT / "tests"))
+            suite.addTests(loader.loadTestsFromNames(BOUNDED_PROOF_TESTS))
+        else:
+            for pattern in SUITES[options.suite]:
+                suite.addTests(loader.discover(str(ROOT / "tests"), pattern=pattern))
         count = suite.countTestCases()
         if count == 0:
             raise ValueError("required regression suite contains no tests")
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         files = {name: hashlib.sha256((ROOT / "tests" / name).read_bytes()).hexdigest()
                  for name in (*SUITES[options.suite], *SUPPORT[options.suite])}
-        proof_evidence = {path.relative_to(run.directory).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
-                          for path in sorted((run.directory / "proof-evidence").rglob("*"))
-                          if path.is_file() and ".git" not in path.relative_to(run.directory).parts}
+        proof_evidence = retained_proof_evidence(run) if options.suite != "source" else {}
         git = ["git", "--no-optional-locks", "-c", "safe.directory=" + str(ROOT), "-C", str(ROOT)]
         revision = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True, timeout=30).stdout.strip()
         dirty = subprocess.run([*git, "status", "--porcelain"], capture_output=True, text=True, check=True, timeout=30).stdout.strip()
@@ -60,13 +88,18 @@ def main():
                     "toolchain_lock_sha256": hashlib.sha256((ROOT / "environment/toolchain.lock.json").read_bytes()).hexdigest(),
                     "execution_image_claim": os.environ.get("CPP_CONTRACTS_EXECUTION_IMAGE"),
                     "tests_selected": count, "tests_run": result.testsRun, "test_files": files,
+                    "selected_test_ids": list(BOUNDED_PROOF_TESTS) if options.suite == "proof" else None,
+                    "deferred_full_test_files": list(FULL_PROOF_FILES) if options.suite == "proof" else [],
                     "proof_evidence": proof_evidence,
                     "skipped": [{"test": str(test), "reason": reason} for test, reason in result.skipped],
                     "expected_failures": [{"test": str(test), "traceback": trace} for test, trace in result.expectedFailures],
                     "failures": [{"test": str(test), "traceback": trace} for test, trace in result.failures],
                     "errors": [{"test": str(test), "traceback": trace} for test, trace in result.errors],
+                    "unexpected_successes": [str(test) for test in result.unexpectedSuccesses],
                     "limits": ["test execution is not itself a source or executable correspondence theorem",
-                               "proof acceptance also requires retained source-linked verification evidence"]}
+                               "proof acceptance also requires retained source-linked verification evidence",
+                               "retained evidence excludes Git metadata, symlinks and private Bazel output/cache trees",
+                               "bounded proof selection does not establish the complete manual suite"]}
         run.add("tests.json", evidence)
         code = 0 if evidence["status"] == "passed" else 1
         run.finish(code)

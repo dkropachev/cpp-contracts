@@ -37,6 +37,15 @@ def parser():
                 sub.add_argument("--" + name, type=Path, required=True)
             sub.add_argument("--timeout", type=int, default=1800)
             sub.add_argument("--counterexamples", type=Path)
+            sub.add_argument("--backend", choices=("dev", "o3"), default="dev")
+            sub.add_argument("--whole-program", action="store_true")
+            sub.add_argument("--allow-backend-fallback", action="store_true")
+            sub.add_argument("--strategy", choices=("scalar", "lifetime", "async", "state-preservation"), default="scalar")
+            sub.add_argument("--source-components", action="store_true",
+                             help="check source components only; never returns proved or exit 0")
+            sub.add_argument("--expected-outcomes", type=Path,
+                             help="reviewed strategy's canonical-ID outcome map")
+            sub.add_argument("--async-factor-target", action="append", default=[])
     for command in ("scaffold", "lint"):
         sub = commands.add_parser(command)
         sub.add_argument("--inventory", type=Path, required=True)
@@ -80,6 +89,11 @@ def trusted_baseline(source_root, revision, path):
     if relative.is_absolute() or ".." in relative.parts or not relative.parts or path != relative.as_posix():
         raise RunError("baseline path must be a normalized repository-relative path")
     git = ["git", "-c", "safe.directory=" + str(source_root), "-C", str(source_root)]
+    def require_commit(identifier):
+        result = subprocess.run([*git, "cat-file", "-t", identifier], capture_output=True, text=True, timeout=30)
+        if result.returncode or result.stdout.strip() != "commit":
+            raise RunError("baseline revision must identify an available commit object")
+    require_commit(revision)
     ancestor = subprocess.run([*git, "merge-base", "--is-ancestor", revision, "HEAD"], capture_output=True, timeout=30)
     if ancestor.returncode:
         raise RunError("base commit must be an available ancestor of the source checkout")
@@ -94,6 +108,7 @@ def trusted_baseline(source_root, revision, path):
     for origin in (value["source_revision"], value["synchronization"]["revision"]):
         if not isinstance(origin, str) or not re.fullmatch(r"[0-9a-f]{40}", origin):
             raise RunError("base policy requires immutable source and synchronization revisions")
+        require_commit(origin)
         relation = subprocess.run([*git, "merge-base", "--is-ancestor", origin, revision], capture_output=True, timeout=30)
         if relation.returncode:
             raise RunError("baseline provenance does not belong to the selected source history")
@@ -168,9 +183,16 @@ def run_contracts(options, original, run):
 def run_verify(options, run):
     from .contracts import lint
     from .inventory import inventory
-    from .verification import ProofTools, verify
+    from .verification import BackendConfig, ProofTools, assess_source_contracts, verify
     if options.timeout < 1:
         raise RunError("checker timeout must be positive")
+    backend = BackendConfig(options.backend, options.whole_program, options.allow_backend_fallback)
+    strategy = verification_strategy(options)
+    run.manifest["verification_request"] = {"strategy": options.strategy,
+        "proof_scope": "source-contracts" if options.source_components else "full",
+        "backend": {"preset": backend.preset, "whole_program": backend.whole_program, "fallback": backend.fallback},
+        "cache_policy": "fresh extraction and checker outputs; no successful-result reuse"}
+    run.save()
     # Retain ordinary source/annotation rejection before entering a backend
     # whose exceptions also cover genuine proof-tool failures. The backend
     # independently re-extracts and revalidates its inputs before checking.
@@ -186,11 +208,13 @@ def run_verify(options, run):
     if code:
         return code
     tools = ProofTools(options.rattle_root.resolve(), options.antt.resolve(), options.antt_core.resolve(),
-                       options.bazel.resolve(), options.timeout)
+                       options.bazel.resolve(), options.timeout, backend)
     # Verification always extracts current original source and requires a new
     # evidence directory. An arbitrary pre-generated program cannot enter here.
-    result = verify(options.source_root, options.compilation_database, options.profiles, options.toolchain_lock,
+    check = assess_source_contracts if options.source_components else verify
+    result = check(options.source_root, options.compilation_database, options.profiles, options.toolchain_lock,
                     run.directory / "proofs", tools, **inventory_options(options),
+                    strategy=strategy,
                     counterexamples=read_json(options.counterexamples) if options.counterexamples else None)
     run.add("ir.json", read_json(run.directory / "proofs/input-ir.json"))
     run.add("verified-contracts.json", read_json(run.directory / "proofs/input-contracts.json"))
@@ -199,6 +223,26 @@ def run_verify(options, run):
         return 2
     selected = [p for p in result["profiles"] if p["id"] in options.selected_profiles]
     return 0 if result["status"] == "proved" and selected and all(p["status"] == "checked" for p in selected) else 1
+
+
+def verification_strategy(options):
+    """Only installed, named integrations; input cannot import executable plugins."""
+    outcomes = read_json(options.expected_outcomes) if options.expected_outcomes else None
+    if options.strategy == "scalar":
+        if outcomes is not None or options.async_factor_target:
+            raise RunError("scalar strategy accepts neither expected outcomes nor async factor targets")
+        return None
+    if options.strategy != "async" and options.async_factor_target:
+        raise RunError("async factor targets require the async strategy")
+    if options.strategy == "lifetime":
+        from .lifetime.verification import LifetimeStrategy
+        return LifetimeStrategy(expected_outcomes=outcomes)
+    if options.strategy == "async":
+        from .asynchronous.proofs import AsyncProofStrategy
+        return AsyncProofStrategy(expected_outcomes=outcomes, factor_targets=options.async_factor_target)
+    from .preservation.strategy import StateCorrespondenceStrategy
+    return StateCorrespondenceStrategy(options.source_root, options.compilation_database,
+        options.profiles, options.toolchain_lock, expected_outcomes=outcomes, **inventory_options(options))
 
 
 def main(argv=None):

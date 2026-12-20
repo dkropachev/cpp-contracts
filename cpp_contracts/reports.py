@@ -6,7 +6,8 @@ from .runs import RunError, load_run
 OUTCOMES = ("proved", "conditional", "violated", "unproved", "unsupported", "tool-error")
 PROFILE_STATES = {"inventoried", "extracted", "checked", "unexamined", "unsupported", "tool-error"}
 KINDS = {"source-inventory", "contract-scaffold", "contract-lint", "annotation-coverage",
-         "checked-verification", "verification-ir", "ci-baseline", "ci-test-execution"}
+         "checked-verification", "source-contract-assessment", "verification-ir", "ci-baseline", "ci-test-execution"}
+PROOF_KINDS = {"checked-verification", "source-contract-assessment"}
 
 
 def objects(value, field):
@@ -15,11 +16,15 @@ def objects(value, field):
     return value
 
 
-def overview(report):
+def overview(report, ir=None):
     kind = report.get("kind")
-    if report.get("schema_version") != 1 or kind not in KINDS:
+    versions = {1, 2} if kind == "verification-ir" else {1}
+    if type(report.get("schema_version")) is not int or report["schema_version"] not in versions or kind not in KINDS:
         raise RunError("unknown report kind or schema")
     result = {"kind": kind, "status": report.get("status"), "profiles": []}
+    for key in ("source_revision", "source_dirty", "proof_scope", "external_assumptions", "trusted_components", "progress", "backend"):
+        if key in report:
+            result[key] = report[key]
     if kind in {"contract-scaffold", "ci-baseline", "ci-test-execution"}:
         return result
     profiles = objects(report.get("profiles"), "profiles")
@@ -29,12 +34,13 @@ def overview(report):
         if profile.get("status") not in PROFILE_STATES:
             raise RunError("unknown profile status")
         row = {"id": profile["id"], "status": profile["status"], "reason": profile.get("reason")}
-        if kind in {"source-inventory", "verification-ir", "checked-verification"}:
+        if kind in {"source-inventory", "verification-ir", *PROOF_KINDS}:
             functions = objects(profile.get("functions"), "profile functions")
             row["function_count"] = len(functions)
-            if kind == "checked-verification":
+            if kind in PROOF_KINDS:
                 row["proof_outcomes"] = {outcome: 0 for outcome in OUTCOMES}
                 row["annotations"] = {"pending": 0, "ready": 0}
+                row["functions"] = []
                 for function in functions:
                     outcome, annotation = function.get("outcome"), function.get("annotation_status")
                     if outcome not in OUTCOMES or annotation not in {"pending", "ready"}:
@@ -43,6 +49,21 @@ def overview(report):
                         raise RunError("verification function lacks its source/proof binding")
                     row["proof_outcomes"][outcome] += 1
                     row["annotations"][annotation] += 1
+                    detail = {key: function.get(key) for key in
+                              ("target_id", "qualified_name", "source", "annotation_status", "outcome", "reason", "obligations")}
+                    binding = function["binding"]
+                    detail.update(source_revision=binding.get("source_revision"), source_dirty=binding.get("source_dirty"),
+                                  external_assumptions=binding.get("external_assumptions", []),
+                                  checks={key: value.get("status") for key, value in function.get("checks", {}).items()})
+                    candidates = [f for p in (ir or {}).get("profiles", []) if p.get("id") == profile["id"]
+                                  for f in p.get("functions", []) if f.get("id") == function["target_id"]]
+                    if len(candidates) == 1 and all(candidates[0].get(key) == binding.get(key)
+                        for key in ("source_fingerprint", "dependency_fingerprint", "ir_fingerprint")):
+                        detail.update(dependency_status=candidates[0].get("closure_status"),
+                                      dependencies=candidates[0].get("dependencies", []))
+                    else:
+                        detail.update(dependency_status="not-recorded", dependencies=[])
+                    row["functions"].append(detail)
         result["profiles"].append(row)
     if kind == "contract-lint":
         contracts = objects(report.get("contracts"), "contracts")
@@ -65,9 +86,9 @@ def overview(report):
 def summarize(directory):
     manifest, artifacts = load_run(directory)
     omitted = [name for name, report in artifacts.items()
-               if manifest["state"] != "completed" and report.get("kind") == "checked-verification"]
+               if manifest["state"] != "completed" and report.get("kind") in PROOF_KINDS]
     artifacts = {name: report for name, report in artifacts.items() if name not in omitted}
-    stages = [{"artifact": name, **overview(report)} for name, report in artifacts.items()]
+    stages = [{"artifact": name, **overview(report, artifacts.get("ir.json"))} for name, report in artifacts.items()]
     return {"schema_version": 1, "kind": "contract-work-report", "run": manifest,
             "evidence_state": "recorded-not-revalidated" if manifest["state"] == "completed" else "incomplete-run",
             "current_source_status": "not-revalidated", "current_proof_status": "unproved",
@@ -87,6 +108,12 @@ def render_text(report):
         lines.append(run["diagnostic"])
     for stage in report["stages"]:
         lines.append(stage["kind"] + ": " + str(stage["status"] or "recorded"))
+        if stage.get("source_revision"):
+            lines.append("  revision: " + str(stage["source_revision"]) + ", dirty=" + str(stage.get("source_dirty")))
+        if stage.get("proof_scope"):
+            lines.append("  proof scope: " + stage["proof_scope"])
+        for component in stage.get("trusted_components", []):
+            lines.append("  trusted: " + str(component))
         for profile in stage["profiles"]:
             text = "  " + profile["id"] + ": " + profile["status"]
             if "function_count" in profile:
@@ -98,6 +125,21 @@ def render_text(report):
             if profile.get("reason"):
                 text += " (" + str(profile["reason"]) + ")"
             lines.append(text)
+            for function in profile.get("functions", []):
+                source = function.get("source") or {}
+                location = str(source.get("file", "<input>")) + ":" + str(source.get("line", 1))
+                lines.append("    " + location + ": " + str(function["qualified_name"]) + ": " + function["outcome"]
+                             + "; annotation=" + function["annotation_status"] + "; dependencies=" + str(function["dependency_status"]))
+                lines.append("      revision: " + str(function["source_revision"]) + ", dirty=" + str(function["source_dirty"]))
+                if function.get("reason"):
+                    lines.append("      reason: " + str(function["reason"]))
+                for assumption in function["external_assumptions"]:
+                    lines.append("      assumption: " + str(assumption))
+                for name, state in function["checks"].items():
+                    lines.append("      " + name + ": " + str(state))
+                for name, path in (function.get("obligations") or {}).items():
+                    if path:
+                        lines.append("      obligation " + name + ": " + str(path))
         for diagnostic in stage.get("diagnostics", []):
             source = diagnostic.get("source") or {}
             location = str(source.get("file", "<input>")) + ":" + str(source.get("line", 1))
