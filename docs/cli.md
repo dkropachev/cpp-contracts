@@ -272,10 +272,12 @@ the CLI negative-contract assertions were not reached. The next configuration
 uses2 CPUs,12 GiB with no additional swap, one Bazel job and12000 MiB scheduling
 memory. It is a resource correction, not evidence that the checks now pass.
 Before pulling an image, the host guard requires13 GiB available memory,
-2 effective CPUs and40 GiB free on Docker's actual storage filesystem.
+2 effective CPUs and50 GiB free on Docker's actual storage filesystem.
 The container separately checks its effective12 GiB memory limit and CPU quota.
-The40 GiB estimate includes the image, compression/extraction overhead and three
-cold proof workspaces; it does not guarantee future fit. The standard public
+The50 GiB minimum uses completed proof evidence of approximately9 GB per cold
+MIR target (three targets), the13.94 GB image, approximately4.33 GB compressed
+layers and a margin. It is checked again at launch and does not guarantee
+future fit. The standard public
 runner's documented14 GB storage baseline alone is insufficient. An actual
 insufficient runner fails visibly; this workflow does not purchase larger compute.
 The controller records exact-container memory/current/peak/events every5seconds,

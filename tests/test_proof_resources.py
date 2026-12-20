@@ -17,12 +17,12 @@ class ResourceTests(unittest.TestCase):
         return {"memory.max": str(maximum), "memory.current": str(current), "cpu.max": cpu}
 
     def test_host_requires_reserve_disk_and_effective_ancestor_capacity(self):
-        good = evaluate(16 * GIB, 4, [self.group(maximum=16 * GIB)], "host", 40 * GIB)
+        good = evaluate(16 * GIB, 4, [self.group(maximum=16 * GIB)], "host", 50 * GIB)
         self.assertEqual(good["failures"], [])
-        for available, groups, disk in ((12 * GIB, [], 40 * GIB),
-                (16 * GIB, [self.group(maximum=16 * GIB, current=4 * GIB)], 40 * GIB),
-                (16 * GIB, [], 40 * GIB - 1),
-                (16 * GIB, [self.group(cpu="100000 100000")], 40 * GIB)):
+        for available, groups, disk in ((12 * GIB, [], 50 * GIB),
+                (16 * GIB, [self.group(maximum=16 * GIB, current=4 * GIB)], 50 * GIB),
+                (16 * GIB, [], 50 * GIB - 1),
+                (16 * GIB, [self.group(cpu="100000 100000")], 50 * GIB)):
             with self.subTest(available=available, groups=groups, disk=disk):
                 self.assertTrue(evaluate(available, 4, groups, "host", disk)["failures"])
 

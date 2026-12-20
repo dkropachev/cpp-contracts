@@ -13,7 +13,7 @@ import subprocess
 GIB = 1024 ** 3
 PROOF_MEMORY = 12 * GIB
 HOST_RESERVE = GIB
-MIN_DISK = 40 * GIB
+MIN_DISK = 50 * GIB
 
 
 def save(path, value):
@@ -77,7 +77,7 @@ def evaluate(memory_available, affinity, groups, scope, disk_free=None):
         if available < PROOF_MEMORY + HOST_RESERVE:
             failures.append("requires 12 GiB available memory plus 1 GiB host reserve")
         if disk_free is None or disk_free < MIN_DISK:
-            failures.append("requires 40 GiB free on the actual Docker storage filesystem")
+            failures.append("requires 50 GiB free on the actual Docker storage filesystem")
     elif scope == "container":
         if not limits or min(limits) < PROOF_MEMORY:
             failures.append("requires an explicit effective cgroup memory limit of at least 12 GiB")
