@@ -12,7 +12,7 @@ import unittest
 from unittest.mock import patch
 
 from cpp_contracts.inventory import inventory
-from cpp_contracts.ir import extract_ir, IRError, validate
+from cpp_contracts.ir import extract_ir, IRError, validate, current_implementation, validate_node_descriptors
 from cpp_contracts.ir.clang import IRClang
 from cpp_contracts.ir.execute import execute
 from cpp_contracts.ir.identity import implementation_identity
@@ -104,7 +104,8 @@ class IRTests(unittest.TestCase):
             "internal_call": [[9]], "recursive": [[7]], "throw_negative": [[-4], [4]],
             "catch_negative": [[-5], [5]], "catch_all": [[-5], [5]],
             "heap_roundtrip": [[0], [9], [-2]], "heap_zero": [[]], "heap_throw_initializer": [[3], [-3]],
-            "macro_add": [[4]],
+            "macro_add": [[4]], "macro_parameters": [[5, 2], [2, 5]], "macro_locals": [[]], "macro_shadow": [[]],
+            "null_argument": [[None]],
             "pointer_unary_plus": [[]], "null_pointer_unary_plus": [[]], "before_lifetime_comparison": [[]],
         }
         for profile in self.report["profiles"]:
@@ -116,9 +117,58 @@ class IRTests(unittest.TestCase):
                         self.assertIn(outcome["kind"], {"normal", "exception"}, trace)
                         expected = outcome["kind"] + ":" + ("int:" if outcome["kind"] == "exception" else "") + str(outcome["value"])
                         padded = arguments + [0] * (2 - len(arguments))
-                        native = run(str(self.native[profile["id"]]), name, *map(str, padded)).stdout
+                        native = run(str(self.native[profile["id"]]), name, *(str(value) if value is not None else "0" for value in padded)).stdout
                         self.assertEqual(native, expected)
                         self.assertEqual(trace["proof_status"], "unproved")
+
+    def test_macro_declarations_have_distinct_objects_and_cleanup(self):
+        for profile in self.report["profiles"]:
+            for name in ("macro_parameters", "macro_locals", "macro_shadow"):
+                with self.subTest(profile=profile["id"], function=name):
+                    function = self.functions(profile)[name]
+                    declarations = function["parameters"] + [node["variable"] for node in walk_nodes(function["body"])
+                                                             if node["op"] == "declare"]
+                    self.assertEqual(len(declarations), len({variable["id"] for variable in declarations}))
+                    trace = self.trace(name, [5, 2] if name == "macro_parameters" else [], profile=profile)
+                    self.assertEqual(trace["outcome"]["kind"], "normal")
+                    self.assertFalse(any(obj["storage_alive"] for obj in trace["heap"].values()))
+
+    def test_null_entry_domain_is_enforced(self):
+        for profile in self.report["profiles"]:
+            self.assertEqual(self.trace("null_argument", [None], profile=profile)["outcome"], {"kind": "normal", "value": 1})
+            for value in (0, 1, False, "null", {}):
+                with self.subTest(profile=profile["id"], value=value), self.assertRaisesRegex(IRError, "nullptr domain"):
+                    self.trace("null_argument", [value], profile=profile)
+
+    def test_damaged_serialized_descriptors_fail_before_execution(self):
+        cases = [("heap_roundtrip", "allocate", "allocated_type", None),
+                 ("throw_negative", "throw", "exception_type", []),
+                 ("catch_negative", "catch", "exception_type", []),
+                 ("internal_call", "call", "target", {}),
+                 ("plus_one", "binary", "domain", {"arithmetic": "machine", "type": [], "overflow": "undefined"}),
+                 ("internal_call", "call", "outcomes", {}),
+                 ("heap_roundtrip", "allocate", "allocation_kind", []),
+                 ("plus_one", "binary", "evaluation", []),
+                 ("throw_negative", "throw", "lifetime", []),
+                 ("branch_loop", "scope", "cleanup", [])]
+        for name, op, field, bad in cases:
+            with self.subTest(function=name, field=field):
+                damaged = json.loads(json.dumps(self.report))
+                function = next(function for function in damaged["profiles"][0]["functions"]
+                                if function["id"] == self.functions()[name]["id"])
+                node = next(node for node in walk_nodes(function["body"]) if node["op"] == op)
+                node[field] = bad
+                with self.assertRaises(IRError):
+                    validate(damaged)
+                with self.assertRaises(IRError):
+                    execute(damaged, damaged["profiles"][0]["id"], function["id"], [1] * len(function["parameters"]))
+        for name in ("macro_parameters", "macro_locals"):
+            damaged = copy.deepcopy(self.report)
+            function = next(function for function in damaged["profiles"][0]["functions"] if function["id"] == self.functions()[name]["id"])
+            variables = function["parameters"] or [node["variable"] for node in walk_nodes(function["body"]) if node["op"] == "declare"]
+            variables[1]["id"] = variables[0]["id"]
+            with self.assertRaisesRegex(IRError, "duplicate variable declaration"):
+                validate(damaged)
 
     def test_explicit_machine_domains_and_overflow_guards(self):
         functions = self.functions()
@@ -373,7 +423,11 @@ int lambdas(int x) {
 
             def lower(self, cursor):
                 type(self).observations += 1
-                return super().lower(cursor)
+                lowered = super().lower(cursor)
+                for node in walk_nodes(lowered[2]):
+                    if node["op"] == "scope":
+                        node["cleanup"]["transition"] = "test-extension-cleanup"
+                return lowered
 
         class Extension:
             Lowerer = ObservedLowerer
@@ -386,7 +440,16 @@ int lambdas(int x) {
 
             @staticmethod
             def validate(report):
-                return validate(report, semantics=Extension.semantics)
+                def descriptors(node, *, type_validator):
+                    if node["op"] == "scope":
+                        if node["cleanup"]["transition"] != "test-extension-cleanup":
+                            raise IRError("missing extension cleanup")
+                        scalar = copy.deepcopy(node)
+                        scalar["cleanup"]["transition"] = "end-scalar-lifetime"
+                        validate_node_descriptors(scalar, type_validator=type_validator)
+                    else:
+                        validate_node_descriptors(node, type_validator=type_validator)
+                return validate(report, semantics=Extension.semantics, node_descriptor_validator=descriptors)
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -399,6 +462,10 @@ int lambdas(int x) {
             self.assertEqual(caller["dependencies"][0]["status"], "unproved")
             self.assertFalse(caller["dependencies"][0]["used_as_axiom"])
             self.assertEqual(report["implementation"]["core"]["fingerprint"], implementation_identity()["fingerprint"])
+            self.assertEqual(report["implementation"], current_implementation(extension=Extension))
+            self.assertEqual(current_implementation(), implementation_identity())
+            with self.assertRaisesRegex(IRError, "cleanup descriptor"):
+                validate(report, semantics=Extension.semantics)
             with self.assertRaises(IRError):
                 validate(report)
             with self.assertRaises(IRError):
@@ -412,6 +479,75 @@ int lambdas(int x) {
             self.assertNotEqual(caller["ir_fingerprint"], new_caller["ir_fingerprint"])
             with self.assertRaisesRegex(IRError, "extension descriptor"):
                 extract(root, selected_profiles=["c++23-dev"], extension=object())
+
+    def test_extension_source_context_identifies_actual_tu_and_profile(self):
+        observations = []
+
+        class ContextLowerer(Lowerer):
+            def lower(self, cursor):
+                observations.append({"id": self.entry["id"], "name": self.entry["qualified_name"],
+                                     "merged_contexts": list(self.entry["translation_units"]),
+                                     "active": copy.deepcopy(self.source_context)})
+                if self.entry["qualified_name"] == "shared":
+                    # Adapter-owned retained data cannot corrupt later parses or
+                    # another function's evidence in the same translation unit.
+                    self.source_context["arguments"].clear()
+                    self.source_context["dependencies"].clear()
+                return super().lower(cursor)
+
+        class Extension:
+            Lowerer = ContextLowerer
+            semantics = "cpp-contracts.test-active-context.v1"
+            schema_version = SCHEMA_VERSION
+
+            @staticmethod
+            def implementation_identity():
+                return {"fingerprint": "test-active-context-lowerer"}
+
+            @staticmethod
+            def validate(report):
+                return validate(report, semantics=Extension.semantics)
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepare(root)
+            (root / "src/cases.cc").unlink()
+            (root / "src/shared.hh").write_text("inline int shared(int value) { return value + 1; }\n")
+            commands = []
+            for name, define in (("first", 1), ("second", 2)):
+                (root / ("src/" + name + ".cc")).write_text('#include "shared.hh"\nint ' + name + '() { return shared(OBSERVER); }\n')
+                commands.append({"directory": str(root), "file": "src/" + name + ".cc",
+                                 "arguments": ["clang++", "-DOBSERVER=" + str(define), "-c", "src/" + name + ".cc"]})
+            (root / "compile_commands.json").write_text(json.dumps(commands))
+            expected = inventory(root, root / "compile_commands.json", ENVIRONMENT / "profiles.json",
+                                 ENVIRONMENT / "toolchain.lock.json", include_prefixes=["src"])
+            report = extract(root, extension=Extension)
+            self.assertTrue(all(profile["status"] == "extracted" for profile in report["profiles"]), report)
+            expected_by_context = {(profile["id"], tu["context"]): tu for profile in expected["profiles"]
+                                   for tu in profile["translation_units"] if tu["status"] == "parsed"}
+            self.assertEqual(len(observations), 24)
+            shared = [item for item in observations if item["name"] == "shared"]
+            self.assertEqual(len(shared), 12)
+            self.assertEqual(len({item["id"] for item in shared}), 1)
+            self.assertEqual({(item["active"]["profile_id"], item["active"]["context"]) for item in observations}, set(expected_by_context))
+            for item in observations:
+                active = item["active"]
+                evidence = expected_by_context[(active["profile_id"], active["context"])]
+                self.assertEqual(active["translation_unit"], evidence["file"])
+                self.assertEqual(active["arguments"], evidence["arguments"])
+                self.assertEqual(active["dependencies"], evidence["dependencies"])
+                self.assertIn("-working-directory=" + active["working_directory"], active["arguments"])
+                define = "-DOBSERVER=1" if active["translation_unit"] == "src/first.cc" else "-DOBSERVER=2"
+                self.assertIn(define, active["arguments"])
+                self.assertEqual(len(item["merged_contexts"]), 2 if item["name"] == "shared" else 1)
+                self.assertIn(active["context"], item["merged_contexts"])
+                self.assertEqual(json.loads(json.dumps(active)), active)
+                profile = next(profile for profile in report["profiles"] if profile["id"] == active["profile_id"])
+                function = next(function for function in profile["functions"] if function["id"] == item["id"])
+                self.assertEqual(function["extraction_status"], "extracted")
+                self.assertEqual(set(function["observing_contexts"]), set(item["merged_contexts"]))
+                expected_profile = next(candidate for candidate in expected["profiles"] if candidate["id"] == profile["id"])
+                self.assertEqual(profile["input_fingerprint"], expected_profile["input_fingerprint"])
 
     def test_replacement_allocators_are_not_internal_axioms(self):
         with tempfile.TemporaryDirectory() as temporary:

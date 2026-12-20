@@ -22,6 +22,16 @@ The API is `scaffold(inventory_report, *, library=None)` and
 `lint(inventory_report, *, library=None)`. All inputs and outputs are ordinary
 Python data. No Clang cursor or type outlives its translation unit.
 
+`canonical_record_identity(clang, type_, source_context)` exposes the same
+record identity used by contract typing as `{id, usr, cpp}`. Call it while the
+original Clang translation unit is live. It canonicalizes aliases and top-level
+cv qualifiers, preserves distinct namespace and template-specialization
+identities, and rejects non-record inputs with `SourceError`. The existing
+record IDs and sidecar type bindings remain unchanged. Source-type records and
+lint `types` entries also expose `usr`, allowing exact joins with source
+ownership/lifetime lowering without guessing names or copying an ID algorithm.
+This identity join supplies no ownership or invariant proof.
+
 Scaffolding creates absent adjacent files with explicit `status pending` entries;
 it preserves an existing sidecar, including handwritten changes. It does not
 silently repair stale bindings or promote a contract to ready. Missing entries

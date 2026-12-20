@@ -65,6 +65,11 @@ unsupported. Clang diagnostics retain severity and original source locations.
 
 Function records contain:
 
+Conversion operators use libclang's `CXXConversion` cursor kind; conversion
+function templates use `FunctionTemplate`. Both use the shared function cursor
+traversal and canonical identity scheme, including references to instantiated
+conversion templates.
+
 | Field | Meaning |
 | --- | --- |
 | `id`, `usr` | Canonical identity and Clang's underlying USR. |
@@ -76,7 +81,7 @@ Function records contain:
 | `macro_provenance` | Macro expansion and definition locations for generated function declarations. |
 | `references` | Referenced function identities and call/reference locations; `external` marks symbols outside the annotation scope. This is not permission to assume their contracts. |
 | `translation_units` | Observing compile-command contexts, retaining distinct flags for the same source file. |
-| `implicit_defaulted_exception`, `type_observations` | Whether an implicit defaulted exception specification was normalized to its unevaluated source declaration; raw function types and exception-specification values for each observing TU context. |
+| `implicit_defaulted_exception`, `type_observations` | Whether an implicit defaulted exception specification was normalized to its unevaluated source declaration; observed types, exception values and unnormalized qualified/display names for each observing TU context. |
 | `source_fingerprint`, `dependency_fingerprint` | Conservative source and transitive-input hashes. |
 | `profile_visibility` | Visible/absent for inventoried profiles; otherwise the profile's explicit status. |
 
@@ -107,6 +112,13 @@ function's source anchor can change its identity. Implicit template-call
 specializations resolve to their source template when both share the template's
 physical source location. Explicit specializations have distinct declarations
 and retain their own identity.
+
+Anonymous-type location decorations resolve include-path aliases such as
+`src/core/../net/header.hh` to the same physical root-relative file. This
+normalization applies only to Clang's location decorations outside quoted
+semantic literals. Physical declaration anchors and strict qualified-name
+validation remain in force; `type_observations` retain each TU's original
+qualified and display name spellings.
 
 Ordinary libclang traversal omits compiler-generated implicit functions.
 Lambda call operators are recovered from the actual closure declaration; this
