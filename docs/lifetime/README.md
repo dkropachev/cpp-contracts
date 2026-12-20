@@ -2,8 +2,9 @@
 
 `extract_lifetime` opts into the record lifetime dialect through the shared IR
 extractor. `LifetimeStrategy` supplies actual AnTT source components to the shared
-`assess_source_contracts` API. Full `verify` is explicitly unsupported until an
-independent Rattle emitter and its state correspondence theorem are checked.
+`assess_source_contracts` API. Full `verify` also generates an independent
+imperative Rattle program for the supported finite subset. Its state correspondence
+is an actual MIR proof obligation, with no generated or stored success flag.
 Passing component proofs leave every target and the global report **unproved**.
 Issue #10 acceptance and executable assurance are not claimed.
 
@@ -15,6 +16,18 @@ stack. Scopes invoke destructors in reverse order on fallthrough, return, break,
 continue and exception propagation. A destructor exception replaces a pending
 return; a second exception during unwinding terminates. No final heap or cleanup
 guarantee is made after termination or undefined behavior.
+
+Scalar default member initializers come from their original Clang `FieldDecl`
+expressions. A constructor's explicit member initializer suppresses that field's
+default expression, including its calls and possible exceptions. Otherwise the
+default runs in declaration order and can read already initialized fields. Calls
+remain canonical dependencies. Reading a later field before initialization is
+checked as undefined; bit fields still require a separate storage/arithmetic rule.
+Direct-value, default-field and cleanup fixtures have separate source-linked
+obligations. Comparison-heavy default observers also retain their original
+universal inputs and propositions. A checked reflexive-equality simplification
+lemma factors their proof scripts; it changes neither the source evaluator nor
+the claims. Every expected normal outcome is checked separately from safety.
 
 The source rules cover scalar/pointer-field records, references to local records,
 explicit special members, statically dispatched calls and explicit destruction.
@@ -43,6 +56,14 @@ initialization and storage cells. Status distinguishes return, exception,
 termination, undefined behavior, ownership/invariant failure and an incomplete
 invalid-pointer-value boundary. Exception payloads
 share the result cell selected by status; handlers preserve the payload.
+
+Every origin retains its canonical call path and call-site IDs. Record layouts
+map the canonical defining record and declared field names/source extents to actual
+store cells; repeated calls to the same constructor remain distinct. Parameter
+origins include their canonical parameter ID and index. Retained `call_bindings`
+also distinguish parameter storage from reference/receiver aliases, while
+`root_bindings` identifies the cells observed by postconditions. These mappings
+support independent correspondence checks; they do not establish correspondence.
 
 The current proof subset has unsigned 32/64-bit or boolean scalar source inputs,
 finite acyclic calls, initialized locals/fields, scalar heap allocation and the supported
@@ -75,8 +96,28 @@ supported for this closed scalar-input subset: effects are confined to source
 locals and fresh allocations; external-memory inputs, globals and external calls
 have no entry model. Nonempty footprints, multiple typed exception alternatives,
 borrowed-resource ghost predicates, named models and handwritten proof adapters
-need further rules and are rejected. Typed loop invariants retain their actual
-source anchors and produce an explicit induction requirement.
+need further rules and are rejected.
+
+Typed loop invariants join the original while location. The initial loop rule
+admits one lexical root while with stationary scalar storage, with an explicit
+`LifetimeStrategy(loop_bounds={canonical_loop_node_id: bound})`. Bounds range
+from zero through eight. Declarations, allocation, calls, nested loops, nonlocal
+loop control and conditional/callee loop entry need further rules and are rejected.
+The invariant is checked before the condition at entry and every backedge,
+including the final condition test. It uses the accepted contract grammar;
+`old()` remains a postcondition operator.
+
+The finite expansion is an obligation, rather than a source termination premise.
+Its cutoff has status 7 and leaves the result unproved; it cannot establish a
+source counterexample. `Loops.antt` checks generic equality between expansion and
+a fuel evaluator, then constructs an inductive, unbounded iteration trace when
+the result has no cutoff. Each source loop retains its actual body, condition,
+canonical node and entry prefix. Separate checked statements prove no cutoff
+at that entry and instantiate the trace theorem. Entry reachability is a local
+theorem premise when earlier allocation can fail; the source `requires` and
+complete normal/exceptional outcome obligations keep every original input and
+environmental choice. This establishes the admitted loop's execution without
+inferring scheduler progress or eventual completion from a safety check.
 
 Both kernels check the source contract, defined-behavior safety and ownership/
 cleanup statements. Every positive fixture also checks expected normal/caught/escaping/terminating
@@ -86,6 +127,30 @@ use after lifetime, missing cleanup, broken ownership, failed-construction leaks
 and non-void fallthrough.
 A failed proof alone remains unproved; counter-obligations remain component evidence
 until the independent Rattle correspondence boundary is checked.
+
+## Executable correspondence
+
+`rattle.py` traverses the original canonical IR closure separately from
+`algebra.py`. It emits safe unsigned scalar storage, explicit guard/status
+transitions, field construction, inlined actual callee bodies, cleanup and handler
+control. It never uses the encoded algebra program as an executable template.
+An arbitrary `u64` cell index selects the final value, lifetime, initialization,
+storage or control cell; the universal Rattle contract equates it with the exact
+same `source` evaluator used by all four source obligations. Environmental slots
+accept every `u64` value in this relation; the source claims exhaust their original
+boolean domain. There is no strengthened source precondition.
+The loop emitter traverses the original while and typed invariant independently;
+it expands the selected bound without reading the algebra program. Its final
+store relation retains every cell and all original machine inputs.
+
+Rattle specification modules retain the exact serialized program and generic
+algebra, with only the package qualification changed. The independently traversed
+allocation and input receipts must agree before generation succeeds. Agreement of
+receipts is bookkeeping, not the semantic theorem. The shared verifier still must
+run the actual proved build and source kernels and retain its verdict, executable,
+theorem and action graph. The development emitter is not evidence that any such
+build has succeeded. Installed semantic adapters need their own independent
+executable traversal and remain unsupported in this full generator.
 
 ## Declaring expected outcomes
 
@@ -158,8 +223,8 @@ root-record, template, partial-construction or progress rule by itself.
 
 The shared verifier owns fresh source capture, typed joins, tool invocation,
 manifest and input freshness, theorem/no-axioms receipts and outcome classification.
-The lifetime strategy has no status-setting path. Its full generator rejects the
-missing Rattle relation instead of supplying a placeholder counterpart. Retained
+The lifetime strategy has no status-setting path. Its full generator submits the
+actual executable relation to the common checker. Retained
 projects include original IR/contracts, source-located object/encoding maps, the
 generic semantics, exact theorem statements, elaborator logs and both-kernel logs.
 The lifetime implementation identity includes the shared canonical-record helper
@@ -176,8 +241,30 @@ proof conditional. Internal unproved functions are never external assumptions.
 
 `tests/test_lifetime.py` compiles the actual C++ fixture in six declared profiles,
 compares source results and compiler-instrumented destructor traces, injects
-reference allocation failures and runs ASan/LSan negatives. Instrumentation is
+reference allocation failures and runs sanitizers on valid lifecycle paths and
+leak cases. Undefined lifetime paths have checked model witnesses and are never
+executed as native dangling-pointer or duplicate-release experiments. Instrumentation is
 supplemental; it is not the verification semantics. `test_lifetime_components.py`
 uses the shared source assessor and real AnTT/both-kernel executables. Its source
 assessment is always unproved. Set `CPP_CONTRACTS_TEST_ARTIFACTS` to a fresh path
 to retain source, contracts, encodings, projects and receipts.
+
+
+The full generator retains `specification/inputs/imperative.rt`, its independent
+original-IR traversal, before a closed target-language compiler pass propagates
+constants and removes guards. The executable still performs scalar store writes;
+it never calls the specification or reads the serialized V during generation.
+`source_form` separately checks equality between that same V and the compiler's
+full-store summary. The four source claims keep their original propositions.
+The shared driver checks both kernels for the summary and `source_zero_tail`,
+then checks the actual generated Rattle function and its executable verdict.
+A tactic or resource failure leaves the obligation unproved.
+
+The Rattle selector and returned cells are unsigned64 machine values. Its MIR
+contract quantifies those actual machine domains, with original unsigned32/64 or
+boolean source inputs. The source-form theorem separately quantifies unbounded
+natural environmental values and cell indices. All allocated cells fit below
+2^64. The checked zero-tail theorem permits a virtual-store lifting that selects
+machine cells below 2^64 and returns zero above that domain. This describes the
+closed, initially zero store used here; it supplies no arbitrary initial-heap
+or external-record entry guarantee.

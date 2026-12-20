@@ -21,7 +21,7 @@ from cpp_contracts.ir import extract_ir
 from cpp_contracts.ir.execute import execute
 from cpp_contracts.verification.check import ProofTools, provenance, source_inputs
 from cpp_contracts.verification import (assess_source_contracts, BackendConfig, backend_identity,
-                                       GeneratedProject, rattle_build_file, ScalarStrategy, VerificationError)
+                                       GeneratedProject, rattle_build_file, ScalarStrategy, VerificationError, verify)
 from cpp_contracts.verification.backend import validate_verdict_action_graph
 from cpp_contracts.verification.strategy import select_backend, validate_manifest, verification_input_fingerprint
 from cpp_contracts.verification.generate import generate, generate_counterexample, Unsupported
@@ -360,14 +360,58 @@ class VerificationTests(unittest.TestCase):
     @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file() and (RATTLE / "build/rattle").is_file() and BAZEL.is_file(), "requires fully bootstrapped pinned Rattle")
     def test_actual_rattle_correspondence_and_program_encoding_mutations(self):
         tools = ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, timeout=3600)
+        report_directory = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "full-verification"
+        report = verify(*self.inputs, report_directory, tools, **self.options)
+        results = {f["qualified_name"].split("::")[-1]: f for f in report["profiles"][0]["functions"]}
         for name in ("identity", "larger", "increment", "wrap", "product", "conditional", "narrow"):
             with self.subTest(correct_fixture=name):
-                checked = tools.check(self.project(name))
+                checked = results[name]
                 self.assertEqual(checked["outcome"], "proved", checked)
                 self.assertIn("bazel-bin/checked.verdict", checked["checks"]["ir_to_rattle_mir"]["artifacts"])
                 self.assertEqual(checked["checks"]["backend_action_graph"]["status"], "checked")
+                for relative, expected in checked["checks"]["ir_to_rattle_mir"]["retained_artifacts"].items():
+                    from cpp_contracts.verification.check import file_hash
+                    artifact = report_directory / checked["binding"]["fingerprint"] / relative
+                    self.assertFalse(artifact.is_symlink())
+                    self.assertEqual(file_hash(artifact), expected)
+        self.assertEqual(results["broken"]["outcome"], "unproved")
+        self.assertEqual(results["broken"]["checks"]["ir_to_rattle_mir"]["status"], "checked")
+        for name in ("caller", "incomplete", "missing", "loop"):
+            self.assertEqual(results[name]["outcome"], "unsupported", results[name])
+        self.assertEqual(report["status"], "incomplete")
+
+        # A failed contract alone did not establish a violation. Check the same
+        # original body again with a concrete, kernel-checked counterexample.
+        annotations = list(self.root.rglob("*.contracts.hpp"))
+        saved = {path: path.read_bytes() for path in annotations}
+        try:
+            for path in annotations:
+                text = path.read_text()
+                for function in self.inventory["profiles"][0]["functions"]:
+                    if function["id"] != self.functions["broken"]["id"]:
+                        declaration = stub(function)[0]
+                        # Only annotation readiness changes; no target is
+                        # removed from inventory or the global report.
+                        start = text.find(declaration)
+                        if start >= 0:
+                            marker = text.rfind("//@ status ready", 0, start)
+                            if marker >= 0:
+                                text = text[:marker] + text[marker:].replace("//@ status ready", "//@ status pending", 1)
+                path.write_text(text)
+            negative_directory = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "checked-counterexample"
+            negative = verify(*self.inputs, negative_directory, tools, **self.options,
+                              counterexamples={self.functions["broken"]["id"]: [0]})
+            broken = next(f for f in negative["profiles"][0]["functions"] if f["target_id"] == self.functions["broken"]["id"])
+            self.assertEqual(broken["outcome"], "violated", broken)
+            self.assertEqual(broken["counterevidence"]["status"], "checked")
+            self.assertEqual(negative["status"], "incomplete")
+        finally:
+            for path, content in saved.items():
+                path.write_bytes(content)
         optimized = replace(tools, backend=BackendConfig("o3", True))
-        checked = optimized.check(self.project("identity"))
+        project = self.project("identity")
+        checked = optimized.check(project)
+        (project / "result.json").write_text(json.dumps(checked, indent=2))
         self.assertEqual(checked["outcome"], "proved", checked)
         self.assertEqual(checked["backend"], backend_identity(optimized.backend))
         for mutation in ("program", "encoding"):
@@ -380,6 +424,7 @@ class VerificationTests(unittest.TestCase):
                     for path in (project / "specs/Lib.antt", project / "specification/src/Lib.antt"):
                         path.write_text(path.read_text().replace("(parameter 0)", "(literal 0)"))
                 checked = tools.check(project)
+                (project / "result.json").write_text(json.dumps(checked, indent=2))
                 self.assertEqual(checked["outcome"], "proved" if mutation is None else "unproved", checked)
                 self.assertEqual(checked["checks"]["ir_to_rattle_mir"]["status"], "checked" if mutation is None else "unproved")
 

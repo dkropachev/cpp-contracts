@@ -6,6 +6,8 @@ unsigned normal(unsigned); unsigned transfer(unsigned); unsigned nested(unsigned
 unsigned exception_payload(unsigned); unsigned allocation_catch(unsigned); unsigned double_cleanup(); unsigned missing_cleanup(); unsigned broken_ownership();
 unsigned use_after_lifetime(); unsigned constructor_failure();
 unsigned initializer_failure(); unsigned destructor_exception(); unsigned double_exception();
+unsigned default_override(unsigned); unsigned default_catch(unsigned); unsigned default_twice(unsigned);
+unsigned default_defaults(unsigned); unsigned default_observe(unsigned);
 }
 int main(int argc, char** argv) {
     using namespace lifetime_fixture;
@@ -27,6 +29,11 @@ int main(int argc, char** argv) {
         else if (name == "initializer_failure") result = initializer_failure();
         else if (name == "destructor_exception") result = destructor_exception();
         else if (name == "double_exception") result = double_exception();
+        else if (name == "default_override") result = default_override(value);
+        else if (name == "default_catch") result = default_catch(value);
+        else if (name == "default_twice") result = default_twice(value);
+        else if (name == "default_defaults") result = default_defaults(value);
+        else if (name == "default_observe") result = default_observe(value);
         else return 2;
         std::cout << "normal " << result << '\n';
     } catch (unsigned payload) { std::cout << "exception " << payload << '\n'; }

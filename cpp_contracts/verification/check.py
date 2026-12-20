@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import shutil
 import subprocess
 
 import cpp_contracts.contracts as contracts_package
@@ -91,9 +92,10 @@ class ProofTools:
     def identity(self, lock, *, proof_scope="full"):
         config = backend_identity(self.backend)
         repository = self.rattle_root.parent
-        revision = subprocess.run(["git", "-C", str(repository), "rev-parse", "HEAD"],
+        git = ["git", "-c", "safe.directory=" + str(repository.resolve()), "-C", str(repository)]
+        revision = subprocess.run([*git, "rev-parse", "HEAD"],
                                   text=True, capture_output=True, check=True).stdout.strip()
-        dirty = subprocess.run(["git", "-C", str(repository), "status", "--porcelain", "--untracked-files=no"],
+        dirty = subprocess.run([*git, "status", "--porcelain", "--untracked-files=no"],
                                text=True, capture_output=True, check=True).stdout
         if revision != lock["rattle"]["revision"] or revision != lock["antt"]["revision"] or dirty:
             raise VerificationError("proof repository must be clean and match the pinned Rattle/AnTT revision")
@@ -177,7 +179,7 @@ class ProofTools:
         if proof_scope == "full":
             checks["ir_to_rattle_mir"] = invoke(
                 [self.bazel, "--batch", "--ignore_all_rc_files", "--output_user_root=" + str(project / "bazel-output"),
-                 "build", "--define=checked=off", "--jobs=2", "--local_resources=memory=12000", "//:checked"],
+                 "build", "--repo_contents_cache=", "--define=checked=off", "--jobs=2", "--local_resources=memory=12000", "//:checked"],
                 project, project / "rattle.log", timeout=self.timeout)
         else:
             checks["ir_to_rattle_mir"] = {"status": "unproved", "reason": "source-contract assessment only; MIR was not checked"}
@@ -195,7 +197,7 @@ class ProofTools:
             stderr = project / "rattle-actions.stderr.log"
             capture = invoke(
                 [self.bazel, "--batch", "--ignore_all_rc_files", "--output_user_root=" + str(project / "bazel-output"),
-                 "aquery", "--define=checked=off", "--output=jsonproto", "--include_artifacts=true",
+                 "aquery", "--repo_contents_cache=", "--define=checked=off", "--output=jsonproto", "--include_artifacts=true",
                  "--include_commandline=true", "--include_param_files=true", "deps(//:checked)"],
                 project, graph, timeout=self.timeout, stderr_log=stderr)
             capture.update(stderr_log=str(stderr), stderr_log_sha256=file_hash(stderr))
@@ -208,6 +210,20 @@ class ProofTools:
             if before != snapshot(project, proof_scope=proof_scope):
                 raise VerificationError("generated inputs changed during backend capture")
             checks["ir_to_rattle_mir"]["artifacts"] = {str(p.relative_to(project)): file_hash(p) for p in (output, theorem, verdict)}
+            # Bazel convenience links contain absolute container paths. Retain
+            # regular files so a later host-side audit can inspect the actual
+            # artifacts after the proof container has gone away.
+            retained = project / "checked-artifacts"
+            retained.mkdir()
+            receipts = {}
+            for path in (output, theorem, verdict):
+                destination = retained / path.name
+                shutil.copyfile(path, destination)
+                expected = checks["ir_to_rattle_mir"]["artifacts"][str(path.relative_to(project))]
+                if file_hash(destination) != expected or file_hash(path) != expected:
+                    raise VerificationError("checked artifact changed during retention")
+                receipts[str(destination.relative_to(project))] = expected
+            checks["ir_to_rattle_mir"]["retained_artifacts"] = receipts
         statuses = {c["status"] for c in checks.values()}
         outcome = "tool-error" if "tool-error" in statuses else "unproved" if "unproved" in statuses else "proved"
         return {"outcome": outcome, "checks": checks, "generated_inputs": before, "backend": config}
@@ -351,6 +367,7 @@ def verify(source_root, compilation_database, profiles, toolchain_lock, output_d
                     item["outcome"] = "violated"
             item["obligations"] = {"source_contract": str(project / "antt/src/Lib.antt"),
                                    "ir_to_rattle_mir": str(project / "src/main.rt") if (project / "src/main.rt").is_file() else None}
+            (project / "result.json").write_text(json.dumps(item, indent=2) + "\n")
     current_ir, current_contracts, _ = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
     if (digest({"ir": current_ir, "contracts": current_contracts}) != inputs_fingerprint
             or identity != tools.identity(lock, proof_scope=proof_scope) or implementation_identity() != backend_before

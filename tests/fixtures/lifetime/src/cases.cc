@@ -112,4 +112,70 @@ struct NestedRecord {
     ~NestedRecord() {}
 };
 unsigned partial_record() { unsigned count = 0; NestedRecord owner(&count); return count; }
+unsigned default_value() { throw 41u; }
+struct DefaultMembers {
+    unsigned first = 0u;
+    unsigned second = first + 1u;
+    unsigned* cleanups;
+    unsigned value = default_value();
+    DefaultMembers(unsigned input, unsigned* count) : cleanups(count), value(input) {}
+    DefaultMembers(unsigned* count) : cleanups(count) {}
+    ~DefaultMembers() { *cleanups = *cleanups + 1u; }
+};
+unsigned default_observe(unsigned value) {
+    unsigned count = 0;
+    bool matches = false;
+    { DefaultMembers owner(value, &count); matches = owner.first == 0u && owner.second == 1u && owner.value == value; }
+    return matches && count == 1u ? 1u : 0u;
+}
+unsigned default_override(unsigned value) {
+    unsigned count = 0;
+    unsigned selected = 0;
+    { DefaultMembers owner(value, &count); selected = owner.value; }
+    return selected;
+}
+unsigned default_defaults(unsigned value) {
+    unsigned count = 0;
+    unsigned selected = 0;
+    { DefaultMembers owner(value, &count); selected = owner.first + owner.second; }
+    return selected + count;
+}
+unsigned default_catch(unsigned value) {
+    unsigned count = 0;
+    try { DefaultMembers owner(&count); }
+    catch (unsigned payload) { return payload == 41u && count == 0u ? 41u : 0u; }
+    return 0;
+}
+unsigned default_twice(unsigned value) {
+    unsigned first = default_defaults(value);
+    unsigned second = default_defaults(value);
+    return first + second;
+}
+unsigned default_observe_twice(unsigned value) {
+    unsigned first = default_observe(value);
+    unsigned second = default_observe(value);
+    return first + second;
+}
+struct BadDefault {
+    unsigned first = second;
+    unsigned second = 9u;
+    BadDefault() {}
+    ~BadDefault() {}
+};
+unsigned default_uninitialized() { BadDefault owner; return owner.first; }
+struct BitFieldRecord {
+    unsigned value : 3;
+    BitFieldRecord() : value(0) {}
+    ~BitFieldRecord() {}
+};
+unsigned bitfield_record() { BitFieldRecord owner; return owner.value; }
+unsigned loop_cleanup(unsigned value) {
+    unsigned count = 0;
+    {
+        Owner owner(value, &count);
+        value = 0u;
+        while (value < 2u) { value = value + 1u; }
+    }
+    return count;
+}
 }

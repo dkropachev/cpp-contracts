@@ -138,4 +138,6 @@ class LifetimeAdapterTests(unittest.TestCase):
         self.assertFalse(destination.exists())
         with self.assertRaisesRegex(Unsupported,'cannot replace'):self.generate(self.artifacts/'replaced-claim',extra_claims=lambda *_:{'safety':'true'})
         with self.assertRaisesRegex(Unsupported,'cannot replace'):self.generate(self.artifacts/'false-completion',extra_claims=lambda *_:{'expected_outcomes':'true'})
-        with self.assertRaises(BackendUnsupported):LifetimeStrategy(adapter=self.adapter()).generate()
+        with self.assertRaises(BackendUnsupported):
+            LifetimeStrategy(adapter=self.adapter()).generate(self.ir,'c++23-dev',self.function_id,self.contract,
+                self.contracts,self.artifacts/'unsupported-executable',self.tools.rattle_root,self.tools.antt_root)

@@ -106,14 +106,25 @@ class Reify:
         self.origins = []
         self.call_stack = []
         self.call_sites = []
+        self.call_bindings = []
         self.exception_types = {}
         self.inputs = []
+        from .loops import admitted
+        self.loop_policies = admitted(self.root, self.context.get('loop_bounds', {}),
+                                      self.context.get('loop_invariants', []))
+        self.loops = []
         for parameter in self.root["parameters"]:
             self.scalar(parameter["type"])
             self.inputs.append({"kind": "source-parameter", "parameter": parameter["id"], "name": parameter["name"], "type": parameter["type"]})
         self.root_arguments = [expr("input", i) for i in range(len(self.inputs))]
         self.program = self.function(function_id, self.root_arguments, None)
         self.program = self.resolve_allocated(self.program)
+        if self.loops:
+            from .loops import prefix
+            for loop in self.loops:
+                for key in ('program', 'pre', 'condition', 'body'):
+                    loop[key] = self.resolve_allocated(loop[key])
+                loop['prefix'] = prefix(self.program, loop['program'])
 
     @staticmethod
     def scalar(type_):
@@ -128,8 +139,21 @@ class Reify:
         self.next_address += 4
         binding = Binding(address, type_, {} if fields else None)
         self.origins.append({"address": address, "type": type_, "node": node["id"] if node else None,
-                             "source": node["source"] if node else None})
+                             "source": node["source"] if node else None,
+                             "call_context": {"functions": list(self.call_stack), "sites": list(self.call_sites)}})
         return binding
+
+    def record_layout(self):
+        origins = {origin['address']: origin for origin in self.origins}
+        layouts = []
+        for record in self.records:
+            defining_fields = {field['name']: field for field in record.type['fields']}
+            origin = origins[record.address]
+            layouts.append({'address':record.address,'type_id':record.type['id'],'usr':record.type['usr'],
+                'node':origin['node'],'source':origin['source'],'call_context':origin['call_context'],
+                'fields':{name:{'address':field.address,'type':field.type,'source':defining_fields[name]['source']}
+                          for name,field in record.fields.items()}})
+        return layouts
 
     def temporary(self, node):
         return self.fresh({"kind": "integer", "bits": 64, "signed": False, "cpp": "unsigned long"}, node).address
@@ -179,6 +203,12 @@ class Reify:
 
     def expression(self, node):
         op = node["op"]
+        if op == "discard":
+            # A discarded glvalue identifies storage without reading its value.
+            # Value expressions still perform their original effects/guards.
+            pre, _ = (self.place(node["place"]) if node["place"] is not None
+                      else self.expression(node["expression"]))
+            return pre, lit(0)
         if op == "literal":
             value = node["value"]
             if value is None:
@@ -356,6 +386,23 @@ class Reify:
         if op == "if":
             pre,condition=self.expression(node["condition"])
             return seq(pre,code("branch",condition,self.statement(node["then"]),self.statement(node["else"])))
+        if op == 'while':
+            from .loops import condition as invariant
+            if len(self.call_stack) != 1 or node['id'] not in self.loop_policies:
+                raise Unsupported('callee loop needs its own entry-state induction rule')
+            policy = self.loop_policies[node['id']]
+            current = {parameter['name']: cell(self.root_bindings[parameter['id']].address)
+                       for parameter in self.root['parameters']}
+            entry = {parameter['name']: self.root_arguments[index]
+                     for index, parameter in enumerate(self.root['parameters'])}
+            pre, test = self.expression(node['condition'])
+            pre = seq(*(code('assertion', invariant(item, current, entry))
+                        for item in policy['predicates']), pre)
+            body = self.statement(node['body'])
+            program = code('unroll', policy['bound'], pre, test, body)
+            self.loops.append({'node': node['id'], 'source': node['source'], 'bound': policy['bound'],
+                               'program': program, 'pre': pre, 'condition': test, 'body': body})
+            return program
         if op == "try":
             body=self.statement(node["body"])
             handler=code("finish",2,cell(1),cell(3))
@@ -391,7 +438,7 @@ class Reify:
         prefix=[]
         parameter_cleanup=[]
         try:
-            for parameter,value in zip(function["parameters"],arguments):
+            for index,(parameter,value) in enumerate(zip(function["parameters"],arguments)):
                 if parameter["type"]["kind"]=="reference":
                     if not isinstance(value,Binding):raise Unsupported("record alias argument missing")
                     self.environment[parameter["id"]]=value
@@ -399,9 +446,15 @@ class Reify:
                     if isinstance(value,Binding):raise Unsupported("record passed to scalar parameter")
                     if parameter["type"]["kind"]!="pointer":self.scalar(parameter["type"])
                     binding=self.fresh(parameter["type"],node)
+                    self.origins[-1]['parameter']={'function_id':identity,'parameter_id':parameter['id'],
+                        'index':index,'source':parameter['source']}
                     self.environment[parameter["id"]]=binding
                     prefix += [block(binding.address,alive=1,initialized=1),write(binding.address,value)]
                     parameter_cleanup.append(seq(write(binding.address+1,lit(0)),write(binding.address+3,lit(0))))
+            self.call_bindings.append({'function_id':identity,
+                'call_context':{'functions':list(self.call_stack),'sites':list(self.call_sites)},
+                'parameters':[{'id':parameter['id'],'index':index,'address':self.environment[parameter['id']].address,
+                    'alias':parameter['type']['kind']=='reference'} for index,parameter in enumerate(function['parameters'])]})
             if identity == self.root["id"]:
                 self.root_bindings = dict(self.environment)
             body=self.statement(function["body"])
