@@ -17,8 +17,10 @@ class LifetimeLowerer(Lowerer):
     def __init__(self, *arguments, **options):
         super().__init__(*arguments, **options)
         self.clang._bind("CXXMethod_isVirtual", C.c_uint, Cursor)
+        self.clang._bind("Cursor_isBitField", C.c_uint, Cursor)
+        self.record_stack = []
 
-    def record(self, type_, cursor):
+    def record_declaration(self, type_, cursor):
         c = self.clang
         declaration = c.getTypeDeclaration(c.getCanonicalType(type_))
         definition = c.getCursorDefinition(declaration)
@@ -26,6 +28,34 @@ class LifetimeLowerer(Lowerer):
             declaration = definition
         if c.kind(declaration) not in {"StructDecl", "ClassDecl"}:
             self.fail(cursor, "record specialization/union requires a lifetime extension")
+        return declaration
+
+    def default_member_initializer(self, field):
+        c = self.clang
+        if c.Cursor_isBitField(field):
+            self.fail(field, "bit-field storage/arithmetic requires a dedicated rule")
+        children = c.children(field)
+        for child in children:
+            if c.kind(child).endswith("Attr"):
+                self.fail(child, "field attribute requires an explicit lifetime rule")
+        values = [child for child in children if c.kind(child) not in {"TypeRef", "NamespaceRef", "TemplateRef"}]
+        if len(values) > 1:
+            self.fail(field, "field needs a unique original-AST default initializer")
+        return values[0] if values else None
+
+    def record(self, type_, cursor):
+        declaration = self.record_declaration(type_, cursor)
+        identity = canonical_record_identity(self.clang, self.clang.getCursorType(declaration), self.source)
+        if identity['id'] in self.record_stack:
+            self.fail(cursor, "recursive by-value record layout is unsupported")
+        self.record_stack.append(identity['id'])
+        try:
+            return self.record_fields(declaration, cursor, identity)
+        finally:
+            self.record_stack.pop()
+
+    def record_fields(self, declaration, cursor, identity):
+        c = self.clang
         fields, destructor = [], None
         for child in c.children(declaration):
             kind = c.kind(child)
@@ -34,12 +64,11 @@ class LifetimeLowerer(Lowerer):
             if kind in {"CXXMethod", "CXXDestructor"} and c.CXXMethod_isVirtual(child):
                 self.fail(child, "virtual dispatch requires an object-layout extension")
             if kind == "FieldDecl":
-                if c.children(child):
-                    self.fail(child, "bit-fields/default member initializers require partial-construction rules")
-                field_type = super().type(c.getCursorType(child), child)
-                if field_type["kind"] not in {"integer", "bool", "pointer"}:
-                    self.fail(child, "record subobjects require partial-construction rules")
-                fields.append({"name": c.string(c.getCursorSpelling(child)), "type": field_type,
+                self.default_member_initializer(child)
+                field_type = self.type(c.getCursorType(child), child)
+                if field_type["kind"] not in {"integer", "bool", "pointer", "record"}:
+                    self.fail(child, "field type needs an explicit lifetime rule")
+                fields.append({"name": c.string(c.getCursorSpelling(child)), "usr": c.string(c.getCursorUSR(child)), "type": field_type,
                                "source": self.source.extent(c, child)})
             if kind == "CXXDestructor":
                 if c.CXXMethod_isDefaulted(child) or c.CXXMethod_isDeleted(child):
@@ -47,7 +76,6 @@ class LifetimeLowerer(Lowerer):
                 destructor = canonical_identity(c, child, self.source)[0]
         if destructor is None:
             self.fail(cursor, "record needs an explicit first-party destructor body")
-        identity = canonical_record_identity(c, c.getCursorType(declaration), self.source)
         return {"kind": "record", **identity, "fields": fields, "destructor": destructor}
 
     def type(self, type_, cursor):
@@ -82,6 +110,13 @@ class LifetimeLowerer(Lowerer):
             if not hasattr(self, "self_variable"):
                 self.fail(cursor, "this without a represented receiver")
             return self.node(cursor, "record-reference", type_=self.self_variable["type"]["referent"], variable=self.self_variable["id"])
+        if kind == "MemberRefExpr":
+            field = self.field(cursor)
+            if field['type']['kind'] != 'record':
+                self.fail(cursor, 'record alias must select an exact record subobject')
+            descriptor = next(f for f in field['receiver']['type']['fields'] if f['name'] == field['name'])
+            return self.node(cursor, 'subobject-reference', type_=field['type'], receiver=field['receiver'],
+                             name=field['name'], field_usr=descriptor['usr'])
         self.fail(cursor, "record expression needs an explicit alias/lifetime rule: " + kind)
 
     def self_value(self, cursor):
@@ -106,6 +141,8 @@ class LifetimeLowerer(Lowerer):
         kind = c.kind(cursor)
         canonical = c.getCanonicalType(c.getCursorType(cursor))
         if kind == "MemberRefExpr" and c.kind(c.getCursorReferenced(cursor)) == "FieldDecl":
+            if canonical.kind == 105:
+                return self.record_value(cursor)
             field = self.field(cursor)
             return field if place else self.node(cursor, "load", type_=field["type"], place=field, requires=["object-alive", "initialized"])
         if canonical.kind in {105, 103, 104} and kind != "CallExpr":
@@ -166,7 +203,33 @@ class LifetimeLowerer(Lowerer):
         cleanup = self.node(cursor, "destroy", receiver=self.node(cursor, "record-reference", type_=variable["type"], variable=variable["id"]),
                             invocation=cleanup_call, requires=["record-alive", "destructor-not-already-started"])
         return self.node(cursor, "construct", variable=variable, invocation=invocation, cleanup=cleanup,
-                         partial_construction="scalar-fields-no-record-subobjects")
+                         partial_construction="recursive-completed-subobjects")
+
+    def subobject(self, cursor, field):
+        return self.node(cursor, 'subobject-reference', type_=field['type'], receiver=self.self_value(cursor),
+                         name=field['name'], field_usr=field['usr'])
+
+    def initialize_subobject(self, member, value, field):
+        c = self.clang
+        target = c.getCursorReferenced(value)
+        if c.kind(value) != 'CallExpr' or c.kind(target) != 'CXXConstructor' or c.CXXMethod_isDefaulted(target):
+            self.fail(value, 'subobject initialization needs an explicit source-resolved constructor')
+        arguments = [self.expression(c.Cursor_getArgument(value, i)) for i in range(c.Cursor_getNumArguments(value))]
+        if any(self.effectful(arg) for arg in arguments):
+            self.fail(value, 'effectful subobject constructor arguments require sequencing rules')
+        invocation = self.node(value, 'call', target=canonical_identity(c, target, self.source)[0],
+            arguments=[self.subobject(member, field)] + arguments,
+            outcomes=['normal', 'exception', 'terminate', 'undefined', 'incomplete'], evaluation='pure-arguments')
+        return self.node(member, 'construct-subobject', receiver=self.subobject(member, field), invocation=invocation)
+
+    def member_cleanup(self, declaration, field):
+        invocation = self.node(declaration, 'call', target=field['type']['destructor'],
+            arguments=[self.subobject(declaration, field)],
+            outcomes=['normal', 'exception', 'terminate', 'undefined', 'incomplete'], evaluation='pure-arguments')
+        cleanup = self.node(declaration, 'destroy', receiver=self.subobject(declaration, field), invocation=invocation,
+                            requires=['record-alive', 'destructor-not-already-started'])
+        return cleanup, {'cleanup_node_id':cleanup['id'], 'invocation_node_id':invocation['id'],
+            'parent_function_id':self.entry['id'], 'field_usr':field['usr'], 'field_source':field['source']}
 
     def statement(self, cursor):
         result = super().statement(cursor)
@@ -226,17 +289,42 @@ class LifetimeLowerer(Lowerer):
                 if name in assignments:
                     self.fail(member, "duplicate member initializer")
                 field = self.field(member)
-                assignments[name] = self.node(member, "initialize-field", field=field,
-                                               value=self.convert(value, self.expression(value), field["type"]))
+                descriptor = next(f for f in record_type['fields'] if f['name'] == name)
+                assignments[name] = (self.initialize_subobject(member, value, descriptor) if field['type']['kind'] == 'record'
+                    else self.node(member, "initialize-field", field=field,
+                                   value=self.convert(value, self.expression(value), field["type"])))
             # C++ initializes fields in declaration order, regardless of spelling order.
             prefix = []
+            defining_fields = {c.string(c.getCursorSpelling(child)): child
+                               for child in c.children(self.record_declaration(c.getCursorType(c.getCursorSemanticParent(cursor)), cursor))
+                               if c.kind(child) == "FieldDecl"}
             for field in record_type["fields"]:
                 if field["name"] in assignments:
                     prefix.append(assignments[field["name"]])
                 else:
+                    defining_field = defining_fields[field["name"]]
+                    if field['type']['kind'] == 'record':
+                        self.fail(defining_field, 'default subobject construction needs an explicit source-resolved constructor')
+                    default = self.default_member_initializer(defining_field)
+                    if default is not None:
+                        field_node = self.node(defining_field, "field", type_=field["type"], receiver=self.self_value(defining_field),
+                                               name=field["name"], requires=["record-alive-or-under-construction-or-destruction"])
+                        prefix.append(self.node(defining_field, "initialize-field", field=field_node,
+                                                value=self.convert(default, self.expression(default), field["type"])))
+                        continue
                     if field["type"].get("cpp") in {"unsigned char", "char"} and not field["type"].get("signed"):
                         self.fail(cursor, "uninitialized-friendly record byte requires an extension")
                     field_node = self.node(cursor, "field", type_=field["type"], receiver=self.self_value(cursor), name=field["name"], requires=["record-alive-or-under-construction-or-destruction"])
                     prefix.append(self.node(cursor, "initialize-field", field=field_node, value=None))
             body["statements"] = prefix + body["statements"]
+        if kind in {'CXXConstructor', 'CXXDestructor'} and any(f['type']['kind'] == 'record' for f in record_type['fields']):
+            declarations = {c.string(c.getCursorUSR(ch)):ch for ch in c.children(
+                self.record_declaration(c.getCursorType(c.getCursorSemanticParent(cursor)), cursor)) if c.kind(ch) == 'FieldDecl'}
+            cleanups, origins = [], []
+            for field in reversed(record_type['fields']):
+                if field['type']['kind'] == 'record':
+                    cleanup, origin = self.member_cleanup(declarations[field['usr']], field)
+                    cleanups.append(cleanup); origins.append(origin)
+            body = self.node(cursor, 'constructor-body' if kind == 'CXXConstructor' else 'destructor-body',
+                             body=body, cleanups=cleanups, cleanup_origins=origins)
         return parameters, self.result_type, body

@@ -50,22 +50,22 @@ def predicate(node, current, entry, result):
     raise Unsupported('contract predicate needs a checked rule: '+op)
 
 def proof_clauses(name, inputs, hypotheses):
-    """Split environmental boolean choices; source parameters stay universal."""
+    """Cover zero and arbitrary successors; all environmental Nats remain."""
     params=['p'+str(i) for i in range(len(inputs))]
     choices=[i for i,data in enumerate(inputs) if data['kind']!='source-parameter']
     clauses=[]
-    def descend(position,patterns):
+    def descend(position,patterns,lemmas):
         if position==len(choices):
-            clauses.append(name+' '+' '.join(patterns+hypotheses)+' = grind');return
+            clauses.append(name+' '+' '.join(patterns+hypotheses)+
+                ' = simplify_reflexivity (λ witness. simp ('+', '.join(['equal_self',*lemmas])+') (grind only ('+', '.join(hypotheses)+')))');return
         index=choices[position]
-        for pattern in ('zero','(suc zero)'):
-            valid=list(patterns);valid[index]=pattern;descend(position+1,valid)
-        invalid=list(patterns);invalid[index]='(suc (suc n'+str(index)+'))'
-        clauses.append(name+' '+' '.join(invalid+hypotheses)+' = grind only ('+hypotheses[index]+')')
-    descend(0,params)
+        valid=list(patterns);valid[index]='zero';descend(position+1,valid,lemmas)
+        valid=list(patterns);valid[index]='(suc failure'+str(index)+')'
+        descend(position+1,valid,[*lemmas,'failure_nonzero failure'+str(index)])
+    descend(0,params,[])
     return '\n'.join(clauses)+'\n'
 
-def generate_component(ir,profile_id,function_id,contract,contracts,directory,antt_root,*,extra_claims=None,outcome_cases=None,adapter=None):
+def generate_component(ir,profile_id,function_id,contract,contracts,directory,antt_root,*,extra_claims=None,outcome_cases=None,adapter=None,loop_bounds=None):
     """Return emitted input paths and theorem names, never a checked status."""
     from cpp_contracts.verification.strategy import verification_input_fingerprint
     selected=installed_adapter(adapter) if adapter is not None else None
@@ -74,13 +74,19 @@ def generate_component(ir,profile_id,function_id,contract,contracts,directory,an
     profile=next((p for p in ir['profiles'] if p['id']==profile_id),None)
     root_function=next((f for f in profile['functions'] if f['id']==function_id),None) if profile else None
     if root_function is None:raise Unsupported('source profile/canonical function is absent')
+    from .loops import nodes
+    known_loops={node['id'] for function in profile['functions'] for node in nodes(function['body']) if node['op']=='while'}
+    if not isinstance(loop_bounds or {},dict) or set(loop_bounds or {})-known_loops:
+        raise Unsupported('loop bound does not identify an original canonical while')
     context={'protocol_version':1,'profile_id':profile_id,'function_id':function_id,
         'input_fingerprint':input_fingerprint,'adapter':identity,
         'configuration':json.loads(json.dumps(selected.configuration)) if selected else {},
         'source_revision':ir['source_revision'],'source_root':ir['source_root'],
         'profile_input_fingerprint':profile['input_fingerprint'],
         'observing_contexts':list(root_function['observing_contexts']),
-        'source_references':json.loads(json.dumps(root_function['source_references']))}
+        'source_references':json.loads(json.dumps(root_function['source_references'])),
+        'loop_bounds':json.loads(json.dumps(loop_bounds or {})),
+        'loop_invariants':json.loads(json.dumps(contract['predicates']['loop-invariant']))}
     algebra_files=selected.algebra_files() if selected else {'Lifetime.antt':Path(__file__).with_name('Lifetime.antt').read_bytes()}
     operations=', '.join(selected.operations) if selected else OPERATIONS
     options={'validator':selected.validate,'implementation':selected.current_implementation} if selected else {}
@@ -91,7 +97,6 @@ def generate_component(ir,profile_id,function_id,contract,contracts,directory,an
     if any(contract[k]!=function[k] for k in ('source_fingerprint','dependency_fingerprint')):raise Unsupported('stale source/contract join')
     if contract['models'] or contract.get('proof'):raise Unsupported('model/handwritten proof needs explicit correspondence')
     predicates=contract['predicates']
-    if predicates['loop-invariant']:raise Unsupported('loop invariant requires source-linked induction')
     if predicates['ghost']:raise Unsupported('root ownership requires an external memory entry model')
     if not predicates['modifies'] or any(p['op']!='empty-footprint' for p in predicates['modifies']):raise Unsupported('only empty external footprint for closed scalar-input functions is supported')
     if not predicates['throws']:raise Unsupported('explicit exceptional contract required')
@@ -115,6 +120,9 @@ def generate_component(ir,profile_id,function_id,contract,contracts,directory,an
     claims={'source_contract':f'(not (eqb ({state} 0) 4) && not (eqb ({state} 0) 6) && not (eqb ({state} 0) 5) && ((not (eqb ({state} 0) 1)) || ({post})) && ((not (eqb ({state} 0) 2)) || {throws}))',
         'safety':f'(not (eqb ({state} 0) 4) && not (eqb ({state} 0) 6))',
         'ownership_cleanup':f'(not (eqb ({state} 0) 5) && (eqb ({state} 0) 3 || ({clean})))'}
+    if model.loops:
+        claims['loop_bound_complete']=f'not (eqb ({state} 0) 7)'
+        claims['source_contract']='('+claims['source_contract']+' && '+claims['loop_bound_complete']+')'
     if outcome_cases is not None:claims["expected_outcomes"]=expected_outcomes(model,params,state,outcome_cases)
     if extra_claims:
         additional=extra_claims(model,params,state)
@@ -124,19 +132,35 @@ def generate_component(ir,profile_id,function_id,contract,contracts,directory,an
     for i,p in reversed(list(enumerate(params))):environment=f'cond (eqb index {i}) {p} ({environment})'
     encoded=model.encoded()
     if not isinstance(encoded,str) or not encoded:raise Unsupported('adapter encoder must emit an actual algebra term')
+    if model.loops:
+        algebra_files={**algebra_files,'Loops.antt':Path(__file__).with_name('Loops.antt').read_bytes()}
     declarations=''.join('pub mod '+Path(name).stem+'\n' for name in sorted(algebra_files))
-    specification=IMPORTS+declarations+'from cpp_contracts_checked.Lifetime use '+operations+'\n\nabbrev pub program : Code\nprogram = '+encoded+'\n\nabbrev pub source : '+'ℕ → '*len(params)+'(ℕ → ℕ)\nsource '+' '.join(params)+' = run program (λ index. '+environment+') (λ _. 0)\n'
-    ranges=[f'{p} < {2**data["type"]["bits"]}' if data['kind']=='source-parameter' else f'{p} < 2' for p,data in zip(params,model.inputs)]
-    hypotheses=['h'+str(i) for i in range(len(ranges))]+['pre'];obligations=IMPORTS+'from cpp_contracts_checked use source\n\n'
+    loop_imports='from cpp_contracts_checked.Loops use unroll, Trace, loop_step, test_condition, unroll_adequate\n' if model.loops else ''
+    specification=IMPORTS+declarations+'from cpp_contracts_checked.Lifetime use '+operations+'\n'+loop_imports+'\nabbrev pub program : Code\nprogram = '+encoded+'\n\nabbrev pub source : '+'ℕ → '*len(params)+'(ℕ → ℕ)\nsource '+' '.join(params)+' = run program (λ index. '+environment+') (λ _. 0)\n'
+    ranges=[f'{p} < {2**data["type"]["bits"]}' for p,data in zip(params,model.inputs) if data['kind']=='source-parameter']
+    hypotheses=['h'+str(i) for i,data in enumerate(model.inputs) if data['kind']=='source-parameter']+['pre']
+    loop_names=', '.join('loop_'+str(i)+'_'+part for i in range(len(model.loops)) for part in ('entry','result'))
+    obligations=IMPORTS+'pub mod ProofLemmas\nfrom obligations.ProofLemmas use equal_self, failure_nonzero, simplify_reflexivity\nfrom cpp_contracts_checked use source'+(', '+loop_names if loop_names else '')+'\n'
+    if model.loops:
+        obligations+=loop_imports+'from cpp_contracts_checked.Lifetime use '+operations+'\n'
+    obligations+='\n'
     for name,claim in claims.items():
         obligations+=name+' : '+(binders+' → ' if binders else '')+' → '.join(ranges+[f'({pre}) ≡ true',f'({claim}) ≡ true'])+'\n'+proof_clauses(name,model.inputs,hypotheses)+'\n'
+    from .loops import declarations as loop_declarations
+    loop_spec,loop_proofs,loop_theorems=loop_declarations(model,ranges,hypotheses,pre,proof_clauses)
+    specification+=loop_spec
+    obligations+=loop_proofs
     root=Path(directory);modules={'std':str(Path(antt_root).resolve()/'lib'),'native':str(Path(antt_root).resolve()/'lib/native')}
     files={'specification/src/Lib.antt':specification,
         **{'specification/src/'+name:content.decode('utf-8') for name,content in algebra_files.items()},
         'specification/antt-project.json':json.dumps({'name':'cpp_contracts_checked','mounts':modules,'native-extensions':['nat']}),
-        'antt/src/Lib.antt':obligations,'antt/antt-project.json':json.dumps({'name':'obligations','mounts':{**modules,'cpp_contracts_checked':'../specification'},'native-extensions':['nat']}),
+        'antt/src/Lib.antt':obligations,'antt/src/ProofLemmas.antt':Path(__file__).with_name('ProofLemmas.antt').read_text(),
+        'antt/antt-project.json':json.dumps({'name':'obligations','mounts':{**modules,'cpp_contracts_checked':'../specification'},'native-extensions':['nat']}),
         'specification/inputs/ir.json':json.dumps(ir,sort_keys=True,indent=2),'specification/inputs/contracts.json':json.dumps(contracts,sort_keys=True,indent=2),
-        'specification/inputs/encoding.json':json.dumps({'inputs':model.inputs,'origins':model.origins,'allocations':model.allocations,'exception_types':model.exception_types,'program':model.program,'encoded':encoded,'context':context},indent=2)}
+        'specification/inputs/encoding.json':json.dumps({'inputs':model.inputs,'origins':model.origins,'records':model.record_layout(),
+            'root_bindings':{name:binding.address for name,binding in model.root_bindings.items()},'call_bindings':model.call_bindings,
+            'allocations':model.allocations,'exception_types':model.exception_types,'program':model.program,'encoded':encoded,'context':context,
+            'loops':model.loops},indent=2)}
     if selected:files['specification/inputs/adapter.json']=json.dumps(identity,sort_keys=True,indent=2)
     if (input_fingerprint!=verification_input_fingerprint(ir,profile_id,function_id,contract,contracts)
             or model.context!=context or (selected and (identity!=selected.implementation_identity()
@@ -144,7 +168,7 @@ def generate_component(ir,profile_id,function_id,contract,contracts,directory,an
         raise Unsupported('component adapter or actual source inputs changed during generation')
     for name,content in files.items():
         path=root/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_text(content)
-    return tuple(files),tuple('obligations.'+name for name in claims)
+    return tuple(files),(*('obligations.'+name for name in claims),*loop_theorems)
 
 
 def generate_counterevidence(project, contract, expected_status, *, source_arguments=(), require_leak=False):
@@ -210,7 +234,8 @@ def expected_outcomes(model, params, state, cases):
             if key not in model.exception_types:raise Unsupported('expected exception type has no source occurrence')
             claim+=f' && eqb ({state} 3) {model.exception_types[key]}'
         elif 'exception_type' in case:raise Unsupported('exception type belongs only to exceptions')
-        condition=' && '.join(f'eqb {params[index]} {value}' for index,value in zip(choices,vector)) or 'true'
+        condition=' && '.join((f'eqb {params[index]} 0' if value==0 else f'not (eqb {params[index]} 0)')
+                             for index,value in zip(choices,vector)) or 'true'
         claims.append(f'((not ({condition})) || ({claim}))')
     if seen!=required:raise Unsupported('expected outcomes must cover every environmental choice')
     return '('+' && '.join(claims)+')'

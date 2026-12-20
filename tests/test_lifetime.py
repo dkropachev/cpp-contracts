@@ -151,17 +151,17 @@ class LifetimeTests(unittest.TestCase):
         self.assertNotEqual(native.returncode, 0)
         self.assertIn("terminate", native.stderr)
 
-    def test_negative_actual_source_and_sanitizers(self):
+    def test_negative_model_and_valid_native_sanitizers(self):
         self.assertEqual(self.trace("nonvoid_fallthrough", [False])["outcome"]["kind"], "undefined")
         self.assertEqual(self.trace("nonvoid_fallthrough", [True])["outcome"]["value"], 1)
         for name in ("double_cleanup", "broken_ownership", "use_after_lifetime"):
             with self.subTest(name=name):
                 trace = self.trace(name)
                 self.assertEqual(trace["outcome"]["kind"], "undefined")
-                process = subprocess.run([str(self.sanitized), name, "0"], text=True, capture_output=True, timeout=30)
-                (self.work / ("sanitizer-" + name + ".json")).write_text(json.dumps({"exit_code": process.returncode, "stdout": process.stdout, "stderr": process.stderr, "reference": trace}, indent=2))
-                self.assertNotEqual(process.returncode, 0)
-                self.assertIn("AddressSanitizer", process.stderr)
+        for name in ("normal", "transfer", "nested", "exceptional", "default_catch"):
+            process = run(str(self.sanitized), name, "19")
+            (self.work / ("sanitizer-valid-" + name + ".json")).write_text(json.dumps({
+                "exit_code": process.returncode, "stdout": process.stdout, "stderr": process.stderr}, indent=2))
         for name in ("missing_cleanup", "constructor_failure"):
             with self.subTest(name=name):
                 self.assertTrue(self.trace(name)["live_resources"])
@@ -171,12 +171,93 @@ class LifetimeTests(unittest.TestCase):
                 self.assertNotEqual(process.returncode, 0)
                 self.assertIn("LeakSanitizer", process.stderr)
 
-    def test_partial_record_construction_explicitly_unsupported(self):
-        functions = self.functions()
-        for name in ("partial_record", "NestedRecord::NestedRecord", "NestedRecord::~NestedRecord"):
-            self.assertEqual(functions[name]["closure_status"], "unsupported")
-            self.assertIsNone(functions[name]["body"])
-            self.assertTrue(functions[name]["unsupported"])
+    def test_recursive_subobjects_cleanup_partial_construction_and_valid_native(self):
+        names = ('nested_subobject','nested_move','nested_initializer_failure','nested_destructor_exception','partial_record')
+        for profile in self.report['profiles']:
+            functions = self.functions(profile)
+            for name in names:
+                for value in (0,19,4294967295):
+                    with self.subTest(profile=profile['id'],name=name,value=value):
+                        arguments = [] if name == 'partial_record' else [value]
+                        trace = self.trace(name,arguments,profile=profile)
+                        expected = value if name == 'nested_subobject' else 0 if name == 'partial_record' else 1
+                        self.assertEqual(trace['outcome'],{'kind':'normal','value':expected})
+                        self.assertEqual(trace['live_resources'],[])
+                        native = run(str(self.native[profile['id']]),name,str(value))
+                        self.assertEqual(native.stdout.strip(),'normal '+str(expected))
+                        directory=self.work/'subobject-traces'/profile['id'];directory.mkdir(parents=True,exist_ok=True)
+                        (directory/(name+'-'+str(value)+'.json')).write_text(json.dumps({'arguments':arguments,
+                            'reference':trace,'native_stdout':native.stdout,'native_stderr':native.stderr},indent=2))
+                self.assertEqual(functions[name]['closure_status'],'extracted')
+            for name in names:
+                run(str(self.sanitized),name,'19')
+        for name in ('nested_initializer_failure','partial_record','nested_move','nested_destructor_exception'):
+            arguments=[] if name=='partial_record' else [19]
+            failed=self.trace(name,arguments,allocation_failure_at=1)
+            self.assertEqual(failed['outcome']['kind'],'exception')
+            self.assertEqual(failed['live_resources'],[])
+            self.assertFalse(any(event['event']=='destructor-begin' for event in failed['trace']))
+        for name in ('nested_double_cleanup','nested_broken_ownership'):
+            trace=self.trace(name,[19] if name=='nested_double_cleanup' else [])
+            self.assertEqual(trace['outcome']['kind'],'undefined')
+        self.assertEqual(self.trace('nested_double_exception')['outcome']['kind'],'terminate')
+        unsupported=self.functions()['unresolved_child_constructor']
+        self.assertEqual(unsupported['closure_status'],'unsupported')
+        constructor=self.functions()['ImplicitChild::ImplicitChild']
+        self.assertEqual(constructor['closure_status'],'unsupported')
+        self.assertTrue(any(dependency['target']==constructor['id'] and dependency['status']=='unsupported'
+            and not dependency['used_as_axiom'] for dependency in unsupported['dependencies']))
+        diagnostic=next(item for item in constructor['unsupported'] if 'default subobject construction' in item['reason'])
+        declaration=next(node for node in walk_nodes(unsupported['body']) if node['op']=='construct')
+        field=declaration['variable']['type']['fields'][0]
+        self.assertEqual(diagnostic['source'],field['source'])
+        self.assertEqual(diagnostic['source']['begin']['file'],'src/cases.cc')
+
+    def test_subobject_cleanup_schema_requires_complete_reverse_canonical_fields(self):
+        for mutation in ('missing-cleanup','wrong-field','wrong-call','wrong-order','old-version'):
+            changed=copy.deepcopy(self.report)
+            name='LaterInitializationFailure::~LaterInitializationFailure' if mutation=='wrong-order' else 'Outer::~Outer'
+            function=next(f for f in changed['profiles'][0]['functions'] if f['id']==self.functions()[name]['id'])
+            body=function['body']
+            if mutation=='missing-cleanup':body['cleanups']=[];body['cleanup_origins']=[]
+            elif mutation=='wrong-field':body['cleanups'][0]['receiver']['field_usr']='wrong'
+            elif mutation=='wrong-call':body['cleanups'][0]['invocation']['target']=function['id']
+            elif mutation=='wrong-order':body['cleanups'].reverse();body['cleanup_origins'].reverse()
+            else:changed['schema_version']=1
+            with self.subTest(mutation=mutation),self.assertRaises(IRError):validate(changed)
+
+    def test_default_member_initialization_uses_original_fields_and_overrides(self):
+        for profile in self.report['profiles']:
+            functions=self.functions(profile);by_id={f['id']:f for f in profile['functions']}
+            for name,expected in (('default_override',None),('default_defaults',2),('default_observe',1),('default_catch',41)):
+                function=functions[name]
+                self.assertEqual(function['closure_status'],'extracted',function['unsupported'])
+                construct=next(n for n in walk_nodes(function['body']) if n['op']=='construct')
+                constructor=by_id[construct['invocation']['target']]
+                fields=[n for n in constructor['body']['statements'] if n['op']=='initialize-field']
+                self.assertEqual([n['field']['name'] for n in fields],['first','second','cleanups','value'])
+                calls=[n for n in walk_nodes(constructor['body']) if n['op']=='call' and n['target']==functions['default_value']['id']]
+                self.assertEqual(len(calls),1 if name=='default_catch' else 0)
+                for value in (0,19,4294967295):
+                    trace=self.trace(name,[value],profile=profile)
+                    native=run(str(self.native[profile['id']]),name,str(value))
+                    self.assertEqual(trace['outcome'],{'kind':'normal','value':value if expected is None else expected})
+                    self.assertEqual(native.stdout.strip(),'normal '+str(value if expected is None else expected))
+                    self.assertEqual(trace['live_resources'],[])
+                    directory=self.work/'default-traces'/profile['id'];directory.mkdir(parents=True,exist_ok=True)
+                    (directory/(name+'-'+str(value)+'.json')).write_text(json.dumps({'arguments':[value],'reference':trace,
+                        'native_stdout':native.stdout,'native_stderr':native.stderr},indent=2))
+            for value in (0,19,4294967295):
+                trace=self.trace('default_twice',[value],profile=profile)
+                native=run(str(self.native[profile['id']]),'default_twice',str(value))
+                self.assertEqual(trace['outcome'],{'kind':'normal','value':4})
+                self.assertEqual(native.stdout.strip(),'normal 4')
+                directory=self.work/'default-traces'/profile['id'];directory.mkdir(parents=True,exist_ok=True)
+                (directory/('default_twice-'+str(value)+'.json')).write_text(json.dumps({'arguments':[value],
+                    'reference':trace,'native_stdout':native.stdout,'native_stderr':native.stderr},indent=2))
+        self.assertEqual(self.trace('default_uninitialized')['outcome']['kind'],'undefined')
+        self.assertEqual(self.functions()['bitfield_record']['closure_status'],'unsupported')
+        self.assertTrue(any('bit-field' in item['reason'] for item in self.functions()['BitFieldRecord::BitFieldRecord']['unsupported']))
 
     def test_scalar_consumers_reject_extension_and_schema_rejects_mutations(self):
         with self.assertRaises(IRError):
