@@ -7,6 +7,7 @@ does not discharge source correspondence, safety for all inputs, or progress.
 from dataclasses import dataclass, asdict
 
 from .schema import IRError, validate
+from .identity import implementation_identity
 
 
 @dataclass(frozen=True)
@@ -356,6 +357,8 @@ def execute(report, profile_id, function_id, arguments, *, step_limit=10000, all
     object identities and lifetimes. Allocation failure can be injected explicitly.
     """
     validate(report)
+    if report["implementation"]["fingerprint"] != implementation_identity()["fingerprint"]:
+        raise IRError("IR extractor/semantics implementation changed; re-extract before execution")
     if step_limit <= 0 or (allocation_failure_at is not None and allocation_failure_at < 1):
         raise IRError("invalid execution bound or allocation failure index")
     profile = next((profile for profile in report["profiles"] if profile["id"] == profile_id), None)
