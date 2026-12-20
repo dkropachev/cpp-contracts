@@ -39,6 +39,7 @@ def record_fact(lowerer, type_, cursor):
     capture = capture_native_ast(c, lowerer.tu, source, lowerer.source_context)
     joins = {item['json_id']:item['target_id'] for item in capture['declaration_joins']
              if item['status']=='joined'}
+    declarations = {item["id"]:item for item in capture["declarations"]}
     methods = {}
     candidates = [item for item,_ in function_cursors(c,lowerer.tu,source)]
     candidates += [item for item,_ in selected_definition_cursors(c,lowerer.tu,source,
@@ -52,7 +53,10 @@ def record_fact(lowerer, type_, cursor):
         except SourceError:
             continue
         if owner['id']==identity['id']:
-            methods[canonical_identity(c,method,source)[0]] = source.extent(c,method)
+            target=canonical_identity(c,method,source)[0]
+            observed=declarations.get(target)
+            if observed and observed.get('mangling'):
+                methods[target] = (source.extent(c,method),observed['mangling'])
     locations = {(item['json_id'],item['kind']):item for item in capture['source_locations']}
     extent = source.extent(c,declaration)
     matched, primary_matches = {}, {}
@@ -77,9 +81,9 @@ def record_fact(lowerer, type_, cursor):
             if primary and node['kind']=='CXXRecordDecl' and exact_extent(node):
                 primary_matches[node['id']]=(node,{'kind':'primary-definition'})
         target=joins.get(node.get('id'))
-        if target in methods and owner is not None:
+        if target in methods and owner is not None and node.get('mangledName')==methods[target][1]:
             matched[owner['id']]=(owner,{'kind':'canonical-method-parent','target_id':target,
-                                        'source':methods[target]})
+                                        'source':methods[target][0]})
         for child in node.get('inner',[]):walk(child,owner)
 
     walk(capture['ast'])
