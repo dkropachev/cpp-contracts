@@ -25,6 +25,9 @@ class Lowerer:
         self.variables = {}
         self.loop_depth = 0
         self.allocation_replacements = allocation_replacements
+        # Filled by the shared extractor before lower(), never inferred from a
+        # function entry merged across observing translation units.
+        self.source_context = None
 
     def fail(self, cursor, reason):
         raise Unsupported(reason, self.source.extent(self.clang, cursor))
@@ -65,8 +68,11 @@ class Lowerer:
         c = self.clang
         if any(c.kind(child).endswith("Attr") for child in c.children(cursor)):
             self.fail(cursor, "variable/parameter attribute requires an explicit semantic rule")
-        location = self.source.location(c.location(c.getCursorLocation(cursor)))
-        key = (location["file"], location["offset"])
+        # Expansion locations are provenance, not declaration identities: one
+        # macro invocation can introduce several parameters or shadowed locals.
+        # Canonical cursor data stays internal to this translation-unit lifetime.
+        canonical = c.getCanonicalCursor(cursor)
+        key = (canonical.kind, canonical.xdata, *canonical.data)
         if key not in self.variables:
             self.variables[key] = {"id": self.entry["id"] + "/v" + str(len(self.variables)),
                                    "name": c.string(c.getCursorSpelling(cursor)),
@@ -393,6 +399,11 @@ def _extension_configuration(extension):
     return lowerer, semantics, version, implementation, validator, [name]
 
 
+def current_implementation(*, extension=None):
+    """Return the exact installed identity used by extraction and evidence joins."""
+    return _extension_configuration(extension)[3]
+
+
 def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, selected_profiles=None,
                include_prefixes=(".",), exclude_prefixes=(), parse_excluded_translation_units=False,
                library=None, extension=None):
@@ -456,7 +467,12 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                         entry = entries.get(identity)
                         if entry and clang.isCursorDefinition(cursor):
                             try:
-                                parameters, result_type, body = lowerer_class(clang, tu, source, entry, allocation_replacements).lower(cursor)
+                                lowerer = lowerer_class(clang, tu, source, entry, allocation_replacements)
+                                lowerer.source_context = {
+                                    "profile_id": profile["id"], "context": context,
+                                    "translation_unit": evidence["file"], "working_directory": directory,
+                                    "arguments": list(arguments), "dependencies": copy.deepcopy(evidence["dependencies"])}
+                                parameters, result_type, body = lowerer.lower(cursor)
                                 observation = {"parameters": parameters, "result_type": result_type, "body": body,
                                                "extraction_status": "extracted", "unsupported": []}
                             except Unsupported as error:
