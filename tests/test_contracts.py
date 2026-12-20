@@ -1,0 +1,335 @@
+"""Integration fixtures use the original pinned Clang AST and real comments."""
+
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from cpp_contracts.contracts import lint, scaffold
+from cpp_contracts.contracts.sidecars import selector, stub
+from cpp_contracts.contracts.source import parameter_names
+from cpp_contracts.inventory import inventory
+
+
+ENVIRONMENT = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", Path(__file__).parents[1] / "environment"))
+
+
+class ContractTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        shutil.copytree(Path(__file__).parent / "fixtures/contracts", self.root, dirs_exist_ok=True)
+        self.database = self.root / "compile_commands.json"
+        self.database.write_text(json.dumps([{"directory": str(self.root), "file": "api.cc", "arguments": ["clang++", "-I.", "-c", "api.cc"]}]))
+        self.report = self.inventory()
+        self.entries = self.report["profiles"][0]["functions"]
+        self.assertEqual(self.report["profiles"][0]["status"], "inventoried", self.report)
+        scaffold(self.report)
+
+    def inventory(self):
+        return inventory(self.root, self.database, ENVIRONMENT / "profiles.json", ENVIRONMENT / "toolchain.lock.json", selected_profiles=["c++23-dev"])
+
+    def entry(self, name):
+        return next(e for e in self.entries if e["qualified_name"] == name)
+
+    def annotate(self, entry, comments):
+        path = self.root / (entry["owner"]["file"] + ".contracts.hpp")
+        text = path.read_text()
+        declaration = stub(entry)[0]
+        path.write_text(text.replace("//@ status pending\n" + declaration, "//@ status ready\n" + comments + "\n" + declaration))
+
+    def errors(self, report):
+        return {d["code"] for d in report["diagnostics"]}
+
+    def pure(self, entry):
+        path = self.root / (entry["owner"]["file"] + ".contracts.hpp")
+        path.write_text(path.read_text().replace("//@ status pending\n" + stub(entry)[0], "//@ status pending\n//@ pure\n" + stub(entry)[0]))
+
+    def rescan(self):
+        self.report = self.inventory()
+        self.entries = self.report["profiles"][0]["functions"]
+        for path in self.root.glob("*.contracts.hpp"):
+            path.unlink()
+        scaffold(self.report)
+
+    def test_scaffold_rebinds_all_constructs_without_bodies(self):
+        result = lint(self.report)
+        self.assertEqual(result["status"], "passed", result["diagnostics"])
+        self.assertEqual(len(result["contracts"]), len(self.entries))
+        self.assertEqual(sum(e["kind"] == "LambdaCallOperator" for e in self.entries), 3)
+        self.assertTrue(any(e["macro_provenance"] for e in self.entries))
+        secret = self.entry("sample::Counter::secret")
+        self.assertTrue(stub(secret)[1])
+        self.assertIn("& self", stub(secret)[0])
+        self.assertEqual(self.entry("sample::overloaded")["owner"]["file"], "api.cc")
+        self.assertEqual(self.entry("sample::declaration_only")["ownership"], "declaration")
+        for path in self.root.glob("*.contracts.hpp"):
+            self.assertNotIn("return ", path.read_text())
+            compiled = subprocess.run(["clang++", "-std=c++23", "-fsyntax-only", "-x", "c++", str(path)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+        self.assertEqual(scaffold(self.report), [])
+
+    def test_private_fields_pure_calls_snapshots_and_parent_arithmetic(self):
+        for name in ("sample::Counter::is_closed", "sample::Counter::get_count"):
+            self.pure(self.entry(name))
+        self.annotate(self.entry("sample::Counter::enter"), "\n".join([
+            "//@ model on_owner_shard(self) -> bool = true", "//@ requires on_owner_shard(self)",
+            "//@ ensures result == !old(self.is_closed())", "//@ ensures self.is_closed() == old(self.is_closed())",
+            "//@ ensures self.get_count() ==", "//@    old(self.get_count()) + (result ? 1 : 0)",
+            "//@ throws false", "//@ modifies self.count", "//@ ghost owns(self)"]))
+        result = lint(self.report)
+        self.assertEqual(result["status"], "passed", result["diagnostics"])
+        contract = next(c for c in result["contracts"] if c["target_id"] == self.entry("sample::Counter::enter")["id"])
+        predicate = contract["predicates"]["ensures"][2]
+        self.assertEqual(predicate["right"]["domain"], "mathematical")
+        self.assertEqual(predicate["right"]["left"]["op"], "to-math")
+        self.assertEqual(contract["proof_status"], "unproved")
+
+    def test_invalid_predicates_compile_but_linter_rejects(self):
+        entry = self.entry("sample::Counter::enter")
+        self.annotate(entry, "//@ requires old(self.count) == 0\n//@ ensures nonexistent == result\n//@ throws false\n//@ modifies result")
+        path = self.root / (entry["owner"]["file"] + ".contracts.hpp")
+        compiled = subprocess.run(["clang++", "-std=c++23", "-fsyntax-only", "-x", "c++", str(path)], capture_output=True, timeout=30)
+        self.assertEqual(compiled.returncode, 0)
+        result = lint(self.report)
+        self.assertIn("invalid-predicate", self.errors(result))
+        diagnostic = next(d for d in result["diagnostics"] if d["code"] == "invalid-predicate")
+        requires_line = next(i + 1 for i, line in enumerate(path.read_text().splitlines()) if line.startswith("//@ requires old("))
+        self.assertEqual(diagnostic["source"]["line"], requires_line)
+
+    def test_missing_duplicate_detached_and_stale_diagnostics(self):
+        entry = self.entry("sample::Counter::enter")
+        path = self.root / (entry["owner"]["file"] + ".contracts.hpp")
+        original = path.read_text()
+        path.write_text(original.replace(stub(entry)[0], "void unrelated();"))
+        self.assertTrue({"missing", "stale"} <= self.errors(lint(self.report)))
+        path.write_text(original + "\n//@ requires true\n")
+        self.assertIn("detached", self.errors(lint(self.report)))
+        text = original[original.index("//@ target " + selector(entry)):]
+        text = text[:text.index(stub(entry)[0]) + len(stub(entry)[0])]
+        path.write_text(original + "\n" + text)
+        self.assertIn("duplicate", self.errors(lint(self.report)))
+        path.write_text(original)
+        source = self.root / "api.cc"
+        source.write_text(source.read_text().replace("definition_name + 1", "definition_name + 2"))
+        self.assertIn("stale-inventory", self.errors(lint(self.report)))
+        self.assertIn("stale", self.errors(lint(self.inventory())))
+
+    def test_constrained_target_without_context_is_ambiguous(self):
+        entry = self.entry("sample::constrained")
+        path = self.root / (entry["owner"]["file"] + ".contracts.hpp")
+        path.write_text("//@ target " + selector(entry) + "\n//@ status pending\n" + stub(entry)[0] + "\n")
+        self.assertIn("ambiguous", self.errors(lint(self.report)))
+
+    def test_loop_index_named_predicates_and_machine_domain(self):
+        self.annotate(self.entry("sample::Counter::loop"), "//@ requires true\n//@ ensures self.count >= old(self.count)\n//@ throws false\n//@ modifies self.count\n//@ loop-invariant 0 : self.count >= 0")
+        self.annotate(self.entry("sample::Counter::index"), "//@ antt valid(values, position) -> bool\n//@ requires valid(values, position)\n//@ ensures result == old(values[position])\n//@ ensures machine(position + 1) > position\n//@ throws false\n//@ modifies nothing")
+        result = lint(self.report)
+        self.assertEqual(result["status"], "passed", result["diagnostics"])
+        index = next(c for c in result["contracts"] if c["target_id"] == self.entry("sample::Counter::index")["id"])
+        predicate = index["predicates"]["ensures"][1]
+        self.assertEqual(predicate["left"]["value"]["domain"], "machine")
+        self.assertTrue(predicate["left"]["value"]["obligations"])
+
+    def test_type_invariants_and_handwritten_proof_path(self):
+        path = self.root / "api.hh.contracts.hpp"
+        lines = path.read_text().splitlines()
+        for index, line in enumerate(lines):
+            if line.startswith("//@ type ") and json.loads(line.removeprefix("//@ type "))["cpp"] == "sample::Counter":
+                lines[index] += "\n//@ invariant self.count >= 0\n//@ ghost owns(self)\n//@ proof counter.antt"
+        path.write_text("\n".join(lines) + "\n")
+        (self.root / "counter.antt").write_text("-- Handwritten proof input; checked by the downstream proof backend.\n")
+        result = lint(self.report)
+        self.assertEqual(result["status"], "passed", result["diagnostics"])
+        self.assertTrue(any(t["predicates"]["invariant"] for t in result["types"]))
+
+    def test_exception_outcome_and_type_model_used_by_member(self):
+        self.annotate(self.entry("sample::fail"), "//@ requires true\n//@ ensures false\n//@ throws sample::Error : exception.code == 1\n//@ modifies nothing")
+        path = self.root / "api.hh.contracts.hpp"
+        text = path.read_text()
+        lines = text.splitlines()
+        for index, line in enumerate(lines):
+            if line.startswith("//@ type ") and json.loads(line.removeprefix("//@ type "))["cpp"] == "sample::Counter":
+                lines[index] += "\n//@ antt owner_shard(self) -> bool\n//@ model owner(self) -> bool = owner_shard(self) && self.count >= 0"
+        path.write_text("\n".join(lines) + "\n")
+        self.annotate(self.entry("sample::Counter::enter"), "//@ model local_owner(self) -> bool = owner(self)\n//@ requires local_owner(self)\n//@ ensures true\n//@ throws false\n//@ modifies self.count")
+        result = lint(self.report)
+        self.assertEqual(result["status"], "passed", result["diagnostics"])
+        failure = next(c for c in result["contracts"] if c["target_id"] == self.entry("sample::fail")["id"])
+        self.assertEqual(failure["predicates"]["throws"][0]["exception_type"]["cpp"], "sample::Error")
+
+    def test_each_invalid_predicate_rejected_independently(self):
+        entry = self.entry("sample::Counter::enter")
+        path = self.root / (entry["owner"]["file"] + ".contracts.hpp")
+        original = path.read_text()
+        for requires, ensures, throws, modifies in [
+            ("1", "true", "false", "nothing"),
+            ("true", "old(result) == true", "false", "nothing"),
+            ("true", "self.is_closed()", "false", "nothing"),
+            ("true", "machine(1) == 1", "false", "nothing"),
+            ("true", "self.missing == 1", "false", "nothing"),
+            ("true", "true", "result", "nothing"),
+            ("true", "true", "sample::Missing : true", "nothing"),
+            ("true", "true", "false", "self.count + 1"),
+        ]:
+            with self.subTest(requires=requires, ensures=ensures, throws=throws, modifies=modifies):
+                path.write_text(original)
+                self.annotate(entry, f"//@ requires {requires}\n//@ ensures {ensures}\n//@ throws {throws}\n//@ modifies {modifies}")
+                self.assertIn("invalid-predicate", self.errors(lint(self.report)))
+
+    def test_all_declared_profiles_rebind_and_cli_invalidates_stale_output(self):
+        report = inventory(self.root, self.database, ENVIRONMENT / "profiles.json", ENVIRONMENT / "toolchain.lock.json")
+        for path in self.root.glob("*.contracts.hpp"):
+            path.unlink()
+        scaffold(report)
+        result = lint(report)
+        self.assertEqual(result["status"], "passed", result["diagnostics"])
+        self.assertEqual(len({c["profile_id"] for c in result["contracts"]}), 6)
+        source = self.root / "build/inventory.json"
+        source.parent.mkdir()
+        source.write_text(json.dumps(report))
+        output = self.root / "build/lint.json"
+        command = [sys.executable, "-m", "cpp_contracts.contracts", "lint", "--inventory", str(source), "--output", str(output)]
+        completed = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(json.loads(output.read_text())["status"], "passed")
+        source.write_text("bad json")
+        failed = subprocess.run(command, capture_output=True, text=True, timeout=30)
+        self.assertEqual(failed.returncode, 2)
+        self.assertFalse(output.exists())
+
+    def test_incomplete_predicates_have_source_diagnostics(self):
+        entry = self.entry("sample::Counter::enter")
+        path = self.root / (entry["owner"]["file"] + ".contracts.hpp")
+        original = path.read_text()
+        for expression in ("", "true &&", "self.", "old(", "(true", "true ? true :", "self.values["):
+            with self.subTest(expression=expression):
+                path.write_text(original)
+                self.annotate(entry, f"//@ requires {expression}\n//@ ensures true\n//@ throws false\n//@ modifies nothing")
+                result = lint(self.report)
+                self.assertEqual(result["status"], "failed")
+                diagnostic = next(d for d in result["diagnostics"] if d["code"] == "invalid-predicate")
+                self.assertEqual(diagnostic["source"]["file"], path.name)
+                self.assertIn("requires", path.read_text().splitlines()[diagnostic["source"]["line"] - 1])
+        source = self.root / "build/inventory.json"
+        source.parent.mkdir()
+        source.write_text(json.dumps(self.report))
+        output = source.parent / "lint.json"
+        completed = subprocess.run([sys.executable, "-m", "cpp_contracts.contracts", "lint", "--inventory", str(source), "--output", str(output)], capture_output=True, text=True, timeout=30)
+        self.assertEqual(completed.returncode, 1, completed.stderr)
+        self.assertNotIn("Traceback", completed.stderr)
+        self.assertIn("invalid-predicate", self.errors(json.loads(output.read_text())))
+
+    def test_synthetic_parameter_names_preserve_original_types(self):
+        for name in ("sample::unnamed", "sample::reserved"):
+            entry = self.entry(name)
+            names = parameter_names(entry["parameters"])
+            self.assertEqual(len(set(names)), len(names))
+            self.assertTrue(names[0].endswith("_"))
+            self.annotate(entry, f"//@ requires {names[1]}\n//@ ensures {names[0]} >= 0\n//@ throws false\n//@ modifies nothing")
+        result = lint(self.report)
+        self.assertEqual(result["status"], "passed", result["diagnostics"])
+        for path in self.root.glob("*.contracts.hpp"):
+            compiled = subprocess.run(["clang++", "-std=c++23", "-fsyntax-only", "-x", "c++", str(path)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+
+    def test_pure_member_calls_resolve_original_receiver_qualifiers(self):
+        getters = [e for e in self.entries if e["qualified_name"] == "sample::Counter::get"]
+        lvalue = next(e for e in getters if e["qualifiers"]["ref"] == "&")
+        rvalue = next(e for e in getters if e["qualifiers"]["ref"] == "&&")
+        self.pure(rvalue)
+        self.annotate(self.entry("sample::Counter::enter"), "//@ requires true\n//@ ensures self.get() == 1\n//@ throws false\n//@ modifies nothing")
+        self.assertIn("invalid-predicate", self.errors(lint(self.report)))
+        self.pure(lvalue)
+        self.pure(self.entry("sample::Counter::copy"))
+        self.annotate(self.entry("sample::Counter::is_closed"), "//@ requires true\n//@ ensures self.get() == 1\n//@ ensures self.copy().get() == 2\n//@ throws false\n//@ modifies nothing")
+        result = lint(self.report)
+        self.assertEqual(result["status"], "passed", result["diagnostics"])
+        closed = next(c for c in result["contracts"] if c["target_id"] == self.entry("sample::Counter::is_closed")["id"])
+        self.assertEqual(closed["predicates"]["ensures"][0]["left"]["value"]["dependency"], lvalue["id"])
+        self.assertEqual(closed["predicates"]["ensures"][1]["left"]["value"]["dependency"], rvalue["id"])
+
+    def test_const_array_footprints_remain_readonly(self):
+        self.annotate(self.entry("sample::Counter::is_closed"), "//@ requires true\n//@ ensures true\n//@ throws false\n//@ modifies self.values[0]")
+        self.assertIn("invalid-predicate", self.errors(lint(self.report)))
+        self.rescan()
+        self.annotate(self.entry("sample::Counter::enter"), "//@ requires true\n//@ ensures true\n//@ throws false\n//@ modifies self.values[0]")
+        result = lint(self.report)
+        self.assertEqual(result["status"], "passed", result["diagnostics"])
+
+    def test_new_include_closure_invalidates_existing_inventory(self):
+        source = self.root / "api.cc"
+        source.write_text(source.read_text() + '\n#if __has_include("optional.hh")\n#include "optional.hh"\n#endif\n#ifndef OPTIONAL_VALUE\n#define OPTIONAL_VALUE 1\n#endif\nint optional_value() { return OPTIONAL_VALUE; }\n')
+        self.rescan()
+        self.assertEqual(lint(self.report)["status"], "passed")
+        optional = self.root / "optional.hh"
+        optional.write_text("#define OPTIONAL_VALUE 2\n")
+        result = lint(self.report)
+        self.assertIn("stale-inventory", self.errors(result))
+        self.assertEqual(len(result["profiles"]), 6)
+        self.assertEqual(result["toolchain_fingerprint"], self.report["toolchain"]["lock_fingerprint"])
+        optional.unlink()
+        self.assertEqual(lint(self.report)["status"], "passed")
+
+    def test_exception_ternaries_and_machine_conditional_literals(self):
+        self.annotate(self.entry("sample::Counter::index"), "//@ requires true\n//@ ensures machine(self.closed ? position : 0) >= 0\n//@ ensures machine(self.closed ? 0 : position) >= 0\n//@ throws self.closed ? true : false\n//@ throws sample::Error : exception.code != 0 ? true : false\n//@ modifies nothing")
+        result = lint(self.report)
+        self.assertEqual(result["status"], "passed", result["diagnostics"])
+        contract = next(c for c in result["contracts"] if c["target_id"] == self.entry("sample::Counter::index")["id"])
+        self.assertNotIn("exception_type", contract["predicates"]["throws"][0])
+        self.assertIn("exception_type", contract["predicates"]["throws"][1])
+        for expression in contract["predicates"]["ensures"]:
+            conditional = expression["left"]["value"]
+            self.assertEqual(conditional["then"]["type"]["kind"], "integer")
+            self.assertEqual(conditional["otherwise"]["type"]["kind"], "integer")
+
+    def test_cli_json_shapes_and_missing_tool_have_stable_errors(self):
+        source = self.root / "build/inventory.json"
+        source.parent.mkdir()
+        output = self.root / "build/lint.json"
+        command = [sys.executable, "-m", "cpp_contracts.contracts", "lint", "--inventory", str(source), "--output", str(output)]
+        for malformed in ([], None, {"schema_version": 1, "kind": "source-inventory", "profiles": [None]}):
+            source.write_text(json.dumps(self.report))
+            success = subprocess.run(command, capture_output=True, text=True, timeout=30)
+            self.assertEqual(success.returncode, 0, success.stderr)
+            source.write_text(json.dumps(malformed))
+            failure = subprocess.run(command, capture_output=True, text=True, timeout=30)
+            self.assertEqual(failure.returncode, 2, failure.stderr)
+            self.assertNotIn("Traceback", failure.stderr)
+            self.assertFalse(output.exists())
+        source.write_text(json.dumps(self.report))
+        missing = subprocess.run([*command, "--libclang", str(self.root / "missing.so")], capture_output=True, text=True, timeout=30)
+        self.assertEqual(missing.returncode, 2, missing.stderr)
+        report = json.loads(output.read_text())
+        self.assertEqual(report["status"], "failed")
+        self.assertIn("tool-error", self.errors(report))
+        self.assertEqual(len(report["profiles"]), 6)
+
+    def test_cli_never_deletes_source_beneath_an_ancestor_build_directory(self):
+        nested = self.root / "build/source-checkout"
+        shutil.copytree(Path(__file__).parent / "fixtures/contracts", nested)
+        database = nested / "compile_commands.json"
+        database.write_text(json.dumps([{"directory": str(nested), "file": "api.cc", "arguments": ["clang++", "-I.", "-c", "api.cc"]}]))
+        report = inventory(nested, database, ENVIRONMENT / "profiles.json", ENVIRONMENT / "toolchain.lock.json", selected_profiles=["c++23-dev"])
+        source = nested / "build/inventory.json"
+        source.parent.mkdir()
+        source.write_text(json.dumps(report))
+        config = nested / "api.json"
+        config.write_text('{"kind":"source-configuration"}\n')
+        link = nested / "build/source-link.json"
+        link.symlink_to(nested / "api.hh")
+        for target in (nested / "api.hh", config, link):
+            before = target.read_bytes()
+            failed = subprocess.run([sys.executable, "-m", "cpp_contracts.contracts", "lint", "--inventory", str(source), "--output", str(target)], capture_output=True, text=True, timeout=30)
+            self.assertEqual(failed.returncode, 2, failed.stderr)
+            self.assertEqual(target.read_bytes(), before)
+        self.assertTrue(link.is_symlink())
+
+
+if __name__ == "__main__":
+    unittest.main()

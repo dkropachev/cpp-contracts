@@ -1,0 +1,216 @@
+"""Versioned, JSON-compatible verification IR and its structural validator.
+
+This schema is an extraction format, not a proof certificate. See docs/ir/v1.md
+for transition rules and the source correspondence obligations.
+"""
+
+SCHEMA_VERSION = 1
+SEMANTICS = "cpp-contracts.scalar-cpp23.v1"
+
+# Every field here is required. Optional constructs have an explicit null value.
+NODE_FIELDS = {
+    "scope": {"statements", "cleanup"},
+    "declare": {"variable", "initializer"},
+    "evaluate": {"expression"},
+    "if": {"condition", "then", "else"},
+    "while": {"condition", "body"},
+    "return": {"value"},
+    "break": set(), "continue": set(), "nop": set(),
+    "try": {"body", "handlers"},
+    "catch": {"variable", "exception_type", "body"},
+    "throw": {"value", "exception_type", "outcomes", "lifetime"},
+    "literal": {"value"},
+    "load": {"place", "requires"},
+    "variable": {"variable"},
+    "deref": {"pointer", "requires"},
+    "address": {"place"},
+    "convert": {"value", "rule"},
+    "binary": {"operator", "left", "right", "domain", "requires", "evaluation"},
+    "unary": {"operator", "operand", "domain", "requires"},
+    "assign": {"place", "value", "operator", "domain", "requires", "evaluation"},
+    "conditional": {"condition", "then", "else"},
+    "call": {"target", "arguments", "outcomes", "evaluation"},
+    "allocate": {"initializer", "allocated_type", "outcomes", "allocation_kind"},
+    "deallocate": {"pointer", "requires", "allocation_kind"},
+}
+
+
+class IRError(ValueError):
+    """Malformed IR or unsupported extraction request."""
+
+
+def walk_nodes(value):
+    if isinstance(value, dict):
+        if "op" in value:
+            yield value
+        for child in value.values():
+            yield from walk_nodes(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from walk_nodes(child)
+
+
+STATEMENTS = {"scope", "declare", "evaluate", "if", "while", "return", "break", "continue", "try", "nop"}
+PLACES = {"variable", "deref"}
+EXPRESSIONS = set(NODE_FIELDS) - STATEMENTS - PLACES - {"catch"}
+CHILD_FIELDS = {
+    "scope": {"statements": "statements"}, "declare": {"initializer": "expression?"},
+    "evaluate": {"expression": "expression"},
+    "if": {"condition": "expression", "then": "statement", "else": "statement?"},
+    "while": {"condition": "expression", "body": "statement"}, "return": {"value": "expression?"},
+    "try": {"body": "statement", "handlers": "handlers"}, "catch": {"body": "statement"},
+    "throw": {"value": "expression"}, "load": {"place": "place"}, "deref": {"pointer": "expression"},
+    "address": {"place": "place"}, "convert": {"value": "expression"},
+    "binary": {"left": "expression", "right": "expression"}, "unary": {"operand": "expression"},
+    "assign": {"place": "place", "value": "expression"},
+    "conditional": {"condition": "expression", "then": "expression", "else": "expression"},
+    "call": {"arguments": "expressions"}, "allocate": {"initializer": "expression?"},
+    "deallocate": {"pointer": "expression"},
+}
+
+
+def _type(value):
+    if not isinstance(value, dict) or not isinstance(value.get("kind"), str) or value["kind"] not in {"integer", "bool", "pointer", "void", "null"}:
+        raise IRError("invalid IR type")
+    kind = value["kind"]
+    fields = {"kind"} | ({"bits", "signed", "cpp"} if kind == "integer" else {"bits", "signed"} if kind == "bool"
+                        else {"bits", "pointee"} if kind == "pointer" else set())
+    if set(value) != fields:
+        raise IRError("invalid fields for IR type")
+    if kind in {"integer", "pointer"} and (type(value["bits"]) is not int or value["bits"] not in {8, 16, 32, 64}):
+        raise IRError("invalid machine width")
+    if kind == "integer" and (type(value["signed"]) is not bool or not isinstance(value["cpp"], str) or not value["cpp"]):
+        raise IRError("invalid integer domain")
+    if kind == "bool" and (type(value["bits"]) is not int or value["bits"] != 1 or value["signed"] is not False):
+        raise IRError("invalid bool domain")
+    if kind == "pointer":
+        _type(value["pointee"])
+
+
+validate_type = _type
+
+
+def _source(value):
+    if not isinstance(value, dict) or set(value) != {"begin", "end"}:
+        raise IRError("invalid node source extent")
+    for location in value.values():
+        if not isinstance(location, dict) or set(location) != {"file", "line", "column", "offset"}:
+            raise IRError("invalid source location")
+        if not isinstance(location["file"], str) or not location["file"]:
+            raise IRError("node missing source location")
+        if any(type(location[field]) is not int or location[field] < 0 for field in ("line", "column", "offset")):
+            raise IRError("invalid source position")
+
+
+def _variable(value, type_validator=_type):
+    if not isinstance(value, dict) or set(value) != {"id", "name", "type", "source"}:
+        raise IRError("invalid variable descriptor")
+    if not isinstance(value["id"], str) or not value["id"] or not isinstance(value["name"], str):
+        raise IRError("invalid variable identity")
+    type_validator(value["type"])
+    _source(value["source"])
+
+
+def _node(value, seen, node_fields, role="statement", type_validator=_type):
+    if role.endswith("?"):
+        if value is None:
+            return
+        role = role[:-1]
+    if role in {"statements", "expressions", "handlers"}:
+        if not isinstance(value, list):
+            raise IRError("expected IR node list")
+        child_role = {"statements": "statement", "expressions": "expression", "handlers": "handler"}[role]
+        for child in value:
+            _node(child, seen, node_fields, child_role, type_validator)
+        return
+    if role == "statement" and isinstance(value, list):
+        for child in value:
+            _node(child, seen, node_fields, role, type_validator)
+        return
+    if not isinstance(value, dict) or not isinstance(value.get("op"), str):
+        raise IRError("IR node missing operation discriminator")
+    op = value["op"]
+    expected = node_fields.get(op)
+    if expected is None or set(value) != expected | {"id", "op", "source", "type"}:
+        raise IRError("invalid fields for IR node " + op)
+    allowed = {"statement": STATEMENTS, "expression": EXPRESSIONS, "place": PLACES, "handler": {"catch"}}
+    if op in NODE_FIELDS and op not in allowed.get(role, set(NODE_FIELDS)):
+        raise IRError("invalid operation for IR " + role)
+    if not isinstance(value["id"], str) or not value["id"] or value["id"] in seen:
+        raise IRError("invalid or duplicate node identity")
+    seen.add(value["id"])
+    type_validator(value["type"])
+    _source(value["source"])
+    if "requires" in value and (not isinstance(value["requires"], list) or any(not isinstance(item, str) for item in value["requires"])):
+        raise IRError("invalid defined-behavior guards")
+    if op == "declare" or (op == "catch" and value["variable"] is not None):
+        _variable(value["variable"], type_validator)
+    if op == "variable" and not isinstance(value["variable"], str):
+        raise IRError("invalid variable reference")
+    if op == "literal" and (value["type"]["kind"] not in {"integer", "bool", "null"}
+                            or (value["type"]["kind"] == "null" and value["value"] is not None)
+                            or (value["type"]["kind"] != "null" and type(value["value"]) is not int)):
+        raise IRError("invalid scalar literal")
+    operators = {"unary": {"+", "-", "~", "!"},
+                 "binary": {"+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^", "==", "!=", "<", "<=", ">", ">=", "&&", "||", ","},
+                 "assign": {"=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "&=", "|=", "^="}}
+    if op in operators and (not isinstance(value["operator"], str) or value["operator"] not in operators[op]):
+        raise IRError("invalid IR operator")
+    if op == "convert" and (not isinstance(value["rule"], str) or value["rule"] not in {"nonzero", "nonnull", "null-pointer", "congruent-modulo-destination-width"}):
+        raise IRError("invalid conversion rule")
+    for field, child_role in CHILD_FIELDS.get(op, {}).items():
+        _node(value[field], seen, node_fields, child_role, type_validator)
+    if op not in NODE_FIELDS:
+        # An opt-in extension supplies its own field semantics. Validate every
+        # explicitly tagged child too; its validator owns untagged descriptors.
+        for child in value.values():
+            for nested in walk_nodes(child):
+                if nested["id"] not in seen:
+                    _node(nested, seen, node_fields, "extension", type_validator)
+
+
+def validate(report, *, semantics=SEMANTICS, schema_version=SCHEMA_VERSION, node_fields=NODE_FIELDS, type_validator=_type):
+    """Reject structural/schema drift; type correspondence still needs checking.
+
+    Explicit extension callers can select their registered semantics and node
+    fields. The default validator always rejects unknown semantics/operations.
+    """
+    if not isinstance(report, dict) or type(report.get("schema_version")) is not int or report.get("schema_version") != schema_version or report.get("semantics") != semantics:
+        raise IRError("unsupported IR schema or semantics version")
+    if report.get("kind") != "verification-ir":
+        raise IRError("expected verification-ir")
+    if not isinstance(report.get("implementation"), dict) or not isinstance(report["implementation"].get("fingerprint"), str) or not report["implementation"]["fingerprint"]:
+        raise IRError("missing extractor/semantics implementation identity")
+    if "source_revision" not in report:
+        raise IRError("missing source revision state")
+    if not isinstance(report.get("profiles"), list):
+        raise IRError("invalid IR profiles")
+    for profile in report["profiles"]:
+        if (not isinstance(profile, dict) or not isinstance(profile.get("functions"), list)
+                or not isinstance(profile.get("id"), str) or not isinstance(profile.get("status"), str)
+                or profile["status"] not in {"extracted", "unexamined", "unsupported", "tool-error"}):
+            raise IRError("invalid IR profile")
+        identities = set()
+        for function in profile["functions"]:
+            if not isinstance(function, dict) or not isinstance(function.get("id"), str) or not function["id"]:
+                raise IRError("invalid function identity")
+            if (not isinstance(function.get("closure_status"), str)
+                    or function["closure_status"] not in {"extracted", "incomplete", "unsupported"}
+                    or type(function.get("noexcept")) is not bool or not isinstance(function.get("ir_fingerprint"), str)):
+                raise IRError("missing function execution state")
+            if function["id"] in identities:
+                raise IRError("duplicate canonical function identity")
+            identities.add(function["id"])
+            seen = set()
+            if not isinstance(function.get("extraction_status"), str) or function["extraction_status"] not in {"extracted", "incomplete", "unsupported"} or "body" not in function:
+                raise IRError("invalid function extraction state")
+            if function["extraction_status"] != "extracted" and function["body"] is not None:
+                raise IRError("partial unsupported bodies must not escape extraction")
+            if function["extraction_status"] == "extracted":
+                if not isinstance(function.get("parameters"), list):
+                    raise IRError("invalid function parameters")
+                for parameter in function["parameters"]:
+                    _variable(parameter, type_validator)
+                type_validator(function.get("result_type"))
+                _node(function["body"], seen, node_fields, type_validator=type_validator)
+    return report

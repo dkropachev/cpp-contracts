@@ -1,0 +1,216 @@
+# Adjacent typed comment contracts
+
+`cpp_contracts.contracts` scaffolds and checks adjacent
+`<source-filename>.contracts.hpp` files against the original Clang AST.
+The sidecar has only symbolic type declarations, function declarations and
+comments. It does not include or copy an original implementation.
+The C++ compiler ignores contract comments; the linter parses and type-checks
+them independently. Passing lint establishes annotation binding and typing,
+not the truth of a contract or a proof result.
+
+Use the pinned environment and an [inventory](inventory.md) first:
+
+```sh
+python3 -m cpp_contracts.contracts scaffold \
+  --inventory build/inventory.json --output build/contracts/scaffold.json
+python3 -m cpp_contracts.contracts lint \
+  --inventory build/inventory.json --output build/contracts/lint.json
+```
+
+`LIBCLANG_LIBRARY` or `--libclang` selects the matching pinned shared library.
+The API is `scaffold(inventory_report, *, library=None)` and
+`lint(inventory_report, *, library=None)`. All inputs and outputs are ordinary
+Python data. No Clang cursor or type outlives its translation unit.
+
+Scaffolding creates absent adjacent files with explicit `status pending` entries;
+it preserves an existing sidecar, including handwritten changes. It does not
+silently repair stale bindings or promote a contract to ready. Missing entries
+in an existing file must be added using a fresh scaffold in a separate checkout
+and reviewed. Output reports must be JSON files whose resolved paths remain
+under the source root's `build/` directory; an ancestor directory merely named
+`build` does not qualify. Links that escape that directory are rejected.
+The CLI publishes reports atomically. On failure it removes an earlier generated
+report at a validated destination, including when a previously valid input
+becomes unreadable. It preserves unrelated source files. Exit 0 means
+scaffolding or lint succeeded, 1 means source-linked lint diagnostics, and
+2 means an input/tool/output error. A failed inventory cannot be linted as a
+passing partial contract set. Declared unexamined profiles remain explicit.
+
+## Source ownership and binding
+
+Each block begins with `//@ target` and a generated `//@ bind` JSON line.
+Keep that generated line. It contains the canonical inventory ID, full canonical
+signature, qualifiers, template context/parameters, owner, profile fingerprints
+and toolchain lock fingerprint. The readable target includes parameter types,
+const/ref qualifiers and exception specification. A target without enough
+template context is ambiguous. Identity comes from the inventory's public
+canonical identity helper, including its constraint and anonymous-context rules.
+
+The definition owns a redeclared function's single contract. A declaration-only
+API owns its declaration contract. Include repetition does not create another
+contract. Member stubs have explicit `self`; other arguments retain the owning
+declaration's names. Unnamed arguments become `argN`. Parameters named `self`,
+`result` or `exception` become `argN_self`, `argN_result` or `argN_exception`
+to keep specification symbols distinct. If a generated name collides with an
+original parameter, trailing underscores are added until it is unique.
+Symbolic forward-declared aliases
+represent inaccessible, dependent and unnamed types. The comments retain their
+original C++ spelling. A symbolic type can bind an entry and support abstract
+equality; unsupported arithmetic and field access on a dependent type produce
+an explicit typing diagnostic.
+
+Annotation lines form one group attached to the immediately following generated
+declaration. Blank lines are allowed. A continuation line starts with
+`//@` and four spaces. Intervening statements, other comments, changed stubs,
+function bodies and missing declarations do not detach annotations silently:
+the linter rejects the block. A canonical ID cannot have duplicate blocks.
+Full original signatures, source ownership and fingerprints are checked again
+when lint runs. The original source is reparsed with the exact inventoried
+commands, and parsed dependency bytes must still match the inventory.
+Source, dependency, macro, compile-option, profile and toolchain changes require
+fresh inventory and reviewed bindings. Diagnostics carry sidecar or original
+source locations.
+
+## Annotation language
+
+A completed function states all four boundary clauses explicitly:
+
+```cpp
+//@ status ready
+//@ requires amount >= 0
+//@ ensures result >= old(amount)
+//@ throws false
+//@ modifies nothing
+```
+
+`requires`, `ensures` and `throws` are boolean expressions. `result` is available
+only in normal postconditions. `old(expression)` is a single function-entry
+snapshot, available in normal and exceptional postconditions; it preserves
+the expression's type and emits an unproved value/heap snapshot obligation.
+Nested snapshots and snapshots of `result` fail typing. Pointer indexing emits
+an unproved bounds/lifetime obligation. `modifies` accepts addressable original
+parameters, fields or indexed footprints, or the explicit empty footprint
+`nothing`. Each line names one footprint; repeat the line for multiple entries.
+
+Typed exceptional outcomes can name an original record type:
+
+```cpp
+//@ throws project::Error : exception.code != 0
+```
+
+The `exception` symbol has that original type only within this outcome.
+Unknown or ambiguous exception types fail. A plain boolean `throws` clause
+specifies the exceptional outcome without binding an exception object.
+Exceptional guarantees, `noexcept` consistency, frame validity and all other
+truth claims remain proof obligations.
+
+Expressions support parameters, explicit `self`, private original fields,
+`result`, `old`, `true`/`false`, decimal integer literals, pure models, named AnTT
+predicates, `.`, `->`, indexing, parentheses, `!`, unary `+`/`-`, `&&`, `||`,
+`==>` (right associative), comparisons, `+`, `-`, `*`, `/`, `%` and `?:`.
+Assignments, arbitrary C++ calls, executable snippets and unknown syntax fail.
+Logical operators require booleans; no implicit integer-to-boolean conversion
+is allowed. Floating-point, overload-driven arithmetic, dependent arithmetic
+and implicit mixed-width machine conversions are currently unsupported.
+
+Contract arithmetic defaults to mathematical integers, independently of the
+source IR's machine arithmetic. A machine integer used in a mathematical
+operation is represented by an explicit `to-math` AST node: the exact integer
+value is embedded without machine wraparound. `math(value)` writes that
+conversion explicitly. Thus `old(self.get_count()) + (result ? 1 : 0)` has the
+mathematical meaning used by the parent epic; it does not silently wrap.
+This specification still needs an obligation showing the original machine
+implementation meets it, including its no-overflow conditions.
+
+`machine(value + 1)` instead retains the original integer width/signedness and
+emits defined-behavior guards. Signed overflow is undefined; unsigned overflow
+uses modulo `2^bits`. Integer literals may adopt an existing operand's exact
+machine type only when representable. Other mixed types require an explicit
+choice of domain and are rejected. Division/remainder always emit nonzero
+divisor obligations. These guards are unproved; lint is not a range solver.
+
+## Models, types, loops and ownership
+
+Generated type blocks sit beside the defining type, even when only a function
+in another file references it. Add type invariants and ghost resources there:
+
+```cpp
+//@ type { ...generated original type identity and location... }
+//@ invariant self.count >= 0
+//@ ghost owns(self)
+//@ model nonempty(self) -> bool = self.count > 0
+//@ antt on_owner_shard(self) -> bool
+struct record_generated_identity;
+```
+
+`model name(symbol, ...) -> bool|integer = expression` defines a typed pure
+specification expression. Parameters refer to typed symbols in the enclosing
+type/function scope. Definitions can call previously declared models;
+they cannot call arbitrary source methods. Type models are visible in member
+contracts. `antt name(symbol, ...) -> bool|integer` declares a named AnTT
+predicate and an unproved proof obligation; it supplies no trusted axiom.
+
+A source member is callable from specifications only when its own canonical
+contract has the explicit argument-free `//@ pure` marker. Calls resolve one
+matching original overload and emit the canonical callee dependency and an
+unproved `model-correspondence` obligation. The marker permits typing a call;
+it does not establish purity, contract readiness or correctness. In particular,
+an internal pending/unproved getter cannot become a trusted dependency in the
+proof backend. `on_owner_shard` can be declared beside its type as a named AnTT
+predicate without pretending that a constant model proves shard ownership.
+
+`loop-invariant N : predicate` binds a boolean expression to loop ordinal `N`
+in the original function AST and includes that loop's source location. Current
+loop predicates use function parameters and reachable fields, not arbitrary
+block-local C++ variables. Unknown ordinals fail. `ghost owns(object)` and
+`ghost borrowed(object)` introduce typed ownership resources for addressable
+objects. Resource transition, separation and lifetime proofs are downstream
+obligations; these declarations do not implement an ownership prover.
+
+`//@ proof filename.antt` links an optional adjacent handwritten AnTT file.
+The linter requires the file to exist, records its byte hash and leaves it
+unproved. It accepts no path traversal. Generated AnTT/Rattle programs and
+evidence belong in the build directory, never in the adjacent source sidecar.
+
+## Backend interface and checks
+
+Schema 1 lint output has `kind: contract-lint`, `status`, source-linked
+`diagnostics`, `source_root`, explicit `profiles`, `toolchain_fingerprint`,
+`contracts` and `types`, including on source/tool revalidation failure.
+Unavailable tooling has a `tool-error` diagnostic and CLI exit 2; stale source
+has a `stale-inventory` diagnostic and exit 1. Each function has `target_id`,
+`profile_id`, `status: pending|ready`,
+`source`, `annotation_source`, `source_fingerprint`, `dependency_fingerprint`,
+`contract_fingerprint`, `models`, `pure`, optional `proof` with file/hash, and
+`predicates` keyed by `requires`, `ensures`, `throws`, `modifies`,
+`loop-invariant` and `ghost`. Typed nodes have `op`, `type`, `source` and
+operation-specific children/obligations. Types are original-width `integer`,
+`bool`, `pointer`, `array`, `record`, `void`, explicitly unsupported `symbolic`,
+`mathematical-integer` or `ownership-resource`. Source model calls expose
+their canonical dependency ID and `trust: unproved`.
+
+The IR/backend joins functions by canonical ID, profile and current
+source/dependency fingerprints. Evidence/cache consumers must also include
+the profile input and toolchain fingerprints, contract/model fingerprints,
+type invariants and handwritten proof byte hashes. Every obligation and
+`proof_status` starts unproved. Annotation state and proof success remain
+separate. No Rattle/AnTT proof is claimed by this module.
+
+Run the real Clang fixtures in the pinned container:
+
+```sh
+LIBCLANG_LIBRARY=/usr/local/lib64/libclang.so \
+  python3 -m unittest discover -s tests -p test_contracts.py -v
+```
+
+Fixtures cover overloads, constrained templates, lambdas, macros, private types
+and fields, declaration/definition ownership, pure getters, multiline snapshots
+and ternaries, invalid predicates ignored by C++ compilation, missing/detached/
+duplicate/ambiguous/stale entries, typed exceptions, arithmetic domains,
+type-local models/invariants, named predicates, loop anchors, ghost resources
+and six declared profiles. Regression inputs also cover incomplete predicates,
+generated-name collisions, qualified pure receivers, const indexed footprints,
+new include dependencies, exceptional ternaries, machine conditional literals,
+malformed inventory shapes and CLI source-file preservation.
+Actual Seastar sidecars and experiment evidence live
+in `dkropachev/seastar`, as required by the repository boundary.
