@@ -49,7 +49,7 @@ class ContractTests(unittest.TestCase):
         result = lint(self.report)
         self.assertEqual(result["status"], "passed", result["diagnostics"])
         self.assertEqual(len(result["contracts"]), len(self.entries))
-        self.assertTrue(any(e["kind"] == "LambdaCallOperator" for e in self.entries))
+        self.assertEqual(sum(e["kind"] == "LambdaCallOperator" for e in self.entries), 3)
         self.assertTrue(any(e["macro_provenance"] for e in self.entries))
         secret = self.entry("sample::Counter::secret")
         self.assertTrue(stub(secret)[1])
@@ -86,7 +86,11 @@ class ContractTests(unittest.TestCase):
         path = self.root / (entry["owner"]["file"] + ".contracts.hpp")
         compiled = subprocess.run(["clang++", "-std=c++23", "-fsyntax-only", "-x", "c++", str(path)], capture_output=True, timeout=30)
         self.assertEqual(compiled.returncode, 0)
-        self.assertIn("invalid-predicate", self.errors(lint(self.report)))
+        result = lint(self.report)
+        self.assertIn("invalid-predicate", self.errors(result))
+        diagnostic = next(d for d in result["diagnostics"] if d["code"] == "invalid-predicate")
+        requires_line = next(i + 1 for i, line in enumerate(path.read_text().splitlines()) if line.startswith("//@ requires old("))
+        self.assertEqual(diagnostic["source"]["line"], requires_line)
 
     def test_missing_duplicate_detached_and_stale_diagnostics(self):
         entry = self.entry("sample::Counter::enter")

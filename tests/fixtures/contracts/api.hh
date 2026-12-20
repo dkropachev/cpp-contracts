@@ -23,6 +23,7 @@ public:
 #define MAKE_FUNCTION(NAME) int NAME(int x) { return x + 1; }
 MAKE_FUNCTION(macro_function)
 inline auto callable = [](int x) { return x + 1; };
+inline auto capture_callable = [f = [](int x) { return x + 2; }] (int x) { return f(x); };
 struct Error { int code; };
 inline Error fail() { throw Error{1}; }
 }
