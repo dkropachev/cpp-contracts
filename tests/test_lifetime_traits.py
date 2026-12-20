@@ -1,0 +1,87 @@
+"""Actual selected standard-library bodies exercise generic record rules."""
+import copy
+import json
+import os
+from pathlib import Path
+import tempfile
+import unittest
+
+from cpp_contracts.inventory import (SourceContext, canonical_identity,
+    function_cursors, selected_definition_cursors)
+from cpp_contracts.ir.clang import IRClang
+from cpp_contracts.ir.schema import IRError, walk_nodes
+from cpp_contracts.lifetime import execute
+from cpp_contracts.lifetime.algebra import Reify
+from cpp_contracts.lifetime.components import generate_component
+from cpp_contracts.lifetime.rattle import Emit
+from cpp_contracts.lifetime.schema import validate
+from cpp_contracts.lifetime.verification import LifetimeStrategy
+from cpp_contracts.verification import ProofTools
+from cpp_contracts.verification.check import source_inputs
+from test_lifetime_components import (prepare_source, LifetimeComponentTests,
+    ANTT, CORE, RATTLE)
+
+
+@unittest.skipUnless(ANTT.is_file() and CORE.is_file(), 'actual AnTT and both kernels required')
+class SelectedTrivialTests(unittest.TestCase):
+    check_project = LifetimeComponentTests.check_project
+
+    def test_actual_selected_handle_body_uses_generic_record_language_rules(self):
+        retained = os.environ.get('CPP_CONTRACTS_TRAIT_ARTIFACTS')
+        if retained:
+            artifacts = Path(retained);artifacts.mkdir(parents=True,exist_ok=False)
+        else:
+            temporary = tempfile.TemporaryDirectory();self.addCleanup(temporary.cleanup)
+            artifacts = Path(temporary.name)
+        inputs,options=prepare_source(artifacts/'source',
+            fixtures=Path(__file__).parent/'fixtures/lifetime-trivial',
+            postconditions={'standard_handle':'result == 1'})
+        root=inputs[0];clang=IRClang();source=SourceContext(root,('src',))
+        wanted=set();seen=set()
+        callable_kinds={'FunctionDecl','FunctionTemplate','CXXMethod','CXXConstructor','CXXDestructor','CXXConversion'}
+        with clang.parse(root/'src/cases.cc',['-std=c++23']) as tu:
+            pending=[cursor for cursor,_ in function_cursors(clang,tu,source)]
+            while pending:
+                node=pending.pop();target=clang.getCursorReferenced(node)
+                if clang.kind(target) in callable_kinds and not clang.CXXMethod_isDefaulted(target):
+                    identity=canonical_identity(clang,target,source)[0]
+                    if identity not in seen:
+                        seen.add(identity)
+                        extent=source.extent(clang,target)
+                        if extent['begin']['file']!='src/cases.cc':
+                            wanted.add(identity)
+                            pending.extend(cursor for cursor,_ in selected_definition_cursors(
+                                clang,tu,source,tuple(sorted(wanted))))
+                pending.extend(clang.children(node))
+        selected=tuple(sorted(wanted))
+        (artifacts/'selected.json').write_text(json.dumps(selected,indent=2))
+        ir,contracts,joined=source_inputs(*inputs,extension=LifetimeStrategy.extension,
+            selected_definitions=selected,**options)
+        (artifacts/'ir.json').write_text(json.dumps(ir,indent=2))
+        profile=ir['profiles'][0];function=profile['functions'][0]
+        self.assertEqual(function['closure_status'],'extracted',function)
+        self.assertTrue(profile['supporting_definitions'])
+        self.assertTrue(all(f['closure_status']=='extracted' for f in profile['supporting_definitions']),
+                        profile['supporting_definitions'])
+        model=Reify(ir,'c++23-dev',function['id'],contracts)
+        emitter=Emit(ir,'c++23-dev',function['id'],contracts)
+        self.assertEqual(model.origins,emitter.origins)
+        self.assertEqual(model.inputs,emitter.inputs)
+        self.assertEqual(model.next_address,emitter.address)
+        choices=[item for item in model.inputs if item['kind']=='optional-nrvo-elision']
+        self.assertEqual(len(choices),1,model.inputs)
+        project=artifacts/'component';tools=ProofTools(RATTLE,ANTT,CORE,Path('/usr/local/bin/bazel'),timeout=120)
+        _,theorems=generate_component(ir,'c++23-dev',function['id'],joined['c++23-dev',function['id']],
+            contracts,project,tools.antt_root,
+            outcome_cases=[{'choices':[n],'kind':'normal','value':1} for n in (0,1)])
+        self.check_project(project,theorems)
+        for policy in ('copy','elide'):
+            self.assertEqual(execute(ir,'c++23-dev',function['id'],[19],nrvo=policy)['outcome'],
+                             {'kind':'normal','value':1})
+        (project/'independent.rt').write_text(emitter.render())
+        changed=copy.deepcopy(ir)
+        record=next(n['variable']['type'] for n in walk_nodes(changed['profiles'][0]['functions'][0]['body'])
+                    if n['op']=='construct')
+        self.assertEqual(record['trivial_destruction']['binding']['kind'],'canonical-method-parent')
+        record['trivial_destruction']['record_usr']='wrong-specialization'
+        with self.assertRaises(IRError):validate(changed)
