@@ -53,6 +53,7 @@ class Source:
         self.identities = {}
         self.specialization_epoch = None
         self.source_specializations = set()
+        self.system_specialization_parents = set()
         self.prefixes = [Path(prefix) for prefix in include_prefixes]
         self.excludes = [Path(prefix) for prefix in exclude_prefixes]
         if not self.prefixes or any(prefix.is_absolute() or ".." in prefix.parts for prefix in [*self.prefixes, *self.excludes]):
@@ -363,6 +364,7 @@ def _source_pattern(clang, cursor, source):
     epoch = clang._unit_epochs[unit]
     if source.specialization_epoch != epoch:
         source.source_specializations.clear()
+        source.system_specialization_parents.clear()
         # Native declaration traversal exposes explicit specializations, while
         # implicit callable instances are reached through references or hidden
         # lambda classes. Record genuine source declarations before resolving
@@ -404,6 +406,23 @@ def _source_pattern(clang, cursor, source):
     while (cursor.kind, cursor.xdata, *cursor.data) not in seen:
         seen.add((cursor.kind, cursor.xdata, *cursor.data))
         canonical = clang.getCanonicalCursor(cursor)
+        # System headers are excluded from ordinary source traversal, but may
+        # declare explicit specializations referenced by first-party code.
+        # Visit only this actual namespace occurrence, never the canonical
+        # namespace shared by separate blocks or an instantiated record.
+        parent = clang.getCursorSemanticParent(canonical)
+        parent_key = (parent.kind, parent.xdata, *parent.data)
+        if (clang.Location_isInSystemHeader(clang.getCursorLocation(canonical))
+                and clang.kind(parent) in {"Namespace", "TranslationUnit"}
+                and parent_key not in source.system_specialization_parents):
+            source.system_specialization_parents.add(parent_key)
+            for declaration in clang.children(parent):
+                if clang.kind(declaration) not in FUNCTION_KINDS:
+                    continue
+                origin = clang.getSpecializedCursorTemplate(declaration)
+                if origin.kind and clang.kind(origin) not in {"InvalidFile", "NoDeclFound"}:
+                    declared = clang.getCanonicalCursor(declaration)
+                    source.source_specializations.add((declared.kind, declared.xdata, *declared.data))
         if (canonical.kind, canonical.xdata, *canonical.data) in source.source_specializations:
             break
         specialized = clang.getSpecializedCursorTemplate(canonical)
@@ -626,6 +645,7 @@ def _merge(entries, incoming):
     if incoming["classification"] != "declaration-only":
         for key in ("classification", "parameters", "template_parameters", "signature", "result_type"):
             previous[key] = incoming[key]
+    entries[incoming["id"]] = previous
 
 
 def _source_nodes(clang, tu, source):
@@ -884,7 +904,7 @@ def _arguments(command, root, profile, mode_flags, target, cpu, resource_directo
     return filename, cleaned, directory
 
 
-def _finish(entries, dependencies, source):
+def _finish(entries, dependencies, source, *, stream_digest=None):
     snapshots = {}
     for files in dependencies.values():
         for file in files:
@@ -899,13 +919,29 @@ def _finish(entries, dependencies, source):
         files = {item["location"]["file"] for item in entry["declarations"]}
         entry["source_fingerprint"] = digest([{"path": filename, "sha256": snapshots[filename]} for filename in sorted(files)])
         entry["dependencies"] = sorted({dep["path"] for tu in entry["translation_units"] for dep in dependencies[tu]})
-        entry["dependency_fingerprint"] = digest([
-            {"translation_unit": tu, "files": dependencies[tu]} for tu in sorted(entry["translation_units"])])
+        contexts = sorted(entry["translation_units"])
+        if stream_digest is None:
+            entry["dependency_fingerprint"] = digest([
+                {"translation_unit": tu, "files": dependencies[tu]} for tu in contexts])
+        else:
+            entry["dependency_fingerprint"] = stream_digest(
+                {"translation_unit": tu, "files": dependencies[tu]} for tu in contexts)
         entry["translation_units"].sort()
+        entries[entry["id"]] = entry
 
 
 def inventory(source_root, compilation_database, profiles, toolchain_lock, *, selected_profiles=None,
               include_prefixes=(".",), exclude_prefixes=(), parse_excluded_translation_units=False, library=None):
+    """Inventory supplied translation units; failed profiles expose no partial functions."""
+    return _inventory(source_root, compilation_database, profiles, toolchain_lock,
+                      selected_profiles=selected_profiles, include_prefixes=include_prefixes,
+                      exclude_prefixes=exclude_prefixes,
+                      parse_excluded_translation_units=parse_excluded_translation_units, library=library)
+
+
+def _inventory(source_root, compilation_database, profiles, toolchain_lock, *, selected_profiles=None,
+               include_prefixes=(".",), exclude_prefixes=(), parse_excluded_translation_units=False,
+               library=None, _storage=None):
     """Return a JSON-compatible report. Failed profiles never expose partial entries.
 
     Unselected declared profiles remain explicit ``unexamined`` results. Source
@@ -980,7 +1016,7 @@ def inventory(source_root, compilation_database, profiles, toolchain_lock, *, se
         report["profiles"].append(result)
         if profile_id not in selected:
             continue
-        entries, dependencies = _Entries(), {}
+        entries, dependencies = (_Entries(), {}) if _storage is None else _storage.profile(profile_id, result)
         result.update(status="inventoried", reason=None)
         try:
             for command in commands:
@@ -1023,13 +1059,16 @@ def inventory(source_root, compilation_database, profiles, toolchain_lock, *, se
                         _merge(entries, entry)
                     for reason, count in excluded.items():
                         result["excluded"][reason] = result["excluded"].get(reason, 0) + count
+                    if _storage is not None:
+                        _storage.checkpoint()
             if result["status"] == "inventoried":
                 if not dependencies:
                     result.update(status="unexamined", reason="no in-scope translation units")
                 else:
-                    _finish(entries, dependencies, source)
-                    result["functions"] = sorted(entries.values(), key=lambda item: item["id"])
-                    result["input_fingerprint"] = digest({"profile": profile_data, "lock": lock, "toolchain": toolchain,
+                    _finish(entries, dependencies, source, stream_digest=None if _storage is None else _storage.array_digest)
+                    result["functions"] = (sorted(entries.values(), key=lambda item: item["id"])
+                                           if _storage is None else _storage.functions(profile_id, entries))
+                    result["input_fingerprint"] = (digest if _storage is None else _storage.digest)({"profile": profile_data, "lock": lock, "toolchain": toolchain,
                                                           "translation_units": result["translation_units"]})
         except InventoryError as error:
             result.update(status="unsupported", reason=str(error), functions=[])
@@ -1043,8 +1082,10 @@ def inventory(source_root, compilation_database, profiles, toolchain_lock, *, se
         for entry in result["functions"]:
             visibility.setdefault(entry["id"], set()).add(result["id"])
     for result in report["profiles"]:
-        for entry in result["functions"]:
+        for index, entry in enumerate(result["functions"]):
             entry["profile_visibility"] = {other["id"]: ("visible" if other["id"] in visibility[entry["id"]]
                                            else "absent" if other["status"] == "inventoried" else other["status"])
                                            for other in report["profiles"]}
+            if _storage is not None:
+                result["functions"][index] = entry
     return report

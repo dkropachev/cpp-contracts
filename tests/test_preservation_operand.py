@@ -6,12 +6,14 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 from cpp_contracts.contracts import scaffold
 from cpp_contracts.contracts.sidecars import stub
 from cpp_contracts.inventory import inventory
 from cpp_contracts.preservation.check import AnTTTools
 from cpp_contracts.preservation.operand import assess_scalar_operand, require_current_scalar_operand_inputs
+from cpp_contracts.preservation import operand
 from cpp_contracts.verification import ProofTools
 from cpp_contracts.verification.check import VerificationError, provenance, source_inputs
 from cpp_contracts.verification.strategy import ScalarStrategy
@@ -21,6 +23,62 @@ RATTLE = Path(os.environ.get("RATTLE_SOURCE", "/opt/rattle/rattle"))
 ANTT = Path(os.environ.get("ANTT", "/opt/rattle/rattle/build/cargo/release/antt"))
 CORE = Path(os.environ.get("ANTT_CORE", "/usr/local/bin/antt-core"))
 ENVIRONMENT = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", Path(__file__).parents[1] / "environment"))
+
+
+class ScalarOperandOutcomeTests(unittest.TestCase):
+    """HOST-only report transport; synthetic inputs never establish a relation."""
+
+    def assess(self, directory, source_outcome, relation_status):
+        request = tuple(directory / name for name in ("source", "database", "profiles", "lock"))
+        tools = AnTTTools(directory / "antt", directory / "checker", directory / "core")
+        source = {"outcome": source_outcome, "trusted_bridges": ["synthetic transport only"]}
+        relation = {"status": relation_status, "checks": {}}
+        def source_assessment(*arguments, **options):
+            output = arguments[4]
+            output.mkdir()
+            for name, value in (("ir", {}), ("contracts", {}), ("ast", {"profiles": [{"id": "profile",
+                    "observations": [{"target_id": "target", "context": 0}]}]})):
+                (output / ("input-" + name + ".json")).write_text(json.dumps(value))
+            return source
+        with patch.object(operand, "assess", side_effect=source_assessment), \
+             patch.object(operand, "_literal_inputs", return_value={"synthetic": "transport"}), \
+             patch.object(operand, "_join", return_value=({"observing_contexts": [0]}, {}, {})), \
+             patch.object(operand, "_project", return_value=relation), \
+             patch.object(operand, "require_current_scalar_operand_inputs", return_value=True) as current:
+            report = assess_scalar_operand(*request, directory / "assessment", tools,
+                operand_directory=directory / "operand", operand_namespace="Actual.literal",
+                original_ir=directory / "old-ir", original_binding=directory / "old-binding",
+                profile_id="profile", target_id="target")
+        current.assert_called_once_with(report, *request, tools)
+        self.assertEqual(report["source_assessment"], source)
+        self.assertEqual(report["relations"], [relation])
+        self.assertEqual(json.loads((directory / "assessment/report.json").read_text()), report)
+        return report
+
+    def test_source_and_relation_tool_errors_propagate_without_proof_promotion(self):
+        for source, relation, expected in (("tool-error", "checked", "tool-error"),
+                ("unproved", "tool-error", "tool-error"), ("tool-error", "unproved", "tool-error"),
+                ("unproved", "checked", "unproved"), ("unproved", "unproved", "unproved")):
+            with self.subTest(source=source, relation=relation), tempfile.TemporaryDirectory() as temporary:
+                report = self.assess(Path(temporary), source, relation)
+                self.assertEqual(report["outcome"], expected)
+
+    def test_installed_relation_checker_exit_two_reaches_wrapper_as_tool_error(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            project = directory / "checked-project"
+            (project / "src").mkdir(parents=True)
+            for name, value in (("antt-project.json", "{}"), ("inputs.json", "{}"), ("src/Lib.antt", "")):
+                (project / name).write_text(value)
+            tools = AnTTTools(directory / "antt", directory / "checker", directory / "core")
+            # Exercise installed invoke/status aggregation; Popen is mocked and
+            # no checker process or source/front-end fixture is executed.
+            with patch("cpp_contracts.verification.check.subprocess.Popen", return_value=Mock(wait=Mock(return_value=2))):
+                relation = tools.check(project)
+            self.assertEqual(relation["checks"]["elaboration"]["exit_code"], 2)
+            self.assertEqual(relation["status"], "tool-error")
+            report = self.assess(directory, "unproved", relation["status"])
+            self.assertEqual(report["outcome"], "tool-error")
 
 
 @unittest.skipUnless(ANTT.is_file() and CORE.is_file(), "actual pinned AnTT and both kernels required")

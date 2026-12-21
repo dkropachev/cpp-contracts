@@ -150,7 +150,9 @@ def assess_scalar_operand(source_root, compilation_database, profiles, toolchain
         raise VerificationError("operand join is missing actual source observing contexts")
     relations = [_project(o, function, contract, directory / ("context-" + str(i)), tools, configuration, literal_before)
                  for i, o in enumerate(observations)]
-    report = {"schema_version": 1, "semantics": SEMANTICS, "outcome": "unproved",
+    outcome = "tool-error" if (source["outcome"] == "tool-error"
+        or any(relation["status"] == "tool-error" for relation in relations)) else "unproved"
+    report = {"schema_version": 1, "semantics": SEMANTICS, "outcome": outcome,
         "scope": "original scalar AST model to literal scalar source operand only",
         "implementation": implementation, "configuration": configuration,
         "source_request": list(map(lambda p: str(Path(p).resolve()), request)), "source_options": source_options,

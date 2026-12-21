@@ -170,3 +170,47 @@ verification pipeline. `verify` defaults to the full proof scope.
 Tests can retain their actual source, generated projects, statements and checker
 logs by setting `CPP_CONTRACTS_TEST_ARTIFACTS` to a fresh artifact directory.
 Without that setting their temporary test directories are cleaned normally.
+
+An installed extension can retain complete native observations separately from
+semantic IR through the explicit `source_evidence` argument to `verify` or
+`assess_source_contracts`. The same collector must be `extension.evidence`, and
+`extension.implementation_identity()["evidence"]` must bind its stable identity.
+Its protocol version is 1, with `identity()`, `begin_stage(name)`, `snapshot()`,
+and `validate(snapshot, ir, *, stage)` methods. The validator returns `None` or
+raises; it cannot return a proof verdict. Identity binds installed collector and
+validator code and configuration, excluding mutable capture output.
+
+The shared assessor owns `initial` and `final` capture boundaries. It retains
+both complete snapshots and validation receipts in `source-evidence/`, plus a
+raw-retention manifest, including when extraction or validation fails. A failed
+stage never publishes a successful global report. Final snapshots that include
+previous stages must preserve the initial stage unchanged. Both semantic IR and
+typed contracts still undergo the exact existing freshness comparison. Raw
+observations do not enter the generated proof program or establish a theorem.
+
+For a direct `source_inputs` capture, pass `source_evidence`, a new
+`evidence_stage` name, and a fresh `evidence_directory`; its three-value return
+is unchanged. Source evidence options are not forwarded to inventory or lint.
+The installed extension validator owns complete descriptor/context/source/tool
+joins and classification of retained diagnostic extras. Native lifecycle
+receipts continue to require their genuine producer-specific sink and validator;
+the generic transport does not synthesize lifecycle observations.
+Native lifecycle selections use the explicit `native_lifecycle_owners` keyword
+on `source_inputs`, `verify` and `assess_source_contracts`. The tuple is copied,
+validated and forwarded identically into the initial/final extractor identity
+and actual extraction; it is not passed to inventory or lint. Nonempty owner
+selection requires the exact attached installed source collector with callable
+`ingest_extractor_evidence(kind, observations)`. The only supported extractor
+packet kind is currently `native-lifecycle`. Each extraction receives a distinct
+plain list from the driver. A low-level `source_inputs` caller can supply an
+explicit initially empty `native_lifecycle_receipts` list with its collector.
+
+The driver writes the complete real producer output to a fresh regular stage
+file before ingestion. It passes a detached JSON copy, requires return `None`,
+and checks input/IR hashes and callback identity before and after ingestion.
+The raw file's original hash/reference enters the stage receipt and final
+history, so later mutation or symlink escape is rejected even if the snapshot
+copy remains unchanged. The optional callback implementation is included in
+evidence identity. Existing protocol-one collectors without native owners need
+no ingestion callback. These packets grant no proof status or arbitrary
+extraction hook.

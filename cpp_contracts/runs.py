@@ -101,6 +101,13 @@ def load_run(directory):
         raise RunError("run artifacts must be a filename-to-SHA256 object")
     if manifest["state"] == "completed" and (type(manifest.get("exit_code")) is not int or manifest["exit_code"] not in {0, 1, 2}):
         raise RunError("completed run has an invalid exit code")
+    if manifest["state"] == "running" and "exit_code" in manifest:
+        raise RunError("running run must not contain a completed exit code")
+    incomplete_codes = {"interrupted": 130, "tool-error": 2}
+    if manifest["state"] in incomplete_codes and (
+            type(manifest.get("exit_code")) is not int
+            or manifest["exit_code"] != incomplete_codes[manifest["state"]]):
+        raise RunError("incomplete run has an exit code inconsistent with its state")
     artifacts = {}
     for name, expected in manifest["artifacts"].items():
         if not isinstance(name, str) or Path(name).name != name or name == "run.json" or not name.endswith(".json"):
@@ -109,6 +116,9 @@ def load_run(directory):
         if path.is_symlink() or not isinstance(expected, str) or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
             raise RunError("missing or changed run artifact: " + name)
         artifacts[name] = read_json(path)
+        if artifacts[name].get("kind") == "durable-inventory-reference":
+            from .durable_runs import validate_reference
+            validate_reference(artifacts[name], directory)
     if manifest["state"] == "completed" and not artifacts:
         raise RunError("completed run contains no result artifact")
     return manifest, artifacts

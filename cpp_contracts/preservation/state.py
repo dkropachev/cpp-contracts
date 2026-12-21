@@ -9,7 +9,7 @@ from pathlib import Path
 
 from .generate import Unsupported, position, unsigned
 
-SEMANTICS = "cpp-contracts.ast-state.v3"
+SEMANTICS = "cpp-contracts.ast-state.v5"
 
 
 def source_ranges(inputs):
@@ -498,8 +498,8 @@ def generate_state(observation, ir, profile, function, contract, contracts, dire
         raise ValueError("canonical state relation target differs")
     if function["closure_status"] != "extracted":
         raise Unsupported("actual IR source closure is incomplete")
-    from .records import AstRecords
-    source = AstRecords(observation)  # Does not consult ir, function or contracts.
+    from .builtin import source_model
+    source = source_model(observation)  # Does not consult ir, function or contracts.
     try:
         target = Reify(ir, profile["id"], function["id"], contracts)
     except IRUnsupported as error:
@@ -512,6 +512,8 @@ def write_state_project(observation, ir, profile, function, contract, contracts,
     from cpp_contracts.lifetime.components import OPERATIONS
     pairs = related_objects(source, target)
     input_map = related_inputs(source, target)
+    from .builtin import related_calls
+    builtin_pairs = related_calls(source, target)
     params = ["p" + str(i) for i in range(len(target.inputs))]
     def environment(mapping):
         result = "0"
@@ -553,6 +555,7 @@ from preservation.Lifetime use ''' + OPERATIONS + '\n\n'
         "source_ast_program": source.program, "source_objects": source.objects, "source_choices": source.inputs, "source_calls": source.calls,
         "ir_program": target.program, "ir_origins": target.origins, "ir_records": target.record_layout(), "ir_choices": target.inputs,
         "object_relation": pairs, "input_relation": input_map, "source_exception_types": source.exception_types,
+        "source_builtin_calls": getattr(source, "builtin_calls", []), "builtin_relation": builtin_pairs,
         "ir_exception_types": target.exception_types, "relation": SEMANTICS,
         "trust": ["Clang/AST capture", "restricted stateful AST model adequacy", "IR reification and declared lifetime semantics", "AnTT/checkers/driver"],
         "external_assumptions": ["standard-scalar-allocation-v1", "cxx-scalar-exception-unwinding-v1"],

@@ -30,6 +30,36 @@ class LifetimeLowerer(Lowerer):
         self.record_stack = []
         self.temporary_count = 0
         self.full_expression_depth = 0
+        self.nrvo_returns = []
+
+    def trivial_copy(self, cursor, target, receiver):
+        c=self.clang
+        record=receiver['type'];fact=record.get('trivial_destruction')
+        copy=bool(c.CXXConstructor_isCopyConstructor(target))
+        move=bool(c.CXXConstructor_isMoveConstructor(target))
+        if (not fact or not c.CXXMethod_isDefaulted(target) or c.CXXMethod_isDeleted(target)
+                or not(copy or move) or not fact['trivial_copy' if copy else 'trivial_move']
+                or c.Cursor_getNumArguments(cursor)!=1):
+            self.fail(cursor,'implicit copy/move requires its actual defaulted flat trivial language rule')
+        owner=canonical_record_identity(c,c.getCursorType(c.getCursorSemanticParent(target)),self.source)
+        if owner['id']!=record['id']:
+            self.fail(cursor,'selected trivial constructor differs from its exact record specialization')
+        value=self.record_value(c.Cursor_getArgument(cursor,0))
+        if value['type']!=record:self.fail(cursor,'trivial copy source differs from its destination type')
+        return self.node(cursor,'trivial-copy',receiver=self.occurrence_copy(receiver),value=value,
+            declaration={'target_id':canonical_identity(c,target,self.source)[0],
+                'usr':c.string(c.getCursorUSR(target)),'owner_id':owner['id'],
+                'source':self.source.extent(c,target),'kind':'copy' if copy else 'move',
+                'defaulted':True,'deleted':False})
+
+    def finish_nrvo(self, parameters, result_type, body, cursor):
+        if not self.nrvo_returns:return parameters,result_type,body
+        if len(self.nrvo_returns)!=1 or any(node['op']=='record-return'for node in walk_nodes(body)):
+            self.fail(cursor,'NRVO currently requires one actual named-local return occurrence')
+        variable,return_id=self.nrvo_returns[0]
+        constructs=[node for node in walk_nodes(body)if node['op']=='construct'and node['variable']['id']==variable['id']]
+        if len(constructs)!=1:self.fail(cursor,'NRVO candidate must have one actual automatic construction')
+        return parameters,result_type,self.node(cursor,'nrvo-body',body=body,candidate=variable,return_node_id=return_id)
 
     def occurrence_copy(self, value):
         value = copy.deepcopy(value)
@@ -41,23 +71,35 @@ class LifetimeLowerer(Lowerer):
     def record_cleanup(self, cursor, receiver):
         invocation = self.node(cursor, 'call', target=receiver['type']['destructor'],
             arguments=[self.occurrence_copy(receiver)],
-            outcomes=['normal', 'exception', 'terminate', 'undefined', 'incomplete'], evaluation='pure-arguments')
+            outcomes=['normal', 'exception', 'terminate', 'undefined', 'incomplete'], evaluation='pure-arguments') if receiver['type']['destructor'] is not None else None
         return self.node(cursor, 'destroy', receiver=self.occurrence_copy(receiver), invocation=invocation,
                          requires=['record-alive', 'destructor-not-already-started'])
 
     def record_initializer(self, cursor, receiver, *, parameter=False):
         from .results import prvalue_fact
         c = self.clang
-        while c.kind(cursor) in {'UnexposedExpr', 'ParenExpr'}:
+        while c.kind(cursor) in {'UnexposedExpr', 'ParenExpr', 'CXXFunctionalCastExpr'}:
             children = [child for child in c.children(cursor) if c.kind(child) not in {'TypeRef', 'NamespaceRef'}]
             if len(children) != 1:
                 self.fail(cursor, 'record prvalue wrapper needs one actual operand')
             cursor = children[0]
+        if c.kind(cursor)=='InitListExpr' and self.type(c.getCursorType(cursor),cursor)==receiver['type']:
+            record=receiver['type']
+            if (record['fields'] or not record.get('trivial_destruction',{}).get('aggregate')
+                    or c.children(cursor)):
+                self.fail(cursor,'aggregate initialization currently requires an authoritative empty aggregate')
+            invocation=self.node(cursor,'aggregate-initialize',receiver=self.occurrence_copy(receiver))
+            return self.node(cursor,'record-initializer',receiver=receiver,invocation=invocation,mode='aggregate',
+                             prvalue=prvalue_fact(self,cursor,parameter=parameter))
         if c.kind(cursor) != 'CallExpr' or self.type(c.getCursorType(cursor), cursor) != receiver['type']:
             self.fail(cursor, 'record initialization requires a same-type constructor or prvalue call')
-        fact = prvalue_fact(self, cursor, parameter=parameter)
         target = c.getCursorReferenced(cursor)
         if c.kind(target) == 'CXXConstructor':
+            if receiver['type']['destructor'] is None and c.CXXMethod_isDefaulted(target) and (
+                    c.CXXConstructor_isCopyConstructor(target) or c.CXXConstructor_isMoveConstructor(target)):
+                invocation=self.trivial_copy(cursor,target,receiver)
+                return self.node(cursor,'record-initializer',receiver=receiver,invocation=invocation,
+                    mode='trivial-copy',prvalue=prvalue_fact(self,cursor,parameter=parameter,copy=True))
             arguments = self.call_arguments(cursor,target,1)
             if len(arguments) > 1 and any(self.effectful(arg) for arg in arguments):
                 self.fail(cursor, 'multiple effectful constructor arguments need sequencing alternatives')
@@ -71,7 +113,7 @@ class LifetimeLowerer(Lowerer):
                 self.fail(cursor, 'record result must retain its ordinary canonical call')
             mode = 'prvalue-call'
         return self.node(cursor, 'record-initializer', receiver=receiver, invocation=invocation,
-                         mode=mode, prvalue=fact)
+                         mode=mode, prvalue=prvalue_fact(self,cursor,parameter=parameter))
 
     def materialize_record(self, cursor):
         if not self.full_expression_depth:
@@ -144,28 +186,63 @@ class LifetimeLowerer(Lowerer):
             self.record_stack.pop()
 
     def record_fields(self, declaration, cursor, identity):
+        from .traits import fields as instantiated_fields, record_fact
         c = self.clang
         fields, destructor = [], None
         for child in c.children(declaration):
             kind = c.kind(child)
-            if kind in {"CXXBaseSpecifier", "ClassTemplate"} or kind.endswith("Attr"):
+            if kind in {"CXXBaseSpecifier", "ClassTemplate"} or (kind.endswith("Attr") and kind != "WarnUnusedResultAttr"):
                 self.fail(child, "base subobjects/record attributes require partial-construction rules")
             if kind in {"CXXMethod", "CXXDestructor"} and c.CXXMethod_isVirtual(child):
                 self.fail(child, "virtual dispatch requires an object-layout extension")
-            if kind == "FieldDecl":
-                self.default_member_initializer(child)
-                field_type = self.type(c.getCursorType(child), child)
-                if field_type["kind"] not in {"integer", "bool", "pointer", "record"}:
-                    self.fail(child, "field type needs an explicit lifetime rule")
-                fields.append({"name": c.string(c.getCursorSpelling(child)), "usr": c.string(c.getCursorUSR(child)), "type": field_type,
-                               "source": self.source.extent(c, child)})
             if kind == "CXXDestructor":
                 if c.CXXMethod_isDeleted(child):
                     self.fail(child, "deleted destructor cannot supply cleanup")
                 destructor = canonical_identity(c, child, self.source)[0]
+        for child in instantiated_fields(c,c.getCursorType(declaration)):
+            self.default_member_initializer(child)
+            field_type=self.type(c.getCursorType(child),child)
+            if field_type['kind'] not in {'integer','bool','pointer','record'}:
+                self.fail(child,'field type needs an explicit lifetime rule')
+            fields.append({'name':c.string(c.getCursorSpelling(child)),'usr':c.string(c.getCursorUSR(child)),
+                           'type':field_type,'source':self.source.extent(c,child)})
+        result={"kind": "record", **identity, "fields": fields, "destructor": destructor}
+        native=[d for d in self.native_lifecycle_definitions if d['owner']['id']==identity['id'] and d['owner']['usr']==identity['usr']]
+        if len(native)>1:self.fail(cursor,'multiple native lifecycle definitions for concrete record')
+        if native:
+            if destructor is not None:self.fail(cursor,'native and CAPI destructor definitions overlap')
+            result['destructor']=native[0]['id']
+            return result
         if destructor is None:
-            self.fail(cursor, "record needs an explicit first-party destructor body")
-        return {"kind": "record", **identity, "fields": fields, "destructor": destructor}
+            fact=record_fact(self,c.getCursorType(declaration),cursor)
+            if not fact['trivial_destructor'] or any(field['type']['kind']=='record'for field in fields):
+                self.fail(cursor,'implicit record cleanup needs an authoritative flat trivial destructor rule')
+            result['trivial_destruction']=fact
+        return result
+
+    def lower_native(self, native_definition, *, owner_type):
+        from .native import NativeBody
+        record_type=self.record(owner_type,self.clang.getTypeDeclaration(owner_type))
+        self.self_variable={'id':self.entry['id']+'/self','name':'self',
+            'type':{'kind':'reference','referent':record_type,'category':'lvalue'},
+            'source':native_definition['pattern']['source']}
+        self.result_type={'kind':'void'}
+        body=NativeBody(native_definition,self.self_variable).body()
+        body={'id':self.entry['id']+'/native-body','op':'native-lifecycle-body',
+            'source':body['source'],'type':{'kind':'void'},'body':body,
+            'definition_id':native_definition['id'],
+            'definition_fingerprint':native_definition['fingerprint']}
+        from .traits import fields as instantiated_fields
+        declarations={self.clang.string(self.clang.getCursorUSR(ch)):ch for ch in instantiated_fields(self.clang,owner_type)}
+        cleanups,origins=[],[]
+        for field in reversed(record_type['fields']):
+            if field['type']['kind']=='record':
+                cleanup,origin=self.member_cleanup(declarations[field['usr']],field)
+                cleanups.append(cleanup);origins.append(origin)
+        if cleanups:
+            body=self.node(self.clang.getTypeDeclaration(owner_type),'destructor-body',
+                body=body,cleanups=cleanups,cleanup_origins=origins)
+        return [self.self_variable],self.result_type,body
 
     def type(self, type_, cursor):
         c = self.clang
@@ -190,9 +267,21 @@ class LifetimeLowerer(Lowerer):
         c = self.clang
         children = [child for child in c.children(cursor) if c.kind(child) not in {"TypeRef", "NamespaceRef"}]
         kind = c.kind(cursor)
+        if kind == 'UnaryOperator' and c.operator(cursor, 'Unary') == '*' and len(children) == 1 and c.kind(children[0]) == 'CXXThisExpr':
+            result = self.record_value(children[0])
+            if self.type(c.getCursorType(cursor), cursor) != result['type']:
+                self.fail(cursor, 'this dereference differs from its exact receiver record')
+            return self.node(cursor, 'record-reference', type_=result['type'], variable=result['variable'])
+        if kind=='CXXStaticCastExpr' and len(children)!=1:
+            from .results import record_cast_operand
+            children=[record_cast_operand(self,cursor,children)]
         if kind in {"UnexposedExpr", "ParenExpr", "CXXStaticCastExpr"} and len(children) == 1:
             # This is an alias/category conversion, never a copy or new owner.
-            return self.record_value(children[0])
+            result=self.record_value(children[0])
+            target=self.type(c.getCursorType(cursor),cursor)
+            if target.get('referent',target)!=result['type']:
+                self.fail(cursor,'record category conversion changes its exact record type')
+            return result
         if kind == "DeclRefExpr":
             variable = self.variable(c.getCursorReferenced(cursor))
             if variable["id"] not in self.local_ids:
@@ -200,9 +289,17 @@ class LifetimeLowerer(Lowerer):
             type_ = variable["type"].get("referent", variable["type"])
             return self.node(cursor, "record-reference", type_=type_, variable=variable["id"])
         if kind == "CXXThisExpr":
-            if not hasattr(self, "self_variable"):
+            receiver = getattr(self, 'self_variable', None)
+            if receiver is None:
                 self.fail(cursor, "this without a represented receiver")
-            return self.node(cursor, "record-reference", type_=self.self_variable["type"]["referent"], variable=self.self_variable["id"])
+            pointer = c.getCanonicalType(c.getCursorType(cursor))
+            if pointer.kind != 101 or c.getCanonicalType(c.getPointeeType(pointer)).kind != 105:
+                self.fail(cursor, 'this requires its actual record pointer type')
+            identity = canonical_record_identity(c, c.getPointeeType(pointer), self.source)
+            record = receiver['type']['referent']
+            if identity['id'] != record['id'] or identity['usr'] != record['usr']:
+                self.fail(cursor, 'this pointer differs from its exact receiver record')
+            return self.node(cursor, "record-reference", type_=record, variable=receiver["id"])
         if kind == "MemberRefExpr":
             field = self.field(cursor)
             if field['type']['kind'] != 'record':
@@ -210,7 +307,12 @@ class LifetimeLowerer(Lowerer):
             descriptor = next(f for f in field['receiver']['type']['fields'] if f['name'] == field['name'])
             return self.node(cursor, 'subobject-reference', type_=field['type'], receiver=field['receiver'],
                              name=field['name'], field_usr=descriptor['usr'])
-        if kind == 'CallExpr' and c.getCanonicalType(c.getCursorType(cursor)).kind == 105:
+        if kind=='CallExpr' and c.kind(c.getCursorReferenced(cursor))in{'FunctionDecl','FunctionTemplate'}:
+            result=c.getCanonicalType(c.getCursorResultType(c.getCursorReferenced(cursor)))
+            if result.kind in {103,104}:
+                invocation=self.ordinary_call(cursor)
+                return self.node(cursor,'record-alias-call',type_=invocation['type']['referent'],invocation=invocation)
+        if kind in {'CallExpr','InitListExpr','CXXFunctionalCastExpr'} and c.getCanonicalType(c.getCursorType(cursor)).kind == 105:
             return self.materialize_record(cursor)
         self.fail(cursor, "record expression needs an explicit alias/lifetime rule: " + kind)
 
@@ -231,10 +333,41 @@ class LifetimeLowerer(Lowerer):
         return self.node(cursor, "field", type_=fields[name]["type"], receiver=receiver, name=name,
                          requires=["record-alive-or-under-construction-or-destruction"])
 
+    def discarded(self, cursor):
+        c = self.clang
+        kind = c.kind(cursor)
+        if kind in {'DeclRefExpr', 'UnexposedExpr'} and c.getCanonicalType(c.getCursorType(cursor)).kind in {103, 104, 105}:
+            if kind == 'UnexposedExpr':
+                children = [child for child in c.children(cursor)
+                            if c.kind(child) not in {'TypeRef', 'TemplateRef', 'NamespaceRef'}]
+                if len(children) != 1:
+                    self.fail(cursor, 'discarded record wrapper needs one actual operand')
+                return self.discarded(children[0])
+            # Naming discarded record storage neither reads the object nor
+            # performs a reference's lvalue-to-rvalue conversion.
+            self.record_value(cursor)
+            variable = self.variable(c.getCursorReferenced(cursor))
+            return self.node(cursor, 'discard', place=self.node(cursor, 'variable',
+                type_=variable['type'], variable=variable['id']), expression=None)
+        if (c.kind(cursor) == 'MemberRefExpr'
+                and c.kind(c.getCursorReferenced(cursor)) == 'FieldDecl'):
+            # Type admission still rejects volatile fields. Evaluate the
+            # receiver and field place, without reading the discarded value.
+            type_ = self.type(c.getCursorType(cursor), cursor)
+            if type_['kind'] in {'integer', 'bool', 'pointer', 'record'}:
+                return self.node(cursor, 'discard', place=self.field(cursor), expression=None)
+        return super().discarded(cursor)
+
     def expression(self, cursor, place=False):
         c = self.clang
         kind = c.kind(cursor)
         canonical = c.getCanonicalType(c.getCursorType(cursor))
+        if kind == 'CXXFunctionalCastExpr' and canonical.kind != 105:
+            children=[child for child in c.children(cursor)
+                      if c.kind(child) not in {'TypeRef','TemplateRef','NamespaceRef'}]
+            if place or len(children)!=1:
+                self.fail(cursor,'scalar functional cast needs one value operand')
+            return self.convert(cursor,self.expression(children[0]),self.type(c.getCursorType(cursor),cursor))
         if kind == "MemberRefExpr" and c.kind(c.getCursorReferenced(cursor)) == "FieldDecl":
             if canonical.kind == 105:
                 return self.record_value(cursor)
@@ -243,6 +376,10 @@ class LifetimeLowerer(Lowerer):
         if canonical.kind in {105, 103, 104} and kind != "CallExpr":
             return self.record_value(cursor)
         if kind == "CallExpr":
+            target=c.getCursorReferenced(cursor)
+            if (c.kind(target)in{'FunctionDecl','FunctionTemplate'}
+                    and c.getCanonicalType(c.getCursorResultType(target)).kind in{103,104}):
+                return self.record_value(cursor)
             if canonical.kind == 105:
                 return self.materialize_record(cursor)
             return self.ordinary_call(cursor)
@@ -257,21 +394,50 @@ class LifetimeLowerer(Lowerer):
                 arguments = self.call_arguments(cursor,target)
                 if len(arguments)>1 and any(self.effectful(arg) for arg in arguments):
                     self.fail(cursor, 'multiple effectful static-call arguments need sequencing alternatives')
-                return self.node(cursor,'call',type_=self.type(c.getCursorResultType(target),cursor),
+                call = self.node(cursor,'call',type_=self.type(c.getCursorResultType(target),cursor),
                     target=canonical_identity(c,target,self.source)[0],arguments=arguments,
                     outcomes=['normal','exception','terminate','undefined','incomplete'],evaluation='pure-arguments')
-            if target_kind in {"CXXMethod", "CXXDestructor"}:
+                children = c.children(cursor)
+                member = children[0] if children else None
+                while member is not None and c.kind(member) in {'UnexposedExpr', 'ParenExpr'}:
+                    wrapped = c.children(member)
+                    if len(wrapped) != 1:
+                        self.fail(cursor, 'static callee wrapper needs one actual operand')
+                    member = wrapped[0]
+                if member is None or c.kind(member) not in {'MemberRefExpr', 'DeclRefExpr'}:
+                    self.fail(cursor, 'static call has no unique member or qualified declaration')
+                bases = ([child for child in c.children(member)
+                          if c.kind(child) not in {'TypeRef', 'TemplateRef', 'NamespaceRef'}]
+                         if member is not None and c.kind(member) == 'MemberRefExpr' else [])
+                if not bases:
+                    return call
+                if len(bases) != 1:
+                    self.fail(cursor, 'static member access needs one actual object expression')
+                receiver = self.discarded(bases[0])
+                return self.node(cursor, 'binary', type_=call['type'], operator=',',
+                    left=receiver, right=call, domain=self.domain(receiver['type']),
+                    requires=[], evaluation='left-before-right')
+            if target_kind in {"CXXMethod", "CXXDestructor", "CXXConversion"}:
                 children = c.children(cursor)
                 member = children[0] if children else None
                 if member is None or c.kind(member) != "MemberRefExpr":
                     self.fail(cursor, "member call has no unique static receiver")
                 bases = c.children(member)
                 receiver = self.record_value(bases[0]) if bases else self.self_value(member)
+                if target_kind=='CXXDestructor' and receiver['type']['destructor'] is None:
+                    return self.record_cleanup(cursor,receiver)
                 arguments = [receiver] + self.call_arguments(cursor,target,1)
                 if len(arguments) > 2 and any(self.effectful(arg) for arg in arguments[1:]):
                     self.fail(cursor, "effectful member arguments require sequencing rules")
+                target_id=canonical_identity(c,target,self.source)[0]
+                if target_kind=='CXXDestructor' and receiver['type']['destructor'].startswith('native-lifecycle:'):
+                    matches=[d for d in self.native_lifecycle_definitions if d['id']==receiver['type']['destructor']
+                        and d['owner']['id']==receiver['type']['id'] and d['owner']['usr']==receiver['type']['usr']
+                        and d['source_id']==target_id]
+                    if len(matches)!=1:self.fail(cursor,'explicit destructor lacks exact native owner/source declaration join')
+                    target_id=matches[0]['id']
                 call = self.node(cursor, "call", type_=self.type(c.getCursorResultType(target), cursor),
-                                 target=canonical_identity(c, target, self.source)[0], arguments=arguments,
+                                 target=target_id, arguments=arguments,
                                  outcomes=["normal", "exception", "terminate", "undefined", "incomplete"], evaluation="pure-arguments")
                 if target_kind == "CXXDestructor":
                     if receiver['op']=='materialize-record':
@@ -288,7 +454,7 @@ class LifetimeLowerer(Lowerer):
                 arguments=self.call_arguments(cursor,target)
                 if len(arguments)>1 and any(self.effectful(arg) for arg in arguments):
                     self.fail(cursor,'multiple effectful call arguments require sequencing alternatives')
-                return self.node(cursor,'call',type_=self.type(c.getCursorType(cursor),cursor),
+                return self.node(cursor,'call',type_=self.type(c.getCursorResultType(target),cursor),
                     target=canonical_identity(c,target,self.source)[0],arguments=arguments,
                     outcomes=['normal','exception','terminate','undefined','incomplete'],evaluation='pure-arguments')
         return super().expression(cursor)
@@ -305,18 +471,27 @@ class LifetimeLowerer(Lowerer):
             self.fail(cursor, "record storage must be automatic")
         variable = self.variable(cursor)
         self.local_ids.add(variable["id"])
-        children = [ch for ch in c.children(cursor) if c.kind(ch) not in {"TypeRef", "NamespaceRef"}]
+        children = [ch for ch in c.children(cursor) if c.kind(ch) not in {"TypeRef", "NamespaceRef", "TemplateRef"}]
         if len(children) != 1 or c.kind(children[0]) != "CallExpr":
             # Native/CIndex wrappers may hide the prvalue's cleanup boundary.
             if len(children) != 1:
                 self.fail(cursor, 'record declaration requires a unique initializer')
         constructor = children[0]
+        while c.kind(constructor) in {'UnexposedExpr','ParenExpr'}:
+            operands=[child for child in c.children(constructor) if c.kind(child) not in {'TypeRef','NamespaceRef','TemplateRef'}]
+            if len(operands)!=1:self.fail(constructor,'record initializer wrapper needs one actual operand')
+            constructor=operands[0]
         target = c.getCursorReferenced(constructor)
         if c.kind(target) != 'CXXConstructor':
             receiver = self.node(cursor, 'record-reference', type_=variable['type'], variable=variable['id'])
             invocation = self.record_initializer(constructor, receiver)
             return self.node(cursor, 'construct', variable=variable, invocation=invocation,
                 cleanup=self.record_cleanup(cursor, receiver), partial_construction='recursive-completed-subobjects')
+        if variable['type']['destructor'] is None and c.CXXMethod_isDefaulted(target) and (
+                c.CXXConstructor_isCopyConstructor(target) or c.CXXConstructor_isMoveConstructor(target)):
+            receiver=self.node(cursor,'record-reference',type_=variable['type'],variable=variable['id'])
+            return self.node(cursor,'construct',variable=variable,invocation=self.record_initializer(constructor,receiver),
+                cleanup=self.record_cleanup(cursor,receiver),partial_construction='recursive-completed-subobjects')
         if c.CXXMethod_isDeleted(target):
             self.fail(cursor, 'deleted constructor cannot initialize a record')
         receiver = self.node(cursor, "record-reference", type_=variable["type"], variable=variable["id"])
@@ -326,11 +501,7 @@ class LifetimeLowerer(Lowerer):
         invocation = self.node(constructor, "call", target=canonical_identity(c, target, self.source)[0], arguments=[receiver] + args,
                                outcomes=["normal", "exception", "terminate", "undefined", "incomplete"], evaluation="pure-arguments")
         # Use a distinct node occurrence for cleanup's receiver: IR node IDs are unique.
-        cleanup_receiver = self.node(cursor, "record-reference", type_=variable["type"], variable=variable["id"])
-        cleanup_call = self.node(cursor, "call", target=variable["type"]["destructor"], arguments=[cleanup_receiver],
-                                outcomes=["normal", "exception", "terminate", "undefined", "incomplete"], evaluation="pure-arguments")
-        cleanup = self.node(cursor, "destroy", receiver=self.node(cursor, "record-reference", type_=variable["type"], variable=variable["id"]),
-                            invocation=cleanup_call, requires=["record-alive", "destructor-not-already-started"])
+        cleanup = self.record_cleanup(cursor, receiver)
         return self.node(cursor, "construct", variable=variable, invocation=invocation, cleanup=cleanup,
                          partial_construction="recursive-completed-subobjects")
 
@@ -341,10 +512,13 @@ class LifetimeLowerer(Lowerer):
     def initialize_subobject(self, member, value, field):
         c = self.clang
         target = c.getCursorReferenced(value)
-        if c.kind(value) != 'CallExpr' or c.kind(target) != 'CXXConstructor' or c.CXXMethod_isDefaulted(target):
+        if c.kind(value) != 'CallExpr' or c.kind(target) != 'CXXConstructor':
             self.fail(value, 'subobject initialization needs an explicit source-resolved constructor')
+        if c.CXXMethod_isDefaulted(target):
+            invocation=self.trivial_copy(value,target,self.subobject(member,field))
+            return self.node(member,'construct-subobject',receiver=self.subobject(member,field),invocation=invocation)
         arguments = [self.expression(c.Cursor_getArgument(value, i)) for i in range(c.Cursor_getNumArguments(value))]
-        if any(self.effectful(arg) for arg in arguments):
+        if len(arguments)>1 and any(self.effectful(arg) for arg in arguments):
             self.fail(value, 'effectful subobject constructor arguments require sequencing rules')
         invocation = self.node(value, 'call', target=canonical_identity(c, target, self.source)[0],
             arguments=[self.subobject(member, field)] + arguments,
@@ -354,10 +528,10 @@ class LifetimeLowerer(Lowerer):
     def member_cleanup(self, declaration, field):
         invocation = self.node(declaration, 'call', target=field['type']['destructor'],
             arguments=[self.subobject(declaration, field)],
-            outcomes=['normal', 'exception', 'terminate', 'undefined', 'incomplete'], evaluation='pure-arguments')
+            outcomes=['normal', 'exception', 'terminate', 'undefined', 'incomplete'], evaluation='pure-arguments') if field['type']['destructor'] is not None else None
         cleanup = self.node(declaration, 'destroy', receiver=self.subobject(declaration, field), invocation=invocation,
                             requires=['record-alive', 'destructor-not-already-started'])
-        return cleanup, {'cleanup_node_id':cleanup['id'], 'invocation_node_id':invocation['id'],
+        return cleanup, {'cleanup_node_id':cleanup['id'], 'invocation_node_id':invocation['id'] if invocation else None,
             'parent_function_id':self.entry['id'], 'field_usr':field['usr'], 'field_source':field['source']}
 
     def statement(self, cursor):
@@ -367,13 +541,45 @@ class LifetimeLowerer(Lowerer):
         full_expression = kind in {'DeclStmt', 'ReturnStmt'} or bool(c.isExpression(cursor.kind))
         if full_expression:self.full_expression_depth += 1
         try:
-            if kind == 'ReturnStmt' and self.result_type['kind'] == 'record':
+            if kind=='ReturnStmt' and self.result_type['kind']=='reference':
+                children=c.children(cursor)
+                if len(children)!=1:self.fail(cursor,'record reference return needs one actual operand')
+                receiver=self.record_value(children[0])
+                if (len(self.reference_parameters)!=1 or receiver['op']!='record-reference'
+                        or receiver['variable']!=self.reference_parameters[0]['id']
+                        or receiver['type']!=self.result_type['referent']):
+                    self.fail(cursor,'record reference return must alias its sole actual reference parameter')
+                result=self.node(cursor,'record-reference-return',receiver=receiver)
+            elif kind == 'ReturnStmt' and self.result_type['kind'] == 'record':
                 children = c.children(cursor)
                 if len(children) != 1:
                     self.fail(cursor, 'record return needs one source prvalue')
                 receiver = self.node(cursor, 'record-result', type_=self.result_type)
-                result = self.node(cursor, 'record-return', initializer=self.record_initializer(children[0], receiver),
-                                   cleanup=self.record_cleanup(cursor, receiver))
+                operand=children[0]
+                while c.kind(operand)in{'UnexposedExpr','ParenExpr'}and len(c.children(operand))==1:
+                    operand=c.children(operand)[0]
+                target=c.getCursorReferenced(operand)
+                named=None
+                if (c.kind(operand)=='CallExpr' and c.kind(target)=='CXXConstructor'
+                        and c.Cursor_getNumArguments(operand)==1):
+                    argument=c.Cursor_getArgument(operand,0)
+                    while c.kind(argument)in{'UnexposedExpr','ParenExpr','CXXStaticCastExpr'}and len(c.children(argument))==1:
+                        argument=c.children(argument)[0]
+                    declaration=c.getCursorReferenced(argument)
+                    if c.kind(argument)=='DeclRefExpr' and c.kind(declaration)=='VarDecl':named=declaration
+                if named is not None and self.result_type.get('trivial_destruction'):
+                    if (c.Cursor_getStorageClass(named)not in{0,1} or c.getCursorTLSKind(named)
+                            or c.isVolatileQualifiedType(c.getCursorType(named))):
+                        self.fail(named,'NRVO candidate must be a nonvolatile automatic local')
+                    variable=self.variable(named)
+                    if variable['id']not in self.local_ids or variable['type']!=self.result_type:
+                        self.fail(named,'NRVO candidate differs from the actual same-type local')
+                    result=self.node(cursor,'nrvo-return',candidate=variable['id'],
+                        copy=self.trivial_copy(operand,target,receiver),cleanup=self.record_cleanup(cursor,receiver))
+                    self.nrvo_returns.append((variable,result['id']))
+                else:
+                    result = self.node(cursor, 'record-return', initializer=self.record_initializer(children[0], receiver),
+                                       cleanup=self.record_cleanup(cursor, receiver))
             else:
                 result = super().statement(cursor)
         finally:
@@ -396,12 +602,61 @@ class LifetimeLowerer(Lowerer):
                                  "transition": "invoke-destructor-then-end-lifetime", "partial": "completed-records-only"}
         return result
 
+    def member_formals(self, cursor, children):
+        """Read genuine CAPI formals, including implicit ones omitted by visitChildren."""
+        c = self.clang
+
+        def key(value):
+            canonical = c.getCanonicalCursor(value)
+            return (canonical.kind, canonical.xdata, *canonical.data)
+
+        count = c.Cursor_getNumArguments(cursor)
+        if count < 0:
+            self.fail(cursor, 'member parameter declarations are unavailable')
+        parameters = [c.Cursor_getArgument(cursor, index) for index in range(count)]
+        owner = key(cursor)
+        if (any(c.kind(parameter) != 'ParmDecl' or key(c.getCursorSemanticParent(parameter)) != owner
+                for parameter in parameters) or len({key(parameter) for parameter in parameters}) != count):
+            self.fail(cursor, 'member parameters need distinct actual owned declarations')
+        actual = {key(parameter) for parameter in parameters}
+        if any(key(child) not in actual for child in children if c.kind(child) == 'ParmDecl'):
+            self.fail(cursor, 'member child and argument parameter declarations differ')
+        return parameters
+
     def lower(self, cursor):
         c = self.clang
         kind = c.kind(cursor)
-        if kind == "FunctionDecl":
-            return super().lower(cursor)
-        if kind not in {"CXXConstructor", "CXXDestructor", "CXXMethod"} or self.entry["template_context"] or self.entry["template_parameters"]:
+        selected=self.entry.get('selected_definition')
+        concrete_selected=(selected and selected['selected_usr']==c.string(c.getCursorUSR(cursor)))
+        if kind=='FunctionDecl':
+            result=self.type(c.getCursorResultType(cursor),cursor)
+            if result['kind']!='reference':
+                return self.finish_nrvo(*super().lower(cursor),cursor)
+            if (self.entry['template_context']or self.entry['template_parameters'])and not concrete_selected:
+                self.fail(cursor,'reference-result template needs an exact selected concrete definition')
+            if self.entry['qualifiers']['exception_specification']not in{0,1,4,9}:
+                self.fail(cursor,'reference helper exception specification requires a rule')
+            if c.isFunctionTypeVariadic(c.getCursorType(cursor)):
+                self.fail(cursor,'variadic reference helper requires an ABI rule')
+            self.result_type=result;self.local_ids=set();parameters=[]
+            children=c.children(cursor)
+            for child in children:
+                child_kind=c.kind(child)
+                if child_kind.endswith('Attr')or child_kind.startswith('attribute('):
+                    # These affect diagnostics/inlining, not abstract execution.
+                    if not(child_kind=='attribute(warn_unused_result)'or
+                            (child_kind=='UnexposedAttr'and c.token_spellings(child)==['__gnu__','::','__always_inline__'])):
+                        self.fail(child,'reference helper attribute requires an explicit rule')
+                if child_kind=='ParmDecl':
+                    variable=self.variable(child);self.local_ids.add(variable['id']);parameters.append(variable)
+            if (len(parameters)!=1 or parameters[0]['type'].get('kind')!='reference'
+                    or parameters[0]['type']['referent']!=result['referent']):
+                self.fail(cursor,'reference helper needs one same-record reference parameter')
+            self.reference_parameters=parameters
+            bodies=[child for child in children if c.kind(child)=='CompoundStmt']
+            if len(bodies)!=1:self.fail(cursor,'reference helper requires its actual unique source body')
+            return parameters,result,self.statement(bodies[0])
+        if kind not in {"CXXConstructor", "CXXDestructor", "CXXMethod", "CXXConversion"} or ((self.entry["template_context"] or self.entry["template_parameters"]) and not concrete_selected):
             self.fail(cursor, "member/template requires a specialization rule")
         static = self.entry['qualifiers']['static']
         specification = self.entry["qualifiers"]["exception_specification"]
@@ -418,15 +673,17 @@ class LifetimeLowerer(Lowerer):
                               "source": self.source.extent(c, cursor)}
         self.local_ids = set() if static else {self.self_variable["id"]}
         self.result_type = {"kind": "void"} if kind in {"CXXConstructor", "CXXDestructor"} else self.type(c.getCursorResultType(cursor), cursor)
+        if self.result_type['kind']=='reference':
+            self.fail(cursor,'member reference results need an explicit receiver alias rule')
         parameters = [] if static else [self.self_variable]
         children = c.children(cursor)
         for child in children:
             if c.kind(child).endswith("Attr"):
                 self.fail(child, "member attribute requires an explicit rule")
-            if c.kind(child) == "ParmDecl":
-                variable = self.variable(child)
-                self.local_ids.add(variable["id"])
-                parameters.append(variable)
+        for formal in self.member_formals(cursor, children):
+            variable = self.variable(formal)
+            self.local_ids.add(variable["id"])
+            parameters.append(variable)
         bodies = [child for child in children if c.kind(child) == "CompoundStmt"]
         defaulted = bool(c.CXXMethod_isDefaulted(cursor))
         special_rule = None
@@ -474,9 +731,9 @@ class LifetimeLowerer(Lowerer):
                                    value=self.convert(value, self.expression(value), field["type"])))
             # C++ initializes fields in declaration order, regardless of spelling order.
             prefix = []
-            defining_fields = {c.string(c.getCursorSpelling(child)): child
-                               for child in c.children(self.record_declaration(c.getCursorType(c.getCursorSemanticParent(cursor)), cursor))
-                               if c.kind(child) == "FieldDecl"}
+            from .traits import fields as instantiated_fields
+            defining_fields = {c.string(c.getCursorSpelling(child)): child for child in
+                instantiated_fields(c,c.getCursorType(c.getCursorSemanticParent(cursor)))}
             for field in record_type["fields"]:
                 if field["name"] in assignments:
                     prefix.append(assignments[field["name"]])
@@ -497,8 +754,9 @@ class LifetimeLowerer(Lowerer):
                     prefix.append(self.node(cursor, "initialize-field", field=field_node, value=None))
             body["statements"] = prefix + body["statements"]
         if kind in {'CXXConstructor', 'CXXDestructor'} and any(f['type']['kind'] == 'record' for f in record_type['fields']):
-            declarations = {c.string(c.getCursorUSR(ch)):ch for ch in c.children(
-                self.record_declaration(c.getCursorType(c.getCursorSemanticParent(cursor)), cursor)) if c.kind(ch) == 'FieldDecl'}
+            from .traits import fields as instantiated_fields
+            declarations = {c.string(c.getCursorUSR(ch)):ch for ch in
+                instantiated_fields(c,c.getCursorType(c.getCursorSemanticParent(cursor)))}
             cleanups, origins = [], []
             for field in reversed(record_type['fields']):
                 if field['type']['kind'] == 'record':
@@ -510,4 +768,4 @@ class LifetimeLowerer(Lowerer):
             body=self.node(cursor,'defaulted-body',body=body,declaration={'id':self.entry['id'],
                 'usr':c.string(c.getCursorUSR(cursor)),'kind':kind,'source':self.source.extent(c,cursor),
                 'defaulted':True,'deleted':False,'rule':special_rule})
-        return parameters, self.result_type, body
+        return self.finish_nrvo(parameters, self.result_type, body, cursor)

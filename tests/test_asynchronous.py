@@ -1,0 +1,291 @@
+"""Actual C++ async-body extraction and native supplemental evidence."""
+
+import base64
+import copy
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+import unittest
+
+from cpp_contracts.asynchronous import extract_async, execute, inspect_entry, validate
+from cpp_contracts.inventory import inventory
+from cpp_contracts.inventory.extract import digest
+from cpp_contracts.ir import IRError, validate as scalar_validate
+from cpp_contracts.ir.schema import walk_nodes
+
+
+FIXTURES = Path(__file__).parent / "fixtures/asynchronous"
+ENVIRONMENT = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", Path(__file__).parents[1] / "environment"))
+
+
+def run(*arguments, **options):
+    options.setdefault("timeout", 60)
+    return subprocess.run(arguments, text=True, capture_output=True, check=True, **options)
+
+
+def prepare(root):
+    shutil.copytree(FIXTURES, root, dirs_exist_ok=True)
+    (root / ".gitignore").write_text("_build/\n")
+    (root / "compile_commands.json").write_text(json.dumps([
+        {"directory": str(root), "file": "src/" + name, "arguments": ["clang++", "-c", "src/" + name]}
+        for name in ("protocol.cc", "coroutines.cc")]))
+    run("git", "init", "-q", str(root))
+    run("git", "-C", str(root), "add", ".")
+    run("git", "-C", str(root), "-c", "commit.gpgsign=false", "-c", "user.name=Async fixture",
+        "-c", "user.email=async@example.invalid", "commit", "-qm", "Record actual async fixture bodies")
+
+
+def extract(root, **options):
+    return extract_async(root, root / "compile_commands.json", ENVIRONMENT / "profiles.json",
+                         ENVIRONMENT / "toolchain.lock.json", include_prefixes=["src"], **options)
+
+
+class AsyncTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        retained = os.environ.get("CPP_CONTRACTS_TEST_ARTIFACTS")
+        if retained:
+            cls.root = Path(retained).resolve() / "source"
+            cls.root.mkdir(parents=True, exist_ok=False)
+        else:
+            cls.temporary = tempfile.TemporaryDirectory()
+            cls.addClassCleanup(cls.temporary.cleanup)
+            cls.root = Path(cls.temporary.name)
+        prepare(cls.root)
+        cls.analysis = extract(cls.root)
+        if retained:
+            (cls.root.parent / "analysis.json").write_text(json.dumps(cls.analysis, indent=2) + "\n")
+        cls.native = {}
+        build = cls.root / "_build"
+        build.mkdir()
+        definitions = json.loads((ENVIRONMENT / "profiles.json").read_text())
+        for profile in cls.analysis["ir"]["profiles"]:
+            dialect, mode = profile["id"].rsplit("-", 1)
+            output = build / profile["id"]
+            # Dead stripping removes the intentionally unavailable runtime
+            # dependency. No native call or trace for it is claimed.
+            run(os.environ.get("CLANGXX", "clang++"), "-std=" + dialect, "--target=" + definitions["target"],
+                "-march=" + definitions["cpu"], *definitions["modes"][mode], "-ffunction-sections", "-Wl,--gc-sections",
+                str(cls.root / "src/protocol.cc"), str(cls.root / "src/coroutines.cc"), str(cls.root / "driver.cc"),
+                "-o", str(output))
+            cls.native[profile["id"]] = output
+        cls.sanitized = build / "sanitized"
+        run(os.environ.get("CLANGXX", "clang++"), "-std=c++23", "-O1", "-g", "-fsanitize=address,undefined",
+            "-fno-sanitize-recover=all", "-fno-omit-frame-pointer", "-ffunction-sections", "-Wl,--gc-sections",
+            str(cls.root / "src/protocol.cc"), str(cls.root / "src/coroutines.cc"), str(cls.root / "driver.cc"),
+            "-o", str(cls.sanitized))
+
+    def functions(self, profile=None):
+        profile = profile or self.analysis["ir"]["profiles"][0]
+        return {function["qualified_name"]: function for function in profile["functions"]}
+
+    def trace(self, name, arguments=(), profile=None):
+        profile = profile or self.analysis["ir"]["profiles"][0]
+        return execute(self.analysis, profile["id"], self.functions(profile)["async_fixture::" + name]["id"], list(arguments))
+
+    def test_actual_canonical_source_closures_never_intrinsic_or_axiom(self):
+        original = inventory(self.root, self.root / "compile_commands.json", ENVIRONMENT / "profiles.json",
+                             ENVIRONMENT / "toolchain.lock.json", include_prefixes=["src"])
+        self.assertFalse(self.analysis["ir"]["source_dirty"])
+        self.assertEqual(len(self.analysis["ir"]["profiles"]), 6)
+        for profile, source in zip(self.analysis["ir"]["profiles"], original["profiles"]):
+            self.assertEqual(profile["status"], "extracted", profile)
+            self.assertEqual({item["id"] for item in profile["functions"]}, {item["id"] for item in source["functions"]})
+            functions = self.functions(profile)
+            for name in ("distinct_handles", "complete", "cancellation", "continuation_before", "transfer", "broken_transfer"):
+                function = functions["async_fixture::" + name]
+                self.assertEqual(function["closure_status"], "extracted", function)
+                self.assertEqual(function["proof_status"], "unproved")
+                self.assertTrue(function["dependencies"])
+                self.assertTrue(all(not dep["used_as_axiom"] for dep in function["dependencies"]))
+                for node in walk_nodes(function["body"]):
+                    self.assertEqual(node["source"]["begin"]["file"], "src/protocol.cc")
+            with self.assertRaises(IRError):
+                scalar_validate(self.analysis["ir"])
+
+    def test_native_differentials_completion_cancel_continuation_and_transfer(self):
+        samples = {
+            "distinct_handles": ([0], [19], [4294967295]),
+            "complete": ([0], [19], [4294967295]),
+            "continuation_before": ([0], [19], [4294967295]),
+            "continuation_after": ([0], [19], [4294967295]),
+            "observe_continuation_before": ([0], [19], [4294967295]),
+            "observe_continuation_after": ([0], [19], [4294967295]),
+            "exceptional_completion": ([0], [19], [4294967295]),
+            "transfer": ([0], [1], [4294967295]),
+            "transferred_resource": ([0], [1], [4294967295]),
+            "cancellation": ([],), "never_dispatched": ([],),
+        }
+        for profile in self.analysis["ir"]["profiles"]:
+            for name, arguments_list in samples.items():
+                for arguments in arguments_list:
+                    with self.subTest(profile=profile["id"], name=name, arguments=arguments):
+                        trace = self.trace(name, arguments, profile)
+                        self.assertEqual(trace["outcome"]["kind"], "normal", trace)
+                        actual = run(str(self.native[profile["id"]]), name, *map(str, arguments)).stdout
+                        self.assertEqual(actual, "normal:" + str(trace["outcome"]["value"]))
+                        self.assertEqual(trace["proof_status"], "unproved")
+                        self.assertFalse(trace["progress"]["checked"])
+                        self.assertEqual(trace["live_resources"], [])
+
+    def test_wrong_shard_transfer_and_duplicate_completion_are_source_rejected(self):
+        errors = {"wrong_shard": 41, "missing_transfer": 47, "broken_transfer": 49, "wrong_resource_shard": 51,
+                  "duplicate_completion": 42, "cancel_then_complete": 42,
+                  "abandoned_promise": 63, "cancelled_future": 64, "consumed_future": 65}
+        for profile in self.analysis["ir"]["profiles"]:
+            for name, value in errors.items():
+                with self.subTest(profile=profile["id"], name=name):
+                    trace = self.trace(name, profile=profile)
+                    self.assertEqual(trace["outcome"]["kind"], "exception", trace)
+                    self.assertEqual(trace["outcome"]["value"], value)
+                    self.assertEqual(trace["proof_status"], "unproved")
+                    self.assertEqual(run(str(self.native[profile["id"]]), name).stdout, "exception:" + str(value))
+                    expected_destructors = 2 if name in {"abandoned_promise", "cancelled_future", "consumed_future"} else 1
+                    self.assertEqual(sum(event["event"] == "destructor-end" for event in trace["trace"]), expected_destructors)
+
+    def test_unknown_runtime_and_coroutine_callees_do_not_gain_proved_status(self):
+        for profile in self.analysis["ir"]["profiles"]:
+            functions = self.functions(profile)
+            runtime = functions["async_fixture::runtime_dependency"]
+            self.assertEqual(runtime["closure_status"], "incomplete", runtime)
+            inspected = inspect_entry(self.analysis, profile["id"], runtime["id"])
+            self.assertEqual(inspected["safety"]["status"], "incomplete")
+            self.assertEqual(self.trace("runtime_dependency", profile=profile)["outcome"]["kind"], "incomplete")
+            for name in ("suspend_with_owner", "resume_and_cleanup", "cancel_suspended", "destroy_before_start"):
+                function = functions["coroutine_fixture::" + name]
+                self.assertEqual(function["closure_status"], "unsupported", function)
+                self.assertEqual(inspect_entry(self.analysis, profile["id"], function["id"])["safety"]["status"], "unsupported")
+
+    def test_real_coroutine_ast_buffers_and_native_frame_cleanup(self):
+        evidence = self.analysis["coroutine_evidence"]
+        self.assertTrue(evidence)
+        for item in evidence:
+            self.assertEqual(item["status"], "unsupported")
+            context = item["compilation_context"]
+            self.assertEqual(context["status"], "captured")
+            profile = next(profile for profile in self.analysis["ir"]["profiles"] if profile["id"] == context["profile_id"])
+            function = next(function for function in profile["functions"] if function["id"] == item["function"])
+            self.assertIn(context["context"], function["observing_contexts"])
+            self.assertEqual(context["translation_unit"], "src/coroutines.cc")
+            self.assertEqual(context["toolchain"], self.analysis["ir"]["toolchain"])
+            self.assertEqual(context["profile_input_fingerprint"], profile["input_fingerprint"])
+            self.assertEqual(context["source_revision"], self.analysis["ir"]["source_revision"])
+            self.assertEqual(context["source_dirty"], self.analysis["ir"]["source_dirty"])
+            self.assertIn("-working-directory=" + str(self.root), context["arguments"])
+            buffer = base64.b64decode(item["source_buffer"]["bytes_base64"])
+            self.assertEqual(buffer, (self.root / "src/coroutines.cc").read_bytes())
+            self.assertEqual(hashlib.sha256(buffer).hexdigest(), item["source_buffer"]["sha256"])
+            self.assertEqual(item["ast"]["kind"], "UnexposedStmt")
+            pending = [item["ast"]]
+            names = set()
+            while pending:
+                node = pending.pop()
+                if node["kind"] == "CallExpr":
+                    names.add(node["spelling"])
+                    self.assertIn("callee", node)
+                pending.extend(node["children"])
+            self.assertTrue({"await_ready", "await_suspend", "await_resume", "initial_suspend", "final_suspend",
+                             "__builtin_coro_size", "__builtin_coro_frame", "operator new", "operator delete"} <= names, names)
+        for profile in self.analysis["ir"]["profiles"]:
+            for name, value in (("resume_and_cleanup", 1), ("cancel_suspended", 1), ("destroy_before_start", 0),
+                                ("resume_temporary", 111), ("cancel_temporary", 101),
+                                ("ready_temporary", 111), ("decline_suspension", 111)):
+                self.assertEqual(run(str(self.native[profile["id"]]), name).stdout, "normal:" + str(value))
+
+    def test_valid_native_frame_cleanup_and_source_allocation_failure(self):
+        for name in ("resume_and_cleanup", "cancel_suspended", "destroy_before_start", "resume_temporary",
+                     "cancel_temporary", "ready_temporary", "decline_suspension"):
+            self.assertEqual(run(str(self.sanitized), name).returncode, 0)
+        profile = self.analysis["ir"]["profiles"][0]
+        function = self.functions(profile)["async_fixture::complete"]
+        trace = execute(self.analysis, profile["id"], function["id"], [19], allocation_failure_at=1)
+        self.assertEqual(trace["outcome"]["kind"], "exception")
+        self.assertEqual(trace["outcome"]["exception_type"], {"kind": "external-exception", "cpp": "std::bad_alloc"})
+        self.assertEqual(trace["live_resources"], [])
+        self.assertEqual(trace["proof_status"], "unproved")
+
+    def test_actual_awaiter_roles_temporary_destructors_and_canonical_callee_bodies(self):
+        nontrivial = 0
+        for evidence in self.analysis["coroutine_evidence"]:
+            plan = evidence["frame_plan"]
+            self.assertEqual(plan["status"], "unproved-operation-map")
+            self.assertEqual([item["phase"] for item in plan["awaits"]], ["body", "initial", "final"])
+            self.assertFalse(plan["progress"]["inferred_from_safety"])
+            self.assertTrue(plan["blockers"])
+            definitions = {item["id"]: item for item in evidence["callees"]}
+            body = next(item for item in plan["awaits"] if item["phase"] == "body")
+            for role in ("await_ready", "await_suspend", "await_resume"):
+                call = body["calls"][role]
+                self.assertEqual(definitions[call["callee"]]["status"], "definition-captured")
+                self.assertIn("ast", definitions[call["callee"]])
+            self.assertEqual(len(plan["lexical_records"]), 1)
+            destructor = plan["lexical_records"][0]["record"]["destructor"]
+            self.assertEqual(definitions[destructor]["status"], "definition-captured")
+            if body["suspend_transition"] == "suspend-if-true":
+                nontrivial += 1
+                storage = body["storage"]
+                self.assertTrue(storage["retained_while_suspended"])
+                self.assertEqual(storage["record"]["destructor_status"], "explicit")
+                self.assertEqual(definitions[storage["record"]["destructor"]]["status"], "definition-captured")
+            self.assertTrue(any(item["status"] == "definition-unavailable" for item in definitions.values()))
+        self.assertEqual(nontrivial, 6)
+
+    def test_safety_does_not_infer_progress_from_an_undispatched_message(self):
+        profile = self.analysis["ir"]["profiles"][0]
+        function = self.functions(profile)["async_fixture::never_dispatched"]
+        assumptions = ["the destination scheduler eventually dispatches each queued message"]
+        report = inspect_entry(self.analysis, profile["id"], function["id"], progress_assumptions=assumptions)
+        self.assertEqual(report["safety"]["status"], "unproved")
+        self.assertEqual(report["safety"]["external_assumptions"], ["standard-scalar-allocation-v1"])
+        self.assertEqual(report["progress"]["scheduling_assumptions"], assumptions)
+        self.assertEqual(report["progress"]["status"], "unproved")
+        self.assertFalse(report["progress"]["checked"])
+        self.assertEqual(self.trace("never_dispatched")["outcome"]["value"], 0)
+
+    def test_source_mutation_and_renaming_preserve_body_dependence(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            prepare(root)
+            before = extract(root, selected_profiles=["c++23-debug"])
+            source = root / "src/protocol.cc"
+            text = source.read_text().replace("State", "ProtocolStorage").replace("promise_set_value", "fulfill_source")
+            source.write_text(text)
+            after = extract(root, selected_profiles=["c++23-debug"])
+            self.assertNotEqual(before["fingerprint"], after["fingerprint"])
+            profile = next(item for item in after["ir"]["profiles"] if item["id"] == "c++23-debug")
+            function = next(item for item in profile["functions"] if item["qualified_name"] == "async_fixture::complete")
+            self.assertEqual(function["closure_status"], "extracted")
+            self.assertEqual(execute(after, "c++23-debug", function["id"], [19])["outcome"], {"kind": "normal", "value": 19})
+            self.assertTrue(any("fulfill_source" in item["qualified_name"] for item in profile["functions"]))
+
+    def test_modified_source_artifact_is_not_accepted_as_current_evidence(self):
+        changed = copy.deepcopy(self.analysis)
+        changed["coroutine_evidence"][0]["source_buffer"]["bytes_base64"] = base64.b64encode(b"unrelated counterpart").decode()
+        with self.assertRaises(IRError):
+            validate(changed)
+        def substituted(key, value):
+            changed = copy.deepcopy(self.analysis)
+            evidence = changed["coroutine_evidence"][0]
+            evidence["compilation_context"][key] = value
+            evidence["fingerprint"] = digest({key: value for key, value in evidence.items() if key != "fingerprint"})
+            changed["fingerprint"] = digest({key: value for key, value in changed.items() if key != "fingerprint"})
+            return changed
+        context = self.analysis["coroutine_evidence"][0]["compilation_context"]
+        toolchain = copy.deepcopy(context["toolchain"])
+        toolchain["driver_executable"]["sha256"] = "0" * 64
+        replacements = {"context": "another-translation-unit#another-command",
+                        "profile_input_fingerprint": "0" * 64, "source_revision": "0" * 40,
+                        "source_dirty": not context["source_dirty"], "toolchain": toolchain,
+                        "arguments": [*context["arguments"], "-DUNOBSERVED_CONTEXT=1"]}
+        for key, value in replacements.items():
+            with self.subTest(field=key):
+                with self.assertRaisesRegex(IRError, "current source/profile/toolchain binding"):
+                    validate(substituted(key, value))
+
+
+if __name__ == "__main__":
+    unittest.main()

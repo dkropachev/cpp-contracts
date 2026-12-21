@@ -1,0 +1,295 @@
+"""Actual typed-data reuse and drift refusal; run only in the pinned image."""
+
+import copy
+import contextvars
+import gzip
+import json
+import os
+from pathlib import Path
+import shutil
+import threading
+import unittest
+from unittest.mock import patch
+
+from cpp_contracts import annotation_session as adapter
+from cpp_contracts.contracts import scaffold, lint
+from cpp_contracts.contracts import source as source_module
+from cpp_contracts.coverage import bootstrap, check
+import test_durable_inventory as fixtures
+from isolated_case import is_child, run_case
+
+
+class AnnotationSessionTests(unittest.TestCase):
+    # Reuse the actual two-TU fixture builder, not its tests or fake reports.
+    git = fixtures.DurableInventoryTests.git
+    extract = fixtures.DurableInventoryTests.extract
+    read_report = fixtures.DurableInventoryTests.read_report
+
+    def setUp(self):
+        if (self._testMethodName == 'test_other_thread_uses_original_source_types_and_not_session_cache'
+                and not is_child(self.id())):
+            return
+        fixtures.DurableInventoryTests.setUp(self)
+        destination = os.environ.get('CPP_CONTRACTS_ANNOTATION_SESSION_ARTIFACTS')
+        if destination:
+            def retain():
+                output = Path(destination) / self._testMethodName
+                output.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copytree(self.base, output, symlinks=True)
+            # LIFO: preserve actual inputs/receipts before temporary cleanup.
+            self.addCleanup(retain)
+
+    def session(self):
+        return adapter.AnnotationSession(self.output, self.base / 'session')
+
+    def test_full_outputs_equal_with_one_type_recovery_and_fresh_guards(self):
+        self.extract(durable=True)
+        report = self.read_report()
+        scaffold(report)
+        expected_baseline, expected_created = bootstrap(report, self.sync)
+        expected_lint = lint(report)
+        expected_check = check(report, expected_baseline)
+        original = (adapter.sidecars.source_types, source_module.Clang, adapter.native_roles._capture_query)
+        with patch.object(source_module, 'canonical_identity', wraps=source_module.canonical_identity) as canonical:
+            with self.session() as session:
+                actual_baseline, created = session.bootstrap(self.sync)
+                first_count = canonical.call_count
+                self.assertGreater(first_count, 0)
+                self.assertEqual(actual_baseline, expected_baseline)
+                self.assertEqual(created, expected_created)
+                self.assertEqual(session.lint(), expected_lint)
+                self.assertEqual(session.check(actual_baseline), expected_check)
+                self.assertEqual(canonical.call_count, first_count)
+                self.assertEqual(len(session._contexts), 2)
+        self.assertEqual((adapter.sidecars.source_types, source_module.Clang, adapter.native_roles._capture_query), original)
+        receipt = adapter.validate_session_receipt(self.base / 'session')
+        self.assertEqual([r['operation'] for r in receipt['operations']], ['bootstrap', 'lint', 'check'])
+        self.assertGreater(len(receipt['captures']), 2)
+        self.assertTrue(receipt['metadata_fingerprint'])
+
+    def test_annotation_edits_are_fresh_and_never_contaminate_cached_types(self):
+        self.extract(durable=True)
+        with self.session() as session:
+            baseline, _ = session.bootstrap(self.sync)
+            sealed = copy.deepcopy(session._metadata)
+            path = self.root / 'api.cc.contracts.hpp'
+            original = path.read_text()
+            header = self.root / 'api.hh.contracts.hpp'
+            header_original = header.read_text()
+            identifier = next(e['id'] for e in session._report['profiles'][0]['functions']
+                              if e['qualified_name'] == 'Counter::get')
+            lines = header_original.splitlines()
+            for index, line in enumerate(lines):
+                if line.startswith('//@ bind ') and json.loads(line.removeprefix('//@ bind '))['id'] == identifier:
+                    lines.insert(index + 2, '//@ pure')
+                    break
+            header.write_text('\n'.join(lines) + '\n')
+            path.write_text(original.replace('//@ status pending', '//@ status pending\n//@ model stable(value) -> bool = true'))
+            changed = session.check(baseline)
+            self.assertEqual(changed['status'], 'failed')
+            self.assertIn('completion-required', {d['code'] for d in changed['diagnostics']})
+            self.assertEqual(session._metadata, sealed)
+            path.write_text(original)
+            header.write_text(header_original)
+            unchanged = session.check(baseline)
+            self.assertEqual(unchanged['status'], 'passed', unchanged)
+            self.assertEqual(unchanged['proof_status'], 'unproved')
+            self.assertEqual(session._metadata, sealed)
+
+    def test_missing_entry_still_fails(self):
+        self.extract(durable=True)
+        with self.session() as session:
+            baseline, _ = session.bootstrap(self.sync)
+            (self.root / 'api.cc.contracts.hpp').unlink()
+            result = session.check(baseline)
+            self.assertEqual(result['status'], 'failed')
+            self.assertIn('missing', {d['code'] for d in result['diagnostics']})
+
+    def test_new_include_availability_refuses_unchanged_original_source_bytes(self):
+        with (self.root / 'api.cc').open('a') as f:
+            f.write('\n#if __has_include("available.hh")\ninline int newly_visible() { return 4; }\n#endif\n')
+        self.extract(durable=True)
+        with self.assertRaisesRegex(adapter.AnnotationSessionError, 'context differs'):
+            with self.session() as session:
+                session.scaffold()
+                (self.root / 'available.hh').write_text('// positive availability, not included\n')
+                session.lint()
+
+    def test_source_mutate_restore_is_refused_and_dispatchers_restored(self):
+        self.extract(durable=True)
+        original = adapter.sidecars.source_types
+        with self.assertRaisesRegex(adapter.AnnotationSessionError, 'mutate/restore'):
+            with self.session() as session:
+                session.scaffold()
+                path = self.root / 'api.hh'
+                content = path.read_bytes()
+                path.write_bytes(content + b'\n')
+                path.write_bytes(content)
+                session.lint()
+        self.assertIs(adapter.sidecars.source_types, original)
+
+    def test_report_and_adapter_identity_drift_are_refused(self):
+        self.extract(durable=True)
+        with self.assertRaisesRegex(adapter.AnnotationSessionError, 'context or implementation'):
+            with self.session() as session:
+                session.scaffold()
+                session._report['profiles'][0]['functions'][0]['qualified_name'] = 'different'
+                session.lint()
+
+    def test_cached_metadata_seal_mutation_is_refused(self):
+        self.extract(durable=True)
+        with self.assertRaisesRegex(adapter.AnnotationSessionError, 'metadata changed'):
+            with self.session() as session:
+                session.scaffold()
+                session._metadata['unexpected'] = True
+                session.lint()
+
+    def test_actual_command_flag_file_drift_is_refused(self):
+        self.extract(durable=True)
+        with self.assertRaisesRegex(adapter.AnnotationSessionError, 'input changed'):
+            with self.session() as session:
+                session.scaffold()
+                commands = json.loads(self.commands_path.read_text())
+                commands[0]['arguments'].append('-DNEW_PROFILE_INPUT=1')
+                self.commands_path.write_text(json.dumps(commands))
+                session.lint()
+
+    def test_same_byte_driver_only_alias_retarget_is_refused(self):
+        first, second = self.root / 'first.hh', self.root / 'other.hh'
+        first.write_text('// availability only\n')
+        second.write_bytes(first.read_bytes())
+        probe = self.root / 'available.hh'
+        probe.symlink_to(first)
+        with (self.root / 'api.cc').open('a') as f:
+            f.write('\n#if __has_include("available.hh")\ninline int alias_presence(){return 1;}\n#endif\n')
+        self.extract(durable=True)
+        with self.assertRaisesRegex(adapter.AnnotationSessionError, 'context differs'):
+            with self.session() as session:
+                session.scaffold()
+                probe.unlink()
+                probe.symlink_to(second)
+                session.lint()
+
+    def test_tool_drift_is_refused_before_guard_execution(self):
+        self.extract(durable=True)
+        with self.assertRaisesRegex(adapter.AnnotationSessionError, 'tools changed'):
+            with self.session() as session:
+                session.scaffold()
+                with patch.object(adapter, 'driver_identity', return_value={'path': '/wrong', 'sha256': 'wrong'}):
+                    session.lint()
+
+    def test_other_thread_uses_original_source_types_and_not_session_cache(self):
+        if not is_child(self.id()):
+            run_case(self.id(), timeout=180)
+            return
+        self.extract(durable=True)
+        report = self.read_report()
+        with self.session() as session:
+            session.scaffold()
+            results, errors = [], []
+            def ordinary():
+                try:
+                    results.append(adapter.sidecars.source_types(report))
+                except BaseException as error:
+                    errors.append(error)
+            count = len(session._captures)
+            token = adapter._ACTIVE.set(session)
+            try:
+                inherited = contextvars.copy_context()
+                worker = threading.Thread(target=lambda: inherited.run(ordinary))
+                worker.start()
+                worker.join(180)
+            finally:
+                adapter._ACTIVE.reset(token)
+            self.assertFalse(worker.is_alive())
+            self.assertFalse(errors, errors)
+            self.assertEqual(results, [session._metadata])
+            self.assertEqual(len(session._captures), count)
+
+    def test_driver_only_embed_probe_bytes_remain_bound(self):
+        (self.root / 'payload.bin').write_bytes(b'\x01')
+        with (self.root / 'api.cc').open('a') as f:
+            f.write('\n#if __has_embed("payload.bin") == __STDC_EMBED_EMPTY__\n'
+                    'inline int bytes_state() { return 2; }\n#else\n'
+                    'inline int bytes_state() { return 1; }\n#endif\n')
+        self.extract(durable=True)
+        with self.assertRaisesRegex(adapter.AnnotationSessionError, 'input changed'):
+            with self.session() as session:
+                session.scaffold()
+                (self.root / 'payload.bin').write_bytes(b'')
+                session.lint()
+
+    def test_no_function_owner_tus_keep_mandatory_native_roles_and_fresh_guards(self):
+        (self.root / 'api.cc').write_text('struct Plain { int value; }; extern Plain first;\n')
+        (self.root / 'second.cc').write_text('struct Other { long value; }; extern Other second;\n')
+        (self.root / 'binding.cc').write_text('int binding(int x) { return x; }\n')
+        self.commands.append({'directory': str(self.root), 'file': 'binding.cc',
+                              'arguments': ['clang++', '-I.', '-c', 'binding.cc']})
+        self.commands_path.write_text(json.dumps(self.commands))
+        self.extract(durable=True)
+        profile = self.read_report()['profiles'][0]
+        self.assertEqual(profile['status'], 'inventoried')
+        self.assertEqual(len(profile['functions']), 1)
+        self.assertEqual(profile['functions'][0]['owner']['file'], 'binding.cc')
+        self.assertEqual(len(profile['translation_units']), 3)
+        self.assertTrue(all(c['native_roles']['kind'] == 'native-associated-roles'
+                            for c in profile['translation_units']))
+        with self.session() as session:
+            session.scaffold()
+            def transports():
+                return [json.loads(gzip.decompress((session.output / r['files']['receipt.json.gz']).read_bytes()))
+                        ['transport']['id'] for r in session._captures]
+            self.assertEqual(len(session._contexts), 3)
+            self.assertEqual(transports(), ['associated-roles-v1'] * 3 + [adapter.GUARD_TRANSPORT] * 3)
+            self.assertEqual(session.lint()['status'], 'passed')
+            self.assertEqual(transports(), ['associated-roles-v1'] * 3 + [adapter.GUARD_TRANSPORT] * 9)
+        # This is an in-memory malformed-command refusal, not a purported
+        # producer artifact with deleted/resealed native evidence.
+        with self.assertRaisesRegex(adapter.AnnotationSessionError, 'requires native-associated-roles'):
+            with adapter.AnnotationSession(self.output, self.base / 'malformed-session') as session:
+                session._commands = copy.deepcopy(session._commands)
+                session._commands[0]['native_roles'] = {'kind': 'not-associated-role-evidence'}
+                try:
+                    session.scaffold()
+                finally:
+                    self.assertIsNone(session._metadata)
+                    self.assertEqual(session._captures, [])
+
+    def test_build_working_directory_keeps_root_relative_receipt_paths(self):
+        build = self.root / 'build'
+        build.mkdir()
+        commands = [{'directory': str(build), 'file': '../' + name,
+                     'arguments': ['clang++', '-I..', '-c', '../' + name]}
+                    for name in ('api.cc', 'second.cc')]
+        self.commands_path.write_text(json.dumps(commands))
+        self.extract(durable=True)
+        with self.session() as session:
+            session.scaffold()
+            self.assertEqual(session.lint()['status'], 'passed')
+
+    def test_warning_and_macro_note_context_is_preserved_by_reuse_guard(self):
+        with (self.root / 'api.hh').open('a') as f:
+            f.write('\n#define LEGACY_API [[deprecated("legacy")]]\n'
+                    'LEGACY_API inline int legacy() { return 1; }\n')
+        with (self.root / 'api.cc').open('a') as f:
+            f.write('\nint deprecated_call() { return legacy(); }\n')
+        self.extract(durable=True)
+        with self.session() as session:
+            session.scaffold()
+            self.assertEqual(session.lint()['status'], 'passed')
+            self.assertTrue(any(json.loads(gzip.decompress((session.output / c['files']['receipt.json.gz']).read_bytes()))
+                                ['compilation_diagnostics'] for c in session._captures))
+
+    def test_raw_receipt_corruption_is_refused(self):
+        self.extract(durable=True)
+        with self.session() as session:
+            session.scaffold()
+        adapter.validate_session_receipt(self.base / 'session')
+        path = self.base / 'session' / '000001.raw.gz'
+        path.write_bytes(gzip.compress(b'0 matches.\nchanged'))
+        with self.assertRaises(ValueError):
+            adapter.validate_session_receipt(self.base / 'session')
+
+
+if __name__ == '__main__':
+    unittest.main()

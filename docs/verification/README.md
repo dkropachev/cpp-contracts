@@ -128,8 +128,18 @@ This API does not enable a shared disk cache or accept arbitrary Bazel options.
 
 The verification test suite reads `CPP_CONTRACTS_TEST_BUILD_JOBS` and
 `CPP_CONTRACTS_TEST_BUILD_MEMORY_MB` through that same validated configuration.
-Every test-created `ProofTools`, including the two during-proof freshness races,
+Every test-created `ProofTools`, including the two Bazel-build freshness races,
 uses these settings. Their defaults are 2 and 12000 respectively.
+
+The freshness tests identify the owned Bazel build by its process handle and
+start time. After observing analysis output, they stop that exact invocation
+through a PID descriptor, mutate the input while its stopped state is retained,
+then resume it. The receipt establishes mutation during the live Bazel build
+invocation; it does not establish Rattle or kernel child-process liveness at that
+instant. A completed build invocation with retained analysis output is rejected.
+Earlier receipts using analysis text alone retain their original evidence:
+mutation and final stale-input rejection were observed, but overlap with a live
+checker was not established by that stimulus protocol.
 
 `verify`, `assess_source_contracts` and `source_inputs` also accept an explicit
 `selected_definitions` tuple of canonical function IDs for compiler-selected
@@ -205,6 +215,23 @@ Exit 0 means every in-scope function in an examined profile is proved; exit 1
 means an inspectable incomplete report; exit 2 means a tool/input error.
 Unexamined profiles remain explicit. Passing an empty selection cannot establish
 an overall proved report. Failures do not narrow the scope to passing functions.
+
+The Python `verify` and `assess_source_contracts` APIs accept optional
+`checked_targets=[(profile_id, canonical_target_id), ...]`. This selects proof
+dispatch without changing source extraction, inventory or contract scope. The
+nonempty list or tuple is copied into immutable pairs. The complete selection
+must name distinct inventoried targets in examined profiles with ready contracts
+and extracted dependency closures before any generator or proof tool runs.
+Malformed, duplicate, unknown, unexamined and unready selections are errors.
+
+Every function remains in the report, with the full input IR, contracts,
+dependency closures, evidence and final freshness checks retained. Unselected
+rows have `outcome: unproved`, no checks and reason `not selected for proof
+checking`. Reports and each provenance binding record the exact `checked_targets`
+pairs. A partial selection always produces an incomplete full-verification
+report, even when all dispatched obligations succeed; source-only assessment
+remains unproved. `None`, the default, preserves ordinary full-scope dispatch.
+This option does not select supporting definitions or change annotations.
 
 ## Regression evidence
 
