@@ -48,6 +48,51 @@ def proof_tools(*arguments, **keywords):
     return ProofTools(*arguments, build_resources=TEST_BUILD_RESOURCES, **keywords)
 
 
+def checker_identity(pid):
+    text = Path(f"/proc/{pid}/stat").read_text()
+    fields = text[text.rfind(")") + 2:].split()
+    return {"pid": pid, "start_ticks": fields[19], "state": fields[0]}
+
+
+def mutate_live_checker(process, identity, mutation, *, timeout=5):
+    """Hold this owned invocation across mutation; stale log text is insufficient."""
+    if process.poll() is not None:
+        raise AssertionError("checker already exited before mutation")
+    descriptor = os.pidfd_open(process.pid)
+    try:
+        current = checker_identity(process.pid)
+        if (identity["pid"] != process.pid or current["start_ticks"] != identity["start_ticks"]
+                or os.getpgid(process.pid) != process.pid):
+            raise AssertionError("checker process identity or owned session changed")
+        signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
+        try:
+            deadline = time.monotonic() + timeout
+            while True:
+                before = checker_identity(process.pid)
+                if before["start_ticks"] != identity["start_ticks"] or before["state"] == "Z":
+                    raise AssertionError("checker exited or changed before mutation")
+                if before["state"] == "T":
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("checker did not acknowledge stop within the local bound")
+                time.sleep(0.01)
+            began = time.time_ns()
+            mutation()
+            ended = time.time_ns()
+            after = checker_identity(process.pid)
+            if after["start_ticks"] != identity["start_ticks"] or after["state"] != "T":
+                raise AssertionError("checker was not held across mutation")
+            return {"before": before, "after": after, "mutation_begin_ns": began,
+                    "mutation_end_ns": ended, "command": list(map(str, process.args))}
+        finally:
+            try:
+                signal.pidfd_send_signal(descriptor, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+    finally:
+        os.close(descriptor)
+
+
 CONDITIONS = {
     "identity": ("true", "result == old(x)"),
     "larger": ("true", "result >= x && result >= y"),
@@ -206,7 +251,14 @@ class VerificationTests(unittest.TestCase):
         checker = directory / "checker.py"
         checker.write_text("import json, os, pathlib, subprocess, sys, time\n"
             "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-            "pathlib.Path(sys.argv[1]).write_text(json.dumps([os.getpid(), child.pid]))\n"
+            "marker = pathlib.Path(sys.argv[1])\n"
+            "pending = marker.with_suffix('.pending')\n"
+            "record = json.dumps([os.getpid(), child.pid])\n"
+            "with pending.open('w') as output:\n"
+            "    output.write(record[:1]); output.flush()\n"
+            "    time.sleep(0.05)\n"
+            "    output.write(record[1:])\n"
+            "pending.replace(marker)\n"
             "time.sleep(60)\n")
         driver = directory / "driver.py"
         driver.write_text("import pathlib, sys\nfrom cpp_contracts.verification.check import invoke\n"
@@ -238,16 +290,25 @@ class VerificationTests(unittest.TestCase):
                 time.sleep(0.01)
             self.assertFalse(any(running(pid) for pid in processes), processes)
         finally:
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait(timeout=5)
-            if not processes and marker.exists():
-                processes = json.loads(marker.read_text())
-            if processes:
-                try:
-                    os.killpg(processes[0], signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            try:
+                if process.poll() is None:
+                    process.send_signal(signal.SIGINT)
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait(timeout=5)
+            finally:
+                if not processes and marker.exists():
+                    try:
+                        processes = json.loads(marker.read_text())
+                    except (OSError, ValueError):
+                        pass
+                if processes:
+                    try:
+                        os.killpg(processes[0], signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
 
     @unittest.skipUnless(RATTLE.is_dir(), "requires pinned proof repository identity")
     def test_actual_declaration_groups_are_unsupported_at_top_and_nested_scopes(self):
@@ -520,7 +581,25 @@ class VerificationTests(unittest.TestCase):
 
     def _check_actual_freshness_race(self, inputs, output, tools, mutation):
         stop, triggered = threading.Event(), threading.Event()
-        failures = []
+        failures, registered, handshakes = [], [], []
+        original_popen = subprocess.Popen
+        def capture_checker(arguments, *positional, **keywords):
+            process = original_popen(arguments, *positional, **keywords)
+            try:
+                log = getattr(keywords.get("stdout"), "name", None)
+                if log and Path(log).name == "rattle.log" and Path(log).parent.parent == output:
+                    command = list(map(str, arguments))
+                    if command[0] != str(tools.bazel) or "build" not in command or command[-1] != "//:checked":
+                        raise AssertionError("unexpected checker command for the freshness handshake")
+                    registered.append((process, checker_identity(process.pid)))
+            except BaseException:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=5)
+                raise
+            return process
         def watch_actual_checker():
             deadline = time.monotonic() + tools.timeout
             while not stop.wait(0.05):
@@ -528,22 +607,25 @@ class VerificationTests(unittest.TestCase):
                     started = any("Analyzing:" in path.read_text(errors="replace")
                                   for path in output.glob("*/rattle.log"))
                     if started:
-                        mutation()
+                        if len(registered) != 1:
+                            raise AssertionError("expected exactly one owned checker invocation")
+                        handshakes.append(mutate_live_checker(*registered[0], mutation))
                         triggered.set()
                         return
                     if time.monotonic() >= deadline:
-                        raise TimeoutError("actual Rattle invocation did not reach analysis")
+                        raise TimeoutError("Bazel build invocation did not emit analysis output")
                 except Exception as error:
                     failures.append(repr(error))
                     return
         watcher = threading.Thread(target=watch_actual_checker, daemon=True)
-        watcher.start()
-        try:
-            with self.assertRaises(VerificationError):
-                verify(*inputs, output, tools, **self.options)
-        finally:
-            stop.set()
-            watcher.join(timeout=10)
+        with patch("cpp_contracts.verification.check.subprocess.Popen", side_effect=capture_checker):
+            watcher.start()
+            try:
+                with self.assertRaises(VerificationError):
+                    verify(*inputs, output, tools, **self.options)
+            finally:
+                stop.set()
+                watcher.join(timeout=10)
         self.assertFalse(watcher.is_alive())
         self.assertTrue(triggered.is_set(), failures)
         self.assertFalse(failures)
@@ -554,12 +636,14 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0]["outcome"], "proved", results)
         self.assertEqual(results[0]["checks"]["ir_to_rattle_mir"]["status"], "checked")
-        (output / "freshness-test.json").write_text(json.dumps({"mutation_during_actual_rattle_analysis": True,
+        self.assertEqual(len(handshakes), 1)
+        (output / "freshness-test.json").write_text(json.dumps({"mutation_during_live_bazel_build_invocation": True,
+            "bazel_build_handshake": handshakes[0],
             "final_verification_rejected": True, "global_report_exists": False,
             "captured_input_result": results[0]["binding"]["fingerprint"]}, indent=2))
 
     @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file() and (RATTLE / "build/rattle").is_file() and BAZEL.is_file(), "requires fully bootstrapped pinned Rattle")
-    def test_actual_during_proof_source_change_invalidates_fresh_report(self):
+    def test_actual_during_bazel_build_source_change_invalidates_fresh_report(self):
         inputs, source, output = self._fresh_race_inputs()
         def mutation():
             source.write_text(source.read_text().replace("return x;", "return 0u;"))
@@ -568,7 +652,7 @@ class VerificationTests(unittest.TestCase):
         self.assertIn("return 0u;", source.read_text())
 
     @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file() and (RATTLE / "build/rattle").is_file() and BAZEL.is_file(), "requires fully bootstrapped pinned Rattle")
-    def test_actual_during_proof_tool_change_invalidates_fresh_report(self):
+    def test_actual_during_bazel_build_tool_change_invalidates_fresh_report(self):
         from cpp_contracts.verification.check import file_hash
         inputs, source, output = self._fresh_race_inputs()
         copied_tool = output.parent / "antt-private-copy"
@@ -670,6 +754,93 @@ class VerificationTests(unittest.TestCase):
                 (project / "result.json").write_text(json.dumps(checked, indent=2))
                 self.assertEqual(checked["outcome"], "proved" if mutation is None else "unproved", checked)
                 self.assertEqual(checked["checks"]["ir_to_rattle_mir"]["status"], "checked" if mutation is None else "unproved")
+
+
+class CheckerHandshakeTests(unittest.TestCase):
+    def setUp(self):
+        artifacts = os.environ.get("CPP_CONTRACTS_TEST_ARTIFACTS")
+        if artifacts:
+            Path(artifacts).mkdir(parents=True, exist_ok=True)
+        self.temporary = tempfile.TemporaryDirectory(prefix="checker-handshake-", dir=artifacts,
+                                                     delete=not bool(artifacts))
+        if not artifacts:
+            self.addCleanup(self.temporary.cleanup)
+        self.directory = Path(self.temporary.name)
+        self.children = []
+        self.identities = {}
+        self.addCleanup(self.cleanup_children)
+
+    def cleanup_children(self):
+        receipts = []
+        for process in self.children:
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            process.wait(timeout=5)
+            receipts.append({**self.identities[process.pid], "exit_code": process.returncode, "reaped": True})
+        (self.directory / "processes.json").write_text(json.dumps(receipts, indent=2))
+
+    def start_checker(self, program):
+        process = subprocess.Popen([sys.executable, "-c", program, str(self.directory)], start_new_session=True,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.children.append(process)
+        identity = checker_identity(process.pid)
+        self.identities[process.pid] = identity
+        return process, identity
+
+    def test_delayed_watcher_rejects_completed_checker_despite_analysis_log(self):
+        process, identity = self.start_checker("import pathlib, sys; "
+            "(pathlib.Path(sys.argv[1]) / 'rattle.log').write_text('Analyzing: retained\\n')")
+        self.assertEqual(process.wait(timeout=5), 0)
+        self.assertIn("Analyzing:", (self.directory / "rattle.log").read_text())
+        changed = []
+        with self.assertRaisesRegex(AssertionError, "already exited"):
+            mutate_live_checker(process, identity, lambda: changed.append(True))
+        self.assertEqual(changed, [])
+
+    def test_live_checker_is_held_across_mutation_then_completes(self):
+        process, identity = self.start_checker("import pathlib, sys, time\n"
+            "root = pathlib.Path(sys.argv[1])\n"
+            "(root / 'rattle.log').write_text('Analyzing: live\\n')\n"
+            "deadline = time.monotonic() + 10\n"
+            "while not (root / 'mutation').exists():\n"
+            "    if time.monotonic() >= deadline: raise SystemExit(3)\n"
+            "    time.sleep(0.01)\n"
+            "(root / 'observed').write_text((root / 'mutation').read_text())\n")
+        deadline = time.monotonic() + 5
+        while not (self.directory / "rattle.log").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue((self.directory / "rattle.log").exists())
+        receipt = mutate_live_checker(process, identity,
+            lambda: (self.directory / "mutation").write_text("changed while invocation held"))
+        self.assertEqual(receipt["before"]["state"], "T")
+        self.assertEqual(receipt["before"], receipt["after"])
+        self.assertEqual(process.wait(timeout=5), 0)
+        self.assertEqual((self.directory / "observed").read_text(), "changed while invocation held")
+        (self.directory / "handshake.json").write_text(json.dumps(receipt, indent=2))
+
+    def test_mutation_failure_resumes_owned_checker_before_cleanup(self):
+        process, identity = self.start_checker("import time; time.sleep(30)")
+        def fail():
+            self.assertEqual(checker_identity(process.pid)["state"], "T")
+            raise RuntimeError("mutation failed")
+        with self.assertRaisesRegex(RuntimeError, "mutation failed"):
+            mutate_live_checker(process, identity, fail)
+        deadline = time.monotonic() + 5
+        while checker_identity(process.pid)["state"] == "T" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertNotEqual(checker_identity(process.pid)["state"], "T")
+
+    def test_wrong_process_start_identity_rejects_mutation(self):
+        process, identity = self.start_checker("import time; time.sleep(30)")
+        changed = []
+        for wrong in ({**identity, "start_ticks": "wrong"}, {**identity, "pid": process.pid + 1}):
+            with self.subTest(identity=wrong), self.assertRaisesRegex(AssertionError, "identity"):
+                mutate_live_checker(process, wrong, lambda: changed.append(True))
+        self.assertEqual(changed, [])
+        self.assertNotEqual(checker_identity(process.pid)["state"], "T")
 
 
 if __name__ == "__main__":
