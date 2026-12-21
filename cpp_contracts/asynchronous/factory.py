@@ -14,6 +14,7 @@ from .frame_runtime import FrameLayout
 
 
 def event_count(node):
+    if isinstance(node,list):return sum(event_count(child)for child in node)
     if node['op']=='scope':return 1+sum(event_count(child)for child in node['statements'])
     if node['op']=='full-expression'and node['body']['op']=='coro-await':return 2
     return 1

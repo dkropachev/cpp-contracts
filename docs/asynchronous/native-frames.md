@@ -280,7 +280,7 @@ Final-suspend and destruction callbacks must be closed before model encoding.
 The actual selected promise record supplies alignment through Clang; no frame
 byte count is guessed. Binding schema3 includes that source ABI fact.
 
-The first actual source probe stopped before reification: the ordinary source
+At checkpoint `aea0969`, the first actual source probe stopped before reification: the ordinary source
 closure lacks a record alias rule for the actual unary `*this` expression and
 the selected implicit copy constructor's actual formal binding. Additional
 ordinary standard-library callees also need explicit selected-definition
@@ -307,3 +307,32 @@ cleanup paths must justify those properties. No such witness is installed; a
 factory-wide annotation, assumed frame size or safety theorem alone cannot
 supply it. Independent source/state/Rattle correspondence and progress remain
 separate requirements.
+
+
+The receiver/formal rules are now integrated through normal public dependency
+history: lifetime `bd3a693` and verification `68b819f`. The next unchanged-source
+probe explicitly selected the two additional canonical standard helpers from
+its retained dependency records. The original observer, `get_return_object` and
+implicit-copy source closures are extracted. The development compiler now builds
+one complete source-bound frame model: seven PC events, 183 source/model object
+origins and 13 natural-valued environmental slots. Its 187849-byte Code retains
+actual call bodies, optional NRVO choices, both by-value destruction policies,
+allocation failure and the explicit conservative omission alternative.
+
+The first model attempt reached the owned compiler and exposed a list-valued
+declaration sequence in the common statement IR. The continuation builder now
+traverses that list in the existing lexical scope and source order. A fresh
+capture/model/native-observer run then passed under the same bounds, with full
+initial native evidence validated through the public verification evidence
+transaction. The entire original translation-unit bytes match the prior probe;
+its valid native observer returns zero. The source fixture Git revision remains
+distinct from implementation identity.
+
+This result is model generation, not evaluation or a kernel theorem. The fixture
+has no adjacent contracts, so an initial attempt through contract-linting
+`source_inputs` correctly failed before IR extraction; that failure remains
+retained. The diagnostic instead uses the public evidence transaction around
+direct IR extraction and does not claim contract assessment or final freshness.
+No default coroutine admission, source-bound allocation refinement, independent
+Rattle/MIR relation or progress theorem follows. Those gates and universal
+checks over all 13 natural environmental slots remain pending.

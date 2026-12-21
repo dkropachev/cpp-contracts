@@ -123,7 +123,11 @@ class SourceContinuation:
         self._event(node,resume,phase=await_['phase']+'/resume')
 
     def region(self,node,*,fallthrough=None):
-        if node['op']=='scope':
+        if isinstance(node,list):
+            if fallthrough is not None:
+                raise Unsupported('implicit co_return needs the actual lexical body scope')
+            for child in node:self.region(child)
+        elif node['op']=='scope':
             self.scopes.append([])
             try:
                 for child in node['statements']:self.region(child)
