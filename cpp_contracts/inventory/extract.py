@@ -53,6 +53,7 @@ class Source:
         self.identities = {}
         self.specialization_epoch = None
         self.source_specializations = set()
+        self.system_specialization_parents = set()
         self.prefixes = [Path(prefix) for prefix in include_prefixes]
         self.excludes = [Path(prefix) for prefix in exclude_prefixes]
         if not self.prefixes or any(prefix.is_absolute() or ".." in prefix.parts for prefix in [*self.prefixes, *self.excludes]):
@@ -363,6 +364,7 @@ def _source_pattern(clang, cursor, source):
     epoch = clang._unit_epochs[unit]
     if source.specialization_epoch != epoch:
         source.source_specializations.clear()
+        source.system_specialization_parents.clear()
         # Native declaration traversal exposes explicit specializations, while
         # implicit callable instances are reached through references or hidden
         # lambda classes. Record genuine source declarations before resolving
@@ -404,6 +406,23 @@ def _source_pattern(clang, cursor, source):
     while (cursor.kind, cursor.xdata, *cursor.data) not in seen:
         seen.add((cursor.kind, cursor.xdata, *cursor.data))
         canonical = clang.getCanonicalCursor(cursor)
+        # System headers are excluded from ordinary source traversal, but may
+        # declare explicit specializations referenced by first-party code.
+        # Visit only this actual namespace occurrence, never the canonical
+        # namespace shared by separate blocks or an instantiated record.
+        parent = clang.getCursorSemanticParent(canonical)
+        parent_key = (parent.kind, parent.xdata, *parent.data)
+        if (clang.Location_isInSystemHeader(clang.getCursorLocation(canonical))
+                and clang.kind(parent) in {"Namespace", "TranslationUnit"}
+                and parent_key not in source.system_specialization_parents):
+            source.system_specialization_parents.add(parent_key)
+            for declaration in clang.children(parent):
+                if clang.kind(declaration) not in FUNCTION_KINDS:
+                    continue
+                origin = clang.getSpecializedCursorTemplate(declaration)
+                if origin.kind and clang.kind(origin) not in {"InvalidFile", "NoDeclFound"}:
+                    declared = clang.getCanonicalCursor(declaration)
+                    source.source_specializations.add((declared.kind, declared.xdata, *declared.data))
         if (canonical.kind, canonical.xdata, *canonical.data) in source.source_specializations:
             break
         specialized = clang.getSpecializedCursorTemplate(canonical)

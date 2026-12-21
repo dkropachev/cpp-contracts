@@ -1,0 +1,87 @@
+name: Lifetime pure regressions
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  lifetime-pure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+      - name: Check the selected pure lifetime regressions without skips
+        env:
+          EXPECTED_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PYTHONDONTWRITEBYTECODE: "1"
+          PYTHONPATH: .:tests
+        run: |
+          set -euo pipefail
+          mkdir -p build/ci/lifetime-pure
+          timeout --kill-after=5s 60s python3 -B - <<'PY' 2>&1 | tee build/ci/lifetime-pure/tests.log
+          import hashlib, json, os, pathlib, subprocess, sys, traceback, unittest
+
+          output = pathlib.Path('build/ci/lifetime-pure/result.json')
+          selected = (
+              'test_lifetime_static.StaticLoweringTests',
+              'test_lifetime_correspondence.CorrespondenceTests',
+              'test_lifetime_traits.TraitArtifactTests',
+              'test_lifetime_mask_bridge.MaskBridgeTests',
+          )
+          summary = {
+              'status': 'failed', 'expected_tests': 33, 'selected_classes': selected,
+              'python': sys.version, 'expected_sha': os.environ['EXPECTED_SHA'],
+              'scope': 'Host pure lowering, generator, metadata and refusal regressions only; no C++ frontend, native execution, proof checker or MIR validation.',
+          }
+          code = 1
+          try:
+              revision = subprocess.check_output(['git', 'rev-parse', 'HEAD'], text=True, timeout=10).strip()
+              summary['source_revision'] = revision
+              if revision != summary['expected_sha']:
+                  raise ValueError('checked-out revision differs from the event head')
+              loader = unittest.TestLoader()
+              suite = loader.loadTestsFromNames(selected)
+              def identifiers(test):
+                  if isinstance(test, unittest.TestSuite):
+                      return [name for child in test for name in identifiers(child)]
+                  return [test.id()]
+              ids = identifiers(suite)
+              summary['selected_test_ids'] = ids
+              if loader.errors or len(ids) != 33 or len(set(ids)) != 33:
+                  raise ValueError('required pure test selection is missing, duplicated or changed')
+              summary['test_files'] = {
+                  name: hashlib.sha256(pathlib.Path('tests', name + '.py').read_bytes()).hexdigest()
+                  for name in sorted({test.split('.')[0] for test in selected})
+              }
+              result = unittest.TextTestRunner(verbosity=2).run(suite)
+              summary.update(tests_run=result.testsRun, failures=len(result.failures), errors=len(result.errors),
+                             skipped=[str(test) for test, _ in result.skipped],
+                             expected_failures=len(result.expectedFailures),
+                             unexpected_successes=len(result.unexpectedSuccesses))
+              if (result.wasSuccessful() and result.testsRun == 33 and not result.skipped
+                      and not result.expectedFailures and not result.unexpectedSuccesses):
+                  summary['status'] = 'passed'
+                  code = 0
+          except Exception:
+              summary['error'] = traceback.format_exc()
+              traceback.print_exc()
+          finally:
+              output.write_text(json.dumps(summary, indent=2) + '\n')
+          raise SystemExit(code)
+          PY
+      - name: Retain the exact pure-test selection and result
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: lifetime-pure-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/ci/lifetime-pure
+          retention-days: 14
+          if-no-files-found: error
