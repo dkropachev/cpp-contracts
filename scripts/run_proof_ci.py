@@ -13,13 +13,13 @@ import subprocess
 import threading
 import uuid
 
+from ci import PROOF_SELECTIONS
 from proof_resources import cgroup_snapshot, inspect_resources, save
 
 
 IMAGE_ID = "sha256:7702c5d1fda92a5c02e6f19d70c5f1f631a4b0a5e52f6f3b3fbdd5c6d4d0b04d"
 LABEL = "io.cpp-contracts.issue13"
 TIMEOUT = 5400
-PROOF_SELECTIONS = ("bounded", "tool-freshness", "preservation-exceptional")
 
 
 def command(arguments, timeout=60):
@@ -198,11 +198,12 @@ def main():
         save(control / "host-resources.json", resources)
         if resources["status"] != "passed":
             raise ValueError("host resource preflight failed: " + "; ".join(resources["failures"]))
+        cpus = min(4, int(resources["effective_cpus"]))
         if command(["docker", "image", "inspect", options.image, "--format", "{{.Id}}"] ) != IMAGE_ID:
             raise ValueError("proof image config differs from the accepted image")
         common = Path(command(["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"]))
         arguments = ["docker", "create", "--name", "cpp-contracts-proof-" + nonce, "--label", LABEL + "=" + nonce,
-            "--user", f"{os.getuid()}:{os.getgid()}", "--cpus", "2", "--memory", "12g", "--memory-swap", "12g", "--pids-limit", "1024",
+            "--user", f"{os.getuid()}:{os.getgid()}", "--cpus", str(cpus), "--memory", "12g", "--memory-swap", "12g", "--pids-limit", "1024",
             "--mount", f"type=bind,src={root},dst={root}"]
         if not common.is_relative_to(root):
             arguments += ["--mount", f"type=bind,src={common},dst={common},readonly"]

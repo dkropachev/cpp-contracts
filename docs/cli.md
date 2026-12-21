@@ -346,15 +346,19 @@ The workflow requires that exact manifest and accepted config
 Its public pull requires no registry login or package-access grant.
 
 The proof runner sets `CPP_CONTRACTS_TEST_ARTIFACTS` to a fresh evidence directory.
-The bounded `proof` selection names three required tests: actual CLI positive
-and checked wrong-contract verification, a source change while the exact owned
-Bazel build invocation is held, and missing-tool classification. The race uses
+The bounded `proof` selection names four required tests. Hosted CI runs them in
+three jobs using the same proof runner. `cli-positive` checks successful CLI
+verification, source components and freshness. `cli-violation` checks a wrong
+contract and its counterexample. `source-freshness` checks a source change while
+the exact owned Bazel build invocation is held and checks missing-tool classification.
+The `proof-regressions` job requires success from all three jobs. The race uses
 a PID file descriptor to hold that build parent across the mutation; it does
 not attest that a Rattle or kernel child is live. This entails three fresh MIR traversals
 (two CLI invocations plus one race), source-component checks, original-source
 invalidation and explicit unexamined profiles. Tests cannot skip or become
 expected failures. `tests.json` records exact selected IDs, hashes, failures and
-the full test files deferred by this bounded selection. This selection does not
+the full test files deferred by this bounded selection. Each hosted job uploads
+its own artifact with the selection name. This selection does not
 certify the complete scalar, lifetime, async or preservation matrix.
 
 Actual original inputs, generated obligations, command/log receipts and regular
@@ -411,10 +415,11 @@ run of that updated implementation. Memory peak reached12 GiB with no observed
 OOM kill. Final candidate checks remain necessary after dependency integration.
 Before pulling an image, the host guard requires13 GiB available memory,
 2 effective CPUs and50 GiB free on Docker's actual storage filesystem.
-The container separately checks its effective12 GiB memory limit and CPU quota.
-The50 GiB minimum uses completed proof evidence of approximately9 GB per cold
-MIR target (three targets), the13.94 GB image, approximately4.33 GB compressed
-layers and a margin. It is checked again at launch and does not guarantee
+The proof container uses up to four of the host's effective CPUs and checks its
+own CPU quota and 12 GiB memory limit.
+The50 GiB minimum covers the local bounded run's three cold MIR targets at
+approximately9 GB each, the13.94 GB image, approximately4.33 GB compressed
+layers and a margin. The controller checks it again at launch. It does not guarantee
 future fit. The standard public
 runner's documented14 GB storage baseline alone is insufficient. An actual
 insufficient runner fails visibly; this workflow does not purchase larger compute.
