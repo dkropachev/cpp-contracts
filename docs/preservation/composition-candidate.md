@@ -143,6 +143,21 @@ Retain actual container/image inspection before startup, actual resource limits,
 checker hashes, producer identities, all input hashes before and after, raw
 statements, selected kernel censuses, actual MIR/theorem/verdict/action graph,
 exit codes and exact owned-process cleanup. An expected image tag is insufficient.
+The held source launcher has one 660-second total budget, including control
+loading, streaming input hashes, Docker creation/inspection, execution and final
+cleanup. It reserves up to 30 seconds for cleanup; every non-execution Docker
+call has its own shorter bound. SIGTERM/SIGINT preserve their primary exit while
+ownership-checked cleanup runs. A fresh nonce, exact owned name, plan label and
+full CID must match before kill/removal. An ambiguous create followed only by
+missing-name diagnostics is unresolved, not verified absence. Terminal PID zero
+and a final exact missing-CID diagnostic are retained when observed. Cleanup
+failure prevents a successful overall launch even after a zero primary exit.
+
+Implementation, source, configuration and Git metadata mounts are read-only.
+The container root filesystem is also read-only; only the new owned output
+directory is writable, with temporary files directed beneath it. Inspect the
+actual bind modes before startup. Input hashes use 1 MiB streaming reads. These
+launcher controls provide runtime evidence, not semantic preservation proofs.
 Run the source translation mutants against these same operands after a positive;
 refusal or timeout alone is not a semantic counterexample. Preserve failure
 artifacts and full valid-input mismatch witnesses.

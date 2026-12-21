@@ -118,6 +118,14 @@ input freshness; the global report remains `unproved` and no MIR command runs.
 Optional `checked_targets=((profile_id, canonical_id),)` changes proof dispatch
 only: all source/contract functions remain present and unselected entries stay
 unproved. This variant does not change ordinary State component generation.
+
+`preservation.launch` supplies the held component runner's bounded container
+supervision. Every mutation requires the invocation's exact name, nonce, plan,
+image and full CID. Create intent is retained before contacting Docker; partial
+creation can be recovered by that same identity. Missing-name observations
+after an unknown create do not prove absence. Primary failure/signal and cleanup
+failure remain separate, and incomplete cleanup prevents a successful launch.
+These are driver lifecycle controls, not evidence that source or MIR goals hold.
 The report remains globally `unproved`. It does not establish machine ABI,
 backend, process or compiler composition, or prove the retained source contract.
 
