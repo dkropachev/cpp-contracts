@@ -1,0 +1,69 @@
+-- Checked equation composition over the installed unchanged scalar semantics.
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, true, false
+from std.Path use ◌≡◌, refl, ap, ◌∙◌
+from cpp_contracts_checked.Lifetime use Code, Expr, run, eval, truth, put, control, after_cleanup, sequence, branch, cleanup, invoke, recover, nonthrowing
+
+pub sequence_go : (first second : Code) (env before middle after : ℕ → ℕ)
+  → run first env before ≡ middle → eqb (middle 0) 0 ≡ true
+  → run second env middle ≡ after → run (sequence first second) env before ≡ after
+sequence_go first second env before middle after left running right = rw (left) (rw (running) right)
+
+pub sequence_stop : (first second : Code) (env before middle : ℕ → ℕ)
+  → run first env before ≡ middle → eqb (middle 0) 0 ≡ false
+  → run (sequence first second) env before ≡ middle
+sequence_stop first second env before middle left stopped = rw (left) (rw (stopped) refl)
+
+pub branch_yes : (condition : Expr) (positive_code negative_code : Code) (env before after : ℕ → ℕ)
+  → truth (eval condition env before) ≡ true → run positive_code env before ≡ after
+  → run (branch condition positive_code negative_code) env before ≡ after
+branch_yes condition positive_code negative_code env before after selected body = rw (selected) body
+
+pub branch_no : (condition : Expr) (positive_code negative_code : Code) (env before after : ℕ → ℕ)
+  → truth (eval condition env before) ≡ false → run negative_code env before ≡ after
+  → run (branch condition positive_code negative_code) env before ≡ after
+branch_no condition positive_code negative_code env before after selected body = rw (selected) body
+
+pub branch_both : (condition : Expr) (positive_code negative_code : Code) (env before positive negative : ℕ → ℕ)
+  → run positive_code env before ≡ positive → run negative_code env before ≡ negative
+  → run (branch condition positive_code negative_code) env before ≡ cond (truth (eval condition env before)) positive negative
+branch_both condition positive_code negative_code env before positive negative left right = rw (left) (rw (right) refl)
+
+pub cleanup_go : (body destructor : Code) (env before saved reset cleaned : ℕ → ℕ)
+  → run body env before ≡ saved → leb (saved 0) 2 ≡ true
+  → control saved 0 ≡ reset → run destructor env reset ≡ cleaned
+  → run (cleanup body destructor) env before ≡ after_cleanup saved cleaned
+cleanup_go body destructor env before saved reset cleaned main active resetting destroy = rw (main) (rw (active) (rw (resetting) (rw (destroy) refl)))
+
+pub cleanup_stop : (body destructor : Code) (env before saved : ℕ → ℕ)
+  → run body env before ≡ saved → leb (saved 0) 2 ≡ false
+  → run (cleanup body destructor) env before ≡ saved
+cleanup_stop body destructor env before saved main stopped = rw (main) (rw (stopped) refl)
+
+pub invoke_equal : (body : Code) (destination : ℕ) (env before next : ℕ → ℕ)
+  → run body env before ≡ next
+  → run (invoke body destination) env before ≡ cond (eqb (next 0) 1) (put (control next 0) destination (next 1)) (cond (eqb (next 0) 0) (put next destination 0) next)
+invoke_equal body destination env before next main = rw (main) refl
+
+pub nonthrowing_equal : (body : Code) (env before next : ℕ → ℕ)
+  → run body env before ≡ next
+  → run (nonthrowing body) env before ≡ cond (eqb (next 0) 2) (control next 3) next
+nonthrowing_equal body env before next main = rw (main) refl
+
+pub recover_go : (body handler : Code) (env before next reset result : ℕ → ℕ)
+  → run body env before ≡ next → eqb (next 0) 2 ≡ true
+  → control next 0 ≡ reset → run handler env reset ≡ result
+  → run (recover body handler) env before ≡ result
+recover_go body handler env before next reset result main caught resetting handled = rw (main) (rw (caught) (rw (resetting) handled))
+
+pub recover_stop : (body handler : Code) (env before next : ℕ → ℕ)
+  → run body env before ≡ next → eqb (next 0) 2 ≡ false
+  → run (recover body handler) env before ≡ next
+recover_stop body handler env before next main not_caught = rw (main) (rw (not_caught) refl)
+
+-- Transport the original predicate along a checked WHOLE-store equation.
+-- The predicate and its quantifiers are supplied unchanged by the generator.
+pub claim_replace : (property : (ℕ → ℕ) → Bool) {before after : ℕ → ℕ}
+  → before ≡ after → property after ≡ true → property before ≡ true
+claim_replace property equality proof = ap property equality ∙ proof
