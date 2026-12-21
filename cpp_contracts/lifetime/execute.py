@@ -147,6 +147,10 @@ class LifetimeMachine(Machine):
         return super().place(node)
 
     def expression(self, node):
+        if node['op']=='builtin-record-alias':
+            value=self.expression(node['argument'])
+            self.event('compiler-builtin-alias',node,builtin=998,object=value.object)
+            return value
         if node['op']=='record-alias-call':
             invocation=node['invocation'];argument=self.expression(invocation['arguments'][0])
             result=self.call(invocation['target'],[argument],invocation)
@@ -394,7 +398,8 @@ def execute_with_machine(report, profile_id, function_id, arguments, *, machine_
     from .schema import validate
     from . import current_implementation
     (validator or validate)(report)
-    implementation = implementation or (lambda:current_implementation(selected_definitions=tuple(report.get('selected_definitions',[])),native_lifecycle_owners=tuple(report.get('native_lifecycle_owners',[]))))
+    from .builtin import report_targets
+    implementation = implementation or (lambda:current_implementation(selected_definitions=tuple(report.get('selected_definitions',[])),native_lifecycle_owners=tuple(report.get('native_lifecycle_owners',[])),builtin_targets=report_targets(report)))
     if report["implementation"]["fingerprint"] != implementation()["fingerprint"]:
         raise IRError("lifetime implementation changed; re-extract before execution")
     if step_limit <= 0 or (allocation_failure_at is not None and allocation_failure_at < 1):

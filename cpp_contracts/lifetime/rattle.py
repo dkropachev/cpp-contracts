@@ -109,6 +109,7 @@ class Emit:
         self.require(f'{value} == 0u64 || {storage} != 0u64',6)
     def record(self,n,*,unstarted=False):
         if n['op']=='record-result':r=self.result_destination
+        elif n['op']=='builtin-record-alias':r=self.record(n['argument'])
         elif n['op']=='record-alias-call':
             invocation=n['invocation'];r=self.record(invocation['arguments'][0]);destination=self.temporary(n)
             body=self.capture(lambda:self.function(invocation['target'],[r],invocation))
@@ -154,7 +155,7 @@ class Emit:
         return self.tags[key]
     def expression(self,n):
         op=n['op']
-        if op in{'materialize-record','record-argument','record-alias-call'}:return str(self.record(n).address)+'u64'
+        if op in{'materialize-record','record-argument','record-alias-call','builtin-record-alias'}:return str(self.record(n).address)+'u64'
         if op=='aggregate-initialize':
             r=self.record(n['receiver'],unstarted=True);self.require(f'm{r.address} == 1u64');return '0u64'
         if op=='trivial-copy':

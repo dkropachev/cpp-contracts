@@ -82,7 +82,8 @@ class Reify:
         if (validator is None) != (implementation is None):
             raise Unsupported("source adapter requires both validation and implementation callbacks")
         validator = validate if validator is None else validator
-        implementation = (lambda:current_implementation(selected_definitions=tuple(report.get('selected_definitions',[])),native_lifecycle_owners=tuple(report.get('native_lifecycle_owners',[])))) if implementation is None else implementation
+        from .builtin import report_targets
+        implementation = (lambda:current_implementation(selected_definitions=tuple(report.get('selected_definitions',[])),native_lifecycle_owners=tuple(report.get('native_lifecycle_owners',[])),builtin_targets=report_targets(report))) if implementation is None else implementation
         if not callable(validator) or not callable(implementation):
             raise Unsupported("source adapter callbacks must be installed callables")
         validator(report)
@@ -208,6 +209,8 @@ class Reify:
         pre = code('skip')
         if node['op'] == 'record-result':
             binding = self.result_destination
+        elif node['op']=='builtin-record-alias':
+            pre,binding=self.record(node['argument'])
         elif node['op']=='record-alias-call':
             invocation=node['invocation']
             pre,binding=self.record(invocation['arguments'][0])
@@ -272,7 +275,7 @@ class Reify:
 
     def expression(self, node):
         op = node["op"]
-        if op in {'materialize-record','record-argument','record-alias-call'}:
+        if op in {'materialize-record','record-argument','record-alias-call','builtin-record-alias'}:
             pre, record = self.record(node)
             return pre, lit(record.address)
         if op == "discard":
