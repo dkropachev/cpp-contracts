@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from cpp_contracts.inventory import (SourceContext, canonical_identity,
     function_cursors, selected_definition_cursors)
@@ -36,7 +37,8 @@ class SelectedTrivialTests(unittest.TestCase):
     def check_selected_case(self, source_text=None, expected_choices=1):
         retained = os.environ.get('CPP_CONTRACTS_TRAIT_ARTIFACTS')
         if retained:
-            artifacts = Path(retained);artifacts.mkdir(parents=True,exist_ok=False)
+            artifacts = Path(retained) / self._testMethodName
+            artifacts.mkdir(parents=True, exist_ok=False)
         else:
             temporary = tempfile.TemporaryDirectory();self.addCleanup(temporary.cleanup)
             artifacts = Path(temporary.name)
@@ -96,3 +98,24 @@ class SelectedTrivialTests(unittest.TestCase):
         self.assertEqual(record['trivial_destruction']['binding']['kind'],'canonical-method-parent')
         record['trivial_destruction']['record_usr']='wrong-specialization'
         with self.assertRaises(IRError):validate(changed)
+
+
+class TraitArtifactTests(unittest.TestCase):
+    def test_retained_cases_use_distinct_fresh_directories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = []
+            def stop_before_source(root, **options):
+                paths.append(root)
+                raise RuntimeError('stop before source preparation')
+            with patch.dict(os.environ, {'CPP_CONTRACTS_TRAIT_ARTIFACTS': directory}), \
+                    patch('test_lifetime_traits.prepare_source', side_effect=stop_before_source):
+                for name in ('test_actual_selected_handle_body_uses_generic_record_language_rules',
+                             'test_multiple_selected_specializations_have_exact_mangled_native_parent'):
+                    case = SelectedTrivialTests(name)
+                    with self.assertRaisesRegex(RuntimeError, 'stop before source preparation'):
+                        case.check_selected_case()
+            self.assertEqual(len(set(paths)), 2)
+            self.assertTrue(all(path.parent.is_dir() for path in paths))
+            self.assertEqual({path.parent.name for path in paths}, {
+                'test_actual_selected_handle_body_uses_generic_record_language_rules',
+                'test_multiple_selected_specializations_have_exact_mangled_native_parent'})

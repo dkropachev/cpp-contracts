@@ -157,10 +157,26 @@ supporting body stays incomplete; its signature is never an axiom.
 The pinned native Clang 22 omits a returned-object destructor after a local
 destructor throws, contrary to [except.ctor/2](https://eel.is/c++draft/except.ctor#2).
 The valid-lifecycle regression retains this actual disagreement and the upstream
-[LLVM report](https://github.com/llvm/llvm-project/issues/124306). Its normative
+[LLVM report](https://github.com/llvm/llvm-project/issues/12658) and
+[duplicate](https://github.com/llvm/llvm-project/issues/124306). Its normative
 source/kernel outcome remains unchanged. That case has a **failed native
 acceptance boundary**, even when its source-model proof passes; the discrepancy
 is not a native verification success or a reason to weaken cleanup.
+
+Generated projects retain `specification/inputs/compiler-correspondence.json`.
+This source-effect report follows canonical ordinary and supporting callees and
+identifies completed record returns with active potentially throwing local,
+parameter or return-expression cleanup. It retains each return, cleanup and
+callee source occurrence, including scalar allocation failure inside cleanup.
+Full-expression temporary cleanup does not remove a declaration from its enclosing
+lexical cleanup scope. A `noexcept` destructor is an escape barrier; an
+unproved destructor effect is not silently considered nonthrowing. This is a
+conservative inspection, including throws whose reachability it has not proved.
+Neither a feature match nor the absence of one establishes native code
+correctness. Every such report remains `unproved`; it supplies no proof verdict,
+changes no source contract, and does not change the lifetime model. The failed
+native fixture observation is separate from this generic source inspection and
+from the independent generated Rattle/MIR relation.
 
 ## Generic source components
 
@@ -271,6 +287,27 @@ out-of-range tail in separate lemmas. A checked exhaustive natural-number
 coverage lemma assembles the original universal return goal. These local proof
 premises add no executable precondition or public contract restriction, and
 the helpers retain the compiler's complete original context.
+
+For an emitted unsigned low-bit mask, the proof generator collects the exact
+operand from the independent target summary and instantiates
+`native.Bits.bit_and-two-pow-sub-one` at its mask width. This supplies the
+bitwise-mask/modulo equality without guessing an intermediate compiler-context
+field. Mask operands admit unsigned integer inputs/literals, integer casts,
+wrapping arithmetic and nested low-bit masks. Subtraction and multiplication
+import their actual operators. Conditional or Boolean operands are rejected
+before elaboration until their typed bridge rules exist. Other masks remain
+unsupported by this summary pass. Mask-free return proofs keep their existing
+tactic and imports.
+
+A proof-only diagnostic checked this repair against the unchanged historical
+issue 15 wrap project at `2639cfb`: all twelve selectors, the arbitrary tail,
+the original return goal and the low-mask equation had axiom-free dependency
+censuses after both kernels checked the complete nine-folder input sequence.
+Rattle elaboration succeeded. The whole checker still exited 1 for unrelated
+loaded `Prim.Axiom.ac` and `Prim.Axiom.lem`; it was not a whole-command pass.
+The diagnostic did not recapture current source inputs, run a fresh high-level
+verification, build an executable or execute native code. Those boundaries
+remain separate from this checked proof repair.
 
 Rattle specification modules retain the exact serialized program and generic
 algebra, with only the package qualification changed. The independently traversed
