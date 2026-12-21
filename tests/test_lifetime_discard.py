@@ -39,13 +39,19 @@ class DiscardTests(unittest.TestCase):
             environment / 'toolchain.lock.json', include_prefixes=['src'],
             selected_profiles=['c++23-dev', 'c++26-dev'])
         (cls.artifacts / 'ir.json').write_text(json.dumps(cls.ir, indent=2))
+        selected = {'c++23-dev', 'c++26-dev'}
+        assert {p['id'] for p in cls.ir['profiles'] if p['status'] != 'unexamined'} == selected
+        for profile in cls.ir['profiles']:
+            if profile['id'] not in selected:
+                assert profile['status'] == 'unexamined' and profile['functions'] == [], profile
+        cls.profiles = [p for p in cls.ir['profiles'] if p['id'] in selected]
 
     def functions(self, profile):
         return {function['qualified_name'].split('::')[-1]: function
                 for function in profile['functions']}
 
     def test_discarded_fields_do_not_read_uninitialized_values(self):
-        for profile in self.ir['profiles']:
+        for profile in self.profiles:
             functions = self.functions(profile)
             for name, expected in [('discarded', 1), ('receiver_effects', 4)]:
                 with self.subTest(profile=profile['id'], name=name):
@@ -59,7 +65,7 @@ class DiscardTests(unittest.TestCase):
                                      {'kind': 'normal', 'value': expected})
 
     def test_actual_reads_and_ended_lifetimes_still_fail(self):
-        for profile in self.ir['profiles']:
+        for profile in self.profiles:
             functions = self.functions(profile)
             for name in ('actual_read', 'lifetime_ended'):
                 function = functions[name]
@@ -69,7 +75,7 @@ class DiscardTests(unittest.TestCase):
                 self.assertEqual(result['outcome']['kind'], expected, result)
 
     def test_volatile_discard_is_explicitly_unsupported(self):
-        for profile in self.ir['profiles']:
+        for profile in self.profiles:
             functions = self.functions(profile)
             function = functions['volatile_discarded']
             self.assertEqual(function['closure_status'], 'unsupported', function)
@@ -78,7 +84,7 @@ class DiscardTests(unittest.TestCase):
                                 for item in function['unsupported']), function)
 
     def test_source_bound_wrapped_and_allocating_cleanups_are_reported(self):
-        for profile in self.ir['profiles']:
+        for profile in self.profiles:
             functions = self.functions(profile)
             for name in ('wrapped_cleanup', 'allocating_cleanup'):
                 function = functions[name]
