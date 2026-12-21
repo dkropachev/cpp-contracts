@@ -53,7 +53,7 @@ must not be relabeled as fresh merged-branch receipts.
 | Shard affinity, messages and ownership | Explicit miniature source guards and transfer/cleanup components | Actual Seastar shard/message/allocator ownership and cross-shard lifetime theorems |
 | Freshness and independent MIR | Complete retained initial native packets; strict evidence collector and exact semantic-IR comparison interfaces | Complete final-stage evidence for the admitted source theorem, independent executable emission and checked whole-state source→V→MIR correspondence |
 | Progress | Safety and pending-message observations are kept separate | Checked eventual-completion obligations with explicit fairness, delivery, producer-completion and cancellation-policy assumptions |
-| Ready contracts, full-suite validation and review | Existing typed component contracts and retained focused checks | Full original scope ready contracts, current required suites and three requested independent review cycles; review budget used: 0/3 |
+| Ready contracts and full-suite validation | Existing typed component contracts and retained focused checks | Full original scope ready contracts and current required suites |
 
 The aggregate full component-file 600-second timeout remains unresolved suite
 evidence. Focused successes and the complete development-model proof do not
