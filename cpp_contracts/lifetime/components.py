@@ -89,7 +89,8 @@ def generate_component(ir,profile_id,function_id,contract,contracts,directory,an
         'loop_invariants':json.loads(json.dumps(contract['predicates']['loop-invariant']))}
     algebra_files=selected.algebra_files() if selected else {'Lifetime.antt':Path(__file__).with_name('Lifetime.antt').read_bytes()}
     operations=', '.join(selected.operations) if selected else OPERATIONS
-    options={'validator':selected.validate,'implementation':selected.current_implementation} if selected else {}
+    options={'validator':selected.validate,'implementation':lambda:selected.current_implementation(
+        selected_definitions=tuple(ir.get('selected_definitions',[])),native_lifecycle_owners=tuple(ir.get('native_lifecycle_owners',[])))} if selected else {}
     model=(selected.Reifier if selected else Reify)(ir,profile_id,function_id,contracts,context=context,**options)
     function=model.root
     if contracts.get('status')!='passed' or contract.get('status')!='ready':raise Unsupported('contract lint/annotation state is not ready')
@@ -161,6 +162,9 @@ def generate_component(ir,profile_id,function_id,contract,contracts,directory,an
             'root_bindings':{name:binding.address for name,binding in model.root_bindings.items()},'call_bindings':model.call_bindings,
             'allocations':model.allocations,'exception_types':model.exception_types,'program':model.program,'encoded':encoded,'context':context,
             'loops':model.loops},indent=2)}
+    from .correspondence import compiler_correspondence
+    files['specification/inputs/compiler-correspondence.json'] = json.dumps(
+        compiler_correspondence(ir,profile_id,function_id),sort_keys=True,indent=2)
     if selected:files['specification/inputs/adapter.json']=json.dumps(identity,sort_keys=True,indent=2)
     if (input_fingerprint!=verification_input_fingerprint(ir,profile_id,function_id,contract,contracts)
             or model.context!=context or (selected and (identity!=selected.implementation_identity()
