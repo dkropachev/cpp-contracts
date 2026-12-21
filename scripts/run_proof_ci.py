@@ -19,6 +19,7 @@ from proof_resources import cgroup_snapshot, inspect_resources, save
 IMAGE_ID = "sha256:7702c5d1fda92a5c02e6f19d70c5f1f631a4b0a5e52f6f3b3fbdd5c6d4d0b04d"
 LABEL = "io.cpp-contracts.issue13"
 TIMEOUT = 5400
+PROOF_SELECTIONS = ("bounded", "tool-freshness")
 
 
 def command(arguments, timeout=60):
@@ -163,6 +164,7 @@ def main():
     parser.add_argument("--recover", action="store_true")
     parser.add_argument("--image", default=IMAGE_ID)
     parser.add_argument("--output-directory", type=Path)
+    parser.add_argument("--proof-selection", choices=PROOF_SELECTIONS, default="bounded")
     options = parser.parse_args()
     control = options.control_directory.resolve()
     if options.recover:
@@ -208,9 +210,9 @@ def main():
             "--env", "PYTHONDONTWRITEBYTECODE=1", "--env", "LIBCLANG_LIBRARY=/usr/local/lib64/libclang.so",
             "--env", "CPP_CONTRACTS_EXECUTION_IMAGE=" + options.image,
             "--env", "CPP_CONTRACTS_TEST_BUILD_JOBS=1", "--env", "CPP_CONTRACTS_TEST_BUILD_MEMORY_MB=12000",
-            options.image, "sh", "-c", 'mkdir -p "$HOME"; exec python3 scripts/ci.py proof --output-directory "$1"',
-            "proof-ci", str(options.output_directory.resolve())]
-        save(control / "command.json", {"arguments": arguments, "timeout_seconds": TIMEOUT,
+            options.image, "sh", "-c", 'mkdir -p "$HOME"; exec python3 scripts/ci.py proof --proof-selection "$2" --output-directory "$1"',
+            "proof-ci", str(options.output_directory.resolve()), options.proof_selection]
+        save(control / "command.json", {"arguments": arguments, "proof_selection": options.proof_selection, "timeout_seconds": TIMEOUT,
              "started": datetime.datetime.now(datetime.timezone.utc).isoformat()})
         cid = command(arguments)
         (control / "container.id").write_text(cid + "\n")

@@ -40,6 +40,8 @@ FULL_PROOF_FILES = ("test_verification.py", "test_verification_resources.py", "t
 BOUNDED_PROOF_TESTS = ("test_cli_proof.CliProofTests.test_real_cli_positive_checked_violation_and_freshness",
     "test_verification.VerificationTests.test_actual_during_bazel_build_source_change_invalidates_fresh_report",
     "test_verification.VerificationTests.test_missing_checker_reports_tool_error_without_proof")
+PROOF_SELECTIONS = {"bounded": BOUNDED_PROOF_TESTS,
+    "tool-freshness": ("test_verification.VerificationTests.test_actual_during_bazel_build_tool_change_invalidates_fresh_report",)}
 SUITES = {"source": SOURCE_FILES, "proof": ("test_cli_proof.py", "test_verification.py"), "full": FULL_PROOF_FILES}
 SUPPORT = {"source": ("contract_fixture.py", "cli_process.py", "isolated_case.py", "test_cli_proof.py",
                "fixtures/coverage/api.cc", "fixtures/coverage/api.hh", "fixtures/contracts/api.cc", "fixtures/contracts/api.hh",
@@ -116,7 +118,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=tuple(SUITES))
     parser.add_argument("--output-directory", required=True, type=Path)
+    parser.add_argument("--proof-selection", choices=tuple(PROOF_SELECTIONS), default="bounded",
+                        help="named required proof methods; nondefault selection requires suite proof")
     options = parser.parse_args()
+    if options.suite != "proof" and options.proof_selection != "bounded":
+        parser.error("--proof-selection requires suite proof")
     run = None
     try:
         run = Run(options.output_directory, ROOT, options.suite + "-regressions")
@@ -139,7 +145,7 @@ def main():
         loader = unittest.TestLoader()
         if options.suite == "proof":
             sys.path.insert(0, str(ROOT / "tests"))
-            suite.addTests(loader.loadTestsFromNames(BOUNDED_PROOF_TESTS))
+            suite.addTests(loader.loadTestsFromNames(PROOF_SELECTIONS[options.proof_selection]))
         else:
             for pattern in SUITES[options.suite]:
                 discovered = loader.discover(str(ROOT / "tests"), pattern=pattern)
@@ -147,6 +153,8 @@ def main():
                     raise ValueError("required regression module contains no tests: " + pattern)
                 suite.addTests(discovered)
         selected_ids = [test.id() for test in test_cases(suite)]
+        if options.suite == "proof" and (loader.errors or selected_ids != list(PROOF_SELECTIONS[options.proof_selection])):
+            raise ValueError("required exact proof selection is missing or changed")
         count = suite.countTestCases()
         if count == 0:
             raise ValueError("required regression suite contains no tests")
@@ -168,6 +176,7 @@ def main():
                                              "memory_mb": os.environ.get("CPP_CONTRACTS_TEST_BUILD_MEMORY_MB", "12000")},
                     "tests_selected": count, "tests_run": result.testsRun, "test_files": files,
                     "selected_test_ids": selected_ids,
+                    "proof_selection": options.proof_selection if options.suite == "proof" else None,
                     "deferred_full_test_files": list(FULL_PROOF_FILES) if options.suite == "proof" else [],
                     "proof_evidence": proof_evidence,
                     "class_artifact_directories": {
