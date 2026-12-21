@@ -300,8 +300,20 @@ Unknown contexts, incomplete transport, root overlap and missing constraint
 coverage retain their existing failures.
 
 The fallback prepares metadata before publishing each TU receipt, deduplicates
-selectors and batches at most 120 per guarded original-TU query. It performs no
-frontend replay for each declaration. Supplemental diagnostic-only raw outputs
+selectors and prepares the complete deterministic query census before the first
+supplement. Version 2 packs exact typed selectors into bounded native
+`decl(eachOf(...))` commands with independent alphabetic binding discriminators.
+A native record must name exactly one planned discriminator from its command;
+all matching occurrences remain separate, including repeated/shared anchors.
+Unknown/multiple tags, truncation, zero and ambiguous matches retain strict
+refusals. Transport labels never become callable identities.
+
+Packing retains the existing 960-owner, 65536-character command, 256KiB aggregate,
+128-command and output bounds. Commands are partitioned into guarded transactions
+only when all caps hold. The plain-data pre-query plan records every selector,
+label, command, transaction and stable fingerprint before execution, and enters
+normalized fact identity. Observers can retain it even when a later query fails.
+It performs no frontend replay for each declaration. Supplemental diagnostic-only raw outputs
 and complete query receipts are retained in `native_roles.macro_owner_evidence`;
 they contain no process addresses and remain part of exact fresh-report and
 historical-replay comparison. The toolchain receipt binds the helper bytes,

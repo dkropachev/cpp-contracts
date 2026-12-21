@@ -98,8 +98,11 @@ TRANSPORT_FLAGS = ("-fno-caret-diagnostics", "-fno-diagnostics-show-line-numbers
 SEMANTIC_READ_GUARD = {"kind": "native-raw-lexer-no-embed-v1",
                        "flags": ["-fsyntax-only", "-Xclang", "-dump-raw-tokens"],
                        "inactive_embed": "unsupported"}
-MACRO_OWNER_TRANSPORT = {"id": "macro-intermediate-owners-v1", "batch_size": 120,
-                         "maximum_owners": 960, "output": "diagnostic-only"}
+MACRO_OWNER_TRANSPORT = {"id": "macro-intermediate-owners-v2", "maximum_owners": 960,
+                         "command_chars": 65536, "transaction_chars": 256 * 1024,
+                         "transaction_commands": 128, "output": "diagnostic-only",
+                         "packing": "typed-eachof-discriminators-v1"}
+_MACRO_SETTINGS = ("set bind-root false", "set traversal IgnoreUnlessSpelledInSource", "set output diag")
 
 
 def _digest(value):
@@ -625,6 +628,85 @@ def _sections(text, *, expected_sections=8):
     return sections
 
 
+def _macro_query_plan(matchers):
+    """Plan every exact selector before executing any supplemental query."""
+    for name, maximum in (("maximum_owners", 960), ("command_chars", 65536),
+                          ("transaction_chars", 256 * 1024), ("transaction_commands", 128)):
+        value = MACRO_OWNER_TRANSPORT[name]
+        if type(value) is not int or not 1 <= value <= maximum:
+            raise NativeRoleError("native macro packing configuration exceeds its existing bound")
+    if matchers != sorted(set(matchers)) or len(matchers) > MACRO_OWNER_TRANSPORT["maximum_owners"]:
+        raise NativeRoleError("native intermediate macro selector plan is unsorted, duplicate or exceeds its bound")
+    def label(index):
+        result, index = "", index + 1
+        while index:
+            index, digit = divmod(index - 1, 26)
+            result = chr(ord("a") + digit) + result
+        return "macro-owner-" + result
+    entries = []
+    suffix = '.bind("macro-owner")'
+    for index, matcher in enumerate(matchers):
+        if not matcher.endswith(suffix):
+            raise NativeRoleError("native macro selector has no expected outer discriminator")
+        entries.append({"label": label(index), "matcher": matcher})
+    def command(items):
+        branches = [item["matcher"][:-len(suffix)] + '.bind("' + item["label"] + '")' for item in items]
+        return "match decl(" + (branches[0] if len(branches) == 1 else "eachOf(" + ",".join(branches) + ")") + ")"
+    groups, pending = [], []
+    for entry in entries:
+        if pending and len(command([*pending, entry])) > MACRO_OWNER_TRANSPORT["command_chars"]:
+            groups.append({"labels": [item["label"] for item in pending], "query": command(pending)})
+            pending = []
+        pending.append(entry)
+        if len(command(pending)) > MACRO_OWNER_TRANSPORT["command_chars"]:
+            raise NativeRoleError("native macro selector cannot fit the existing command bound")
+    if pending:
+        groups.append({"labels": [item["label"] for item in pending], "query": command(pending)})
+    transactions, pending = [], []
+    for index, group in enumerate(groups):
+        queries = (*_MACRO_SETTINGS, *(groups[item]["query"] for item in [*pending, index]))
+        if pending and (len(queries) > MACRO_OWNER_TRANSPORT["transaction_commands"]
+                        or sum(map(len, queries)) > MACRO_OWNER_TRANSPORT["transaction_chars"]):
+            transactions.append({"groups": pending, "queries": [*_MACRO_SETTINGS, *(groups[item]["query"] for item in pending)]})
+            pending = []
+        pending.append(index)
+        queries = (*_MACRO_SETTINGS, *(groups[item]["query"] for item in pending))
+        if (len(queries) > MACRO_OWNER_TRANSPORT["transaction_commands"]
+                or sum(map(len, queries)) > MACRO_OWNER_TRANSPORT["transaction_chars"]):
+            raise NativeRoleError("native macro command cannot fit the existing transaction bound")
+        _query_commands(queries, MACRO_OWNER_TRANSPORT["id"])
+    if pending:
+        transactions.append({"groups": pending, "queries": [*_MACRO_SETTINGS, *(groups[item]["query"] for item in pending)]})
+    plan = {"kind": "native-macro-owner-query-plan", "schema_version": 1,
+            "transport": dict(MACRO_OWNER_TRANSPORT), "selectors": entries, "groups": groups,
+            "transactions": transactions, "selector_count": len(entries), "command_count": len(groups),
+            "transaction_count": len(transactions)}
+    plan["fingerprint"] = _digest(plan)
+    return plan
+
+
+def _macro_records(text, groups):
+    """Keep every native occurrence under exactly one planned discriminator."""
+    sections = _sections(text, expected_sections=len(groups))
+    result = {label: [] for group in groups for label in group["labels"]}
+    if len(result) != sum(len(group["labels"]) for group in groups):
+        raise NativeRoleError("native macro plan repeats a discriminator")
+    for group, records in zip(groups, sections):
+        for record in records:
+            labels = []
+            for line in record:
+                note = _NOTE.fullmatch(line)
+                message = note[4] if note else line[len("note: "):] if line.startswith("note: ") else ""
+                binding = _BINDING.fullmatch(message)
+                if binding:
+                    labels.append(binding[1])
+            if len(labels) != 1 or labels[0] not in group["labels"]:
+                raise NativeRoleError("native macro record has no unique planned discriminator")
+            name = labels[0]
+            result[name].append(_diagnostic(record, (name,))[name])
+    return result
+
+
 def _diagnostic(lines, expected):
     bindings, active, continuation = {}, None, False
     for line in lines:
@@ -764,6 +846,7 @@ class RoleFacts:
                                  for (kind, owner, root), parts in self.parts.items()), key=repr)}
         if self.macro_bindings:
             result["macro_bindings"] = sorted(self.macro_bindings.items())
+            result["macro_query_plan"] = self.macro_query_plan
         return result
 
     def _macro_description(self, clang, cursor):
@@ -858,20 +941,20 @@ class RoleFacts:
             matcher = self._macro_matcher(description)
             if key not in queries[matcher]:
                 queries[matcher].append(key)
-        if len(queries) > MACRO_OWNER_TRANSPORT["maximum_owners"]:
-            raise NativeRoleError("native intermediate macro owner query count exceeds its bound")
         evidence, matchers = [], sorted(queries)
-        size = MACRO_OWNER_TRANSPORT["batch_size"]
-        for start in range(0, len(matchers), size):
-            batch = matchers[start:start + size]
-            result = query_capture(clang, tu, self.source,
-                                   queries=("set bind-root false", "set traversal IgnoreUnlessSpelledInSource",
-                                            "set output diag", *("match " + matcher for matcher in batch)),
+        # Retain the complete deterministic census before the first native
+        # supplement. Observers may persist this plain-data plan on failure.
+        self.macro_query_plan = _macro_query_plan(matchers)
+        entries = {item["label"]: item for item in self.macro_query_plan["selectors"]}
+        for transaction in self.macro_query_plan["transactions"]:
+            groups = [self.macro_query_plan["groups"][index] for index in transaction["groups"]]
+            result = query_capture(clang, tu, self.source, queries=tuple(transaction["queries"]),
                                    transport_id=MACRO_OWNER_TRANSPORT["id"], timeout=timeout, max_bytes=max_bytes)
-            sections = _sections(result["raw_output"].decode(), expected_sections=len(batch))
+            records = _macro_records(result["raw_output"].decode(), groups)
             evidence.append({"raw_output": result["raw_output"].decode(), "receipt": result["receipt"]})
-            for matcher, records in zip(batch, sections):
-                stacks = [self._stack(_diagnostic(record, ("macro-owner",))["macro-owner"]) for record in records]
+            for label, raw_stacks in records.items():
+                matcher = entries[label]["matcher"]
+                stacks = [self._stack(stack) for stack in raw_stacks]
                 for key in queries[matcher]:
                     description = descriptions[key]
                     candidates = self.intermediate_owners[description["kind"], tuple(tuple(p) for p in description["begin"])]
