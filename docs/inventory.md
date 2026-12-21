@@ -341,3 +341,20 @@ private/unnamed types, generic/zero-parameter lambdas, macros, repeated includes
 profile visibility and failure handling. Mutation checks cover source,
 macro-dependency, command and post-parse disk changes. They do not claim a
 whole-library Seastar inventory or any proof result.
+
+Associated-role capture holds a private lexical query session across its base
+query and supplemental macro-owner batches. It reuses only original-buffer
+semantic-read preparation and one verified frozen-overlay CAPI replay. Each
+actual query still rereads original CAPI buffers and preprocessing/diagnostics,
+discovers current driver-only availability, reads probe bytes, verifies owned
+overlay bytes and physical aliases, runs closed dependency replay, compares
+diagnostics, and rechecks tools/caller and context before and after execution.
+A changed closure is rejected rather than adopted. Public `capture_query` calls
+each own a fresh session; no cache crosses TUs or capture lifetimes.
+
+The existing TU epoch token tracks wrapper lifetime only. It does not represent
+a native reparse revision. Session reuse separately verifies original invocation,
+parsed bytes, preprocessing and diagnostics. The CAPI wrapper has no reparse
+method; tests use the official native reparse API to demonstrate that a changed
+AST at the same handle/epoch is rejected, while an unchanged reparse can retain
+identical evidence. Disposed/replaced TUs are rejected before native access.
