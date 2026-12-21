@@ -232,6 +232,43 @@ class SourceRegistrationTests(unittest.TestCase):
                     self.assertEqual(evidence['skipped'], [])
                     self.assertEqual(evidence['test_files']['isolated_case.py'], hashlib.sha256(b'# original helper identity').hexdigest())
 
+    def test_parallel_source_run_preserves_module_fixtures_and_fails_on_a_skip(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / 'tests').mkdir()
+            (root / 'environment').mkdir()
+            (root / 'environment/toolchain.lock.json').write_text('{}')
+            (root / 'tests/test_parallel_fixture.py').write_text(
+                'import unittest\n'
+                'def setUpModule():\n'
+                '    global setup_complete\n'
+                '    setup_complete = True\n'
+                'class Fixture(unittest.TestCase):\n'
+                '    def test_setup(self):\n'
+                '        self.assertTrue(setup_complete)\n')
+            (root / 'tests/test_parallel_skip.py').write_text(
+                'import unittest\n'
+                'class Skip(unittest.TestCase):\n'
+                '    def test_skipped(self):\n'
+                '        self.skipTest("required fixture skipped")\n')
+            modules = ('test_parallel_fixture.py', 'test_parallel_skip.py')
+            output = root / 'build/output'
+            arguments = ['ci.py', 'source', '--source-workers', '2', '--output-directory', str(output)]
+            git = [subprocess.CompletedProcess([], 0, 'a' * 40), subprocess.CompletedProcess([], 0, '')]
+            with patch.object(ci, 'ROOT', root), patch.dict(ci.SUITES, {'source': modules}), \
+                    patch.dict(ci.SUPPORT, {'source': ()}), patch.object(sys, 'argv', arguments), \
+                    patch.object(sys, 'path', sys.path.copy()), patch.object(ci.subprocess, 'run', side_effect=git), \
+                    redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                self.assertEqual(ci.main(), 1)
+            record = json.loads((output / 'tests.json').read_text())
+            self.assertEqual(record['selected_test_ids'],
+                             ['test_parallel_fixture.Fixture.test_setup', 'test_parallel_skip.Skip.test_skipped'])
+            self.assertEqual(record['source_workers'], 2)
+            self.assertEqual(record['tests_run'], 2)
+            self.assertEqual(record['errors'], [])
+            self.assertEqual(record['failures'], [])
+            self.assertEqual([entry['reason'] for entry in record['skipped']], ['required fixture skipped'])
+
 
 class ProofSelectionTests(unittest.TestCase):
     TOOL = 'test_verification.VerificationTests.test_actual_during_bazel_build_tool_change_invalidates_fresh_report'
