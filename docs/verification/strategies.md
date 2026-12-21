@@ -170,3 +170,28 @@ verification pipeline. `verify` defaults to the full proof scope.
 Tests can retain their actual source, generated projects, statements and checker
 logs by setting `CPP_CONTRACTS_TEST_ARTIFACTS` to a fresh artifact directory.
 Without that setting their temporary test directories are cleaned normally.
+
+An installed extension can retain complete native observations separately from
+semantic IR through the explicit `source_evidence` argument to `verify` or
+`assess_source_contracts`. The same collector must be `extension.evidence`, and
+`extension.implementation_identity()["evidence"]` must bind its stable identity.
+Its protocol version is 1, with `identity()`, `begin_stage(name)`, `snapshot()`,
+and `validate(snapshot, ir, *, stage)` methods. The validator returns `None` or
+raises; it cannot return a proof verdict. Identity binds installed collector and
+validator code and configuration, excluding mutable capture output.
+
+The shared assessor owns `initial` and `final` capture boundaries. It retains
+both complete snapshots and validation receipts in `source-evidence/`, plus a
+raw-retention manifest, including when extraction or validation fails. A failed
+stage never publishes a successful global report. Final snapshots that include
+previous stages must preserve the initial stage unchanged. Both semantic IR and
+typed contracts still undergo the exact existing freshness comparison. Raw
+observations do not enter the generated proof program or establish a theorem.
+
+For a direct `source_inputs` capture, pass `source_evidence`, a new
+`evidence_stage` name, and a fresh `evidence_directory`; its three-value return
+is unchanged. Source evidence options are not forwarded to inventory or lint.
+The installed extension validator owns complete descriptor/context/source/tool
+joins and classification of retained diagnostic extras. Native lifecycle
+receipts continue to require their genuine producer-specific sink and validator;
+the generic transport does not synthesize lifecycle observations.
