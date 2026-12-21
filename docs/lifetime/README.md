@@ -286,6 +286,23 @@ coverage lemma assembles the original universal return goal. These local proof
 premises add no executable precondition or public contract restriction, and
 the helpers retain the compiler's complete original context.
 
+For an emitted unsigned low-bit mask, the proof generator collects the exact
+operand from the independent target summary and instantiates
+`native.Bits.bit_and-two-pow-sub-one` at its mask width. This supplies the
+bitwise-mask/modulo equality without guessing an intermediate compiler-context
+field. Other masks remain unsupported by this summary pass. Mask-free return
+proofs keep their existing tactic and imports.
+
+A proof-only diagnostic checked this repair against the unchanged historical
+issue 15 wrap project at `2639cfb`: all twelve selectors, the arbitrary tail,
+the original return goal and the low-mask equation had axiom-free dependency
+censuses after both kernels checked the complete nine-folder input sequence.
+Rattle elaboration succeeded. The whole checker still exited 1 for unrelated
+loaded `Prim.Axiom.ac` and `Prim.Axiom.lem`; it was not a whole-command pass.
+The diagnostic did not recapture current source inputs, run a fresh high-level
+verification, build an executable or execute native code. Those boundaries
+remain separate from this checked proof repair.
+
 Rattle specification modules retain the exact serialized program and generic
 algebra, with only the package qualification changed. The independently traversed
 allocation and input receipts must agree before generation succeeds. Agreement of
