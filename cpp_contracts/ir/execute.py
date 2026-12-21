@@ -7,7 +7,6 @@ does not discharge source correspondence, safety for all inputs, or progress.
 from dataclasses import dataclass, asdict
 
 from .schema import IRError, validate
-from .identity import implementation_identity
 
 
 @dataclass(frozen=True)
@@ -383,7 +382,9 @@ def execute(report, profile_id, function_id, arguments, *, step_limit=10000, all
     object identities and lifetimes. Allocation failure can be injected explicitly.
     """
     validate(report)
-    if report["implementation"]["fingerprint"] != implementation_identity()["fingerprint"]:
+    from .extract import current_implementation
+    if report["implementation"]["fingerprint"] != current_implementation(
+            selected_definitions=tuple(report.get("selected_definitions", [])))["fingerprint"]:
         raise IRError("IR extractor/semantics implementation changed; re-extract before execution")
     if (type(step_limit) is not int or step_limit <= 0
             or (allocation_failure_at is not None and (type(allocation_failure_at) is not int or allocation_failure_at < 1))):
@@ -391,7 +392,8 @@ def execute(report, profile_id, function_id, arguments, *, step_limit=10000, all
     profile = next((profile for profile in report["profiles"] if profile["id"] == profile_id), None)
     if profile is None or profile["status"] != "extracted":
         raise IRError("profile was not extracted")
-    machine = Machine(profile["functions"], step_limit, allocation_failure_at, profile_id.rsplit("-", 1)[0])
+    machine = Machine([*profile["functions"], *profile.get("supporting_definitions", [])],
+                      step_limit, allocation_failure_at, profile_id.rsplit("-", 1)[0])
     function = machine.functions.get(function_id)
     if function is None:
         raise IRError("unknown canonical function identity")

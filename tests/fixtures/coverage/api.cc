@@ -1,0 +1,2 @@
+#include "api.hh"
+int increment(int value) { return value + 1; }

@@ -5,9 +5,11 @@ import hashlib
 from pathlib import Path
 import re
 
-from cpp_contracts.inventory import SourceContext, canonical_identity, driver_identity, function_cursors
+from cpp_contracts.inventory import InventoryError, SourceContext, canonical_identity, driver_identity, function_cursors
 from cpp_contracts.inventory.clang import Clang, String, Type
 from cpp_contracts.inventory.extract import FUNCTION_KINDS
+from cpp_contracts.inventory.native_roles import NativeRoleError, backend_identity, capture as capture_roles
+from cpp_contracts.inventory.native_replay import NativeReplayError
 
 
 RECORDS = {"StructDecl", "ClassDecl", "UnionDecl", "ClassTemplate", "ClassTemplatePartialSpecialization"}
@@ -43,9 +45,16 @@ def source_types(report, library=None):
     if clang.string(clang.getClangVersion()) != report["toolchain"]["libclang"]:
         raise SourceError("libclang differs from inventoried toolchain")
     def check_toolchain():
+        if "native_role_backend" not in report["toolchain"]:
+            raise SourceError("legacy inventory has no native role backend receipt; regenerate inventory")
+        try:
+            roles = backend_identity()
+        except NativeRoleError as error:
+            raise SourceError(str(error)) from error
         if (driver_identity() != report["toolchain"].get("driver_executable") or
-                clang.library_identity() != report["toolchain"].get("libclang_library")):
-            raise SourceError("Clang driver or loaded-library file differs from inventory; regenerate inventory")
+                clang.library_identity() != report["toolchain"].get("libclang_library") or
+                roles != report["toolchain"].get("native_role_backend")):
+            raise SourceError("Clang driver, library or native role backend differs from inventory; regenerate inventory")
     check_toolchain()
     clang._bind("getTypeKindSpelling", String, C.c_uint)
     clang._bind("getPointeeType", Type, Type)
@@ -55,6 +64,7 @@ def source_types(report, library=None):
     clang._bind("isConstQualifiedType", C.c_uint, Type)
     records, functions, scalar_types, readonly_types = {}, {}, {}, set()
     source = SourceContext(root, report["scope"]["include_prefixes"], exclude_prefixes=report["scope"].get("exclude_prefixes", ()))
+    source.native_role_backend = report["toolchain"]["native_role_backend"]
 
     def remember_scalar(type_):
         spelling = re.sub(r"^(?:(?:const|volatile)\s+)+", "", type_["cpp"])
@@ -117,7 +127,10 @@ def source_types(report, library=None):
             for operand in clang.children(cursor):
                 type_data(clang.getCursorType(operand))
         if not only_records and not source.exclusion(clang.location(location)["file"]):
-            identifier, _, _ = canonical_identity(clang, cursor, source)
+            try:
+                identifier, _, _ = canonical_identity(clang, cursor, source)
+            except InventoryError as error:
+                raise SourceError(str(error)) from error
             if identifier in entries:
                 entry = entries[identifier]
                 parameters = [type_data(clang.getCursorType(c)) for c in clang.children(cursor) if clang.kind(c) == "ParmDecl"]
@@ -169,6 +182,11 @@ def source_types(report, library=None):
         for command in profile["translation_units"]:
             if command["status"] != "parsed":
                 continue
+            directories = [argument[len("-working-directory="):] for argument in command["arguments"]
+                           if argument.startswith("-working-directory=")]
+            if len(directories) != 1:
+                raise SourceError("inventory has no exact original working directory; regenerate inventory")
+            source.working_directory = Path(directories[0])
             source.constraint_cache.clear()
             with clang.parse(root / command["file"], command["arguments"]) as tu:
                 if any(d["severity"] >= 3 for d in tu.diagnostics()):
@@ -179,9 +197,17 @@ def source_types(report, library=None):
                     content = clang.file_contents(tu.handle, root / dependency["path"])
                     if hashlib.sha256(content).hexdigest() != dependency["sha256"]:
                         raise SourceError(f"stale inventory input: {dependency['path']}")
+                if command.get("native_roles", {}).get("kind") == "native-associated-roles":
+                    try:
+                        tu._native_role_facts = capture_roles(clang, tu, source)
+                    except NativeReplayError as error:
+                        raise SourceError(str(error)) from error
                 visit(clang.getTranslationUnitCursor(tu.handle), entries, only_records=True)
                 for cursor, _ in function_cursors(clang, tu, source):
                     visit(cursor, entries)
+                actual_roles = getattr(tu, "native_role_receipt", {"status": "not-needed; no role-sensitive declarations"})
+                if actual_roles != command.get("native_roles"):
+                    raise SourceError("native source-role evidence differs from inventory; regenerate inventory")
         missing = entries.keys() - functions.keys()
         if missing:
             raise SourceError("original AST binding missing: " + ", ".join(sorted(missing)))
