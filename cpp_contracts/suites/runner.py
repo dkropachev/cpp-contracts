@@ -62,8 +62,8 @@ class Suite:
                 raise SuiteError("cases require a checked positive result or checked counterevidence")
             if case.expected_outcome == "conditional" and not case.external_assumptions:
                 raise SuiteError("a conditional case must name its external assumptions")
-            if case.expected_outcome != "conditional" and case.external_assumptions:
-                raise SuiteError("external assumptions require a conditional case")
+            if case.expected_outcome == "proved" and case.external_assumptions:
+                raise SuiteError("a proved positive case cannot declare external assumptions")
             if len(set(case.external_assumptions)) != len(case.external_assumptions):
                 raise SuiteError("duplicate external assumption")
             if case.expected_outcome == "violated":

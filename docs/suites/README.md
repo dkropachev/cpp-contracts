@@ -21,8 +21,11 @@ records. Each area needs a positive case. A negative case requires the verifier'
 `violated` outcome, checked concrete counterevidence, and checked independent MIR
 correspondence. A timeout, unsupported target, absent tool, failed proof, or
 unexamined profile cannot pass a negative case. Conditional positives must name
-exactly their allowed external assumptions. Incomplete internal bodies and
-internal callee axioms cannot pass. Case labels organize reviewed obligations;
+exactly their allowed external assumptions. A negative case may declare the
+external assumptions on which its checked violation depends; its binding must
+match that list exactly. This does not make the violation unconditional or
+remove the counterevidence and MIR requirements. Proved positives cannot declare
+such assumptions. Incomplete internal bodies and internal callee axioms cannot pass. Case labels organize reviewed obligations;
 labels do not establish that a theorem covers an area. Review must inspect the
 actual typed clauses, theorem, state relation and dependency closure.
 

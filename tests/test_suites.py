@@ -90,6 +90,37 @@ class SuitePolicyTests(unittest.TestCase):
             with self.subTest(change=change):
                 self.assertEqual(self.select(report, ir)["status"], "incomplete")
 
+    def test_negative_boundary_assumptions_are_explicit_exact_and_still_require_mir(self):
+        boundary = ("declared-external-boundary",)
+        negative = replace(self.suite.cases[1], external_assumptions=boundary)
+        suite = replace(self.suite, cases=(self.suite.cases[0], negative))
+        suite.validate()
+        report = copy.deepcopy(self.verification)
+        report["external_assumptions"] = list(boundary)
+        row = report["profiles"][0]["functions"][1]
+        row["binding"]["external_assumptions"] = list(boundary)
+        selected = _select(suite, report, self.ir)
+        self.assertEqual(selected["status"], "passed")
+        self.assertEqual(selected["cases"][1]["case"]["external_assumptions"], boundary)
+        self.assertEqual(selected["external_assumptions"], list(boundary))
+        for change in ("missing-boundary", "different-boundary", "mir", "counterevidence"):
+            changed = copy.deepcopy(report)
+            row = changed["profiles"][0]["functions"][1]
+            if change == "missing-boundary":
+                row["binding"]["external_assumptions"] = []
+            elif change == "different-boundary":
+                row["binding"]["external_assumptions"] = ["another-boundary"]
+            elif change == "mir":
+                row["checks"]["ir_to_rattle_mir"]["status"] = "unproved"
+            else:
+                row["counterevidence"]["status"] = "unproved"
+            with self.subTest(change=change):
+                self.assertEqual(_select(suite, changed, self.ir)["status"], "incomplete")
+        for positive in (replace(self.suite.cases[0], external_assumptions=boundary),
+                         replace(self.suite.cases[0], expected_outcome="conditional")):
+            with self.subTest(positive=positive), self.assertRaises(SuiteError):
+                replace(suite, cases=(positive, negative)).validate()
+
     def test_progress_is_separate_from_safety(self):
         report = self.select()
         self.assertEqual(report["status"], "passed")
