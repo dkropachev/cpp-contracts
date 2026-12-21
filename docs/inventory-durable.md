@@ -65,8 +65,9 @@ type_observations and macro_provenance. Their full values remain in the sealed
 store/archive. Complete TU records, including native evidence, are read one at a
 time. No source/receipt validation is skipped.
 
-`source_types` still reparses EVERY original TU with its exact arguments and
-compares full original/native evidence. Scaffold and lint each perform this
+`source_types` reparses every originally parsed TU with its exact arguments and
+compares full original/native evidence. Excluded commands and unexamined profiles
+retain their statuses and are not reparsed. Scaffold and lint each perform this
 expensive replay. Bootstrap calls both, so it performs two full-profile replays;
 an unchanged coverage check performs another. Plan finite deadlines and disk
 budgets for these stages separately. They are not cheap file reads. Typed
