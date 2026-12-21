@@ -40,3 +40,24 @@ The helper transcript also ends with the global rejection of
 `Prim.Axiom.ac` and `Prim.Axiom.lem`. A current report preserves this failure.
 The new arithmetic object is a value in the model. There is no corresponding
 compiler output or linked successor in this capture.
+
+## Combining the Program and both provider captures
+
+Pass three pairs of plan path and independently reviewed digest to
+`cpp_contracts.executable.composition.application.application_inputs`.
+The arguments are the original Program membership plan, the three-provider
+plan and the arithmetic helper plan, in that order. Review the plan digests
+and their module inventories independently of any saved result.
+
+The reader checks the common Program, requested exports, directory contents
+and whole-module identities. For each pair of consecutive directories in
+each original search path, the first must precede the second in the combined
+path. A cycle prevents composition. In the retained example, simply appending
+previously unseen directories would change lookup precedence. The ordered
+union contains 86 directories with 31,398 files and 22,122 reader views of
+14,036 distinct modules.
+
+The resulting list is suitable for preparing a new application check. It
+does not transfer prior proof status to the combined inputs. Adding a reader
+also changes the implementation fingerprint, so replay saved reports before
+using them with the updated package.
