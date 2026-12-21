@@ -196,6 +196,16 @@ jobs:
             timeout --kill-after=10s 120s python3 scripts/run_proof_ci.py \
               --recover --control-directory build/ci/preservation-exceptional-control
           fi
+      - name: Preserve positive failure data after exact owned cleanup
+        if: always()
+        run: |
+          if [[ -f build/ci/preservation-exceptional-control/nonce ]]; then
+            PYTHONPATH=scripts python3 - <<'PYCODE'
+          from pathlib import Path
+          from ci import retain_cleaned_positive
+          retain_cleaned_positive(Path('build/ci/preservation-exceptional'), Path('build/ci/preservation-exceptional-control'))
+          PYCODE
+          fi
       - name: Retain positive exceptional preservation evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -205,6 +215,7 @@ jobs:
             build/ci/preservation-exceptional/run.json
             build/ci/preservation-exceptional/tests.json
             build/ci/preservation-exceptional/resources.json
+            build/ci/preservation-exceptional/post-cleanup-retention.json
             build/ci/preservation-exceptional-preflight.json
             build/ci/preservation-exceptional-control
             build/ci/preservation-exceptional/retained

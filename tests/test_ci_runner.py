@@ -378,6 +378,57 @@ class ProofSelectionTests(unittest.TestCase):
         self.assertNotIn('--proof-selection bounded', job)
         self.assertNotIn('scripts/ci.py full', job)
 
+    def positive_retention_fixture(self, root):
+        directory, control = root / 'output', root / 'control'
+        directory.mkdir(); control.mkdir()
+        (control / 'nonce').write_text('a' * 32)
+        (control / 'container.id').write_text('b' * 64)
+        (control / 'cleanup.json').write_text(json.dumps({'status': 'completed', 'container_id': 'b' * 64, 'exact_nonce_absent': True}))
+        (control / 'command.json').write_text(json.dumps({'proof_selection': 'preservation-exceptional', 'arguments': ['docker', '--name', 'cpp-contracts-proof-' + 'a' * 32, '--label', run_proof_ci.LABEL + '=' + 'a' * 32, str(directory), 'preservation-exceptional']}))
+        origin = directory / 'proof-evidence/class-0000'
+        origin.mkdir(parents=True)
+        (origin / 'actual-input.json').write_text('retained input fixture, not a proof')
+        (origin / 'bazel-output').mkdir()
+        (origin / 'bazel-output/private').write_text('private cache fixture')
+        (origin / 'indirect').symlink_to(origin / 'actual-input.json')
+        return directory, control
+
+    def test_positive_failure_retention_requires_completed_exact_cleanup(self):
+        for change in ('absent', 'cid', 'selection', 'output', 'nonce'):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as temporary:
+                directory, control = self.positive_retention_fixture(Path(temporary))
+                if change in ('absent', 'cid'):
+                    p = control / 'cleanup.json'; value = json.loads(p.read_text())
+                    value['exact_nonce_absent' if change == 'absent' else 'container_id'] = False if change == 'absent' else 'c' * 64
+                else:
+                    p = control / 'command.json'; value = json.loads(p.read_text())
+                    if change == 'selection': value['proof_selection'] = 'bounded'
+                    elif change == 'nonce': value['arguments'][4] = run_proof_ci.LABEL + '=' + 'd' * 32
+                    else: value['arguments'][-2] = str(directory.parent / 'other-output')
+                p.write_text(json.dumps(value))
+                with patch.object(ci, 'retained_proof_evidence') as retain, self.assertRaises(ValueError):
+                    ci.retain_cleaned_positive(directory, control)
+                retain.assert_not_called()
+
+    def test_positive_failure_data_retains_without_running_or_overwriting_results(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory, control = self.positive_retention_fixture(Path(temporary))
+            original = b'{"state":"failed","original_exit":137}\n'
+            (directory / 'run.json').write_bytes(original)
+            with patch.object(ci.subprocess, 'run', side_effect=AssertionError('no execution')):
+                result = ci.retain_cleaned_positive(directory, control)
+            self.assertEqual(result['proof_status'], 'unproved')
+            self.assertEqual(list(result['files']), ['retained/proof-evidence/class-0000/actual-input.json'])
+            self.assertEqual((directory / 'run.json').read_bytes(), original)
+            self.assertFalse((directory / 'tests.json').exists())
+            (directory / 'tests.json').write_text(json.dumps({'proof_evidence': result['files']}))
+            with patch.object(ci, 'retained_proof_evidence') as retain:
+                ci.retain_cleaned_positive(directory, control)
+            retain.assert_not_called()
+            (directory / next(iter(result['files']))).write_text('changed artifact')
+            with self.assertRaisesRegex(ValueError, 'artifact changed'):
+                ci.retain_cleaned_positive(directory, control)
+
     def test_independent_workflow_job_uses_existing_runner_identity_bounds_and_valid_shell(self):
         workflow = (Path(__file__).parents[1] / '.github/workflows/contract-checks.yml').read_text()
         before, separator, job = workflow.partition('\n  tool-freshness-regression:\n')
@@ -406,7 +457,7 @@ class ProofSelectionTests(unittest.TestCase):
                 current = None
         if current is not None:
             blocks.append('\n'.join(current))
-        self.assertEqual(len(blocks), 10)
+        self.assertEqual(len(blocks), 11)
         for block in blocks:
             subprocess.run(['bash', '-n'], input=block, text=True, check=True, timeout=5)
 

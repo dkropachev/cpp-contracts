@@ -123,6 +123,52 @@ def retained_proof_evidence(run):
     return evidence
 
 
+def retain_cleaned_positive(directory, control):
+    """Data-only recovery after the accepted runner confirms exact cleanup.
+
+    Never dispatch a test/checker or modify the original run/test/proof result.
+    This explicit exceptional-only job step also retains failures when a killed
+    container could not finish its ordinary inside-CI artifact retention.
+    """
+    import json
+    import re
+    from types import SimpleNamespace
+    from run_proof_ci import LABEL
+    directory, control = Path(directory).resolve(), Path(control).resolve()
+    cleanup = json.loads((control / "cleanup.json").read_text())
+    command = json.loads((control / "command.json").read_text())
+    nonce = (control / "nonce").read_text().strip()
+    if (re.fullmatch("[0-9a-f]{32}", nonce) is None or cleanup.get("status") != "completed"
+            or cleanup.get("exact_nonce_absent") is not True
+            or command.get("proof_selection") != "preservation-exceptional"
+            or LABEL + "=" + nonce not in command["arguments"]
+            or "cpp-contracts-proof-" + nonce not in command["arguments"]
+            or Path(command["arguments"][-2]).resolve() != directory):
+        raise ValueError("positive artifact retention requires exact completed owned cleanup/output/selection")
+    cid = (control / "container.id").read_text().strip()
+    if re.fullmatch("[0-9a-f]{64}", cid) is None or cleanup.get("container_id") != cid:
+        raise ValueError("positive artifact retention CID differs from completed owned cleanup")
+    prior = directory / "tests.json"
+    if prior.is_file():
+        evidence = json.loads(prior.read_text())["proof_evidence"]
+        for name, expected in evidence.items():
+            path = directory / name
+            if (path.is_symlink() or not path.resolve().is_relative_to(directory)
+                    or hashlib.sha256(path.read_bytes()).hexdigest() != expected):
+                raise ValueError("previously retained positive artifact changed")
+        mode = "validated existing inside-CI retention"
+    else:
+        evidence = retained_proof_evidence(SimpleNamespace(directory=directory))
+        mode = "retained after interrupted inside-CI retention"
+    value = {"status": "retained", "proof_status": "unproved", "mode": mode,
+             "exact_owned_cleanup": cleanup, "files": evidence,
+             "limits": ["data retention only; no checker/test rerun or proof acceptance",
+                        "original failures/results remain unchanged"]}
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "post-cleanup-retention.json").write_text(json.dumps(value, indent=2) + "\n")
+    return value
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=tuple(SUITES))

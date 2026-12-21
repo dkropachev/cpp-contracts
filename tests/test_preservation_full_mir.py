@@ -89,8 +89,12 @@ def program_shape(project, scope):
         raise ValueError('original machine domain or literal compiler contract changed')
     for name in ('ast_to_ir_context_0', 'ast_to_mir_operand_context_0', 'ir_to_mir_operand'):
         line = next((line for line in obligations.splitlines() if line.startswith(name + ' :')), '')
-        if (not all('(p' + str(i) + ' : ℕ)' in line for i in range(3))
-                or 'p0 < 4294967296' not in line or 'p1 <' in line or 'p2 <' in line):
+        expected_domain = ['(p0 : ℕ)', '(p1 : ℕ)', '(p2 : ℕ)']
+        if name == 'ir_to_mir_operand':
+            expected_domain.append('(cell_index : ℕ)')
+        expected_domain.append('p0 < 4294967296')
+        actual_domain = [part.strip() for part in line.split(' : ', 1)[-1].split('→')[:-1]]
+        if actual_domain != expected_domain:
             raise ValueError('original full uint32/all-Nat source relation domain changed')
     selectors = {int(v) for v in re.findall(r'^pub selector_([0-9]+) ', mirror, re.M)}
     if (selectors != set(range(72)) or 'pub selector_tail ' not in mirror

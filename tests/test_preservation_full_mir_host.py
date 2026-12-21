@@ -88,7 +88,8 @@ class FullMirPreparationTests(unittest.TestCase):
             'object_relation': [None] * 10, 'input_relation': [0, 1, 2]}))
         (root / 'src/main.rt').write_text('pub fn verified(p0: u32, p1: u64, p2: u64, cell_index: u64) -> u64\n'
             ' ensures { result ≡ specs.source p0 p1 p2 cell_index }\n')
-        obligations = ''.join(name + ' : (p0 : ℕ) → (p1 : ℕ) → (p2 : ℕ) → p0 < 4294967296 → test\n'
+        obligations = ''.join(name + ' : (p0 : ℕ) → (p1 : ℕ) → (p2 : ℕ) → '
+            + ('(cell_index : ℕ) → ' if name == 'ir_to_mir_operand' else '') + 'p0 < 4294967296 → test\n'
             for name in ('ast_to_ir_context_0', 'ast_to_mir_operand_context_0', 'ir_to_mir_operand'))
         (root / 'antt/src/Lib.antt').write_text(obligations)
         (root / 'proofs/Lib.antt').write_text('from Rattle.checked.crate.needs use verified-returns-goal\n'
@@ -102,6 +103,7 @@ class FullMirPreparationTests(unittest.TestCase):
             ('src/main.rt', 'p1: u64', 'p1: u8'),
             ('src/main.rt', 'specs.source', 'other.source'),
             ('antt/src/Lib.antt', 'p0 < 4294967296 →', 'p0 < 4294967296 → p1 < 2 →'),
+            ('antt/src/Lib.antt', 'p0 < 4294967296 →', 'p0 < 4294967296 → p0 < 100 →'),
             ('proofs/Lib.antt', 'pub selector_71 ', 'pub missing_selector '),
             ('proofs/Lib.antt', 'pub selector_tail ', 'pub missing_tail '),
             ('proofs/Lib.antt', 'Rattle.checked.crate.needs', 'Rattle.other.crate.needs')]

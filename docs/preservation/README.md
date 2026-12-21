@@ -393,7 +393,9 @@ manual selection. That selection suppresses its other contract jobs for the
 request; ordinary PR/push and standard-manual jobs keep their existing behavior.
 It uses the accepted immutable public image and the existing monitored 2 CPU,
 12 GiB total memory/swap runner, one Bazel job, 12000 MiB scheduling bound and
-5400-second runner limit. A skip or a missing/changed registered helper or fixture
+5400-second runner limit. A data-only job step also retains interrupted positive
+inputs and logs after exact owned cleanup; it never reruns a test or changes the
+original failure result. A skip or a missing/changed registered helper or fixture
 fails the selection. Generated inputs, actual logs, checked artifacts, resource
 and owned cleanup records are retained by the existing CI mechanism. Private
 Bazel trees and Git metadata are excluded; regular standalone proof-cache files
