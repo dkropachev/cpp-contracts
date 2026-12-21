@@ -157,10 +157,24 @@ supporting body stays incomplete; its signature is never an axiom.
 The pinned native Clang 22 omits a returned-object destructor after a local
 destructor throws, contrary to [except.ctor/2](https://eel.is/c++draft/except.ctor#2).
 The valid-lifecycle regression retains this actual disagreement and the upstream
-[LLVM report](https://github.com/llvm/llvm-project/issues/124306). Its normative
+[LLVM report](https://github.com/llvm/llvm-project/issues/12658) and
+[duplicate](https://github.com/llvm/llvm-project/issues/124306). Its normative
 source/kernel outcome remains unchanged. That case has a **failed native
 acceptance boundary**, even when its source-model proof passes; the discrepancy
 is not a native verification success or a reason to weaken cleanup.
+
+Generated projects retain `specification/inputs/compiler-correspondence.json`.
+This source-effect report follows canonical ordinary and supporting callees and
+identifies completed record returns with active potentially throwing local,
+parameter or return-expression cleanup. It retains each return, cleanup and
+callee source occurrence. A `noexcept` destructor is an escape barrier; an
+unproved destructor effect is not silently considered nonthrowing. This is a
+conservative inspection, including throws whose reachability it has not proved.
+Neither a feature match nor the absence of one establishes native code
+correctness. Every such report remains `unproved`; it supplies no proof verdict,
+changes no source contract, and does not change the lifetime model. The failed
+native fixture observation is separate from this generic source inspection and
+from the independent generated Rattle/MIR relation.
 
 ## Generic source components
 
