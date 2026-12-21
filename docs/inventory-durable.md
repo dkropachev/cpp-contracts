@@ -34,7 +34,7 @@ without constructing the entire JSON string in memory. After final validation,
 `manifest.json` is the atomic completion marker. A final archive without that
 marker is not a completed result.
 
-The manifest binds every inventory/contracts/coverage implementation module,
+The manifest binds Python/SQLite versions, every inventory/contracts/coverage implementation module,
 exact configuration file bytes, database/archive bytes, complete logical report,
 profile inputs and journal counts. Readers reject symlinks, nonregular or aliased
 artifact files, unexpected journal paths, corruption, missing/reordered records,

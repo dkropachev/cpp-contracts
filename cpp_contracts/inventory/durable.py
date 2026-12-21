@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import sqlite3
 import stat
+import sys
 import tempfile
 
 from .extract import InventoryError, Source, _arguments, _inventory, digest
@@ -26,9 +27,10 @@ def implementation_identity():
     root = Path(__file__).resolve().parents[1]
     # These are the complete installed Python implementation surfaces consumed
     # by extraction, storage and explicit annotation/coverage access.
-    return [{"module": str(p.relative_to(root)), "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
-            for package in ("inventory", "contracts", "coverage")
-            for p in sorted((root / package).rglob("*.py"))]
+    return {"python": sys.version, "sqlite": sqlite3.sqlite_version,
+            "modules": [{"module": str(p.relative_to(root)), "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+                        for package in ("inventory", "contracts", "coverage")
+                        for p in sorted((root / package).rglob("*.py"))]}
 
 
 class _Array:
@@ -153,7 +155,18 @@ class _Database:
         return json.loads(payload)
 
     def keys(self, collection):
-        return (row[0] for row in self.connection.execute("SELECT key FROM records WHERE collection=? ORDER BY key", (collection,)))
+        # Finalization updates payloads while traversing canonical keys. Do not
+        # leave a mutable-table SELECT cursor active across those updates.
+        previous = ""
+        while True:
+            rows = self.connection.execute(
+                "SELECT key FROM records WHERE collection=? AND key>? ORDER BY key LIMIT 128",
+                (collection, previous)).fetchall()
+            if not rows:
+                return
+            previous = rows[-1][0]
+            for row in rows:
+                yield row[0]
 
     def count(self, collection):
         return self.connection.execute("SELECT count(*) FROM records WHERE collection=?", (collection,)).fetchone()[0]
