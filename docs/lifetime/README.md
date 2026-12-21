@@ -167,7 +167,9 @@ Generated projects retain `specification/inputs/compiler-correspondence.json`.
 This source-effect report follows canonical ordinary and supporting callees and
 identifies completed record returns with active potentially throwing local,
 parameter or return-expression cleanup. It retains each return, cleanup and
-callee source occurrence. A `noexcept` destructor is an escape barrier; an
+callee source occurrence, including scalar allocation failure inside cleanup.
+Full-expression temporary cleanup does not remove a declaration from its enclosing
+lexical cleanup scope. A `noexcept` destructor is an escape barrier; an
 unproved destructor effect is not silently considered nonthrowing. This is a
 conservative inspection, including throws whose reachability it has not proved.
 Neither a feature match nor the absence of one establishes native code
