@@ -1,0 +1,28 @@
+# Conditional function providers
+
+Use `cpp_contracts.executable.composition.providers.assess_providers` with
+the provider kernel plan path and an independently reviewed `reviewed_sha256`.
+Keep that pin with the review record. Reading the pin from a saved report
+would let the report choose which execution the caller trusts.
+
+The reader checks the frontend and independent kernel records, complete
+ordered cache closure, original sixteen-crate context, source views and all
+101 requested exports. It checks the exact printed types of three selected
+families. Each requires the caller to establish membership of the original
+function in the Program and the corresponding direct needs in the chosen
+link tables. Each conclusion supplies `HoldsFunction` for its definition list.
+Occurrences in the dependency listing cannot supply a statement's axiom
+report. Both kernel phases must cover every input in order.
+
+The retained run printed 101 immediate axiom reports with no axioms.
+The whole checker exited 1 on the final global check for `Prim.Axiom.ac` and
+`Prim.Axiom.lem`. The reader preserves that exit and diagnostic. The selected
+statements remain conditional on the original capture, publication, trusted
+kernels and enabled native extensions. Host replay checks the captured image
+views and locally readable inputs. It does not launch a new proof job.
+
+After a JSON round trip, call `revalidate_providers(report, plan_path,
+reviewed_sha256=pin)` with the same independent review record. A current
+report still has outcome `unproved`. The concrete Program and Choices
+application, arithmetic provider, source preservation, linking, loading and
+runtime obligations require separate evidence. No executable is certified.
