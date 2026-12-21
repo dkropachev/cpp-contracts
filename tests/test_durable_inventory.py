@@ -157,6 +157,30 @@ class DurableInventoryTests(unittest.TestCase):
         self.assertEqual(result['status'], 'failed')
         self.assertIn('stale-inventory', [d['code'] for d in result['diagnostics']])
 
+    def test_actual_cross_tu_conflict_preserves_original_failure(self):
+        with (self.root / 'api.hh').open('a') as stream:
+            stream.write('\n#ifdef SECOND\nint conflict() noexcept;\n#else\nint conflict();\n#endif\n')
+        self.commands[1]['arguments'].insert(1, '-DSECOND')
+        self.commands_path.write_text(json.dumps(self.commands))
+        expected = self.extract()
+        self.assertEqual(expected['profiles'][0]['status'], 'unsupported')
+        self.assertIn('conflicting canonical', expected['profiles'][0]['reason'])
+        self.extract(durable=True)
+        self.assertEqual(self.read_report(), expected)
+
+    def test_actual_native_role_receipt_mismatch_is_not_a_storage_success(self):
+        self.extract(durable=True)
+        scaffold_durable(self.output)
+        from cpp_contracts.contracts.source import capture_roles
+        def mismatch(clang, tu, source):
+            result = capture_roles(clang, tu, source)
+            tu.native_role_receipt['fingerprint'] = 'not-the-observed-receipt'
+            return result
+        with patch('cpp_contracts.contracts.source.capture_roles', mismatch):
+            result = lint_durable(self.output)
+        self.assertEqual(result['status'], 'failed')
+        self.assertIn('native source-role evidence differs', result['diagnostics'][0]['message'])
+
     def test_interruption_never_publishes_manifest_or_report(self):
         original = _Storage.profile
         def interrupt(storage, identifier, result):

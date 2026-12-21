@@ -1059,6 +1059,8 @@ def _inventory(source_root, compilation_database, profiles, toolchain_lock, *, s
                         _merge(entries, entry)
                     for reason, count in excluded.items():
                         result["excluded"][reason] = result["excluded"].get(reason, 0) + count
+                    if _storage is not None:
+                        _storage.checkpoint()
             if result["status"] == "inventoried":
                 if not dependencies:
                     result.update(status="unexamined", reason="no in-scope translation units")

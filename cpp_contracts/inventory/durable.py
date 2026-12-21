@@ -142,7 +142,6 @@ class _Database:
         payload = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
         self.connection.execute("INSERT OR REPLACE INTO records VALUES(?,?,?,?)",
                                 (collection, key, payload, hashlib.sha256(payload.encode()).hexdigest()))
-        self.connection.commit()
 
     def get(self, collection, key):
         row = self.connection.execute("SELECT payload,sha FROM records WHERE collection=? AND key=?", (collection, key)).fetchone()
@@ -275,9 +274,12 @@ class _Storage:
             result.append(entry)
         return result
 
-    def flush(self):
+    def checkpoint(self):
         for value in self.lists:
             value.flush()
+        self.database.connection.commit()
+
+    flush = checkpoint
 
 
 def _atomic_json(path, value):
@@ -343,7 +345,7 @@ def inventory_durable(directory, source_root, compilation_database, profiles, to
         manifest = {"schema_version": 1, "kind": "durable-source-inventory", "implementation": identity,
                     "inputs": inputs, "report": metadata, "collections": collections,
                     "logical_report_sha256": logical_hash,
-                    "files": {name: _file_hash(directory / name) for name in ("records.sqlite", "inventory.json.gz")}}
+                    "files": {name: _file_hash(directory / name) for name in ("records.sqlite", "inventory.json.gz", "incomplete.json")}}
         manifest["fingerprint"] = digest(manifest)
         _atomic_json(directory / "manifest.json", manifest)
         return directory / "manifest.json"
@@ -365,7 +367,7 @@ class DurableInventory:
         if (m.get("kind") != "durable-source-inventory" or m.get("schema_version") != 1
                 or m.get("fingerprint") != digest({k: v for k, v in m.items() if k != "fingerprint"})
                 or m.get("implementation") != implementation_identity()
-                or set(m.get("files", {})) != {"records.sqlite", "inventory.json.gz"}):
+                or set(m.get("files", {})) != {"records.sqlite", "inventory.json.gz", "incomplete.json"}):
             raise DurableError("invalid or stale durable inventory manifest")
         self.manifest_hash = _file_hash(self.directory / "manifest.json")
         self.check_current()
@@ -408,8 +410,11 @@ class DurableInventory:
         definitions = inputs["profiles"]
         declared = {f"{dialect}-{mode}": (dialect, flags) for dialect in definitions["dialects"]
                     for mode, flags in definitions["modes"].items()}
-        if [p["id"] for p in report["profiles"]] != list(declared):
-            raise DurableError("durable declared profile order differs")
+        identifiers = [p["id"] for p in report["profiles"]]
+        # Mode objects are serialized with sorted keys; the ordered profile
+        # ARRAY, retained in the full logical seal, is authoritative for order.
+        if len(identifiers) != len(declared) or set(identifiers) != set(declared):
+            raise DurableError("durable declared profiles differ")
         source = Source(report["source_root"], report["scope"]["include_prefixes"],
                         exclude_prefixes=report["scope"].get("exclude_prefixes", ()))
         if report["profile_definitions"] != inputs["profiles"] or report["toolchain"]["lock_fingerprint"] != digest(inputs["lock"]):
@@ -446,6 +451,8 @@ class DurableInventory:
                 previous = entry["id"]
 
     def check_current(self):
+        if set(p.name for p in self.directory.iterdir()) != {*self.manifest["files"], "manifest.json"}:
+            raise DurableError("unexpected durable journal or artifact path")
         if implementation_identity() != self.manifest["implementation"]:
             raise DurableError("durable inventory installed implementation changed")
         if _file_hash(self.directory / "manifest.json") != self.manifest_hash:
