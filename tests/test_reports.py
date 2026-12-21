@@ -148,6 +148,72 @@ class HistoricalReportTests(unittest.TestCase):
         self.assertEqual(report['current_proof_status'], 'unproved')
         self.assertEqual(report['artifacts']['verification.json'], proof)
 
+    def test_producer_progress_string_renders_without_promoting_progress(self):
+        progress = 'no bounded-safety, termination or eventual-completion claims are inferred'
+        for kind in ('checked-verification', 'source-contract-assessment'):
+            with self.subTest(kind=kind):
+                run = self.run_record()
+                proof = {'schema_version': 1, 'kind': kind, 'status': 'unproved', 'progress': progress,
+                         'profiles': [{'id': 'examined', 'status': 'checked', 'functions': []}]}
+                run.add('verification.json', proof)
+                run.finish(1)
+                report = summarize(run.directory)
+                self.assertIn('progress: ' + progress, render_text(report))
+                self.assertEqual(report['artifacts']['verification.json'], proof)
+
+    def test_absent_partial_or_changed_fingerprints_do_not_join_dependency_closure(self):
+        fields = ('source_fingerprint', 'dependency_fingerprint', 'ir_fingerprint')
+        full = dict.fromkeys(fields, 'a' * 64)
+        for binding, recorded, joined in (({}, {}, False),
+                ({fields[0]: 'a' * 64}, {fields[0]: 'a' * 64}, False),
+                (dict.fromkeys(fields, 'b' * 64), full, False), (full, full, True)):
+            with self.subTest(binding=binding, recorded=recorded):
+                ir = {'profiles': [{'id': 'examined', 'functions': [{
+                    'id': 'target', 'closure_status': 'extracted', 'dependencies': ['internal'], **recorded}]}]}
+                proof = {'schema_version': 1, 'kind': 'checked-verification', 'status': 'unproved',
+                         'profiles': [{'id': 'examined', 'status': 'checked', 'functions': [{
+                             'target_id': 'target', 'outcome': 'unproved', 'annotation_status': 'ready',
+                             'binding': binding}]}]}
+                function = overview(proof, ir)['profiles'][0]['functions'][0]
+                self.assertEqual(function['dependency_status'], 'extracted' if joined else 'not-recorded')
+                self.assertEqual(function['dependencies'], ['internal'] if joined else [])
+
+    def test_legacy_ir_metadata_and_function_identities_are_checked(self):
+        for version in (1, 2):
+            original = {'schema_version': version, 'kind': 'verification-ir', 'semantics': 'historical',
+                        'implementation': {'fingerprint': 'a' * 64},
+                        'profiles': [{'id': 'examined', 'status': 'extracted', 'functions': [{'id': 'target'}]}]}
+            self.assertEqual(overview(original)['profiles'][0]['function_count'], 1)
+            for mutate in (lambda r: r.pop('semantics'), lambda r: r.update(implementation={}),
+                           lambda r: r['profiles'][0].update(functions=[{}]),
+                           lambda r: r['profiles'][0].update(functions=[{'id': 'target'}, {'id': 'target'}])):
+                value = copy.deepcopy(original)
+                mutate(value)
+                with self.subTest(version=version, mutation=mutate):
+                    run = self.run_record()
+                    run.add('ir.json', value)
+                    run.finish(1)
+                    code, stdout, stderr = self.report(run)
+                    self.assertEqual(code, 2)
+                    self.assertEqual(stdout, '')
+                    self.assertIn('tool-error', stderr)
+
+    def test_registered_resource_preflight_is_inspectable_in_both_formats(self):
+        for status in ('passed', 'failed', 'tool-error'):
+            with self.subTest(status=status):
+                resources = {'schema_version': 1, 'kind': 'proof-resource-preflight', 'scope': 'container',
+                             'status': status, 'failures': ['insufficient memory'] if status == 'failed' else []}
+                if status == 'tool-error':
+                    resources['diagnostic'] = 'cgroup unavailable'
+                run = self.run_record()
+                run.add('resources.json', resources)
+                run.finish(0 if status == 'passed' else 2)
+                code, stdout, stderr = self.report(run)
+                self.assertEqual(code, 0 if status == 'passed' else 2, stderr)
+                report = json.loads(stdout)
+                self.assertEqual(report['artifacts']['resources.json'], resources)
+                self.assertIn('resource scope: container', render_text(report))
+
 
 if __name__ == "__main__":
     unittest.main()

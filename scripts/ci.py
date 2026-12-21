@@ -3,7 +3,6 @@
 
 import argparse
 import hashlib
-import json
 import os
 from pathlib import Path
 import shutil
@@ -19,7 +18,7 @@ from cpp_contracts.runs import Run
 from proof_resources import inspect_resources
 
 
-SOURCE_FILES = ("test_inventory.py", "test_contracts.py", "test_coverage.py", "test_ir.py", "test_cli.py", "test_cli_options.py", "test_cli_suites.py", "test_suites.py", "test_reports.py", "test_proof_resources.py")
+SOURCE_FILES = ("test_inventory.py", "test_contracts.py", "test_coverage.py", "test_ir.py", "test_cli.py", "test_cli_options.py", "test_cli_suites.py", "test_suites.py", "test_reports.py", "test_proof_resources.py", "test_cli_process.py")
 FULL_PROOF_FILES = ("test_verification.py", "test_verification_resources.py", "test_verification_selection.py",
     "test_verification_evidence.py", "test_cli_proof.py", "test_native_capture.py", "test_native_query.py",
     "test_native_roles.py", "test_selected_definitions.py", "test_lifetime.py", "test_lifetime_adapters.py",
@@ -38,7 +37,8 @@ BOUNDED_PROOF_TESTS = ("test_cli_proof.CliProofTests.test_real_cli_positive_chec
     "test_verification.VerificationTests.test_actual_during_bazel_build_source_change_invalidates_fresh_report",
     "test_verification.VerificationTests.test_missing_checker_reports_tool_error_without_proof")
 SUITES = {"source": SOURCE_FILES, "proof": ("test_cli_proof.py", "test_verification.py"), "full": FULL_PROOF_FILES}
-SUPPORT = {"source": ("contract_fixture.py", "fixtures/reports/lifetime-v4.json.gz"), "proof": (), "full": ()}
+SUPPORT = {"source": ("contract_fixture.py", "cli_process.py", "fixtures/reports/lifetime-v4.json.gz"),
+           "proof": ("cli_process.py",), "full": ("cli_process.py",)}
 
 
 def retained_proof_evidence(run):

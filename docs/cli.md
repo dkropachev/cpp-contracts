@@ -29,7 +29,7 @@ into its own new directory.
 
 | Exit | Meaning |
 | --- | --- |
-| `0` | The requested check passed in the selected inputs. Inventory requires every explicitly selected profile to be inventoried. Verification requires its actual checked result to be proved and each selected profile checked. |
+| `0` | The requested check passed in the selected inputs. Inventory requires every explicitly selected profile to be inventoried. Ordinary verification requires a proved result and each selected profile checked. With `--suite`, exit 0 instead means the declared suite cases passed; the complete shared report can remain globally incomplete. |
 | `1` | A completed check did not meet its gate: missing/stale/incomplete annotations, changed pending work, an unexamined selected profile, unsupported verification, or another non-proved proof outcome. Inspect the retained JSON for the exact distinction. |
 | `2` | Argument/input/tool error, unavailable or mismatched tool, malformed evidence, invalid output path, or interrupted run without a completed exit. |
 | `130` | A caught keyboard interruption. The new run is marked interrupted. |
@@ -194,7 +194,9 @@ annotation rows. Repeat `--checked-target PROFILE=ID` to select proof work withi
 the explicitly selected profiles. The backend still validates the whole input
 scope; unselected rows remain `unproved` with a selection reason, and partial
 full verification remains globally `incomplete` even if every selected target
-checks. This option cannot turn a partial result into exit 0.
+checks. Ordinary verification returns exit 1 for that partial result. With
+`--suite`, the suite case policy controls the exit code; it does not promote the
+shared partial report to proved.
 
 For `--strategy lifetime`, repeat `--native-lifecycle-owner ID` and
 `--builtin-target ID` to configure the installed `LifetimeEvidence` collector.
@@ -230,9 +232,11 @@ manifests must retain exits 130 and 2 respectively; inconsistent state/code
 records are malformed input and return exit 2.
 The reader supports historical scalar/record IR versions 1/2 and the installed
 record-lifetime v4 dialect. Version 4 is checked by its installed structural
-validator, including the exact semantics identity. Unknown versions or malformed
-IR return exit 2. This validation does not establish source correspondence or
-authenticate the historical producer.
+validator, including the exact semantics identity. Historical versions 1/2 have
+metadata and identity checks, not complete validation of every legacy node rule.
+Unknown versions, missing function identities and malformed v4 IR return exit 2.
+These checks do not establish source correspondence or authenticate the historical
+producer.
 
 The JSON report preserves the component artifacts rather than flattening away
 meaning. Source revisions/dirty state, exact profiles and toolchain, typed
@@ -319,6 +323,12 @@ proof. A failed or interrupted run remains incomplete or failed.
 The source workflow limits execution to30minutes with a40-minute job limit,
 based on the measured121-test local run of860.394seconds plus room for a cold
 image pull and slower hosted compute. It retains every source test.
+
+The Linux CLI proof regression uses an isolated child subreaper for its3900-second
+invocation deadline. On timeout or interruption, it kills and reaps its owned CLI
+and checker descendants, including separate sessions, with a10-second cleanup
+limit. Unresolved cleanup fails the regression. This is test-process ownership;
+it does not establish checker correctness or a proof result.
 Proof execution is bounded to
 90minutes with a95-minute controller limit, a120-minute job limit, a20-minute image-pull limit and time for retention. These
 bounds allow multiple cold traversals; actual local/hosted costs must still be

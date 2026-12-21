@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from cpp_contracts.cli import main, parser, run_verify, verification_selection, verification_strategy
+from cpp_contracts.cli import main, parser, run_source, run_verify, verification_selection, verification_strategy
 from cpp_contracts.runs import Run, RunError, load_run
 
 
@@ -131,6 +131,34 @@ class VerificationOptionsTests(unittest.TestCase):
                 manifest, artifacts = load_run(output)
                 self.assertEqual(artifacts['verification.json'], refusal)
                 self.assertEqual(manifest['verification_request']['checked_targets'], [['c++23-dev', self.target]])
+
+    def test_coverage_reparse_tool_error_has_distinct_cli_exit(self):
+        from cpp_contracts.coverage.policy import digest
+        baseline = {'schema_version': 1, 'kind': 'annotation-baseline'}
+        baseline['baseline_fingerprint'] = digest(baseline)
+        inventory = {'kind': 'source-inventory', 'schema_version': 1,
+                     'profiles': [{'id': 'c++23-dev', 'status': 'inventoried', 'functions': []}],
+                     'scope': {'whole_library_status': 'incomplete'}, 'profile_definitions': []}
+        options = self.options()
+        options.command = 'check-annotations'
+        options.configuration = None
+        options.base_revision = 'b' * 40
+        options.baseline_path = 'contracts/baseline.json'
+        for diagnostic, expected in [('tool-error', 2), ('stale-binding', 1)]:
+            with self.subTest(diagnostic=diagnostic):
+                run = Run(self.root / 'build' / diagnostic, self.root, 'check-annotations')
+                failed = {'status': 'failed', 'diagnostics': [{'code': diagnostic, 'message': 'reparse failed'}]}
+                # Use the real coverage policy: its second lint is where an
+                # inaccessible compiler library differs from a stale annotation.
+                with patch('cpp_contracts.inventory.inventory', return_value=inventory), \
+                        patch('cpp_contracts.contracts.lint', return_value={'status': 'passed'}), \
+                        patch('cpp_contracts.coverage.policy.lint', return_value=failed), \
+                        patch('cpp_contracts.cli.trusted_baseline', return_value=(baseline,
+                            {'schema_version': 1, 'kind': 'ci-baseline'})):
+                    self.assertEqual(run_source(options, run), expected)
+                run.finish(expected)
+                _, artifacts = load_run(run.directory)
+                self.assertEqual(artifacts['coverage.json']['diagnostics'], failed['diagnostics'])
 
 
 if __name__ == '__main__':

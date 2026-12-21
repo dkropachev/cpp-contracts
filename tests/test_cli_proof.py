@@ -8,6 +8,8 @@ import sys
 import tempfile
 import unittest
 
+from cli_process import run_owned
+
 from cpp_contracts.contracts import scaffold
 from cpp_contracts.contracts.sidecars import stub
 from cpp_contracts.inventory import inventory
@@ -58,8 +60,8 @@ class CliProofTests(unittest.TestCase):
 
         def invoke(name, expected, *extra):
             output = root / "build" / name
-            result = subprocess.run([sys.executable, "-m", "cpp_contracts", "verify", *map(str, common),
-                "--output-directory", str(output), *map(str, extra)], capture_output=True, text=True,
+            result = run_owned([sys.executable, "-m", "cpp_contracts", "verify", *map(str, common),
+                "--output-directory", str(output), *map(str, extra)],
                 timeout=3900, env={**os.environ, "PYTHONPATH": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1"})
             (root / (name + ".stdout.log")).write_text(result.stdout)
             (root / (name + ".stderr.log")).write_text(result.stderr)

@@ -2,8 +2,10 @@
 
 import json
 from pathlib import Path
+from queue import SimpleQueue
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -71,6 +73,96 @@ class ResourceTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "daemon unavailable"):
                     run_proof_ci.recover(control)
             self.assertFalse((control / "cleanup.json").exists())
+
+    def test_monitor_persistence_failure_survives_stale_successful_receipt(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            control = Path(temporary)
+            stop = threading.Event()
+            failures = SimpleQueue()
+            calls = 0
+            real_save = run_proof_ci.save
+            def save_then_fail(path, report):
+                nonlocal calls
+                calls += 1
+                if calls == 2:
+                    raise OSError('atomic receipt replacement failed')
+                real_save(path, report)
+            row = {'State': {'Pid': 123, 'OOMKilled': False}}
+            # No actual Docker/cgroup calls. One healthy persisted sample is
+            # followed by the exact formerly-unreported worker exception.
+            with patch.object(run_proof_ci, 'command', return_value=json.dumps([row])), \
+                    patch.object(run_proof_ci, 'cgroup_snapshot', return_value=[{}]), \
+                    patch.object(run_proof_ci, 'save', side_effect=save_then_fail), \
+                    patch.object(stop, 'wait', return_value=False):
+                watcher = threading.Thread(target=run_proof_ci.monitor, args=('owned', control, stop, failures))
+                watcher.start()
+                watcher.join(timeout=2)
+                self.assertFalse(watcher.is_alive())
+                messages = run_proof_ci.finish_monitor(stop, watcher, failures)
+            previous = json.loads((control / 'memory-monitor.json').read_text())
+            self.assertEqual(previous['samples'], 1)
+            self.assertEqual(previous['errors'], [])
+            self.assertTrue(previous['last_running'])
+            self.assertEqual(messages, ['OSError: atomic receipt replacement failed'])
+
+    def test_persistent_receipt_failure_does_not_skip_owned_cleanup(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            control = Path(temporary) / 'control'
+            arguments = ['run_proof_ci.py', '--control-directory', str(control),
+                         '--output-directory', str(Path(temporary) / 'output')]
+            with patch.object(sys, 'argv', arguments), \
+                    patch.object(run_proof_ci, 'frozen', return_value={}), \
+                    patch.object(run_proof_ci, 'save', side_effect=OSError('storage unavailable')), \
+                    patch.object(run_proof_ci, 'terminal_observation', side_effect=OSError('storage unavailable')), \
+                    patch.object(run_proof_ci, 'recover') as recover, \
+                    patch.object(run_proof_ci.signal, 'signal'):
+                # The final exit receipt cannot be persisted either. This is
+                # non-success, but cleanup has still been attempted exactly once.
+                with self.assertRaisesRegex(OSError, 'storage unavailable'):
+                    run_proof_ci.main()
+                recover.assert_called_once_with(control)
+
+    def test_unstarted_monitor_is_diagnostic_not_cleanup_exception(self):
+        watcher = threading.Thread(target=lambda: None)
+        failures = run_proof_ci.finish_monitor(threading.Event(), watcher, SimpleQueue())
+        self.assertEqual(len(failures), 1)
+        self.assertIn('memory monitor join failed: RuntimeError:', failures[0])
+
+    def test_controller_rejects_zero_child_exit_after_monitor_failure(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            control = Path(temporary) / 'control'
+            arguments = ['run_proof_ci.py', '--control-directory', str(control),
+                         '--output-directory', str(Path(temporary) / 'output')]
+            def command(argv, timeout=60):
+                if argv[:3] == ['docker', 'image', 'inspect']:
+                    return run_proof_ci.IMAGE_ID
+                if argv[:2] == ['docker', 'create']:
+                    return 'a' * 64
+                if argv[-1] == '--git-common-dir':
+                    return str(Path(__file__).resolve().parents[1] / '.git')
+                return ''
+            with patch.object(sys, 'argv', arguments), \
+                    patch.object(run_proof_ci, 'frozen', return_value={}), \
+                    patch.object(run_proof_ci, 'command', side_effect=command), \
+                    patch.object(run_proof_ci, 'inspect_resources', return_value={'status': 'passed'}), \
+                    patch.object(run_proof_ci.subprocess, 'Popen') as popen, \
+                    patch.object(run_proof_ci.threading, 'Thread') as thread, \
+                    patch.object(run_proof_ci, 'terminal_observation'), \
+                    patch.object(run_proof_ci, 'recover') as recover, \
+                    patch.object(run_proof_ci.signal, 'signal'):
+                def monitor_failed():
+                    run_proof_ci.save(control / 'memory-monitor.json', {
+                        'errors': [], 'last_running': {'state': {'Pid': 123}}, 'max_oom_kill_events': 0})
+                    thread.call_args.kwargs['args'][-1].put('OSError: replacement failed')
+                thread.return_value.start.side_effect = monitor_failed
+                thread.return_value.is_alive.return_value = False
+                popen.return_value.wait.return_value = 0
+                popen.return_value.poll.return_value = 0
+                self.assertEqual(run_proof_ci.main(), 2)
+                recover.assert_called_once_with(control)
+            result = json.loads((control / 'exit.json').read_text())
+            self.assertEqual(result['exit_code'], 2)
+            self.assertEqual(result['monitor_failures'], ['OSError: replacement failed'])
 
 
 if __name__ == "__main__":

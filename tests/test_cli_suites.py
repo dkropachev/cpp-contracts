@@ -86,12 +86,15 @@ class SuiteCliTests(unittest.TestCase):
                                           'external_assumptions': []},
                               'counterevidence': {'status': 'checked'}})
             definitions.append({'id': target, 'closure_status': 'extracted', 'dependencies': [], 'obligations': []})
-        ir = {'kind': 'verification-ir', 'schema_version': 1, 'profiles': [
+        ir = {'kind': 'verification-ir', 'schema_version': 1,
+              'semantics': 'synthetic-policy-only.v1', 'implementation': {'fingerprint': 'a' * 64}, 'profiles': [
             {'id': 'c++23-dev', 'status': 'extracted', 'functions': definitions},
             {'id': 'c++26-dev', 'status': 'unexamined', 'functions': []}]}
         report = {'schema_version': 1, 'kind': 'checked-verification', 'proof_scope': 'full',
                   'status': 'incomplete', 'trusted_components': ['synthetic-policy-only'],
-                  'external_assumptions': [], 'profiles': [
+                  'external_assumptions': [],
+                  'progress': 'no bounded-safety, termination or eventual-completion claims are inferred',
+                  'profiles': [
                       {'id': 'c++23-dev', 'status': 'checked', 'reason': None, 'functions': functions},
                       {'id': 'c++26-dev', 'status': 'unexamined', 'reason': 'not selected', 'functions': []}]}
         return ir, report

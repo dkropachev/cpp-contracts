@@ -168,7 +168,7 @@ def run_source(options, run):
     run.add("baseline.json", evidence)
     covered = check(current, baseline, library=options.library)
     run.add("coverage.json", covered)
-    return 0 if covered["status"] == "passed" else 1
+    return lint_exit(covered)
 
 
 def run_contracts(options, original, run):

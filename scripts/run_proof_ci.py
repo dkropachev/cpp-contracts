@@ -7,9 +7,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from queue import Empty, SimpleQueue
 import signal
 import subprocess
-import sys
 import threading
 import uuid
 
@@ -53,7 +53,7 @@ def recover(control):
     return result
 
 
-def monitor(cid, control, stop):
+def monitor_samples(cid, control, stop):
     report = {"samples": 0, "interval_seconds": 5, "max_memory_current_bytes": 0, "max_memory_peak_bytes": 0,
               "max_oom_kill_events": 0,
               "latest": None, "errors": []}
@@ -83,6 +83,40 @@ def monitor(cid, control, stop):
         save(control / "memory-monitor.json", report)
         if stop.wait(5):
             return
+
+
+def monitor(cid, control, stop, failures):
+    # Persistence failures must survive even when the monitor receipt cannot be
+    # written. A stale last successful sample cannot certify monitoring.
+    try:
+        monitor_samples(cid, control, stop)
+    except BaseException as error:
+        failures.put(type(error).__name__ + ": " + str(error))
+
+
+def finish_monitor(stop, watcher, failures):
+    stop.set()
+    messages = []
+    if watcher:
+        try:
+            watcher.join(timeout=20)
+        except Exception as error:
+            messages.append("memory monitor join failed: " + type(error).__name__ + ": " + str(error))
+    if watcher and watcher.is_alive():
+        messages.append("memory monitor did not stop within 20 seconds")
+    while True:
+        try:
+            messages.append(failures.get_nowait())
+        except Empty:
+            return messages
+
+
+def save_diagnostic(control, name, report, failures):
+    try:
+        save(control / name, report)
+    except Exception as error:
+        # A broken evidence directory cannot prevent owned container cleanup.
+        failures.append(name + ": " + type(error).__name__ + ": " + str(error))
 
 
 def frozen(root):
@@ -134,6 +168,8 @@ def main():
     code = 2
     watcher = None
     stop = threading.Event()
+    monitor_failures = SimpleQueue()
+    persistence_errors = []
     def interrupted(signum, frame):
         raise KeyboardInterrupt("proof controller interrupted")
     signal.signal(signal.SIGTERM, interrupted)
@@ -166,7 +202,7 @@ def main():
         (control / "container.id").write_text(cid + "\n")
         with (control / "tests.log").open("wb") as log:
             child = subprocess.Popen(["docker", "start", "--attach", cid], stdout=log, stderr=subprocess.STDOUT)
-            watcher = threading.Thread(target=monitor, args=(cid, control, stop), daemon=True)
+            watcher = threading.Thread(target=monitor, args=(cid, control, stop, monitor_failures), daemon=True)
             watcher.start()
             try:
                 code = child.wait(timeout=TIMEOUT)
@@ -188,16 +224,14 @@ def main():
             raise ValueError("tracked proof inputs changed during execution")
     except KeyboardInterrupt as error:
         code = 130
-        save(control / "failure.json", {"diagnostic": str(error)})
+        save_diagnostic(control, "failure.json", {"diagnostic": str(error)}, persistence_errors)
     except Exception as error:
         code = 2
-        save(control / "failure.json", {"diagnostic": type(error).__name__ + ": " + str(error)})
+        save_diagnostic(control, "failure.json", {"diagnostic": type(error).__name__ + ": " + str(error)}, persistence_errors)
     finally:
-        stop.set()
-        if watcher:
-            watcher.join(timeout=20)
-            if watcher.is_alive():
-                code = 2
+        monitor_errors = finish_monitor(stop, watcher, monitor_failures)
+        if monitor_errors:
+            code = 2
         try:
             terminal_observation(control)
             terminal_path = control / "container-terminal.json"
@@ -205,13 +239,16 @@ def main():
                 code = 2
         except Exception as error:
             code = 2
-            save(control / "terminal-observation-error.json", {"diagnostic": str(error)})
+            save_diagnostic(control, "terminal-observation-error.json", {"diagnostic": str(error)}, persistence_errors)
         try:
             recover(control)
         except Exception as error:
             code = 2
-            save(control / "cleanup.json", {"status": "unresolved", "diagnostic": str(error)})
-        save(control / "exit.json", {"exit_code": code, "finished": datetime.datetime.now(datetime.timezone.utc).isoformat()})
+            save_diagnostic(control, "cleanup.json", {"status": "unresolved", "diagnostic": str(error)}, persistence_errors)
+        if persistence_errors:
+            code = 2
+        save(control / "exit.json", {"exit_code": code, "monitor_failures": monitor_errors,
+             "persistence_errors": persistence_errors, "finished": datetime.datetime.now(datetime.timezone.utc).isoformat()})
     return code
 
 
