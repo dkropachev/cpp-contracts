@@ -21,6 +21,7 @@ from cpp_contracts.coverage import policy
 from cpp_contracts.inventory import SourceContext, driver_identity
 from cpp_contracts.inventory import native_roles
 from cpp_contracts.inventory.durable import _regular, implementation_identity, open_inventory, stream_digest
+from cpp_contracts.inventory.extract import digest as command_digest
 
 
 class AnnotationSessionError(ValueError):
@@ -137,8 +138,10 @@ class AnnotationSession:
             self._tu_arrays = tuple(p["translation_units"] for p in self._report["profiles"])
             # Keep only positions and seals. Each durable read decodes a fresh
             # full record, including the native receipt and source buffers.
+            # Individual records are plain JSON, so use the producer’s canonical
+            # encoder here. The complete report still needs streaming digests.
             self._locators = tuple(
-                (profile_index, index, stream_digest(command))
+                (profile_index, index, command_digest(command))
                 for profile_index, profile in enumerate(self._report["profiles"])
                 if profile["status"] == "inventoried"
                 for index, command in enumerate(self._tu_arrays[profile_index])
@@ -234,7 +237,7 @@ class AnnotationSession:
     def _command(self, position):
         profile_index, index, digest = self._locators[position]
         command = self._tu_arrays[profile_index][index]
-        if command.get("status") != "parsed" or stream_digest(command) != digest:
+        if command.get("status") != "parsed" or command_digest(command) != digest:
             raise AnnotationSessionError("original TU record changed")
         return command
 
