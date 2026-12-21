@@ -74,3 +74,14 @@ Reusable orchestration belongs here; original Seastar sidecars, experiments and
 evidence recipes belong in `dkropachev/seastar`. The upstream repository remains
 read-only. Follow the accepted [route](../route.md) stop conditions and trusted
 base. No claim concerns a normal Clang-built Seastar executable.
+
+### Source definition coverage
+
+The source map follows explicit source references and lowered calls through
+ordinary, supporting and native lifecycle definitions. A lowered call can
+identify an implicit destructor even when its name never appears in the
+calling expression. Each absent lowered target stays in
+`unresolved_dependencies` with its caller and original classification.
+`unselected_references` retains missing source references separately. Duplicate
+definition identities prevent mapping. An empty list of missing edges cannot
+establish completeness when lowering itself is unsupported.

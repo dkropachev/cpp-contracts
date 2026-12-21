@@ -28,7 +28,12 @@ def _map(ir, joined, target):
     if len(functions) != 1:
         raise VerificationError("selected canonical pilot target is missing or duplicated")
     function, = functions
-    known = {f["id"]: f for f in [*profile["functions"], *profile.get("supporting_definitions", [])]}
+    definitions = [*profile["functions"], *profile.get("supporting_definitions", []),
+                   *profile.get("native_supporting_definitions", [])]
+    known = {f["id"]: f for f in definitions}
+    if len(known) != len(definitions):
+        raise VerificationError("ambiguous pilot definition identity")
+    unresolved = []
     pending, observed, missing = [target.target_id], {}, []
     while pending:
         identity = pending.pop()
@@ -41,10 +46,18 @@ def _map(ir, joined, target):
                 pending.append(reference["id"])
             elif reference not in missing:
                 missing.append(reference)
+        # An implicit lifecycle call can have a lowered target without an
+        # explicit reference in the spelling of the calling expression.
+        for dependency in actual["dependencies"]:
+            if dependency["target"] in known:
+                pending.append(dependency["target"])
+            else:
+                unresolved.append({"caller": identity, "dependency": dependency})
     return {**asdict(target), "function": function,
             "contract": joined[target.profile_id, target.target_id],
             "observed_definitions": list(observed.values()), "unselected_references": missing,
-            "reference_scope": "actual source references; unsupported lowering can omit semantic dependencies",
+            "unresolved_dependencies": unresolved,
+            "reference_scope": "actual source references and lowered calls; unsupported lowering can omit semantic dependencies",
             "source_contract_outcome": "unproved", "executable_outcome": "unproved"}
 
 
