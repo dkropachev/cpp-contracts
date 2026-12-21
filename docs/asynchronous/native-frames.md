@@ -328,7 +328,7 @@ transaction. The entire original translation-unit bytes match the prior probe;
 its valid native observer returns zero. The source fixture Git revision remains
 distinct from implementation identity.
 
-This result is model generation, not evaluation or a kernel theorem. The fixture
+That extraction result is model generation, not a universal kernel theorem. The fixture
 has no adjacent contracts, so an initial attempt through contract-linting
 `source_inputs` correctly failed before IR extraction; that failure remains
 retained. The diagnostic instead uses the public evidence transaction around
@@ -336,3 +336,15 @@ direct IR extraction and does not claim contract assessment or final freshness.
 No default coroutine admission, source-bound allocation refinement, independent
 Rattle/MIR relation or progress theorem follows. Those gates and universal
 checks over all 13 natural environmental slots remain pending.
+
+
+A subsequent closed zero-environment diagnostic uses exactly that retained
+187849-byte source Code. Six named goals check normal completion, result zero,
+frame lifecycle six, released frame storage, ended promise and released initial
+awaiter storage. AnTT admits all six; both kernels check each with no axioms.
+The same Code's result-one claim is refused. This is one explicitly fixed
+all-zero environmental vector, not a universal theorem over the 13 natural
+slots. No final source freshness, allocation eligibility, independent MIR or
+progress result is implied. Two earlier script failures remain retained: missing
+explicit unfolding, then an incorrectly indented unfolding directive. Internal
+tool suggestions and trial elaborations were not counted as retained proofs.
