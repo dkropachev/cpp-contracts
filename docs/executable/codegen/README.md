@@ -120,3 +120,19 @@ model environment, and equality to the quoted program remain missing.
   components, assumptions and unsupported boundaries.
 - Complete mandatory review/fix cycles, current checks, final dependency
   integration and the final main-targeted PR before merge.
+
+## Runtime export selection
+
+`cpp_contracts.executable.codegen.runtime.runtime_roots` takes the producer's
+interface views and an independently reviewed module map. For each module,
+`public` maps expected public names to their kernel binding kinds, including
+`module.@generated`. The `fields` map lists short projection names in source
+order for each record. Supply these expectations from reviewed declarations.
+Deriving them from the export table under inspection defeats the comparison.
+
+The reader checks the record owner, ordinal and fully qualified field binding.
+For example, `ImageMatches.bytes` is a public projection attached to the
+`ImageMatches` record. It has no separate top-level export. Two modules can
+each declare `instructions_when_loaded`, so the reader returns qualified names
+for the kernel's print requests. The list establishes neither successful
+kernel checking nor an executable guarantee.
