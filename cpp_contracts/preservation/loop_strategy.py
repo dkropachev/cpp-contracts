@@ -14,6 +14,8 @@ from .strategy import StateCorrespondenceStrategy
 class LoopCorrespondenceStrategy(StateCorrespondenceStrategy):
     external_assumptions = (*StateCorrespondenceStrategy.external_assumptions, "restricted-cpp-ast-loop-model-v1")
     def __init__(self, *inputs, loop_bounds, source_bound=2, **options):
+        if options.get("builtin_targets"):
+            raise ValueError("source-loop builtin composition has no independent rule")
         if type(source_bound) is not int or not 0 <= source_bound <= 8:
             raise ValueError("source proof expansion bound must be an integer from zero through eight")
         super().__init__(*inputs, **options)

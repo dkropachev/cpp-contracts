@@ -130,7 +130,7 @@ noexcept termination, ordinary finite internal calls, explicit records and recur
 constructors, move constructors, methods, destructors, default member
 initializers and reverse completed-object cleanup on normal and exceptional
 paths. Each call body comes from its original canonical source definition.
-The v4 source model additionally executes explicit free helpers returning their
+The explicit helper rule introduced in v4 executes free helpers returning their
 sole same-record reference parameter. Original helper effects and throws run
 before the caller's move construction or member access. The source declaration,
 return operand, exact record type and canonical call context determine the
@@ -146,7 +146,7 @@ representatives plus `zero_argument_cleanup` remain checked alongside six
 additional nested-record representatives.
 
 Every static allocation-failure and exception-storage choice is explicit.
-The v4 relation quantifies **all natural environmental values**, with zero
+The v5 relation quantifies **all natural environmental values**, with zero
 meaning success and every successor meaning failure. This is the exact public
 IR interpreter domain and includes every u64 environment argument of the
 generated MIR contract. The generic checked `ast_failure_nonzero` lemma supports
@@ -155,6 +155,30 @@ normalization bridge is used. Original source parameters remain universally quan
 actual machine domains. No failure choice or source input is excluded to make
 the check pass. Actual compiler-MIR composition of the full source relation
 required by #15 is not complete.
+
+`assess_stateful(..., builtin_targets=(canonical_id,))` and
+`StateCorrespondenceStrategy(..., builtin_targets=(canonical_id,))` explicitly
+enable the pinned Clang reference primitive. The default keeps bodyless calls
+incomplete. `capture` invokes the public factual producer on its own original
+live TU, independently of the IR Lowerer, and binds original owner/callee,
+numeric builtin 998, canonical record types, argument/call spans and observing
+context. Stable descriptors remain in the source observations; complete native
+JSON/query receipts are retained separately in compressed evidence and checked
+for integrity and descriptor binding. Raw pointer IDs never become stable
+semantic identities.
+
+`AstBuiltinRecords` evaluates the actual argument recursively, including real
+helper effects and exceptions, then returns its original object as an xvalue
+under the explicit `clang-ca7933-builtin-move-998-v1` frontend assumption. It
+does not invent a callable body for `std::move`, use a name-based identity rule,
+or read V to derive the source action. After both programs are independently
+built, every factual occurrence is joined to the same descriptor and canonical
+V call context. Source/fact/producer/configuration/raw-receipt changes invalidate
+freshness. `require_current_inputs` needs the same explicit `builtin_targets`.
+This rule does not admit defaulted members, NRVO, unavailable template bodies,
+macro builtin occurrences or builtin/loop composition. Those need separate
+independent rules and preservation obligations. All outcomes remain globally
+unproved pending the actual compiler-MIR and complete representative chain.
 
 Source-object addresses deliberately differ from IR addresses. The checked
 relation covers outcome status, normal/exception payload, canonical exception

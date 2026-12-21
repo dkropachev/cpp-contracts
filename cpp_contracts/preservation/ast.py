@@ -5,6 +5,7 @@ when constructing this tree. Parser/type-checker correctness remains trusted.
 """
 
 import base64
+import copy
 import ctypes as C
 import hashlib
 from pathlib import Path
@@ -130,13 +131,20 @@ def _with_closure(observations, records):
         observation["definitions"], observation["records"] = selected, selected_records
 
 
-def capture(source_root, compilation_database, profiles, toolchain_lock, **options):
+def capture(source_root, compilation_database, profiles, toolchain_lock, *, builtin_targets=(), builtin_receipts=None, **options):
     """Fresh inventory and reparse with exact parsed-buffer evidence retained.
 
     Definitions observed under different contexts are retained separately. The
     semantic checker must check each; no first-observation selection is allowed.
     """
     source_root = Path(source_root).resolve()
+    if type(builtin_targets) is not tuple:
+        raise ValueError("independent source builtin targets must be an explicit tuple")
+    if builtin_targets:
+        from cpp_contracts.lifetime.builtin import targets
+        targets(builtin_targets)
+        if type(builtin_receipts) is not list or builtin_receipts:
+            raise ValueError("independent builtin AST capture needs an initially empty full receipt sink")
     options.pop("extension", None)  # AST observation never invokes the IR extension Lowerer.
     inputs = inventory(source_root, compilation_database, profiles, toolchain_lock, **options)
     clang = IRClang(options.get("library"))
@@ -156,6 +164,7 @@ def capture(source_root, compilation_database, profiles, toolchain_lock, **optio
             if len(directories) != 1:
                 raise ValueError("inventory context lacks a unique working directory")
             source = SourceContext(source_root, options.get("include_prefixes", (".",)), directories[0], options.get("exclude_prefixes", ()))
+            source.native_role_backend = inputs["toolchain"]["native_role_backend"]
             with clang.parse(source_root / evidence["file"], evidence["arguments"]) as tu:
                 if any(item["severity"] >= 3 for item in tu.diagnostics()):
                     raise ValueError("Clang rejected AST observation reparse")
@@ -165,6 +174,29 @@ def capture(source_root, compilation_database, profiles, toolchain_lock, **optio
                                        for item in buffers), key=lambda item: item["path"])
                 if dependencies != evidence["dependencies"]:
                     raise ValueError("parsed buffers changed after inventory")
+                native_calls = []
+                if builtin_targets:
+                    from cpp_contracts.inventory import native_roles
+                    from cpp_contracts.ir import capture_builtin_calls, validate_builtin_capture_receipt
+                    if evidence.get("native_roles", {}).get("kind") == "native-associated-roles":
+                        tu._native_role_facts = native_roles.capture(clang, tu, source)
+                    if getattr(tu, "native_role_receipt", {"status": "not-needed; no role-sensitive declarations"}) != evidence["native_roles"]:
+                        raise ValueError("independent AST source-role evidence differs from original inventory")
+                    context = {"profile_id": profile["id"], "context": evidence["context"],
+                        "translation_unit": evidence["file"], "working_directory": directories[0],
+                        "arguments": list(evidence["arguments"]), "dependencies": copy.deepcopy(evidence["dependencies"]),
+                        "native_roles": copy.deepcopy(evidence["native_roles"]), "toolchain": copy.deepcopy(inputs["toolchain"]),
+                        "profile_input_fingerprint": profile["input_fingerprint"],
+                        "source_revision": inputs["source_revision"], "source_dirty": inputs["source_dirty"]}
+                    # Factual public producer on THIS original live source TU.
+                    # No Lowerer, V, or lifetime semantic reifier supplies it.
+                    native_calls = capture_builtin_calls(clang, tu, source, context, selected_targets=builtin_targets)
+                    retained = set()
+                    for call in native_calls:
+                        validate_builtin_capture_receipt(call.capture_receipt, descriptor=call.descriptor)
+                        if call.capture_receipt["fingerprint"] not in retained:
+                            builtin_receipts.append(copy.deepcopy(call.capture_receipt))
+                            retained.add(call.capture_receipt["fingerprint"])
                 context_observations, records = [], {}
                 for cursor, is_lambda in function_cursors(clang, tu, source):
                     identity, _, _ = canonical_identity(clang, cursor, source)
@@ -178,6 +210,10 @@ def capture(source_root, compilation_database, profiles, toolchain_lock, **optio
                         "noexcept": clang.getCursorExceptionSpecificationType(cursor) in {1, 4, 9},
                         "record_owner": owner["id"] if owner else None,
                         "tree": _tree(clang, source, cursor, records)})
+                    if builtin_targets:
+                        context_observations[-1].update(native_builtin_targets=list(builtin_targets),
+                            native_builtin_calls=[copy.deepcopy(call.descriptor) for call in native_calls
+                                                  if call.descriptor["owner"]["source_id"] == identity])
                 _with_closure(context_observations, records)
                 result["observations"].extend(context_observations)
     return output

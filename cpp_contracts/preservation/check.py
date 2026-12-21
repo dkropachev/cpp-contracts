@@ -82,7 +82,8 @@ class AnTTTools:
 
 
 def _assess(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, *,
-            relation_generator, semantics, external_assumptions=(), configuration=None, **options):
+            relation_generator, semantics, external_assumptions=(), configuration=None,
+            builtin_targets=(), builtin_ir_receipts=None, **options):
     """Re-extract original source and check every matching AST observation.
 
     This development API never emits a proved executable/source-preservation
@@ -92,7 +93,9 @@ def _assess(source_root, compilation_database, profiles, toolchain_lock, output_
     directory = Path(output_directory).resolve()
     directory.mkdir(parents=True, exist_ok=False)
     ir, contracts, joined = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
-    ast = capture(source_root, compilation_database, profiles, toolchain_lock, **options)
+    initial_ast_receipts = []
+    ast = capture(source_root, compilation_database, profiles, toolchain_lock,
+                  builtin_targets=builtin_targets, builtin_receipts=initial_ast_receipts, **options)
     lock = json.loads(Path(toolchain_lock).read_text())
     tool_identity, implementation = tools.identity(lock), implementation_identity(semantics=semantics)
     verification = verification_identity()
@@ -150,13 +153,19 @@ def _assess(source_root, compilation_database, profiles, toolchain_lock, output_
                     item.update(outcome="unsupported", reason=str(error))
                     break
     current_ir, current_contracts, _ = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
-    current_ast = capture(source_root, compilation_database, profiles, toolchain_lock, **options)
+    final_ast_receipts = []
+    current_ast = capture(source_root, compilation_database, profiles, toolchain_lock,
+                          builtin_targets=builtin_targets, builtin_receipts=final_ast_receipts, **options)
     if (digest({"ir": current_ir, "contracts": current_contracts, "ast": current_ast}) != input_fingerprint
             or tools.identity(lock) != tool_identity or implementation_identity(semantics=semantics) != implementation
             or verification_identity() != verification):
         raise VerificationError("source/contract/profile/model/implementation/checker changed during preservation checking")
     if any(f["outcome"] == "tool-error" for p in report["profiles"] for f in p["functions"]):
         report["outcome"] = "tool-error"
+    if builtin_targets:
+        from .builtin import retain_receipts
+        report["native_builtin_evidence"] = retain_receipts(directory, "native-builtin-receipts.json.gz",
+            [initial_ast_receipts, final_ast_receipts, builtin_ir_receipts], ast)
     (directory / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
 
@@ -169,13 +178,20 @@ def assess(source_root, compilation_database, profiles, toolchain_lock, output_d
                    relation_generator=scalar_generator, semantics=SEMANTICS, **options)
 
 
-def assess_stateful(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, **options):
+def assess_stateful(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, *, builtin_targets=(), **options):
     """Fresh actual-source state/heap/exception relation; globally unproved."""
     from cpp_contracts.lifetime import extension
+    from cpp_contracts.lifetime.builtin import targets, ASSUMPTION
     from .state import generate_state, SEMANTICS as STATE_SEMANTICS
+    selected = targets(builtin_targets)
+    receipts = []
     return _assess(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools,
-                   relation_generator=generate_state, semantics=STATE_SEMANTICS, extension=extension(),
-                   external_assumptions=("standard-scalar-allocation-v1", "cxx-scalar-exception-unwinding-v1"), **options)
+                   relation_generator=generate_state, semantics=STATE_SEMANTICS,
+                   extension=extension(builtin_targets=selected, builtin_receipts=receipts),
+                   builtin_targets=selected, builtin_ir_receipts=receipts,
+                   configuration={"builtin_targets": list(selected)} if selected else None,
+                   external_assumptions=("standard-scalar-allocation-v1", "cxx-scalar-exception-unwinding-v1",
+                                         *((ASSUMPTION,) if selected else ())), **options)
 
 
 def assess_loops(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, *, loop_bounds, source_bound=2, **options):
@@ -212,16 +228,26 @@ def require_current_inputs(report, source_root, compilation_database, profiles, 
         requested = {"loop_bounds": options.pop("loop_bounds", None), "source_bound": options.pop("source_bound", None)}
         if requested != report.get("configuration"):
             raise VerificationError("preservation loop proof configuration is stale or missing")
+    builtin_targets = options.pop("builtin_targets", ())
+    from cpp_contracts.lifetime.builtin import targets
+    builtin_targets = targets(builtin_targets)
+    if builtin_targets or report["semantics"] == STATE_SEMANTICS and report.get("configuration") is not None:
+        if report["semantics"] != STATE_SEMANTICS or report.get("configuration") != {"builtin_targets": list(builtin_targets)}:
+            raise VerificationError("independent source builtin configuration differs")
     if report["semantics"] in {STATE_SEMANTICS, LOOP_SEMANTICS}:
         from cpp_contracts.lifetime import extension
-        options = {**options, "extension": extension()}
+        options = {**options, "extension": extension(builtin_targets=builtin_targets, builtin_receipts=[])}
     ir, contracts, _ = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
-    ast = capture(source_root, compilation_database, profiles, toolchain_lock, **options)
+    ast = capture(source_root, compilation_database, profiles, toolchain_lock,
+                  builtin_targets=builtin_targets, builtin_receipts=[], **options)
     lock = json.loads(Path(toolchain_lock).read_text())
     if (digest({"ir": ir, "contracts": contracts, "ast": ast}) != report["inputs_fingerprint"]
             or implementation_identity(semantics=report["semantics"]) != report["implementation"] or tools.identity(lock) != report["tools"]
             or verification_identity() != report.get("verification_implementation")):
         raise VerificationError("preservation assessment inputs are stale")
+    if builtin_targets:
+        from .builtin import validate_receipts
+        validate_receipts(report["native_builtin_evidence"], ast)
     for profile in report["profiles"]:
         for function in profile["functions"]:
             for relation in function["relations"]:
