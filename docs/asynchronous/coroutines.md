@@ -84,13 +84,30 @@ from scalar-new blocks and arbitrary source pointers.
   resumption/completion needs separate explicit fairness, producer, delivery and
   cancellation-policy assumptions and a progress theorem.
 
-The current C API tree does not expose enough detail for hidden promise
-construction, all parameter-copy operations or implicit trivial special members.
-Those details require a checked language rule or additional same-source compiler
-evidence. The current operation map explicitly lists these gaps. Independently
+Same-source native endpoints and selected ordinary definitions now bind hidden
+promise construction and the admitted parameter-copy and trivial-member rules.
+Unavailable selected bodies and language rules still fail closed. Independently
 relating original AST transitions, verification IR, the generic frame algebra and
 emitted Rattle state remains mandatory. No captured AST, hash, finite native trace
 or generic component certificate supplies that relation.
+
+Retained temporary cleanup is associated with the exact IR materialization node
+and the actual returned object binding when the shared reifier registers its
+cleanup. Registration order can differ from a preorder walk of nested source
+expressions. The consumer preserves the original completion, storage and
+parameter-destruction guards and checks a complete, unique descriptor-to-object
+association. Missing, duplicate or rebound associations are unsupported.
+
+The nested-materialization correction regression checks environmental values 0,
+1 and 2. It requires complete final-store equalities over every natural output
+index, the expected trace 1342, released inner/outer storage, both kernels with no
+axioms, rejection of the former positional mapping and a valid native reference.
+These finite input cases do not prove the remaining universal input obligations.
+Earlier universal tactic refusals remain retained failures. The subsequent
+original development model has a checked full-store theorem over all 13 natural
+environmental slots, as detailed in the [acceptance map](acceptance.md). That
+model theorem does not establish source correspondence; default complete-coroutine
+admission and exact allocation-omission refinement remain unavailable.
 
 The draft's [coroutine definition rules](https://eel.is/c++draft/dcl.fct.def.coroutine)
 also distinguish exceptions before initial-await-resume from later exceptions:

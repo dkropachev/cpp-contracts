@@ -134,7 +134,7 @@ class AsyncComponentTests(unittest.TestCase):
         if not hasattr(cls, "report"):
             cls.report = assess_source_contracts(*cls.inputs, cls.artifacts / "assessment", cls.tools,
                 strategy=AsyncProofStrategy(expected_outcomes=cls.outcomes,
-                    factor_targets=[cls.functions[name]["id"] for name in RESOURCE_CASES]), **cls.options)
+                    factor_targets=[cls.functions[name]["id"] for name in CASES]), **cls.options)
         return cls.report
 
     def test_actual_source_outcomes_guards_cancellation_and_pending_message(self):

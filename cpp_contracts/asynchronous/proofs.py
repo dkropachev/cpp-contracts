@@ -19,8 +19,8 @@ class AsyncProofStrategy(LifetimeStrategy):
     successor clause. Neither source requires nor source effects are changed.
     Source-to-AST/IR and independent Rattle/MIR correspondence remain separate.
     """
-    def __init__(self, *, expected_outcomes=None, factor_targets=()):
-        super().__init__(expected_outcomes=expected_outcomes)
+    def __init__(self, *, expected_outcomes=None, factor_targets=(), adapter=None):
+        super().__init__(expected_outcomes=expected_outcomes,adapter=adapter)
         if not isinstance(factor_targets, (list, tuple)) or any(
                 not isinstance(value, str) or not value for value in factor_targets
         ) or len(set(factor_targets)) != len(factor_targets):

@@ -47,11 +47,18 @@ def extract(root, **options):
 class AsyncTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.temporary = tempfile.TemporaryDirectory()
-        cls.addClassCleanup(cls.temporary.cleanup)
-        cls.root = Path(cls.temporary.name)
+        retained = os.environ.get("CPP_CONTRACTS_TEST_ARTIFACTS")
+        if retained:
+            cls.root = Path(retained).resolve() / "source"
+            cls.root.mkdir(parents=True, exist_ok=False)
+        else:
+            cls.temporary = tempfile.TemporaryDirectory()
+            cls.addClassCleanup(cls.temporary.cleanup)
+            cls.root = Path(cls.temporary.name)
         prepare(cls.root)
         cls.analysis = extract(cls.root)
+        if retained:
+            (cls.root.parent / "analysis.json").write_text(json.dumps(cls.analysis, indent=2) + "\n")
         cls.native = {}
         build = cls.root / "_build"
         build.mkdir()

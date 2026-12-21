@@ -3,6 +3,13 @@
 Issue 11 is incomplete. This package is development infrastructure; it does not
 produce a proved asynchronous safety, correspondence, or progress result.
 
+The branch integrates accepted main `df8f3da` without changing its shared
+inventory, IR, lifetime, verifier, CLI or reports. The
+[acceptance map](acceptance.md) separates the retained checked model results from
+the remaining C++ source relation, allocation-omission eligibility, final
+freshness, independent MIR and progress requirements. Integration checks on the
+host do not refresh historical source or proof receipts.
+
 The miniature fixture runtime has one shared completion state and one message
 slot. Its promise, future, continuation, cancellation, enqueue, receive and
 ownership-transfer functions are actual C++ definitions. They are extracted as
@@ -28,9 +35,11 @@ capture adapter runs inside the same shared libclang parse as source extraction,
 using canonical identities and exact parsed source bytes. It records the actual
 expanded coroutine AST, including compiler-synthesized calls, while the owning
 translation unit is alive. It does not generate a hand-written suspension model.
-Those functions remain explicitly unsupported until frame storage, suspension,
+Default source admission for those functions remains explicitly unsupported until frame storage, suspension,
 resumption, cancellation and cleanup have checked semantics and correspondence.
-The [coroutine integration plan](coroutines.md) records concrete language nodes,
+The [native frame implementation status](native-frames.md) records the installed
+selected-constructor transaction, typed partial frame copies/promise construction
+and checked generic control rules. The [coroutine integration plan](coroutines.md) records concrete language nodes,
 storage transitions, canonical call roles and the remaining shared-helper boundary.
 The current source map follows actual referenced definitions transitively and
 captures explicit lexical and awaiter-temporary destructors. Native temporary
