@@ -165,7 +165,7 @@ class ResourceTests(unittest.TestCase):
             with patch.object(sys, 'argv', arguments), \
                     patch.object(run_proof_ci, 'frozen', return_value={}), \
                     patch.object(run_proof_ci, 'command', side_effect=command), \
-                    patch.object(run_proof_ci, 'inspect_resources', return_value={'status': 'passed'}), \
+                    patch.object(run_proof_ci, 'inspect_resources', return_value={'status': 'passed', 'effective_cpus': 2}), \
                     patch.object(run_proof_ci.subprocess, 'Popen') as popen, \
                     patch.object(run_proof_ci.threading, 'Thread') as thread, \
                     patch.object(run_proof_ci, 'terminal_observation'), \
@@ -229,7 +229,7 @@ class ResourceTests(unittest.TestCase):
                 with patch.object(sys, 'argv', arguments), \
                         patch.object(run_proof_ci, 'frozen', return_value={}), \
                         patch.object(run_proof_ci, 'command', side_effect=command), \
-                        patch.object(run_proof_ci, 'inspect_resources', return_value={'status': 'passed'}), \
+                        patch.object(run_proof_ci, 'inspect_resources', return_value={'status': 'passed', 'effective_cpus': 2}), \
                         patch.object(run_proof_ci.subprocess, 'Popen') as popen, \
                         patch.object(run_proof_ci.threading, 'Thread') as thread, \
                         patch.object(run_proof_ci, 'terminal_observation'), \

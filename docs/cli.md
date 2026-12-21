@@ -411,7 +411,8 @@ run of that updated implementation. Memory peak reached12 GiB with no observed
 OOM kill. Final candidate checks remain necessary after dependency integration.
 Before pulling an image, the host guard requires13 GiB available memory,
 2 effective CPUs and50 GiB free on Docker's actual storage filesystem.
-The container separately checks its effective12 GiB memory limit and CPU quota.
+The proof container uses up to four of the host's effective CPUs and checks its
+own CPU quota and 12 GiB memory limit.
 The50 GiB minimum uses completed proof evidence of approximately9 GB per cold
 MIR target (three targets), the13.94 GB image, approximately4.33 GB compressed
 layers and a margin. It is checked again at launch and does not guarantee
