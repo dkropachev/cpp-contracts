@@ -231,8 +231,9 @@ published immutable `ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:…` dige
 Its installed lock must exactly match the checked-out lock. That variable must
 be configured only after #4's actual bootstrap, stage comparison and smoke
 acceptance, and publication of that exact image. A missing image fails the job;
-it does not disable the job or satisfy #13 acceptance. Publication and the distinct hosted runtime consumer have succeeded for the
-accepted image, but source-linked hosted proof CI has not run successfully.
+it does not disable the job or satisfy #13 acceptance. Publication, the distinct
+hosted runtime consumer and the bounded hosted proof selection have succeeded
+for the accepted image at the historical source revision described below.
 The user selected the existing public publication at
 `ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e`.
 The workflow requires that exact manifest and accepted config
@@ -241,8 +242,10 @@ Its public pull requires no registry login or package-access grant.
 
 The proof runner sets `CPP_CONTRACTS_TEST_ARTIFACTS` to a fresh evidence directory.
 The bounded `proof` selection names three required tests: actual CLI positive
-and checked wrong-contract verification, a source change during the actual MIR
-checker, and missing-tool classification. This entails three fresh MIR traversals
+and checked wrong-contract verification, a source change while the exact owned
+Bazel build invocation is held, and missing-tool classification. The race uses
+a PID file descriptor to hold that build parent across the mutation; it does
+not attest that a Rattle or kernel child is live. This entails three fresh MIR traversals
 (two CLI invocations plus one race), source-component checks, original-source
 invalidation and explicit unexamined profiles. Tests cannot skip or become
 expected failures. `tests.json` records exact selected IDs, hashes, failures and
@@ -277,11 +280,24 @@ memory. Its actual local bounded run passed all three selected tests in3447.552
 seconds at clean `a90f4ce6fd29a663e37e446dc79337641971ba25`, with no skips,
 expected failures or errors. The positive CLI check retained source/kernel/MIR
 receipts; the wrong contract retained checked counterevidence and MIR; the
-source-race check rejected a global report after the source changed during the
-actual checker. Source-component mode remained unproved. The688 monitor samples
+source-race check rejected a global report after the source changed. Its old
+watcher observed analysis-start text; it did not establish process liveness
+across the mutation. Source-component mode remained unproved. The688 monitor samples
 recorded no OOM kills and owned cleanup completed. Memory peak reached the12 GiB
 limit, so this observation does not guarantee future capacity. This bounded
-result does not establish the complete manual matrix or hosted proof CI.
+result does not establish the complete manual matrix.
+
+Hosted run50682642113 subsequently passed121 source tests in828.539seconds and
+the three bounded proof methods in2504.068seconds without skips or expected
+failures. It executed GitHub's merge commit
+`040ee93414a396b96cf2ceff3a708b7652125fee`, whose tree exactly equalled branch
+head `956b99aeca15dd79e29875f311938f9db0dbfe09`. Both downloaded artifact hashes,
+299 registered proof files,173 unchanged tracked files and owned cleanup were
+verified. The old source-race timing qualification applies to this run too;
+tool-race was not selected. These historical receipts precede the accepted
+verification update and renamed PIDFD-based race, so they are not a current
+run of that updated implementation. Memory peak reached12 GiB with no observed
+OOM kill. Final candidate checks remain necessary after dependency integration.
 Before pulling an image, the host guard requires13 GiB available memory,
 2 effective CPUs and50 GiB free on Docker's actual storage filesystem.
 The container separately checks its effective12 GiB memory limit and CPU quota.
@@ -305,7 +321,9 @@ CPP_CONTRACTS_TEST_BUILD_JOBS=1 CPP_CONTRACTS_TEST_BUILD_MEMORY_MB=12000 \
 python3 scripts/ci.py full --output-directory build/ci/full-local-001
 ```
 
-`full` runs the entire verification, CLI proof, lifetime/adapter/loop,
+`full` runs the entire verification (including both renamed Bazel-build source
+and tool races and `CheckerHandshakeTests`), scheduling/selection/evidence,
+native capture/query/role/supporting-definition, CLI proof, lifetime/adapter/loop,
 async/shard/component, and independent AST-preservation regression files in the
 current checkout. It retains the same real evidence and rejects required skips,
 expected failures and errors. Run it manually on local compute with an outer
