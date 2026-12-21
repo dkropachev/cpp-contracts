@@ -41,7 +41,7 @@ class _Array:
 def canonical_chunks(value):
     """Emit exactly json.dumps(sort_keys=True, separators=(',', ':')) bytes.
 
-    Only the two explicit private storage collections and _Array additionally
+    In addition to ordinary lists and tuples, only _DiskList and _Array
     represent JSON arrays. Arbitrary lazy mappings/objects are not accepted.
     """
     if isinstance(value, dict):
