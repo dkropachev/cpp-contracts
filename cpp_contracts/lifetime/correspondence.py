@@ -13,7 +13,8 @@ def compiler_correspondence(report, profile_id, function_id):
     """Describe reachable returned-result cleanup requiring a compiler check.
 
     An escaping effect is conservatively possible when a destructor is not
-    noexcept and its actual body contains a throw or a possibly throwing call.
+    noexcept and its actual body contains a throw, throwing allocation or a
+    possibly throwing call.
     Catch reachability is not proved here. No identified boundary is therefore
     not evidence that the original compiled binary is correct.
     """
@@ -43,6 +44,10 @@ def compiler_correspondence(report, profile_id, function_id):
             if node['op'] == 'throw':
                 found.append({'target_id': identity, 'node': node['id'],
                               'source': node['source'], 'kind': 'source-throw'})
+            elif node['op'] == 'allocate' and 'std::bad_alloc' in node['outcomes']:
+                found.append({'target_id': identity, 'node': node['id'],
+                              'source': node['source'], 'kind': 'allocation-effect',
+                              'exception_type': 'std::bad_alloc'})
             elif node['op'] == 'call':
                 children = escaping(node['target'], (*stack, identity))
                 if children:
@@ -75,6 +80,18 @@ def compiler_correspondence(report, profile_id, function_id):
         return {'kind': kind, 'cleanup_node': node['id'], 'source': node['source'],
                 'target_id': target, 'effects': evidence}
 
+    def declarations(node):
+        if isinstance(node, list):
+            for child in node:
+                yield from declarations(child)
+        elif isinstance(node, dict):
+            if node.get('op') == 'construct':
+                yield node['cleanup']
+            elif node.get('op') == 'full-expression':
+                # This boundary ends temporaries, not the lexical declaration.
+                # A nested scope still owns and ends its own declarations.
+                yield from declarations(node['body'])
+
     def inspect(node, active, identity):
         if isinstance(node, list):
             # Declarations persist only in this lexical sequence.
@@ -87,8 +104,7 @@ def compiler_correspondence(report, profile_id, function_id):
                         yield child
             for child in sequence(node):
                 inspect(child, active, identity)
-                if isinstance(child, dict) and child.get('op') == 'construct':
-                    active.append(child['cleanup'])
+                active.extend(declarations(child))
             return
         if not isinstance(node, dict) or 'op' not in node:
             return

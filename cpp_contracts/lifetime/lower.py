@@ -333,6 +333,17 @@ class LifetimeLowerer(Lowerer):
         return self.node(cursor, "field", type_=fields[name]["type"], receiver=receiver, name=name,
                          requires=["record-alive-or-under-construction-or-destruction"])
 
+    def discarded(self, cursor):
+        c = self.clang
+        if (c.kind(cursor) == 'MemberRefExpr'
+                and c.kind(c.getCursorReferenced(cursor)) == 'FieldDecl'):
+            # Type admission still rejects volatile fields. Evaluate the
+            # receiver and field place, without reading the discarded value.
+            type_ = self.type(c.getCursorType(cursor), cursor)
+            if type_['kind'] in {'integer', 'bool', 'pointer'}:
+                return self.node(cursor, 'discard', place=self.expression(cursor, True), expression=None)
+        return super().discarded(cursor)
+
     def expression(self, cursor, place=False):
         c = self.clang
         kind = c.kind(cursor)

@@ -72,6 +72,23 @@ class CorrespondenceTests(unittest.TestCase):
         body['statements'][0] = [body['statements'][0]]
         self.assertEqual(self.report(ir)['boundary'], 'completed-result-throwing-return-cleanup')
 
+    def test_full_expression_preserves_lexical_cleanup_but_not_argument_cleanup(self):
+        ir = fixture(); body = ir['profiles'][0]['functions'][1]['body']
+        local = body['statements'][0]
+        local['invocation'] = node('record-argument', 'argument', cleanup=node(
+            'destroy', 'temporary-cleanup', invocation=node('call', 'temporary-dtor', target='dtor')))
+        body['statements'][0] = node('full-expression', 'declaration-boundary', body=[local])
+        occurrence, = self.report(ir)['occurrences']
+        cleanup, = occurrence['potentially_throwing_cleanup']
+        self.assertEqual(cleanup['cleanup_node'], 'local-cleanup')
+        self.assertEqual(cleanup['target_id'], 'dtor')
+
+    def test_full_expression_does_not_export_an_exited_nested_scope(self):
+        ir = fixture(); body = ir['profiles'][0]['functions'][1]['body']
+        body['statements'][0] = node('full-expression', 'wrapper', body=node(
+            'scope', 'exited', statements=[body['statements'][0]]))
+        self.assertEqual(self.report(ir)['boundary'], 'not-identified')
+
     def test_unrelated_unreachable_factory_does_not_flag_scalar_entry(self):
         ir = fixture(); ir['profiles'][0]['functions'][0]['body'] = node('return', 'scalar')
         self.assertEqual(self.report(ir)['boundary'], 'not-identified')
@@ -113,6 +130,16 @@ class CorrespondenceTests(unittest.TestCase):
         effect = self.report(ir)['occurrences'][0]['potentially_throwing_cleanup'][0]['effects'][0]
         self.assertEqual(effect['callee'], 'helper')
         self.assertEqual(effect['effects'][0]['node'], 'actual-helper-throw')
+
+    def test_throwing_allocation_inside_destructor_keeps_source_effect(self):
+        ir = fixture(); destructor = ir['profiles'][0]['functions'][2]
+        destructor['body'] = node('scope', 'dtor-body', statements=[node(
+            'allocate', 'actual-allocation', outcomes=['normal', 'std::bad_alloc'])])
+        cleanup, = self.report(ir)['occurrences'][0]['potentially_throwing_cleanup']
+        self.assertEqual(cleanup['effects'], [{'target_id': 'dtor', 'node': 'actual-allocation',
+            'source': SOURCE, 'kind': 'allocation-effect', 'exception_type': 'std::bad_alloc'}])
+        destructor['noexcept'] = True
+        self.assertEqual(self.report(ir)['boundary'], 'not-identified')
 
     def test_changed_callee_body_changes_report_binding(self):
         ir = fixture(); before = self.report(ir)['fingerprint']
