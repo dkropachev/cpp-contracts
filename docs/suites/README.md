@@ -159,3 +159,20 @@ Thirteen host policy/consumer tests pass. These synthetic or mocked checks
 do not establish source or MIR acceptance. All seven semantic areas and the
 remaining source-preservation, negative, freshness and progress obligations
 remain required.
+
+### Borrowed declaration paths
+
+`cpp_contracts.lifetime.borrowed_paths.observe_borrowed_path` checks a path
+in a reviewed map of concrete record declarations. Supply the canonical
+receiver ID, method ID, original parsed buffers, an independent record-map
+digest and the ordered edges. A base edge uses the canonical base record ID.
+A field edge uses the field USR. The path ends at a field. The reader checks
+the source extent, full buffer and slice digests, nonvirtual receiver method,
+owner identity and declared qualifiers. Its current scope requires exact
+canonical spelling at each intermediate record edge.
+
+This is a declaration check. It cannot infer which path the method actually
+uses, the live union alternative, a valid borrow, initialization, runtime
+access rights or the owner shard. It cannot establish that an unlinked field
+is scalar. Those obligations remain open even when the path matches.
+The reader leaves owning construction and destruction rules unchanged.
