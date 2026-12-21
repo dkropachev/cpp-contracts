@@ -19,6 +19,7 @@ import time
 
 
 CLEANUP_SECONDS = 10
+CANCELLATION_SIGNALS = {signal.SIGINT, signal.SIGTERM}
 
 
 def children():
@@ -57,10 +58,14 @@ def supervise(arguments, timeout):
         raise OSError(ctypes.get_errno(), "cannot establish owned descendant supervision")
     def interrupted(signum, frame):
         raise KeyboardInterrupt("CLI supervisor interrupted")
-    signal.signal(signal.SIGTERM, interrupted)
-    child = subprocess.Popen(arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    child = None
     result = None
     try:
+        signal.signal(signal.SIGTERM, interrupted)
+        # run_owned blocks cancellation across its spawn/handle assignment.
+        # Admit a pending signal only after our cleanup region is established.
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, CANCELLATION_SIGNALS)
+        child = subprocess.Popen(arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             stdout, stderr = child.communicate(timeout=timeout)
             result = {"returncode": child.returncode, "stdout": stdout, "stderr": stderr, "timed_out": False}
@@ -68,33 +73,63 @@ def supervise(arguments, timeout):
             result = {"returncode": None, "stdout": error.stdout, "stderr": error.stderr, "timed_out": True}
     finally:
         # Ignore further cancellation while bounded cleanup owns the descendants.
+        signal.pthread_sigmask(signal.SIG_BLOCK, CANCELLATION_SIGNALS)
         signal.signal(signal.SIGTERM, signal.SIG_IGN)
         signal.signal(signal.SIGINT, signal.SIG_IGN)
+        # This also finds children when cancellation interrupted Popen before
+        # it returned a handle. The isolated subreaper owns their ancestry.
         cleanup()
-        child.wait()
-        stdout, stderr = child.communicate()
-        if result is not None:
-            result.update(stdout=stdout, stderr=stderr, cleanup="completed")
+        if child is not None:
+            child.wait()
+            stdout, stderr = child.communicate()
+            if result is not None:
+                result.update(stdout=stdout, stderr=stderr, cleanup="completed")
     return result
 
 
 def run_owned(arguments, *, timeout, env=None):
     """Return CompletedProcess or TimeoutExpired only after descendant cleanup."""
-    supervisor = subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
-        "--timeout", str(timeout), "--", *map(str, arguments)],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    # Popen may fork before returning its handle. Defer cancellation until that
+    # exact handle is assigned and the exception cleanup region is active.
+    previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, CANCELLATION_SIGNALS)
+    previous_handlers = {number: signal.getsignal(number) for number in CANCELLATION_SIGNALS}
+    supervisor = None
+    pending_cancellation = False
+    def interrupted(signum, frame):
+        nonlocal pending_cancellation
+        # Python can route a signal received on another unblocked thread to
+        # this main thread even while its OS signal mask blocks cancellation.
+        if supervisor is None:
+            pending_cancellation = True
+            return
+        raise KeyboardInterrupt("CLI caller interrupted")
     try:
+        for number in CANCELLATION_SIGNALS:
+            signal.signal(number, interrupted)
+        supervisor = subprocess.Popen([sys.executable, str(Path(__file__).resolve()),
+            "--timeout", str(timeout), "--", *map(str, arguments)],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+        if pending_cancellation:
+            raise KeyboardInterrupt("CLI caller interrupted during spawn")
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
         stdout, stderr = supervisor.communicate()
     except BaseException:
-        if supervisor.poll() is None:
-            supervisor.terminate()
-        try:
-            supervisor.communicate(timeout=CLEANUP_SECONDS + 5)
-        except subprocess.TimeoutExpired as error:
-            supervisor.kill()
-            supervisor.communicate(timeout=5)
-            raise RuntimeError("CLI supervisor cleanup unresolved after cancellation") from error
+        signal.pthread_sigmask(signal.SIG_BLOCK, CANCELLATION_SIGNALS)
+        if supervisor is not None:
+            if supervisor.poll() is None:
+                supervisor.terminate()
+            try:
+                supervisor.communicate(timeout=CLEANUP_SECONDS + 5)
+            except subprocess.TimeoutExpired as error:
+                supervisor.kill()
+                supervisor.communicate(timeout=5)
+                raise RuntimeError("CLI supervisor cleanup unresolved after cancellation") from error
         raise
+    finally:
+        signal.pthread_sigmask(signal.SIG_BLOCK, CANCELLATION_SIGNALS)
+        for number, handler in previous_handlers.items():
+            signal.signal(number, handler)
+        signal.pthread_sigmask(signal.SIG_SETMASK, previous_mask)
     if supervisor.returncode:
         raise RuntimeError("CLI supervisor failed; descendant cleanup may be unresolved: " + stderr)
     result = json.loads(stdout)

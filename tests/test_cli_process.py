@@ -5,8 +5,10 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import textwrap
 import time
 import unittest
+from unittest.mock import patch
 
 from cli_process import run_owned
 
@@ -67,6 +69,64 @@ class CliProcessTests(unittest.TestCase):
                 if supervisor.poll() is None:
                     supervisor.terminate()
                     supervisor.communicate(timeout=15)
+
+    def test_cancellation_inside_spawn_cleans_child_before_handle_assignment(self):
+        # Each isolated driver signals itself after the real fork, before the
+        # patched Popen returns. Its pidfd proves cleanup without PID matching;
+        # its finally also removes the benign child if the assertion fails.
+        driver = textwrap.dedent('''
+            import os, select, signal, subprocess, sys
+            from unittest.mock import patch
+            sys.path.insert(0, sys.argv[1])
+            import cli_process
+            real_popen = subprocess.Popen
+            owned = []
+            def spawn(*arguments, **options):
+                child = real_popen(*arguments, **options)
+                owned.append((child, os.pidfd_open(child.pid)))
+                os.kill(os.getpid(), signal.SIGTERM if sys.argv[2] == 'supervise' else signal.SIGINT)
+                return child
+            def exited(fd):
+                poll = select.poll()
+                poll.register(fd, select.POLLIN)
+                return bool(poll.poll(0))
+            try:
+                try:
+                    with patch.object(cli_process.subprocess, 'Popen', side_effect=spawn):
+                        command = [sys.executable, '-c', 'import time; time.sleep(60)']
+                        if sys.argv[2] == 'supervise':
+                            cli_process.supervise(command, 60)
+                        else:
+                            cli_process.run_owned(command, timeout=60)
+                except KeyboardInterrupt:
+                    assert len(owned) == 1
+                    assert exited(owned[0][1]), 'spawned child still alive after cancellation'
+                else:
+                    raise AssertionError('cancellation was not propagated')
+                print('owned spawn cleaned')
+            finally:
+                for child, fd in owned:
+                    if not exited(fd):
+                        signal.pidfd_send_signal(fd, signal.SIGKILL)
+                    child.wait(timeout=5)
+                    os.close(fd)
+        ''')
+        for mode in ('supervise', 'caller'):
+            with self.subTest(mode=mode):
+                result = subprocess.run([sys.executable, '-c', driver,
+                    str(Path(__file__).resolve().parent), mode], capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stdout, 'owned spawn cleaned\n')
+
+    def test_spawn_failure_preserves_error_and_signal_handlers(self):
+        import signal
+        previous = {number: signal.getsignal(number) for number in (signal.SIGINT, signal.SIGTERM)}
+        previous_mask = signal.pthread_sigmask(signal.SIG_BLOCK, set())
+        with patch('cli_process.subprocess.Popen', side_effect=OSError('spawn failed')):
+            with self.assertRaisesRegex(OSError, 'spawn failed'):
+                run_owned([sys.executable, '-c', 'pass'], timeout=5)
+        self.assertEqual({number: signal.getsignal(number) for number in previous}, previous)
+        self.assertEqual(signal.pthread_sigmask(signal.SIG_BLOCK, set()), previous_mask)
 
 
 if __name__ == '__main__':
