@@ -5,6 +5,7 @@ The transport parser reads native diagnostic records, never C++ source syntax.
 """
 
 from collections import defaultdict
+from contextlib import ExitStack
 import hashlib
 import json
 import math
@@ -97,6 +98,11 @@ TRANSPORT_FLAGS = ("-fno-caret-diagnostics", "-fno-diagnostics-show-line-numbers
 SEMANTIC_READ_GUARD = {"kind": "native-raw-lexer-no-embed-v1",
                        "flags": ["-fsyntax-only", "-Xclang", "-dump-raw-tokens"],
                        "inactive_embed": "unsupported"}
+MACRO_OWNER_TRANSPORT = {"id": "macro-intermediate-owners-v2", "maximum_owners": 960,
+                         "command_chars": 65536, "transaction_chars": 256 * 1024,
+                         "transaction_commands": 128, "output": "diagnostic-only",
+                         "packing": "typed-eachof-discriminators-v1"}
+_MACRO_SETTINGS = ("set bind-root false", "set traversal IgnoreUnlessSpelledInSource", "set output diag")
 
 
 def _digest(value):
@@ -172,7 +178,7 @@ def backend_identity():
     return {"kind": "clang-query-source-roles-v1", "executable": query,
             "version": version.decode().strip(), "libraries": sorted(libraries, key=lambda item: item["path"]),
             "implementation": implementation, "queries": list(QUERIES), "transport_flags": list(TRANSPORT_FLAGS),
-            "semantic_read_guard": SEMANTIC_READ_GUARD}
+            "semantic_read_guard": SEMANTIC_READ_GUARD, "macro_owner_transport": dict(MACRO_OWNER_TRANSPORT)}
 
 
 def _semantic_read_guard(clang, tu, source, buffers, arguments, driver, timeout, max_bytes):
@@ -299,23 +305,90 @@ def _check_query_result(expected):
         raise NativeRoleError("native query historical raw bytes or receipt fingerprint differ")
 
 
-def capture_query(clang, tu, source, *, queries, transport_id, timeout=120, max_bytes=128 * 1024 * 1024, expected=None):
-    """Run a static native matcher transport against the exact original TU.
+class _QuerySession:
+    """Lexically own one immutable replay closure, never a live-file cache.
 
-    Returns ``{raw_output: bytes, receipt: dict}``. The caller owns typed parsing
-    and canonical joins; output addresses remain local to this observation.
-    The actual calling module bytes, commands and framing version are bound.
-    ``expected`` may be a previous result: its raw bytes and full receipt must
-    agree, and all deterministic input fields must match the fresh capture.
-    Fresh output addresses/hashes are never treated as cross-process identity.
+    The existing epoch tracks wrapper lifetime only. Buffer, preprocessing and
+    invocation equality are checked independently on every query, so epoch or
+    pointer equality cannot authorize a reparse/context change.
     """
-    _query_commands(queries, transport_id)
-    _check_query_result(expected)
-    if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
-            or not math.isfinite(timeout) or timeout <= 0
-            or isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0):
-        raise NativeRoleError("native query capture requires finite positive execution/output bounds")
-    frame = sys._getframe(1)
+
+    def __init__(self, clang, tu, source):
+        self.clang, self.tu, self.source = clang, tu, source
+        self.stack, self.closed = ExitStack(), False
+        self.handle = tu.handle.value if tu.handle else None
+        self.epoch = clang._unit_epochs.get(self.handle)
+        self.invocation = (tu.source_path, tu.source_arguments, str(source.root), str(source.working_directory))
+        self.prepared = self.overlay_state = None
+
+    def __enter__(self):
+        self.check_owner()
+        return self
+
+    def __exit__(self, *exc):
+        self.closed = True
+        return self.stack.__exit__(*exc)
+
+    def check_owner(self):
+        if (self.closed or self.epoch is None or self.tu.clang is not self.clang
+                or not self.tu.handle or self.tu.handle.value != self.handle
+                or self.clang._unit_epochs.get(self.handle) is not self.epoch
+                or self.clang._translation_units.get(self.handle) is not self.tu
+                or (self.tu.source_path, self.tu.source_arguments, str(self.source.root),
+                    str(self.source.working_directory)) != self.invocation):
+            raise NativeRoleError("native query session no longer owns its original TU/context")
+
+    def prepare(self, buffers, preprocessing, diagnostics, backend, driver, library, timeout, max_bytes):
+        self.check_owner()
+        context = (buffers, preprocessing, diagnostics, backend, driver, library, max_bytes)
+        if self.prepared is None:
+            semantic = _semantic_read_guard(self.clang, self.tu, self.source, buffers,
+                                            list(self.tu.source_arguments), driver, timeout, max_bytes)
+            self.prepared = context
+            self.semantic = semantic
+        elif self.prepared != context:
+            raise NativeRoleError("native query session differs from the original role context")
+        return self.semantic
+
+    def overlay(self, filename, arguments, dependencies, buffers, preprocessing, max_bytes, availability):
+        self.check_owner()
+        if self.overlay_state is None:
+            self.overlay_state = self.stack.enter_context(replay.frozen_overlay(
+                self.clang, self.tu, self.source, filename, arguments, dependencies,
+                buffers, preprocessing, max_bytes, availability=availability))
+            self.availability = dict(availability)
+            root, overlay, mappings = self.overlay_state
+            self.owned = {path.name: path.read_bytes() for path in root.iterdir()}
+            # Lexical VFS aliases derived from observed GCC /lib/.. spellings
+            # need not be ambient physical aliases. Preserve their proven
+            # mapping and independently require unchanged actual resolution.
+            self.aliases = {virtual: str(self.source.absolute(virtual)) for virtual in mappings}
+        elif self.availability != availability:
+            raise NativeRoleError("native query session availability differs from the original role context")
+        self.check_overlay()
+        return self.overlay_state
+
+    def check_overlay(self):
+        self.check_owner()
+        if self.overlay_state is None:
+            return
+        root, overlay, mappings = self.overlay_state
+        try:
+            changed = (not root.is_dir() or root.is_symlink()
+                       or set(path.name for path in root.iterdir()) - {"dependencies.d"} != set(self.owned)
+                       or (root / "dependencies.d").is_symlink()
+                       or any(not (root / name).is_file() or (root / name).is_symlink()
+                              or (root / name).read_bytes() != data for name, data in self.owned.items())
+                       or {virtual: str(self.source.absolute(virtual)) for virtual in mappings} != self.aliases)
+        except (OSError, ValueError) as error:
+            raise NativeRoleError("native query session owned overlay/aliases changed") from error
+        if changed:
+            raise NativeRoleError("native query session owned overlay/aliases changed")
+
+
+
+def _query_caller():
+    frame = sys._getframe(2)
     try:
         module, filename_ = frame.f_globals.get("__name__"), frame.f_globals.get("__file__")
     finally:
@@ -326,6 +399,32 @@ def capture_query(clang, tu, source, *, queries, transport_id, timeout=120, max_
         caller = {"module": module, "implementation": file_identity(filename_)}
     except (OSError, TypeError, ValueError) as error:
         raise NativeRoleError("native query caller implementation is unavailable") from error
+    return caller
+
+
+def capture_query(clang, tu, source, *, queries, transport_id, timeout=120, max_bytes=128 * 1024 * 1024, expected=None):
+    """Run a static native matcher transport against the exact original TU.
+
+    Returns raw_output bytes and a complete receipt. Public calls each own a
+    fresh session; only associated-role capture shares a private lexical one.
+    """
+    caller = _query_caller()
+    with _QuerySession(clang, tu, source) as session:
+        return _capture_query(clang, tu, source, queries=queries, transport_id=transport_id,
+                              timeout=timeout, max_bytes=max_bytes, expected=expected,
+                              caller=caller, session=session)
+
+
+def _capture_query(clang, tu, source, *, queries, transport_id, timeout, max_bytes, caller, session, expected=None):
+    _query_commands(queries, transport_id)
+    _check_query_result(expected)
+    if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+            or not math.isfinite(timeout) or timeout <= 0
+            or isinstance(max_bytes, bool) or not isinstance(max_bytes, int) or max_bytes <= 0):
+        raise NativeRoleError("native query capture requires finite positive execution/output bounds")
+    session.check_owner()
+    if clang is not session.clang or tu is not session.tu or source is not session.source:
+        raise NativeRoleError("native query session no longer owns its original TU/context")
     if not tu.handle or tu.handle.value not in clang._unit_epochs:
         raise NativeRoleError("native roles require the original live translation unit")
     filename, arguments = tu.source_path, list(tu.source_arguments)
@@ -339,15 +438,17 @@ def capture_query(clang, tu, source, *, queries, transport_id, timeout=120, max_
                        for path in tu.includes()), key=lambda item: item["path"])
     buffers = replay._snapshot(clang, tu, source, parsed_dependencies, max_bytes)
     preprocessing = replay._preprocessing(clang, tu, source)
-    semantic_reads = _semantic_read_guard(clang, tu, source, buffers, arguments, driver, timeout, max_bytes)
+    original_diagnostics = tu.diagnostics()
+    semantic_reads = session.prepare(buffers, preprocessing, original_diagnostics, backend,
+                                     driver, library, timeout, max_bytes)
     # Clang's native dependency collector includes successful __has_include
     # targets even when they were not included. Freeze this availability
     # closure as data, then require an exact original-buffer/preprocessing
     # replay. Never discover availability paths by interpreting C++ text.
     # Discovery freezes original parsed bytes while permitting the native
     # collector to observe additional filesystem availability. Its output is
-    # not semantic evidence: every use below requires a new fallthrough:false
-    # overlay, exact original CAPI replay and exact frozen native read closure.
+    # not semantic evidence: every use below requires the same byte-verified fallthrough:false
+    # overlay, proven original CAPI replay and a fresh exact native read closure.
     with replay._buffer_overlay(tu, source, buffers, max_bytes, fallthrough=True) as (root, overlay, _):
         native_dependencies = root / "dependencies.d"
         replay._run([driver["path"], *arguments, "-ivfsoverlay", str(overlay), "-fsyntax-only", "-MD", "-MF", str(native_dependencies),
@@ -372,58 +473,57 @@ def capture_query(clang, tu, source, *, queries, transport_id, timeout=120, max_
             if sum(map(len, buffers.values())) + sum(map(len, availability.values())) > max_bytes:
                 raise NativeRoleError("native availability files exceed the frozen-buffer bound")
     frozen_buffers = {**buffers, **{str(source.absolute(path)): data for path, data in availability.items()}}
-    with replay.frozen_overlay(clang, tu, source, filename, arguments, parsed_dependencies, buffers,
-                               preprocessing, max_bytes, availability=availability) as (root, overlay, mappings):
-        frozen = [*arguments, "-ivfsoverlay", str(overlay)]
-        # clang-query intentionally removes dependency-generation flags. Use
-        # the matching driver's syntax-only pass to establish the read closure.
-        dependency_file = root / "dependencies.d"
-        _, driver_diagnostic = replay._run([driver["path"], *frozen, *TRANSPORT_FLAGS,
-                     "-fsyntax-only", "-MD", "-MF", str(dependency_file), "-MT", "cpp-contracts-native-ast", str(filename)],
-                    directory=source.working_directory, timeout=timeout, limit=65536,
-                    phase="native role closed dependency replay")
-        if not dependency_file.is_file() or dependency_file.stat().st_size > max_bytes:
-            raise NativeRoleError("native role dependency evidence is missing or exceeds its bound")
-        dependencies = {str(source.absolute(path)) for path in replay._dependency_paths(dependency_file.read_text())}
-        if dependencies != set(frozen_buffers):
-            raise NativeRoleError("native role driver closure differs from frozen parsed/availability files")
-        command = [backend["executable"]["path"], *[arg for query in queries for arg in ("-c", query)],
-                   str(filename), "--", *frozen, *TRANSPORT_FLAGS]
-        output, diagnostic = replay._run(command, directory=source.working_directory, timeout=timeout, limit=max_bytes,
-                                         phase="native associated-role query")
-        original_diagnostics = tu.diagnostics()
-        diagnostic_paths = dict(mappings)
-        for entry in json.loads(overlay.read_text())["roots"]:
-            path = entry["external-contents"]
-            physical = mappings[entry["name"]]
-            if path in diagnostic_paths and diagnostic_paths[path] != physical:
-                raise NativeRoleError("native role compilation diagnostic backing path is ambiguous")
-            diagnostic_paths[path] = physical
-        compilation_diagnostics = _compilation_diagnostics(diagnostic, original_diagnostics, source, diagnostic_paths)
-        if compilation_diagnostics != _compilation_diagnostics(driver_diagnostic, original_diagnostics, source, diagnostic_paths, driver=True):
-            raise NativeRoleError("native role query compilation diagnostics differ from closed driver replay")
-        try:
-            _sections(output.decode(), expected_sections=sum(query.startswith("match ") for query in queries))
-        except UnicodeDecodeError as error:
-            raise NativeRoleError("native query transport is not UTF-8") from error
-        availability_receipt = sorted(({"path": source.path(path), "sha256": hashlib.sha256(data).hexdigest()}
-                                       for path, data in frozen_buffers.items() if path not in buffers),
-                                      key=lambda item: item["path"])
-        receipt = {"kind": "native-query-transaction", "schema_version": 1,
-                   "backend_fingerprint": _digest(backend), "toolchain": {"driver": driver, "libclang": library},
-                   "transport": {"id": transport_id, "queries": list(queries), "caller": caller,
-                                 "framing": "clang-query-match-sections-v1", "flags": list(TRANSPORT_FLAGS)},
-                   "raw_output_sha256": hashlib.sha256(output).hexdigest(),
-                   "source_root": str(source.root), "working_directory": str(source.working_directory),
-                   "source": source.path(filename), "arguments": arguments, "dependencies": parsed_dependencies,
-                   "driver_only_dependencies": availability_receipt,
-                   "semantic_read_guard": semantic_reads,
-                   "compilation_diagnostics": compilation_diagnostics,
-                   "preprocessing": preprocessing,
-                   "vfs": {"fallthrough": False, "files": [
-                       {"virtual_path": virtual, "parsed_path": source.path(physical),
-                        "sha256": hashlib.sha256(frozen_buffers[physical]).hexdigest()}
-                       for virtual, physical in sorted(mappings.items())]}}
+    root, overlay, mappings = session.overlay(filename, arguments, parsed_dependencies, buffers,
+                                               preprocessing, max_bytes, availability)
+    frozen = [*arguments, "-ivfsoverlay", str(overlay)]
+    # clang-query intentionally removes dependency-generation flags. Use
+    # the matching driver's syntax-only pass to establish the read closure.
+    dependency_file = root / "dependencies.d"
+    _, driver_diagnostic = replay._run([driver["path"], *frozen, *TRANSPORT_FLAGS,
+                 "-fsyntax-only", "-MD", "-MF", str(dependency_file), "-MT", "cpp-contracts-native-ast", str(filename)],
+                directory=source.working_directory, timeout=timeout, limit=65536,
+                phase="native role closed dependency replay")
+    if not dependency_file.is_file() or dependency_file.stat().st_size > max_bytes:
+        raise NativeRoleError("native role dependency evidence is missing or exceeds its bound")
+    dependencies = {str(source.absolute(path)) for path in replay._dependency_paths(dependency_file.read_text())}
+    if dependencies != set(frozen_buffers):
+        raise NativeRoleError("native role driver closure differs from frozen parsed/availability files")
+    command = [backend["executable"]["path"], *[arg for query in queries for arg in ("-c", query)],
+               str(filename), "--", *frozen, *TRANSPORT_FLAGS]
+    output, diagnostic = replay._run(command, directory=source.working_directory, timeout=timeout, limit=max_bytes,
+                                     phase="native associated-role query")
+    diagnostic_paths = dict(mappings)
+    for entry in json.loads(overlay.read_text())["roots"]:
+        path = entry["external-contents"]
+        physical = mappings[entry["name"]]
+        if path in diagnostic_paths and diagnostic_paths[path] != physical:
+            raise NativeRoleError("native role compilation diagnostic backing path is ambiguous")
+        diagnostic_paths[path] = physical
+    compilation_diagnostics = _compilation_diagnostics(diagnostic, original_diagnostics, source, diagnostic_paths)
+    if compilation_diagnostics != _compilation_diagnostics(driver_diagnostic, original_diagnostics, source, diagnostic_paths, driver=True):
+        raise NativeRoleError("native role query compilation diagnostics differ from closed driver replay")
+    try:
+        _sections(output.decode(), expected_sections=sum(query.startswith("match ") for query in queries))
+    except UnicodeDecodeError as error:
+        raise NativeRoleError("native query transport is not UTF-8") from error
+    availability_receipt = sorted(({"path": source.path(path), "sha256": hashlib.sha256(data).hexdigest()}
+                                   for path, data in frozen_buffers.items() if path not in buffers),
+                                  key=lambda item: item["path"])
+    receipt = {"kind": "native-query-transaction", "schema_version": 1,
+               "backend_fingerprint": _digest(backend), "toolchain": {"driver": driver, "libclang": library},
+               "transport": {"id": transport_id, "queries": list(queries), "caller": caller,
+                             "framing": "clang-query-match-sections-v1", "flags": list(TRANSPORT_FLAGS)},
+               "raw_output_sha256": hashlib.sha256(output).hexdigest(),
+               "source_root": str(source.root), "working_directory": str(source.working_directory),
+               "source": source.path(filename), "arguments": arguments, "dependencies": parsed_dependencies,
+               "driver_only_dependencies": availability_receipt,
+               "semantic_read_guard": semantic_reads,
+               "compilation_diagnostics": compilation_diagnostics,
+               "preprocessing": preprocessing,
+               "vfs": {"fallthrough": False, "files": [
+                   {"virtual_path": virtual, "parsed_path": source.path(physical),
+                    "sha256": hashlib.sha256(frozen_buffers[physical]).hexdigest()}
+                   for virtual, physical in sorted(mappings.items())]}}
     try:
         caller_after = file_identity(caller["implementation"]["path"])
     except (OSError, TypeError, ValueError) as error:
@@ -433,7 +533,11 @@ def capture_query(clang, tu, source, *, queries, transport_id, timeout=120, max_
     if (backend_identity() != backend or driver_identity(driver["path"]) != driver
             or clang.library_identity() != library):
         raise NativeRoleError("native role compiler/runtime files changed during capture")
-    replay._snapshot(clang, tu, source, parsed_dependencies, max_bytes)
+    session.check_overlay()
+    if (replay._snapshot(clang, tu, source, parsed_dependencies, max_bytes) != buffers
+            or replay._preprocessing(clang, tu, source) != preprocessing
+            or tu.diagnostics() != original_diagnostics):
+        raise NativeRoleError("native query original TU changed during capture")
     if any(source.absolute(path).read_bytes() != data for path, data in availability.items()):
         raise NativeRoleError("native availability target changed during capture")
     receipt["fingerprint"] = _digest(receipt)
@@ -450,13 +554,30 @@ def capture_query(clang, tu, source, *, queries, transport_id, timeout=120, max_
 
 def capture(clang, tu, source, *, timeout=120, max_bytes=128 * 1024 * 1024):
     """Bind associated roles using the shared native query transaction."""
-    result = capture_query(clang, tu, source, queries=QUERIES, transport_id="associated-roles-v1",
-                           timeout=timeout, max_bytes=max_bytes)
-    fingerprint, buffers, availability = tu._native_query_snapshot
-    if fingerprint != result["receipt"]["fingerprint"]:
-        raise NativeRoleError("native role query snapshot differs from its transaction")
-    facts = RoleFacts(parse_transport(result["raw_output"].decode()), source, buffers=buffers)
+    with _QuerySession(clang, tu, source) as session:
+        def query_capture(*arguments, **options):
+            return _capture_query(*arguments, **options, caller=_query_caller(), session=session)
+        result = query_capture(clang, tu, source, queries=QUERIES, transport_id="associated-roles-v1",
+                               timeout=timeout, max_bytes=max_bytes)
+        fingerprint, buffers, availability = tu._native_query_snapshot
+        if fingerprint != result["receipt"]["fingerprint"]:
+            raise NativeRoleError("native role query snapshot differs from its transaction")
+        facts = RoleFacts(parse_transport(result["raw_output"].decode()), source, buffers=buffers)
+        macro_evidence = facts.bind_macro_owners(clang, tu, timeout=timeout, max_bytes=max_bytes,
+                                               query_capture=query_capture)
+    _check_query_result(result)
+    context = lambda receipt: {key: value for key, value in receipt.items()
+                               if key not in {"fingerprint", "raw_output_sha256", "transport"}}
+    transport = lambda receipt: {key: value for key, value in receipt["transport"].items()
+                                 if key not in {"id", "queries"}}
+    for evidence in macro_evidence:
+        _check_query_result({"raw_output": evidence["raw_output"].encode(), "receipt": evidence["receipt"]})
+        if (context(evidence["receipt"]) != context(result["receipt"])
+                or transport(evidence["receipt"]) != transport(result["receipt"])):
+            raise NativeRoleError("native intermediate macro evidence differs from the original role context")
     receipt = {**result["receipt"], "kind": "native-associated-roles", "facts_fingerprint": _digest(facts.normalized())}
+    if macro_evidence:
+        receipt["macro_owner_evidence"] = macro_evidence
     receipt.pop("fingerprint")
     receipt["fingerprint"] = _digest(receipt)
     tu.native_role_receipt = receipt
@@ -505,6 +626,85 @@ def _sections(text, *, expected_sections=8):
     if current is not None or records or len(sections) != expected_sections:
         raise NativeRoleError(f"native role transport needs {expected_sections} complete query sections")
     return sections
+
+
+def _macro_query_plan(matchers):
+    """Plan every exact selector before executing any supplemental query."""
+    for name, maximum in (("maximum_owners", 960), ("command_chars", 65536),
+                          ("transaction_chars", 256 * 1024), ("transaction_commands", 128)):
+        value = MACRO_OWNER_TRANSPORT[name]
+        if type(value) is not int or not 1 <= value <= maximum:
+            raise NativeRoleError("native macro packing configuration exceeds its existing bound")
+    if matchers != sorted(set(matchers)) or len(matchers) > MACRO_OWNER_TRANSPORT["maximum_owners"]:
+        raise NativeRoleError("native intermediate macro selector plan is unsorted, duplicate or exceeds its bound")
+    def label(index):
+        result, index = "", index + 1
+        while index:
+            index, digit = divmod(index - 1, 26)
+            result = chr(ord("a") + digit) + result
+        return "macro-owner-" + result
+    entries = []
+    suffix = '.bind("macro-owner")'
+    for index, matcher in enumerate(matchers):
+        if not matcher.endswith(suffix):
+            raise NativeRoleError("native macro selector has no expected outer discriminator")
+        entries.append({"label": label(index), "matcher": matcher})
+    def command(items):
+        branches = [item["matcher"][:-len(suffix)] + '.bind("' + item["label"] + '")' for item in items]
+        return "match decl(" + (branches[0] if len(branches) == 1 else "eachOf(" + ",".join(branches) + ")") + ")"
+    groups, pending = [], []
+    for entry in entries:
+        if pending and len(command([*pending, entry])) > MACRO_OWNER_TRANSPORT["command_chars"]:
+            groups.append({"labels": [item["label"] for item in pending], "query": command(pending)})
+            pending = []
+        pending.append(entry)
+        if len(command(pending)) > MACRO_OWNER_TRANSPORT["command_chars"]:
+            raise NativeRoleError("native macro selector cannot fit the existing command bound")
+    if pending:
+        groups.append({"labels": [item["label"] for item in pending], "query": command(pending)})
+    transactions, pending = [], []
+    for index, group in enumerate(groups):
+        queries = (*_MACRO_SETTINGS, *(groups[item]["query"] for item in [*pending, index]))
+        if pending and (len(queries) > MACRO_OWNER_TRANSPORT["transaction_commands"]
+                        or sum(map(len, queries)) > MACRO_OWNER_TRANSPORT["transaction_chars"]):
+            transactions.append({"groups": pending, "queries": [*_MACRO_SETTINGS, *(groups[item]["query"] for item in pending)]})
+            pending = []
+        pending.append(index)
+        queries = (*_MACRO_SETTINGS, *(groups[item]["query"] for item in pending))
+        if (len(queries) > MACRO_OWNER_TRANSPORT["transaction_commands"]
+                or sum(map(len, queries)) > MACRO_OWNER_TRANSPORT["transaction_chars"]):
+            raise NativeRoleError("native macro command cannot fit the existing transaction bound")
+        _query_commands(queries, MACRO_OWNER_TRANSPORT["id"])
+    if pending:
+        transactions.append({"groups": pending, "queries": [*_MACRO_SETTINGS, *(groups[item]["query"] for item in pending)]})
+    plan = {"kind": "native-macro-owner-query-plan", "schema_version": 1,
+            "transport": dict(MACRO_OWNER_TRANSPORT), "selectors": entries, "groups": groups,
+            "transactions": transactions, "selector_count": len(entries), "command_count": len(groups),
+            "transaction_count": len(transactions)}
+    plan["fingerprint"] = _digest(plan)
+    return plan
+
+
+def _macro_records(text, groups):
+    """Keep every native occurrence under exactly one planned discriminator."""
+    sections = _sections(text, expected_sections=len(groups))
+    result = {label: [] for group in groups for label in group["labels"]}
+    if len(result) != sum(len(group["labels"]) for group in groups):
+        raise NativeRoleError("native macro plan repeats a discriminator")
+    for group, records in zip(groups, sections):
+        for record in records:
+            labels = []
+            for line in record:
+                note = _NOTE.fullmatch(line)
+                message = note[4] if note else line[len("note: "):] if line.startswith("note: ") else ""
+                binding = _BINDING.fullmatch(message)
+                if binding:
+                    labels.append(binding[1])
+            if len(labels) != 1 or labels[0] not in group["labels"]:
+                raise NativeRoleError("native macro record has no unique planned discriminator")
+            name = labels[0]
+            result[name].append(_diagnostic(record, (name,))[name])
+    return result
 
 
 def _diagnostic(lines, expected):
@@ -611,6 +811,8 @@ class RoleFacts:
         self.buffers = buffers
         self._files = {}
         self.owners = defaultdict(list)
+        self.intermediate_owners = defaultdict(list)
+        self.macro_bindings = {}
         self.roots = defaultdict(list)
         self.parts = defaultdict(set)
         counts = defaultdict(int)
@@ -623,6 +825,10 @@ class RoleFacts:
             lookup = owner["group"], self._endpoints(stack)
             if stack not in self.owners[lookup]:
                 self.owners[lookup].append(stack)
+            for point in stack[1:-1]:
+                partial = owner["group"], (stack[0], point)
+                if stack not in self.intermediate_owners[partial]:
+                    self.intermediate_owners[partial].append(stack)
         for root in evidence["roots"]:
             owner, stack = self._stack(root["owner"]), self._stack(root["root"])
             key = root["group"], owner
@@ -634,10 +840,129 @@ class RoleFacts:
 
     def normalized(self):
         """Stable metadata only: no process addresses or temporary VFS names."""
-        return {"owners": sorted(((kind, stack, count) for (kind, stack), count in self.owner_counts.items()), key=repr),
+        result = {"owners": sorted(((kind, stack, count) for (kind, stack), count in self.owner_counts.items()), key=repr),
                 "roots": sorted(((kind, stack, roots) for (kind, stack), roots in self.roots.items()), key=repr),
                 "parts": sorted(((kind, owner, root, sorted(parts, key=repr))
                                  for (kind, owner, root), parts in self.parts.items()), key=repr)}
+        if self.macro_bindings:
+            result["macro_bindings"] = sorted(self.macro_bindings.items())
+            result["macro_query_plan"] = self.macro_query_plan
+        return result
+
+    def _macro_description(self, clang, cursor):
+        kind = clang.kind(cursor)
+        if kind not in {"FunctionDecl", "FunctionTemplate"}:
+            raise NativeRoleError("native intermediate macro owner has an unsupported declaration kind")
+        begin = self._location(clang, clang.getRangeStart(clang.getCursorExtent(cursor)))
+        contexts, parent = [], clang.getCursorSemanticParent(cursor)
+        for _ in range(64):
+            parent_kind = clang.kind(parent)
+            if parent_kind == "TranslationUnit":
+                break
+            if parent_kind not in {"Namespace", "LinkageSpec"}:
+                raise NativeRoleError("native intermediate macro owner has an unsupported semantic context")
+            name = clang.string(clang.getCursorSpelling(parent))
+            if parent_kind == "Namespace" and not name:
+                raise NativeRoleError("native intermediate macro owner has an unnamed semantic context")
+            contexts.append({"kind": parent_kind, "name": name,
+                             "usr": clang.string(clang.getCursorUSR(parent)),
+                             "location": self._location(clang, clang.getCursorLocation(parent))})
+            parent = clang.getCursorSemanticParent(parent)
+        else:
+            raise NativeRoleError("native intermediate macro owner semantic context exceeds its bound")
+        name = clang.string(clang.getCursorSpelling(cursor))
+        qualified = "::" + "::".join([*(item["name"] for item in reversed(contexts)
+                                       if item["kind"] == "Namespace"), name])
+        type_ = clang.getCursorType(cursor)
+        description = {"kind": kind, "usr": clang.string(clang.getCursorUSR(cursor)),
+                       "name": name, "qualified_name": qualified, "contexts": contexts, "begin": begin,
+                       "signature": clang.string(clang.getTypeSpelling(type_)),
+                       "canonical_signature": clang.string(clang.getTypeSpelling(clang.getCanonicalType(type_)))}
+        if (not description["usr"] or not name or not description["signature"]
+                or any(ord(character) < 32 or ord(character) == 127
+                       for value in (qualified, description["signature"], description["canonical_signature"])
+                       for character in value)):
+            raise NativeRoleError("native intermediate macro owner identity/type metadata is unavailable")
+        return description
+
+    @staticmethod
+    def _macro_matcher(description):
+        arguments = ["hasName(" + json.dumps(description["qualified_name"]) + ")"]
+        contexts = description["contexts"]
+        if contexts and contexts[0]["kind"] == "LinkageSpec":
+            arguments.append("hasParent(linkageSpecDecl())")
+        elif contexts:
+            namespace = "::" + "::".join(item["name"] for item in reversed(contexts) if item["kind"] == "Namespace")
+            arguments.append("hasParent(namespaceDecl(hasName(" + json.dumps(namespace) + ")))")
+        else:
+            arguments.append("hasParent(translationUnitDecl())")
+        types = ["asString(" + json.dumps(value) + ")" for value in
+                 sorted({description["signature"], description["canonical_signature"]})]
+        type_matcher = "hasType(" + (types[0] if len(types) == 1 else "anyOf(" + ",".join(types) + ")") + ")"
+        if description["kind"] == "FunctionDecl":
+            arguments.extend(("unless(cxxMethodDecl())", type_matcher))
+            matcher = "functionDecl"
+        else:
+            arguments.append("has(functionDecl(" + type_matcher + "))")
+            matcher = "functionTemplateDecl"
+        return matcher + "(" + ",".join(arguments) + ').bind("macro-owner")'
+
+    def bind_macro_owners(self, clang, tu, *, timeout, max_bytes, query_capture=capture_query):
+        """Batch missing macro joins before publishing a deterministic receipt.
+
+        Only exact original namespace/linkage declaration occurrences enter
+        this fallback. Native matcher properties supply the name/type/context
+        join; intermediate source locations merely enumerate candidates.
+        Diagnostic-only output retains full raw receipts without process IDs.
+        """
+        descriptions, queries = {}, defaultdict(list)
+        pending, visited = [clang.getTranslationUnitCursor(tu.handle)], 0
+        while pending:
+            cursor = pending.pop()
+            visited += 1
+            if visited > 200000:
+                raise NativeRoleError("native intermediate macro declaration scan exceeds its bound")
+            kind = clang.kind(cursor)
+            if kind in {"TranslationUnit", "Namespace", "LinkageSpec"}:
+                pending.extend(clang.children(cursor))
+            if kind not in {"FunctionDecl", "FunctionTemplate"}:
+                continue
+            begin = self._location(clang, clang.getRangeStart(clang.getCursorExtent(cursor)))
+            if (kind, begin) in self.owners or not self.intermediate_owners.get((kind, begin)):
+                continue
+            try:
+                description = self._macro_description(clang, cursor)
+            except NativeRoleError:
+                # A needed unsupported context still fails in for_cursor;
+                # discovery never changes scope or classifies that owner.
+                continue
+            key = _digest(description)
+            descriptions[key] = description
+            matcher = self._macro_matcher(description)
+            if key not in queries[matcher]:
+                queries[matcher].append(key)
+        evidence, matchers = [], sorted(queries)
+        # Retain the complete deterministic census before the first native
+        # supplement. Observers may persist this plain-data plan on failure.
+        self.macro_query_plan = _macro_query_plan(matchers)
+        entries = {item["label"]: item for item in self.macro_query_plan["selectors"]}
+        for transaction in self.macro_query_plan["transactions"]:
+            groups = [self.macro_query_plan["groups"][index] for index in transaction["groups"]]
+            result = query_capture(clang, tu, self.source, queries=tuple(transaction["queries"]),
+                                   transport_id=MACRO_OWNER_TRANSPORT["id"], timeout=timeout, max_bytes=max_bytes)
+            records = _macro_records(result["raw_output"].decode(), groups)
+            evidence.append({"raw_output": result["raw_output"].decode(), "receipt": result["receipt"]})
+            for label, raw_stacks in records.items():
+                matcher = entries[label]["matcher"]
+                stacks = [self._stack(stack) for stack in raw_stacks]
+                for key in queries[matcher]:
+                    description = descriptions[key]
+                    candidates = self.intermediate_owners[description["kind"], tuple(tuple(p) for p in description["begin"])]
+                    unique = (len(stacks) == 1 and stacks[0] in candidates
+                              and self.owner_counts[description["kind"], stacks[0]] == 1)
+                    self.macro_bindings[key] = {"description": description, "status": "unique" if unique else "unresolved",
+                                                "matches": len(stacks), "stack": stacks[0] if unique else None}
+        return evidence
 
     def _point(self, filename, line, column):
         if filename not in self._files:
@@ -675,6 +1000,12 @@ class RoleFacts:
         group = clang.kind(cursor)
         begin = self._location(clang, clang.getRangeStart(clang.getCursorExtent(cursor)))
         candidates = self.owners.get((group, begin), [])
+        if not candidates and self.intermediate_owners.get((group, begin)):
+            description = self._macro_description(clang, cursor)
+            binding = self.macro_bindings.get(_digest(description))
+            if not binding or binding["status"] != "unique":
+                raise NativeRoleError("native intermediate macro owner has no unique declaration identity/stack evidence")
+            candidates = [binding["stack"]]
         if not candidates or any(point[0] is None for point in begin):
             raise NativeRoleError("native associated-constraint owner has no unique source-role evidence")
         point_sets = [self.expression_points(clang, child) for child in expressions]
