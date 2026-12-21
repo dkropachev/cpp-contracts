@@ -136,19 +136,21 @@ body axioms or cancellation acceptance. All seven original issue 12 areas,
 full MIR/freshness/negative/profile/trust/backlog/progress and CLI/CI integration
 remain required. Review cycles remain zero.
 
-## Static high-level integration plan
+## High-level cleanup integration
 
-The owned tooling normally merges published lifetime composition `06ab2b8`,
-including installed `LifetimeEvidence` and canonical `checked_targets`. The
-fork's `contracts/core-suite/highlevel-cleanup-plan.md` preserves four original
-cleanup callers, all eight first-party rows, three selected Seastar bodies and
-the authoritative instantiated destructor. Selection limits proof dispatch;
-full source/contract/IR freshness and unselected rows remain intact. The old
-low-level receipts remain unchanged, with their original source-only scope.
+Lifetime composition `06ab2b8` provides installed `LifetimeEvidence` and canonical
+`checked_targets`. The companion Seastar integration plan preserves four
+original cleanup callers, all eight first-party rows, three selected Seastar
+bodies and the instantiated user destructor. Selection limits proof dispatch;
+complete source/contract/IR freshness and unselected rows remain intact.
 
-Owner 10's separate original `cleanup_move` run reports all nine driver checks
-successful, selected conditional and global incomplete. Its named MIR/provider
-inspection and native compiler boundary remain pending; it is not an issue-12
-suite acceptance result. Applying the installed high-level collector to all four
-original callers remains planned. No compiler, proof, native or CI job was run
-for this static integration, and no additional semantic area is accepted.
+A separate full check of the original `cleanup_move` target returned success
+for all nine driver checks, with a conditional selected result and incomplete
+global status. Named MIR/provider inspection and native compiler adequacy remain
+pending. This is not a complete suite result. Applying the installed collector
+to all four original callers remains planned.
+
+Eight host policy/API classification tests pass. These synthetic policy checks
+do not establish source or MIR acceptance. All seven semantic areas and the
+remaining source-preservation, negative, freshness and progress obligations
+remain required.
