@@ -16,7 +16,7 @@ import unittest
 from unittest.mock import patch
 
 from cpp_contracts.inventory import inventory
-from cpp_contracts.inventory.durable import (DurableError, _Database, _DiskEntries, _DiskList,
+from cpp_contracts.inventory.durable import (DurableError, DurableInventory, _Database, _DiskEntries, _DiskList,
     _Storage, _Array, canonical_chunks, inventory_durable, open_inventory, stream_digest)
 from cpp_contracts.inventory.extract import Clang, _Entries, _finish, _merge, digest
 from cpp_contracts.contracts import lint, scaffold
@@ -63,7 +63,7 @@ class DurableStorageTests(unittest.TestCase):
             list(array)
 
     def test_stream_hash_does_not_accumulate_the_logical_json_string(self):
-        # 64 MiB of logical JSON from a small repeatable source. This tests
+        # 64 MiB of string contents plus 193 bytes of JSON framing. This tests
         # serialization storage, not fabricated compiler inventory evidence.
         value = 'x' * (1024 * 1024)
         expected = hashlib.sha256()
@@ -150,6 +150,21 @@ class DurableInventoryTests(unittest.TestCase):
             self.assertEqual(stream_digest(stored.report), digest(expected))
         with self.assertRaises(FileExistsError):
             self.extract(durable=True)
+
+    def test_all_excluded_multitu_roundtrip(self):
+        options = {"include_prefixes": ("unobserved-library",)}
+        expected = self.extract(**options)
+        self.extract(durable=True, **options)
+        self.assertEqual(self.read_report(), expected)
+        profile = expected["profiles"][0]
+        self.assertEqual(profile["status"], "unexamined")
+        self.assertEqual(profile["reason"], "no in-scope translation units")
+        self.assertEqual(profile["functions"], [])
+        self.assertEqual(profile["translation_units"], [
+            {"file": name, "status": "excluded", "reason": "outside-library-prefixes"}
+            for name in ("api.cc", "second.cc")])
+        with open_inventory(self.output) as stored:
+            self.assertEqual(stream_digest(stored.report), digest(expected))
 
     def test_scaffold_lint_baseline_and_current_checks_match(self):
         self.extract(durable=True)
@@ -322,6 +337,45 @@ class DurableInventoryTests(unittest.TestCase):
             stream.write(b'corrupt')
         with self.assertRaisesRegex(DurableError, 'changed'):
             open_inventory(self.output)
+
+
+class DurableProfileValidationTests(unittest.TestCase):
+    def test_excluded_journal_validation_rejects_malformed_observations(self):
+        # Validation-only structural inputs, not compiler/source evidence. The
+        # actual producer/archive/reader roundtrip is exercised separately.
+        with tempfile.TemporaryDirectory() as directory:
+            definitions = {"dialects": ["c++23"], "modes": {"dev": []},
+                           "target": "x86_64-unknown-linux-gnu", "cpu": "x86-64"}
+            lock = {"test": "validation-only"}
+            commands = [{"directory": directory, "file": name,
+                         "arguments": ["clang++", "-c", name]} for name in ("first.cc", "second.cc")]
+            report = {"schema_version": 1, "kind": "source-inventory", "source_root": directory,
+                "scope": {"include_prefixes": ["include"], "parse_excluded_translation_units": False},
+                "toolchain": {"lock_fingerprint": digest(lock), "resource_directory": "/unused-validation-only"},
+                "profile_definitions": definitions,
+                "profiles": [{"id": "c++23-dev", "status": "unexamined", "reason": "no in-scope translation units",
+                    "functions": [], "translation_units": [{"file": command["file"], "status": "excluded",
+                        "reason": "outside-library-prefixes"} for command in commands]}]}
+            stored = DurableInventory.__new__(DurableInventory)
+            stored.manifest = {"inputs": {"profiles": definitions, "lock": lock, "commands": commands}}
+            stored.report = copy.deepcopy(report)
+            stored._validate_profiles()
+            mutations = {
+                "functions": lambda p, r: p["functions"].append({"id": "unexpected"}),
+                "parsed": lambda p, r: p["translation_units"][0].update(status="parsed", arguments=[]),
+                "reason": lambda p, r: p.update(reason="not selected"),
+                "parse-excluded": lambda p, r: r["scope"].update(parse_excluded_translation_units=True),
+                "truncated": lambda p, r: p["translation_units"].pop(),
+                "reordered": lambda p, r: p["translation_units"].reverse(),
+                "exclusion": lambda p, r: p["translation_units"][0].update(reason="configured-exclusion"),
+                "in-scope": lambda p, r: r["scope"].update(include_prefixes=["."]),
+            }
+            for name, mutate in mutations.items():
+                with self.subTest(name=name):
+                    stored.report = copy.deepcopy(report)
+                    mutate(stored.report["profiles"][0], stored.report)
+                    with self.assertRaises(DurableError):
+                        stored._validate_profiles()
 
 
 if __name__ == '__main__':

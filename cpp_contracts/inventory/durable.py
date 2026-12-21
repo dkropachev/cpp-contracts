@@ -452,8 +452,13 @@ class DurableInventory:
         for profile in report["profiles"]:
             if profile["status"] not in {"inventoried", "unexamined", "unsupported", "tool-error"}:
                 raise DurableError("invalid durable profile status")
-            if profile["status"] == "unexamined" and (profile["functions"] or profile["translation_units"]):
-                raise DurableError("unexamined profile contains observations")
+            excluded_only = profile["status"] == "unexamined" and bool(profile["translation_units"])
+            if profile["status"] == "unexamined" and profile["functions"]:
+                raise DurableError("unexamined profile contains functions")
+            if excluded_only and (profile.get("reason") != "no in-scope translation units"
+                    or report["scope"].get("parse_excluded_translation_units") is not False
+                    or len(profile["translation_units"]) != len(inputs["commands"])):
+                raise DurableError("invalid excluded-only unexamined profile")
             dialect, flags = declared[profile["id"]]
             for index, evidence in enumerate(profile["translation_units"]):
                 if index >= len(inputs["commands"]):
@@ -466,6 +471,11 @@ class DurableInventory:
                     raise DurableError("durable original command arguments differ")
                 if evidence["status"] not in {"parsed", "excluded"}:
                     raise DurableError("durable command has invalid status")
+                if excluded_only:
+                    exclusion = source.exclusion(filename)
+                    if (evidence["status"] != "excluded" or not exclusion
+                            or evidence.get("reason") != exclusion):
+                        raise DurableError("unexamined command does not match its source exclusion")
             if profile["status"] != "inventoried":
                 continue
             if len(profile["translation_units"]) != len(inputs["commands"]):
