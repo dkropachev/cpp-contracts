@@ -11,6 +11,44 @@ from .target import summarize
 PROOF_IMPORTS = 'from Prim.Native.Nat use ◌-◌\nfrom cpp_contracts_checked.Lifetime use bit as model_bit\n'
 
 
+def low_mask_width(mask):
+    if (not isinstance(mask, tuple) or len(mask) != 2 or mask[0] != 'num'
+            or type(mask[1]) is not int or not 0 <= mask[1] < 2**64
+            or (mask[1] + 1) & mask[1]):
+        raise Unsupported('target proof factoring needs a low unsigned64 mask')
+    return (mask[1] + 1).bit_length() - 1
+
+
+def low_mask_facts(term, bindings):
+    """Exact mask equations at operands of the independent target summary.
+
+    Bindings name the emitter's public inputs, never compiler context fields
+    for intermediate results. Every equation still needs real elaboration and
+    kernel checking; finding a mask supplies no correspondence verdict.
+    """
+    facts = set()
+
+    def substitute(node):
+        if not isinstance(node, tuple):
+            return node
+        if node[0] == 'input':
+            if node[1] not in bindings:
+                raise Unsupported('mask operand has no actual target input binding')
+            return ('input', bindings[node[1]], node[2])
+        return tuple(substitute(part) for part in node)
+
+    def visit(node):
+        if not isinstance(node, tuple):
+            return
+        if node[0] == '&':
+            width = low_mask_width(node[2])
+            facts.add((width, natural(substitute(node[1]))))
+        for child in node[1:]:
+            visit(child)
+    visit(term)
+    return tuple(sorted(facts))
+
+
 def boolean(term):
     return term[0] in {'bool','not','==','!=','<','<=','>','>=','&&','||'} or (
         term[0]=='input' and term[2]=='bool')
@@ -39,8 +77,7 @@ def natural(term):
         return '(('+value+') % '+modulus+')'
     if op=='&':
         mask=term[2]
-        if mask[0]!='num' or (mask[1]+1)&mask[1]:
-            raise Unsupported('target proof factoring needs a low unsigned mask')
+        low_mask_width(mask)
         return '('+natural(term[1])+' % '+str(mask[1]+1)+')'
     raise Unsupported('target proof factoring has an unresolved expression: '+op)
 
@@ -59,7 +96,7 @@ coverage (suc limit) (suc index) P at tail = coverage limit index P (λ cell sma
 """
 
 
-def return_bridge(form, tail, cells):
+def return_bridge(form, tail, cells, *, mask_facts=()):
     """Factor the same actual MIR goal over every cell and its unbounded tail.
 
     Definitional equality exposes the compiler's existing context type; no
@@ -75,12 +112,20 @@ from Rattle.checked.specs use source_form, bit_range, bit
 from Prim.Native.Nat use ℕ, zero, suc, ◌<◌, ◌≤◌
 from std.Path use ◌≡◌, refl, ap
 from Rattle.checked.specs use source_zero_tail
-"""+RETURN_BRIDGE_RULES
+"""
+    if mask_facts:
+        proof+='from Prim.Native.Nat use bit_and, ◌%◌, ◌+◌\n'
+        proof+='from native.Bits use bit_and-two-pow-sub-one\n'
+    proof+=RETURN_BRIDGE_RULES
+    for width in sorted({width for width,_ in mask_facts}):
+        proof+=f'pub low_mask_{width} : (value : ℕ) → bit_and value {2**width-1} ≡ value % {2**width}\n'
+        proof+=f'low_mask_{width} value = bit_and-two-pow-sub-one {width} value\n'
+    equations=''.join(f', low_mask_{width} ({operand})' for width,operand in mask_facts)
     for cell in range(cells):
         proof+=f'pub selector_{cell} {{𝓁}} : restricted (verified-returns-goal {{𝓁}}) refl (λ known. known.args.cell_index ≡ {cell})\nunfolding restricted\n'
-        proof+=f'selector_{cell} known selector_is = rw ({form}) (rw selector_is (grind_qf only (known, selector_is)))\n'
+        proof+=f'selector_{cell} known selector_is = rw ({form}) (rw selector_is (grind_qf only (known, selector_is{equations})))\n'
     proof+=f'pub selector_tail {{𝓁}} : restricted (verified-returns-goal {{𝓁}}) refl (λ known. {cells} ≤ known.args.cell_index)\nunfolding restricted\n'
-    proof+=f'selector_tail known outside = rw ({tail}) (grind_qf only (known, outside))\n'
+    proof+=f'selector_tail known outside = rw ({tail}) (grind_qf only (known, outside{equations}))\n'
     proof+=f'pub in_bounds {{𝓁}} : (index : ℕ) → index < {cells} → restricted (verified-returns-goal {{𝓁}}) refl (λ known. known.args.cell_index ≡ index)\nunfolding restricted\n'
     for cell in range(cells):
         proof+=f'in_bounds {successor(cell)} small known selector_is = selector_{cell} known selector_is\n'
@@ -146,5 +191,6 @@ def generate(text,inputs,cells):
             if item['kind']=='source-parameter':bounds.append('known.ranges.p'+str(i))
     invocation='source_form '+' '.join(arguments+['known.args.cell_index']+bounds)
     tail='source_zero_tail '+' '.join(arguments+['known.args.cell_index']+bounds+['(grind only (outside))'])
-    mirror=return_bridge(invocation,tail,cells)
+    facts=low_mask_facts(term,dict(zip(params,arguments)))
+    mirror=return_bridge(invocation,tail,cells,mask_facts=facts)
     return proof,mirror
