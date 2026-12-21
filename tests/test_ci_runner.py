@@ -155,7 +155,7 @@ class IsolatedProcessObservationTests(unittest.TestCase):
 
 class SourceRegistrationTests(unittest.TestCase):
     def test_source_selection_covers_durable_native_and_annotation_features(self):
-        required = {"test_durable_inventory.py", "test_native_macro_owners.py", "test_native_query_session.py",
+        required = {"test_inventory_instantiated.py", "test_durable_inventory.py", "test_native_macro_owners.py", "test_native_query_session.py",
                     "test_annotation_session.py", "test_annotation_session_safety.py"}
         self.assertTrue(required <= set(ci.SOURCE_FILES))
         self.assertEqual(len(ci.SOURCE_FILES), len(set(ci.SOURCE_FILES)))

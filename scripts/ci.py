@@ -21,7 +21,7 @@ from cpp_contracts.runs import Run
 from proof_resources import inspect_resources
 
 
-SOURCE_FILES = ("test_inventory.py", "test_contracts.py", "test_coverage.py", "test_ir.py",
+SOURCE_FILES = ("test_inventory_instantiated.py", "test_inventory.py", "test_contracts.py", "test_coverage.py", "test_ir.py",
     "test_durable_inventory.py", "test_native_macro_owners.py", "test_native_query_session.py",
     "test_annotation_session.py", "test_annotation_session_safety.py",
     "test_cli.py", "test_cli_options.py", "test_cli_suites.py", "test_cli_durable.py", "test_suites.py",
