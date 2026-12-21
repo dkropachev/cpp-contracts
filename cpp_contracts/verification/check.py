@@ -16,6 +16,7 @@ from cpp_contracts.inventory import inventory
 from cpp_contracts.inventory.extract import digest
 from cpp_contracts.ir import current_implementation, extract_ir
 
+from .evidence import capture_evidence, stage_reference, validate_history, retain_run_index
 from .generate import Unsupported
 from .backend import (BackendConfig, DEFAULT_BACKEND, LEGACY_BUILD_FILE, RATTLE_BUILD_FILE,
                       backend_identity, rattle_build_file, rattle_module_file, validate_verdict_action_graph)
@@ -253,7 +254,7 @@ class ProofTools:
                 **({"build_resources": resources} if self.build_resources != DEFAULT_BUILD_RESOURCES else {})}
 
 
-def provenance(ir, profile, function, contract, contracts, tools, *, strategy=None):
+def provenance(ir, profile, function, contract, contracts, tools, *, strategy=None, source_evidence=None):
     data = {"source_revision": ir["source_revision"], "source_dirty": ir["source_dirty"],
             "target_id": function["id"], "source_fingerprint": function["source_fingerprint"],
             "dependency_fingerprint": function["dependency_fingerprint"], "ir_fingerprint": function["ir_fingerprint"],
@@ -265,33 +266,40 @@ def provenance(ir, profile, function, contract, contracts, tools, *, strategy=No
     if strategy is not None:
         data["strategy"] = strategy_identity(strategy)
         data["external_assumptions"] = sorted(set(data["external_assumptions"]) | set(data["strategy"]["external_assumptions"]))
+    if source_evidence is not None:
+        data["source_evidence"] = source_evidence
     return {**data, "fingerprint": digest(data)}
 
 
 def source_inputs(source_root, compilation_database, profiles, toolchain_lock, *, extension=None,
-                  selected_definitions=None, **options):
-    selection = {} if selected_definitions is None else {"selected_definitions": selected_definitions}
-    expected_implementation = current_implementation(extension=extension, **selection)
-    original = inventory(source_root, compilation_database, profiles, toolchain_lock, **options)
-    contracts = lint(original, library=options.get("library"))
-    if contracts["status"] != "passed":
-        raise VerificationError("contract lint failed: " + json.dumps(contracts["diagnostics"]))
-    ir = extract_ir(source_root, compilation_database, profiles, toolchain_lock,
-                    extension=extension, **selection, **options)
-    if ir["implementation"] != expected_implementation:
-        raise VerificationError("extractor implementation changed")
-    joined = {(entry["profile_id"], entry["target_id"]): entry for entry in contracts["contracts"]}
-    for profile in ir["profiles"]:
-        for function in profile["functions"]:
-            entry = joined.get((profile["id"], function["id"]))
-            if entry is None or any(entry[key] != function[key] for key in ("source_fingerprint", "dependency_fingerprint")):
-                raise VerificationError("stale or missing canonical contract/IR join")
-    return ir, contracts, joined
+                  selected_definitions=None, source_evidence=None, evidence_stage="capture",
+                  evidence_directory=None, **options):
+    with capture_evidence(source_evidence, extension, evidence_stage, evidence_directory) as stage:
+        selection = {} if selected_definitions is None else {"selected_definitions": selected_definitions}
+        expected_implementation = current_implementation(extension=extension, **selection)
+        original = inventory(source_root, compilation_database, profiles, toolchain_lock, **options)
+        contracts = lint(original, library=options.get("library"))
+        if contracts["status"] != "passed":
+            raise VerificationError("contract lint failed: " + json.dumps(contracts["diagnostics"]))
+        ir = extract_ir(source_root, compilation_database, profiles, toolchain_lock,
+                        extension=extension, **selection, **options)
+        if stage is not None:
+            stage.ir = ir
+        if ir["implementation"] != expected_implementation:
+            raise VerificationError("extractor implementation changed")
+        joined = {(entry["profile_id"], entry["target_id"]): entry for entry in contracts["contracts"]}
+        for profile in ir["profiles"]:
+            for function in profile["functions"]:
+                entry = joined.get((profile["id"], function["id"]))
+                if entry is None or any(entry[key] != function[key] for key in ("source_fingerprint", "dependency_fingerprint")):
+                    raise VerificationError("stale or missing canonical contract/IR join")
+        return ir, contracts, joined
 
 
-def verify(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, *,
+def _verify(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, *,
            selected_profiles=None, include_prefixes=(".",), exclude_prefixes=(), library=None, counterexamples=None,
-           parse_excluded_translation_units=False, strategy=None, proof_scope="full", selected_definitions=None):
+           parse_excluded_translation_units=False, strategy=None, proof_scope="full", selected_definitions=None,
+           source_evidence=None):
     """Extract actual current C++ and check generated obligations with real tools.
 
     No API accepts a handwritten Rattle program as evidence for original source.
@@ -314,7 +322,12 @@ def verify(source_root, compilation_database, profiles, toolchain_lock, output_d
                "exclude_prefixes": exclude_prefixes, "library": library,
                "parse_excluded_translation_units": parse_excluded_translation_units,
                "extension": getattr(strategy, "extension", None), "selected_definitions": selected_definitions}
-    ir, contracts, joined = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
+    evidence_options = ({"source_evidence": source_evidence, "evidence_stage": "initial",
+                         "evidence_directory": directory / "source-evidence/initial"}
+                        if source_evidence is not None else {})
+    ir, contracts, joined = source_inputs(source_root, compilation_database, profiles, toolchain_lock,
+                                         **options, **evidence_options)
+    initial_evidence = stage_reference(evidence_options["evidence_directory"]) if evidence_options else None
     if ir["semantics"] != strategy.semantics or ir["schema_version"] != strategy.schema_version:
         raise VerificationError("verification strategy does not match the extracted IR dialect")
     lock = json.loads(Path(toolchain_lock).read_text())
@@ -337,7 +350,8 @@ def verify(source_root, compilation_database, profiles, toolchain_lock, output_d
         report["profiles"].append(result)
         for function in profile["functions"]:
             contract = joined[profile["id"], function["id"]]
-            binding = provenance(ir, profile, function, contract, contracts, identity, strategy=strategy)
+            binding = provenance(ir, profile, function, contract, contracts, identity, strategy=strategy,
+                                 source_evidence=initial_evidence)
             item = {"target_id": function["id"], "qualified_name": function["qualified_name"],
                     "source": function["owner"], "annotation_status": contract["status"],
                     "binding": binding, "outcome": "unproved", "checks": {}}
@@ -397,7 +411,17 @@ def verify(source_root, compilation_database, profiles, toolchain_lock, output_d
             item["obligations"] = {"source_contract": str(project / "antt/src/Lib.antt"),
                                    "ir_to_rattle_mir": str(project / "src/main.rt") if (project / "src/main.rt").is_file() else None}
             (project / "result.json").write_text(json.dumps(item, indent=2) + "\n")
-    current_ir, current_contracts, _ = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
+    final_options = ({"source_evidence": source_evidence, "evidence_stage": "final",
+                      "evidence_directory": directory / "source-evidence/final"}
+                     if source_evidence is not None else {})
+    current_ir, current_contracts, _ = source_inputs(source_root, compilation_database, profiles, toolchain_lock,
+                                                   **options, **final_options)
+    if initial_evidence is not None:
+        final_evidence = stage_reference(final_options["evidence_directory"])
+        validate_history(initial_evidence, final_evidence)
+        report["source_evidence"] = {"initial": initial_evidence, "final": final_evidence,
+                                     "manifest": str(directory / "source-evidence/manifest.json"),
+                                     "proof_status": "unproved"}
     if (digest({"ir": current_ir, "contracts": current_contracts}) != inputs_fingerprint
             or identity != tools.identity(lock, proof_scope=proof_scope) or implementation_identity() != backend_before
             or strategy_identity(strategy) != strategy_before):
@@ -408,7 +432,37 @@ def verify(source_root, compilation_database, profiles, toolchain_lock, output_d
     report["status"] = ("conditional" if report["external_assumptions"] else "proved") if complete else "incomplete"
     if proof_scope != "full":
         report["status"] = "unproved"
-    (directory / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    if source_evidence is None:
+        (directory / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    return report
+
+
+def verify(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, *,
+           selected_profiles=None, include_prefixes=(".",), exclude_prefixes=(), library=None, counterexamples=None,
+           parse_excluded_translation_units=False, strategy=None, proof_scope="full", selected_definitions=None,
+           source_evidence=None):
+    """Check fresh source, preserving both raw extension capture stages if selected."""
+    directory = Path(output_directory).resolve()
+    # Never append an evidence manifest to an earlier run, including a failed run.
+    if directory.exists():
+        raise VerificationError("output directory must be fresh")
+    try:
+        report = _verify(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools,
+                         selected_profiles=selected_profiles, include_prefixes=include_prefixes,
+                         exclude_prefixes=exclude_prefixes, library=library, counterexamples=counterexamples,
+                         parse_excluded_translation_units=parse_excluded_translation_units, strategy=strategy,
+                         proof_scope=proof_scope, selected_definitions=selected_definitions,
+                         source_evidence=source_evidence)
+    except BaseException as error:
+        if source_evidence is not None:
+            try:
+                retain_run_index(directory / "source-evidence", error=error)
+            except BaseException as retention_error:
+                error.add_note("source evidence index retention failed: " + repr(retention_error))
+        raise
+    if source_evidence is not None:
+        retain_run_index(directory / "source-evidence")
+        (directory / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
 
 
