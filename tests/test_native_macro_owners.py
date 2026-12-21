@@ -153,6 +153,24 @@ OUTER
         self.header.write_text(self.header.read_text() + "// dependency bytes changed\n")
         self.assertEqual(lint(report)["status"], "failed")
 
+    def test_availability_change_between_role_transactions_refuses(self):
+        target = self.root / "include/available.hh"
+        target.write_text("// originally available, never included\n")
+        self.header.write_text(PREFIX + '#if __has_include("available.hh")\nWRAP(item)\n#endif\n')
+        original = native_roles.RoleFacts.bind_macro_owners
+        def changed(facts, *arguments, **options):
+            target.write_text("// changed between the guarded role transactions\n")
+            return original(facts, *arguments, **options)
+        with patch.object(native_roles.RoleFacts, "bind_macro_owners", changed):
+            profile = self.report()["profiles"][0]
+        if profile["status"] == "inventoried":
+            roles = profile["translation_units"][0]["native_roles"]
+            print("UNEXPECTED CROSS-CONTEXT AVAILABILITY", json.dumps({
+                "base": roles["driver_only_dependencies"],
+                "supplement": roles["macro_owner_evidence"][0]["receipt"]["driver_only_dependencies"]}))
+        self.assertEqual(profile["status"], "unsupported", profile.get("reason"))
+        self.assertIn("original role context", profile["reason"])
+
 
 if __name__ == "__main__":
     unittest.main()

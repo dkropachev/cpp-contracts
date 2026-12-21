@@ -459,6 +459,16 @@ def capture(clang, tu, source, *, timeout=120, max_bytes=128 * 1024 * 1024):
         raise NativeRoleError("native role query snapshot differs from its transaction")
     facts = RoleFacts(parse_transport(result["raw_output"].decode()), source, buffers=buffers)
     macro_evidence = facts.bind_macro_owners(clang, tu, timeout=timeout, max_bytes=max_bytes)
+    _check_query_result(result)
+    context = lambda receipt: {key: value for key, value in receipt.items()
+                               if key not in {"fingerprint", "raw_output_sha256", "transport"}}
+    transport = lambda receipt: {key: value for key, value in receipt["transport"].items()
+                                 if key not in {"id", "queries"}}
+    for evidence in macro_evidence:
+        _check_query_result({"raw_output": evidence["raw_output"].encode(), "receipt": evidence["receipt"]})
+        if (context(evidence["receipt"]) != context(result["receipt"])
+                or transport(evidence["receipt"]) != transport(result["receipt"])):
+            raise NativeRoleError("native intermediate macro evidence differs from the original role context")
     receipt = {**result["receipt"], "kind": "native-associated-roles", "facts_fingerprint": _digest(facts.normalized())}
     if macro_evidence:
         receipt["macro_owner_evidence"] = macro_evidence

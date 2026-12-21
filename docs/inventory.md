@@ -305,7 +305,11 @@ frontend replay for each declaration. Supplemental diagnostic-only raw outputs
 and complete query receipts are retained in `native_roles.macro_owner_evidence`;
 they contain no process addresses and remain part of exact fresh-report and
 historical-replay comparison. The toolchain receipt binds the helper bytes,
-transport version and bounds. This mechanism supplies declaration-role evidence,
+transport version and bounds. Every supplemental seal is checked independently;
+its complete original input context and transport caller/framing/flags must
+equal the base transaction. This includes availability-only dependencies,
+preprocessing, VFS, diagnostics and tools, so bytes cannot change between
+otherwise valid transactions. This mechanism supplies declaration-role evidence,
 not a body, annotation readiness, proof or an expansion of annotation scope.
 
 ## Python integration and checks
