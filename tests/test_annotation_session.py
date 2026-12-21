@@ -9,6 +9,7 @@ from pathlib import Path
 import shutil
 import threading
 import unittest
+import weakref
 from unittest.mock import patch
 
 from cpp_contracts import annotation_session as adapter
@@ -66,6 +67,68 @@ class AnnotationSessionTests(unittest.TestCase):
         self.assertEqual([r['operation'] for r in receipt['operations']], ['bootstrap', 'lint', 'check'])
         self.assertGreater(len(receipt['captures']), 2)
         self.assertTrue(receipt['metadata_fingerprint'])
+
+    def test_durable_commands_are_reloaded_and_checked_in_order(self):
+        self.extract(durable=True)
+        records = self.read_report()['profiles'][0]['translation_units']
+        references = []
+
+        class TrackedRecord(dict):
+            pass
+
+        read = fixtures._Database.get
+
+        def track(database, collection, key):
+            value = read(database, collection, key)
+            if isinstance(value, dict) and value.get('status') == 'parsed' and 'native_roles' in value:
+                value = TrackedRecord(value)
+                references.append(weakref.ref(value))
+            return value
+
+        with patch.object(fixtures._Database, 'get', track), self.session() as session:
+            self.assertGreaterEqual(len(references), 2)
+            self.assertTrue(all(ref() is None for ref in references))
+            self.assertEqual(session._locators, tuple(
+                (0, i, adapter.stream_digest(record)) for i, record in enumerate(records)))
+            for i, record in enumerate(records):
+                command = session._command(i)
+                self.assertEqual(command, record)
+                command['arguments'].append('-DCHANGED')
+                self.assertEqual(session._command(i), record)
+                del command
+            self.assertTrue(all(ref() is None for ref in references))
+            with self.assertRaisesRegex(adapter.AnnotationSessionError, 'order/context'):
+                session._next_recovery(self.root / records[1]['file'], records[1]['arguments'])
+            with self.assertRaisesRegex(adapter.AnnotationSessionError, 'order/context'):
+                session._next_recovery(self.root / records[0]['file'], records[0]['arguments'] + ['-DCHANGED'])
+            with patch.object(session, '_locators', session._locators[::-1]):
+                with self.assertRaisesRegex(adapter.AnnotationSessionError, 'implementation changed'):
+                    session._check()
+            with patch.object(session, '_tu_arrays', (records,)):
+                with self.assertRaisesRegex(adapter.AnnotationSessionError, 'journal was replaced'):
+                    session._check()
+            for replacement in (records[1], {**records[0], 'status': 'excluded'},
+                                {**records[0], 'native_roles': None}):
+                with patch.object(fixtures._DiskList, '__getitem__', return_value=replacement):
+                    with self.assertRaisesRegex(adapter.AnnotationSessionError, 'original TU record changed'):
+                        session._command(0)
+
+    def test_bootstrap_and_check_keep_all_four_guard_rounds(self):
+        self.extract(durable=True)
+        report = self.read_report()
+        metadata = source_module.source_types(report)
+        with self.session() as session:
+            baseline, _ = session.bootstrap(self.sync)
+            self.assertEqual(session._metadata, metadata)
+            session.check(baseline)
+        receipt = adapter.validate_session_receipt(self.base / 'session')
+        self.assertEqual(receipt['metadata_recoveries'], 1)
+        captures = [json.loads(gzip.decompress((session.output / item['files']['receipt.json.gz']).read_bytes()))
+                    for item in receipt['captures']]
+        self.assertEqual([item['transport']['id'] for item in captures],
+                         ['associated-roles-v1'] * 2 + [adapter.GUARD_TRANSPORT] * 8)
+        self.assertEqual([adapter.stream_digest(adapter._context(item)) for item in captures],
+                         session._contexts * 5)
 
     def test_annotation_edits_are_fresh_and_never_contaminate_cached_types(self):
         self.extract(durable=True)
@@ -247,10 +310,15 @@ class AnnotationSessionTests(unittest.TestCase):
         # producer artifact with deleted/resealed native evidence.
         with self.assertRaisesRegex(adapter.AnnotationSessionError, 'requires native-associated-roles'):
             with adapter.AnnotationSession(self.output, self.base / 'malformed-session') as session:
-                session._commands = copy.deepcopy(session._commands)
-                session._commands[0]['native_roles'] = {'kind': 'not-associated-role-evidence'}
+                original = session._command
+                def malformed(index):
+                    command = original(index)
+                    if index == 2:
+                        command['native_roles'] = {'kind': 'not-associated-role-evidence'}
+                    return command
                 try:
-                    session.scaffold()
+                    with patch.object(session, '_command', malformed):
+                        session.scaffold()
                 finally:
                     self.assertIsNone(session._metadata)
                     self.assertEqual(session._captures, [])
