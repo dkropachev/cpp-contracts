@@ -41,7 +41,8 @@ BOUNDED_PROOF_TESTS = ("test_cli_proof.CliProofTests.test_real_cli_positive_chec
     "test_verification.VerificationTests.test_actual_during_bazel_build_source_change_invalidates_fresh_report",
     "test_verification.VerificationTests.test_missing_checker_reports_tool_error_without_proof")
 PROOF_SELECTIONS = {"bounded": BOUNDED_PROOF_TESTS,
-    "tool-freshness": ("test_verification.VerificationTests.test_actual_during_bazel_build_tool_change_invalidates_fresh_report",)}
+    "tool-freshness": ("test_verification.VerificationTests.test_actual_during_bazel_build_tool_change_invalidates_fresh_report",),
+    "preservation-exceptional": ("test_preservation_full_mir.PreservationFullMirTests.test_original_exceptional_complete_state_to_actual_mir",)}
 SUITES = {"source": SOURCE_FILES, "proof": ("test_cli_proof.py", "test_verification.py"), "full": FULL_PROOF_FILES}
 SUPPORT = {"source": ("contract_fixture.py", "cli_process.py", "isolated_case.py", "test_cli_proof.py",
                "fixtures/coverage/api.cc", "fixtures/coverage/api.hh", "fixtures/contracts/api.cc", "fixtures/contracts/api.hh",
@@ -49,10 +50,18 @@ SUPPORT = {"source": ("contract_fixture.py", "cli_process.py", "isolated_case.py
            "proof": ("cli_process.py",), "full": ("cli_process.py",)}
 
 
-def registered_inputs(suite):
+PROOF_SELECTION_INPUTS = {
+    "preservation-exceptional": ("test_preservation_full_mir.py", "test_lifetime_components.py",
+        "fixtures/lifetime/driver.cc", "fixtures/lifetime/src/cases.cc",
+        "fixtures/preservation/exceptional-scope.json", "fixtures/preservation/exceptional-contracts.nonbinding.hpp"),
+}
+
+
+def registered_inputs(suite, *, proof_selection="bounded"):
     """Fail before test dispatch if any required feature/helper input is absent."""
     files = {}
-    for name in (*SUITES[suite], *SUPPORT[suite]):
+    for name in (*SUITES[suite], *SUPPORT[suite],
+                 *(PROOF_SELECTION_INPUTS.get(proof_selection, ()) if suite == "proof" else ())):
         path = ROOT / "tests" / name
         if not path.is_file() or path.is_symlink():
             raise ValueError("required regression input is absent or not a regular file: " + name)
@@ -126,7 +135,7 @@ def main():
     run = None
     try:
         run = Run(options.output_directory, ROOT, options.suite + "-regressions")
-        files = registered_inputs(options.suite)
+        files = registered_inputs(options.suite, proof_selection=options.proof_selection)
         if options.suite in {"proof", "full"}:
             from cpp_contracts.verification import BuildResources
             build_resources = BuildResources(jobs=int(os.environ.get("CPP_CONTRACTS_TEST_BUILD_JOBS", "2")),
@@ -161,7 +170,7 @@ def main():
         if options.suite in {"proof", "full"}:
             suite = RetainedTestSuite(suite, run.directory / "proof-evidence")
         result = unittest.TextTestRunner(verbosity=2).run(suite)
-        if registered_inputs(options.suite) != files:
+        if registered_inputs(options.suite, proof_selection=options.proof_selection) != files:
             raise ValueError("required regression inputs changed during execution")
         proof_evidence = retained_proof_evidence(run) if options.suite != "source" else {}
         git = ["git", "--no-optional-locks", "-c", "safe.directory=" + str(ROOT), "-C", str(ROOT)]

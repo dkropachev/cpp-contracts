@@ -357,3 +357,45 @@ the actual relation. These source-model components and their shared public V
 obligations do not establish actual V→Rattle MIR preservation, ISO C++ model
 adequacy or executable behavior. Unsupported implicit/defaulted construction,
 bases, virtual dispatch and temporaries still propagate as unsupported.
+
+## Selected exceptional full-MIR regression
+
+The finite `preservation-exceptional` proof selection runs only
+`test_preservation_full_mir.PreservationFullMirTests.test_original_exceptional_complete_state_to_actual_mir`.
+It uses the ordinary lifetime fixture and the installed
+`LiteralStateSourceStrategy` with the shared `verify(..., checked_targets=...)`
+API. The selected function is the original `exceptional(unsigned)` body, including
+its allocation, actual constructor/destructor, conditional delete and cleanup
+count, unwind and unsigned catch. All 84 source entries remain inputs; 83 stay
+unproved. No C++ fixture or generated target binary is executed.
+
+The fixture records the original C++ bytes and every nonbinding annotation byte.
+It also checks all canonical binding fields except the two profile input and
+dependency fingerprints, which must come from the actual fresh observing context.
+A hosted fixture has its own retained Git revision and compilation directory;
+it is never reported as the historical `67479544` source repository. The source
+parameter retains its full `uint32` domain. Environmental choices are arbitrary
+Nat in the source theorems and `u64` in the generated Rattle function. The complete
+ten-object correspondence, 72 target store cells and arbitrary selector tail
+remain required.
+
+The test performs one full shared verification call. That call checks fresh
+source obligations in its new project before completing the actual MIR and
+action-graph checks. It does not rerun a standalone source assessment or import
+old proof statuses/caches. Actual initial/final whole IR, contracts, independent
+AST, raw evidence, model/tool identities and literal module inputs must agree.
+Success is a selected conditional MIR result under the declared source-model and
+compiler trust base, with global status incomplete. It does not establish a
+normal C++ binary, backend/ABI/process assurance, or completion of issue #15.
+
+The existing contract-checks workflow exposes this case only through its explicit
+manual selection. That selection suppresses its other contract jobs for the
+request; ordinary PR/push and standard-manual jobs keep their existing behavior.
+It uses the accepted immutable public image and the existing monitored 2 CPU,
+12 GiB total memory/swap runner, one Bazel job, 12000 MiB scheduling bound and
+5400-second runner limit. A skip or a missing/changed registered helper or fixture
+fails the selection. Generated inputs, actual logs, checked artifacts, resource
+and owned cleanup records are retained by the existing CI mechanism. Private
+Bazel trees and Git metadata are excluded; regular standalone proof-cache files
+follow the existing retention mechanism and are never used as a subsequent proof
+input. Defining this selection is not a claim that it has run or passed.
