@@ -252,7 +252,7 @@ class PreservationFullMirTests(unittest.TestCase):
         shape = program_shape(project, scope)
         self.assertEqual(snapshot(project, proof_scope='full'), generated)
         self.assertEqual(set(item['manifest']['files']), set(generated))
-        self.assertEqual(item['manifest']['source_contracts'], scope['source_contracts'])
+        self.assertEqual(list(item['manifest']['source_contracts']), scope['source_contracts'])
         context = json.loads((project / 'specification/inputs/ast-context-0.json').read_text())
         observations = [o for p in before_ast['profiles'] if p['id'] == 'c++23-dev'
                         for o in p['observations'] if o['target_id'] == scope['selected_target']]

@@ -22,7 +22,7 @@ def is_child(case):
 def _record(pid):
     try:
         fields = Path('/proc', str(pid), 'stat').read_text().rsplit(')', 1)[1].split()
-    except FileNotFoundError:
+    except (FileNotFoundError, ProcessLookupError):
         return None
     return {'pid': pid, 'parent': int(fields[1]), 'group': int(fields[2]),
             'start': int(fields[19]), 'state': fields[0]}

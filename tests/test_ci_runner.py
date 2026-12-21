@@ -1,6 +1,7 @@
 """Pure fixture-lifecycle checks for retained manual-suite evidence."""
 
 from contextlib import ExitStack, redirect_stderr, redirect_stdout
+import errno
 import hashlib
 import io
 import json
@@ -15,6 +16,7 @@ from unittest.mock import Mock, patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
 import ci
 import run_proof_ci
+import isolated_case
 from ci import RetainedTestSuite, retained_proof_evidence
 
 
@@ -91,6 +93,64 @@ class RetainedRunnerTests(unittest.TestCase):
                     self.assertEqual(len(result.errors), 1)
                     self.assertNotIn('CPP_CONTRACTS_TEST_ARTIFACTS', os.environ)
                     self.assertEqual(events[-1], ('BrokenFixture', 'cleanup', suite.class_directories[cls]))
+
+
+class IsolatedProcessObservationTests(unittest.TestCase):
+    record = {'pid': 1234, 'start': 70}
+
+    def test_esrch_read_is_absent(self):
+        with patch.object(isolated_case.Path, 'read_text', side_effect=ProcessLookupError(errno.ESRCH, 'gone')):
+            self.assertIsNone(isolated_case._record(1234))
+
+    def test_hold_closes_acquired_pidfd_after_esrch_read(self):
+        with patch.object(isolated_case.os, 'pidfd_open', return_value=42) as opened, \
+             patch.object(isolated_case.os, 'close') as close, \
+             patch.object(isolated_case.Path, 'read_text', side_effect=ProcessLookupError(errno.ESRCH, 'gone')):
+            self.assertIsNone(isolated_case._hold(self.record))
+        opened.assert_called_once_with(1234)
+        close.assert_called_once_with(42)
+
+    def test_enoent_still_absent(self):
+        with patch.object(isolated_case.Path, 'read_text', side_effect=FileNotFoundError(errno.ENOENT, 'gone')):
+            self.assertIsNone(isolated_case._record(1234))
+
+    def test_hold_closes_on_preexisting_enoent(self):
+        with patch.object(isolated_case.os, 'pidfd_open', return_value=42), \
+             patch.object(isolated_case.os, 'close') as close, \
+             patch.object(isolated_case.Path, 'read_text', side_effect=FileNotFoundError(errno.ENOENT, 'gone')):
+            self.assertIsNone(isolated_case._hold(self.record))
+        close.assert_called_once_with(42)
+
+    def test_reused_pid_start_mismatch_refused(self):
+        fields = ['R', '1', '1234'] + ['0'] * 16 + ['71']
+        with patch.object(isolated_case.os, 'pidfd_open', return_value=42), \
+             patch.object(isolated_case.os, 'close') as close, \
+             patch.object(isolated_case.Path, 'read_text', return_value='1234 (child) ' + ' '.join(fields)):
+            self.assertIsNone(isolated_case._hold(self.record))
+        close.assert_called_once_with(42)
+
+    def test_permission_error_propagates(self):
+        error = PermissionError(errno.EACCES, 'denied')
+        with patch.object(isolated_case.Path, 'read_text', side_effect=error):
+            with self.assertRaises(PermissionError) as caught:
+                isolated_case._record(1234)
+        self.assertIs(caught.exception, error)
+
+    def test_other_oserror_propagates_and_closes_pidfd(self):
+        error = OSError(errno.EIO, 'io')
+        with patch.object(isolated_case.os, 'pidfd_open', return_value=42), \
+             patch.object(isolated_case.os, 'close') as close, \
+             patch.object(isolated_case.Path, 'read_text', side_effect=error):
+            with self.assertRaises(OSError) as caught:
+                isolated_case._hold(self.record)
+        self.assertIs(caught.exception, error)
+        close.assert_called_once_with(42)
+
+    def test_vanished_before_pidfd_has_no_close(self):
+        with patch.object(isolated_case.os, 'pidfd_open', side_effect=ProcessLookupError(errno.ESRCH, 'gone')), \
+             patch.object(isolated_case.os, 'close') as close:
+            self.assertIsNone(isolated_case._hold(self.record))
+        close.assert_not_called()
 
 
 class SourceRegistrationTests(unittest.TestCase):
