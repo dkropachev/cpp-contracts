@@ -101,6 +101,13 @@ def load_run(directory):
         raise RunError("run artifacts must be a filename-to-SHA256 object")
     if manifest["state"] == "completed" and (type(manifest.get("exit_code")) is not int or manifest["exit_code"] not in {0, 1, 2}):
         raise RunError("completed run has an invalid exit code")
+    if manifest["state"] == "running" and "exit_code" in manifest:
+        raise RunError("running run must not contain a completed exit code")
+    incomplete_codes = {"interrupted": 130, "tool-error": 2}
+    if manifest["state"] in incomplete_codes and (
+            type(manifest.get("exit_code")) is not int
+            or manifest["exit_code"] != incomplete_codes[manifest["state"]]):
+        raise RunError("incomplete run has an exit code inconsistent with its state")
     artifacts = {}
     for name, expected in manifest["artifacts"].items():
         if not isinstance(name, str) or Path(name).name != name or name == "run.json" or not name.endswith(".json"):

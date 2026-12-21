@@ -206,6 +206,9 @@ reruns extraction or a kernel, authenticates an untrusted report producer, or
 certifies current source. Use a new checking invocation for current results.
 An unfinished, interrupted or tool-error run remains incomplete; changed/missing
 registered artifacts fail report loading.
+Running manifests cannot carry an exit code. Interrupted and tool-error
+manifests must retain exits 130 and 2 respectively; inconsistent state/code
+records are malformed input and return exit 2.
 
 The JSON report preserves the component artifacts rather than flattening away
 meaning. Source revisions/dirty state, exact profiles and toolchain, typed
