@@ -288,6 +288,26 @@ Cache consumers must also use the profile `input_fingerprint` and toolchain
 `lock_fingerprint`; a ready annotation or an inventoried function is never proof
 evidence. `source_revision` and function names are insufficient cache keys.
 
+Some nested macros give CAPI an intermediate spelling location while the native
+AST diagnostic retains the entire expansion stack. The exact endpoint lookup
+remains the first path. Its fallback only enumerates stacks containing the real
+expansion and intermediate spelling anchors; those shared anchors cannot select
+a declaration. A guarded native matcher must independently match the genuine
+CAPI declaration kind, qualified name, raw/canonical function type and supported
+namespace/linkage context, returning exactly one complete recorded owner stack.
+Repeated or constraint-different same-signature matches remain unsupported.
+Unknown contexts, incomplete transport, root overlap and missing constraint
+coverage retain their existing failures.
+
+The fallback prepares metadata before publishing each TU receipt, deduplicates
+selectors and batches at most 120 per guarded original-TU query. It performs no
+frontend replay for each declaration. Supplemental diagnostic-only raw outputs
+and complete query receipts are retained in `native_roles.macro_owner_evidence`;
+they contain no process addresses and remain part of exact fresh-report and
+historical-replay comparison. The toolchain receipt binds the helper bytes,
+transport version and bounds. This mechanism supplies declaration-role evidence,
+not a body, annotation readiness, proof or an expansion of annotation scope.
+
 ## Python integration and checks
 
 `cpp_contracts.inventory.inventory(source_root, compilation_database, profiles,

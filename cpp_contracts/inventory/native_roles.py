@@ -97,6 +97,8 @@ TRANSPORT_FLAGS = ("-fno-caret-diagnostics", "-fno-diagnostics-show-line-numbers
 SEMANTIC_READ_GUARD = {"kind": "native-raw-lexer-no-embed-v1",
                        "flags": ["-fsyntax-only", "-Xclang", "-dump-raw-tokens"],
                        "inactive_embed": "unsupported"}
+MACRO_OWNER_TRANSPORT = {"id": "macro-intermediate-owners-v1", "batch_size": 120,
+                         "maximum_owners": 960, "output": "diagnostic-only"}
 
 
 def _digest(value):
@@ -172,7 +174,7 @@ def backend_identity():
     return {"kind": "clang-query-source-roles-v1", "executable": query,
             "version": version.decode().strip(), "libraries": sorted(libraries, key=lambda item: item["path"]),
             "implementation": implementation, "queries": list(QUERIES), "transport_flags": list(TRANSPORT_FLAGS),
-            "semantic_read_guard": SEMANTIC_READ_GUARD}
+            "semantic_read_guard": SEMANTIC_READ_GUARD, "macro_owner_transport": dict(MACRO_OWNER_TRANSPORT)}
 
 
 def _semantic_read_guard(clang, tu, source, buffers, arguments, driver, timeout, max_bytes):
@@ -456,7 +458,10 @@ def capture(clang, tu, source, *, timeout=120, max_bytes=128 * 1024 * 1024):
     if fingerprint != result["receipt"]["fingerprint"]:
         raise NativeRoleError("native role query snapshot differs from its transaction")
     facts = RoleFacts(parse_transport(result["raw_output"].decode()), source, buffers=buffers)
+    macro_evidence = facts.bind_macro_owners(clang, tu, timeout=timeout, max_bytes=max_bytes)
     receipt = {**result["receipt"], "kind": "native-associated-roles", "facts_fingerprint": _digest(facts.normalized())}
+    if macro_evidence:
+        receipt["macro_owner_evidence"] = macro_evidence
     receipt.pop("fingerprint")
     receipt["fingerprint"] = _digest(receipt)
     tu.native_role_receipt = receipt
@@ -611,6 +616,8 @@ class RoleFacts:
         self.buffers = buffers
         self._files = {}
         self.owners = defaultdict(list)
+        self.intermediate_owners = defaultdict(list)
+        self.macro_bindings = {}
         self.roots = defaultdict(list)
         self.parts = defaultdict(set)
         counts = defaultdict(int)
@@ -623,6 +630,10 @@ class RoleFacts:
             lookup = owner["group"], self._endpoints(stack)
             if stack not in self.owners[lookup]:
                 self.owners[lookup].append(stack)
+            for point in stack[1:-1]:
+                partial = owner["group"], (stack[0], point)
+                if stack not in self.intermediate_owners[partial]:
+                    self.intermediate_owners[partial].append(stack)
         for root in evidence["roots"]:
             owner, stack = self._stack(root["owner"]), self._stack(root["root"])
             key = root["group"], owner
@@ -634,10 +645,128 @@ class RoleFacts:
 
     def normalized(self):
         """Stable metadata only: no process addresses or temporary VFS names."""
-        return {"owners": sorted(((kind, stack, count) for (kind, stack), count in self.owner_counts.items()), key=repr),
+        result = {"owners": sorted(((kind, stack, count) for (kind, stack), count in self.owner_counts.items()), key=repr),
                 "roots": sorted(((kind, stack, roots) for (kind, stack), roots in self.roots.items()), key=repr),
                 "parts": sorted(((kind, owner, root, sorted(parts, key=repr))
                                  for (kind, owner, root), parts in self.parts.items()), key=repr)}
+        if self.macro_bindings:
+            result["macro_bindings"] = sorted(self.macro_bindings.items())
+        return result
+
+    def _macro_description(self, clang, cursor):
+        kind = clang.kind(cursor)
+        if kind not in {"FunctionDecl", "FunctionTemplate"}:
+            raise NativeRoleError("native intermediate macro owner has an unsupported declaration kind")
+        begin = self._location(clang, clang.getRangeStart(clang.getCursorExtent(cursor)))
+        contexts, parent = [], clang.getCursorSemanticParent(cursor)
+        for _ in range(64):
+            parent_kind = clang.kind(parent)
+            if parent_kind == "TranslationUnit":
+                break
+            if parent_kind not in {"Namespace", "LinkageSpec"}:
+                raise NativeRoleError("native intermediate macro owner has an unsupported semantic context")
+            name = clang.string(clang.getCursorSpelling(parent))
+            if parent_kind == "Namespace" and not name:
+                raise NativeRoleError("native intermediate macro owner has an unnamed semantic context")
+            contexts.append({"kind": parent_kind, "name": name,
+                             "usr": clang.string(clang.getCursorUSR(parent)),
+                             "location": self._location(clang, clang.getCursorLocation(parent))})
+            parent = clang.getCursorSemanticParent(parent)
+        else:
+            raise NativeRoleError("native intermediate macro owner semantic context exceeds its bound")
+        name = clang.string(clang.getCursorSpelling(cursor))
+        qualified = "::" + "::".join([*(item["name"] for item in reversed(contexts)
+                                       if item["kind"] == "Namespace"), name])
+        type_ = clang.getCursorType(cursor)
+        description = {"kind": kind, "usr": clang.string(clang.getCursorUSR(cursor)),
+                       "name": name, "qualified_name": qualified, "contexts": contexts, "begin": begin,
+                       "signature": clang.string(clang.getTypeSpelling(type_)),
+                       "canonical_signature": clang.string(clang.getTypeSpelling(clang.getCanonicalType(type_)))}
+        if (not description["usr"] or not name or not description["signature"]
+                or any(ord(character) < 32 or ord(character) == 127
+                       for value in (qualified, description["signature"], description["canonical_signature"])
+                       for character in value)):
+            raise NativeRoleError("native intermediate macro owner identity/type metadata is unavailable")
+        return description
+
+    @staticmethod
+    def _macro_matcher(description):
+        arguments = ["hasName(" + json.dumps(description["qualified_name"]) + ")"]
+        contexts = description["contexts"]
+        if contexts and contexts[0]["kind"] == "LinkageSpec":
+            arguments.append("hasParent(linkageSpecDecl())")
+        elif contexts:
+            namespace = "::" + "::".join(item["name"] for item in reversed(contexts) if item["kind"] == "Namespace")
+            arguments.append("hasParent(namespaceDecl(hasName(" + json.dumps(namespace) + ")))")
+        else:
+            arguments.append("hasParent(translationUnitDecl())")
+        types = ["asString(" + json.dumps(value) + ")" for value in
+                 sorted({description["signature"], description["canonical_signature"]})]
+        type_matcher = "hasType(" + (types[0] if len(types) == 1 else "anyOf(" + ",".join(types) + ")") + ")"
+        if description["kind"] == "FunctionDecl":
+            arguments.extend(("unless(cxxMethodDecl())", type_matcher))
+            matcher = "functionDecl"
+        else:
+            arguments.append("has(functionDecl(" + type_matcher + "))")
+            matcher = "functionTemplateDecl"
+        return matcher + "(" + ",".join(arguments) + ').bind("macro-owner")'
+
+    def bind_macro_owners(self, clang, tu, *, timeout, max_bytes):
+        """Batch missing macro joins before publishing a deterministic receipt.
+
+        Only exact original namespace/linkage declaration occurrences enter
+        this fallback. Native matcher properties supply the name/type/context
+        join; intermediate source locations merely enumerate candidates.
+        Diagnostic-only output retains full raw receipts without process IDs.
+        """
+        descriptions, queries = {}, defaultdict(list)
+        pending, visited = [clang.getTranslationUnitCursor(tu.handle)], 0
+        while pending:
+            cursor = pending.pop()
+            visited += 1
+            if visited > 200000:
+                raise NativeRoleError("native intermediate macro declaration scan exceeds its bound")
+            kind = clang.kind(cursor)
+            if kind in {"TranslationUnit", "Namespace", "LinkageSpec"}:
+                pending.extend(clang.children(cursor))
+            if kind not in {"FunctionDecl", "FunctionTemplate"}:
+                continue
+            begin = self._location(clang, clang.getRangeStart(clang.getCursorExtent(cursor)))
+            if (kind, begin) in self.owners or not self.intermediate_owners.get((kind, begin)):
+                continue
+            try:
+                description = self._macro_description(clang, cursor)
+            except NativeRoleError:
+                # A needed unsupported context still fails in for_cursor;
+                # discovery never changes scope or classifies that owner.
+                continue
+            key = _digest(description)
+            descriptions[key] = description
+            matcher = self._macro_matcher(description)
+            if key not in queries[matcher]:
+                queries[matcher].append(key)
+        if len(queries) > MACRO_OWNER_TRANSPORT["maximum_owners"]:
+            raise NativeRoleError("native intermediate macro owner query count exceeds its bound")
+        evidence, matchers = [], sorted(queries)
+        size = MACRO_OWNER_TRANSPORT["batch_size"]
+        for start in range(0, len(matchers), size):
+            batch = matchers[start:start + size]
+            result = capture_query(clang, tu, self.source,
+                                   queries=("set bind-root false", "set traversal IgnoreUnlessSpelledInSource",
+                                            "set output diag", *("match " + matcher for matcher in batch)),
+                                   transport_id=MACRO_OWNER_TRANSPORT["id"], timeout=timeout, max_bytes=max_bytes)
+            sections = _sections(result["raw_output"].decode(), expected_sections=len(batch))
+            evidence.append({"raw_output": result["raw_output"].decode(), "receipt": result["receipt"]})
+            for matcher, records in zip(batch, sections):
+                stacks = [self._stack(_diagnostic(record, ("macro-owner",))["macro-owner"]) for record in records]
+                for key in queries[matcher]:
+                    description = descriptions[key]
+                    candidates = self.intermediate_owners[description["kind"], tuple(tuple(p) for p in description["begin"])]
+                    unique = (len(stacks) == 1 and stacks[0] in candidates
+                              and self.owner_counts[description["kind"], stacks[0]] == 1)
+                    self.macro_bindings[key] = {"description": description, "status": "unique" if unique else "unresolved",
+                                                "matches": len(stacks), "stack": stacks[0] if unique else None}
+        return evidence
 
     def _point(self, filename, line, column):
         if filename not in self._files:
@@ -675,6 +804,12 @@ class RoleFacts:
         group = clang.kind(cursor)
         begin = self._location(clang, clang.getRangeStart(clang.getCursorExtent(cursor)))
         candidates = self.owners.get((group, begin), [])
+        if not candidates and self.intermediate_owners.get((group, begin)):
+            description = self._macro_description(clang, cursor)
+            binding = self.macro_bindings.get(_digest(description))
+            if not binding or binding["status"] != "unique":
+                raise NativeRoleError("native intermediate macro owner has no unique declaration identity/stack evidence")
+            candidates = [binding["stack"]]
         if not candidates or any(point[0] is None for point in begin):
             raise NativeRoleError("native associated-constraint owner has no unique source-role evidence")
         point_sets = [self.expression_points(clang, child) for child in expressions]
