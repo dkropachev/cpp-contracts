@@ -128,8 +128,18 @@ This API does not enable a shared disk cache or accept arbitrary Bazel options.
 
 The verification test suite reads `CPP_CONTRACTS_TEST_BUILD_JOBS` and
 `CPP_CONTRACTS_TEST_BUILD_MEMORY_MB` through that same validated configuration.
-Every test-created `ProofTools`, including the two during-proof freshness races,
+Every test-created `ProofTools`, including the two Bazel-build freshness races,
 uses these settings. Their defaults are 2 and 12000 respectively.
+
+The freshness tests identify the owned Bazel build by its process handle and
+start time. After observing analysis output, they stop that exact invocation
+through a PID descriptor, mutate the input while its stopped state is retained,
+then resume it. The receipt establishes mutation during the live Bazel build
+invocation; it does not establish Rattle or kernel child-process liveness at that
+instant. A completed build invocation with retained analysis output is rejected.
+Earlier receipts using analysis text alone retain their original evidence:
+mutation and final stale-input rejection were observed, but overlap with a live
+checker was not established by that stimulus protocol.
 
 `verify`, `assess_source_contracts` and `source_inputs` also accept an explicit
 `selected_definitions` tuple of canonical function IDs for compiler-selected
