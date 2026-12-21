@@ -202,7 +202,7 @@ The command passes that same instance to the strategy and shared verifier, which
 own initial/final collection and validation. IDs must be distinct canonical
 `clang:` identities. These options accept no report file or custom collector.
 `--loop-bounds PATH` accepts the lifetime strategy's JSON object mapping actual
-loop IDs to integers0..8. The chosen bounds restrict that modeled execution;
+loop IDs to integers 0..8. The chosen bounds restrict that modeled execution;
 they are not an unbounded-loop theorem. Native/builtin collection and loop bounds
 are rejected for the other strategy names until those integrations support them.
 
@@ -228,8 +228,8 @@ registered artifacts fail report loading.
 Running manifests cannot carry an exit code. Interrupted and tool-error
 manifests must retain exits 130 and 2 respectively; inconsistent state/code
 records are malformed input and return exit 2.
-The reader supports historical scalar/record IR versions1/2 and the installed
-record-lifetime v4 dialect. Version4 is checked by its installed structural
+The reader supports historical scalar/record IR versions 1/2 and the installed
+record-lifetime v4 dialect. Version 4 is checked by its installed structural
 validator, including the exact semantics identity. Unknown versions or malformed
 IR return exit 2. This validation does not establish source correspondence or
 authenticate the historical producer.
