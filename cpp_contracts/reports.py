@@ -18,11 +18,18 @@ def objects(value, field):
 
 def overview(report, ir=None):
     kind = report.get("kind")
-    versions = {1, 2} if kind == "verification-ir" else {1}
+    versions = {1, 2, 4} if kind == "verification-ir" else {1}
     if type(report.get("schema_version")) is not int or report["schema_version"] not in versions or kind not in KINDS:
         raise RunError("unknown report kind or schema")
+    if kind == "verification-ir" and report["schema_version"] == 4:
+        from .lifetime.schema import validate
+        # The installed v4 validator checks the exact lifetime dialect and IR;
+        # accepting its version number alone would also admit unrelated JSON.
+        validate(report)
     result = {"kind": kind, "status": report.get("status"), "profiles": []}
-    for key in ("source_revision", "source_dirty", "proof_scope", "external_assumptions", "trusted_components", "progress", "backend"):
+    for key in ("schema_version", "semantics", "source_revision", "source_dirty", "proof_scope", "external_assumptions",
+                "trusted_components", "progress", "backend", "checked_targets", "selected_definitions",
+                "native_lifecycle_owners", "source_evidence"):
         if key in report:
             result[key] = report[key]
     if kind in {"contract-scaffold", "ci-baseline", "ci-test-execution"}:
@@ -112,6 +119,11 @@ def render_text(report):
             lines.append("  revision: " + str(stage["source_revision"]) + ", dirty=" + str(stage.get("source_dirty")))
         if stage.get("proof_scope"):
             lines.append("  proof scope: " + stage["proof_scope"])
+        for profile, target in stage.get("checked_targets", []):
+            lines.append("  selected proof target: " + profile + "=" + target)
+        for key in ("selected_definitions", "native_lifecycle_owners"):
+            for target in stage.get(key, []):
+                lines.append("  " + key.replace("_", " ") + ": " + target)
         for component in stage.get("trusted_components", []):
             lines.append("  trusted: " + str(component))
         for profile in stage["profiles"]:

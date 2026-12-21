@@ -157,8 +157,9 @@ python3 -m cpp_contracts verify \
 The actual backend subset and trust boundary are defined in
 [verification](verification/README.md). `--strategy` selects only installed
 `scalar` (default), `lifetime`, `async` or `state-preservation` integrations.
-The lifetime, async and independent AST-state integrations are published
-development snapshots, with their original acceptance still pending. An
+The lifetime integration uses the accepted record-lifetime v4 subset and its
+documented assumptions. The async and independent AST-state integrations remain
+development snapshots. An
 unsupported record, cleanup path, coroutine or internal callee remains explicit
 in the actual selected strategy; it cannot become an assumed implementation
 through this command. In particular, the example does not promise to prove Seastar's
@@ -187,6 +188,24 @@ canonical-ID outcome map; `--async-factor-target ID` selects the async strategy'
 checked proof factoring. Neither option supplies a verdict or replaces source.
 The default remains full verification, including actual Rattle/MIR checking.
 
+Repeat `--selected-definition ID` to include exact canonical supporting source
+definitions. This adds supporting definitions without hiding other original
+annotation rows. Repeat `--checked-target PROFILE=ID` to select proof work within
+the explicitly selected profiles. The backend still validates the whole input
+scope; unselected rows remain `unproved` with a selection reason, and partial
+full verification remains globally `incomplete` even if every selected target
+checks. This option cannot turn a partial result into exit 0.
+
+For `--strategy lifetime`, repeat `--native-lifecycle-owner ID` and
+`--builtin-target ID` to configure the installed `LifetimeEvidence` collector.
+The command passes that same instance to the strategy and shared verifier, which
+own initial/final collection and validation. IDs must be distinct canonical
+`clang:` identities. These options accept no report file or custom collector.
+`--loop-bounds PATH` accepts the lifetime strategy's JSON object mapping actual
+loop IDs to integers0..8. The chosen bounds restrict that modeled execution;
+they are not an unbounded-loop theorem. Native/builtin collection and loop bounds
+are rejected for the other strategy names until those integrations support them.
+
 Each verification run retains actual IR, typed contracts, provenance bindings,
 checker logs, generated obligations and fresh checker outputs. A source-contract
 AnTT theorem alone is insufficient for a source-linked proved outcome. No old
@@ -209,6 +228,11 @@ registered artifacts fail report loading.
 Running manifests cannot carry an exit code. Interrupted and tool-error
 manifests must retain exits 130 and 2 respectively; inconsistent state/code
 records are malformed input and return exit 2.
+The reader supports historical scalar/record IR versions1/2 and the installed
+record-lifetime v4 dialect. Version4 is checked by its installed structural
+validator, including the exact semantics identity. Unknown versions or malformed
+IR return exit 2. This validation does not establish source correspondence or
+authenticate the historical producer.
 
 The JSON report preserves the component artifacts rather than flattening away
 meaning. Source revisions/dirty state, exact profiles and toolchain, typed

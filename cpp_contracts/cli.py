@@ -48,6 +48,16 @@ def parser():
             sub.add_argument("--expected-outcomes", type=Path,
                              help="reviewed strategy's canonical-ID outcome map")
             sub.add_argument("--async-factor-target", action="append", default=[])
+            sub.add_argument("--selected-definition", action="append", default=[],
+                             help="repeat a canonical supporting definition ID; does not narrow annotation scope")
+            sub.add_argument("--checked-target", action="append", default=[], metavar="PROFILE=CANONICAL_ID",
+                             help="check only these targets; other input rows remain unproved")
+            sub.add_argument("--native-lifecycle-owner", action="append", default=[],
+                             help="repeat a canonical method ID for the installed lifetime collector")
+            sub.add_argument("--builtin-target", action="append", default=[],
+                             help="repeat a canonical builtin target ID for the installed lifetime collector")
+            sub.add_argument("--loop-bounds", type=Path,
+                             help="lifetime strategy JSON map from canonical loop IDs to bounds 0..8")
     for command in ("scaffold", "lint"):
         sub = commands.add_parser(command)
         sub.add_argument("--inventory", type=Path, required=True)
@@ -190,11 +200,14 @@ def run_verify(options, run):
         raise RunError("checker timeout must be positive")
     backend = BackendConfig(options.backend, options.whole_program, options.allow_backend_fallback)
     resources = BuildResources(options.build_jobs, options.build_memory_mb)
+    selection = verification_selection(options)
     strategy = verification_strategy(options)
+    evidence = getattr(strategy, "source_evidence", None)
     run.manifest["verification_request"] = {"strategy": options.strategy,
         "proof_scope": "source-contracts" if options.source_components else "full",
         "backend": {"preset": backend.preset, "whole_program": backend.whole_program, "fallback": backend.fallback},
         "build_resources": {"jobs": resources.jobs, "memory_mb": resources.memory_mb},
+        **selection, "builtin_targets": list(options.builtin_target),
         "cache_policy": "fresh extraction and checker outputs; no successful-result reuse"}
     run.save()
     # Retain ordinary source/annotation rejection before entering a backend
@@ -218,7 +231,7 @@ def run_verify(options, run):
     check = assess_source_contracts if options.source_components else verify
     result = check(options.source_root, options.compilation_database, options.profiles, options.toolchain_lock,
                     run.directory / "proofs", tools, **inventory_options(options),
-                    strategy=strategy,
+                    strategy=strategy, **selection, source_evidence=evidence,
                     counterexamples=read_json(options.counterexamples) if options.counterexamples else None)
     run.add("ir.json", read_json(run.directory / "proofs/input-ir.json"))
     run.add("verified-contracts.json", read_json(run.directory / "proofs/input-contracts.json"))
@@ -227,6 +240,34 @@ def run_verify(options, run):
         return 2
     selected = [p for p in result["profiles"] if p["id"] in options.selected_profiles]
     return 0 if result["status"] == "proved" and selected and all(p["status"] == "checked" for p in selected) else 1
+
+
+def verification_selection(options):
+    """Select proof work without changing the source/annotation input scope."""
+    selections = {}
+    for attribute, key in (("selected_definition", "selected_definitions"),
+                           ("native_lifecycle_owner", "native_lifecycle_owners"),
+                           ("builtin_target", "builtin_targets")):
+        values = getattr(options, attribute)
+        if (len(set(values)) != len(values)
+                or any(not re.fullmatch(r"clang:[0-9a-f]{64}", value) for value in values)):
+            raise RunError(attribute.replace("_", " ") + " requires distinct canonical IDs")
+        if key != "builtin_targets":
+            selections[key] = tuple(values) if values else None
+    pairs = []
+    for item in options.checked_target:
+        profile, separator, target = item.partition("=")
+        if (not separator or profile not in options.selected_profiles
+                or not re.fullmatch(r"clang:[0-9a-f]{64}", target)):
+            raise RunError("checked targets require selected PROFILE=canonical ID pairs")
+        pairs.append((profile, target))
+    if len(pairs) != len(set(pairs)):
+        raise RunError("checked targets must be distinct")
+    selections["checked_targets"] = tuple(pairs) if pairs else None
+    if options.strategy != "lifetime" and (options.native_lifecycle_owner or options.builtin_target
+                                            or options.loop_bounds):
+        raise RunError("native lifecycle owners, builtin targets and loop bounds require the lifetime strategy")
+    return selections
 
 
 def verification_strategy(options):
@@ -239,8 +280,14 @@ def verification_strategy(options):
     if options.strategy != "async" and options.async_factor_target:
         raise RunError("async factor targets require the async strategy")
     if options.strategy == "lifetime":
+        from .lifetime.evidence import LifetimeEvidence
         from .lifetime.verification import LifetimeStrategy
-        return LifetimeStrategy(expected_outcomes=outcomes)
+        evidence = (LifetimeEvidence(native_lifecycle_owners=tuple(options.native_lifecycle_owner),
+                                     builtin_targets=tuple(options.builtin_target))
+                    if options.native_lifecycle_owner or options.builtin_target else None)
+        return LifetimeStrategy(expected_outcomes=outcomes, source_evidence=evidence,
+                                builtin_targets=tuple(options.builtin_target),
+                                loop_bounds=read_json(options.loop_bounds) if options.loop_bounds else None)
     if options.strategy == "async":
         from .asynchronous.proofs import AsyncProofStrategy
         return AsyncProofStrategy(expected_outcomes=outcomes, factor_targets=options.async_factor_target)

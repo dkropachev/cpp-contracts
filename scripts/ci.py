@@ -19,13 +19,18 @@ from cpp_contracts.runs import Run
 from proof_resources import inspect_resources
 
 
-SOURCE_FILES = ("test_inventory.py", "test_contracts.py", "test_coverage.py", "test_ir.py", "test_cli.py", "test_reports.py", "test_proof_resources.py")
+SOURCE_FILES = ("test_inventory.py", "test_contracts.py", "test_coverage.py", "test_ir.py", "test_cli.py", "test_cli_options.py", "test_reports.py", "test_proof_resources.py")
 FULL_PROOF_FILES = ("test_verification.py", "test_verification_resources.py", "test_verification_selection.py",
     "test_verification_evidence.py", "test_cli_proof.py", "test_native_capture.py", "test_native_query.py",
     "test_native_roles.py", "test_selected_definitions.py", "test_lifetime.py", "test_lifetime_adapters.py",
     "test_lifetime_components.py", "test_lifetime_loops.py", "test_asynchronous.py", "test_async_components.py",
     "test_async_factoring.py", "test_preservation.py", "test_preservation_state.py", "test_preservation_calls.py",
-    "test_preservation_records.py", "test_preservation_loops.py", "test_preservation_capture.py")
+    "test_preservation_records.py", "test_preservation_loops.py", "test_preservation_capture.py",
+    "test_verification_checked_targets.py", "test_native_builtins.py", "test_native_lifecycle.py",
+    "test_lifetime_builtin.py", "test_lifetime_correspondence.py", "test_lifetime_discard.py",
+    "test_lifetime_evidence.py", "test_lifetime_mask_bridge.py", "test_lifetime_native.py",
+    "test_lifetime_receiver.py", "test_lifetime_reference.py", "test_lifetime_results.py",
+    "test_lifetime_static.py", "test_lifetime_traits.py")
 # Three actual fresh MIR traversals: CLI positive, checked wrong contract, and
 # source mutation while the exact owned Bazel build is held. This does not
 # attest to Rattle/kernel child liveness. The full matrix remains manual.
@@ -33,7 +38,7 @@ BOUNDED_PROOF_TESTS = ("test_cli_proof.CliProofTests.test_real_cli_positive_chec
     "test_verification.VerificationTests.test_actual_during_bazel_build_source_change_invalidates_fresh_report",
     "test_verification.VerificationTests.test_missing_checker_reports_tool_error_without_proof")
 SUITES = {"source": SOURCE_FILES, "proof": ("test_cli_proof.py", "test_verification.py"), "full": FULL_PROOF_FILES}
-SUPPORT = {"source": ("contract_fixture.py",), "proof": (), "full": ()}
+SUPPORT = {"source": ("contract_fixture.py", "fixtures/reports/lifetime-v4.json.gz"), "proof": (), "full": ()}
 
 
 def retained_proof_evidence(run):
