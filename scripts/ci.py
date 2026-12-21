@@ -19,7 +19,7 @@ from cpp_contracts.runs import Run
 from proof_resources import inspect_resources
 
 
-SOURCE_FILES = ("test_inventory.py", "test_contracts.py", "test_coverage.py", "test_ir.py", "test_cli.py", "test_cli_options.py", "test_reports.py", "test_proof_resources.py")
+SOURCE_FILES = ("test_inventory.py", "test_contracts.py", "test_coverage.py", "test_ir.py", "test_cli.py", "test_cli_options.py", "test_cli_suites.py", "test_suites.py", "test_reports.py", "test_proof_resources.py")
 FULL_PROOF_FILES = ("test_verification.py", "test_verification_resources.py", "test_verification_selection.py",
     "test_verification_evidence.py", "test_cli_proof.py", "test_native_capture.py", "test_native_query.py",
     "test_native_roles.py", "test_selected_definitions.py", "test_lifetime.py", "test_lifetime_adapters.py",
@@ -30,7 +30,7 @@ FULL_PROOF_FILES = ("test_verification.py", "test_verification_resources.py", "t
     "test_lifetime_builtin.py", "test_lifetime_correspondence.py", "test_lifetime_discard.py",
     "test_lifetime_evidence.py", "test_lifetime_mask_bridge.py", "test_lifetime_native.py",
     "test_lifetime_receiver.py", "test_lifetime_reference.py", "test_lifetime_results.py",
-    "test_lifetime_static.py", "test_lifetime_traits.py")
+    "test_lifetime_static.py", "test_lifetime_traits.py", "test_suites.py")
 # Three actual fresh MIR traversals: CLI positive, checked wrong contract, and
 # source mutation while the exact owned Bazel build is held. This does not
 # attest to Rattle/kernel child liveness. The full matrix remains manual.

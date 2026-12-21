@@ -58,6 +58,8 @@ def parser():
                              help="repeat a canonical builtin target ID for the installed lifetime collector")
             sub.add_argument("--loop-bounds", type=Path,
                              help="lifetime strategy JSON map from canonical loop IDs to bounds 0..8")
+            sub.add_argument("--suite", type=Path,
+                             help="declarative Suite plan; runs the installed full-verification suite API")
     for command in ("scaffold", "lint"):
         sub = commands.add_parser(command)
         sub.add_argument("--inventory", type=Path, required=True)
@@ -201,6 +203,7 @@ def run_verify(options, run):
     backend = BackendConfig(options.backend, options.whole_program, options.allow_backend_fallback)
     resources = BuildResources(options.build_jobs, options.build_memory_mb)
     selection = verification_selection(options)
+    suite = verification_suite(options)
     strategy = verification_strategy(options)
     evidence = getattr(strategy, "source_evidence", None)
     run.manifest["verification_request"] = {"strategy": options.strategy,
@@ -208,6 +211,7 @@ def run_verify(options, run):
         "backend": {"preset": backend.preset, "whole_program": backend.whole_program, "fallback": backend.fallback},
         "build_resources": {"jobs": resources.jobs, "memory_mb": resources.memory_mb},
         **selection, "builtin_targets": list(options.builtin_target),
+        "suite": suite.name if suite else None,
         "cache_policy": "fresh extraction and checker outputs; no successful-result reuse"}
     run.save()
     # Retain ordinary source/annotation rejection before entering a backend
@@ -228,16 +232,28 @@ def run_verify(options, run):
                        options.bazel.resolve(), options.timeout, backend, resources)
     # Verification always extracts current original source and requires a new
     # evidence directory. An arbitrary pre-generated program cannot enter here.
-    check = assess_source_contracts if options.source_components else verify
-    result = check(options.source_root, options.compilation_database, options.profiles, options.toolchain_lock,
-                    run.directory / "proofs", tools, **inventory_options(options),
-                    strategy=strategy, **selection, source_evidence=evidence,
-                    counterexamples=read_json(options.counterexamples) if options.counterexamples else None)
-    run.add("ir.json", read_json(run.directory / "proofs/input-ir.json"))
-    run.add("verified-contracts.json", read_json(run.directory / "proofs/input-contracts.json"))
+    inputs = (options.source_root, options.compilation_database, options.profiles, options.toolchain_lock)
+    check_options = {**inventory_options(options), **selection, "strategy": strategy, "source_evidence": evidence,
+                     "counterexamples": read_json(options.counterexamples) if options.counterexamples else None}
+    if suite:
+        from .suites import run_suite
+        suite_result = run_suite(suite, *inputs, run.directory / "suite", tools, **check_options)
+        proof_directory = run.directory / "suite/verification"
+        result = read_json(proof_directory / "report.json")
+        run.add("suite-plan.json", {"schema_version": 1, "kind": "source-suite-plan",
+                                   "suite": read_json(run.directory / "suite/suite.json")})
+        run.add("suite-report.json", suite_result)
+    else:
+        check = assess_source_contracts if options.source_components else verify
+        proof_directory = run.directory / "proofs"
+        result = check(*inputs, proof_directory, tools, **check_options)
+    run.add("ir.json", read_json(proof_directory / "input-ir.json"))
+    run.add("verified-contracts.json", read_json(proof_directory / "input-contracts.json"))
     run.add("verification.json", result)
     if any(p["status"] == "tool-error" or any(f["outcome"] == "tool-error" for f in p["functions"]) for p in result["profiles"]):
         return 2
+    if suite:
+        return 0 if suite_result["status"] == "passed" else 1
     selected = [p for p in result["profiles"] if p["id"] in options.selected_profiles]
     return 0 if result["status"] == "proved" and selected and all(p["status"] == "checked" for p in selected) else 1
 
@@ -268,6 +284,40 @@ def verification_selection(options):
                                             or options.loop_bounds):
         raise RunError("native lifecycle owners, builtin targets and loop bounds require the lifetime strategy")
     return selections
+
+
+def verification_suite(options):
+    """Translate data into the installed immutable suite constructors only."""
+    if options.suite is None:
+        return None
+    if options.source_components:
+        raise RunError("proof suites require full verification; source components cannot satisfy a suite")
+    from .suites import Case, Suite
+    value = read_json(options.suite)
+    required = {"name", "required_areas", "cases"}
+    if not required <= value.keys() or value.keys() - (required | {"progress_premises"}):
+        raise RunError("suite plan requires name, required_areas, cases and optional progress_premises")
+    def strings(values):
+        if type(values) is not list or any(type(v) is not str or not v for v in values):
+            raise RunError("suite collections must be arrays of nonempty strings")
+        return tuple(values)
+    if type(value["cases"]) is not list:
+        raise RunError("suite cases must be an array")
+    cases = []
+    for row in value["cases"]:
+        fields = {"name", "target_id", "profile_id", "areas"}
+        if (type(row) is not dict or not fields <= row.keys()
+                or row.keys() - (fields | {"expected_outcome", "external_assumptions"})):
+            raise RunError("suite case has missing or unknown fields")
+        if (type(row["target_id"]) is not str or not re.fullmatch(r"clang:[0-9a-f]{64}", row["target_id"])
+                or row["profile_id"] not in options.selected_profiles):
+            raise RunError("suite cases require canonical targets in explicitly selected profiles")
+        cases.append(Case(row["name"], row["target_id"], row["profile_id"], strings(row["areas"]),
+                          row.get("expected_outcome", "proved"), strings(row.get("external_assumptions", []))))
+    suite = Suite(value["name"], strings(value["required_areas"]), tuple(cases),
+                  strings(value.get("progress_premises", [])))
+    suite.validate()
+    return suite
 
 
 def verification_strategy(options):

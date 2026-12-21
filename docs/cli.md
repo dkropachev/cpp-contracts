@@ -246,6 +246,36 @@ underlying artifacts. Missing matching IR dependency evidence is labelled
 
 ## Bounded PR regressions and manual full verification
 
+### Source proof suites
+
+Add `--suite PATH` to `verify` to use the installed `Case`, `Suite` and
+`run_suite` API. The JSON plan contains `name`, `required_areas`, `cases` and
+optional `progress_premises`. Each case contains `name`, canonical `target_id`,
+selected `profile_id`, `areas`, optional `expected_outcome` (`proved`,
+`conditional` or `violated`) and optional `external_assumptions`. JSON arrays
+become the API's immutable tuples. Unknown fields, imported reports and
+`--source-components` are rejected before extraction.
+
+The suite needs a positive case for every declared area and at least one
+negative case. Conditional cases require explicit assumptions. Negatives require
+checked counterevidence and MIR correspondence; timeout, unsupported or unproved
+results cannot satisfy a negative case. Area labels do not prove that cases
+implement the intended semantics. The actual source, contracts and checked
+obligations must establish those claims.
+
+The command calls `run_suite` once. The suite calls the shared full verifier once
+with the same installed strategy, source evidence and selection options.
+`suite/suite.json`, `suite/report.json` and the entire `suite/verification/` tree
+remain in the fresh run. Root JSON artifacts retain the plan, suite result,
+complete shared verification, IR and typed contracts for `report`.
+
+Exit 0 means the declared suite cases passed their policy. The shared proof
+report can still be globally incomplete, and pending annotations, unselected
+rows and unexamined profiles remain explicit. Progress always remains unproved,
+with its declared premises. Exit 1 means incomplete suite cases; genuine tool
+errors return 2. Interrupted runs omit partial suite proof results from display.
+The suite API integration is not evidence that the Seastar core suite has passed.
+
 The tooling workflow runs strict source regressions in the pinned base image and
 required proof regressions in a separately configured accepted proof image.
 `scripts/ci.py` fails when a required test skips, is an expected failure, fails or errors; missing proof

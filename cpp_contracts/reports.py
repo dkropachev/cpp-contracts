@@ -6,8 +6,9 @@ from .runs import RunError, load_run
 OUTCOMES = ("proved", "conditional", "violated", "unproved", "unsupported", "tool-error")
 PROFILE_STATES = {"inventoried", "extracted", "checked", "unexamined", "unsupported", "tool-error"}
 KINDS = {"source-inventory", "contract-scaffold", "contract-lint", "annotation-coverage",
-         "checked-verification", "source-contract-assessment", "verification-ir", "ci-baseline", "ci-test-execution"}
-PROOF_KINDS = {"checked-verification", "source-contract-assessment"}
+         "checked-verification", "source-contract-assessment", "verification-ir", "ci-baseline", "ci-test-execution",
+         "source-suite-plan", "source-proof-suite"}
+PROOF_KINDS = {"checked-verification", "source-contract-assessment", "source-proof-suite"}
 
 
 def objects(value, field):
@@ -32,6 +33,23 @@ def overview(report, ir=None):
                 "native_lifecycle_owners", "source_evidence"):
         if key in report:
             result[key] = report[key]
+    if kind == "source-suite-plan":
+        if not isinstance(report.get("suite"), dict):
+            raise RunError("suite plan requires its declarative suite")
+        result["suite"] = report["suite"]
+        return result
+    if kind == "source-proof-suite":
+        if report.get("status") not in {"passed", "incomplete"} or not isinstance(report.get("suite"), dict):
+            raise RunError("unknown proof suite status or missing suite plan")
+        cases = objects(report.get("cases"), "suite cases")
+        if not cases or any(c.get("status") not in {"passed", "incomplete"}
+                            or not isinstance(c.get("case"), dict) for c in cases):
+            raise RunError("suite cases require explicit passed/incomplete states")
+        progress = report.get("progress")
+        if not isinstance(progress, dict) or progress.get("status") != "unproved":
+            raise RunError("proof suite safety does not establish progress")
+        result.update(suite=report["suite"], cases=cases,
+                      annotation_backlog=objects(report.get("annotation_backlog"), "suite annotation backlog"))
     if kind in {"contract-scaffold", "ci-baseline", "ci-test-execution"}:
         return result
     profiles = objects(report.get("profiles"), "profiles")
@@ -41,7 +59,7 @@ def overview(report, ir=None):
         if profile.get("status") not in PROFILE_STATES:
             raise RunError("unknown profile status")
         row = {"id": profile["id"], "status": profile["status"], "reason": profile.get("reason")}
-        if kind in {"source-inventory", "verification-ir", *PROOF_KINDS}:
+        if kind in {"source-inventory", "verification-ir", "checked-verification", "source-contract-assessment"}:
             functions = objects(profile.get("functions"), "profile functions")
             row["function_count"] = len(functions)
             if kind in PROOF_KINDS:
@@ -126,6 +144,20 @@ def render_text(report):
                 lines.append("  " + key.replace("_", " ") + ": " + target)
         for component in stage.get("trusted_components", []):
             lines.append("  trusted: " + str(component))
+        for case in stage.get("cases", []):
+            declared = case["case"]
+            lines.append("  suite case " + str(declared.get("name")) + ": " + case["status"]
+                         + "; profile=" + str(declared.get("profile_id")) + "; target=" + str(declared.get("target_id"))
+                         + "; expected=" + str(declared.get("expected_outcome"))
+                         + "; recorded=" + str(case.get("verification", {}).get("outcome", "not-recorded")))
+            if case.get("reason"):
+                lines.append("    reason: " + str(case["reason"]))
+        if "annotation_backlog" in stage:
+            lines.append("  annotation backlog: " + str(len(stage["annotation_backlog"])))
+        if stage.get("progress"):
+            lines.append("  progress: " + str(stage["progress"].get("status")))
+            for premise in stage["progress"].get("premises", []):
+                lines.append("    premise: " + str(premise))
         for profile in stage["profiles"]:
             text = "  " + profile["id"] + ": " + profile["status"]
             if "function_count" in profile:
