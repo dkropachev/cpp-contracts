@@ -116,6 +116,9 @@ def load_run(directory):
         if path.is_symlink() or not isinstance(expected, str) or hashlib.sha256(path.read_bytes()).hexdigest() != expected:
             raise RunError("missing or changed run artifact: " + name)
         artifacts[name] = read_json(path)
+        if artifacts[name].get("kind") == "durable-inventory-reference":
+            from .durable_runs import validate_reference
+            validate_reference(artifacts[name], directory)
     if manifest["state"] == "completed" and not artifacts:
         raise RunError("completed run contains no result artifact")
     return manifest, artifacts

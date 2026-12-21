@@ -24,6 +24,8 @@ def parser():
             databases = sub.add_mutually_exclusive_group(required=True)
             databases.add_argument("--compilation-database", type=Path)
             databases.add_argument("--configuration", action="append", help="repeat PROFILE=actual-compilation-database")
+            sub.add_argument("--durable", action="store_true",
+                             help="retain a complete disk-backed inventory; requires one compilation database")
         sub.add_argument("--profile", dest="selected_profiles", action="append", required=True)
         sub.add_argument("--include-prefix", action="append", default=[])
         sub.add_argument("--exclude-prefix", action="append", default=[])
@@ -62,7 +64,10 @@ def parser():
                              help="declarative Suite plan; runs the installed full-verification suite API")
     for command in ("scaffold", "lint"):
         sub = commands.add_parser(command)
-        sub.add_argument("--inventory", type=Path, required=True)
+        inputs = sub.add_mutually_exclusive_group(required=True)
+        inputs.add_argument("--inventory", type=Path)
+        inputs.add_argument("--inventory-directory", type=Path,
+                            help="explicit complete durable inventory directory; never loads its full JSON archive")
         sub.add_argument("--output-directory", type=Path, required=True)
         sub.add_argument("--libclang", dest="library")
     sub = commands.add_parser("report")
@@ -133,6 +138,8 @@ def trusted_baseline(source_root, revision, path):
 
 
 def run_source(options, run):
+    if getattr(options, "durable", False):
+        return run_durable_source(options, run)
     from .inventory import inventory
     values = inventory_options(options)
     if options.configuration:
@@ -171,8 +178,72 @@ def run_source(options, run):
     return lint_exit(covered)
 
 
+def run_durable_source(options, run):
+    from .inventory.durable import inventory_durable, open_inventory
+    from .durable_runs import retain_inventory
+    directory = run.directory / "inventory"
+    run.manifest["durable_inventory_request"] = {"kind": "owned", "path": "inventory"}
+    run.save()
+    inventory_durable(directory, options.source_root, options.compilation_database,
+                      options.profiles, options.toolchain_lock, **inventory_options(options))
+    with open_inventory(directory) as stored:
+        code = inventory_exit(stored.report, options.selected_profiles)
+        retain_inventory(run, directory, owned=True)
+        if options.command == "inventory" or code:
+            return code
+        # The installed check performs ordinary fresh full-source lint itself.
+        # A separate lint_durable call here would repeat that expensive recovery.
+        from .coverage.durable import check_durable
+        baseline, evidence = trusted_baseline(Path(options.source_root).resolve(), options.base_revision, options.baseline_path)
+        run.add("baseline.json", evidence)
+        covered = check_durable(directory, baseline, library=options.library)
+        run.add("coverage.json", covered)
+        return lint_exit(covered)
+
+
+def run_durable_contracts(options, run):
+    from .contracts.durable import scaffold_durable, lint_durable
+    from .durable_runs import absolute_directory, retain_inventory
+    from .inventory.durable import open_inventory
+    run.manifest["durable_inventory_request"] = {"kind": "external", "path": str(absolute_directory(options.inventory_directory))}
+    run.save()
+    # Hold the original reader's seal through dispatch and final output. Its
+    # exit check rejects a store replaced between metadata and consumer calls.
+    with open_inventory(options.inventory_directory) as stored:
+        code = contract_inventory_exit(stored.report, run)
+        retain_inventory(run, options.inventory_directory, owned=False)
+        if code is not None:
+            return code
+        # Installed entrypoints replay every original source/native context;
+        # the outer reader does not perform another source_types recovery.
+        if options.command == "scaffold":
+            created = scaffold_durable(options.inventory_directory, library=options.library)
+            result = {"schema_version": 1, "kind": "contract-scaffold", "source_root": run.manifest["source_root"],
+                      "created": created, "proof_status": "unproved"}
+            code = 0
+        else:
+            result = lint_durable(options.inventory_directory, library=options.library)
+            code = lint_exit(result)
+        run.add(options.command + ".json", result)
+        return code
+
+
 def run_contracts(options, original, run):
     from .contracts import lint, scaffold
+    code = contract_inventory_exit(original, run)
+    if code is not None:
+        return code
+    if options.command == "scaffold":
+        result = {"schema_version": 1, "kind": "contract-scaffold", "source_root": original["source_root"],
+                  "created": scaffold(original, library=options.library), "proof_status": "unproved"}
+        run.add("scaffold.json", result)
+        return 0
+    result = lint(original, library=options.library)
+    run.add("lint.json", result)
+    return lint_exit(result)
+
+
+def contract_inventory_exit(original, run):
     profiles = original["profiles"]
     if not isinstance(profiles, list) or not profiles or any(not isinstance(p, dict) for p in profiles):
         raise RunError("inventory requires declared profile objects")
@@ -184,14 +255,7 @@ def run_contracts(options, original, run):
     if any(p["status"] == "unsupported" for p in profiles) or not any(p["status"] == "inventoried" for p in profiles):
         run.manifest["diagnostic"] = "contract operation requires supported inventoried source"
         return 1
-    if options.command == "scaffold":
-        result = {"schema_version": 1, "kind": "contract-scaffold", "source_root": original["source_root"],
-                  "created": scaffold(original, library=options.library), "proof_status": "unproved"}
-        run.add("scaffold.json", result)
-        return 0
-    result = lint(original, library=options.library)
-    run.add("lint.json", result)
-    return lint_exit(result)
+    return None
 
 
 def run_verify(options, run):
@@ -356,11 +420,18 @@ def main(argv=None):
             print(json.dumps(result, indent=2, sort_keys=True) if options.format == "json" else render_text(result), end="\n" if options.format == "json" else "")
             return result["run"].get("exit_code", 2)
         original = None
+        if getattr(options, "durable", False) and options.configuration:
+            raise RunError("durable mode requires one compilation database; configuration combination remains JSON-only")
         if options.command in {"lint", "scaffold"}:
-            original = read_json(options.inventory)
-            if original.get("schema_version") != 1 or original.get("kind") != "source-inventory":
-                raise RunError("requires a schema-1 source-inventory")
-            root = original["source_root"]
+            if options.inventory_directory:
+                from .durable_runs import inventory_metadata
+                original = inventory_metadata(options.inventory_directory)["report"]
+                root = original["source_root"]
+            else:
+                original = read_json(options.inventory)
+                if original.get("schema_version") != 1 or original.get("kind") != "source-inventory":
+                    raise RunError("requires a schema-1 source-inventory")
+                root = original["source_root"]
         else:
             root = options.source_root
         run = Run(options.output_directory, root, options.command)
@@ -368,6 +439,8 @@ def main(argv=None):
             code = run_source(options, run)
         elif options.command == "verify":
             code = run_verify(options, run)
+        elif options.inventory_directory:
+            code = run_durable_contracts(options, run)
         else:
             run.add("inventory.json", original)
             code = run_contracts(options, original, run)

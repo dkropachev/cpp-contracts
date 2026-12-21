@@ -9,7 +9,7 @@ OUTCOMES = ("proved", "conditional", "violated", "unproved", "unsupported", "too
 PROFILE_STATES = {"inventoried", "extracted", "checked", "unexamined", "unsupported", "tool-error"}
 KINDS = {"source-inventory", "contract-scaffold", "contract-lint", "annotation-coverage",
          "checked-verification", "source-contract-assessment", "verification-ir", "ci-baseline", "ci-test-execution",
-         "source-suite-plan", "source-proof-suite", "proof-resource-preflight"}
+         "source-suite-plan", "source-proof-suite", "proof-resource-preflight", "durable-inventory-reference"}
 PROOF_KINDS = {"checked-verification", "source-contract-assessment", "source-proof-suite"}
 
 
@@ -38,6 +38,13 @@ def overview(report, ir=None):
                 or not re.fullmatch(r"[0-9a-f]{64}", report["implementation"]["fingerprint"])):
             raise RunError("historical IR lacks its implementation identity")
     result = {"kind": kind, "status": report.get("status"), "profiles": []}
+    if kind == "durable-inventory-reference":
+        summary = report["summary"]
+        result.update(source_revision=summary["source_revision"], source_dirty=summary["source_dirty"],
+                      scope=summary["scope"], profiles=summary["profiles"], location=report["location"],
+                      manifest_fingerprint=report["manifest_fingerprint"],
+                      logical_report_sha256=report["logical_report_sha256"], proof_status="unproved")
+        return result
     for key in ("schema_version", "semantics", "source_revision", "source_dirty", "proof_scope", "external_assumptions",
                 "trusted_components", "progress", "backend", "checked_targets", "selected_definitions",
                 "native_lifecycle_owners", "source_evidence"):

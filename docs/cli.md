@@ -74,6 +74,50 @@ require the explicit `--parse-excluded-translation-units` opt-in; original sourc
 annotation exclusions still apply. See [inventory](inventory.md),
 [contracts](contracts.md) and [coverage](coverage.md) for their exact boundaries.
 
+For complete inventories whose full TU evidence exceeds memory, add `--durable`
+to `inventory` or `check`. This explicit mode requires `--compilation-database`;
+combining distinct configurations remains available through the JSON mode below.
+The run retains a new `inventory/` directory containing the complete SQLite
+records, compressed logical inventory, journal and atomic completion manifest.
+It does not expand the full archive into a JSON object or drop pending functions.
+
+```sh
+python3 -m cpp_contracts inventory \
+  --source-root /source --compilation-database /runtime/commands.json \
+  --profiles /runtime/profiles.json \
+  --toolchain-lock /runtime/environment/toolchain.lock.json \
+  --profile c++23-dev --durable \
+  --output-directory /source/build/contracts/durable-001
+
+python3 -m cpp_contracts lint \
+  --inventory-directory /source/build/contracts/durable-001/inventory \
+  --output-directory /source/build/contracts/lint-002
+```
+
+`scaffold` and `lint` accept mutually exclusive `--inventory` JSON and
+`--inventory-directory` durable inputs. The latter calls the installed durable
+consumer, which validates the complete store and recovers types and native
+evidence from every original TU. `check --durable` still extracts current source
+and runs the installed coverage policy against the immutable trusted-base
+baseline. It does not bootstrap a baseline or accept a historical store as
+evidence for changed source. These operations require separate finite compiler,
+memory and disk budgets; bounded host tests do not measure full-profile cost.
+
+Durable operations require the store's exact producer implementation and
+original source, input and backend paths. A different tooling checkout cannot
+silently reuse the store. Annotation readiness remains separate from proof, and
+all declared unexamined profiles remain visible. The existing Seastar full-profile
+artifact has no accepted annotation baseline or completed consumer policy gate.
+
+Each run records a small `durable-inventory-reference` with exact hashes and
+sizes for the four fixed store files. Fresh stores belong to that run; an
+explicit earlier input stays an external reference and is not copied. Historical
+`report` checks those raw bytes using bounded block reads, rejects missing,
+concurrently replaced, corrupt or aliased stores, and displays recorded counts and profiles.
+It does not invoke a current producer, decompress the logical archive, revalidate
+current source or establish a proof. An external store must remain available at
+its recorded path for that historical report to validate.
+
 For different actual compilation databases per profile, use repeated
 `--configuration PROFILE=PATH` instead of `--compilation-database`:
 
