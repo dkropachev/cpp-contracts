@@ -107,6 +107,17 @@ through the strategy to its delegate. The same instance must be supplied to the
 shared verifier, which retains its raw initial/final observations. Target Code
 reification uses the delegate's exact configured base validator and extraction
 identity; this transport never changes the independent AST source semantics.
+
+`LiteralStateSourceStrategy` in `preservation.source_stage` is the explicit
+installed source-stage variant. Its `generate_source_contracts` invokes full
+generation, keeps the actual literal modules and full-store obligations, and
+requires the manifest to enumerate all generated and imported project inputs.
+Pass it to the shared `assess_source_contracts` with the exact same installed
+evidence collector. The shared driver owns source-scope checking and final whole
+input freshness; the global report remains `unproved` and no MIR command runs.
+Optional `checked_targets=((profile_id, canonical_id),)` changes proof dispatch
+only: all source/contract functions remain present and unselected entries stay
+unproved. This variant does not change ordinary State component generation.
 The report remains globally `unproved`. It does not establish machine ABI,
 backend, process or compiler composition, or prove the retained source contract.
 

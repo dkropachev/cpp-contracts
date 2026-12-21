@@ -4,7 +4,7 @@ This is a preparation plan for issue #15, not a checked composition receipt.
 The dependency baseline is accepted main
 `54787b180509f7ad21088f2d971283f3831af786`, normally merged into the
 preservation branch after `49c483f`, and published lifetime
-`20d37810c84c064d0fab93f542c9cabbfbd2209d`. The original `49c483f` source
+`06ab2b83038279713dc08fad90a9efbcd0213a83`. The original `49c483f` source
 proofs remain historical evidence at their exact earlier implementation pin.
 
 ## Finite first selection
@@ -83,7 +83,7 @@ the explicit source-bound builtin-998 rule with its named frontend assumption.
 
 ## Root selection and evidence retention
 
-Accepted `verify` checks every ready contract. Its `selected_definitions`
+By default, accepted `verify` checks every ready contract. Its `selected_definitions`
 argument selects supporting source definitions for extraction, not proof roots.
 Do not pass a fictitious target-selector keyword, alter unrelated ready entries
 to pending, remove source functions or silently change sidecar predicates.
@@ -98,12 +98,11 @@ is a selected composition component; it is not the whole `verify` report or full
 issue #15 acceptance. A production root-selection API, if needed, belongs to
 the verification owner and requires its own reviewed semantics.
 
-The verifier owner is preparing that narrow API: optional exact canonical
+The verifier now provides that narrow API: optional exact canonical
 `(profile_id, target_id)` pairs validated against full fresh input, all
 unselected functions retained as unproved, and strict final whole-input
-freshness. The next candidate should consume its clean public pin when available
-instead of introducing another selector. Until then, no selected-root production
-verification invocation is available on this baseline.
+freshness. Use `checked_targets=((profile_id, canonical_id),)` on the shared
+assessor; no preservation-owned selector is introduced.
 
 The published lifetime baseline provides `LifetimeEvidence`. Configure its exact
 `builtin_targets`, pass the same instance as `source_evidence` to the preservation
@@ -126,6 +125,12 @@ frozen inputs and public dependency pin before either stage:
    two selected projects and inspect their actual operands, statements, layout,
    manifest and complete context. Check the source and literal-operand roots
    with AnTT and both kernels, with every selected axiom census empty.
+   Use the installed `LiteralStateSourceStrategy` with
+   `assess_source_contracts`. It genuinely full-generates the MIR source and
+   specification, including the literal imports, but the shared source proof
+   scope does not invoke MIR. Its complete generated dependency manifest is
+   checked before dispatch. The report stays globally `unproved` and retains
+   all unselected original targets.
 2. MIR stage: one selected project at a time, two CPUs, 12 GiB, Bazel jobs 2 and
    memory resource 10000 MiB, 1800 seconds per invocation and a 2400 second outer
    limit. Run `wrap` first, then request the `ordinary` run after the first
