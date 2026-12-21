@@ -62,6 +62,13 @@ identity, file, caller, context and producer facts remain in the stable seal.
 Unchanged inputs yield identical complete semantic IR across fresh captures;
 neither replay nor correspondence checking removes fields before comparison.
 
+Native source ranges use exclusive token ends. The spelling and expansion
+endpoints are adjusted independently, even when Clang's ordinary location
+representation shares one point object. This corrects the earlier doubled
+token length for such endpoints. Lifecycle spans, descriptor seals and IR
+fingerprints produced by that older implementation require fresh extraction;
+historical captures retain their original implementation identity.
+
 Raw compiler addresses and temporary capture paths vary across observations.
 Each separate schema 1 `native-lifecycle-capture-receipt` retains the complete
 existing native capture document: AST, source joins, preprocessing, VFS, tools,
