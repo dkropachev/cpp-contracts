@@ -37,7 +37,11 @@ def _hold(record):
         fd = os.pidfd_open(record['pid'])
     except ProcessLookupError:
         return None
-    current = _record(record['pid'])
+    try:
+        current = _record(record['pid'])
+    except BaseException:
+        os.close(fd)
+        raise
     if current is None or current['start'] != record['start']:
         os.close(fd)
         return None
@@ -54,18 +58,25 @@ def _observe(known):
             value = _record(int(path.name))
             if value is not None:
                 records[value['pid']] = value
+    uncertain = False
     added = True
     while added:
         added = False
         for value in records.values():
             if value['parent'] in parents and value['pid'] not in parents:
-                parents.add(value['pid'])
                 key = (value['pid'], value['start'])
                 if key not in known:
                     held = _hold(value)
                     if held is not None:
                         known[key] = held
-                added = True
+                    else:
+                        uncertain = True
+                if key in known and _alive(known[key]):
+                    parents.add(value['pid'])
+                    added = True
+                elif value['state'] != 'Z':
+                    uncertain = True
+    return uncertain
 
 
 def _signal(value, number):
@@ -88,10 +99,10 @@ def _cleanup(process, known, seconds):
             before = set(known)
             for value in known.values():
                 _signal(value, signal.SIGSTOP)
-            _observe(known)
+            uncertain = _observe(known)
             stopped = all(not _alive(value) or (_record(value['pid']) or {}).get('state') in {'T', 't', 'Z'}
                           for value in known.values())
-            if set(known) == before and stopped:
+            if set(known) == before and stopped and not uncertain:
                 break
             if time.monotonic() >= freeze_deadline:
                 raise TimeoutError('owned test descendants could not be frozen for cleanup')
@@ -123,6 +134,12 @@ def _cleanup(process, known, seconds):
 
 def run_command(arguments, *, timeout, environment=None, cleanup_seconds=5):
     """Bound one test process and settle exact observed descendants in finally."""
+    # Refuse unavailable PIDFD operations before any child exists.
+    fd = os.pidfd_open(os.getpid())
+    try:
+        signal.pidfd_send_signal(fd, 0)
+    finally:
+        os.close(fd)
     process = subprocess.Popen(arguments, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                env=environment, start_new_session=True)
     known, primary = {}, None
@@ -154,7 +171,19 @@ def run_command(arguments, *, timeout, environment=None, cleanup_seconds=5):
         raise
     finally:
         try:
-            _cleanup(process, known, cleanup_seconds)
+            if known:
+                _cleanup(process, known, cleanup_seconds)
+            else:
+                # Popen alone still owns this unreaped direct child. Its
+                # signal methods poll under their wait lock before targeting
+                # the PID, rather than acting on a possibly reused PID.
+                deadline = time.monotonic() + cleanup_seconds
+                process.terminate()
+                try:
+                    process.wait(timeout=min(.25, cleanup_seconds / 2))
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=max(.001, deadline - time.monotonic()))
         except BaseException as error:
             if primary is not None:
                 primary.add_note('isolated test cleanup failed: ' + str(error))

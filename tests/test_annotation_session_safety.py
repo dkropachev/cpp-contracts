@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 from cpp_contracts import annotation_session as adapter
 from isolated_case import _record, run_case, run_supervised
+import isolated_case
 
 
 class ReceiptBoundTests(unittest.TestCase):
@@ -65,6 +66,40 @@ class ProcessIsolationTests(unittest.TestCase):
     def assert_settled(self, pid):
         record = _record(pid)
         self.assertTrue(record is None or record['state'] == 'Z', record)
+
+    def test_unheld_process_never_widens_descendant_scope(self):
+        records = {101: {'pid': 101, 'parent': 100, 'group': 101, 'start': 1, 'state': 'S'},
+                   102: {'pid': 102, 'parent': 101, 'group': 102, 'start': 2, 'state': 'S'}}
+        known = {(100, 0): {'pid': 100, 'start': 0, 'fd': 'unit-fixture'}}
+        with patch.object(isolated_case, '_ADOPTED_PARENT', None), patch.object(isolated_case, '_alive', return_value=True), \
+                patch.object(Path, 'iterdir', return_value=[Path('/proc/101'), Path('/proc/102')]), \
+                patch.object(isolated_case, '_record', side_effect=records.get), \
+                patch.object(isolated_case, '_hold', return_value=None) as hold:
+            self.assertTrue(isolated_case._observe(known))
+        self.assertEqual(set(known), {(100, 0)})
+        hold.assert_called_once_with(records[101])
+
+    def test_initial_hold_failure_terminates_and_reaps_only_owned_root(self):
+        popen = isolated_case.subprocess.Popen
+        for failure in (None, OSError('injected hold failure')):
+            started = []
+            def launch(*args, **kwargs):
+                child = popen(*args, **kwargs)
+                started.append(child)
+                return child
+            options = {'side_effect': failure} if isinstance(failure, BaseException) else {'return_value': None}
+            with self.subTest(failure=failure), patch.object(isolated_case.subprocess, 'Popen', side_effect=launch), \
+                    patch.object(isolated_case, '_hold', **options):
+                with self.assertRaises((OSError, RuntimeError)):
+                    isolated_case.run_command([sys.executable, '-B', '-c', 'import threading;threading.Event().wait(60)'], timeout=1)
+            self.assertEqual(len(started), 1)
+            self.assertIsNotNone(started[0].returncode)
+            self.assert_settled(started[0].pid)
+        with patch.object(isolated_case.os, 'pidfd_open', side_effect=OSError('unavailable')), \
+                patch.object(isolated_case.subprocess, 'Popen') as launch:
+            with self.assertRaisesRegex(OSError, 'unavailable'):
+                isolated_case.run_command([sys.executable, '-B', '-c', 'pass'], timeout=1)
+            launch.assert_not_called()
 
     def test_owned_timeout_stops_native_style_independent_group_and_worker(self):
         with tempfile.TemporaryDirectory() as temporary:
