@@ -6,7 +6,6 @@ callee body or return a theorem verdict.
 """
 from dataclasses import dataclass
 
-from cpp_contracts.ir.schema import walk_nodes
 from cpp_contracts.lifetime.algebra import Unsupported,both,cell,code,equal,expr,lit,seq,write
 from .frame_code import FrameSlots
 
@@ -19,6 +18,9 @@ class RetainedObject:
     record: bool
     destruction: tuple
     source: dict
+    node: str | None = None
+    cleanup_node: str | None = None
+    call_context: dict | None = None
 
     def cleanup(self):
         # The generic constructor's completion flag remains set after destruction.
@@ -52,12 +54,14 @@ class SourceContinuation:
         for value in reversed(objects):result=code('cleanup',result,value.cleanup())
         return result
 
-    def _object(self,variable,destruction,node):
-        binding=self.model.environment.get(variable['id'])
-        if binding is None or binding.type!=variable['type']:
+    def _object(self,variable,destruction,node,*,binding=None,call_context=None):
+        actual=self.model.environment.get(variable['id'])
+        if binding is None:binding=actual
+        if binding is None or binding is not actual or binding.type!=variable['type']:
             raise Unsupported('persistent source declaration lost its exact reifier binding')
         result=RetainedObject(variable['id'],binding.address,variable['type']['kind']=='record',
-                              destruction,node['source'])
+                              destruction,node['source'],node['id'],
+                              node.get('cleanup',{}).get('id'),call_context)
         self.objects.append(result)
         return result
 
@@ -97,17 +101,14 @@ class SourceContinuation:
             if len(m.active)!=1:
                 raise Unsupported('actual await needs exactly one ordinary awaiter construction')
             awaiter=self._object(await_['construction']['variable'],m.active[0],await_['construction'])
-            ready_action,ready=m.expression(await_['ready'])
-            suspend_action,suspend=m.expression(await_['suspend'])
-            resume_action,_=m.expression(await_['resume'])
-            descriptors=[]
-            for call in(await_['ready'],await_['suspend'],await_['resume']):
-                descriptors.extend(child for child in walk_nodes(call)
-                    if child['op']in{'record-argument','materialize-record'})
-            if len(descriptors)!=len(m.temporary_active):
-                raise Unsupported('await temporaries need a bijection to actual source full-expression objects')
-            for descriptor,destruction in zip(descriptors,m.temporary_active):
-                temporaries.append(self._object(descriptor['variable'],destruction,descriptor))
+            calls=(await_['ready'],await_['suspend'],await_['resume'])
+            with m.capture_temporary_objects() as captured:
+                ready_action,ready=m.expression(calls[0])
+                suspend_action,suspend=m.expression(calls[1])
+                resume_action,_=m.expression(calls[2])
+                for item in captured.matched(calls,m.temporary_active):
+                    temporaries.append(self._object(item.node['variable'],item.destruction,item.node,
+                        binding=item.binding,call_context=item.call_context))
         finally:
             m.active,m.temporary_active=previous_active,previous_temporary
         resumed=self.next_pc+1

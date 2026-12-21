@@ -6,6 +6,7 @@ continuations and destruction table must be installed before that admission.
 """
 import hashlib
 import copy
+from contextlib import contextmanager
 from pathlib import Path
 
 from cpp_contracts.inventory.extract import digest
@@ -15,6 +16,7 @@ from cpp_contracts.lifetime.algebra import Reify, Unsupported, code, lit, seq
 from cpp_contracts.lifetime.lower import LifetimeLowerer
 
 from .frame_runtime import FrameRuntime
+from .temporaries import TemporaryCapture, TEMPORARY_OPERATIONS
 from .frame_nodes import FRAME_NODE_RULES
 from .exceptions import HandledBody, HandledException, needs_context
 from .evidence import FrameEvidence, validate_binding
@@ -281,7 +283,37 @@ class FrameReify(Reify):
         self.handled_exception=None
         self._exception_scan_complete=False
         self._resolving_frame_allocations=False
+        self._temporary_captures=[]
         super().__init__(*arguments,**options)
+
+    @contextmanager
+    def capture_temporary_objects(self):
+        if not isinstance(self.temporary_active,list):
+            raise Unsupported('source temporary capture needs its full-expression cleanup boundary')
+        capture=TemporaryCapture(self.temporary_active)
+        if any(item.collection is capture.collection for item in self._temporary_captures):
+            raise Unsupported('source temporary cleanup collection has ambiguous capture owners')
+        self._temporary_captures.append(capture)
+        try:yield capture
+        finally:
+            if not self._temporary_captures or self._temporary_captures[-1]is not capture:
+                raise Unsupported('source temporary capture stack was rebound')
+            self._temporary_captures.pop()
+
+    def record(self,node,*,unstarted=False):
+        captures=[item for item in self._temporary_captures
+                  if item.collection is self.temporary_active]
+        if len(captures)>1:
+            raise Unsupported('source temporary has multiple active capture owners')
+        capture=captures[0]if captures and node['op']in TEMPORARY_OPERATIONS else None
+        if capture is not None:
+            collection=self.temporary_active;before=len(collection);registered=len(capture.records)
+            context={'functions':list(self.call_stack),'sites':list(self.call_sites)}
+        action,binding=super().record(node,unstarted=unstarted)
+        if capture is not None:
+            capture.register(node,binding,self.temporary_active,before=before,
+                registered_before=registered,call_context=context)
+        return action,binding
 
     def resolve_allocated(self,value):
         # Close installed source callback links before the common allocation

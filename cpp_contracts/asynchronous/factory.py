@@ -85,7 +85,8 @@ class DevelopmentFactory:
         if binding is None or binding.type!=variable['type']:
             raise Unsupported('factory source object lost its exact allocated binding')
         self.prefix_objects.append(RetainedObject(variable['id'],binding.address,
-            variable['type']['kind']=='record',m.active[-1],node['source']))
+            variable['type']['kind']=='record',m.active[-1],node['source'],node['id'],
+            node.get('cleanup',{}).get('id')))
         return action
 
     def final_await(self,source,continuation,auto_destroy):
@@ -98,15 +99,14 @@ class DevelopmentFactory:
             construction=m.statement(await_['construction'])
             if len(m.active)!=1:raise Unsupported('final await must construct exactly one actual source awaiter')
             awaiter=continuation._object(await_['construction']['variable'],m.active[0],await_['construction'])
-            ready_code,ready=m.expression(await_['ready'])
-            suspend_code,suspend=m.expression(await_['suspend'])
-            resume_code,_=m.expression(await_['resume'])
-            temporaries=[child for call in(await_['ready'],await_['suspend'],await_['resume'])
-                         for child in walk_nodes(call)if child['op']in{'record-argument','materialize-record'}]
-            if len(temporaries)!=len(m.temporary_active):
-                raise Unsupported('final await needs its exact full-expression temporary bijection')
-            for child,destruction in zip(temporaries,m.temporary_active):
-                continuation._object(child['variable'],destruction,child)
+            calls=(await_['ready'],await_['suspend'],await_['resume'])
+            with m.capture_temporary_objects() as captured:
+                ready_code,ready=m.expression(calls[0])
+                suspend_code,suspend=m.expression(calls[1])
+                resume_code,_=m.expression(calls[2])
+                for item in captured.matched(calls,m.temporary_active):
+                    continuation._object(item.node['variable'],item.destruction,item.node,
+                        binding=item.binding,call_context=item.call_context)
         finally:m.active,m.temporary_active=old_active,old_temporary
         # Code links to destruction are closed after every final object is known.
         completed=seq(resume_code,auto_destroy())
@@ -192,7 +192,8 @@ class DevelopmentFactory:
             if not hasattr(m,'frame_factories'):m.frame_factories=[]
             m.frame_factories.append({'function':self.slots.function,'node':n['id'],
                 'allocation_policy':self.policy,'scope':'development safety overapproximation; exact source refinement pending',
-                'slots':vars(self.slots),'objects':[{'variable':v.variable,'address':v.address,'source':v.source}
+                'slots':vars(self.slots),'objects':[{'variable':v.variable,'address':v.address,'source':v.source,
+                    'node':v.node,'cleanup_node':v.cleanup_node,'call_context':v.call_context}
                                                   for v in [*self.prefix_objects,*continuation.objects]],
                 'events':continuation.metadata,'source_binding':n['binding']['fingerprint']})
             return seq(allocate,write(marker,lit(0)),copies,promise,initialize_result,
