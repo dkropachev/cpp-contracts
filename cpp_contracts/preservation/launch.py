@@ -284,13 +284,26 @@ def supervise(config, output, *, validate=lambda check: None, invoke=docker_call
                 signal.signal(number, signal.SIG_IGN)
             signal.setitimer(signal.ITIMER_REAL, max(.001, cleanup_deadline - clock()))
         try:
+            # Persist the primary result before cleanup can consume its whole
+            # reserve. These conservative receipts remain valid if the cleanup
+            # alarm interrupts the final write; they never establish absence.
+            state.update(cleanup_exit_code=2, cleanup_absent=False,
+                         cleanup_status="incomplete; final receipt not yet recorded",
+                         cleanup_deadline=cleanup_deadline,
+                         exit_code=primary if primary != 0 else 2)
+            write(output / "supervisor.json", state)
+            write(output / "cleanup.json", {
+                "status": state["cleanup_status"], "absent": False,
+                "request": request, "primary_exit_code": primary,
+                "cleanup_exit_code": 2, "cleanup_deadline": cleanup_deadline})
             receipt, cleanup_code = cleanup_owned(request, state, output, deadline=cleanup_deadline,
                                                   invoke=invoke, clock=clock, sleep=sleep)
             if any(not row.get("client_reaped", True) for row in state["actions"]):
                 cleanup_code = 2
             receipt.update(primary_exit_code=primary, cleanup_exit_code=cleanup_code)
             write(output / "cleanup.json", receipt)
-            state.update(cleanup_exit_code=cleanup_code, cleanup_absent=receipt["absent"], elapsed_seconds=clock() - started)
+            state.update(cleanup_exit_code=cleanup_code, cleanup_absent=receipt["absent"],
+                         cleanup_status=receipt["status"], elapsed_seconds=clock() - started)
             state["exit_code"] = primary if primary != 0 else cleanup_code
             write(output / "supervisor.json", state)
         except BaseException:

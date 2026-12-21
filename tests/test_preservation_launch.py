@@ -143,6 +143,29 @@ class LaunchTests(unittest.TestCase):
         self.assertFalse(saved["cleanup_absent"])
         self.assertIn("daemon failure", saved["cleanup_error"])
 
+    def test_cleanup_deadline_retains_primary_and_incomplete_cleanup_receipts(self):
+        docker = Docker(self.clock, create="signal")
+        def exhausted(request, state, output, *, deadline, **options):
+            self.clock.now = deadline
+            raise launch.Deadline()
+        with patch.object(launch, "cleanup_owned", side_effect=exhausted):
+            code, state = self.supervise(docker)
+        saved = json.loads((self.output / "supervisor.json").read_text())
+        cleanup = json.loads((self.output / "cleanup.json").read_text())
+        self.assertEqual(code, 143)
+        self.assertEqual(saved["primary_exit_code"], 143)
+        self.assertEqual(saved["stop_signal"], signal.SIGTERM)
+        self.assertEqual(saved["cleanup_exit_code"], 2)
+        self.assertFalse(saved["cleanup_absent"])
+        self.assertEqual(cleanup["primary_exit_code"], 143)
+        self.assertEqual(cleanup["cleanup_exit_code"], 2)
+        self.assertEqual(cleanup["request"], REQUEST)
+        self.assertFalse(cleanup["absent"])
+        self.assertIn("incomplete", cleanup["status"])
+        self.assertIn("Deadline", state["cleanup_error"])
+        self.assertEqual(self.clock.now, saved["cleanup_deadline"])
+        self.assertLessEqual(self.clock.now, CONFIG["total_seconds"])
+
     def test_unexpected_writable_mount_refuses_start_but_cleans_owned_object(self):
         docker = Docker(self.clock)
         def altered(argv, timeout, **options):
