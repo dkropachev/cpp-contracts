@@ -41,6 +41,14 @@ and installed algebra bytes. Changed shared Python code and documentation
 change the current extractor/adapter identities: historical source receipts
 must not be relabeled as fresh merged-branch receipts.
 
+The current development generator also corrects exceptional cleanup across the
+body/promise/parameter groups and running-state restoration after a final
+Boolean-false suspension call. HOST regressions exercise those emitted Code
+paths using the installed candidate reducer. Its reductions are not kernel
+proofs. These fixes change newly generated Code; the retained original model
+proof does not silently certify that new output. Fresh source/model checks and
+the independent C++ relation remain necessary.
+
 ## Original requirements and remaining work
 
 | Requirement | Supporting implementation/evidence | Remaining acceptance obligation |

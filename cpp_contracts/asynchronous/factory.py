@@ -112,7 +112,8 @@ class DevelopmentFactory:
         completed=seq(resume_code,auto_destroy())
         published=seq(write(self.slots.pc,lit(self.slots.final_pc)),write(self.slots.lifecycle,lit(4)),suspend_code)
         if await_['suspend']['type']['kind']=='bool':
-            published=seq(published,code('branch',suspend,code('skip'),completed))
+            published=seq(published,code('branch',suspend,code('skip'),
+                seq(write(self.slots.lifecycle,lit(3)),completed)))
         # Potentially throwing final expressions are already forbidden by the
         # original C++ frontend. A dynamic noexcept violation terminates.
         return code('nonthrowing',seq(construction,ready_code,code('branch',ready,completed,published)))
@@ -164,11 +165,11 @@ class DevelopmentFactory:
                 raise Unsupported('source continuation event census differs from actual PC table')
             final_code=self.final_await(n['final'],continuation,
                 lambda:seq(write(lifecycle,lit(5)),code('cleanup',
-                    seq(continuation.destruction(),SourceContinuation.cleanup(self.prefix_objects)),
+                    code('cleanup',continuation.destruction(),SourceContinuation.cleanup(self.prefix_objects)),
                     seq(self.layout.release_default(),write(lifecycle,lit(6))))))
             # final_await calls auto_destroy only after all final objects have
             # joined the retained table; no callback body is a placeholder.
-            object_cleanup=seq(continuation.destruction(),SourceContinuation.cleanup(self.prefix_objects))
+            object_cleanup=code('cleanup',continuation.destruction(),SourceContinuation.cleanup(self.prefix_objects))
             ended=seq(write(lifecycle,lit(4)),write(pc,lit(self.slots.final_pc)),
                       code('finish',2,cell(1),cell(3)))
             if m.handled_exception is None:
