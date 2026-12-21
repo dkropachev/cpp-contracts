@@ -1,0 +1,492 @@
+"""Explicit disk-backed full-profile extraction; checkpoints are never reports.
+
+The ordinary inventory API is unchanged. This module retains complete records in
+SQLite and streams the same logical JSON. There is deliberately no resume API.
+"""
+
+from collections.abc import MutableMapping, Sequence
+from contextlib import contextmanager
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import stat
+import tempfile
+
+from .extract import InventoryError, Source, _arguments, _inventory, digest
+
+
+class DurableError(InventoryError):
+    pass
+
+
+def implementation_identity():
+    root = Path(__file__).resolve().parents[1]
+    # These are the complete installed Python implementation surfaces consumed
+    # by extraction, storage and explicit annotation/coverage access.
+    return [{"module": str(p.relative_to(root)), "sha256": hashlib.sha256(p.read_bytes()).hexdigest()}
+            for package in ("inventory", "contracts", "coverage")
+            for p in sorted((root / package).rglob("*.py"))]
+
+
+class _Array:
+    def __init__(self, values):
+        self.values = values
+
+
+def canonical_chunks(value):
+    """Emit exactly json.dumps(sort_keys=True, separators=(',', ':')) bytes.
+
+    Only the two explicit private storage collections and _Array additionally
+    represent JSON arrays. Arbitrary lazy mappings/objects are not accepted.
+    """
+    if isinstance(value, dict):
+        yield b"{"
+        for index, key in enumerate(sorted(value)):
+            if not isinstance(key, str):
+                raise DurableError("JSON object keys must be strings")
+            if index:
+                yield b","
+            yield json.dumps(key).encode()
+            yield b":"
+            yield from canonical_chunks(value[key])
+        yield b"}"
+    elif isinstance(value, (list, tuple, _DiskList, _Array)):
+        yield b"["
+        values = value.values if isinstance(value, _Array) else value
+        for index, item in enumerate(values):
+            if index:
+                yield b","
+            yield from canonical_chunks(item)
+        yield b"]"
+    elif value is None or isinstance(value, (str, bool, int, float)):
+        yield json.dumps(value, allow_nan=False).encode()
+    else:
+        raise DurableError("not a supported logical JSON value")
+
+
+def _buffered_chunks(value):
+    buffer, size = [], 0
+    for chunk in canonical_chunks(value):
+        buffer.append(chunk)
+        size += len(chunk)
+        if size >= 65536:
+            yield b"".join(buffer)
+            buffer, size = [], 0
+    if buffer:
+        yield b"".join(buffer)
+
+
+def stream_digest(value):
+    result = hashlib.sha256()
+    for chunk in _buffered_chunks(value):
+        result.update(chunk)
+    return result.hexdigest()
+
+
+def _file_hash(path):
+    with _regular(path) as stream:
+        result = hashlib.sha256()
+        while chunk := stream.read(1024 * 1024):
+            result.update(chunk)
+        return result.hexdigest()
+
+
+@contextmanager
+def _regular(path):
+    path = Path(path).absolute()
+    if path.resolve(strict=True) != path:
+        raise DurableError("durable artifact paths must not contain symlinks")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        before = os.fstat(fd)
+        if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+            raise DurableError("durable artifact must be a regular, unaliased file")
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            yield stream
+        after = os.fstat(fd)
+        identity = lambda value: (value.st_dev, value.st_ino, value.st_mode, value.st_nlink,
+                                  value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+        if identity(before) != identity(after) or identity(os.stat(path, follow_symlinks=False)) != identity(after):
+            raise DurableError("durable artifact changed while reading")
+    finally:
+        os.close(fd)
+
+
+class _Database:
+    def __init__(self, path, *, readonly=False):
+        self.path = Path(path)
+        self.readonly = readonly
+        self.guard = None
+        if readonly:
+            self.guard = _regular(self.path)
+            stream = self.guard.__enter__()
+            try:
+                self.connection = sqlite3.connect(f"file:/proc/self/fd/{stream.fileno()}?mode=ro&immutable=1", uri=True)
+                self.connection.execute("PRAGMA query_only=ON")
+            except BaseException:
+                self.guard.__exit__(None, None, None)
+                raise
+        else:
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            os.close(fd)
+            self.connection = sqlite3.connect(self.path)
+            self.connection.execute("PRAGMA journal_mode=DELETE")
+            self.connection.execute("PRAGMA synchronous=FULL")
+            self.connection.execute("CREATE TABLE records (collection TEXT, key TEXT, payload TEXT, sha TEXT, PRIMARY KEY(collection,key))")
+        self.connection.execute("PRAGMA cache_size=-8192")
+
+    def put(self, collection, key, value):
+        payload = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        self.connection.execute("INSERT OR REPLACE INTO records VALUES(?,?,?,?)",
+                                (collection, key, payload, hashlib.sha256(payload.encode()).hexdigest()))
+        self.connection.commit()
+
+    def get(self, collection, key):
+        row = self.connection.execute("SELECT payload,sha FROM records WHERE collection=? AND key=?", (collection, key)).fetchone()
+        if row is None:
+            raise KeyError(key)
+        payload, expected = row
+        if hashlib.sha256(payload.encode()).hexdigest() != expected:
+            raise DurableError("corrupt durable journal record")
+        return json.loads(payload)
+
+    def keys(self, collection):
+        return (row[0] for row in self.connection.execute("SELECT key FROM records WHERE collection=? ORDER BY key", (collection,)))
+
+    def count(self, collection):
+        return self.connection.execute("SELECT count(*) FROM records WHERE collection=?", (collection,)).fetchone()[0]
+
+    def close(self):
+        try:
+            self.connection.close()
+        finally:
+            if self.guard is not None:
+                guard, self.guard = self.guard, None
+                guard.__exit__(None, None, None)
+
+
+class _DiskMap(MutableMapping):
+    def __init__(self, database, collection):
+        self.database, self.collection = database, collection
+
+    @staticmethod
+    def key(key):
+        return json.dumps(key, separators=(",", ":"))
+
+    def __getitem__(self, key):
+        return self.database.get(self.collection, self.key(key))
+
+    def __setitem__(self, key, value):
+        self.database.put(self.collection, self.key(key), value)
+
+    def __delitem__(self, key):
+        if key not in self:
+            raise KeyError(key)
+        self.database.connection.execute("DELETE FROM records WHERE collection=? AND key=?", (self.collection, self.key(key)))
+        self.database.connection.commit()
+
+    def __iter__(self):
+        for key in self.database.keys(self.collection):
+            yield json.loads(key)
+
+    def __len__(self):
+        return self.database.count(self.collection)
+
+
+class _DiskEntries(_DiskMap):
+    def __init__(self, database, collection):
+        super().__init__(database, collection)
+        self.defaulted_declarations = _DiskMap(database, collection + ":defaulted")
+
+
+class _DiskList(Sequence):
+    def __init__(self, database, collection):
+        self.database, self.collection = database, collection
+        self.pending = None
+        self.length = database.count(collection)
+
+    def flush(self):
+        if self.pending is not None:
+            index, value = self.pending
+            self.database.put(self.collection, f"{index:09d}", value)
+            self.pending = None
+
+    def append(self, value):
+        self.flush()
+        self.pending = (self.length, value)
+        self.length += 1
+
+    def __len__(self):
+        return self.length
+
+    def __getitem__(self, index):
+        if not isinstance(index, int):
+            raise TypeError("durable array requires an integer index")
+        if index < 0:
+            index += self.length
+        if not 0 <= index < self.length:
+            raise IndexError(index)
+        self.flush()
+        return self.database.get(self.collection, f"{index:09d}")
+
+    def __setitem__(self, index, value):
+        self[index]  # bounds and pending write
+        self.database.put(self.collection, f"{index:09d}", value)
+
+    def __iter__(self):
+        self.flush()
+        # Missing, duplicate, nonnumeric or reordered rows cannot be hidden by
+        # reading only a convenient subset of the ordered journal.
+        for index, key in enumerate(self.database.keys(self.collection)):
+            if key != f"{index:09d}":
+                raise DurableError("durable array journal order is invalid")
+            yield self.database.get(self.collection, key)
+        if self.database.count(self.collection) != self.length:
+            raise DurableError("durable array journal length changed")
+
+
+class _Storage:
+    digest = staticmethod(stream_digest)
+
+    def __init__(self, database):
+        self.database = database
+        self.lists = []
+
+    @staticmethod
+    def array_digest(values):
+        return stream_digest(_Array(values))
+
+    def array(self, name):
+        result = _DiskList(self.database, name)
+        self.lists.append(result)
+        return result
+
+    def profile(self, identifier, result):
+        result["translation_units"] = self.array(identifier + ":translation_units")
+        return (_DiskEntries(self.database, identifier + ":entries"),
+                _DiskMap(self.database, identifier + ":dependencies"))
+
+    def functions(self, identifier, entries):
+        result = self.array(identifier + ":functions")
+        for entry in entries.values():
+            result.append(entry)
+        return result
+
+    def flush(self):
+        for value in self.lists:
+            value.flush()
+
+
+def _atomic_json(path, value):
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(value, stream, sort_keys=True, indent=2, allow_nan=False)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(temporary, path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def inventory_durable(directory, source_root, compilation_database, profiles, toolchain_lock, **options):
+    """Create a new, nonresumable extraction directory and atomic full report.
+
+    On failure an incomplete journal remains, with no completed manifest. A
+    semantically unsupported inventory is retained as a failed full report;
+    explicit consumers still reject it, exactly as ordinary lint does.
+    """
+    directory = Path(directory).absolute()
+    if directory.parent.resolve(strict=True) != directory.parent:
+        raise DurableError("durable output parent must not contain symlinks")
+    directory.mkdir(mode=0o700)  # exclusive: never reset an old run
+    identity = implementation_identity()
+    inputs = {"commands": json.loads(Path(compilation_database).read_text()),
+              "profiles": json.loads(Path(profiles).read_text()),
+              "lock": json.loads(Path(toolchain_lock).read_text())}
+    _atomic_json(directory / "incomplete.json", {"status": "incomplete", "implementation": identity, "inputs": inputs})
+    database = _Database(directory / "records.sqlite")
+    storage = _Storage(database)
+    try:
+        report = _inventory(source_root, compilation_database, profiles, toolchain_lock, _storage=storage, **options)
+        storage.flush()
+        if inputs != {"commands": json.loads(Path(compilation_database).read_text()),
+                      "profiles": json.loads(Path(profiles).read_text()),
+                      "lock": json.loads(Path(toolchain_lock).read_text())} or implementation_identity() != identity:
+            raise DurableError("durable extraction inputs or implementation changed")
+        metadata = {key: value for key, value in report.items() if key != "profiles"}
+        metadata["profiles"] = []
+        collections = {}
+        for profile in report["profiles"]:
+            copied = dict(profile)
+            for key in ("functions", "translation_units"):
+                value = profile[key]
+                if isinstance(value, _DiskList):
+                    collections[profile["id"] + ":" + key] = len(value)
+                    copied[key] = None
+            metadata["profiles"].append(copied)
+        temporary = directory / "inventory.json.gz.partial"
+        with temporary.open("xb") as raw:
+            with gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as stream:
+                for chunk in _buffered_chunks(report):
+                    stream.write(chunk)
+            raw.flush()
+            os.fsync(raw.fileno())
+        logical_hash = stream_digest(report)
+        os.replace(temporary, directory / "inventory.json.gz")
+        database.close()
+        database = None
+        manifest = {"schema_version": 1, "kind": "durable-source-inventory", "implementation": identity,
+                    "inputs": inputs, "report": metadata, "collections": collections,
+                    "logical_report_sha256": logical_hash,
+                    "files": {name: _file_hash(directory / name) for name in ("records.sqlite", "inventory.json.gz")}}
+        manifest["fingerprint"] = digest(manifest)
+        _atomic_json(directory / "manifest.json", manifest)
+        return directory / "manifest.json"
+    finally:
+        if database is not None:
+            storage.flush()
+            database.close()
+
+
+class DurableInventory:
+    """Explicit validated access; no current-source or native replay is waived."""
+
+    def __init__(self, directory):
+        self.directory = Path(directory).absolute()
+        self.database = None
+        with _regular(self.directory / "manifest.json") as stream:
+            self.manifest = json.load(stream)
+        m = self.manifest
+        if (m.get("kind") != "durable-source-inventory" or m.get("schema_version") != 1
+                or m.get("fingerprint") != digest({k: v for k, v in m.items() if k != "fingerprint"})
+                or m.get("implementation") != implementation_identity()
+                or set(m.get("files", {})) != {"records.sqlite", "inventory.json.gz"}):
+            raise DurableError("invalid or stale durable inventory manifest")
+        self.manifest_hash = _file_hash(self.directory / "manifest.json")
+        self.check_current()
+        try:
+            self.database = _Database(self.directory / "records.sqlite", readonly=True)
+            if self.database.connection.execute("PRAGMA integrity_check").fetchone() != ("ok",):
+                raise DurableError("durable database integrity failure")
+            self.report = json.loads(json.dumps(m["report"]))
+            observed = {}
+            for profile in self.report["profiles"]:
+                for key in ("functions", "translation_units"):
+                    if profile[key] is None:
+                        name = profile["id"] + ":" + key
+                        value = _DiskList(self.database, name)
+                        if len(value) != m["collections"].get(name):
+                            raise DurableError("durable journal count mismatch")
+                        observed[name] = len(value)
+                        profile[key] = value
+            if observed != m["collections"] or stream_digest(self.report) != m["logical_report_sha256"]:
+                raise DurableError("durable logical report mismatch")
+            archive_hash = hashlib.sha256()
+            with _regular(self.directory / "inventory.json.gz") as raw:
+                with gzip.GzipFile(fileobj=raw) as stream:
+                    while chunk := stream.read(1024 * 1024):
+                        archive_hash.update(chunk)
+            if archive_hash.hexdigest() != m["logical_report_sha256"]:
+                raise DurableError("durable full JSON archive differs from records")
+            self._validate_profiles()
+            self.check_current()
+        except BaseException:
+            self.close()
+            raise
+
+    def _validate_profiles(self):
+        report, inputs = self.report, self.manifest["inputs"]
+        if (report.get("kind") != "source-inventory" or report.get("schema_version") != 1
+                or not isinstance(report.get("source_root"), str)
+                or not isinstance(report.get("scope"), dict) or not isinstance(report.get("toolchain"), dict)):
+            raise DurableError("invalid durable source inventory schema")
+        definitions = inputs["profiles"]
+        declared = {f"{dialect}-{mode}": (dialect, flags) for dialect in definitions["dialects"]
+                    for mode, flags in definitions["modes"].items()}
+        if [p["id"] for p in report["profiles"]] != list(declared):
+            raise DurableError("durable declared profile order differs")
+        source = Source(report["source_root"], report["scope"]["include_prefixes"],
+                        exclude_prefixes=report["scope"].get("exclude_prefixes", ()))
+        if report["profile_definitions"] != inputs["profiles"] or report["toolchain"]["lock_fingerprint"] != digest(inputs["lock"]):
+            raise DurableError("durable profile/toolchain inputs differ")
+        for profile in report["profiles"]:
+            if profile["status"] not in {"inventoried", "unexamined", "unsupported", "tool-error"}:
+                raise DurableError("invalid durable profile status")
+            if profile["status"] == "unexamined" and (profile["functions"] or profile["translation_units"]):
+                raise DurableError("unexamined profile contains observations")
+            dialect, flags = declared[profile["id"]]
+            for index, evidence in enumerate(profile["translation_units"]):
+                if index >= len(inputs["commands"]):
+                    raise DurableError("durable journal has extra command contexts")
+                filename, arguments, _ = _arguments(inputs["commands"][index], source.root, dialect, flags,
+                    definitions["target"], definitions["cpu"], report["toolchain"]["resource_directory"])
+                if evidence["file"] != source.path(filename):
+                    raise DurableError("durable original command order differs")
+                if evidence["status"] == "parsed" and evidence["arguments"] != arguments:
+                    raise DurableError("durable original command arguments differ")
+                if evidence["status"] not in {"parsed", "excluded"}:
+                    raise DurableError("durable command has invalid status")
+            if profile["status"] != "inventoried":
+                continue
+            if len(profile["translation_units"]) != len(inputs["commands"]):
+                raise DurableError("incomplete inventoried profile journal")
+            expected = stream_digest({"profile": report["profile_definitions"], "lock": inputs["lock"],
+                                      "toolchain": report["toolchain"], "translation_units": profile["translation_units"]})
+            if expected != profile["input_fingerprint"]:
+                raise DurableError("durable full-profile input fingerprint differs")
+            previous = None
+            for entry in profile["functions"]:
+                if not isinstance(entry["id"], str) or (previous is not None and entry["id"] <= previous):
+                    raise DurableError("duplicate or unordered canonical function identity")
+                previous = entry["id"]
+
+    def check_current(self):
+        if implementation_identity() != self.manifest["implementation"]:
+            raise DurableError("durable inventory installed implementation changed")
+        if _file_hash(self.directory / "manifest.json") != self.manifest_hash:
+            raise DurableError("durable manifest changed")
+        for name, expected in self.manifest["files"].items():
+            if _file_hash(self.directory / name) != expected:
+                raise DurableError("durable artifact changed: " + name)
+
+    @contextmanager
+    def consumer_report(self):
+        """Explicit working projection AFTER complete artifact validation.
+
+        Receipts are still read and replayed in full one TU at a time. Only
+        unused function-detail arrays leave the in-memory annotation index;
+        their complete unprojected values remain in the validated DB/archive.
+        """
+        self.check_current()
+        report = {**self.report, "profiles": []}
+        unused = {"dependencies", "declarations", "references", "translation_units", "type_observations", "macro_provenance"}
+        for profile in self.report["profiles"]:
+            report["profiles"].append({**profile, "functions": [
+                {k: v for k, v in entry.items() if k not in unused} for entry in profile["functions"]]})
+        try:
+            yield report
+        finally:
+            self.check_current()
+
+    def close(self):
+        if self.database is not None:
+            database, self.database = self.database, None
+            database.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        try:
+            self.check_current()
+        finally:
+            self.close()
+
+
+def open_inventory(directory):
+    return DurableInventory(directory)
