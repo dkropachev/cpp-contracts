@@ -100,6 +100,8 @@ class Reify:
         self.scalar(self.root["result_type"])
         self.profile_id = profile_id
         self.root_bindings = {}
+        self.contracts = {(c['profile_id'], c['target_id']): c for c in (contracts_report or {}).get('contracts', [])}
+        self.observations = []
         self.type_contracts = {t["type_id"]: t for t in (contracts_report or {}).get("types", []) if t["profile_id"] == profile_id}
         for type_contract in self.type_contracts.values():
             if type_contract["models"] or type_contract.get("proof"):
@@ -124,18 +126,102 @@ class Reify:
         self.loop_policies = admitted(self.root, self.context.get('loop_bounds', {}),
                                       self.context.get('loop_invariants', []))
         self.loops = []
-        for parameter in self.root["parameters"]:
-            self.scalar(parameter["type"])
-            self.inputs.append({"kind": "source-parameter", "parameter": parameter["id"], "name": parameter["name"], "type": parameter["type"]})
-        self.root_arguments = [expr("input", i) for i in range(len(self.inputs))]
-        self.program = self.function(function_id, self.root_arguments, None)
+        from .entry import describe
+        self.entry_layout = describe(self.root['parameters'])
+        if self.entry_layout is not None and self.loop_policies:
+            raise Unsupported('borrowed loop invariants need an external-entry snapshot rule')
+        self.entry_program = code('skip')
+        self.entry_bindings = {}
+        self.parameter_inputs = {}
+        self.root_arguments = []
+        for parameter in self.root['parameters']:
+            if parameter['type']['kind'] == 'reference':
+                binding, imported = self.import_borrowed(parameter)
+                self.entry_bindings[parameter['id']] = binding
+                self.entry_program = seq(self.entry_program, imported)
+                self.root_arguments.append(binding)
+            else:
+                self.scalar(parameter['type'])
+                index = len(self.inputs)
+                self.parameter_inputs[parameter['id']] = index
+                self.inputs.append({'kind':'source-parameter', 'parameter':parameter['id'],
+                                    'name':parameter['name'], 'type':parameter['type']})
+                self.root_arguments.append(expr('input', index))
+        self.frame_input = None
+        if self.entry_layout is not None:
+            self.frame_input = len(self.inputs)
+            self.inputs.append({'kind':'frame-value', 'name':'$frame',
+                                'type':{'kind':'integer','bits':64,'signed':False,'cpp':'unsigned long'}})
+            self.observation_input=len(self.inputs)
+            self.inputs.append({'kind':'proof-observation-selector','type':{'kind':'bool'}})
+        self.program = seq(self.entry_program, self.function(function_id, self.root_arguments, None))
         self.program = self.resolve_allocated(self.program)
+        if self.entry_layout is not None:
+            from .entry import static_store_bound
+            self.frame = static_store_bound(self.program, self.next_address)
         if self.loops:
             from .loops import prefix
             for loop in self.loops:
                 for key in ('program', 'pre', 'condition', 'body'):
                     loop[key] = self.resolve_allocated(loop[key])
                 loop['prefix'] = prefix(self.program, loop['program'])
+
+    def import_borrowed(self, parameter):
+        from .entry import field_binding
+        node = {'id':parameter['id'], 'source':parameter['source']}
+        record = self.reserve_record(parameter['type']['referent'], node)
+        for origin in self.origins:
+            if origin['root_address'] == record.address:
+                origin['entry_parameter'] = {'id':parameter['id'], 'source':parameter['source']}
+        imported = []
+        for descriptor in self.entry_layout['objects']:
+            binding = field_binding(record, descriptor['path'])
+            common = {'parameter':parameter['id'], 'path':descriptor['path']}
+            state_type = {'kind':'integer','bits':32,'signed':False,'cpp':'unsigned int'}
+            value_type = state_type if descriptor['kind']=='record' else descriptor['type']
+            kinds = ['entry-state' if descriptor['kind']=='record' else 'entry-value',
+                     'entry-lifetime','entry-initialized','entry-storage']
+            for offset,kind in enumerate(kinds):
+                index = len(self.inputs)
+                type_ = value_type if offset==0 else {'kind':'bool','bits':1,'signed':False}
+                self.inputs.append({'kind':kind, **common, 'type':type_})
+                imported.append(write(binding.address+offset,expr('input',index)))
+        return record, seq(*imported)
+
+    def observe_getter(self, node, *, entry=False):
+        from .entry import getter_expression, static_store_bound
+        if self.entry_layout is None:
+            raise Unsupported('model-call requires a represented borrowed receiver')
+        key = (node['dependency'], entry)
+        existing = next((o for o in self.observations if o['key'] == key), None)
+        if existing is not None:
+            return existing
+        base = node.get('self')
+        if (not base or base.get('op') != 'symbol' or node['arguments']):
+            raise Unsupported('getter observation needs its exact sole borrowed receiver')
+        parameter = next((p for p in self.root['parameters'] if p['name'] == base['name']), None)
+        if parameter is None or parameter['id'] not in self.entry_bindings:
+            raise Unsupported('getter receiver is not the imported source reference')
+        receiver = self.entry_bindings[parameter['id']]
+        if base['type'].get('id') != receiver.type['id']:
+            raise Unsupported('model getter receiver canonical type differs')
+        target = self.functions.get(node['dependency'])
+        if target is None:
+            raise Unsupported('getter canonical source body is absent')
+        self.scalar(target['result_type'])
+        expression = getter_expression(target, self.contracts.get((self.profile_id,target['id'])), receiver.type)
+        previous = self.environment
+        self.environment = {target['parameters'][0]['id']:receiver}
+        try:
+            guard, value = self.expression(expression)
+        finally:
+            self.environment = previous
+        body = self.resolve_allocated(self.function(target['id'],[receiver],None))
+        static_store_bound(body,self.next_address)
+        observation = {'key':key,'target':target['id'],'entry':entry,'guard':guard,'value':value,
+                       'program':body,'receiver':receiver.address,'expression_source':expression['source']}
+        self.observations.append(observation)
+        return observation
 
     @staticmethod
     def scalar(type_):

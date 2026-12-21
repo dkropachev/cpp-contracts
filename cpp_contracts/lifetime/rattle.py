@@ -22,6 +22,10 @@ class Emit:
         profile=next(p for p in ir['profiles'] if p['id']==profile_id)
         self.functions={f['id']:f for f in [*profile['functions'],*profile.get('supporting_definitions',[]),*profile.get('native_supporting_definitions',[])]}
         self.root=self.functions[function_id]
+        self.profile_id=profile_id
+        self.root_bindings={}
+        self.observations=[]
+        self.contracts={(c['profile_id'],c['target_id']):c for c in contracts.get('contracts',[])}
         self.types={t['type_id']:t for t in contracts.get('types',[]) if t['profile_id']==profile_id}
         self.address=8; self.serial=0; self.lines=[]; self.environment={}; self.scopes=[]
         self.records=[]; self.allocations=[]; self.origins=[]; self.inputs=[]
@@ -31,9 +35,96 @@ class Emit:
         self.nrvo=None;self.branch_context=[]
         from .loops import admitted
         self.loop_policies=admitted(self.root,loop_bounds or {},loop_invariants)
+        from .entry import describe
+        self.entry_layout=describe(self.root['parameters'])
+        if self.entry_layout is not None and self.loop_policies:
+            raise Unsupported('borrowed loop invariants need an external-entry snapshot rule')
+        self.entry_bindings={};self.parameter_inputs={}
+        arguments=[]
         for p in self.root['parameters']:
-            self.scalar(p['type']);self.inputs.append({'kind':'source-parameter','parameter':p['id'],'name':p['name'],'type':p['type']})
-        self.function(function_id,[f'(p{i} as u64)' if p['type']['kind']!='bool' else f'(if p{i} {{1u64}} else {{0u64}})' for i,p in enumerate(self.root['parameters'])],None)
+            if p['type']['kind']=='reference':
+                storage=self.import_borrowed(p);self.entry_bindings[p['id']]=storage;arguments.append(storage)
+            else:
+                self.scalar(p['type']);i=len(self.inputs);self.parameter_inputs[p['id']]=i
+                self.inputs.append({'kind':'source-parameter','parameter':p['id'],'name':p['name'],'type':p['type']})
+                arguments.append(f'(p{i} as u64)'if p['type']['kind']!='bool'else f'(if p{i} {{1u64}} else {{0u64}})')
+        self.entry_lines=list(self.lines)
+        self.frame_input=None
+        if self.entry_layout is not None:
+            self.frame_input=len(self.inputs)
+            self.inputs.append({'kind':'frame-value','name':'$frame',
+                'type':{'kind':'integer','bits':64,'signed':False,'cpp':'unsigned long'}})
+            self.observation_input=len(self.inputs)
+            self.inputs.append({'kind':'proof-observation-selector','type':{'kind':'bool'}})
+        self.function(function_id,arguments,None)
+
+    def import_borrowed(self,parameter):
+        from .entry import field_binding
+        storage=self.reserve_record(parameter['type']['referent'],{'id':parameter['id'],'source':parameter['source']})
+        for origin in self.origins:
+            if origin['root_address']==storage.address:
+                origin['entry_parameter']={'id':parameter['id'],'source':parameter['source']}
+        for descriptor in self.entry_layout['objects']:
+            value=field_binding(storage,descriptor['path'])
+            common={'parameter':parameter['id'],'path':descriptor['path']}
+            value_type=({'kind':'integer','bits':32,'signed':False,'cpp':'unsigned int'}
+                        if descriptor['kind']=='record'else descriptor['type'])
+            kinds=['entry-state'if descriptor['kind']=='record'else 'entry-value',
+                   'entry-lifetime','entry-initialized','entry-storage']
+            for offset,kind in enumerate(kinds):
+                i=len(self.inputs)
+                type_=value_type if offset==0 else {'kind':'bool','bits':1,'signed':False}
+                self.inputs.append({'kind':kind,**common,'type':type_})
+                source=f'(if p{i} {{1u64}} else {{0u64}})'if type_['kind']=='bool'else f'(p{i} as u64)'
+                self.write(value.address+offset,source)
+        return storage
+
+    def observe_getter(self,node,*,entry=False):
+        from .entry import getter_expression
+        key=(node['dependency'],entry)
+        existing=next((o for o in self.observations if o['key']==key),None)
+        if existing is not None:return existing
+        base=node.get('self')
+        if not base or base.get('op')!='symbol' or node['arguments']:
+            raise Unsupported('Rattle getter needs an exact imported receiver')
+        parameter=next((p for p in self.root['parameters']if p['name']==base['name']),None)
+        if parameter is None or parameter['id']not in self.entry_bindings:
+            raise Unsupported('Rattle getter receiver is not its original reference')
+        receiver=self.entry_bindings[parameter['id']]
+        if base['type'].get('id')!=receiver.type['id']:
+            raise Unsupported('Rattle model receiver canonical type differs')
+        target=self.functions.get(node['dependency'])
+        if target is None:raise Unsupported('Rattle getter source body absent')
+        self.scalar(target['result_type'])
+        expression=getter_expression(target,self.contracts.get((self.profile_id,target['id'])),receiver.type)
+        previous=self.environment;self.environment={target['parameters'][0]['id']:receiver}
+        try:
+            holder=[]
+            guard=self.capture(lambda:holder.append(self.expression(expression)))
+            value=holder[0]
+        finally:self.environment=previous
+        body=self.capture(lambda:self.function(target['id'],[receiver],None))
+        observation={'key':key,'target':target['id'],'entry':entry,'guard':guard,'value':value,
+                     'body':body,'receiver':receiver.address,'expression_source':expression['source']}
+        self.observations.append(observation)
+        return observation
+
+    def observe_contract(self,contract):
+        # Traverse actual typed source predicates, never the source encoder's
+        # observation plan/Code. Semantic operand order matches spec evaluation.
+        def visit(node,entry=False):
+            op=node['op']
+            if op=='old':visit(node['value'],True)
+            elif op=='model-call':self.observe_getter(node,entry=entry)
+            elif op in {'to-math','unary!'}:visit(node['value'],entry)
+            elif op=='conditional':
+                for field in ('condition','then','otherwise'):visit(node[field],entry)
+            elif 'left'in node and 'right'in node:
+                visit(node['left'],entry);visit(node['right'],entry)
+            elif op not in {'literal','symbol','field'}:
+                raise Unsupported('Rattle predicate observation lacks a source rule: '+op)
+        for clause in contract['predicates']['requires']:visit(clause,True)
+        for clause in contract['predicates']['ensures']:visit(clause)
 
     @staticmethod
     def scalar(t):
@@ -478,6 +569,7 @@ class Emit:
                 else:
                     if p['type']['kind']!='pointer':self.scalar(p['type'])
                     s=self.fresh(p['type'],node);self.origins[-1]['parameter']={'function_id':identity,'parameter_id':p['id'],'index':index,'source':p['source']};self.environment[p['id']]=s;self.reserve(s,alive=1,initialized=1,value=v);parameters.append(s)
+            if identity==self.root['id']:self.root_bindings=dict(self.environment)
             self.statement(f['body'])
             if f['result_type']['kind']!='void':self.require('false')
             def exit():
@@ -553,7 +645,17 @@ class Emit:
         return 'if !('+(' && '.join(f'({c})'for c in conditions)or'true')+') {m0=5u64;}'
 
     def render(self):
-        body='\n'.join(self.lines).replace('__CHECKPOINT__',self.checkpoint())
+        body='\n'.join(self.lines)
+        if self.observations:
+            main_lines=list(self.lines)
+            for index in reversed(range(len(self.observations))):
+                observation=self.observations[index]
+                self.lines=list(self.entry_lines if observation['entry']else main_lines)
+                self.cleanup(observation['body'])
+                branch='\n'.join(self.lines)
+                body=f'if p{self.observation_input} == {index+1}u64 {{\n'+branch+'\n} else {\n'+body+'\n}'
+            self.lines=main_lines
+        body=body.replace('__CHECKPOINT__',self.checkpoint())
         # Resolve dynamic access after the independently traversed source layout is complete.
         def reads(text):
             pattern=r'__READ\(((?:(?!__READ\().)*?)\)__'
@@ -575,10 +677,12 @@ class Emit:
         body=re.sub(r'__ALLOCATED\((.*?)\)__',allocated,body,flags=re.S)
         args=[];spec=[]
         for i,data in enumerate(self.inputs):
-            t=data['type'];type_='bool'if t['kind']=='bool'and data['kind']=='source-parameter'else'u'+str(t['bits'])if data['kind']=='source-parameter'else'u64'
+            from .entry import machine_input
+            t=data['type'];type_='bool'if t['kind']=='bool'and machine_input(data)else'u'+str(t['bits'])if machine_input(data)else'u64'
             args.append(f'p{i}: {type_}');spec.append(f'(specs.bit p{i})'if type_=='bool'else f'p{i}')
         args.append('cell_index: u64');spec.append('cell_index')
-        result='(if '+' else if '.join(f'cell_index == {i}u64 {{m{i}}}'for i in range(self.address))+' else {0u64})'
+        tail='0u64'if self.frame_input is None else f'p{self.frame_input}'
+        result='(if '+' else if '.join(f'cell_index == {i}u64 {{m{i}}}'for i in range(self.address))+' else {'+tail+'})'
         return '#![targets("x86_64-linux")]\n\n#[total]\npub fn verified('+', '.join(args)+') -> u64\n ensures { result ≡ specs.source '+' '.join(spec)+' }\n{\n'+'\n'.join(f'let mut m{i} = 0u64;'for i in range(self.address))+'\n'+body+'\n'+result+'\n}\n\n#[total]\nfn main() {}\n'
 
 
@@ -608,13 +712,22 @@ def generate(ir, profile_id, function_id, contract, contracts, directory, rattle
     encoding = json.loads((root/'specification/inputs/encoding.json').read_text())
     emitter = Emit(ir, profile_id, function_id, contracts,loop_bounds=loop_bounds,
                    loop_invariants=contract['predicates']['loop-invariant'])
+    borrowed=encoding.get('borrowed_entry')
+    if borrowed:
+        emitter.observe_contract(contract)
+        source_observations=[(o['target'],o['entry'],o['receiver'],o['expression_source'])for o in borrowed['observations']]
+        target_observations=[(o['target'],o['entry'],o['receiver'],o['expression_source'])for o in emitter.observations]
+        if (emitter.entry_layout!=borrowed['layout'] or emitter.frame_input!=borrowed['frame_input']
+                or emitter.observation_input!=borrowed['observation_input'] or source_observations!=target_observations):
+            raise Unsupported('independent borrowed source/target entry association differs')
     if (emitter.origins != encoding['origins'] or emitter.inputs != encoding['inputs']
             or getattr(emitter,'tags',{}) != encoding['exception_types']):
         raise Unsupported('independent executable/source allocation or input association differs')
     from .target import simplified_program
     from .fullstate import generate as full_store_proof, PROOF_IMPORTS
     original = emitter.render()
-    choices = {'p'+str(i) for i,item in enumerate(emitter.inputs) if item['kind']!='source-parameter'}
+    from .entry import machine_input
+    choices = {'p'+str(i) for i,item in enumerate(emitter.inputs) if not machine_input(item)}
     executable = simplified_program(original, choices, emitter.address)
     proof, mirror = full_store_proof(original, emitter.inputs, emitter.address)
     specification = root/'specification/src/Lib.antt'
@@ -630,11 +743,11 @@ def generate(ir, profile_id, function_id, contract, contracts, directory, rattle
     files['specification/inputs/executable-layout.json'] = json.dumps({'inputs':emitter.inputs,
         'origins':emitter.origins,'cells':emitter.address,
         'runtime_selector_type':'u64', 'runtime_cell_type':'u64',
-        'virtual_store_lifting':'run the machine selector below 2^64; zero above that domain; source_zero_tail proves zero outside the finite cell layout',
-        'initial_store':'closed scalar source boundary, all cells zero',
-        'relation':'all original machine inputs and all u64 final store selectors, including status, payload, exception tag, lifetime, initialization and storage; source_form and source_zero_tail separately cover unbounded Nat selectors',
+        'virtual_store_lifting':('run the machine selector below 2^64; zero above that domain; source_zero_tail proves zero outside the finite cell layout'if not borrowed else 'all u64 selectors with the represented framed cell; borrowed_frame separately quantifies arbitrary Nat-valued untouched stores'),
+        'initial_store':('closed scalar source boundary, all cells zero'if not borrowed else 'borrowed record import with explicit lifetime/storage/value metadata inputs; arbitrary framed cell input'),
+        'relation':'all original machine inputs and all u64 final store selectors, including status, payload, exception tag, lifetime, initialization and storage; source_form and '+('source_frame_tail'if borrowed else 'source_zero_tail')+' separately cover unbounded Nat selectors',
         'source':'original canonical IR closure; executable does not read encoding.program or encoding.encoded'},indent=2)
     for name, content in files.items():
         path=root/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_text(content)
     return tuple(dict.fromkeys((*paths,*files))), (*theorems,
-        'cpp_contracts_checked.source_form','cpp_contracts_checked.source_zero_tail')
+        'cpp_contracts_checked.source_form','cpp_contracts_checked.source_frame_tail'if borrowed else 'cpp_contracts_checked.source_zero_tail')

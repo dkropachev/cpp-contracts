@@ -8,8 +8,8 @@ from cpp_contracts.inventory.extract import digest
 from cpp_contracts.ir.schema import (NODE_FIELDS, CHILD_FIELDS, STATEMENTS, EXPRESSIONS,
     PLACES, IRError, validate_type as scalar_type, _source, _variable)
 
-SCHEMA_VERSION = 4
-SEMANTICS = "cpp-contracts.record-lifetime-cpp23.v4"
+SCHEMA_VERSION = 5
+SEMANTICS = "cpp-contracts.record-lifetime-cpp23.v5"
 FIELDS = {**NODE_FIELDS,
           "record-reference": {"variable"},
           "record-reference-return": {"receiver"},
