@@ -80,6 +80,8 @@ input paths, output directory and concrete `AnTTTools`, it requires
 The original IR and binding must match the freshly extracted entire function,
 typed contract, source revision, machine types, toolchain and observing context.
 All original source targets remain in the embedded source assessment.
+Checker failures in that assessment or any operand relation retain a top-level
+`tool-error`; successful component checks remain globally `unproved`.
 
 The actual operand modules are copied unchanged under their original namespace;
 only package declarations needed to import that namespace are generated. The
