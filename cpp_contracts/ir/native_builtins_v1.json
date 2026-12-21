@@ -1,0 +1,64 @@
+{
+  "schema_version": 1,
+  "kind": "pinned-clang-builtin-table",
+  "source_commit": "ca7933e47d3a3451d81e72ac174dcb5aa28b59d1",
+  "compiler": {
+    "driver_sha256": "66ccf02b3e12df8800fde29bdc7990b898ac8279b29ad8c4b4da0d4477fd58a3",
+    "libclang_sha256": "845410055bd559e18edf124165f60ca70c9a8d5bd33563ced2f26b4d3a9a7829",
+    "query_sha256": "4184291cc360555d4aab93db5587fb1e3c49c493f21d87de504caeb5c102736c",
+    "frontend_sha256": "a3e24526bc5a98de4a4896d6f8d8b8df09c1c5229ee29eefff2e34f8f49ca9b4",
+    "llvm_sha256": "02264e11abda4bc3293918726d49d158beac91e428a0a8326b9be900a3362483"
+  },
+  "builtin": {
+    "id": 998,
+    "symbol": "BImove",
+    "tablegen_record": "Move",
+    "namespace": "std",
+    "prototype": "void&(void&)",
+    "attributes": [
+      "NoThrow",
+      "Const",
+      "IgnoreSignature",
+      "RequireDeclaration",
+      "Constexpr"
+    ]
+  },
+  "derivation": {
+    "format": "clang-gen-builtins-enumerators-v1",
+    "enumerators_sha256": "7e05632d1b5008b62356591be38cc6c0443a0fd5bb43962bb8ccf5ec7842675c",
+    "total_enumerators": 1532,
+    "not_builtin": 0
+  },
+  "sources": [
+    {
+      "path": "clang/include/clang/Basic/Builtins.td",
+      "url": "https://github.com/llvm/llvm-project/blob/ca7933e47d3a3451d81e72ac174dcb5aa28b59d1/clang/include/clang/Basic/Builtins.td",
+      "sha256": "20b117e676b6db3787045a276749af4a2daaf459ebe50b051d7ab86802d64c53"
+    },
+    {
+      "path": "clang/include/clang/Basic/BuiltinsBase.td",
+      "url": "https://github.com/llvm/llvm-project/blob/ca7933e47d3a3451d81e72ac174dcb5aa28b59d1/clang/include/clang/Basic/BuiltinsBase.td",
+      "sha256": "38925a0ba8cef2752fc6df2c6c138fdaf718fcdd22fc1fb8feda69d03d57f985"
+    },
+    {
+      "path": "clang/utils/TableGen/ClangBuiltinsEmitter.cpp",
+      "url": "https://github.com/llvm/llvm-project/blob/ca7933e47d3a3451d81e72ac174dcb5aa28b59d1/clang/utils/TableGen/ClangBuiltinsEmitter.cpp",
+      "sha256": "d6450ee8ea1bba7a7c69e35dd9e5b9490f617ce20fefc0c69f64e758400c1305"
+    },
+    {
+      "path": "clang/lib/AST/Decl.cpp",
+      "url": "https://github.com/llvm/llvm-project/blob/ca7933e47d3a3451d81e72ac174dcb5aa28b59d1/clang/lib/AST/Decl.cpp",
+      "sha256": "079a81ea6ff8e50c3014247fc1aab9e897731a663819f24e54b48cba327eea7e"
+    },
+    {
+      "path": "clang/lib/CodeGen/CGBuiltin.cpp",
+      "url": "https://github.com/llvm/llvm-project/blob/ca7933e47d3a3451d81e72ac174dcb5aa28b59d1/clang/lib/CodeGen/CGBuiltin.cpp",
+      "sha256": "26dd2508706328224d8c6fc0b8b8214470ff53e1bc00c0a289e0b992490d3fcc"
+    },
+    {
+      "path": "clang/utils/TableGen/ClangAttrEmitter.cpp",
+      "url": "https://github.com/llvm/llvm-project/blob/ca7933e47d3a3451d81e72ac174dcb5aa28b59d1/clang/utils/TableGen/ClangAttrEmitter.cpp",
+      "sha256": "911678d75ba081637b04806d2ae9b945dd182a5125bff354557a482abfbda3fa"
+    }
+  ]
+}

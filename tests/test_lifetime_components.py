@@ -269,14 +269,20 @@ class LifetimeComponentTests(unittest.TestCase):
         self.assertIn('cpp_contracts_checked.source_zero_tail',manifest.source_contracts)
         self.check_project(project,manifest.source_contracts)
 
-    def test_generic_full_store_relations_cover_moves_exceptions_and_repeated_calls(self):
-        for name in ('transfer','exceptional','default_observe_twice','escaping_payload','nested_move'):
-            with self.subTest(name=name):
-                function=self.functions[name];contract=self.joined['c++23-dev',function['id']]
-                project=self.artifacts/('full-state-'+name)
-                manifest=LifetimeStrategy(expected_outcomes={function['id']:expected_cases(name)}).generate(
-                    self.ir,'c++23-dev',function['id'],contract,self.contracts,project,self.tools.rattle_root,self.tools.antt_root)
-                self.check_project(project,manifest.source_contracts)
+    def check_full_store(self,name):
+        function=self.functions[name];contract=self.joined['c++23-dev',function['id']]
+        project=self.artifacts/('full-state-'+name)
+        manifest=LifetimeStrategy(expected_outcomes={function['id']:expected_cases(name)}).generate(
+            self.ir,'c++23-dev',function['id'],contract,self.contracts,project,self.tools.rattle_root,self.tools.antt_root)
+        self.check_project(project,manifest.source_contracts)
+
+    # Each original target retains its entire model/domain and obligations.
+    # Separate tests permit bounded scheduling without a combined timeout.
+    def test_transfer_full_store(self):self.check_full_store('transfer')
+    def test_exceptional_full_store(self):self.check_full_store('exceptional')
+    def test_repeated_calls_full_store(self):self.check_full_store('default_observe_twice')
+    def test_escaping_payload_full_store(self):self.check_full_store('escaping_payload')
+    def test_nested_move_full_store(self):self.check_full_store('nested_move')
 
     def test_recursive_subobject_has_checked_full_store_relation(self):
         function=self.functions['nested_subobject'];project=self.artifacts/'full-state-nested-subobject'
