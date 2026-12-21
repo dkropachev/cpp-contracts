@@ -18,6 +18,7 @@ from .ast import capture
 from .check import implementation_identity
 from .generate import Unsupported
 from .builtin import source_model, related_calls, retain_receipts
+from .state_operand import install as install_literal_operand, source_equalities, NAMESPACE, ALIAS
 from .state import related_objects, related_inputs, render, state_relation, source_ranges, source_proof_clauses, SEMANTICS as AST_SEMANTICS
 
 
@@ -67,11 +68,11 @@ class StateCorrespondenceStrategy:
 
     def _append(self, manifest, ir, profile_id, function_id, contract, contracts, directory, rattle_root, antt_root):
         try:
-            return self._append_checked_inputs(manifest, ir, profile_id, function_id, contract, contracts, directory)
+            return self._append_checked_inputs(manifest, ir, profile_id, function_id, contract, contracts, directory, antt_root)
         except (Unsupported, IRUnsupported) as error:
             raise BackendUnsupported(str(error)) from error
 
-    def _append_checked_inputs(self, manifest, ir, profile_id, function_id, contract, contracts, directory):
+    def _append_checked_inputs(self, manifest, ir, profile_id, function_id, contract, contracts, directory, antt_root):
         from cpp_contracts.lifetime.components import IMPORTS
         source_receipts = []
         ast = capture(*self.inputs, builtin_targets=self.builtin_targets, builtin_receipts=source_receipts, **self.options)
@@ -100,6 +101,21 @@ class StateCorrespondenceStrategy:
         additions = "\n"
         extra_imports = ["from cpp_contracts_checked.AstState use ast_failure_nonzero\n"]
         paths, theorems = [], []
+        literal_operand = (root / "src/main.rt").is_file()
+        if literal_operand:
+            # The executable delegate uses its actual base Code reifier. The
+            # independent source Action interpreter is never passed as that
+            # reifier or substituted for the emitter's input semantics.
+            if type(target) is not Reify:
+                raise Unsupported("literal state bridge requires the actual base Code reifier")
+            layout = json.loads((root / "specification/inputs/executable-layout.json").read_text())
+            if layout["cells"] != target.next_address:
+                raise Unsupported("literal MIR store differs from the actual base Code layout")
+            paths.extend(install_literal_operand(root, antt_root, cells=target.next_address))
+            extra_imports.append("from " + NAMESPACE + " use source as " + ALIAS + "\n")
+            equalities, names = source_equalities(target.inputs, target.next_address)
+            additions += equalities + "\n"
+            theorems.extend(names)
         if self.builtin_targets:
             receipt_path = "specification/inputs/source-native-builtins.json.gz"
             retain_receipts(root, receipt_path, [source_receipts, self.builtin_receipts], ast)
@@ -136,11 +152,20 @@ class StateCorrespondenceStrategy:
             additions += theorem + " : " + binders + " " + " → ".join(ranges + [claim + " ≡ true"]) + "\n"
             additions += source_proof_clauses(theorem, target.inputs) + "\n"
             theorems.append("obligations." + theorem)
+            if literal_operand:
+                literal_theorem = "ast_to_mir_operand_context_" + str(ordinal)
+                literal_claim = state_relation(source, target, pairs, "(" + name + " " + arguments + ")",
+                                               "(" + ALIAS + " " + arguments + ")")
+                additions += literal_theorem + " : " + binders + " " + " → ".join(ranges + [literal_claim + " ≡ true"]) + "\n"
+                additions += source_proof_clauses(literal_theorem, target.inputs) + "\n"
+                theorems.append("obligations." + literal_theorem)
             metadata = "specification/inputs/ast-context-" + str(ordinal) + ".json"
             (root / metadata).write_text(json.dumps({"observation": observation, "source_program": source.program,
                 "objects": source.objects, "source_calls": source.calls, "object_relation": pairs, "input_relation": mapping,
                 "source_builtin_calls": getattr(source, "builtin_calls", []), "builtin_relation": builtin_pairs,
-                "shared_ir_operand": "cpp_contracts_checked.source", "ast_model": AST_SEMANTICS}, indent=2))
+                "shared_ir_operand": "cpp_contracts_checked.source", "ast_model": AST_SEMANTICS,
+                **({"literal_mir_operand": NAMESPACE + ".source",
+                    "literal_state_theorem": "obligations." + literal_theorem} if literal_operand else {})}, indent=2))
             paths.append(metadata)
             extra_paths, extra_theorems = self.extra_relations(source, target, pairs, mapping, ordinal, root)
             paths.extend(extra_paths)

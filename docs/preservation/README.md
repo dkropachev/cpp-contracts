@@ -88,6 +88,20 @@ roots check AST→V, AST→imported operand and V→imported operand, universall
 the original unsigned machine domains. The independent AST reifier supplies the
 source term; the existing serializer supplies V. Hashes identify the imported
 bytes while actual AnTT and both kernels establish equality with no axioms.
+
+Full `StateCorrespondenceStrategy.generate` also emits literal-state operand
+obligations. It imports the actual generated `specs/` module tree unchanged under
+`Rattle.checked.specs`; package wrappers make that original namespace importable.
+It adds `ir_to_mir_operand` for every Nat store selector, a separate arbitrary-tail
+equality, and `ast_to_mir_operand_context_N` using the same complete state relation
+as `ast_to_ir_context_N`, including retained root-parameter values. The target
+must be the actual base lifetime `Reify`; the independent AST Action model is
+never substituted for Code or passed through a base-reifier guard. Component-only
+generation adds no MIR operand or MIR assertion. Generated goals are not checked
+proofs. `state_operand.require_current_literal_operand_inputs(project)` checks
+the retained original/imported module and mount inputs only; it does not verify
+the equalities or certify a caller-authored manifest. See the
+[composition candidate](composition-candidate.md) for the pending actual checks.
 The report remains globally `unproved`. It does not establish machine ABI,
 backend, process or compiler composition, or prove the retained source contract.
 

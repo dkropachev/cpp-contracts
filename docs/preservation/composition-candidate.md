@@ -67,9 +67,10 @@ adapter currently names `cpp_contracts_checked.source`, while Rattle imports
 literal emitted specification modules without rewriting their definitions and
 check the complete-state relation against that operand too. A namespace
 replacement, equal digest, matching encoding JSON or two successful reports
-does not itself establish this semantic equality. The existing scalar literal
-operand API is a precedent, not an installed state-operand adapter. This plan
-does not claim that missing state-operand check has been implemented.
+does not itself establish this semantic equality. The preservation-owned
+state-operand emitter now generates these additional goals. Focused transport
+and actual source generator tests are separate from checking the equalities:
+the source and MIR proof dispatches remain pending.
 The new selected root must quantify all original parameters, preserve precisely
 the same object/input mapping, and assert `state_relation(ast_result,
 Rattle.checked.specs.source ...) == true`. An additional direct all-cell source
