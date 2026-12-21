@@ -206,7 +206,14 @@ class VerificationTests(unittest.TestCase):
         checker = directory / "checker.py"
         checker.write_text("import json, os, pathlib, subprocess, sys, time\n"
             "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
-            "pathlib.Path(sys.argv[1]).write_text(json.dumps([os.getpid(), child.pid]))\n"
+            "marker = pathlib.Path(sys.argv[1])\n"
+            "pending = marker.with_suffix('.pending')\n"
+            "record = json.dumps([os.getpid(), child.pid])\n"
+            "with pending.open('w') as output:\n"
+            "    output.write(record[:1]); output.flush()\n"
+            "    time.sleep(0.05)\n"
+            "    output.write(record[1:])\n"
+            "pending.replace(marker)\n"
             "time.sleep(60)\n")
         driver = directory / "driver.py"
         driver.write_text("import pathlib, sys\nfrom cpp_contracts.verification.check import invoke\n"
@@ -238,16 +245,25 @@ class VerificationTests(unittest.TestCase):
                 time.sleep(0.01)
             self.assertFalse(any(running(pid) for pid in processes), processes)
         finally:
-            if process.poll() is None:
-                os.killpg(process.pid, signal.SIGKILL)
-                process.wait(timeout=5)
-            if not processes and marker.exists():
-                processes = json.loads(marker.read_text())
-            if processes:
-                try:
-                    os.killpg(processes[0], signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+            try:
+                if process.poll() is None:
+                    process.send_signal(signal.SIGINT)
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait(timeout=5)
+            finally:
+                if not processes and marker.exists():
+                    try:
+                        processes = json.loads(marker.read_text())
+                    except (OSError, ValueError):
+                        pass
+                if processes:
+                    try:
+                        os.killpg(processes[0], signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
 
     @unittest.skipUnless(RATTLE.is_dir(), "requires pinned proof repository identity")
     def test_actual_declaration_groups_are_unsupported_at_top_and_nested_scopes(self):
