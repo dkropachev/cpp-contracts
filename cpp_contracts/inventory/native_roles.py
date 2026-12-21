@@ -356,6 +356,10 @@ class _QuerySession:
             self.availability = dict(availability)
             root, overlay, mappings = self.overlay_state
             self.owned = {path.name: path.read_bytes() for path in root.iterdir()}
+            # Lexical VFS aliases derived from observed GCC /lib/.. spellings
+            # need not be ambient physical aliases. Preserve their proven
+            # mapping and independently require unchanged actual resolution.
+            self.aliases = {virtual: str(self.source.absolute(virtual)) for virtual in mappings}
         elif self.availability != availability:
             raise NativeRoleError("native query session availability differs from the original role context")
         self.check_overlay()
@@ -366,11 +370,18 @@ class _QuerySession:
         if self.overlay_state is None:
             return
         root, overlay, mappings = self.overlay_state
-        if (set(path.name for path in root.iterdir()) - {"dependencies.d"} != set(self.owned)
-                or any(not (root / name).is_file() or (root / name).is_symlink()
-                       or (root / name).read_bytes() != data for name, data in self.owned.items())
-                or any(str(self.source.absolute(virtual)) != physical for virtual, physical in mappings.items())):
+        try:
+            changed = (not root.is_dir() or root.is_symlink()
+                       or set(path.name for path in root.iterdir()) - {"dependencies.d"} != set(self.owned)
+                       or (root / "dependencies.d").is_symlink()
+                       or any(not (root / name).is_file() or (root / name).is_symlink()
+                              or (root / name).read_bytes() != data for name, data in self.owned.items())
+                       or {virtual: str(self.source.absolute(virtual)) for virtual in mappings} != self.aliases)
+        except (OSError, ValueError) as error:
+            raise NativeRoleError("native query session owned overlay/aliases changed") from error
+        if changed:
             raise NativeRoleError("native query session owned overlay/aliases changed")
+
 
 
 def _query_caller():

@@ -148,14 +148,17 @@ class NativeQuerySessionTests(unittest.TestCase):
                         self.query(replacement, session)
 
     def test_owned_overlay_bytes_and_configuration_tampering_refuse(self):
-        for name in ("backing", "overlay"):
+        for name in ("backing", "overlay", "missing-backing", "missing-overlay"):
             with self.subTest(name=name), self.clang.parse(self.path, ["-std=c++23"]) as tu:
                 with native_roles._QuerySession(self.clang, tu, self.source) as session:
                     self.query(tu, session)
                     root, overlay, _ = session.overlay_state
-                    target = overlay if name == "overlay" else next(root.glob("buffer-*"))
-                    target.chmod(0o600)
-                    target.write_bytes(target.read_bytes() + b" \n")
+                    target = overlay if "overlay" in name else next(root.glob("buffer-*"))
+                    if name.startswith("missing-"):
+                        target.unlink()
+                    else:
+                        target.chmod(0o600)
+                        target.write_bytes(target.read_bytes() + b" \n")
                     with self.assertRaisesRegex(native_roles.NativeRoleError, "owned overlay/aliases changed"):
                         self.query(tu, session)
 
