@@ -445,3 +445,32 @@ schema 2 descriptors retain source, body, fields, callees, context, tools and
 producer binding; raw capture receipts stay outside semantic IR. Fresh semantic
 reports compare in full without filtering volatile fields. Validate each sidecar
 with the shared `validate_lifecycle_capture_receipt` helper and its descriptor.
+
+Pinned compiler reference primitive
+-----------------------------------
+
+`extract_lifetime(..., builtin_targets=(canonical_id,), builtin_receipts=[])`
+opts into the shared compiler-facts producer for an explicitly selected builtin.
+`LifetimeStrategy` accepts the same two keywords and adds the explicit
+`clang-ca7933-builtin-move-998-v1` frontend assumption. A successful full check
+using this strategy is conditional on that assumption. The default configuration
+rejects the extra operation.
+
+The initial rule admits only the pinned compiler's numeric `BImove` identifier
+998 with an exact free-function reference signature, canonical record USR,
+original call/argument extents, selected declaration, enclosing function and
+observing context. It consumes the public producer's typed descriptor and full
+capture validator. A spelling or function name never grants semantics. The
+`builtin-record-alias` node evaluates its original argument, including ordinary
+callee effects and exceptions, then preserves that object's address and xvalue
+category. It creates no object, cleanup obligation or callable definition.
+Reify and the independent imperative emitter implement this argument traversal
+separately using the existing lifetime algebra and store rules.
+
+The caller must retain the full separate builtin JSON/query capture receipts
+for both initial and final observations. Stable descriptors enter the complete
+semantic IR; raw receipts do not. Both observations must validate and complete
+IR equality stays strict. This transport is separate from native lifecycle
+receipts; neither kind may be replaced by an input hash alone. This frontend
+boundary does not resolve the documented native return-unwind discrepancy or
+establish a source-preservation or MIR theorem by itself.

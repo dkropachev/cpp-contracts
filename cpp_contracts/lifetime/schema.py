@@ -429,6 +429,15 @@ def validate(report, *, semantics=SEMANTICS, schema_version=SCHEMA_VERSION, node
         {'body':'statement'},frozenset({'statement'}),validate_native_body)
     if native_rule.operation in rules:raise IRError('native lifecycle rule cannot be overridden')
     rules={**rules,native_rule.operation:native_rule}
+    from .builtin import report_targets, validate_alias, OPERATION
+    builtin_targets=report_targets(report)
+    if OPERATION in rules:raise IRError('builtin alias rule cannot be overridden')
+    if builtin_targets:
+        def check_alias(value, **options):
+            _source(value['argument_source'])
+            validate_alias(value,selected_targets=builtin_targets,**options)
+        rules[OPERATION]=NodeRule(OPERATION,frozenset({'argument','argument_source','descriptor'}),
+            {'argument':'expression'},frozenset({'expression'}),check_alias)
     fields = {**FIELDS, **{op:set(rule.fields) for op,rule in rules.items()}}
     core_validate(report, semantics=semantics, schema_version=schema_version, node_fields=fields, type_validator=validate_type, node_descriptor_validator=validate_node_descriptors)
     for profile in report["profiles"]:
@@ -456,6 +465,15 @@ def validate(report, *, semantics=SEMANTICS, schema_version=SCHEMA_VERSION, node
                 _roles(function["body"], set(), function=function, node_rules=rules)
                 from cpp_contracts.ir.schema import walk_nodes
                 for node in walk_nodes(function['body']):
+                    if node['op']==OPERATION:
+                        context=node['descriptor']['source_context']
+                        if (context['profile_id']!=profile['id']
+                                or context['profile_input_fingerprint']!=profile['input_fingerprint']
+                                or context['source_revision']!=report['source_revision']
+                                or context['source_dirty']!=report['source_dirty']
+                                or tuple(context.get('selected_definitions',[]))!=tuple(report.get('selected_definitions',[]))
+                                or tuple(context.get('native_lifecycle_owners',[]))!=tuple(report.get('native_lifecycle_owners',[]))):
+                            raise IRError('builtin observation differs from the exact source/profile/selection inputs')
                     if node['op']=='record-alias-call':
                         invocation=node['invocation'];callee=functions.get(invocation['target'])
                         if callee and callee['extraction_status']=='extracted':
