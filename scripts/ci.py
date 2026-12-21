@@ -18,7 +18,11 @@ from cpp_contracts.runs import Run
 from proof_resources import inspect_resources
 
 
-SOURCE_FILES = ("test_inventory.py", "test_contracts.py", "test_coverage.py", "test_ir.py", "test_cli.py", "test_cli_options.py", "test_cli_suites.py", "test_cli_durable.py", "test_suites.py", "test_reports.py", "test_proof_resources.py", "test_cli_process.py", "test_ci_runner.py", "test_cli_proof_auxiliary.py")
+SOURCE_FILES = ("test_inventory.py", "test_contracts.py", "test_coverage.py", "test_ir.py",
+    "test_durable_inventory.py", "test_native_macro_owners.py", "test_native_query_session.py",
+    "test_annotation_session.py", "test_annotation_session_safety.py",
+    "test_cli.py", "test_cli_options.py", "test_cli_suites.py", "test_cli_durable.py", "test_suites.py",
+    "test_reports.py", "test_proof_resources.py", "test_cli_process.py", "test_ci_runner.py", "test_cli_proof_auxiliary.py")
 FULL_PROOF_FILES = ("test_verification.py", "test_verification_resources.py", "test_verification_selection.py",
     "test_verification_evidence.py", "test_cli_proof.py", "test_native_capture.py", "test_native_query.py",
     "test_native_roles.py", "test_selected_definitions.py", "test_lifetime.py", "test_lifetime_adapters.py",
@@ -37,8 +41,21 @@ BOUNDED_PROOF_TESTS = ("test_cli_proof.CliProofTests.test_real_cli_positive_chec
     "test_verification.VerificationTests.test_actual_during_bazel_build_source_change_invalidates_fresh_report",
     "test_verification.VerificationTests.test_missing_checker_reports_tool_error_without_proof")
 SUITES = {"source": SOURCE_FILES, "proof": ("test_cli_proof.py", "test_verification.py"), "full": FULL_PROOF_FILES}
-SUPPORT = {"source": ("contract_fixture.py", "cli_process.py", "test_cli_proof.py", "fixtures/reports/lifetime-v4.json.gz"),
+SUPPORT = {"source": ("contract_fixture.py", "cli_process.py", "isolated_case.py", "test_cli_proof.py",
+               "fixtures/coverage/api.cc", "fixtures/coverage/api.hh", "fixtures/contracts/api.cc", "fixtures/contracts/api.hh",
+               "fixtures/reports/lifetime-v4.json.gz"),
            "proof": ("cli_process.py",), "full": ("cli_process.py",)}
+
+
+def registered_inputs(suite):
+    """Fail before test dispatch if any required feature/helper input is absent."""
+    files = {}
+    for name in (*SUITES[suite], *SUPPORT[suite]):
+        path = ROOT / "tests" / name
+        if not path.is_file() or path.is_symlink():
+            raise ValueError("required regression input is absent or not a regular file: " + name)
+        files[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    return files
 
 
 def test_cases(suite):
@@ -103,6 +120,7 @@ def main():
     run = None
     try:
         run = Run(options.output_directory, ROOT, options.suite + "-regressions")
+        files = registered_inputs(options.suite)
         if options.suite in {"proof", "full"}:
             from cpp_contracts.verification import BuildResources
             build_resources = BuildResources(jobs=int(os.environ.get("CPP_CONTRACTS_TEST_BUILD_JOBS", "2")),
@@ -124,15 +142,19 @@ def main():
             suite.addTests(loader.loadTestsFromNames(BOUNDED_PROOF_TESTS))
         else:
             for pattern in SUITES[options.suite]:
-                suite.addTests(loader.discover(str(ROOT / "tests"), pattern=pattern))
+                discovered = loader.discover(str(ROOT / "tests"), pattern=pattern)
+                if discovered.countTestCases() == 0:
+                    raise ValueError("required regression module contains no tests: " + pattern)
+                suite.addTests(discovered)
+        selected_ids = [test.id() for test in test_cases(suite)]
         count = suite.countTestCases()
         if count == 0:
             raise ValueError("required regression suite contains no tests")
         if options.suite in {"proof", "full"}:
             suite = RetainedTestSuite(suite, run.directory / "proof-evidence")
         result = unittest.TextTestRunner(verbosity=2).run(suite)
-        files = {name: hashlib.sha256((ROOT / "tests" / name).read_bytes()).hexdigest()
-                 for name in (*SUITES[options.suite], *SUPPORT[options.suite])}
+        if registered_inputs(options.suite) != files:
+            raise ValueError("required regression inputs changed during execution")
         proof_evidence = retained_proof_evidence(run) if options.suite != "source" else {}
         git = ["git", "--no-optional-locks", "-c", "safe.directory=" + str(ROOT), "-C", str(ROOT)]
         revision = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True, timeout=30).stdout.strip()
@@ -145,7 +167,7 @@ def main():
                     "test_build_resources": {"jobs": os.environ.get("CPP_CONTRACTS_TEST_BUILD_JOBS", "2"),
                                              "memory_mb": os.environ.get("CPP_CONTRACTS_TEST_BUILD_MEMORY_MB", "12000")},
                     "tests_selected": count, "tests_run": result.testsRun, "test_files": files,
-                    "selected_test_ids": list(BOUNDED_PROOF_TESTS) if options.suite == "proof" else None,
+                    "selected_test_ids": selected_ids,
                     "deferred_full_test_files": list(FULL_PROOF_FILES) if options.suite == "proof" else [],
                     "proof_evidence": proof_evidence,
                     "class_artifact_directories": {
