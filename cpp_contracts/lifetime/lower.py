@@ -335,13 +335,27 @@ class LifetimeLowerer(Lowerer):
 
     def discarded(self, cursor):
         c = self.clang
+        kind = c.kind(cursor)
+        if kind in {'DeclRefExpr', 'UnexposedExpr'} and c.getCanonicalType(c.getCursorType(cursor)).kind in {103, 104, 105}:
+            if kind == 'UnexposedExpr':
+                children = [child for child in c.children(cursor)
+                            if c.kind(child) not in {'TypeRef', 'TemplateRef', 'NamespaceRef'}]
+                if len(children) != 1:
+                    self.fail(cursor, 'discarded record wrapper needs one actual operand')
+                return self.discarded(children[0])
+            # Naming discarded record storage neither reads the object nor
+            # performs a reference's lvalue-to-rvalue conversion.
+            self.record_value(cursor)
+            variable = self.variable(c.getCursorReferenced(cursor))
+            return self.node(cursor, 'discard', place=self.node(cursor, 'variable',
+                type_=variable['type'], variable=variable['id']), expression=None)
         if (c.kind(cursor) == 'MemberRefExpr'
                 and c.kind(c.getCursorReferenced(cursor)) == 'FieldDecl'):
             # Type admission still rejects volatile fields. Evaluate the
             # receiver and field place, without reading the discarded value.
             type_ = self.type(c.getCursorType(cursor), cursor)
-            if type_['kind'] in {'integer', 'bool', 'pointer'}:
-                return self.node(cursor, 'discard', place=self.expression(cursor, True), expression=None)
+            if type_['kind'] in {'integer', 'bool', 'pointer', 'record'}:
+                return self.node(cursor, 'discard', place=self.field(cursor), expression=None)
         return super().discarded(cursor)
 
     def expression(self, cursor, place=False):
@@ -380,9 +394,29 @@ class LifetimeLowerer(Lowerer):
                 arguments = self.call_arguments(cursor,target)
                 if len(arguments)>1 and any(self.effectful(arg) for arg in arguments):
                     self.fail(cursor, 'multiple effectful static-call arguments need sequencing alternatives')
-                return self.node(cursor,'call',type_=self.type(c.getCursorResultType(target),cursor),
+                call = self.node(cursor,'call',type_=self.type(c.getCursorResultType(target),cursor),
                     target=canonical_identity(c,target,self.source)[0],arguments=arguments,
                     outcomes=['normal','exception','terminate','undefined','incomplete'],evaluation='pure-arguments')
+                children = c.children(cursor)
+                member = children[0] if children else None
+                while member is not None and c.kind(member) in {'UnexposedExpr', 'ParenExpr'}:
+                    wrapped = c.children(member)
+                    if len(wrapped) != 1:
+                        self.fail(cursor, 'static callee wrapper needs one actual operand')
+                    member = wrapped[0]
+                if member is None or c.kind(member) not in {'MemberRefExpr', 'DeclRefExpr'}:
+                    self.fail(cursor, 'static call has no unique member or qualified declaration')
+                bases = ([child for child in c.children(member)
+                          if c.kind(child) not in {'TypeRef', 'TemplateRef', 'NamespaceRef'}]
+                         if member is not None and c.kind(member) == 'MemberRefExpr' else [])
+                if not bases:
+                    return call
+                if len(bases) != 1:
+                    self.fail(cursor, 'static member access needs one actual object expression')
+                receiver = self.discarded(bases[0])
+                return self.node(cursor, 'binary', type_=call['type'], operator=',',
+                    left=receiver, right=call, domain=self.domain(receiver['type']),
+                    requires=[], evaluation='left-before-right')
             if target_kind in {"CXXMethod", "CXXDestructor", "CXXConversion"}:
                 children = c.children(cursor)
                 member = children[0] if children else None
