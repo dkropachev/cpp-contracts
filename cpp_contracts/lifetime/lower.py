@@ -267,6 +267,11 @@ class LifetimeLowerer(Lowerer):
         c = self.clang
         children = [child for child in c.children(cursor) if c.kind(child) not in {"TypeRef", "NamespaceRef"}]
         kind = c.kind(cursor)
+        if kind == 'UnaryOperator' and c.operator(cursor, 'Unary') == '*' and len(children) == 1 and c.kind(children[0]) == 'CXXThisExpr':
+            result = self.record_value(children[0])
+            if self.type(c.getCursorType(cursor), cursor) != result['type']:
+                self.fail(cursor, 'this dereference differs from its exact receiver record')
+            return self.node(cursor, 'record-reference', type_=result['type'], variable=result['variable'])
         if kind=='CXXStaticCastExpr' and len(children)!=1:
             from .results import record_cast_operand
             children=[record_cast_operand(self,cursor,children)]
@@ -284,9 +289,17 @@ class LifetimeLowerer(Lowerer):
             type_ = variable["type"].get("referent", variable["type"])
             return self.node(cursor, "record-reference", type_=type_, variable=variable["id"])
         if kind == "CXXThisExpr":
-            if not hasattr(self, "self_variable"):
+            receiver = getattr(self, 'self_variable', None)
+            if receiver is None:
                 self.fail(cursor, "this without a represented receiver")
-            return self.node(cursor, "record-reference", type_=self.self_variable["type"]["referent"], variable=self.self_variable["id"])
+            pointer = c.getCanonicalType(c.getCursorType(cursor))
+            if pointer.kind != 101 or c.getCanonicalType(c.getPointeeType(pointer)).kind != 105:
+                self.fail(cursor, 'this requires its actual record pointer type')
+            identity = canonical_record_identity(c, c.getPointeeType(pointer), self.source)
+            record = receiver['type']['referent']
+            if identity['id'] != record['id'] or identity['usr'] != record['usr']:
+                self.fail(cursor, 'this pointer differs from its exact receiver record')
+            return self.node(cursor, "record-reference", type_=record, variable=receiver["id"])
         if kind == "MemberRefExpr":
             field = self.field(cursor)
             if field['type']['kind'] != 'record':
@@ -544,6 +557,27 @@ class LifetimeLowerer(Lowerer):
                                  "transition": "invoke-destructor-then-end-lifetime", "partial": "completed-records-only"}
         return result
 
+    def member_formals(self, cursor, children):
+        """Read genuine CAPI formals, including implicit ones omitted by visitChildren."""
+        c = self.clang
+
+        def key(value):
+            canonical = c.getCanonicalCursor(value)
+            return (canonical.kind, canonical.xdata, *canonical.data)
+
+        count = c.Cursor_getNumArguments(cursor)
+        if count < 0:
+            self.fail(cursor, 'member parameter declarations are unavailable')
+        parameters = [c.Cursor_getArgument(cursor, index) for index in range(count)]
+        owner = key(cursor)
+        if (any(c.kind(parameter) != 'ParmDecl' or key(c.getCursorSemanticParent(parameter)) != owner
+                for parameter in parameters) or len({key(parameter) for parameter in parameters}) != count):
+            self.fail(cursor, 'member parameters need distinct actual owned declarations')
+        actual = {key(parameter) for parameter in parameters}
+        if any(key(child) not in actual for child in children if c.kind(child) == 'ParmDecl'):
+            self.fail(cursor, 'member child and argument parameter declarations differ')
+        return parameters
+
     def lower(self, cursor):
         c = self.clang
         kind = c.kind(cursor)
@@ -601,10 +635,10 @@ class LifetimeLowerer(Lowerer):
         for child in children:
             if c.kind(child).endswith("Attr"):
                 self.fail(child, "member attribute requires an explicit rule")
-            if c.kind(child) == "ParmDecl":
-                variable = self.variable(child)
-                self.local_ids.add(variable["id"])
-                parameters.append(variable)
+        for formal in self.member_formals(cursor, children):
+            variable = self.variable(formal)
+            self.local_ids.add(variable["id"])
+            parameters.append(variable)
         bodies = [child for child in children if c.kind(child) == "CompoundStmt"]
         defaulted = bool(c.CXXMethod_isDefaulted(cursor))
         special_rule = None
