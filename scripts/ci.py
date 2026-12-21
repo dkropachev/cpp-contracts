@@ -2,7 +2,10 @@
 """Run bounded regression suites; skipped required tests make the run fail."""
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor, as_completed
 import hashlib
+import io
+import multiprocessing
 import os
 from pathlib import Path
 import shutil
@@ -18,7 +21,7 @@ from cpp_contracts.runs import Run
 from proof_resources import inspect_resources
 
 
-SOURCE_FILES = ("test_inventory.py", "test_contracts.py", "test_coverage.py", "test_ir.py",
+SOURCE_FILES = ("test_inventory_instantiated.py", "test_inventory.py", "test_contracts.py", "test_coverage.py", "test_ir.py",
     "test_durable_inventory.py", "test_native_macro_owners.py", "test_native_query_session.py",
     "test_annotation_session.py", "test_annotation_session_safety.py",
     "test_cli.py", "test_cli_options.py", "test_cli_suites.py", "test_cli_durable.py", "test_suites.py",
@@ -75,6 +78,45 @@ def test_cases(suite):
             yield from test_cases(item)
         else:
             yield item
+
+
+def test_result(suite, stream=None):
+    count = suite.countTestCases()
+    result = unittest.TextTestRunner(stream=stream, verbosity=2).run(suite)
+    passed = result.wasSuccessful() and result.testsRun == count and not result.skipped and not result.expectedFailures
+    return {
+        "status": "passed" if passed else "failed",
+        "tests_run": result.testsRun,
+        "skipped": [{"test": str(test), "reason": reason} for test, reason in result.skipped],
+        "expected_failures": [{"test": str(test), "traceback": trace} for test, trace in result.expectedFailures],
+        "failures": [{"test": str(test), "traceback": trace} for test, trace in result.failures],
+        "errors": [{"test": str(test), "traceback": trace} for test, trace in result.errors],
+        "unexpected_successes": [str(test) for test in result.unexpectedSuccesses],
+    }
+
+
+def source_module_result(suite):
+    log = io.StringIO()
+    result = test_result(suite, log)
+    return result, log.getvalue()
+
+
+def parallel_source_result(suite, workers):
+    # Dispatch whole modules to preserve unittest's module and class fixtures.
+    # Spawn a clean interpreter so workers don't inherit loaded native state.
+    completed = {}
+    with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn")) as pool:
+        modules = [pool.submit(source_module_result, module) for module in suite]
+        for module in as_completed(modules):
+            completed[module], log = module.result()
+            sys.stderr.write(log)
+    results = [completed[module] for module in modules]
+    return {
+        "status": "passed" if all(result["status"] == "passed" for result in results) else "failed",
+        "tests_run": sum(result["tests_run"] for result in results),
+        **{field: [entry for result in results for entry in result[field]]
+           for field in ("skipped", "expected_failures", "failures", "errors", "unexpected_successes")},
+    }
 
 
 class RetainedTestSuite(unittest.TestSuite):
@@ -175,9 +217,12 @@ def main():
     parser.add_argument("--output-directory", required=True, type=Path)
     parser.add_argument("--proof-selection", choices=tuple(PROOF_SELECTIONS), default="bounded",
                         help="named required proof methods; nondefault selection requires suite proof")
+    parser.add_argument("--source-workers", type=int, default=1, help="processes for independent source test modules")
     options = parser.parse_args()
     if options.suite != "proof" and options.proof_selection != "bounded":
         parser.error("--proof-selection requires suite proof")
+    if options.source_workers < 1 or (options.suite != "source" and options.source_workers != 1):
+        parser.error("parallel source workers require a positive count and suite source")
     run = None
     try:
         run = Run(options.output_directory, ROOT, options.suite + "-regressions")
@@ -206,7 +251,7 @@ def main():
                 discovered = loader.discover(str(ROOT / "tests"), pattern=pattern)
                 if discovered.countTestCases() == 0:
                     raise ValueError("required regression module contains no tests: " + pattern)
-                suite.addTests(discovered)
+                suite.addTest(discovered)
         selected_ids = [test.id() for test in test_cases(suite)]
         if options.suite == "proof" and (loader.errors or selected_ids != list(PROOF_SELECTIONS[options.proof_selection])):
             raise ValueError("required exact proof selection is missing or changed")
@@ -215,7 +260,8 @@ def main():
             raise ValueError("required regression suite contains no tests")
         if options.suite in {"proof", "full"}:
             suite = RetainedTestSuite(suite, run.directory / "proof-evidence")
-        result = unittest.TextTestRunner(verbosity=2).run(suite)
+        result = (parallel_source_result(suite, options.source_workers) if options.source_workers > 1
+                  else test_result(suite))
         if registered_inputs(options.suite, proof_selection=options.proof_selection) != files:
             raise ValueError("required regression inputs changed during execution")
         proof_evidence = retained_proof_evidence(run) if options.suite != "source" else {}
@@ -223,13 +269,13 @@ def main():
         revision = subprocess.run([*git, "rev-parse", "HEAD"], capture_output=True, text=True, check=True, timeout=30).stdout.strip()
         dirty = subprocess.run([*git, "status", "--porcelain"], capture_output=True, text=True, check=True, timeout=30).stdout.strip()
         evidence = {"schema_version": 1, "kind": "ci-test-execution", "suite": options.suite,
-                    "status": "passed" if result.wasSuccessful() and not result.skipped and not result.expectedFailures else "failed",
+                    **result,
                     "source_revision": revision, "source_dirty": bool(dirty),
                     "toolchain_lock_sha256": hashlib.sha256((ROOT / "environment/toolchain.lock.json").read_bytes()).hexdigest(),
                     "execution_image_claim": os.environ.get("CPP_CONTRACTS_EXECUTION_IMAGE"),
                     "test_build_resources": {"jobs": os.environ.get("CPP_CONTRACTS_TEST_BUILD_JOBS", "2"),
                                              "memory_mb": os.environ.get("CPP_CONTRACTS_TEST_BUILD_MEMORY_MB", "12000")},
-                    "tests_selected": count, "tests_run": result.testsRun, "test_files": files,
+                    "tests_selected": count, "test_files": files,
                     "selected_test_ids": selected_ids,
                     "proof_selection": options.proof_selection if options.suite == "proof" else None,
                     "deferred_full_test_files": list(FULL_PROOF_FILES) if options.suite == "proof" else [],
@@ -238,15 +284,12 @@ def main():
                         cls.__module__ + "." + cls.__qualname__: path.relative_to(run.directory).as_posix()
                         for cls, path in suite.class_directories.items()
                     } if isinstance(suite, RetainedTestSuite) else {},
-                    "skipped": [{"test": str(test), "reason": reason} for test, reason in result.skipped],
-                    "expected_failures": [{"test": str(test), "traceback": trace} for test, trace in result.expectedFailures],
-                    "failures": [{"test": str(test), "traceback": trace} for test, trace in result.failures],
-                    "errors": [{"test": str(test), "traceback": trace} for test, trace in result.errors],
-                    "unexpected_successes": [str(test) for test in result.unexpectedSuccesses],
                     "limits": ["test execution is not itself a source or executable correspondence theorem",
                                "proof acceptance also requires retained source-linked verification evidence",
                                "retained evidence excludes Git metadata, symlinks and private Bazel output/cache trees",
                                "bounded proof selection does not establish the complete manual suite"]}
+        if options.suite == "source":
+            evidence["source_workers"] = options.source_workers
         run.add("tests.json", evidence)
         code = 0 if evidence["status"] == "passed" else 1
         run.finish(code)

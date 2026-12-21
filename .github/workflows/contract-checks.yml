@@ -36,7 +36,7 @@ jobs:
             -e PYTHONDONTWRITEBYTECODE=1 \
             -e LIBCLANG_LIBRARY=/usr/local/lib64/libclang.so \
             -e "CPP_CONTRACTS_EXECUTION_IMAGE=$BASE_IMAGE" \
-            "$BASE_IMAGE" python3 scripts/ci.py source --output-directory build/ci/source
+            "$BASE_IMAGE" python3 scripts/ci.py source --source-workers 4 --output-directory build/ci/source
       - name: Retain source check records
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
