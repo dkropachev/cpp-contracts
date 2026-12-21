@@ -49,7 +49,7 @@ class AstClosure(AstState):
         if len(bodies) != 1 or len(parameters) != len(arguments):
             raise Unsupported("source callable attributes/default arguments/body shape need another rule")
         result_type = observation["result_type"]
-        if result_type["clang_kind"] != 2 and not unsigned(result_type):
+        if not self.callable_result(result_type):
             raise Unsupported("source callee result needs unsigned32/64 or void")
         if result_type["clang_kind"] != 2 and may_fallthrough(bodies[0]):
             raise Unsupported("non-void source function may fall through without a returned value")
@@ -84,6 +84,10 @@ class AstClosure(AstState):
     @staticmethod
     def callable_kind(kind, receiver):
         return kind == "FunctionDecl" and receiver is None
+
+    @staticmethod
+    def callable_result(result_type):
+        return result_type["clang_kind"] == 2 or unsigned(result_type)
 
     @staticmethod
     def callable_prefix(observation, extras, receiver):

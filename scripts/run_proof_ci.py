@@ -19,7 +19,7 @@ from proof_resources import cgroup_snapshot, inspect_resources, save
 IMAGE_ID = "sha256:7702c5d1fda92a5c02e6f19d70c5f1f631a4b0a5e52f6f3b3fbdd5c6d4d0b04d"
 LABEL = "io.cpp-contracts.issue13"
 TIMEOUT = 5400
-PROOF_SELECTIONS = ("bounded", "tool-freshness")
+PROOF_SELECTIONS = ("bounded", "tool-freshness", "preservation-exceptional")
 
 
 def command(arguments, timeout=60):
