@@ -163,13 +163,15 @@ class DevelopmentFactory:
             continuation.region(n['body'],fallthrough=n['fallthrough'])
             if continuation.next_pc!=self.slots.final_pc:
                 raise Unsupported('source continuation event census differs from actual PC table')
+            def completed_object_cleanup():
+                return code('cleanup',continuation.destruction(),SourceContinuation.cleanup(self.prefix_objects))
             final_code=self.final_await(n['final'],continuation,
                 lambda:seq(write(lifecycle,lit(5)),code('cleanup',
-                    code('cleanup',continuation.destruction(),SourceContinuation.cleanup(self.prefix_objects)),
+                    completed_object_cleanup(),
                     seq(self.layout.release_default(),write(lifecycle,lit(6))))))
             # final_await calls auto_destroy only after all final objects have
             # joined the retained table; no callback body is a placeholder.
-            object_cleanup=code('cleanup',continuation.destruction(),SourceContinuation.cleanup(self.prefix_objects))
+            object_cleanup=completed_object_cleanup()
             ended=seq(write(lifecycle,lit(4)),write(pc,lit(self.slots.final_pc)),
                       code('finish',2,cell(1),cell(3)))
             if m.handled_exception is None:

@@ -109,7 +109,8 @@ class RetainedExpressionProbe(FrameReify):
         finally:self.temporary_active=previous
 
 
-@unittest.skipUnless(os.environ.get('LIBCLANG_LIBRARY')and Path('/usr/local/bin/antt').is_file(),
+@unittest.skipUnless(os.environ.get('LIBCLANG_LIBRARY')and Path('/usr/local/bin/antt').is_file()
+                     and Path('/usr/local/bin/antt-core').is_file(),
                      'accepted Clang and actual proof kernels required')
 class NestedMaterializationSourceTests(unittest.TestCase):
     def test_actual_nested_materialization_releases_each_correct_object_and_refuses_old_mapping(self):

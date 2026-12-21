@@ -35,7 +35,7 @@ class FactoryControlTests(unittest.TestCase):
         guard.start()
         self.addCleanup(guard.stop)
 
-    def compile_cleanup_callbacks(self):
+    def compile_cleanup_callbacks(self, *, late_object=False):
         # Real factory/continuation/runtime builders join these lowered groups.
         # The local destructor is allowed to throw; promise/copy cleanups do not.
         def destructor(address, throwing=False):
@@ -86,7 +86,11 @@ class FactoryControlTests(unittest.TestCase):
             continuation.objects.append(RetainedObject("local", 28, True,
                 destructions["local"], {}, "local/construct", "local/destroy"))
 
-        def final(_factory, _source, _continuation, auto_destroy):
+        def final(_factory, _source, continuation, auto_destroy):
+            if late_object:
+                bindings['final-awaiter'] = Binding(32, RECORD)
+                continuation.objects.append(RetainedObject('final-awaiter', 32, True,
+                    destructor(32), {}, 'final-awaiter/construct', 'final-awaiter/destroy'))
             automatic.append(auto_destroy())
             return SKIP
 
@@ -111,6 +115,16 @@ class FactoryControlTests(unittest.TestCase):
                 if name == "automatic destroy":
                     self.assertEqual(state.get(16), 6)
                     self.assertEqual(state.get(11, 0), 0)
+
+    def test_both_cleanup_paths_include_objects_registered_during_final_await(self):
+        explicit, automatic = self.compile_cleanup_callbacks(late_object=True)
+        for program in (explicit, automatic):
+            state = candidate_state(program, {9: 1, 11: 1, 16: 2,
+                20: 2, 23: 1, 24: 2, 27: 1, 28: 2, 31: 1, 32: 2, 35: 1})
+            self.assertEqual((state.get(0), state.get(1), state.get(3)), (2, 55, 7))
+            for address in (20, 24, 28, 32):
+                self.assertEqual(state.get(address), 4)
+                self.assertEqual(state.get(address + 3, 0), 0)
 
     def final_program(self, *, ready, suspended, kind):
         slots = FrameSlots("clang:factory", "clang:factory/frame", 11, 16, 17, 3)
