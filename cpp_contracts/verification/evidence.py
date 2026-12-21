@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import hashlib
 import inspect
 import json
+import marshal
 from pathlib import Path
 import re
 import traceback
@@ -49,12 +50,21 @@ def evidence_identity(collector, extension):
     if extension_identity.get("evidence") != identity:
         raise EvidenceError("extension identity must bind its source evidence configuration")
     sources = {}
-    for name, value in (("class", type(collector)), *((name, getattr(collector, name))
-                        for name in ("identity", "begin_stage", "snapshot", "validate"))):
+    implementations = [("class", type(collector)), *((name, getattr(collector, name))
+                        for name in ("identity", "begin_stage", "snapshot", "validate"))]
+    callback = getattr(collector, 'ingest_extractor_evidence', None)
+    if callback is not None:
+        if not callable(callback) or not hasattr(callback, '__code__'):
+            raise EvidenceError('extractor evidence ingestion needs an installed Python implementation')
+        implementations.append(('ingest_extractor_evidence', callback))
+    for name, value in implementations:
         source = inspect.getsourcefile(value)
         if not source or not Path(source).is_file():
             raise EvidenceError("source evidence requires inspectable installed implementations")
         sources[name] = {"sha256": _hash(Path(source))}
+        if name == 'ingest_extractor_evidence':
+            sources[name].update(module=value.__module__, name=value.__qualname__,
+                                 code_sha256=hashlib.sha256(marshal.dumps(value.__code__)).hexdigest())
     value = {"protocol_version": 1, "module": type(collector).__module__,
              "class": type(collector).__qualname__, "implementation": identity, "sources": sources}
     return {**value, "fingerprint": digest(value)}
@@ -81,6 +91,41 @@ class EvidenceStage:
         self.receipt["identity"] = self.identity
         self.collector.begin_stage(self.name)
 
+    def retain_extractor_evidence(self, kind, observations):
+        """Retain genuine extractor output before any installed callback sees it."""
+        if kind != 'native-lifecycle':
+            raise EvidenceError('unknown extractor evidence transport')
+        value = _copy(observations)
+        path = self.directory / 'extractor-native-lifecycle.json'
+        with path.open('x') as stream:
+            json.dump(value, stream, indent=2, allow_nan=False)
+            stream.write('\n')
+        reference = {'file': path.name, 'sha256': _retained_hash(path)}
+        self.receipt.setdefault('extractor_evidence', {})[kind] = reference
+        return value
+
+    def ingest_extractor_evidence(self, kind, observations):
+        value = self.retain_extractor_evidence(kind, observations)
+        callback = getattr(self.collector, 'ingest_extractor_evidence', None)
+        if not callable(callback):
+            raise EvidenceError('selected collector lacks extractor evidence ingestion')
+        if self.ir is None or evidence_identity(self.collector, self.extension) != self.identity:
+            raise EvidenceError('extractor evidence requires unchanged implementation and actual IR')
+        before, raw_before = digest(self.ir), digest(value)
+        if callback(kind, value) is not None:
+            raise EvidenceError('extractor evidence ingestion must return None, never a verdict')
+        if digest(self.ir) != before or digest(value) != raw_before:
+            raise EvidenceError('extractor evidence ingestion modified its input or IR')
+        if evidence_identity(self.collector, self.extension) != self.identity:
+            raise EvidenceError('extractor evidence callback or configuration changed')
+        self.check_extractor_evidence()
+
+    def check_extractor_evidence(self):
+        for kind, reference in self.receipt.get('extractor_evidence', {}).items():
+            if (kind != 'native-lifecycle' or reference['file'] != 'extractor-native-lifecycle.json'
+                    or _retained_hash(self.directory / reference['file']) != reference['sha256']):
+                raise EvidenceError('retained extractor evidence changed')
+
     def finish(self, original=None):
         """Write raw data before validation, retaining both primary and secondary errors."""
         if original is not None:
@@ -102,6 +147,7 @@ class EvidenceStage:
                 raise EvidenceError("source evidence validator modified its input")
             if evidence_identity(self.collector, self.extension) != self.identity:
                 raise EvidenceError("source evidence implementation changed during validation")
+            self.check_extractor_evidence()
             self.receipt["ir_fingerprint"] = before
             self.receipt["status"] = "validated" if original is None else "source-error"
         except BaseException as error:
@@ -151,10 +197,17 @@ def stage_reference(directory):
     if (receipt["status"] != "validated" or raw is None or raw.get("file") != "snapshot.json"
             or _retained_hash(directory / raw["file"]) != raw["sha256"]):
         raise EvidenceError("source evidence stage is missing, failed or changed")
+    extractor = {}
+    for kind, reference in receipt.get('extractor_evidence', {}).items():
+        if (kind != 'native-lifecycle' or reference.get('file') != 'extractor-native-lifecycle.json'
+                or _retained_hash(directory / reference['file']) != reference['sha256']):
+            raise EvidenceError('retained extractor evidence changed')
+        extractor[kind] = {'file': str(directory / reference['file']), 'sha256': reference['sha256']}
     return {"stage": receipt["stage"], "identity": receipt["identity"],
             "ir_fingerprint": receipt["ir_fingerprint"],
             "receipt": {"file": str(directory / "receipt.json"), "sha256": receipt_hash},
-            "snapshot": {"file": str(directory / raw["file"]), "sha256": raw["sha256"]}}
+            "snapshot": {"file": str(directory / raw["file"]), "sha256": raw["sha256"]},
+            **({'extractor_evidence': extractor} if extractor else {})}
 
 
 def validate_history(initial, final):
@@ -163,6 +216,9 @@ def validate_history(initial, final):
         for name in ("receipt", "snapshot"):
             if _retained_hash(Path(reference[name]["file"])) != reference[name]["sha256"]:
                 raise EvidenceError("retained source evidence changed during checking")
+        for item in reference.get('extractor_evidence', {}).values():
+            if _retained_hash(Path(item['file'])) != item['sha256']:
+                raise EvidenceError('retained extractor evidence changed during checking')
     if initial["identity"] != final["identity"]:
         raise EvidenceError("source evidence identity changed between stages")
     before = json.loads(Path(initial["snapshot"]["file"]).read_text())
