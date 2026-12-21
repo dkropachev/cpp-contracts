@@ -38,6 +38,29 @@ class ProviderTests(unittest.TestCase):
                 row["statement"] = row["statement"].replace(before, after)
                 p._selected(changed)
 
+    def test_helper_requires_arithmetic_and_the_extended_definition_list(self):
+        name, statement = p._statement("arithmetic")
+        term = {"name": name, "statement": statement, "axioms": []}
+
+        def select(row):
+            return p._selected({"terms": [row]}, ("arithmetic",))
+
+        self.assertEqual(select(term), {"arithmetic": term})
+        for before, after in [
+            ("Arithmetic.selected", "Leaf.selected"),
+            ("HelperPlan.function_id", "LeafPlan.function_id"),
+            ("helper_needs", "direct_needs"),
+            ("AllObjects.definitions", "MainProvider.definitions"),
+            ("choices.tables.needs", "alternative.tables.needs"),
+            ("program.functions", "other.functions"),
+        ]:
+            with self.subTest(before=before), self.assertRaises(CompositionError):
+                select(dict(term, statement=statement.replace(before, after)))
+        with self.assertRaises(CompositionError):
+            select(dict(term, axioms=["assumed_helper"]))
+        with self.assertRaises(CompositionError):
+            select(self.terms[0])
+
     def test_dependency_mentions_do_not_count_as_a_selected_census(self):
         names = [t["name"] for t in self.terms]
         command = p._PREFIX + [w for n in names for w in ("--show", n)] + ["cache"]

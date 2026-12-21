@@ -26,3 +26,17 @@ reviewed_sha256=pin)` with the same independent review record. A current
 report still has outcome `unproved`. The concrete Program and Choices
 application, arithmetic provider, source preservation, linking, loading and
 runtime obligations require separate evidence. No executable is certified.
+
+## Additional arithmetic object
+
+Use `assess_helper` and `revalidate_helper` with the separately reviewed
+helper plan digest. This capture has 85 exports in a closure of 23,218 files
+across 62 input directories. Its selected statement requires the original
+arithmetic function and the helper's table request. The conclusion refers
+to the extended definition list. The three original object files are
+unchanged. Extending their providers to this list requires separate evidence.
+
+The helper transcript also ends with the global rejection of
+`Prim.Axiom.ac` and `Prim.Axiom.lem`. A current report preserves this failure.
+The new arithmetic object is a value in the model. There is no corresponding
+compiler output or linked successor in this capture.
