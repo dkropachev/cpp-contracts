@@ -1,9 +1,9 @@
 # Source proof suites
 
 The suite runner is development infrastructure for issue 12. No complete core
-Seastar suite is accepted. The actual Seastar integration probe has checked a
-scalar source contract with AnTT and both kernels; its MIR correspondence and
-source-linked outcome remain unproved. A scalar probe does not demonstrate gate
+Seastar suite is accepted. The actual Seastar probes have checked a scalar source contract and four original
+deferred-action caller components with AnTT and both kernels. Their MIR
+correspondence and source-linked outcomes remain unproved. A scalar probe does not demonstrate gate
 state, ownership, cleanup, cancellation, futures, coroutines or shard transfer.
 
 `cpp_contracts.suites.run_suite` invokes the shared `verification.verify` API on
@@ -51,7 +51,7 @@ internal source definitions with intrinsics. Original issue 12 still requires:
 | Semaphore accounting | Actual count, wait-list and units acquisition/release, including failure/cancellation | Template/record/container/async support pending |
 | Cancellation | Actual abort subscriptions, at-most-once callbacks and resource cleanup | Callback/container/exception/async support pending |
 | Future completion | Actual promise/future state and continuation semantics | Checked issue 11 strategy and source correspondence pending |
-| Cleanup | Actual normal and exceptional RAII cleanup and ownership transfer | Issue 10 generic store/lifetime strategy and independent emitter pending |
+| Cleanup | Actual normal and exceptional RAII cleanup and ownership transfer | Four original deferred-action source components checked; independent MIR, native boundary and wider ownership coverage remain |
 | Coroutine lifetimes | Actual expanded coroutine frames, suspension/resumption and destruction | Checked frame semantics pending; explicitly unsupported today |
 | Shard ownership | Actual transfer, delivery, cleanup and owner-shard constraints | Checked issue 11 message/scheduler semantics pending |
 
@@ -95,13 +95,43 @@ The fork's next actual component calls original
 `seastar::deferred_action<CountAction>` constructor, move, cancellation and
 destructor paths. Its four actual callers have ready callback-count statements
 for normal cleanup, cancellation, move and exceptional unwinding. Actual shared
-selection resolves three Seastar definitions with concrete native USRs and
-canonical source IDs. Template rules and authoritative automatic user-destructor
-admission remain unsupported. The native ASan/UBSan supplement observes the
-expected 1/0/1/1 counts; no source theorem or MIR check was invoked.
+selection initially resolved three Seastar definitions and stopped at template
+and automatic destructor rules. Published generic support now resolves complete
+original caller closures and their actual destructor/callback/builtin evidence.
+A fresh clean-revision run checks all 16 source-component roots, with equal
+initial/final IR and both full native receipt sets. The native ASan/UBSan
+supplement remains finite evidence; independent MIR has not been invoked.
 
 The fork's `contracts/core-suite/source-obligations.md` maps all seven required
 areas to original source bodies and their state/dependency obligations. It is
 an incomplete source plan, not an accepted suite or model-only substitute.
 Generic fixture results do not fulfill actual Seastar requirements. Full issue
 12 remains incomplete and globally unproved; review cycles remain zero.
+
+
+## Current partial source milestone and cancellation obligations
+
+The source-only cleanup milestone uses exact clean Seastar revision
+`a090d791793d673c120dcd3752747ddc59c6476d`. Four original included guard callers
+retain their original requires/ensures/throws/modifies clauses and 1/0/1/1 exact
+outcomes, including every environmental exception-storage case. An isolated
+wrong postcondition 1→2 receives actual source-theorem refusal and an independently
+checked typed model counterexample; it is not a certified source violation.
+Original full Code and input domains match the positive fixture. Both outcomes
+remain globally unproved without independent MIR, and native return-unwind
+acceptance remains false.
+
+New runtime receipts retain actual immutable 7702 created/running/terminal
+image, CID, PID and resource observations. They do not retroactively repair the
+earlier owner10 tag-only image-attestation and unknown source-Git gaps. The
+shared high-level strategy evidence integration still needs native lifecycle
+owner/receipt transport. The development component recipe cannot pass this
+runner's full-verification policy.
+
+The actual original abort_source header now has 22 pending adjacent contracts,
+with typed partial constructor fields and query purity permissions. Callback,
+intrusive list, reentrancy, self-destruction, exception, ownership and termination
+obligations remain explicit. Pending clauses and getter permissions are never
+body axioms or cancellation acceptance. All seven original issue 12 areas,
+full MIR/freshness/negative/profile/trust/backlog/progress and CLI/CI integration
+remain required. Review cycles remain zero.
