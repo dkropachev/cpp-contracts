@@ -137,18 +137,15 @@ OUTER
             self.assertEqual(profile["status"], "unsupported", profile.get("reason"))
             self.assertFalse(profile["functions"])
 
-    def test_actual_packed_discriminators_keep_overlapping_and_repeated_native_matches(self):
+    def _overlapping_native_fixture(self, command_chars):
         self.source.write_text("int overloaded(int); int overloaded(long);\nint repeated(int); int repeated(int);\n")
         broad = 'functionDecl(hasName("::overloaded")).bind("macro-owner")'
         typed = 'functionDecl(hasName("::overloaded"),hasType(asString("int (int)"))).bind("macro-owner")'
         repeated = 'functionDecl(hasName("::repeated")).bind("macro-owner")'
         missing = 'functionDecl(hasName("::absent")).bind("macro-owner")'
-        # One branch per command lets this actual native capture also test
-        # strict section-to-discriminator ownership, without changing caps up.
-        with patch.dict(native_roles.MACRO_OWNER_TRANSPORT, command_chars=130):
+        with patch.dict(native_roles.MACRO_OWNER_TRANSPORT, command_chars=command_chars):
             plan = native_roles._macro_query_plan(sorted([broad, typed, repeated, missing]))
         self.assertEqual(plan["selector_count"], 4)
-        self.assertEqual(plan["command_count"], 4)
         self.assertEqual(plan["transaction_count"], 1)
         clang, context = Clang(), SourceContext(self.root, (".",))
         with clang.parse(self.source, ["-std=c++23"]) as tu:
@@ -157,6 +154,22 @@ OUTER
         native_roles._check_query_result(result)
         labels = {item["matcher"]: item["label"] for item in plan["selectors"]}
         records = native_roles._macro_records(result["raw_output"].decode(), plan["groups"])
+        return plan, result, records, labels, (broad, typed, repeated, missing)
+
+    def test_actual_packed_discriminators_keep_overlapping_and_repeated_native_matches(self):
+        plan, result, records, labels, selectors = self._overlapping_native_fixture(65536)
+        broad, typed, repeated, missing = selectors
+        self.assertEqual(plan["command_count"], 1)
+        self.assertIn("eachOf(", plan["groups"][0]["query"])
+        self.assertEqual(len(plan["groups"][0]["labels"]), 4)
+        self.assertEqual([len(records[labels[x]]) for x in (broad, typed, repeated, missing)], [2, 1, 2, 0])
+        self.assertIn(records[labels[typed]][0], records[labels[broad]])
+        self.assertEqual(len(records[labels[repeated]]), 2)  # Never deduplicate source anchors.
+
+    def test_actual_separate_commands_reject_cross_section_discriminators(self):
+        plan, result, records, labels, selectors = self._overlapping_native_fixture(130)
+        broad, typed, repeated, missing = selectors
+        self.assertEqual(plan["command_count"], 4)
         self.assertEqual([len(records[labels[x]]) for x in (broad, typed, repeated, missing)], [2, 1, 2, 0])
         self.assertIn(records[labels[typed]][0], records[labels[broad]])
         self.assertEqual(len(records[labels[repeated]]), 2)  # Never deduplicate source anchors.
