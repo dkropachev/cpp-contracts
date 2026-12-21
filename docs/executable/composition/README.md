@@ -301,3 +301,70 @@ literal bytes, generated goals, ABI, upstream models and public generator
 implementation. Currentness still returns only `unproved`. Generated goals
 require a separately coordinated real checker run with the complete producer
 context. This scalar component supplies no operand for an unrelated gate.
+
+## Complete native interfaces and the selected Program
+
+`prepare_interface_composition` consumes the original sixteen-crate Program
+(root `12675127335416648791`) and the complete three native objects. It runs no
+checker, compiler, container, linker or executable. Its inputs are the selected
+positive run and call audit, the retained Program and object-decoder plans and
+runs, the scalar ABI run, all four complete function records, the ordered object
+files, and the original source-operand receipt. Runtime inputs and external
+models must be supplied explicitly; their names do not establish model coverage.
+
+The consumer checks the actual BOTH-kernel transcripts, exact ordered input
+summaries, immediate axiom-free censuses, retained invocation/tool/image records,
+current cache file sets and bytes, and the original producer references. The
+Program has 13 checked closed roots: its `IsVerified` alias, four actual function
+memberships, four complete quoted-function equalities and four joins to the
+independently decoded full functions. The object decoder has 20 checked roots,
+including complete file/store/header decoding and the two internal complete
+import-declaration equalities. Each whole command exited **1** solely at the
+final loaded `Prim.Axiom.ac`/`Prim.Axiom.lem` guard. The consumer retains those
+whole failures separately from scoped statements. Neither a saved outcome nor
+an edited status supplies a proof.
+
+The new report emits eight **unchecked** obligations: three exact native-header
+matches, three scalar calling-convention signatures and the two internal
+complete-declaration equality reexports. The native checksum-bearing interfaces
+are 20 bytes for main and 26 bytes for bridge/leaf. Their canonical MIR payloads
+are 12/18 bytes; replacing the native interface with that payload is invalid.
+The proposed header equality retains generics, parameters and result, and clears
+only variables, body and entry in the same structural rule used by the pinned
+`without_body` implementation. A checked equality would identify those typed
+headers; it would not establish the native function's machine semantics.
+
+The boundary matrix retains **all 29 definitions, 11 imports and eight blocks**,
+including code, allocator wrappers, heap data, thunks, every relocation and
+pointer. It identifies the two matched internal declarations and all nine
+unresolved imports. The arithmetic helper has a checked source Program body but
+no native definition in this three-object list; it is reported as a missing
+native internal body. `Runtime Start` is also absent. This list is therefore
+not a closed native link, and the report constructs no `CanLink`, `IsLinked`,
+`Origin`, `IsCode` or `Compiles` witness. Allocation, overflow, runtime loading and
+Linux/system behavior retain explicit conditions. Ordinary C++ unwinding,
+foreign objects/ABI and user assembly remain unsupported.
+
+The original source component is retained under observing producer `8fb3426`.
+The reader checks its literal operands, typed source contract, original parsed
+source bytes, generated/imported inputs and three actual source transcripts.
+It records the original implementation identity and **does not** call that
+report current under a later issue15 implementation or rerun source extraction.
+A new source-assessor claim requires its own current public API validation.
+
+`revalidate_interface_composition` repeats the host-side validation and compares
+the full saved JSON snapshot. Object order/repetition, runtime inputs, ABI,
+source, proof/cache bytes, model files, external models, generated bridge goals
+and implementation changes invalidate it. A matching result remains `unproved`
+with no checked bridge roots. Immutable accepted-image identity binds the
+original image-only source observations; this host reader does not freshly
+inspect image-only files. Retained execution/publication, extraction, the
+mathematical models, installed kernels and enabled native extensions remain
+explicit trust boundaries.
+
+The next proof request must identify the complete actual producer dependency
+union for these eight goals and use a fresh output. Preparation does not
+authorize a job. Full object-origin/backend/load proofs remain conditional
+issue16 edges for a source-to-machine guarantee; proving every OS/C++ ABI
+behavior is not an additional issue17 requirement. A representative typed
+composition and precise drift/unsupported propagation remain required.
