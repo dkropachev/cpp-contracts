@@ -1,0 +1,239 @@
+"""Present retained results without promoting historical records to current proofs."""
+
+import re
+
+from .runs import RunError, load_run
+
+
+OUTCOMES = ("proved", "conditional", "violated", "unproved", "unsupported", "tool-error")
+PROFILE_STATES = {"inventoried", "extracted", "checked", "unexamined", "unsupported", "tool-error"}
+KINDS = {"source-inventory", "contract-scaffold", "contract-lint", "annotation-coverage",
+         "checked-verification", "source-contract-assessment", "verification-ir", "ci-baseline", "ci-test-execution",
+         "source-suite-plan", "source-proof-suite", "proof-resource-preflight", "durable-inventory-reference"}
+PROOF_KINDS = {"checked-verification", "source-contract-assessment", "source-proof-suite"}
+
+
+def objects(value, field):
+    if not isinstance(value, list) or any(not isinstance(row, dict) for row in value):
+        raise RunError(field + " must be an array of objects")
+    return value
+
+
+def overview(report, ir=None):
+    kind = report.get("kind")
+    versions = {1, 2, 4} if kind == "verification-ir" else {1}
+    if type(report.get("schema_version")) is not int or report["schema_version"] not in versions or kind not in KINDS:
+        raise RunError("unknown report kind or schema")
+    if kind == "verification-ir" and report["schema_version"] == 4:
+        from .lifetime.schema import validate
+        # The installed v4 validator checks the exact lifetime dialect and IR;
+        # accepting its version number alone would also admit unrelated JSON.
+        validate(report)
+    if kind == "verification-ir" and report["schema_version"] in {1, 2}:
+        # Historical dialect readers check identities, not every old node rule.
+        if not isinstance(report.get("semantics"), str) or not report["semantics"]:
+            raise RunError("historical IR lacks its semantics identity")
+        if (not isinstance(report.get("implementation"), dict)
+                or not isinstance(report["implementation"].get("fingerprint"), str)
+                or not re.fullmatch(r"[0-9a-f]{64}", report["implementation"]["fingerprint"])):
+            raise RunError("historical IR lacks its implementation identity")
+    result = {"kind": kind, "status": report.get("status"), "profiles": []}
+    if kind == "durable-inventory-reference":
+        summary = report["summary"]
+        result.update(source_revision=summary["source_revision"], source_dirty=summary["source_dirty"],
+                      scope=summary["scope"], profiles=summary["profiles"], location=report["location"],
+                      manifest_fingerprint=report["manifest_fingerprint"],
+                      logical_report_sha256=report["logical_report_sha256"], proof_status="unproved")
+        return result
+    for key in ("schema_version", "semantics", "source_revision", "source_dirty", "proof_scope", "external_assumptions",
+                "trusted_components", "progress", "backend", "checked_targets", "selected_definitions",
+                "native_lifecycle_owners", "source_evidence"):
+        if key in report:
+            result[key] = report[key]
+    if "progress" in result and not isinstance(result["progress"], (str, dict)):
+        raise RunError("unknown progress record")
+    if kind == "source-suite-plan":
+        if not isinstance(report.get("suite"), dict):
+            raise RunError("suite plan requires its declarative suite")
+        result["suite"] = report["suite"]
+        return result
+    if kind == "proof-resource-preflight":
+        if report.get("status") not in {"passed", "failed", "tool-error"} or report.get("scope") not in {"host", "container"}:
+            raise RunError("unknown resource preflight scope or status")
+        if (not isinstance(report.get("failures", []), list)
+                or any(not isinstance(f, str) for f in report.get("failures", []))
+                or not isinstance(report.get("diagnostic", ""), str)):
+            raise RunError("malformed resource preflight diagnostics")
+        for key in ("scope", "failures", "diagnostic", "effective_cpus", "effective_memory_limit_bytes"):
+            if key in report:
+                result[key] = report[key]
+        return result
+    if kind == "source-proof-suite":
+        if report.get("status") not in {"passed", "incomplete"} or not isinstance(report.get("suite"), dict):
+            raise RunError("unknown proof suite status or missing suite plan")
+        cases = objects(report.get("cases"), "suite cases")
+        if not cases or any(c.get("status") not in {"passed", "incomplete"}
+                            or not isinstance(c.get("case"), dict) for c in cases):
+            raise RunError("suite cases require explicit passed/incomplete states")
+        progress = report.get("progress")
+        if not isinstance(progress, dict) or progress.get("status") != "unproved":
+            raise RunError("proof suite safety does not establish progress")
+        result.update(suite=report["suite"], cases=cases,
+                      annotation_backlog=objects(report.get("annotation_backlog"), "suite annotation backlog"))
+    if kind in {"contract-scaffold", "ci-baseline", "ci-test-execution"}:
+        return result
+    profiles = objects(report.get("profiles"), "profiles")
+    if not profiles or len({p.get("id") for p in profiles if isinstance(p.get("id"), str)}) != len(profiles):
+        raise RunError("profiles require distinct string IDs")
+    for profile in profiles:
+        if profile.get("status") not in PROFILE_STATES:
+            raise RunError("unknown profile status")
+        row = {"id": profile["id"], "status": profile["status"], "reason": profile.get("reason")}
+        if kind in {"source-inventory", "verification-ir", "checked-verification", "source-contract-assessment"}:
+            functions = objects(profile.get("functions"), "profile functions")
+            if kind == "verification-ir":
+                if any(not isinstance(f.get("id"), str) or not f["id"] for f in functions):
+                    raise RunError("IR functions require explicit identities")
+                if len({f["id"] for f in functions}) != len(functions):
+                    raise RunError("IR function identities must be distinct")
+            row["function_count"] = len(functions)
+            if kind in PROOF_KINDS:
+                row["proof_outcomes"] = {outcome: 0 for outcome in OUTCOMES}
+                row["annotations"] = {"pending": 0, "ready": 0}
+                row["functions"] = []
+                for function in functions:
+                    outcome, annotation = function.get("outcome"), function.get("annotation_status")
+                    if outcome not in OUTCOMES or annotation not in {"pending", "ready"}:
+                        raise RunError("unknown proof outcome or annotation state")
+                    if not isinstance(function.get("binding"), dict):
+                        raise RunError("verification function lacks its source/proof binding")
+                    row["proof_outcomes"][outcome] += 1
+                    row["annotations"][annotation] += 1
+                    detail = {key: function.get(key) for key in
+                              ("target_id", "qualified_name", "source", "annotation_status", "outcome", "reason", "obligations")}
+                    binding = function["binding"]
+                    detail.update(source_revision=binding.get("source_revision"), source_dirty=binding.get("source_dirty"),
+                                  external_assumptions=binding.get("external_assumptions", []),
+                                  checks={key: value.get("status") for key, value in function.get("checks", {}).items()})
+                    candidates = [f for p in (ir or {}).get("profiles", []) if p.get("id") == profile["id"]
+                                  for f in p.get("functions", []) if f.get("id") == function["target_id"]]
+                    if len(candidates) == 1 and all(isinstance(binding.get(key), str)
+                        and re.fullmatch(r"[0-9a-f]{64}", binding[key]) and candidates[0].get(key) == binding[key]
+                        for key in ("source_fingerprint", "dependency_fingerprint", "ir_fingerprint")):
+                        detail.update(dependency_status=candidates[0].get("closure_status"),
+                                      dependencies=candidates[0].get("dependencies", []))
+                    else:
+                        detail.update(dependency_status="not-recorded", dependencies=[])
+                    row["functions"].append(detail)
+        result["profiles"].append(row)
+    if kind == "contract-lint":
+        contracts = objects(report.get("contracts"), "contracts")
+        by_profile = {p["id"]: p for p in result["profiles"]}
+        for profile in by_profile.values():
+            profile["annotations"] = {"pending": 0, "ready": 0}
+        for contract in contracts:
+            if contract.get("profile_id") not in by_profile or contract.get("status") not in {"pending", "ready"}:
+                raise RunError("contract has unknown profile or annotation state")
+            by_profile[contract["profile_id"]]["annotations"][contract["status"]] += 1
+    if kind == "annotation-coverage":
+        result["annotation_completeness"] = report.get("annotation_completeness")
+        result["counts"] = report.get("counts")
+        result["whole_library_status"] = report.get("whole_library_status")
+    if "diagnostics" in report:
+        result["diagnostics"] = objects(report["diagnostics"], "diagnostics")
+    return result
+
+
+def summarize(directory):
+    manifest, artifacts = load_run(directory)
+    omitted = [name for name, report in artifacts.items()
+               if manifest["state"] != "completed" and report.get("kind") in PROOF_KINDS]
+    artifacts = {name: report for name, report in artifacts.items() if name not in omitted}
+    stages = [{"artifact": name, **overview(report, artifacts.get("ir.json"))} for name, report in artifacts.items()]
+    return {"schema_version": 1, "kind": "contract-work-report", "run": manifest,
+            "evidence_state": "recorded-not-revalidated" if manifest["state"] == "completed" else "incomplete-run",
+            "current_source_status": "not-revalidated", "current_proof_status": "unproved",
+            "limits": ["reading a report does not rerun extraction or proof checking",
+                       "digests detect artifact changes; they do not prove semantic correctness or authenticity",
+                       "annotation readiness and coverage are separate from proof outcomes",
+                       "unexamined profiles have no completeness or proof claim"],
+            "omitted_partial_proof_artifacts": omitted, "stages": stages, "artifacts": artifacts}
+
+
+def render_text(report):
+    run = report["run"]
+    lines = ["Recorded run; current source and proofs have not been revalidated.",
+             f"{run['command']}: {run['state']} (exit {run.get('exit_code', 'not completed')})",
+             "Source: " + run["source_root"]]
+    if run.get("diagnostic"):
+        lines.append(run["diagnostic"])
+    for stage in report["stages"]:
+        lines.append(stage["kind"] + ": " + str(stage["status"] or "recorded"))
+        if stage.get("source_revision"):
+            lines.append("  revision: " + str(stage["source_revision"]) + ", dirty=" + str(stage.get("source_dirty")))
+        if stage.get("proof_scope"):
+            lines.append("  proof scope: " + stage["proof_scope"])
+        for profile, target in stage.get("checked_targets", []):
+            lines.append("  selected proof target: " + profile + "=" + target)
+        for key in ("selected_definitions", "native_lifecycle_owners"):
+            for target in stage.get(key, []):
+                lines.append("  " + key.replace("_", " ") + ": " + target)
+        for component in stage.get("trusted_components", []):
+            lines.append("  trusted: " + str(component))
+        for case in stage.get("cases", []):
+            declared = case["case"]
+            lines.append("  suite case " + str(declared.get("name")) + ": " + case["status"]
+                         + "; profile=" + str(declared.get("profile_id")) + "; target=" + str(declared.get("target_id"))
+                         + "; expected=" + str(declared.get("expected_outcome"))
+                         + "; recorded=" + str(case.get("verification", {}).get("outcome", "not-recorded")))
+            if case.get("reason"):
+                lines.append("    reason: " + str(case["reason"]))
+        if "annotation_backlog" in stage:
+            lines.append("  annotation backlog: " + str(len(stage["annotation_backlog"])))
+        if stage.get("progress"):
+            progress = stage["progress"]
+            if isinstance(progress, str):
+                lines.append("  progress: " + progress)
+            elif isinstance(progress, dict):
+                lines.append("  progress: " + str(progress.get("status")))
+                for premise in progress.get("premises", []):
+                    lines.append("    premise: " + str(premise))
+            else:
+                raise RunError("unknown progress record")
+        if stage["kind"] == "proof-resource-preflight":
+            lines.append("  resource scope: " + stage["scope"])
+            for failure in stage.get("failures", []):
+                lines.append("  resource failure: " + str(failure))
+            if stage.get("diagnostic"):
+                lines.append("  resource error: " + str(stage["diagnostic"]))
+        for profile in stage["profiles"]:
+            text = "  " + profile["id"] + ": " + profile["status"]
+            if "function_count" in profile:
+                text += ", " + str(profile["function_count"]) + " functions"
+            if "annotations" in profile:
+                text += ", annotations " + ", ".join(f"{key}={value}" for key, value in profile["annotations"].items())
+            if "proof_outcomes" in profile:
+                text += ", recorded proofs " + ", ".join(f"{key}={value}" for key, value in profile["proof_outcomes"].items())
+            if profile.get("reason"):
+                text += " (" + str(profile["reason"]) + ")"
+            lines.append(text)
+            for function in profile.get("functions", []):
+                source = function.get("source") or {}
+                location = str(source.get("file", "<input>")) + ":" + str(source.get("line", 1))
+                lines.append("    " + location + ": " + str(function["qualified_name"]) + ": " + function["outcome"]
+                             + "; annotation=" + function["annotation_status"] + "; dependencies=" + str(function["dependency_status"]))
+                lines.append("      revision: " + str(function["source_revision"]) + ", dirty=" + str(function["source_dirty"]))
+                if function.get("reason"):
+                    lines.append("      reason: " + str(function["reason"]))
+                for assumption in function["external_assumptions"]:
+                    lines.append("      assumption: " + str(assumption))
+                for name, state in function["checks"].items():
+                    lines.append("      " + name + ": " + str(state))
+                for name, path in (function.get("obligations") or {}).items():
+                    if path:
+                        lines.append("      obligation " + name + ": " + str(path))
+        for diagnostic in stage.get("diagnostics", []):
+            source = diagnostic.get("source") or {}
+            location = str(source.get("file", "<input>")) + ":" + str(source.get("line", 1))
+            lines.append("  " + location + ": " + str(diagnostic.get("code", "diagnostic")) + ": " + str(diagnostic.get("message", "")))
+    return "\n".join(lines) + "\n"

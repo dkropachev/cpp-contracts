@@ -1,0 +1,449 @@
+# Commands, reports and bounded checks
+
+Run `python3 -m cpp_contracts --help` from this checkout, or put the checkout on
+`PYTHONPATH`. The unified commands call the inventory, contract, coverage and
+verification APIs. Existing component CLIs remain available. No handwritten
+verification program is accepted as a substitute for original C++ source.
+
+This is development work for [#13](https://github.com/dkropachev/cpp-contracts/issues/13).
+The accepted image has been published and its hosted runtime consumer passed.
+The user authorized the existing public image, pinned by manifest digest.
+`CPP_CONTRACTS_PROOF_IMAGE` is configured to the verified publication below. Full acceptance still requires successful configured PR checks,
+source-linked CLI verification, ownership/async and core Seastar regression integration. The current bounded source checks do not establish those
+deliverables. No source-linked proved result is reported by this document.
+
+## Fresh runs and exit codes
+
+Every checking command requires `--output-directory` naming a **new** directory
+below the original source checkout's `build/` directory. Choose a different
+directory for every attempt. Existing directories are rejected even if their
+previous invocation failed. The source checkout's `build` directory must not
+redirect through a symlink. Generated JSON is published atomically.
+
+`run.json` records `running`, `completed`, `interrupted` or `tool-error`, the
+command, timestamps, original source root and each retained JSON artifact's
+SHA256. A killed process leaves an incomplete run. It cannot inherit a previous
+run's success. Argument-parser failures occur before a run is created; existing
+historical directories remain untouched. An accepted invocation publishes only
+into its own new directory.
+
+| Exit | Meaning |
+| --- | --- |
+| `0` | The requested check passed in the selected inputs. Inventory requires every explicitly selected profile to be inventoried. Ordinary verification requires a proved result and each selected profile checked. With `--suite`, exit 0 instead means the declared suite cases passed; the complete shared report can remain globally incomplete. |
+| `1` | A completed check did not meet its gate: missing/stale/incomplete annotations, changed pending work, an unexamined selected profile, unsupported verification, or another non-proved proof outcome. Inspect the retained JSON for the exact distinction. |
+| `2` | Argument/input/tool error, unavailable or mismatched tool, malformed evidence, invalid output path, or interrupted run without a completed exit. |
+| `130` | A caught keyboard interruption. The new run is marked interrupted. |
+
+`completed` describes an invocation, not a successful proof. Its `exit_code`
+still matters. Proof outcomes remain `proved`, `conditional`, `violated`,
+`unproved`, `unsupported` and `tool-error`; exit codes do not merge their JSON
+meaning. Annotation `pending`/`ready` and coverage backlog are separate fields.
+
+## Inventory and adjacent contracts
+
+For example, with actual paths to an original source checkout and its configured
+compilation database:
+
+```sh
+python3 -m cpp_contracts inventory \
+  --source-root /work/seastar \
+  --compilation-database /work/seastar/build/dev/compile_commands.json \
+  --profiles environment/profiles.json \
+  --toolchain-lock environment/toolchain.lock.json \
+  --profile c++23-dev \
+  --output-directory /work/seastar/build/contracts/inventory-001
+
+python3 -m cpp_contracts scaffold \
+  --inventory /work/seastar/build/contracts/inventory-001/inventory.json \
+  --output-directory /work/seastar/build/contracts/scaffold-001
+
+python3 -m cpp_contracts lint \
+  --inventory /work/seastar/build/contracts/inventory-001/inventory.json \
+  --output-directory /work/seastar/build/contracts/lint-001
+```
+
+Scaffolding creates absent sidecars and preserves existing edits. It does not
+approve contracts or complete new entries in an existing sidecar. Lint reparses
+the original source, binds canonical identities and checks current annotations;
+an old inventory cannot hide source edits. Generated reports include all
+declared profiles, with nonselected profiles explicitly unexamined.
+
+Repeat `--profile`, `--include-prefix` and `--exclude-prefix` when needed.
+`--libclang` selects the actual library. Generated wrapper translation units
+require the explicit `--parse-excluded-translation-units` opt-in; original source
+annotation exclusions still apply. See [inventory](inventory.md),
+[contracts](contracts.md) and [coverage](coverage.md) for their exact boundaries.
+
+For complete inventories whose full TU evidence exceeds memory, add `--durable`
+to `inventory` or `check`. This explicit mode requires `--compilation-database`;
+combining distinct configurations remains available through the JSON mode below.
+The run retains a new `inventory/` directory containing the complete SQLite
+records, compressed logical inventory, journal and atomic completion manifest.
+It does not expand the full archive into a JSON object or drop pending functions.
+
+```sh
+python3 -m cpp_contracts inventory \
+  --source-root /source --compilation-database /runtime/commands.json \
+  --profiles /runtime/profiles.json \
+  --toolchain-lock /runtime/environment/toolchain.lock.json \
+  --profile c++23-dev --durable \
+  --output-directory /source/build/contracts/durable-001
+
+python3 -m cpp_contracts lint \
+  --inventory-directory /source/build/contracts/durable-001/inventory \
+  --output-directory /source/build/contracts/lint-002
+```
+
+`scaffold` and `lint` accept mutually exclusive `--inventory` JSON and
+`--inventory-directory` durable inputs. The latter calls the installed durable
+consumer, which validates the complete store and recovers types and native
+evidence from every original TU. `check --durable` still extracts current source
+and runs the installed coverage policy against the immutable trusted-base
+baseline. It does not bootstrap a baseline or accept a historical store as
+evidence for changed source. These operations require separate finite compiler,
+memory and disk budgets; bounded host tests do not measure full-profile cost.
+
+Durable operations require the store's exact producer implementation and
+original source, input and backend paths. A different tooling checkout cannot
+silently reuse the store. Annotation readiness remains separate from proof, and
+all declared unexamined profiles remain visible. The existing Seastar full-profile
+artifact has no accepted annotation baseline or completed consumer policy gate.
+
+Each run records a small `durable-inventory-reference` with exact hashes and
+sizes for the four fixed store files. Fresh stores belong to that run; an
+explicit earlier input stays an external reference and is not copied. Historical
+`report` checks those raw bytes using bounded block reads, rejects missing,
+concurrently replaced, corrupt or aliased stores, and displays recorded counts and profiles.
+It does not invoke a current producer, decompress the logical archive, revalidate
+current source or establish a proof. An external store must remain available at
+its recorded path for that historical report to validate.
+
+For different actual compilation databases per profile, use repeated
+`--configuration PROFILE=PATH` instead of `--compilation-database`:
+
+```sh
+python3 -m cpp_contracts inventory \
+  --source-root /work/seastar \
+  --configuration c++23-dev=/work/seastar/build/c++23-dev/library-compile_commands.json \
+  --configuration c++26-release=/work/seastar/build/c++26-release/library-compile_commands.json \
+  --profiles environment/profiles.json --toolchain-lock environment/toolchain.lock.json \
+  --profile c++23-dev --profile c++26-release \
+  --output-directory /work/seastar/build/contracts/configurations-001
+```
+
+Configuration IDs must exactly match the selected profiles. Each database is
+parsed only for its named profile. The command retains each complete inventory
+and combines them using the coverage module's provenance checks. This example
+examines two profiles and leaves four unexamined; it does not establish six-profile
+or whole-library coverage.
+
+## PR completion gate
+
+`check` performs current inventory, original-source contract lint and the
+[coverage policy](coverage.md). It reads the persisted annotation baseline from
+an immutable ancestor commit using Git, rather than from mutable PR-head bytes.
+The caller must select the trusted PR base. In GitHub PR checks, obtain that
+exact SHA from the event's `pull_request.base.sha`; never infer it from a PR
+body, comment, proposed branch name or head-supplied baseline reset.
+
+```sh
+python3 -m cpp_contracts check \
+  --source-root /work/seastar \
+  --compilation-database /work/seastar/build/dev/compile_commands.json \
+  --profiles environment/profiles.json --toolchain-lock environment/toolchain.lock.json \
+  --profile c++23-dev \
+  --base-revision "$PR_BASE_SHA" \
+  --baseline-path contracts/coverage/initial.json \
+  --output-directory /work/seastar/build/contracts/pr-check-001
+```
+
+`PR_BASE_SHA` must be a complete 40-character commit identity already available
+in the source history. Fetch enough fork history to prove ancestry. The baseline
+must exist at that commit, have the schema/fingerprint expected by the coverage
+module, and identify source/synchronization revisions ancestral to that base.
+The policy file's exact blob hash and base revision enter the retained report.
+Editing or deleting the head copy does not reset the gate.
+
+The gate rejects missing and stale bindings, newly introduced or changed pending
+functions, narrowed visibility and previously examined profiles that disappear.
+Unchanged pending entries remain explicit backlog. Completing annotations does
+not prove them. Current source, contract, dependency, model/proof bytes, profile
+definitions and toolchain identities participate in the coverage fingerprints.
+There is no successful-result cache in the unified CLI.
+
+Use `--configuration` pairs when the historical baseline covers distinct actual
+profile databases. Retain all previously examined profiles; a single-profile
+example cannot silently narrow a six-profile baseline. Seastar-specific baseline,
+configuration/header audit and CI invocation belong in `dkropachev/seastar`.
+
+## Verification and historical reports
+
+The verification command invokes the high-level source-linked API; it does not
+consume an arbitrary generated Rattle counterpart. Before entering that backend,
+it retains a fresh `inventory.json` and `lint.json`. Unsupported or unexamined
+selected source and rejected annotations return a completed gate failure with
+exit 1; genuine extraction or tool failures return exit 2. The backend then
+independently re-extracts and revalidates its actual inputs; its typed contracts
+are retained separately as `verified-contracts.json` when it returns:
+
+```sh
+python3 -m cpp_contracts verify \
+  --source-root /work/seastar \
+  --compilation-database /work/seastar/build/dev/compile_commands.json \
+  --profiles environment/profiles.json --toolchain-lock environment/toolchain.lock.json \
+  --profile c++23-dev \
+  --rattle-root /opt/rattle/rattle \
+  --antt /usr/local/bin/antt --antt-core /usr/local/bin/antt-core \
+  --bazel /usr/local/bin/bazel --timeout 1800 \
+  --output-directory /work/seastar/build/contracts/verification-001
+```
+
+The actual backend subset and trust boundary are defined in
+[verification](verification/README.md). `--strategy` selects only installed
+`scalar` (default), `lifetime`, `async` or `state-preservation` integrations.
+The lifetime integration uses the accepted record-lifetime v4 subset and its
+documented assumptions. The async and independent AST-state integrations remain
+development snapshots. An
+unsupported record, cleanup path, coroutine or internal callee remains explicit
+in the actual selected strategy; it cannot become an assumed implementation
+through this command. In particular, the example does not promise to prove Seastar's
+whole library. `--counterexamples` accepts the backend's JSON mapping from
+canonical function IDs to unsigned arguments; a failed proof becomes `violated`
+only after the backend has checked the required counterevidence and correspondence.
+
+`--backend dev|o3` selects the concrete compiler preset. `--whole-program`
+requires `--backend o3`; fallback requires explicit `--allow-backend-fallback`.
+The backend configuration participates in the generated manifest and proof-tool
+identity. There are no arbitrary compiler flags or dynamic plugin imports.
+
+`--build-jobs` and `--build-memory-mb` select the installed immutable
+`BuildResources` scheduling configuration (defaults2/12000). The allowed ranges
+are1..256 jobs and128..1048576 MiB. Nondefault scheduling is bound in tool identity
+and checker receipts. These options do not change theorem policy or the pinned
+Rattle rule's12 proof threads.
+
+`--source-components` explicitly selects the shared source-component assessment
+instead of the full MIR gate. It always returns a non-proved outcome and exit1
+unless an input/tool error requires exit2. Checked source/kernel/safety/ownership
+or AST component receipts are retained without becoming full proofs. The report
+keeps the available per-function outcomes and all actual check statuses.
+`--expected-outcomes PATH` supplies an installed non-scalar strategy's explicit
+canonical-ID outcome map; `--async-factor-target ID` selects the async strategy's
+checked proof factoring. Neither option supplies a verdict or replaces source.
+The default remains full verification, including actual Rattle/MIR checking.
+
+Repeat `--selected-definition ID` to include exact canonical supporting source
+definitions. This adds supporting definitions without hiding other original
+annotation rows. Repeat `--checked-target PROFILE=ID` to select proof work within
+the explicitly selected profiles. The backend still validates the whole input
+scope; unselected rows remain `unproved` with a selection reason, and partial
+full verification remains globally `incomplete` even if every selected target
+checks. Ordinary verification returns exit 1 for that partial result. With
+`--suite`, the suite case policy controls the exit code; it does not promote the
+shared partial report to proved.
+
+For `--strategy lifetime`, repeat `--native-lifecycle-owner ID` and
+`--builtin-target ID` to configure the installed `LifetimeEvidence` collector.
+The command passes that same instance to the strategy and shared verifier, which
+own initial/final collection and validation. IDs must be distinct canonical
+`clang:` identities. These options accept no report file or custom collector.
+`--loop-bounds PATH` accepts the lifetime strategy's JSON object mapping actual
+loop IDs to integers 0..8. The chosen bounds restrict that modeled execution;
+they are not an unbounded-loop theorem. Native/builtin collection and loop bounds
+are rejected for the other strategy names until those integrations support them.
+
+Each verification run retains actual IR, typed contracts, provenance bindings,
+checker logs, generated obligations and fresh checker outputs. A source-contract
+AnTT theorem alone is insufficient for a source-linked proved outcome. No old
+proof directory or successful report is reused.
+
+```sh
+python3 -m cpp_contracts report \
+  --run /work/seastar/build/contracts/verification-001
+python3 -m cpp_contracts report \
+  --run /work/seastar/build/contracts/verification-001 --format json
+```
+
+`report` checks the run's JSON artifact digests and structural states. It displays
+**historical evidence**, explicitly `recorded-not-revalidated`, with current
+source status `not-revalidated` and current proof status `unproved`. It never
+reruns extraction or a kernel, authenticates an untrusted report producer, or
+certifies current source. Use a new checking invocation for current results.
+An unfinished, interrupted or tool-error run remains incomplete; changed/missing
+registered artifacts fail report loading.
+Running manifests cannot carry an exit code. Interrupted and tool-error
+manifests must retain exits 130 and 2 respectively; inconsistent state/code
+records are malformed input and return exit 2.
+The reader supports historical scalar/record IR versions 1/2 and the installed
+record-lifetime v4 dialect. Version 4 is checked by its installed structural
+validator, including the exact semantics identity. Historical versions 1/2 have
+metadata and identity checks, not complete validation of every legacy node rule.
+Unknown versions, missing function identities and malformed v4 IR return exit 2.
+These checks do not establish source correspondence or authenticate the historical
+producer.
+
+The JSON report preserves the component artifacts rather than flattening away
+meaning. Source revisions/dirty state, exact profiles and toolchain, typed
+contracts, source-located diagnostics/obligations, internal dependency states,
+trusted components and external assumptions remain in the original artifact
+fields. Text output shows separate annotation/proof counts and explicit profile statuses,
+then each target's source/revision, outcome, assumptions, dependency closure,
+check statuses and generated obligation paths. The JSON preserves the complete
+underlying artifacts. Missing matching IR dependency evidence is labelled
+`not-recorded`; display does not manufacture a closure claim. Digests establish identities, not semantic proofs.
+
+## Bounded PR regressions and manual full verification
+
+### Source proof suites
+
+Add `--suite PATH` to `verify` to use the installed `Case`, `Suite` and
+`run_suite` API. The JSON plan contains `name`, `required_areas`, `cases` and
+optional `progress_premises`. Each case contains `name`, canonical `target_id`,
+selected `profile_id`, `areas`, optional `expected_outcome` (`proved`,
+`conditional` or `violated`) and optional `external_assumptions`. JSON arrays
+become the API's immutable tuples. Unknown fields, imported reports and
+`--source-components` are rejected before extraction.
+
+The suite needs a positive case for every declared area and at least one
+negative case. Conditional cases require explicit assumptions. Negatives require
+checked counterevidence and MIR correspondence; timeout, unsupported or unproved
+results cannot satisfy a negative case. Area labels do not prove that cases
+implement the intended semantics. The actual source, contracts and checked
+obligations must establish those claims.
+
+The command calls `run_suite` once. The suite calls the shared full verifier once
+with the same installed strategy, source evidence and selection options.
+`suite/suite.json`, `suite/report.json` and the entire `suite/verification/` tree
+remain in the fresh run. Root JSON artifacts retain the plan, suite result,
+complete shared verification, IR and typed contracts for `report`.
+
+Exit 0 means the declared suite cases passed their policy. The shared proof
+report can still be globally incomplete, and pending annotations, unselected
+rows and unexamined profiles remain explicit. Progress always remains unproved,
+with its declared premises. Exit 1 means incomplete suite cases; genuine tool
+errors return 2. Interrupted runs omit partial suite proof results from display.
+The suite API integration is not evidence that the Seastar core suite has passed.
+
+The tooling workflow runs strict source regressions in the pinned base image and
+required proof regressions in a separately configured accepted proof image.
+`scripts/ci.py` fails when a required test skips, is an expected failure, fails or errors; missing proof
+tools are not a successful CI configuration. Source tests exercise real Clang
+inventory, contract lint and immutable historical-policy comparisons, including
+missing, stale and new/changed pending annotations.
+
+The proof job requires repository variable `CPP_CONTRACTS_PROOF_IMAGE` to name a
+published immutable `ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:…` digest.
+Its installed lock must exactly match the checked-out lock. That variable must
+be configured only after #4's actual bootstrap, stage comparison and smoke
+acceptance, and publication of that exact image. A missing image fails the job;
+it does not disable the job or satisfy #13 acceptance. Publication, the distinct
+hosted runtime consumer and the bounded hosted proof selection have succeeded
+for the accepted image at the historical source revision described below.
+The user selected the existing public publication at
+`ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e`.
+The workflow requires that exact manifest and accepted config
+`sha256:7702c5d1fda92a5c02e6f19d70c5f1f631a4b0a5e52f6f3b3fbdd5c6d4d0b04d`.
+Its public pull requires no registry login or package-access grant.
+
+The proof runner sets `CPP_CONTRACTS_TEST_ARTIFACTS` to a fresh evidence directory.
+The bounded `proof` selection names three required tests: actual CLI positive
+and checked wrong-contract verification, a source change while the exact owned
+Bazel build invocation is held, and missing-tool classification. The race uses
+a PID file descriptor to hold that build parent across the mutation; it does
+not attest that a Rattle or kernel child is live. This entails three fresh MIR traversals
+(two CLI invocations plus one race), source-component checks, original-source
+invalidation and explicit unexamined profiles. Tests cannot skip or become
+expected failures. `tests.json` records exact selected IDs, hashes, failures and
+the full test files deferred by this bounded selection. This selection does not
+certify the complete scalar, lifetime, async or preservation matrix.
+
+Actual original inputs, generated obligations, command/log receipts and regular
+checked executable/theorem/verdict copies are staged under `retained/` with
+SHA256s. Git metadata, symlinks and private `bazel-*` output/cache trees are
+excluded from the hosted artifact; original local evidence remains on disk.
+The regression summary does not promote a source-component assessment to a full
+proof. A failed or interrupted run remains incomplete or failed.
+
+The source workflow limits execution to30minutes with a40-minute job limit,
+based on the measured121-test local run of860.394seconds plus room for a cold
+image pull and slower hosted compute. It retains every source test.
+
+The Linux CLI proof regression uses an isolated child subreaper for its3900-second
+invocation deadline. On timeout or interruption, it kills and reaps its owned CLI
+and checker descendants, including separate sessions, with a10-second cleanup
+limit. Unresolved cleanup fails the regression. This is test-process ownership;
+it does not establish checker correctness or a proof result.
+Proof execution is bounded to
+90minutes with a95-minute controller limit, a120-minute job limit, a20-minute image-pull limit and time for retention. These
+bounds allow multiple cold traversals; actual local/hosted costs must still be
+recorded. The workflow uploads manifests, test summaries and staged proof evidence
+for14days even after a failure. Missing setup remains visibly incomplete. The
+image guard rejects an absent or non-immutable repository variable before any
+proof image pull. The user authorized this existing public digest; no visibility or token-scope
+change is performed by this code. The configured variable alone does not prove
+that a source-linked CI run passed.
+
+The first local bounded run failed: two cold MIR core builds were killed by
+the exact8 GiB container's memory cgroup. Its failed receipts remain retained;
+the CLI negative-contract assertions were not reached. The follow-up configuration
+uses2 CPUs,12 GiB with no additional swap, one Bazel job and12000 MiB scheduling
+memory. Its actual local bounded run passed all three selected tests in3447.552
+seconds at clean `a90f4ce6fd29a663e37e446dc79337641971ba25`, with no skips,
+expected failures or errors. The positive CLI check retained source/kernel/MIR
+receipts; the wrong contract retained checked counterevidence and MIR; the
+source-race check rejected a global report after the source changed. Its old
+watcher observed analysis-start text; it did not establish process liveness
+across the mutation. Source-component mode remained unproved. The688 monitor samples
+recorded no OOM kills and owned cleanup completed. Memory peak reached the12 GiB
+limit, so this observation does not guarantee future capacity. This bounded
+result does not establish the complete manual matrix.
+
+Hosted run50682642113 subsequently passed121 source tests in828.539seconds and
+the three bounded proof methods in2504.068seconds without skips or expected
+failures. It executed GitHub's merge commit
+`040ee93414a396b96cf2ceff3a708b7652125fee`, whose tree exactly equalled branch
+head `956b99aeca15dd79e29875f311938f9db0dbfe09`. Both downloaded artifact hashes,
+299 registered proof files,173 unchanged tracked files and owned cleanup were
+verified. The old source-race timing qualification applies to this run too;
+tool-race was not selected. These historical receipts precede the accepted
+verification update and renamed PIDFD-based race, so they are not a current
+run of that updated implementation. Memory peak reached12 GiB with no observed
+OOM kill. Final candidate checks remain necessary after dependency integration.
+Before pulling an image, the host guard requires13 GiB available memory,
+2 effective CPUs and50 GiB free on Docker's actual storage filesystem.
+The container separately checks its effective12 GiB memory limit and CPU quota.
+The50 GiB minimum uses completed proof evidence of approximately9 GB per cold
+MIR target (three targets), the13.94 GB image, approximately4.33 GB compressed
+layers and a margin. It is checked again at launch and does not guarantee
+future fit. The standard public
+runner's documented14 GB storage baseline alone is insufficient. An actual
+insufficient runner fails visibly; this workflow does not purchase larger compute.
+The controller records exact-container memory/current/peak/events every5seconds,
+terminal state, frozen tracked inputs and bounded ownership-checked cleanup.
+
+Local equivalents inside the accepted environment are:
+
+```sh
+python3 scripts/ci.py source --output-directory build/ci/source-local-001
+python3 scripts/run_proof_ci.py --output-directory build/ci/proof-local-002 \
+  --control-directory build/ci/proof-local-002-control
+# Inside an accepted container with explicit >=12 GiB memory and >=2 CPUs:
+CPP_CONTRACTS_TEST_BUILD_JOBS=1 CPP_CONTRACTS_TEST_BUILD_MEMORY_MB=12000 \
+python3 scripts/ci.py full --output-directory build/ci/full-local-001
+```
+
+`full` runs the entire verification (including both renamed Bazel-build source
+and tool races and `CheckerHandshakeTests`), scheduling/selection/evidence,
+native capture/query/role/supporting-definition, CLI proof, lifetime/adapter/loop,
+async/shard/component, and independent AST-preservation regression files in the
+current checkout. It retains the same real evidence and rejects required skips,
+expected failures and errors. Each test class receives a distinct retained
+directory for its entire setup, test, teardown and class-cleanup lifecycle.
+Run it manually on local compute with an outer
+resource/deadline supervisor suitable for the whole matrix; it dispatches no
+upstream workflow. An installed snapshot whose full corpus fails remains
+incomplete, even if its bounded subset passes. Core Seastar #12 integration and
+the actual fork policy invocation remain required; current local fixtures and
+component APIs do not discharge those deliverables. Manual original-source
+`verify` can additionally use the actual selected profile database and fresh
+run directories shown above.

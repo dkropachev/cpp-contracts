@@ -1,0 +1,365 @@
+"""Pure fixture-lifecycle checks for retained manual-suite evidence."""
+
+from contextlib import ExitStack, redirect_stderr, redirect_stdout
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import sys
+import tempfile
+import subprocess
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+import ci
+import run_proof_ci
+from ci import RetainedTestSuite, retained_proof_evidence
+
+
+class RetainedRunnerTests(unittest.TestCase):
+    def fixture(self, name, events, *, exclusive, fail_setup=False, fail_teardown=False):
+        class Fixture(unittest.TestCase):
+            @classmethod
+            def setUpClass(cls):
+                cls.path = Path(os.environ['CPP_CONTRACTS_TEST_ARTIFACTS'])
+                cls.path.mkdir(parents=True, exist_ok=not exclusive)
+                (cls.path / 'receipt.json').write_text(name)
+                events.append((name, 'setup', cls.path))
+                cls.addClassCleanup(lambda: events.append((name, 'cleanup', Path(os.environ['CPP_CONTRACTS_TEST_ARTIFACTS']))))
+                if fail_setup:
+                    raise RuntimeError('deliberate setup failure')
+
+            @classmethod
+            def tearDownClass(cls):
+                events.append((name, 'teardown', Path(os.environ['CPP_CONTRACTS_TEST_ARTIFACTS'])))
+                if fail_teardown:
+                    raise RuntimeError('deliberate teardown failure')
+
+            def test_first(self):
+                self.assertEqual(Path(os.environ['CPP_CONTRACTS_TEST_ARTIFACTS']), self.path)
+                events.append((name, 'test-first', self.path))
+
+            def test_second(self):
+                self.assertEqual(Path(os.environ['CPP_CONTRACTS_TEST_ARTIFACTS']), self.path)
+                events.append((name, 'test-second', self.path))
+
+        Fixture.__name__ = name
+        Fixture.__qualname__ = name
+        return Fixture
+
+    def test_classes_keep_distinct_roots_through_setup_teardown_and_retention(self):
+        events = []
+        with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {'CPP_CONTRACTS_TEST_ARTIFACTS': 'prior-value'}):
+            directory = Path(temporary)
+            classes = [self.fixture('VerificationStyle', events, exclusive=False),
+                       self.fixture('LifetimeStyle', events, exclusive=True),
+                       self.fixture('AsyncStyle', events, exclusive=True)]
+            nested = unittest.TestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(cls) for cls in classes)
+            suite = RetainedTestSuite(nested, directory / 'proof-evidence')
+            self.assertEqual(suite.countTestCases(), 6)
+            result = unittest.TestResult()
+            suite.run(result)
+            self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
+            self.assertEqual(result.testsRun, 6)
+            self.assertEqual(os.environ['CPP_CONTRACTS_TEST_ARTIFACTS'], 'prior-value')
+            self.assertEqual(len(set(suite.class_directories.values())), 3)
+            for cls in classes:
+                stages = [(stage, path) for name, stage, path in events if name == cls.__name__]
+                self.assertEqual([stage for stage, _ in stages], ['setup', 'test-first', 'test-second', 'teardown', 'cleanup'])
+                self.assertEqual({path for _, path in stages}, {suite.class_directories[cls]})
+            class Run:
+                pass
+            run = Run()
+            run.directory = directory
+            retained = retained_proof_evidence(run)
+            self.assertEqual(len(retained), 3)
+            self.assertEqual({(directory / path).read_text() for path in retained}, {cls.__name__ for cls in classes})
+
+    def test_setup_and_teardown_failures_restore_environment_after_class_cleanup(self):
+        for failure in ('setup', 'teardown'):
+            with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary:
+                events = []
+                cls = self.fixture('BrokenFixture', events, exclusive=True,
+                                   fail_setup=failure == 'setup', fail_teardown=failure == 'teardown')
+                with patch.dict(os.environ):
+                    os.environ.pop('CPP_CONTRACTS_TEST_ARTIFACTS', None)
+                    suite = RetainedTestSuite(unittest.defaultTestLoader.loadTestsFromTestCase(cls), Path(temporary) / 'evidence')
+                    result = unittest.TestResult()
+                    suite.run(result)
+                    self.assertEqual(len(result.errors), 1)
+                    self.assertNotIn('CPP_CONTRACTS_TEST_ARTIFACTS', os.environ)
+                    self.assertEqual(events[-1], ('BrokenFixture', 'cleanup', suite.class_directories[cls]))
+
+
+class SourceRegistrationTests(unittest.TestCase):
+    def test_source_selection_covers_durable_native_and_annotation_features(self):
+        required = {"test_durable_inventory.py", "test_native_macro_owners.py", "test_native_query_session.py",
+                    "test_annotation_session.py", "test_annotation_session_safety.py"}
+        self.assertTrue(required <= set(ci.SOURCE_FILES))
+        self.assertEqual(len(ci.SOURCE_FILES), len(set(ci.SOURCE_FILES)))
+        self.assertTrue({"isolated_case.py", "fixtures/coverage/api.cc", "fixtures/coverage/api.hh",
+                         "fixtures/contracts/api.cc", "fixtures/contracts/api.hh"} <= set(ci.SUPPORT['source']))
+        self.assertNotIn("test_annotation_session.py", ci.BOUNDED_PROOF_TESTS)
+
+    def test_registered_inputs_bind_helpers_and_refuse_a_missing_required_feature(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.object(ci, 'ROOT', Path(temporary)):
+            root = Path(temporary) / 'tests'
+            for name in (*ci.SOURCE_FILES, *ci.SUPPORT['source']):
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes((name + " fixture bytes").encode())
+            files = ci.registered_inputs('source')
+            self.assertEqual(files['isolated_case.py'], hashlib.sha256(b'isolated_case.py fixture bytes').hexdigest())
+            self.assertEqual(set(files), set(ci.SOURCE_FILES) | set(ci.SUPPORT['source']))
+            helper = root / 'isolated_case.py'
+            helper.write_bytes(b'changed implementation')
+            self.assertNotEqual(ci.registered_inputs('source'), files)
+            (root / 'test_annotation_session.py').unlink()
+            with self.assertRaisesRegex(ValueError, 'test_annotation_session.py'):
+                ci.registered_inputs('source')
+
+    def test_missing_input_fails_runner_before_discovery(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.object(ci, 'ROOT', Path(temporary)), \
+                patch.object(sys, 'argv', ['ci.py', 'source', '--output-directory', str(Path(temporary) / 'build/output')]), \
+                patch.object(ci.unittest.TestLoader, 'discover', side_effect=AssertionError('must not dispatch')):
+            self.assertEqual(ci.main(), 2)
+            record = json.loads((Path(temporary) / 'build/output/run.json').read_text())
+            self.assertIn('required regression input', record['diagnostic'])
+            self.assertEqual(record['state'], 'tool-error')
+
+    def test_empty_required_module_is_a_tool_error_before_other_tests(self):
+        with tempfile.TemporaryDirectory() as temporary, patch.object(ci, 'ROOT', Path(temporary)), \
+                patch.object(sys, 'argv', ['ci.py', 'source', '--output-directory', str(Path(temporary) / 'build/output')]), \
+                patch.object(ci, 'registered_inputs', return_value={}), \
+                patch.object(ci.unittest.TestLoader, 'discover', return_value=unittest.TestSuite()) as discover:
+            self.assertEqual(ci.main(), 2)
+            self.assertEqual(discover.call_count, 1)
+            record = json.loads((Path(temporary) / 'build/output/run.json').read_text())
+            self.assertIn('required regression module contains no tests', record['diagnostic'])
+
+    def test_execution_retains_actual_ids_and_refuses_changed_support_input(self):
+        for mutate in (False, True):
+            with self.subTest(mutate=mutate), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                (root / 'tests').mkdir()
+                (root / 'tests/test_small.py').write_text('# small discovery fixture')
+                helper = root / 'tests/isolated_case.py'
+                helper.write_text('# original helper identity')
+                (root / 'environment').mkdir()
+                (root / 'environment/toolchain.lock.json').write_text('{}')
+                class Small(unittest.TestCase):
+                    def test_actual(self):
+                        if mutate:
+                            helper.write_text('# changed helper identity')
+                test = Small('test_actual')
+                with patch.object(ci, 'ROOT', root), patch.dict(ci.SUITES, {'source': ('test_small.py',)}), \
+                        patch.dict(ci.SUPPORT, {'source': ('isolated_case.py',)}), \
+                        patch.object(sys, 'argv', ['ci.py', 'source', '--output-directory', str(root / 'build/output')]), \
+                        patch.object(ci.unittest.TestLoader, 'discover', return_value=unittest.TestSuite([test])), \
+                        patch.object(ci.subprocess, 'run', side_effect=[subprocess.CompletedProcess([], 0, 'a' * 40), subprocess.CompletedProcess([], 0, '')]):
+                    self.assertEqual(ci.main(), 2 if mutate else 0)
+                record = json.loads((root / 'build/output/run.json').read_text())
+                if mutate:
+                    self.assertEqual(record['state'], 'tool-error')
+                    self.assertIn('inputs changed during execution', record['diagnostic'])
+                    self.assertFalse((root / 'build/output/tests.json').exists())
+                else:
+                    evidence = json.loads((root / 'build/output/tests.json').read_text())
+                    self.assertEqual(evidence['selected_test_ids'], [test.id()])
+                    self.assertEqual(evidence['tests_selected'], evidence['tests_run'])
+                    self.assertEqual(evidence['skipped'], [])
+                    self.assertEqual(evidence['test_files']['isolated_case.py'], hashlib.sha256(b'# original helper identity').hexdigest())
+
+
+class ProofSelectionTests(unittest.TestCase):
+    TOOL = 'test_verification.VerificationTests.test_actual_during_bazel_build_tool_change_invalidates_fresh_report'
+    BOUNDED = ('test_cli_proof.CliProofTests.test_real_cli_positive_checked_violation_and_freshness',
+               'test_verification.VerificationTests.test_actual_during_bazel_build_source_change_invalidates_fresh_report',
+               'test_verification.VerificationTests.test_missing_checker_reports_tool_error_without_proof')
+
+    def test_finite_selection_keeps_default_three_and_one_distinct_tool_method(self):
+        self.assertEqual(ci.BOUNDED_PROOF_TESTS, self.BOUNDED)
+        self.assertEqual(ci.PROOF_SELECTIONS, {'bounded': self.BOUNDED, 'tool-freshness': (self.TOOL,)})
+        self.assertEqual(set(run_proof_ci.PROOF_SELECTIONS), set(ci.PROOF_SELECTIONS))
+        self.assertEqual(ci.SUITES['proof'], ('test_cli_proof.py', 'test_verification.py'))
+
+    def proof_fixture(self, root, selection, *, skipped=False, wrong_id=False):
+        (root / 'environment').mkdir()
+        (root / 'environment/toolchain.lock.json').write_bytes(b'{}')
+        (root / 'tests').mkdir()
+        for name in (*ci.SUITES['proof'], *ci.SUPPORT['proof']):
+            (root / 'tests' / name).write_text('# synthetic input identity: ' + name)
+        expected = ci.PROOF_SELECTIONS[selection or 'bounded']
+        class Selected(unittest.TestCase):
+            def __init__(self, identifier):
+                super().__init__('runTest')
+                self.identifier = identifier
+
+            def id(self):
+                return self.identifier
+
+            def runTest(self):
+                if skipped:
+                    self.skipTest('required-case refusal fixture')
+        tests = unittest.TestSuite(Selected('wrong-method' if wrong_id else name) for name in expected)
+        installed = Path('/opt/cpp-contracts/toolchain.lock.json')
+        original_file, original_read = Path.is_file, Path.read_bytes
+        def is_file(path):
+            return True if path == installed else original_file(path)
+        def read(path):
+            return b'{}' if path == installed else original_read(path)
+        argv = ['ci.py', 'proof', '--output-directory', str(root / 'build/proof')]
+        if selection:
+            argv += ['--proof-selection', selection]
+        with ExitStack() as stack:
+            stack.enter_context(patch.object(ci, 'ROOT', root))
+            stack.enter_context(patch.object(sys, 'argv', argv))
+            stack.enter_context(patch.object(Path, 'is_file', is_file))
+            stack.enter_context(patch.object(Path, 'read_bytes', read))
+            stack.enter_context(patch.object(ci, 'inspect_resources', return_value={'status': 'passed', 'effective_memory_limit_bytes': 12 * 1024 ** 3}))
+            load = stack.enter_context(patch.object(ci.unittest.TestLoader, 'loadTestsFromNames', return_value=tests))
+            stack.enter_context(patch.object(ci.subprocess, 'run', side_effect=[subprocess.CompletedProcess([], 0, 'a' * 40), subprocess.CompletedProcess([], 0, '')]))
+            stack.enter_context(redirect_stderr(io.StringIO()))
+            stack.enter_context(redirect_stdout(io.StringIO()))
+            code = ci.main()
+        load.assert_called_once_with(expected)
+        return code, root / 'build/proof'
+
+    def test_actual_dispatch_retains_exact_count_ids_and_selection_in_both_modes(self):
+        for selection in (None, 'tool-freshness'):
+            with self.subTest(selection=selection), tempfile.TemporaryDirectory() as temporary:
+                code, output = self.proof_fixture(Path(temporary), selection)
+                self.assertEqual(code, 0)
+                evidence = json.loads((output / 'tests.json').read_text())
+                mode = selection or 'bounded'
+                self.assertEqual(evidence['proof_selection'], mode)
+                self.assertEqual(evidence['selected_test_ids'], list(ci.PROOF_SELECTIONS[mode]))
+                self.assertEqual(evidence['tests_selected'], len(ci.PROOF_SELECTIONS[mode]))
+                self.assertEqual(evidence['tests_run'], evidence['tests_selected'])
+                self.assertEqual(evidence['skipped'], [])
+                self.assertEqual(len(evidence['class_artifact_directories']), 1)
+                self.assertIn('cli_process.py', evidence['test_files'])
+
+    def test_required_tool_case_skip_fails_and_wrong_selected_id_never_runs(self):
+        for wrong in (False, True):
+            with self.subTest(wrong_id=wrong), tempfile.TemporaryDirectory() as temporary:
+                code, output = self.proof_fixture(Path(temporary), 'tool-freshness', skipped=not wrong, wrong_id=wrong)
+                self.assertEqual(code, 2 if wrong else 1)
+                record = json.loads((output / 'run.json').read_text())
+                if wrong:
+                    self.assertEqual(record['state'], 'tool-error')
+                    self.assertIn('exact proof selection', record['diagnostic'])
+                    self.assertFalse((output / 'tests.json').exists())
+                else:
+                    evidence = json.loads((output / 'tests.json').read_text())
+                    self.assertEqual(evidence['status'], 'failed')
+                    self.assertEqual(len(evidence['skipped']), 1)
+                    self.assertEqual(evidence['tests_run'], 1)
+
+    def test_invalid_or_nonproof_selection_refuses_before_run_or_container(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            for suite, mode in (('proof', 'arbitrary.import'), ('source', 'tool-freshness'), ('full', 'tool-freshness')):
+                with self.subTest(suite=suite, selection=mode), patch.object(sys, 'argv',
+                        ['ci.py', suite, '--output-directory', str(root / 'output'), '--proof-selection', mode]), \
+                        patch.object(ci, 'Run') as run, redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as failure:
+                    ci.main()
+                self.assertEqual(failure.exception.code, 2)
+                run.assert_not_called()
+            control = root / 'control'
+            with patch.object(sys, 'argv', ['run_proof_ci.py', '--control-directory', str(control),
+                    '--output-directory', str(root / 'output'), '--proof-selection', 'arbitrary.import']), \
+                    patch.object(run_proof_ci, 'command') as command, redirect_stderr(io.StringIO()), \
+                    self.assertRaises(SystemExit) as failure:
+                run_proof_ci.main()
+            self.assertEqual(failure.exception.code, 2)
+            command.assert_not_called()
+            self.assertFalse(control.exists())
+
+    def test_production_runner_forwards_only_finite_choice_and_preserves_caps_and_cleanup(self):
+        for selection in (None, 'tool-freshness'):
+            with self.subTest(selection=selection), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                control, output = root / 'control', root / 'output'
+                cid = 'b' * 64
+                captured = []
+                def command(arguments, **_options):
+                    if arguments[:2] == ['docker', 'create']:
+                        captured.append(arguments)
+                        return cid
+                    if arguments[:3] == ['docker', 'image', 'inspect']:
+                        return run_proof_ci.IMAGE_ID
+                    if arguments[0] == 'git' and arguments[-1] == '--git-common-dir':
+                        return '/unit/common.git'
+                    if arguments[0] == 'git' and arguments[-2:] == ['status', '--porcelain']:
+                        return ''
+                    raise AssertionError('unexpected mocked command: ' + repr(arguments))
+                client = Mock()
+                client.wait.return_value = 0
+                client.poll.return_value = 0
+                watcher = Mock()
+                watcher.is_alive.return_value = False
+                argv = ['run_proof_ci.py', '--control-directory', str(control), '--output-directory', str(output)]
+                if selection:
+                    argv += ['--proof-selection', selection]
+                with patch.object(sys, 'argv', argv), patch.object(run_proof_ci.signal, 'signal'), \
+                        patch.object(run_proof_ci, 'command', side_effect=command), \
+                        patch.object(run_proof_ci, 'frozen', return_value={'head': 'synthetic', 'files': {}}), \
+                        patch.object(run_proof_ci, 'inspect_resources', return_value={'status': 'passed'}), \
+                        patch.object(run_proof_ci.subprocess, 'Popen', return_value=client), \
+                        patch.object(run_proof_ci.threading, 'Thread', return_value=watcher), \
+                        patch.object(run_proof_ci, 'final_monitor_errors', return_value=[]), \
+                        patch.object(run_proof_ci, 'terminal_observation'), patch.object(run_proof_ci, 'recover') as recover:
+                    self.assertEqual(run_proof_ci.main(), 0)
+                self.assertEqual(len(captured), 1)
+                arguments = captured[0]
+                self.assertEqual(arguments[-1], selection or 'bounded')
+                self.assertEqual(arguments[-2], str(output))
+                self.assertEqual(arguments[-4], 'mkdir -p "$HOME"; exec python3 scripts/ci.py proof --proof-selection "$2" --output-directory "$1"')
+                for option, value in (('--cpus', '2'), ('--memory', '12g'), ('--memory-swap', '12g'), ('--pids-limit', '1024')):
+                    self.assertEqual(arguments[arguments.index(option) + 1], value)
+                self.assertIn('CPP_CONTRACTS_TEST_BUILD_JOBS=1', arguments)
+                self.assertIn('CPP_CONTRACTS_TEST_BUILD_MEMORY_MB=12000', arguments)
+                client.wait.assert_called_once_with(timeout=5400)
+                recover.assert_called_once_with(control)
+                record = json.loads((control / 'command.json').read_text())
+                self.assertEqual(record['proof_selection'], selection or 'bounded')
+                self.assertEqual(record['timeout_seconds'], 5400)
+
+    def test_independent_workflow_job_uses_existing_runner_identity_bounds_and_valid_shell(self):
+        workflow = (Path(__file__).parents[1] / '.github/workflows/contract-checks.yml').read_text()
+        before, separator, job = workflow.partition('\n  tool-freshness-regression:\n')
+        self.assertTrue(separator)
+        self.assertNotIn('--proof-selection', before)
+        for text in ('runs-on: ubuntu-24.04', 'timeout-minutes: 120', 'persist-credentials: false',
+                     '--proof-selection tool-freshness', '5700s python3 scripts/run_proof_ci.py',
+                     '1200s docker pull', '--kill-after=180s', '120s python3 scripts/run_proof_ci.py',
+                     '--recover --control-directory build/ci/tool-freshness-control',
+                     'name: contract-tool-freshness-', 'build/ci/tool-freshness/retained',
+                     'build/ci/tool-freshness-preflight.json', '837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e',
+                     run_proof_ci.IMAGE_ID):
+            self.assertIn(text, job)
+        for text in ('self-hosted', 'secrets.', '--privileged', 'docker.sock'):
+            self.assertNotIn(text, job)
+        blocks, current = [], None
+        for line in workflow.splitlines():
+            if line == '        run: |':
+                if current is not None:
+                    blocks.append('\n'.join(current))
+                current = []
+            elif current is not None and line.startswith('          '):
+                current.append(line[10:])
+            elif current is not None:
+                blocks.append('\n'.join(current))
+                current = None
+        if current is not None:
+            blocks.append('\n'.join(current))
+        self.assertEqual(len(blocks), 7)
+        for block in blocks:
+            subprocess.run(['bash', '-n'], input=block, text=True, check=True, timeout=5)
+
+
+if __name__ == '__main__':
+    unittest.main()
