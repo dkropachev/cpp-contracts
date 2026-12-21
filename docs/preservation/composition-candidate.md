@@ -3,9 +3,9 @@
 This is a preparation plan for issue #15, not a checked composition receipt.
 The dependency baseline is accepted main
 `54787b180509f7ad21088f2d971283f3831af786`, normally merged into the
-preservation branch after `49c483f`. The lifetime implementation remains the
-published `34b0ac4c406bfe93500a6befebe760464a92b126` tree. Its forthcoming
-generic evidence integration is not part of this baseline.
+preservation branch after `49c483f`, and published lifetime
+`20d37810c84c064d0fab93f542c9cabbfbd2209d`. The original `49c483f` source
+proofs remain historical evidence at their exact earlier implementation pin.
 
 ## Finite first selection
 
@@ -105,13 +105,16 @@ freshness. The next candidate should consume its clean public pin when available
 instead of introducing another selector. Until then, no selected-root production
 verification invocation is available on this baseline.
 
-For the published lifetime baseline here, the extension has no generic evidence
-collector, so omit `source_evidence`. Accepted verification requires an explicit
-collector only when it is the exact selected `extension.evidence` and its stable
-identity is bound by the extension. Integrate the next published lifetime
-collector normally before using that protocol. Raw initial/final snapshots and
-receipts are retained observations, never proof verdicts. The independent AST
-and source/V builtin receipts remain required separately.
+The published lifetime baseline provides `LifetimeEvidence`. Configure its exact
+`builtin_targets`, pass the same instance as `source_evidence` to the preservation
+strategy and shared verifier, and retain initial/final evidence. The delegate's
+installed component adapter selects the actual base Code reifier and its
+configured extension validator; the AST Action reifier remains separate. The
+same collector must be the exact selected `extension.evidence` and its stable
+identity must be bound by the extension. Omitting the collector remains valid
+only when the selected extension has none. Raw snapshots and receipts are
+retained observations, never proof verdicts. The independent AST and source/V
+builtin receipts remain required separately.
 
 ## Proposed resource envelope and acceptance record
 

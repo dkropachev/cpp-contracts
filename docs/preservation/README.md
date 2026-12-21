@@ -102,6 +102,11 @@ proofs. `state_operand.require_current_literal_operand_inputs(project)` checks
 the retained original/imported module and mount inputs only; it does not verify
 the equalities or certify a caller-authored manifest. See the
 [composition candidate](composition-candidate.md) for the pending actual checks.
+An optional installed lifetime `source_evidence` collector is passed unchanged
+through the strategy to its delegate. The same instance must be supplied to the
+shared verifier, which retains its raw initial/final observations. Target Code
+reification uses the delegate's exact configured base validator and extraction
+identity; this transport never changes the independent AST source semantics.
 The report remains globally `unproved`. It does not establish machine ABI,
 backend, process or compiler composition, or prove the retained source contract.
 

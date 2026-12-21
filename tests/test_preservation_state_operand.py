@@ -91,6 +91,7 @@ class LiteralStateProductionGeneratorTests(unittest.TestCase):
     def setUpClass(cls):
         from test_lifetime_components import prepare_source
         from cpp_contracts.preservation.strategy import StateCorrespondenceStrategy
+        from cpp_contracts.lifetime.evidence import LifetimeEvidence
         from cpp_contracts.verification.check import source_inputs
         retained = os.environ.get("CPP_CONTRACTS_TEST_ARTIFACTS")
         if retained:
@@ -100,8 +101,10 @@ class LiteralStateProductionGeneratorTests(unittest.TestCase):
             temporary = tempfile.TemporaryDirectory(); cls.addClassCleanup(temporary.cleanup)
             cls.directory = Path(temporary.name)
         cls.inputs, cls.options = prepare_source(cls.directory / "source", fixtures=Path(__file__).parent / "fixtures/preservation")
-        cls.strategy = StateCorrespondenceStrategy(*cls.inputs, **cls.options)
-        cls.ir, cls.contracts, cls.joined = source_inputs(*cls.inputs, extension=cls.strategy.extension, **cls.options)
+        cls.evidence = LifetimeEvidence()
+        cls.strategy = StateCorrespondenceStrategy(*cls.inputs, source_evidence=cls.evidence, **cls.options)
+        cls.ir, cls.contracts, cls.joined = source_inputs(*cls.inputs, extension=cls.strategy.extension,
+            source_evidence=cls.evidence, evidence_directory=cls.directory / "source-evidence", **cls.options)
         function = next(f for f in cls.ir["profiles"][0]["functions"] if f["qualified_name"] == "preservation::wrap")
         cls.function = function
         cls.args = cls.ir, "c++23-dev", function["id"], cls.joined["c++23-dev", function["id"]], cls.contracts
@@ -141,7 +144,11 @@ class LiteralStateProductionGeneratorTests(unittest.TestCase):
         class DifferentReifier(Reify):
             pass
         def substituted(ir, profile_id, function_id, contract, contracts):
-            return DifferentReifier(ir, profile_id, function_id, contracts)
+            actual = self.strategy._base_target(ir, profile_id, function_id, contracts)
+            # Even byte-identical output from a substitute class cannot pass
+            # the full emitter's exact installed-base boundary.
+            actual.__class__ = DifferentReifier
+            return actual
         project = self.directory / "different-reifier"
         with patch.object(self.strategy, "target_model", side_effect=substituted):
             with self.assertRaisesRegex(BackendUnsupported, "actual base Code reifier"):

@@ -32,14 +32,15 @@ class StateCorrespondenceStrategy:
 
     def __init__(self, source_root, compilation_database, profiles, toolchain_lock, *,
                  selected_profiles=None, include_prefixes=(".",), exclude_prefixes=(),
-                 parse_excluded_translation_units=False, library=None, expected_outcomes=None, builtin_targets=()):
+                 parse_excluded_translation_units=False, library=None, expected_outcomes=None, builtin_targets=(),
+                 source_evidence=None):
         self.inputs = tuple(Path(p).resolve() for p in (source_root, compilation_database, profiles, toolchain_lock))
         self.options = {"selected_profiles": list(selected_profiles) if selected_profiles is not None else None,
                         "include_prefixes": list(include_prefixes), "exclude_prefixes": list(exclude_prefixes),
                         "parse_excluded_translation_units": parse_excluded_translation_units, "library": library}
         self.builtin_receipts = []
         self.delegate = LifetimeStrategy(expected_outcomes=expected_outcomes, builtin_targets=builtin_targets,
-                                         builtin_receipts=self.builtin_receipts)
+                                         builtin_receipts=self.builtin_receipts, source_evidence=source_evidence)
         self.builtin_targets = self.delegate.builtin_targets
         self.extension = self.delegate.extension
         self.external_assumptions = tuple(dict.fromkeys((*self.external_assumptions, *self.delegate.external_assumptions)))
@@ -61,7 +62,18 @@ class StateCorrespondenceStrategy:
         return source_model(observation)
 
     def target_model(self, ir, profile_id, function_id, contract, contracts):
-        return Reify(ir, profile_id, function_id, contracts)
+        return self._base_target(ir, profile_id, function_id, contracts)
+
+    def _base_target(self, ir, profile_id, function_id, contracts, *, context=None):
+        adapter = self.delegate.component_adapter
+        options = {}
+        if adapter is not None:
+            if adapter.Reifier is not Reify:
+                raise Unsupported("source correspondence needs the actual base Code reifier")
+            options = {"validator": adapter.validate, "implementation": lambda: adapter.current_implementation(
+                selected_definitions=tuple(ir.get("selected_definitions", [])),
+                native_lifecycle_owners=tuple(ir.get("native_lifecycle_owners", [])))}
+        return Reify(ir, profile_id, function_id, contracts, context=context, **options)
 
     def extra_relations(self, source, target, pairs, mapping, ordinal, root):
         return (), ()
