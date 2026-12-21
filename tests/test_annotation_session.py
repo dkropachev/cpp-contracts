@@ -16,6 +16,7 @@ from cpp_contracts.contracts import scaffold, lint
 from cpp_contracts.contracts import source as source_module
 from cpp_contracts.coverage import bootstrap, check
 import test_durable_inventory as fixtures
+from isolated_case import is_child, run_case
 
 
 class AnnotationSessionTests(unittest.TestCase):
@@ -25,6 +26,9 @@ class AnnotationSessionTests(unittest.TestCase):
     read_report = fixtures.DurableInventoryTests.read_report
 
     def setUp(self):
+        if (self._testMethodName == 'test_other_thread_uses_original_source_types_and_not_session_cache'
+                and not is_child(self.id())):
+            return
         fixtures.DurableInventoryTests.setUp(self)
         destination = os.environ.get('CPP_CONTRACTS_ANNOTATION_SESSION_ARTIFACTS')
         if destination:
@@ -175,6 +179,9 @@ class AnnotationSessionTests(unittest.TestCase):
                     session.lint()
 
     def test_other_thread_uses_original_source_types_and_not_session_cache(self):
+        if not is_child(self.id()):
+            run_case(self.id(), timeout=180)
+            return
         self.extract(durable=True)
         report = self.read_report()
         with self.session() as session:

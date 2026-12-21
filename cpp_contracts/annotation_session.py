@@ -35,6 +35,7 @@ _BASE_CLANG = source_module.Clang
 _BASE_QUERY = native_roles._capture_query
 GUARD_QUERIES = ("set traversal AsIs", "set bind-root false", "match decl(unless(decl()))")
 GUARD_TRANSPORT = "annotation-source-currentness-v1"
+_TRANSACTION_LIMIT = 64 * 1024 * 1024
 _CONTEXT = {"backend_fingerprint", "toolchain", "source_root", "working_directory", "source", "arguments",
             "dependencies", "driver_only_dependencies", "semantic_read_guard", "compilation_diagnostics",
             "preprocessing", "vfs"}
@@ -325,7 +326,17 @@ class AnnotationSession:
                    "captures": self._captures, "operations": self._operations, "error": error}
         receipt["fingerprint"] = stream_digest(receipt)
         temporary = self.output / "transaction.json.writing"
-        temporary.write_text(json.dumps(receipt, sort_keys=True, indent=2) + "\n")
+        total = 0
+        with temporary.open("wb") as stream:
+            for chunk in json.JSONEncoder(sort_keys=True, indent=2).iterencode(receipt):
+                encoded = chunk.encode()
+                total += len(encoded)
+                if total > _TRANSACTION_LIMIT:
+                    raise AnnotationSessionError("session manifest exceeds its bound")
+                stream.write(encoded)
+            if total + 1 > _TRANSACTION_LIMIT:
+                raise AnnotationSessionError("session manifest exceeds its bound")
+            stream.write(b"\n")
         os.replace(temporary, self.output / "transaction.json")
 
     def _call(self, name, function, *args):
@@ -450,8 +461,8 @@ def validate_session_receipt(directory):
     file_stamps = {}
     with _regular(manifest) as stream:
         manifest_stamp = stamp(os.fstat(stream.fileno()))
-        content = stream.read(64 * 1024 * 1024 + 1)
-        if len(content) > 64 * 1024 * 1024:
+        content = stream.read(_TRANSACTION_LIMIT + 1)
+        if len(content) > _TRANSACTION_LIMIT:
             raise AnnotationSessionError("session manifest exceeds its bound")
         receipt = json.loads(content)
         original_manifest_hash = hashlib.sha256(content).hexdigest()

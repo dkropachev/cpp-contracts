@@ -1,8 +1,8 @@
 # Draft: one source-type recovery per annotation transaction
 
-The exact adapter and fixture bytes passed all 16 bounded tests in the accepted
+The preceding adapter and fixture revision passed all 16 bounded tests in the accepted
 pinned image in 87.957 seconds with producer af068fb7f2dc0f4d6ce2e1ad71847426a03e7288.
-That historical result does not validate later producer changes; the current
+That historical result does not validate later adapter, fixture or producer changes; the current
 closure still needs its own bounded validation. Default inventory/scaffold/lint/
 coverage APIs and their producer-bound implementation files are unchanged.
 

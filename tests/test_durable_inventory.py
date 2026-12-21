@@ -14,6 +14,7 @@ import tempfile
 import tracemalloc
 import unittest
 from unittest.mock import patch
+from isolated_case import is_child, run_case
 
 from cpp_contracts.inventory import inventory
 from cpp_contracts.inventory.durable import (DurableError, DurableInventory, _Database, _DiskEntries, _DiskList,
@@ -63,6 +64,9 @@ class DurableStorageTests(unittest.TestCase):
             list(array)
 
     def test_stream_hash_does_not_accumulate_the_logical_json_string(self):
+        if not is_child(self.id()):
+            run_case(self.id(), timeout=30)
+            return
         # 64 MiB of string contents plus 193 bytes of JSON framing. This tests
         # serialization storage, not fabricated compiler inventory evidence.
         value = 'x' * (1024 * 1024)
