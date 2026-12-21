@@ -3,7 +3,6 @@ import json
 from pathlib import Path
 
 from cpp_contracts.inventory.extract import digest
-from cpp_contracts.lifetime.algebra import Reify
 from cpp_contracts.lifetime.verification import LifetimeStrategy
 from .generate import Unsupported
 from .loop_generate import declarations, SEMANTICS
@@ -14,11 +13,15 @@ from .strategy import StateCorrespondenceStrategy
 class LoopCorrespondenceStrategy(StateCorrespondenceStrategy):
     external_assumptions = (*StateCorrespondenceStrategy.external_assumptions, "restricted-cpp-ast-loop-model-v1")
     def __init__(self, *inputs, loop_bounds, source_bound=2, **options):
+        if options.get("builtin_targets"):
+            raise ValueError("source-loop builtin composition has no independent rule")
         if type(source_bound) is not int or not 0 <= source_bound <= 8:
             raise ValueError("source proof expansion bound must be an integer from zero through eight")
         super().__init__(*inputs, **options)
         self.source_bound = source_bound
-        self.delegate = LifetimeStrategy(expected_outcomes=self.delegate.expected_outcomes, loop_bounds=loop_bounds)
+        self.delegate = LifetimeStrategy(expected_outcomes=self.delegate.expected_outcomes, loop_bounds=loop_bounds,
+                                         source_evidence=self.delegate.source_evidence)
+        self.extension = self.delegate.extension
 
     def identity(self):
         data = {**super().identity(), "source_loop_bound": self.source_bound, "source_loop_semantics": SEMANTICS}
@@ -29,7 +32,7 @@ class LoopCorrespondenceStrategy(StateCorrespondenceStrategy):
         return AstLoop(observation, bound=self.source_bound, invariants=contract["predicates"]["loop-invariant"])
 
     def target_model(self, ir, profile_id, function_id, contract, contracts):
-        return Reify(ir, profile_id, function_id, contracts, context={"loop_bounds": self.delegate.loop_bounds,
+        return self._base_target(ir, profile_id, function_id, contracts, context={"loop_bounds": self.delegate.loop_bounds,
             "loop_invariants": contract["predicates"]["loop-invariant"]})
 
     def extra_relations(self, source, target, pairs, mapping, ordinal, root):

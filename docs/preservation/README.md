@@ -72,6 +72,71 @@ generated model copies, both during assessment and on a later freshness check.
 Artifacts must remain immutable; publication and
 the digest/checking implementation remain trusted.
 
+`cpp_contracts.preservation.operand.assess_scalar_operand` joins a fresh scalar
+source assessment to an existing literal AnTT operand. Alongside the four source
+input paths, output directory and concrete `AnTTTools`, it requires
+`operand_directory` (actual `Lib.antt` and `Scalar.antt`), `operand_namespace`,
+`original_ir`, `original_binding`, `profile_id` and canonical `target_id`.
+The original IR and binding must match the freshly extracted entire function,
+typed contract, source revision, machine types, toolchain and observing context.
+All original source targets remain in the embedded source assessment.
+Checker failures in that assessment or any operand relation retain a top-level
+`tool-error`; successful component checks remain globally `unproved`.
+
+The actual operand modules are copied unchanged under their original namespace;
+only package declarations needed to import that namespace are generated. The
+scalar interpretation must be the installed public semantics. Three mandatory
+roots check AST→V, AST→imported operand and V→imported operand, universally over
+the original unsigned machine domains. The independent AST reifier supplies the
+source term; the existing serializer supplies V. Hashes identify the imported
+bytes while actual AnTT and both kernels establish equality with no axioms.
+
+Full `StateCorrespondenceStrategy.generate` also emits literal-state operand
+obligations. It imports the actual generated `specs/` module tree unchanged under
+`Rattle.checked.specs`; package wrappers make that original namespace importable.
+It adds `ir_to_mir_operand` for every Nat store selector, a separate arbitrary-tail
+equality, and `ast_to_mir_operand_context_N` using the same complete state relation
+as `ast_to_ir_context_N`, including retained root-parameter values. The target
+must be the actual base lifetime `Reify`; the independent AST Action model is
+never substituted for Code or passed through a base-reifier guard. Component-only
+generation adds no MIR operand or MIR assertion. Generated goals are not checked
+proofs. `state_operand.require_current_literal_operand_inputs(project)` checks
+the retained original/imported module and mount inputs only; it does not verify
+the equalities or certify a caller-authored manifest. See the
+[composition candidate](composition-candidate.md) for the pending actual checks.
+An optional installed lifetime `source_evidence` collector is passed unchanged
+through the strategy to its delegate. The same instance must be supplied to the
+shared verifier, which retains its raw initial/final observations. Target Code
+reification uses the delegate's exact configured base validator and extraction
+identity; this transport never changes the independent AST source semantics.
+
+`LiteralStateSourceStrategy` in `preservation.source_stage` is the explicit
+installed source-stage variant. Its `generate_source_contracts` invokes full
+generation, keeps the actual literal modules and full-store obligations, and
+requires the manifest to enumerate all generated and imported project inputs.
+Pass it to the shared `assess_source_contracts` with the exact same installed
+evidence collector. The shared driver owns source-scope checking and final whole
+input freshness; the global report remains `unproved` and no MIR command runs.
+Optional `checked_targets=((profile_id, canonical_id),)` changes proof dispatch
+only: all source/contract functions remain present and unselected entries stay
+unproved. This variant does not change ordinary State component generation.
+
+`preservation.launch` supplies the held component runner's bounded container
+supervision. Every mutation requires the invocation's exact name, nonce, plan,
+image and full CID. Create intent is retained before contacting Docker; partial
+creation can be recovered by that same identity. Missing-name observations
+after an unknown create do not prove absence. Primary failure/signal and cleanup
+failure remain separate, and incomplete cleanup prevents a successful launch.
+These are driver lifecycle controls, not evidence that source or MIR goals hold.
+The report remains globally `unproved`. It does not establish machine ABI,
+backend, process or compiler composition, or prove the retained source contract.
+
+`require_current_scalar_operand_inputs` additionally checks literal operand,
+original IR/binding, imported package, theorem, log and source freshness. A
+changed operand or observing command cannot reuse the previous relation.
+Wrong operands that do not satisfy the equality remain rejected obligations;
+their rejection is not a checked negative theorem or a source violation.
+
 The trusted base explicitly includes Clang parsing/type checking, low-level AST
 capture, the adequacy of this restricted C++ AST model, IR reification and the
 declared interpreter semantics, AnTT elaboration/kernels/native Nat, installed
@@ -105,6 +170,14 @@ noexcept termination, ordinary finite internal calls, explicit records and recur
 constructors, move constructors, methods, destructors, default member
 initializers and reverse completed-object cleanup on normal and exceptional
 paths. Each call body comes from its original canonical source definition.
+The explicit helper rule introduced in v4 executes free helpers returning their
+sole same-record reference parameter. Original helper effects and throws run
+before the caller's move construction or member access. The source declaration,
+return operand, exact record type and canonical call context determine the
+alias; no helper name or unproved identity axiom supplies it. Multiple effectful
+arguments remain unsupported because their permitted evaluation orders need
+another rule. Bodyless compiler builtins and unavailable template definitions
+do not inherit this explicit-body rule.
 Recursion, virtual/implicit/defaulted members, bases,
 temporaries, arrays and placement allocation remain pending. The stateful
 entry point keeps loops unsupported; the explicit loop entry point below also
@@ -113,7 +186,7 @@ representatives plus `zero_argument_cleanup` remain checked alongside six
 additional nested-record representatives.
 
 Every static allocation-failure and exception-storage choice is explicit.
-The v3 relation quantifies **all natural environmental values**, with zero
+The v5 relation quantifies **all natural environmental values**, with zero
 meaning success and every successor meaning failure. This is the exact public
 IR interpreter domain and includes every u64 environment argument of the
 generated MIR contract. The generic checked `ast_failure_nonzero` lemma supports
@@ -122,6 +195,30 @@ normalization bridge is used. Original source parameters remain universally quan
 actual machine domains. No failure choice or source input is excluded to make
 the check pass. Actual compiler-MIR composition of the full source relation
 required by #15 is not complete.
+
+`assess_stateful(..., builtin_targets=(canonical_id,))` and
+`StateCorrespondenceStrategy(..., builtin_targets=(canonical_id,))` explicitly
+enable the pinned Clang reference primitive. The default keeps bodyless calls
+incomplete. `capture` invokes the public factual producer on its own original
+live TU, independently of the IR Lowerer, and binds original owner/callee,
+numeric builtin 998, canonical record types, argument/call spans and observing
+context. Stable descriptors remain in the source observations; complete native
+JSON/query receipts are retained separately in compressed evidence and checked
+for integrity and descriptor binding. Raw pointer IDs never become stable
+semantic identities.
+
+`AstBuiltinRecords` evaluates the actual argument recursively, including real
+helper effects and exceptions, then returns its original object as an xvalue
+under the explicit `clang-ca7933-builtin-move-998-v1` frontend assumption. It
+does not invent a callable body for `std::move`, use a name-based identity rule,
+or read V to derive the source action. After both programs are independently
+built, every factual occurrence is joined to the same descriptor and canonical
+V call context. Source/fact/producer/configuration/raw-receipt changes invalidate
+freshness. `require_current_inputs` needs the same explicit `builtin_targets`.
+This rule does not admit defaulted members, NRVO, unavailable template bodies,
+macro builtin occurrences or builtin/loop composition. Those need separate
+independent rules and preservation obligations. All outcomes remain globally
+unproved pending the actual compiler-MIR and complete representative chain.
 
 Source-object addresses deliberately differ from IR addresses. The checked
 relation covers outcome status, normal/exception payload, canonical exception
@@ -262,3 +359,47 @@ the actual relation. These source-model components and their shared public V
 obligations do not establish actual V→Rattle MIR preservation, ISO C++ model
 adequacy or executable behavior. Unsupported implicit/defaulted construction,
 bases, virtual dispatch and temporaries still propagate as unsupported.
+
+## Selected exceptional full-MIR regression
+
+The finite `preservation-exceptional` proof selection runs only
+`test_preservation_full_mir.PreservationFullMirTests.test_original_exceptional_complete_state_to_actual_mir`.
+It uses the ordinary lifetime fixture and the installed
+`LiteralStateSourceStrategy` with the shared `verify(..., checked_targets=...)`
+API. The selected function is the original `exceptional(unsigned)` body, including
+its allocation, actual constructor/destructor, conditional delete and cleanup
+count, unwind and unsigned catch. All 84 source entries remain inputs; 83 stay
+unproved. No C++ fixture or generated target binary is executed.
+
+The fixture records the original C++ bytes and every nonbinding annotation byte.
+It also checks all canonical binding fields except the two profile input and
+dependency fingerprints, which must come from the actual fresh observing context.
+A hosted fixture has its own retained Git revision and compilation directory;
+it is never reported as the historical `67479544` source repository. The source
+parameter retains its full `uint32` domain. Environmental choices are arbitrary
+Nat in the source theorems and `u64` in the generated Rattle function. The complete
+ten-object correspondence, 72 target store cells and arbitrary selector tail
+remain required.
+
+The test performs one full shared verification call. That call checks fresh
+source obligations in its new project before completing the actual MIR and
+action-graph checks. It does not rerun a standalone source assessment or import
+old proof statuses/caches. Actual initial/final whole IR, contracts, independent
+AST, raw evidence, model/tool identities and literal module inputs must agree.
+Success is a selected conditional MIR result under the declared source-model and
+compiler trust base, with global status incomplete. It does not establish a
+normal C++ binary, backend/ABI/process assurance, or completion of issue #15.
+
+The existing contract-checks workflow exposes this case only through its explicit
+manual selection. That selection suppresses its other contract jobs for the
+request; ordinary PR/push and standard-manual jobs keep their existing behavior.
+It uses the accepted immutable public image and the existing monitored 2 CPU,
+12 GiB total memory/swap runner, one Bazel job, 12000 MiB scheduling bound and
+5400-second runner limit. A data-only job step also retains interrupted positive
+inputs and logs after exact owned cleanup; it never reruns a test or changes the
+original failure result. A skip or a missing/changed registered helper or fixture
+fails the selection. Generated inputs, actual logs, checked artifacts, resource
+and owned cleanup records are retained by the existing CI mechanism. Private
+Bazel trees and Git metadata are excluded; regular standalone proof-cache files
+follow the existing retention mechanism and are never used as a subsequent proof
+input. Defining this selection is not a claim that it has run or passed.

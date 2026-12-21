@@ -11,6 +11,25 @@ from .state import action, followed, number, read, save, same, source_type, term
 class AstRecords(AstClosure):
     constructing, alive, destroying, dead = 11, 12, 13, 14
 
+    def function(self, observation, arguments, site, receiver=None):
+        previous = getattr(self, "reference_return_parameter", None)
+        result = observation["result_type"]
+        self.reference_return_parameter = None
+        if result["clang_kind"] in {103, 104}:
+            parameters = [node for node in observation["tree"]["children"] if node["kind"] == "ParmDecl"]
+            if (receiver is not None or observation["tree"]["kind"] != "FunctionDecl" or len(parameters) != 1
+                    or parameters[0]["type"]["clang_kind"] not in {103, 104}
+                    or self.record_type(parameters[0]["type"]["referent"]) != self.record_type(result["referent"])):
+                raise Unsupported("source reference result needs one exact same-record reference parameter")
+            self.reference_return_parameter = parameters[0]["declaration"]
+        try:
+            return super().function(observation, arguments, site, receiver)
+        finally:
+            self.reference_return_parameter = previous
+
+    def callable_result(self, result_type):
+        return super().callable_result(result_type) or self.reference_return_parameter is not None
+
     def record_type(self, raw):
         definition = self.record_definitions.get(raw.get("record", {}).get("id"))
         if raw["volatile"] or definition is None or definition["kind"] not in {"StructDecl", "ClassDecl"}:
@@ -79,6 +98,7 @@ class AstRecords(AstClosure):
 
     def callable_prefix(self, observation, extras, receiver):
         kind = observation["tree"]["kind"]
+        extras = [node for node in extras if node["kind"] not in {"TypeRef", "NamespaceRef"}]
         if receiver is None:
             return super().callable_prefix(observation, extras, receiver)
         if observation["record_owner"] != receiver["type"]["id"]:
@@ -87,7 +107,6 @@ class AstRecords(AstClosure):
                        if member["target_id"] == observation["target_id"]), None)
         if member is None or member["defaulted"] or member["deleted"] or member["virtual"]:
             raise Unsupported("source member has no explicit statically dispatched body")
-        extras = [node for node in extras if node["kind"] not in {"TypeRef", "NamespaceRef"}]
         if kind != "CXXConstructor":
             if extras:
                 raise Unsupported("source member attribute needs another rule")
@@ -144,18 +163,40 @@ class AstRecords(AstClosure):
         # completed members unwind; a destructor always destroys its members.
         return action("constructor_body", source_body, cleanup) if observation["tree"]["kind"] == "CXXConstructor" else action("finally_do", source_body, cleanup)
 
-    def record_value(self, node):
+    def record_operand(self, node):
+        """Execute original alias-producing expressions before using the object.
+
+        The binding follows the original declaration, not a V receiver. A helper
+        must return that sole reference parameter through its actual body.
+        """
         children = [child for child in node["children"] if child["kind"] not in {"TypeRef", "NamespaceRef"}]
         if node["kind"] in {"UnexposedExpr", "ParenExpr", "CXXStaticCastExpr", "CStyleCastExpr"} and len(children) == 1:
-            return self.record_value(children[0])
+            pre, binding = self.record_operand(children[0])
+            raw = node["type"].get("referent", node["type"])
+            if self.record_type(raw) != binding["type"]:
+                raise Unsupported("source alias conversion changes the canonical record type")
+            return pre, binding
+        if node["kind"] == "CallExpr":
+            definition = self.definitions.get(node.get("callee"))
+            arguments = node.get("arguments")
+            if (definition is None or node.get("callee_kind") != "FunctionDecl" or arguments is None
+                    or len(arguments) != 1 or definition["result_type"]["clang_kind"] not in {103, 104}):
+                raise Unsupported("source record helper lacks its original reference-result definition")
+            pre, binding = self.record_operand(arguments[0])
+            if self.record_type(definition["result_type"]["referent"]) != binding["type"]:
+                raise Unsupported("source helper result differs from the actual argument record")
+            destination = self.fresh_address()
+            body = self.function(definition, [binding], node["source"])
+            return followed(pre, self.record_access(binding), action("call_function", body, destination),
+                action("defined_when", same(read(destination), number(binding["address"])))), binding
         if node["kind"] == "MemberRefExpr" and node.get("declaration_kind") == "FieldDecl":
-            parent = self.record_value(children[0]) if len(children) == 1 else self.receiver if not children else None
+            pre, parent = self.record_operand(children[0]) if len(children) == 1 else (action("nothing"), self.receiver if not children else None)
             field = parent["fields"].get(node["declaration_usr"]) if parent else None
             definition = next((item for item in self.record_definitions[parent["type"]["id"]]["fields"]
                                if item["declaration_usr"] == node["declaration_usr"]), None) if parent else None
             if field is None or definition is None or definition["declaration"] != node["declaration"] or field["type"]["kind"] != "record":
                 raise Unsupported("source subobject differs from the original receiver FieldDecl")
-            return field
+            return pre, field
         if node["kind"] == "CXXThisExpr" and not children:
             binding = self.receiver
         elif node["kind"] == "DeclRefExpr" and not children:
@@ -164,7 +205,7 @@ class AstRecords(AstClosure):
             raise Unsupported("source record expression needs another alias rule")
         if binding is None or binding["type"]["kind"] != "record":
             raise Unsupported("source record reference has no original bound object")
-        return binding
+        return action("nothing"), binding
 
     def record_access(self, binding):
         address = binding["address"]
@@ -181,25 +222,25 @@ class AstRecords(AstClosure):
             return super().place(node)
         if len(node["children"]) > 1:
             raise Unsupported("source member receiver shape is ambiguous")
-        receiver = self.record_value(node["children"][0]) if node["children"] else self.receiver
+        pre, receiver = self.record_operand(node["children"][0]) if node["children"] else (action("nothing"), self.receiver)
         if receiver is None:
             raise Unsupported("source implicit receiver is absent")
         field = receiver["fields"].get(node["declaration_usr"])
         if field is None or field["declaration"] != node["declaration"]:
             raise Unsupported("source field canonical declaration does not belong to actual receiver")
-        return self.record_access(receiver), number(field["address"])
+        return followed(pre, self.record_access(receiver)), number(field["address"])
 
     def call(self, node, receiver=None):
         identity = node.get("callee")
         if identity not in self.definitions or node.get("arguments") is None:
             raise Unsupported("source call lacks independently captured canonical definition/arguments")
-        if any(not self.pure_argument(argument) for argument in node["arguments"]):
+        if len(node["arguments"]) > 1 and any(not self.pure_argument(argument) for argument in node["arguments"]):
             raise Unsupported("source member/constructor argument effects need permitted-order rules")
         prefix, arguments = [], []
         for argument in node["arguments"]:
             if argument["type"]["clang_kind"] in {103, 104, 105}:
-                binding = self.record_value(argument)
-                prefix.append(self.record_access(binding))
+                pre, binding = self.record_operand(argument)
+                prefix.extend([pre, self.record_access(binding)])
                 arguments.append(binding)
             else:
                 pre, value = self.expression(argument)
@@ -265,19 +306,33 @@ class AstRecords(AstClosure):
             members = [child for child in node["children"] if child["kind"] == "MemberRefExpr"]
             if len(members) != 1 or len(members[0]["children"]) > 1:
                 raise Unsupported("source member call lacks a unique original receiver")
-            receiver = self.record_value(members[0]["children"][0]) if members[0]["children"] else self.receiver
+            receiver_pre, receiver = self.record_operand(members[0]["children"][0]) if members[0]["children"] else (action("nothing"), self.receiver)
             if node["callee_kind"] == "CXXDestructor":
                 if node["callee"] != receiver["type"]["destructor"] or node["arguments"]:
                     raise Unsupported("source explicit destructor canonical target differs")
-                return self.destroy(receiver, node["source"]), number(0)
+                return followed(receiver_pre, self.destroy(receiver, node["source"])), number(0)
             pre, value = self.call(node, receiver)
-            return followed(self.record_access(receiver), pre), value
+            return followed(receiver_pre, self.record_access(receiver), pre), value
         if node["kind"] == "CallExpr" and any(argument["type"]["clang_kind"] in {103, 104, 105}
                 for argument in (node.get("arguments") or [])):
             return self.call(node)
         return super().expression(node)
 
     def statement(self, node):
+        if node["kind"] == "ReturnStmt" and self.result_type["clang_kind"] in {103, 104}:
+            if len(node["children"]) != 1 or self.reference_return_parameter is None:
+                raise Unsupported("source reference return lacks its original sole parameter")
+            operand = node["children"][0]
+            while operand["kind"] in {"UnexposedExpr", "ParenExpr", "CXXStaticCastExpr", "CStyleCastExpr"}:
+                children = [child for child in operand["children"] if child["kind"] not in {"TypeRef", "NamespaceRef"}]
+                if len(children) != 1:
+                    raise Unsupported("source reference return has an ambiguous category conversion")
+                operand = children[0]
+            if (operand["kind"] != "DeclRefExpr"
+                    or operand["declaration"] != self.reference_return_parameter):
+                raise Unsupported("source reference return must name its actual sole reference parameter")
+            pre, binding = self.record_operand(node["children"][0])
+            return followed(pre, self.record_access(binding), action("exit_with", 1, number(binding["address"]), number(0)))
         if node["kind"] == "CompoundStmt":
             enclosing, self.active = self.active, []
             body = followed(*(self.statement(child) for child in node["children"]))

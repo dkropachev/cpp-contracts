@@ -41,7 +41,8 @@ BOUNDED_PROOF_TESTS = ("test_cli_proof.CliProofTests.test_real_cli_positive_chec
     "test_verification.VerificationTests.test_actual_during_bazel_build_source_change_invalidates_fresh_report",
     "test_verification.VerificationTests.test_missing_checker_reports_tool_error_without_proof")
 PROOF_SELECTIONS = {"bounded": BOUNDED_PROOF_TESTS,
-    "tool-freshness": ("test_verification.VerificationTests.test_actual_during_bazel_build_tool_change_invalidates_fresh_report",)}
+    "tool-freshness": ("test_verification.VerificationTests.test_actual_during_bazel_build_tool_change_invalidates_fresh_report",),
+    "preservation-exceptional": ("test_preservation_full_mir.PreservationFullMirTests.test_original_exceptional_complete_state_to_actual_mir",)}
 SUITES = {"source": SOURCE_FILES, "proof": ("test_cli_proof.py", "test_verification.py"), "full": FULL_PROOF_FILES}
 SUPPORT = {"source": ("contract_fixture.py", "cli_process.py", "isolated_case.py", "test_cli_proof.py",
                "fixtures/coverage/api.cc", "fixtures/coverage/api.hh", "fixtures/contracts/api.cc", "fixtures/contracts/api.hh",
@@ -49,10 +50,18 @@ SUPPORT = {"source": ("contract_fixture.py", "cli_process.py", "isolated_case.py
            "proof": ("cli_process.py",), "full": ("cli_process.py",)}
 
 
-def registered_inputs(suite):
+PROOF_SELECTION_INPUTS = {
+    "preservation-exceptional": ("test_preservation_full_mir.py", "test_lifetime_components.py",
+        "fixtures/lifetime/driver.cc", "fixtures/lifetime/src/cases.cc",
+        "fixtures/preservation/exceptional-scope.json", "fixtures/preservation/exceptional-contracts.nonbinding.hpp"),
+}
+
+
+def registered_inputs(suite, *, proof_selection="bounded"):
     """Fail before test dispatch if any required feature/helper input is absent."""
     files = {}
-    for name in (*SUITES[suite], *SUPPORT[suite]):
+    for name in (*SUITES[suite], *SUPPORT[suite],
+                 *(PROOF_SELECTION_INPUTS.get(proof_selection, ()) if suite == "proof" else ())):
         path = ROOT / "tests" / name
         if not path.is_file() or path.is_symlink():
             raise ValueError("required regression input is absent or not a regular file: " + name)
@@ -114,6 +123,52 @@ def retained_proof_evidence(run):
     return evidence
 
 
+def retain_cleaned_positive(directory, control):
+    """Data-only recovery after the accepted runner confirms exact cleanup.
+
+    Never dispatch a test/checker or modify the original run/test/proof result.
+    This explicit exceptional-only job step also retains failures when a killed
+    container could not finish its ordinary inside-CI artifact retention.
+    """
+    import json
+    import re
+    from types import SimpleNamespace
+    from run_proof_ci import LABEL
+    directory, control = Path(directory).resolve(), Path(control).resolve()
+    cleanup = json.loads((control / "cleanup.json").read_text())
+    command = json.loads((control / "command.json").read_text())
+    nonce = (control / "nonce").read_text().strip()
+    if (re.fullmatch("[0-9a-f]{32}", nonce) is None or cleanup.get("status") != "completed"
+            or cleanup.get("exact_nonce_absent") is not True
+            or command.get("proof_selection") != "preservation-exceptional"
+            or LABEL + "=" + nonce not in command["arguments"]
+            or "cpp-contracts-proof-" + nonce not in command["arguments"]
+            or Path(command["arguments"][-2]).resolve() != directory):
+        raise ValueError("positive artifact retention requires exact completed owned cleanup/output/selection")
+    cid = (control / "container.id").read_text().strip()
+    if re.fullmatch("[0-9a-f]{64}", cid) is None or cleanup.get("container_id") != cid:
+        raise ValueError("positive artifact retention CID differs from completed owned cleanup")
+    prior = directory / "tests.json"
+    if prior.is_file():
+        evidence = json.loads(prior.read_text())["proof_evidence"]
+        for name, expected in evidence.items():
+            path = directory / name
+            if (path.is_symlink() or not path.resolve().is_relative_to(directory)
+                    or hashlib.sha256(path.read_bytes()).hexdigest() != expected):
+                raise ValueError("previously retained positive artifact changed")
+        mode = "validated existing inside-CI retention"
+    else:
+        evidence = retained_proof_evidence(SimpleNamespace(directory=directory))
+        mode = "retained after interrupted inside-CI retention"
+    value = {"status": "retained", "proof_status": "unproved", "mode": mode,
+             "exact_owned_cleanup": cleanup, "files": evidence,
+             "limits": ["data retention only; no checker/test rerun or proof acceptance",
+                        "original failures/results remain unchanged"]}
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "post-cleanup-retention.json").write_text(json.dumps(value, indent=2) + "\n")
+    return value
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("suite", choices=tuple(SUITES))
@@ -126,7 +181,7 @@ def main():
     run = None
     try:
         run = Run(options.output_directory, ROOT, options.suite + "-regressions")
-        files = registered_inputs(options.suite)
+        files = registered_inputs(options.suite, proof_selection=options.proof_selection)
         if options.suite in {"proof", "full"}:
             from cpp_contracts.verification import BuildResources
             build_resources = BuildResources(jobs=int(os.environ.get("CPP_CONTRACTS_TEST_BUILD_JOBS", "2")),
@@ -161,7 +216,7 @@ def main():
         if options.suite in {"proof", "full"}:
             suite = RetainedTestSuite(suite, run.directory / "proof-evidence")
         result = unittest.TextTestRunner(verbosity=2).run(suite)
-        if registered_inputs(options.suite) != files:
+        if registered_inputs(options.suite, proof_selection=options.proof_selection) != files:
             raise ValueError("required regression inputs changed during execution")
         proof_evidence = retained_proof_evidence(run) if options.suite != "source" else {}
         git = ["git", "--no-optional-locks", "-c", "safe.directory=" + str(ROOT), "-C", str(ROOT)]
