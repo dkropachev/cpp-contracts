@@ -2,10 +2,12 @@
 
 from dataclasses import asdict, dataclass
 from contextlib import ExitStack
+import copy
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import signal
 import shutil
 import subprocess
@@ -254,7 +256,8 @@ class ProofTools:
                 **({"build_resources": resources} if self.build_resources != DEFAULT_BUILD_RESOURCES else {})}
 
 
-def provenance(ir, profile, function, contract, contracts, tools, *, strategy=None, source_evidence=None):
+def provenance(ir, profile, function, contract, contracts, tools, *, strategy=None, source_evidence=None,
+               checked_targets=None):
     data = {"source_revision": ir["source_revision"], "source_dirty": ir["source_dirty"],
             "target_id": function["id"], "source_fingerprint": function["source_fingerprint"],
             "dependency_fingerprint": function["dependency_fingerprint"], "ir_fingerprint": function["ir_fingerprint"],
@@ -268,23 +271,50 @@ def provenance(ir, profile, function, contract, contracts, tools, *, strategy=No
         data["external_assumptions"] = sorted(set(data["external_assumptions"]) | set(data["strategy"]["external_assumptions"]))
     if source_evidence is not None:
         data["source_evidence"] = source_evidence
+    if checked_targets is not None:
+        data["checked_targets"] = [list(pair) for pair in checked_targets]
     return {**data, "fingerprint": digest(data)}
 
 
 def source_inputs(source_root, compilation_database, profiles, toolchain_lock, *, extension=None,
                   selected_definitions=None, source_evidence=None, evidence_stage="capture",
-                  evidence_directory=None, **options):
+                  evidence_directory=None, native_lifecycle_owners=None,
+                  native_lifecycle_receipts=None, **options):
+    owners = () if native_lifecycle_owners is None else copy.deepcopy(native_lifecycle_owners)
+    selection = {} if selected_definitions is None else {"selected_definitions": copy.deepcopy(selected_definitions)}
+    if owners:
+        selection['native_lifecycle_owners'] = owners
+        if source_evidence is None or not callable(getattr(source_evidence, 'ingest_extractor_evidence', None)):
+            raise VerificationError('native lifecycle extraction requires installed source evidence ingestion')
+    # Validate the immutable selection even when it is empty/malformed.
+    current_implementation(extension=extension, native_lifecycle_owners=owners,
+                           selected_definitions=selection.get('selected_definitions', ()))
+    if native_lifecycle_receipts is not None and (type(native_lifecycle_receipts) is not list or native_lifecycle_receipts):
+        raise VerificationError('native lifecycle receipts require a fresh empty plain list')
+    if native_lifecycle_receipts is not None and not owners:
+        raise VerificationError('native lifecycle receipt sink requires selected owners')
+    receipts = [] if native_lifecycle_receipts is None else native_lifecycle_receipts
     with capture_evidence(source_evidence, extension, evidence_stage, evidence_directory) as stage:
-        selection = {} if selected_definitions is None else {"selected_definitions": selected_definitions}
         expected_implementation = current_implementation(extension=extension, **selection)
         original = inventory(source_root, compilation_database, profiles, toolchain_lock, **options)
         contracts = lint(original, library=options.get("library"))
         if contracts["status"] != "passed":
             raise VerificationError("contract lint failed: " + json.dumps(contracts["diagnostics"]))
-        ir = extract_ir(source_root, compilation_database, profiles, toolchain_lock,
-                        extension=extension, **selection, **options)
+        try:
+            ir = extract_ir(source_root, compilation_database, profiles, toolchain_lock,
+                            extension=extension, **selection,
+                            **({'native_lifecycle_receipts': receipts} if owners else {}), **options)
+        except BaseException as error:
+            if owners and stage is not None:
+                try:
+                    stage.retain_extractor_evidence('native-lifecycle', receipts)
+                except BaseException as retention_error:
+                    error.add_note('native lifecycle raw retention also failed: ' + repr(retention_error))
+            raise
         if stage is not None:
             stage.ir = ir
+            if owners:
+                stage.ingest_extractor_evidence('native-lifecycle', receipts)
         if ir["implementation"] != expected_implementation:
             raise VerificationError("extractor implementation changed")
         joined = {(entry["profile_id"], entry["target_id"]): entry for entry in contracts["contracts"]}
@@ -296,10 +326,62 @@ def source_inputs(source_root, compilation_database, profiles, toolchain_lock, *
         return ir, contracts, joined
 
 
+def _checked_target_selection(value):
+    """Copy dispatch configuration; never change extraction or annotation scope."""
+    if value is None:
+        return None
+    if type(value) not in {list, tuple}:
+        raise VerificationError("checked targets must be a plain list or tuple")
+    rows = tuple(value)
+    if any(type(pair) not in {list, tuple} for pair in rows):
+        raise VerificationError("checked targets must contain plain pair lists or tuples")
+    copied = tuple(tuple(pair) for pair in rows)
+    if (not copied or any(len(pair) != 2 or type(pair[0]) is not str or not pair[0]
+                   or type(pair[1]) is not str or not re.fullmatch(r"clang:[0-9a-f]{64}", pair[1])
+                   for pair in copied)):
+        raise VerificationError("checked targets must be nonempty exact (profile ID, canonical target ID) pairs")
+    if len(set(copied)) != len(copied):
+        raise VerificationError("checked targets must be distinct")
+    return copied
+
+
+def _validate_checked_targets(selection, ir, contracts, joined):
+    """Validate the entire selection before any generator or proof tool runs."""
+    if selection is None:
+        return
+    profiles = {profile["id"]: profile for profile in ir["profiles"]}
+    inventoried = {profile["id"]: profile for profile in contracts["profiles"]}
+    functions = {(profile["id"], item["id"]): item
+                 for profile in ir["profiles"] for item in profile["functions"]}
+    for profile_id, target_id in selection:
+        profile, original = profiles.get(profile_id), inventoried.get(profile_id)
+        if profile is None or original is None:
+            raise VerificationError("checked target has an unknown profile: " + profile_id)
+        if profile["status"] != "extracted" or original["status"] != "inventoried":
+            raise VerificationError("checked target profile is unexamined or unavailable: " + profile_id)
+        function = functions.get((profile_id, target_id))
+        contract = joined.get((profile_id, target_id))
+        if function is None or contract is None:
+            raise VerificationError("checked target is not an inventoried function with a canonical contract: " + target_id)
+        if (contract["status"] != "ready" or function["extraction_status"] != "extracted"
+                or function["closure_status"] != "extracted"):
+            raise VerificationError("checked target contract or complete IR closure is not ready: " + target_id)
+
+
+def _verification_status(report, ir, checked_target_set, proof_scope):
+    scope_selected = checked_target_set is None or checked_target_set == {
+        (profile["id"], function["id"]) for profile in ir["profiles"] for function in profile["functions"]}
+    complete = scope_selected and any(p["functions"] for p in report["profiles"]) and all(
+        p["status"] in {"checked", "unexamined"} and all(f["outcome"] in {"proved", "conditional"} for f in p["functions"])
+        for p in report["profiles"])
+    status = ("conditional" if report["external_assumptions"] else "proved") if complete else "incomplete"
+    return status if proof_scope == "full" else "unproved"
+
+
 def _verify(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, *,
            selected_profiles=None, include_prefixes=(".",), exclude_prefixes=(), library=None, counterexamples=None,
            parse_excluded_translation_units=False, strategy=None, proof_scope="full", selected_definitions=None,
-           source_evidence=None):
+           source_evidence=None, native_lifecycle_owners=None, checked_targets=None):
     """Extract actual current C++ and check generated obligations with real tools.
 
     No API accepts a handwritten Rattle program as evidence for original source.
@@ -311,9 +393,18 @@ def _verify(source_root, compilation_database, profiles, toolchain_lock, output_
         raise VerificationError("verification requires the concrete proof tool driver and a positive timeout")
     if counterexamples is not None and (not isinstance(counterexamples, dict) or any(not isinstance(key, str) or not isinstance(value, list) for key, value in counterexamples.items())):
         raise VerificationError("counterexamples must map canonical IDs to argument lists")
+    checked_targets = _checked_target_selection(checked_targets)
+    checked_target_set = None if checked_targets is None else frozenset(checked_targets)
     backend_before = implementation_identity()
     strategy = ScalarStrategy() if strategy is None else strategy
     strategy_before = strategy_identity(strategy)
+    native_lifecycle_owners = () if native_lifecycle_owners is None else copy.deepcopy(native_lifecycle_owners)
+    selected_definitions = None if selected_definitions is None else copy.deepcopy(selected_definitions)
+    current_implementation(extension=getattr(strategy, 'extension', None),
+                           selected_definitions=() if selected_definitions is None else selected_definitions,
+                           native_lifecycle_owners=native_lifecycle_owners)
+    if native_lifecycle_owners and (source_evidence is None or not callable(getattr(source_evidence, 'ingest_extractor_evidence', None))):
+        raise VerificationError('native lifecycle verification requires installed source evidence ingestion')
     directory = Path(output_directory).resolve()
     if directory.exists():
         raise VerificationError("output directory must be fresh")
@@ -321,7 +412,8 @@ def _verify(source_root, compilation_database, profiles, toolchain_lock, output_
     options = {"selected_profiles": selected_profiles, "include_prefixes": include_prefixes,
                "exclude_prefixes": exclude_prefixes, "library": library,
                "parse_excluded_translation_units": parse_excluded_translation_units,
-               "extension": getattr(strategy, "extension", None), "selected_definitions": selected_definitions}
+               "extension": getattr(strategy, "extension", None), "selected_definitions": selected_definitions,
+               "native_lifecycle_owners": native_lifecycle_owners}
     evidence_options = ({"source_evidence": source_evidence, "evidence_stage": "initial",
                          "evidence_directory": directory / "source-evidence/initial"}
                         if source_evidence is not None else {})
@@ -330,6 +422,7 @@ def _verify(source_root, compilation_database, profiles, toolchain_lock, output_
     initial_evidence = stage_reference(evidence_options["evidence_directory"]) if evidence_options else None
     if ir["semantics"] != strategy.semantics or ir["schema_version"] != strategy.schema_version:
         raise VerificationError("verification strategy does not match the extracted IR dialect")
+    _validate_checked_targets(checked_targets, ir, contracts, joined)
     lock = json.loads(Path(toolchain_lock).read_text())
     identity = tools.identity(lock, proof_scope=proof_scope)
     inputs_fingerprint = digest({"ir": ir, "contracts": contracts})
@@ -345,17 +438,24 @@ def _verify(source_root, compilation_database, profiles, toolchain_lock, output_
         "inputs_fingerprint": inputs_fingerprint, "strategy": strategy_before, "backend": identity["backend"], "profiles": []}
     if "selected_definitions" in ir:
         report["selected_definitions"] = ir["selected_definitions"]
+    if "native_lifecycle_owners" in ir:
+        report["native_lifecycle_owners"] = ir["native_lifecycle_owners"]
+    if checked_targets is not None:
+        report["checked_targets"] = [list(pair) for pair in checked_targets]
     for profile in ir["profiles"]:
         result = {"id": profile["id"], "status": "checked" if profile["status"] == "extracted" else profile["status"], "reason": profile["reason"], "functions": []}
         report["profiles"].append(result)
         for function in profile["functions"]:
             contract = joined[profile["id"], function["id"]]
             binding = provenance(ir, profile, function, contract, contracts, identity, strategy=strategy,
-                                 source_evidence=initial_evidence)
+                                 source_evidence=initial_evidence, checked_targets=checked_targets)
             item = {"target_id": function["id"], "qualified_name": function["qualified_name"],
                     "source": function["owner"], "annotation_status": contract["status"],
                     "binding": binding, "outcome": "unproved", "checks": {}}
             result["functions"].append(item)
+            if checked_target_set is not None and (profile["id"], function["id"]) not in checked_target_set:
+                item["reason"] = "not selected for proof checking"
+                continue
             if contract["status"] != "ready":
                 item["reason"] = "contract is pending"
                 continue
@@ -426,12 +526,7 @@ def _verify(source_root, compilation_database, profiles, toolchain_lock, output_
             or identity != tools.identity(lock, proof_scope=proof_scope) or implementation_identity() != backend_before
             or strategy_identity(strategy) != strategy_before):
         raise VerificationError("source, contract, dependency or proof tool changed during verification")
-    complete = any(p["functions"] for p in report["profiles"]) and all(
-        p["status"] in {"checked", "unexamined"} and all(f["outcome"] in {"proved", "conditional"} for f in p["functions"])
-        for p in report["profiles"])
-    report["status"] = ("conditional" if report["external_assumptions"] else "proved") if complete else "incomplete"
-    if proof_scope != "full":
-        report["status"] = "unproved"
+    report["status"] = _verification_status(report, ir, checked_target_set, proof_scope)
     if source_evidence is None:
         (directory / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
@@ -440,7 +535,7 @@ def _verify(source_root, compilation_database, profiles, toolchain_lock, output_
 def verify(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, *,
            selected_profiles=None, include_prefixes=(".",), exclude_prefixes=(), library=None, counterexamples=None,
            parse_excluded_translation_units=False, strategy=None, proof_scope="full", selected_definitions=None,
-           source_evidence=None):
+           source_evidence=None, native_lifecycle_owners=None, checked_targets=None):
     """Check fresh source, preserving both raw extension capture stages if selected."""
     directory = Path(output_directory).resolve()
     # Never append an evidence manifest to an earlier run, including a failed run.
@@ -452,7 +547,8 @@ def verify(source_root, compilation_database, profiles, toolchain_lock, output_d
                          exclude_prefixes=exclude_prefixes, library=library, counterexamples=counterexamples,
                          parse_excluded_translation_units=parse_excluded_translation_units, strategy=strategy,
                          proof_scope=proof_scope, selected_definitions=selected_definitions,
-                         source_evidence=source_evidence)
+                         source_evidence=source_evidence, native_lifecycle_owners=native_lifecycle_owners,
+                         checked_targets=checked_targets)
     except BaseException as error:
         if source_evidence is not None:
             try:

@@ -63,7 +63,7 @@ def validate_alias(value, *, function, role, selected_targets):
         raise IRError('builtin evaluated argument is outside its exact original occurrence')
 
 
-def configure_extension(base, selected_targets, receipts=None):
+def configure_extension(base, selected_targets, receipts=None, *, evidence=None):
     """Compose an installed language extension, never source-selected Python code.
 
     Receipt contents are outside semantic identity. Distinct original/final
@@ -82,7 +82,7 @@ def configure_extension(base, selected_targets, receipts=None):
                 from cpp_contracts.inventory import canonical_identity
                 identity=canonical_identity(c,target,self.source)[0]
                 if identity in selected_targets:
-                    if receipts is None:raise IRError('builtin extraction requires explicit full receipt sink')
+                    if receipts is None and evidence is None:raise IRError('builtin extraction requires explicit full receipt sink')
                     observations=capture_builtin_calls(c,self.tu,self.source,self.source_context,
                         selected_targets=selected_targets)
                     source=self.source.extent(c,cursor);owner_usr=c.string(c.getCursorUSR(target))
@@ -96,7 +96,10 @@ def configure_extension(base, selected_targets, receipts=None):
                     # initial/final TUs even if their raw bytes happen to match.
                     observed=observed_tus.setdefault(self.tu,set())
                     if observation.capture_receipt['fingerprint']not in observed:
-                        receipts.append(copy.deepcopy(observation.capture_receipt))
+                        if receipts is not None:
+                            receipts.append(copy.deepcopy(observation.capture_receipt))
+                        if evidence is not None:
+                            evidence.observe_builtin(observation.capture_receipt,descriptor=descriptor)
                         observed.add(observation.capture_receipt['fingerprint'])
                     operand=c.Cursor_getArgument(cursor,0)
                     argument=self.record_value(operand)
@@ -115,4 +118,6 @@ def configure_extension(base, selected_targets, receipts=None):
         schema_version=base.schema_version
         implementation_identity=staticmethod(identity)
         validate=staticmethod(base.validate)
+    if getattr(base,'evidence',None) is not None:
+        Extension.evidence = base.evidence
     return Extension
