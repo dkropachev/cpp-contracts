@@ -198,11 +198,12 @@ def main():
         save(control / "host-resources.json", resources)
         if resources["status"] != "passed":
             raise ValueError("host resource preflight failed: " + "; ".join(resources["failures"]))
+        cpus = min(4, int(resources["effective_cpus"]))
         if command(["docker", "image", "inspect", options.image, "--format", "{{.Id}}"] ) != IMAGE_ID:
             raise ValueError("proof image config differs from the accepted image")
         common = Path(command(["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"]))
         arguments = ["docker", "create", "--name", "cpp-contracts-proof-" + nonce, "--label", LABEL + "=" + nonce,
-            "--user", f"{os.getuid()}:{os.getgid()}", "--cpus", "2", "--memory", "12g", "--memory-swap", "12g", "--pids-limit", "1024",
+            "--user", f"{os.getuid()}:{os.getgid()}", "--cpus", str(cpus), "--memory", "12g", "--memory-swap", "12g", "--pids-limit", "1024",
             "--mount", f"type=bind,src={root},dst={root}"]
         if not common.is_relative_to(root):
             arguments += ["--mount", f"type=bind,src={common},dst={common},readonly"]

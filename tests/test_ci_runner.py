@@ -343,8 +343,9 @@ class ProofSelectionTests(unittest.TestCase):
             self.assertFalse(control.exists())
 
     def test_production_runner_forwards_only_finite_choice_and_preserves_caps_and_cleanup(self):
-        for selection in (None, 'tool-freshness', 'preservation-exceptional'):
-            with self.subTest(selection=selection), tempfile.TemporaryDirectory() as temporary:
+        cases = ((None, 4, '4'), ('tool-freshness', 2.5, '2'), ('preservation-exceptional', 8, '4'))
+        for selection, host_cpus, expected_cpus in cases:
+            with self.subTest(selection=selection, host_cpus=host_cpus), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 control, output = root / 'control', root / 'output'
                 cid = 'b' * 64
@@ -371,7 +372,7 @@ class ProofSelectionTests(unittest.TestCase):
                 with patch.object(sys, 'argv', argv), patch.object(run_proof_ci.signal, 'signal'), \
                         patch.object(run_proof_ci, 'command', side_effect=command), \
                         patch.object(run_proof_ci, 'frozen', return_value={'head': 'synthetic', 'files': {}}), \
-                        patch.object(run_proof_ci, 'inspect_resources', return_value={'status': 'passed'}), \
+                        patch.object(run_proof_ci, 'inspect_resources', return_value={'status': 'passed', 'effective_cpus': host_cpus}), \
                         patch.object(run_proof_ci.subprocess, 'Popen', return_value=client), \
                         patch.object(run_proof_ci.threading, 'Thread', return_value=watcher), \
                         patch.object(run_proof_ci, 'final_monitor_errors', return_value=[]), \
@@ -382,7 +383,7 @@ class ProofSelectionTests(unittest.TestCase):
                 self.assertEqual(arguments[-1], selection or 'bounded')
                 self.assertEqual(arguments[-2], str(output))
                 self.assertEqual(arguments[-4], 'mkdir -p "$HOME"; exec python3 scripts/ci.py proof --proof-selection "$2" --output-directory "$1"')
-                for option, value in (('--cpus', '2'), ('--memory', '12g'), ('--memory-swap', '12g'), ('--pids-limit', '1024')):
+                for option, value in (('--cpus', expected_cpus), ('--memory', '12g'), ('--memory-swap', '12g'), ('--pids-limit', '1024')):
                     self.assertEqual(arguments[arguments.index(option) + 1], value)
                 self.assertIn('CPP_CONTRACTS_TEST_BUILD_JOBS=1', arguments)
                 self.assertIn('CPP_CONTRACTS_TEST_BUILD_MEMORY_MB=12000', arguments)
