@@ -18,7 +18,7 @@ from cpp_contracts.runs import Run
 from proof_resources import inspect_resources
 
 
-SOURCE_FILES = ("test_inventory.py", "test_contracts.py", "test_coverage.py", "test_ir.py", "test_cli.py", "test_cli_options.py", "test_cli_suites.py", "test_suites.py", "test_reports.py", "test_proof_resources.py", "test_cli_process.py")
+SOURCE_FILES = ("test_inventory.py", "test_contracts.py", "test_coverage.py", "test_ir.py", "test_cli.py", "test_cli_options.py", "test_cli_suites.py", "test_suites.py", "test_reports.py", "test_proof_resources.py", "test_cli_process.py", "test_ci_runner.py", "test_cli_proof_auxiliary.py")
 FULL_PROOF_FILES = ("test_verification.py", "test_verification_resources.py", "test_verification_selection.py",
     "test_verification_evidence.py", "test_cli_proof.py", "test_native_capture.py", "test_native_query.py",
     "test_native_roles.py", "test_selected_definitions.py", "test_lifetime.py", "test_lifetime_adapters.py",
@@ -37,8 +37,46 @@ BOUNDED_PROOF_TESTS = ("test_cli_proof.CliProofTests.test_real_cli_positive_chec
     "test_verification.VerificationTests.test_actual_during_bazel_build_source_change_invalidates_fresh_report",
     "test_verification.VerificationTests.test_missing_checker_reports_tool_error_without_proof")
 SUITES = {"source": SOURCE_FILES, "proof": ("test_cli_proof.py", "test_verification.py"), "full": FULL_PROOF_FILES}
-SUPPORT = {"source": ("contract_fixture.py", "cli_process.py", "fixtures/reports/lifetime-v4.json.gz"),
+SUPPORT = {"source": ("contract_fixture.py", "cli_process.py", "test_cli_proof.py", "fixtures/reports/lifetime-v4.json.gz"),
            "proof": ("cli_process.py",), "full": ("cli_process.py",)}
+
+
+def test_cases(suite):
+    for item in suite:
+        if isinstance(item, unittest.TestSuite):
+            yield from test_cases(item)
+        else:
+            yield item
+
+
+class RetainedTestSuite(unittest.TestSuite):
+    """Keep each class's fixture lifecycle inside its own fresh artifact path."""
+
+    def __init__(self, suite, directory):
+        super().__init__(test_cases(suite))
+        self.directory = Path(directory)
+        self.class_directories = {}
+
+    def _handleClassSetUp(self, test, result):
+        # TestSuite tears down the preceding class before this hook. Leave its
+        # environment intact until then, and do not pre-create the next path:
+        # some installed fixtures require exclusive directory creation.
+        cls = type(test)
+        if cls != getattr(result, "_previousTestClass", None):
+            if cls not in self.class_directories:
+                self.class_directories[cls] = self.directory / f"class-{len(self.class_directories):04d}"
+            os.environ["CPP_CONTRACTS_TEST_ARTIFACTS"] = str(self.class_directories[cls])
+        super()._handleClassSetUp(test, result)
+
+    def run(self, result, debug=False):
+        previous = os.environ.get("CPP_CONTRACTS_TEST_ARTIFACTS")
+        try:
+            return super().run(result, debug)
+        finally:
+            if previous is None:
+                os.environ.pop("CPP_CONTRACTS_TEST_ARTIFACTS", None)
+            else:
+                os.environ["CPP_CONTRACTS_TEST_ARTIFACTS"] = previous
 
 
 def retained_proof_evidence(run):
@@ -79,9 +117,6 @@ def main():
                 raise ValueError("proof container resource preflight failed: " + "; ".join(resources["failures"]))
             if build_resources.memory_mb * 1024 ** 2 > resources["effective_memory_limit_bytes"]:
                 raise ValueError("requested Bazel scheduling memory exceeds the proof container limit")
-            # The verification suite retains its actual source inputs, generated
-            # obligations and checker receipts under the uploaded run directory.
-            os.environ["CPP_CONTRACTS_TEST_ARTIFACTS"] = str(run.directory / "proof-evidence")
         suite = unittest.TestSuite()
         loader = unittest.TestLoader()
         if options.suite == "proof":
@@ -93,6 +128,8 @@ def main():
         count = suite.countTestCases()
         if count == 0:
             raise ValueError("required regression suite contains no tests")
+        if options.suite in {"proof", "full"}:
+            suite = RetainedTestSuite(suite, run.directory / "proof-evidence")
         result = unittest.TextTestRunner(verbosity=2).run(suite)
         files = {name: hashlib.sha256((ROOT / "tests" / name).read_bytes()).hexdigest()
                  for name in (*SUITES[options.suite], *SUPPORT[options.suite])}
@@ -111,6 +148,10 @@ def main():
                     "selected_test_ids": list(BOUNDED_PROOF_TESTS) if options.suite == "proof" else None,
                     "deferred_full_test_files": list(FULL_PROOF_FILES) if options.suite == "proof" else [],
                     "proof_evidence": proof_evidence,
+                    "class_artifact_directories": {
+                        cls.__module__ + "." + cls.__qualname__: path.relative_to(run.directory).as_posix()
+                        for cls, path in suite.class_directories.items()
+                    } if isinstance(suite, RetainedTestSuite) else {},
                     "skipped": [{"test": str(test), "reason": reason} for test, reason in result.skipped],
                     "expected_failures": [{"test": str(test), "traceback": trace} for test, trace in result.expectedFailures],
                     "failures": [{"test": str(test), "traceback": trace} for test, trace in result.failures],

@@ -14,6 +14,15 @@ from proof_resources import GIB, evaluate
 import run_proof_ci
 
 
+def checked_monitor_join(case, stop, watcher, failures, timeout=2):
+    try:
+        watcher.join(timeout=timeout)
+        case.assertFalse(watcher.is_alive())
+    finally:
+        messages = run_proof_ci.finish_monitor(stop, watcher, failures)
+    return messages
+
+
 class ResourceTests(unittest.TestCase):
     def group(self, maximum=12 * GIB, current=0, cpu="200000 100000"):
         return {"memory.max": str(maximum), "memory.current": str(current), "cpu.max": cpu}
@@ -96,14 +105,26 @@ class ResourceTests(unittest.TestCase):
                     patch.object(stop, 'wait', return_value=False):
                 watcher = threading.Thread(target=run_proof_ci.monitor, args=('owned', control, stop, failures))
                 watcher.start()
-                watcher.join(timeout=2)
-                self.assertFalse(watcher.is_alive())
-                messages = run_proof_ci.finish_monitor(stop, watcher, failures)
+                messages = checked_monitor_join(self, stop, watcher, failures)
             previous = json.loads((control / 'memory-monitor.json').read_text())
             self.assertEqual(previous['samples'], 1)
             self.assertEqual(previous['errors'], [])
             self.assertTrue(previous['last_running'])
             self.assertEqual(messages, ['OSError: atomic receipt replacement failed'])
+
+    def test_failed_monitor_termination_assertion_still_stops_worker(self):
+        stop = threading.Event()
+        watcher = threading.Thread(target=stop.wait)
+        watcher.start()
+        try:
+            with self.assertRaises(AssertionError):
+                checked_monitor_join(self, stop, watcher, SimpleQueue(), timeout=0.01)
+            self.assertTrue(stop.is_set())
+            self.assertFalse(watcher.is_alive())
+        finally:
+            # Keep this deliberately failing-assertion regression safe itself.
+            stop.set()
+            watcher.join(timeout=2)
 
     def test_persistent_receipt_failure_does_not_skip_owned_cleanup(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -152,7 +173,8 @@ class ResourceTests(unittest.TestCase):
                     patch.object(run_proof_ci.signal, 'signal'):
                 def monitor_failed():
                     run_proof_ci.save(control / 'memory-monitor.json', {
-                        'errors': [], 'last_running': {'state': {'Pid': 123}}, 'max_oom_kill_events': 0})
+                        'errors': [], 'last_running': {'state': {'Pid': 123}},
+                        'latest': {'state': {'Pid': 123}}, 'samples': 1, 'max_oom_kill_events': 0})
                     thread.call_args.kwargs['args'][-1].put('OSError: replacement failed')
                 thread.return_value.start.side_effect = monitor_failed
                 thread.return_value.is_alive.return_value = False
@@ -163,6 +185,67 @@ class ResourceTests(unittest.TestCase):
             result = json.loads((control / 'exit.json').read_text())
             self.assertEqual(result['exit_code'], 2)
             self.assertEqual(result['monitor_failures'], ['OSError: replacement failed'])
+
+    def test_final_monitor_receipt_is_validated_after_join_and_cleanup_still_runs(self):
+        healthy = {'errors': [], 'last_running': {'state': {'Pid': 123}},
+                   'latest': {'state': {'Pid': 0}}, 'samples': 2, 'max_oom_kill_events': 0}
+        cases = [(name, 0) for name in ('late-error', 'no-last-running', 'no-latest', 'oom', 'missing', 'malformed', 'healthy')]
+        cases += [('healthy', 1), ('healthy', 130)]
+        for scenario, child_code in cases:
+            with self.subTest(scenario=scenario, child_code=child_code), tempfile.TemporaryDirectory() as temporary:
+                control = Path(temporary) / 'control'
+                arguments = ['run_proof_ci.py', '--control-directory', str(control),
+                             '--output-directory', str(Path(temporary) / 'output')]
+                def command(argv, timeout=60):
+                    if argv[:3] == ['docker', 'image', 'inspect']:
+                        return run_proof_ci.IMAGE_ID
+                    if argv[:2] == ['docker', 'create']:
+                        return 'a' * 64
+                    if argv[-1] == '--git-common-dir':
+                        return str(Path(__file__).resolve().parents[1] / '.git')
+                    return ''
+                def publish_final(*args, **kwargs):
+                    path = control / 'memory-monitor.json'
+                    if scenario == 'late-error':
+                        # Exercise the real handled-error publication, during
+                        # the bounded join, after the child's successful exit.
+                        with patch.object(run_proof_ci, 'command', side_effect=OSError('late cgroup observation')):
+                            event = threading.Event()
+                            event.set()
+                            run_proof_ci.monitor_samples('owned', control, event)
+                    elif scenario == 'missing':
+                        path.unlink()
+                    elif scenario == 'malformed':
+                        path.write_text('{')
+                    else:
+                        report = dict(healthy)
+                        if scenario == 'no-last-running':
+                            report.pop('last_running')
+                        if scenario == 'no-latest':
+                            report.pop('latest')
+                        if scenario == 'oom':
+                            report['max_oom_kill_events'] = 1
+                        run_proof_ci.save(path, report)
+                with patch.object(sys, 'argv', arguments), \
+                        patch.object(run_proof_ci, 'frozen', return_value={}), \
+                        patch.object(run_proof_ci, 'command', side_effect=command), \
+                        patch.object(run_proof_ci, 'inspect_resources', return_value={'status': 'passed'}), \
+                        patch.object(run_proof_ci.subprocess, 'Popen') as popen, \
+                        patch.object(run_proof_ci.threading, 'Thread') as thread, \
+                        patch.object(run_proof_ci, 'terminal_observation'), \
+                        patch.object(run_proof_ci, 'recover') as recover, \
+                        patch.object(run_proof_ci.signal, 'signal'):
+                    thread.return_value.start.side_effect = lambda: run_proof_ci.save(control / 'memory-monitor.json', healthy)
+                    thread.return_value.join.side_effect = publish_final
+                    thread.return_value.is_alive.return_value = False
+                    popen.return_value.wait.return_value = child_code
+                    popen.return_value.poll.return_value = child_code
+                    self.assertEqual(run_proof_ci.main(), child_code if scenario == 'healthy' else 2)
+                    thread.return_value.join.assert_called_once_with(timeout=20)
+                    recover.assert_called_once_with(control)
+                receipt = json.loads((control / 'exit.json').read_text())
+                self.assertEqual(bool(receipt['monitor_failures']), scenario != 'healthy')
+                self.assertEqual(receipt['child_exit_code'], child_code)
 
 
 if __name__ == "__main__":

@@ -111,6 +111,19 @@ def finish_monitor(stop, watcher, failures):
             return messages
 
 
+def final_monitor_errors(control):
+    """Validate the receipt only after the monitor has stopped publishing it."""
+    try:
+        report = json.loads((control / "memory-monitor.json").read_text())
+        if (report["errors"] or not report.get("last_running")
+                or not report.get("latest") or report["samples"] < 1
+                or report["max_oom_kill_events"]):
+            return ["resource monitoring incomplete or container OOM-killed"]
+    except Exception as error:
+        return ["final memory monitor receipt failed: " + type(error).__name__ + ": " + str(error)]
+    return []
+
+
 def save_diagnostic(control, name, report, failures):
     try:
         save(control / name, report)
@@ -166,6 +179,7 @@ def main():
     nonce = uuid.uuid4().hex
     (control / "nonce").write_text(nonce + "\n")
     code = 2
+    child_code = None
     watcher = None
     stop = threading.Event()
     monitor_failures = SimpleQueue()
@@ -205,7 +219,7 @@ def main():
             watcher = threading.Thread(target=monitor, args=(cid, control, stop, monitor_failures), daemon=True)
             watcher.start()
             try:
-                code = child.wait(timeout=TIMEOUT)
+                code = child_code = child.wait(timeout=TIMEOUT)
             finally:
                 # The owned container is removed below; do not orphan the attached Docker client.
                 if child.poll() is None:
@@ -215,9 +229,6 @@ def main():
                     except subprocess.TimeoutExpired:
                         child.kill()
                         child.wait(timeout=10)
-        report = json.loads((control / "memory-monitor.json").read_text())
-        if report["errors"] or not report.get("last_running") or report["max_oom_kill_events"]:
-            raise ValueError("resource monitoring incomplete or container OOM-killed")
         after = frozen(root)
         save(control / "final-inputs.json", after)
         if before != after or command(["git", "-C", str(root), "status", "--porcelain"]):
@@ -230,6 +241,10 @@ def main():
         save_diagnostic(control, "failure.json", {"diagnostic": type(error).__name__ + ": " + str(error)}, persistence_errors)
     finally:
         monitor_errors = finish_monitor(stop, watcher, monitor_failures)
+        # A handled sampling error may arrive after the child exits. A joined
+        # worker cannot replace the final receipt while it is being validated.
+        if watcher is not None and not watcher.is_alive():
+            monitor_errors.extend(final_monitor_errors(control))
         if monitor_errors:
             code = 2
         try:
@@ -247,7 +262,7 @@ def main():
             save_diagnostic(control, "cleanup.json", {"status": "unresolved", "diagnostic": str(error)}, persistence_errors)
         if persistence_errors:
             code = 2
-        save(control / "exit.json", {"exit_code": code, "monitor_failures": monitor_errors,
+        save(control / "exit.json", {"exit_code": code, "child_exit_code": child_code, "monitor_failures": monitor_errors,
              "persistence_errors": persistence_errors, "finished": datetime.datetime.now(datetime.timezone.utc).isoformat()})
     return code
 

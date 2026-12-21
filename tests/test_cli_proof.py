@@ -3,7 +3,6 @@
 import json
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import unittest
@@ -22,6 +21,12 @@ RATTLE = Path(os.environ.get("RATTLE_SOURCE", "/opt/rattle/rattle"))
 ANTT = Path(os.environ.get("ANTT", "/usr/local/bin/antt"))
 CORE = Path(os.environ.get("ANTT_CORE", "/usr/local/bin/antt-core"))
 BAZEL = Path(os.environ.get("BAZEL", "/usr/local/bin/bazel"))
+AUXILIARY_TIMEOUT = 60
+
+
+def run_auxiliary(arguments, *, env=None):
+    """Bound Git/report invocations and clean their owned descendants on exit."""
+    return run_owned(arguments, timeout=AUXILIARY_TIMEOUT, env=env)
 
 
 class CliProofTests(unittest.TestCase):
@@ -41,8 +46,8 @@ class CliProofTests(unittest.TestCase):
         database.write_text(json.dumps([{"directory": str(root), "file": "src/identity.cc",
             "arguments": ["clang++", "-c", "src/identity.cc"]}]))
         for args in (("init", "-q"), ("add", "."), ("commit", "-qm", "Record original source")):
-            subprocess.run(["git", "-C", str(root), "-c", "commit.gpgsign=false", "-c", "user.name=CLI fixture",
-                            "-c", "user.email=cli@example.invalid", *args], check=True, capture_output=True)
+            run_auxiliary(["git", "-C", str(root), "-c", "commit.gpgsign=false", "-c", "user.name=CLI fixture",
+                            "-c", "user.email=cli@example.invalid", *args]).check_returncode()
         inputs = (root, database, ENVIRONMENT / "profiles.json", ENVIRONMENT / "toolchain.lock.json")
         original = inventory(*inputs, selected_profiles=["c++23-dev"], include_prefixes=["src"])
         scaffold(original)
@@ -80,8 +85,8 @@ class CliProofTests(unittest.TestCase):
         self.assertEqual(assessment["kind"], "source-contract-assessment")
         self.assertEqual(assessment["status"], "unproved")
         self.assertEqual(assessment["profiles"][0]["functions"][0]["checks"]["ir_to_rattle_mir"]["status"], "unproved")
-        rendered = subprocess.run([sys.executable, "-m", "cpp_contracts", "report", "--run", str(component)],
-            capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(ROOT)})
+        rendered = run_auxiliary([sys.executable, "-m", "cpp_contracts", "report", "--run", str(component)],
+            env={**os.environ, "PYTHONPATH": str(ROOT)})
         self.assertEqual(rendered.returncode, 1, rendered.stderr)
         self.assertIn("proof scope: source-contracts", rendered.stdout)
         self.assertIn("identity: unproved; annotation=ready; dependencies=extracted", rendered.stdout)
@@ -106,9 +111,9 @@ class CliProofTests(unittest.TestCase):
         _, (manifest, artifacts) = invoke("missing-tool", 2, "--antt", root / "no-such-checker")
         self.assertEqual(manifest["state"], "tool-error")
         self.assertNotIn("verification.json", artifacts)
-        historical = subprocess.run([sys.executable, "-m", "cpp_contracts", "report", "--run", str(positive),
-            "--format", "json"], capture_output=True, text=True, check=True,
+        historical = run_auxiliary([sys.executable, "-m", "cpp_contracts", "report", "--run", str(positive), "--format", "json"],
             env={**os.environ, "PYTHONPATH": str(ROOT)})
+        historical.check_returncode()
         self.assertEqual(json.loads(historical.stdout)["current_proof_status"], "unproved")
 
 

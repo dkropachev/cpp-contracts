@@ -393,7 +393,9 @@ and tool races and `CheckerHandshakeTests`), scheduling/selection/evidence,
 native capture/query/role/supporting-definition, CLI proof, lifetime/adapter/loop,
 async/shard/component, and independent AST-preservation regression files in the
 current checkout. It retains the same real evidence and rejects required skips,
-expected failures and errors. Run it manually on local compute with an outer
+expected failures and errors. Each test class receives a distinct retained
+directory for its entire setup, test, teardown and class-cleanup lifecycle.
+Run it manually on local compute with an outer
 resource/deadline supervisor suitable for the whole matrix; it dispatches no
 upstream workflow. An installed snapshot whose full corpus fails remains
 incomplete, even if its bounded subset passes. Core Seastar #12 integration and
