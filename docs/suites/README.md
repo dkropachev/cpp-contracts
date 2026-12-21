@@ -15,6 +15,8 @@ fresh directories inside the original source's `build` directory. The complete
 IR, typed contracts, bindings, generated programs and checker receipts remain in
 `verification/`. Input changes are checked by the shared verifier; suite plan
 and implementation changes are also checked before its report is written.
+The [API and report contract](api.md) specifies its arguments, selection and
+evidence semantics, retained artifacts and CLI integration boundary.
 
 A `Suite` declares required semantic areas and canonical target/profile `Case`
 records. Each area needs a positive case. A negative case requires the verifier's
@@ -127,9 +129,9 @@ acceptance remains false.
 New runtime receipts retain actual immutable 7702 created/running/terminal
 image, CID, PID and resource observations. They do not retroactively repair the
 earlier owner10 tag-only image-attestation and unknown source-Git gaps. The
-shared high-level strategy evidence integration still needs native lifecycle
-owner/receipt transport. The development component recipe cannot pass this
-runner's full-verification policy.
+installed high-level strategy now transports native lifecycle owner/receipt
+evidence. The development component recipe cannot pass this runner's
+full-verification policy.
 
 The actual original abort_source header now has 22 pending adjacent contracts,
 with typed partial constructor fields and query purity permissions. Callback,
@@ -153,7 +155,7 @@ global status. Named MIR/provider inspection and native compiler adequacy remain
 pending. This is not a complete suite result. Applying the installed collector
 to all four original callers remains planned.
 
-Eight host policy/API classification tests pass. These synthetic policy checks
+Thirteen host policy/consumer tests pass. These synthetic or mocked checks
 do not establish source or MIR acceptance. All seven semantic areas and the
 remaining source-preservation, negative, freshness and progress obligations
 remain required.
