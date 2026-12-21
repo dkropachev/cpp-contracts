@@ -191,7 +191,7 @@ class LifetimeLowerer(Lowerer):
         fields, destructor = [], None
         for child in c.children(declaration):
             kind = c.kind(child)
-            if kind in {"CXXBaseSpecifier", "ClassTemplate"} or (kind.endswith("Attr") and kind != "WarnUnusedResultAttr"):
+            if kind in {"C++ base class specifier", "ClassTemplate"} or (kind.endswith("Attr") and kind != "WarnUnusedResultAttr"):
                 self.fail(child, "base subobjects/record attributes require partial-construction rules")
             if kind in {"CXXMethod", "CXXDestructor"} and c.CXXMethod_isVirtual(child):
                 self.fail(child, "virtual dispatch requires an object-layout extension")

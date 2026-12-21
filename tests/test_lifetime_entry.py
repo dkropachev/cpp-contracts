@@ -289,10 +289,29 @@ class BorrowedEntryTests(unittest.TestCase):
         self.assertNotIn('unit-parent-destructor',str(model.program))
         self.assertNotIn('unit-destructor',str(model.program))
 
+    def test_pinned_capi_base_spelling_refuses_before_field_or_cleanup_observation(self):
+        from cpp_contracts.inventory.clang import Cursor
+        from cpp_contracts.lifetime.lower import LifetimeLowerer
+        from cpp_contracts.ir.extract import Unsupported as ExtractionUnsupported
+        from unittest.mock import Mock, patch
+        base=Cursor();base.kind=44  # Exact pinned Index.h enum, no native call.
+        lowerer=object.__new__(LifetimeLowerer)
+        def kind(cursor):
+            self.assertEqual(cursor.kind,44)
+            return 'C++ base class specifier'
+        lowerer.clang=SimpleNamespace(children=lambda _:[base],kind=kind,
+            CXXMethod_isVirtual=Mock(side_effect=AssertionError('base must refuse first')))
+        lowerer.fail=lambda cursor,message:(_ for _ in ()).throw(ExtractionUnsupported(message,{}))
+        with patch('cpp_contracts.lifetime.traits.fields')as fields, patch('cpp_contracts.lifetime.traits.record_fact')as cleanup:
+            with self.assertRaisesRegex(ExtractionUnsupported,'base subobjects'):
+                lowerer.record_fields('declaration','use',{})
+            fields.assert_not_called();cleanup.assert_not_called()
+        lowerer.clang.CXXMethod_isVirtual.assert_not_called()
+
     def test_actual_lowerer_keeps_virtual_base_and_union_refusals(self):
         from cpp_contracts.lifetime.lower import LifetimeLowerer
         from cpp_contracts.ir.extract import Unsupported as ExtractionUnsupported
-        for kind,reason in [('CXXDestructor','virtual dispatch'),('CXXBaseSpecifier','base subobjects')]:
+        for kind,reason in [('CXXDestructor','virtual dispatch'),('C++ base class specifier','base subobjects')]:
             lowerer=object.__new__(LifetimeLowerer)
             lowerer.clang=SimpleNamespace(children=lambda _:['child'],kind=lambda _:kind,CXXMethod_isVirtual=lambda _:True)
             lowerer.fail=lambda _,message:(_ for _ in ()).throw(ExtractionUnsupported(message,{}))
