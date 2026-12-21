@@ -582,7 +582,7 @@ class Emit:
         return '#![targets("x86_64-linux")]\n\n#[total]\npub fn verified('+', '.join(args)+') -> u64\n ensures { result ≡ specs.source '+' '.join(spec)+' }\n{\n'+'\n'.join(f'let mut m{i} = 0u64;'for i in range(self.address))+'\n'+body+'\n'+result+'\n}\n\n#[total]\nfn main() {}\n'
 
 
-def generate(ir, profile_id, function_id, contract, contracts, directory, rattle_root, antt_root, *, outcome_cases=None, loop_bounds=None):
+def generate(ir, profile_id, function_id, contract, contracts, directory, rattle_root, antt_root, *, outcome_cases=None, loop_bounds=None, source_adapter=None):
     """Independent executable traversal plus the exact existing V specification.
 
     An emitted contract is an obligation. Only the shared actual proof pipeline
@@ -591,9 +591,19 @@ def generate(ir, profile_id, function_id, contract, contracts, directory, rattle
     import json
     from pathlib import Path
     from .components import generate_component
+    if source_adapter is not None:
+        from .adapters import installed_adapter, BASE_OPERATIONS
+        from .algebra import Reify
+        source_adapter = installed_adapter(source_adapter)
+        if (source_adapter.Reifier is not Reify or source_adapter.operations != BASE_OPERATIONS
+                or Path(source_adapter.algebra_source).absolute() != Path(__file__).with_name('Lifetime.antt').absolute()
+                or Path(source_adapter.algebra_source).is_symlink()
+                or source_adapter.algebra_dependencies or source_adapter.configuration
+                or source_adapter.algebra_files() != {'Lifetime.antt':Path(__file__).with_name('Lifetime.antt').read_bytes()}):
+            raise Unsupported('independent lifetime emitter requires the exact installed base algebra and reifier')
     from cpp_contracts.verification.backend import RATTLE_BUILD_FILE, rattle_module_file
     paths, theorems = generate_component(ir, profile_id, function_id, contract, contracts,
-        directory, antt_root, outcome_cases=outcome_cases,loop_bounds=loop_bounds)
+        directory, antt_root, outcome_cases=outcome_cases,loop_bounds=loop_bounds,adapter=source_adapter)
     root = Path(directory)
     encoding = json.loads((root/'specification/inputs/encoding.json').read_text())
     emitter = Emit(ir, profile_id, function_id, contracts,loop_bounds=loop_bounds,
