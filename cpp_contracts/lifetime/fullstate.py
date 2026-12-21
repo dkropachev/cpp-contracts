@@ -19,6 +19,31 @@ def low_mask_width(mask):
     return (mask[1] + 1).bit_length() - 1
 
 
+def low_mask_operand(term):
+    """Admit the arithmetic mask-operand subset implemented by this bridge.
+
+    Boolean conversion and conditional operands need separate typed rules;
+    accepting their rendered text would defer missing rules to elaboration.
+    """
+    op = term[0]
+    if op == 'num':
+        if type(term[1]) is not int or not 0 <= term[1] < 2**64:
+            raise Unsupported('low-mask operand needs an unsigned64 literal')
+    elif op == 'input':
+        if term[2] not in {'u32', 'u64'}:
+            raise Unsupported('low-mask operand needs an unsigned integer input')
+    elif op == 'cast' and term[1] == 'u64':
+        low_mask_operand(term[2])
+    elif op in {'wrapping_add', 'wrapping_sub', 'wrapping_mul'}:
+        low_mask_operand(term[1])
+        low_mask_operand(term[2])
+    elif op == '&':
+        low_mask_operand(term[1])
+        low_mask_width(term[2])
+    else:
+        raise Unsupported('low-mask operand lacks an arithmetic proof rule: ' + op)
+
+
 def low_mask_facts(term, bindings):
     """Exact mask equations at operands of the independent target summary.
 
@@ -42,6 +67,7 @@ def low_mask_facts(term, bindings):
             return
         if node[0] == '&':
             width = low_mask_width(node[2])
+            low_mask_operand(node[1])
             facts.add((width, natural(substitute(node[1]))))
         for child in node[1:]:
             visit(child)
@@ -115,6 +141,10 @@ from Rattle.checked.specs use source_zero_tail
 """
     if mask_facts:
         proof+='from Prim.Native.Nat use bit_and, ◌%◌, ◌+◌\n'
+        arithmetic = [f'◌{operator}◌' for operator in ('-', '*')
+                      if any(f' {operator} ' in operand for _, operand in mask_facts)]
+        if arithmetic:
+            proof+='from Prim.Native.Nat use '+', '.join(arithmetic)+'\n'
         proof+='from native.Bits use bit_and-two-pow-sub-one\n'
     proof+=RETURN_BRIDGE_RULES
     for width in sorted({width for width,_ in mask_facts}):

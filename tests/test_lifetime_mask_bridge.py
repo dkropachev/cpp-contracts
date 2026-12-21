@@ -73,6 +73,26 @@ class MaskBridgeTests(unittest.TestCase):
         with self.assertRaisesRegex(Unsupported, 'actual target input'):
             low_mask_facts(('&', ('input', 'p0', 'u32'), ('num', 255)), {})
 
+    def test_subtraction_and_multiplication_import_their_actual_operators(self):
+        for operation, symbol in [('wrapping_sub', '◌-◌'), ('wrapping_mul', '◌*◌')]:
+            with self.subTest(operation=operation):
+                term = ('&', (operation, ('input', 'p0', 'u64'), ('num', 2)), ('num', 255))
+                facts = low_mask_facts(term, {'p0': 'known.args.p0'})
+                proof = return_bridge('form', 'tail', 12, mask_facts=facts)
+                self.assertIn('from Prim.Native.Nat use '+symbol+'\n', proof)
+                self.assertIn('low_mask_8 ('+facts[0][1]+')', proof)
+                self.assertNotIn('cond', facts[0][1])
+
+    def test_conditional_and_boolean_mask_operands_refuse_before_elaboration(self):
+        operands = [('if', ('bool', True), ('num', 1), ('num', 2)),
+                    ('bool', True), ('input', 'p0', 'bool'),
+                    ('cast', 'u64', ('input', 'p0', 'bool')),
+                    ('wrapping_add', ('input', 'p0', 'bool'), ('num', 1)),
+                    ('==', ('input', 'p0', 'u64'), ('num', 0))]
+        for operand in operands:
+            with self.subTest(operand=operand), self.assertRaisesRegex(Unsupported, 'low-mask operand'):
+                low_mask_facts(('&', operand, ('num', 255)), {'p0': 'known.args.p0'})
+
     def test_mask_free_return_bridge_retains_the_original_tactic(self):
         self.assertEqual(low_mask_facts(('num', 1), {}), ())
         proof = return_bridge('form', 'tail', 4)
