@@ -147,6 +147,18 @@ class LifetimeMachine(Machine):
         return super().place(node)
 
     def expression(self, node):
+        if node['op']=='builtin-record-alias':
+            value=self.expression(node['argument'])
+            self.event('compiler-builtin-alias',node,builtin=998,object=value.object)
+            return value
+        if node['op']=='record-alias-call':
+            invocation=node['invocation'];argument=self.expression(invocation['arguments'][0])
+            result=self.call(invocation['target'],[argument],invocation)
+            if result!=argument:self.undefined(node,'record reference helper returned a different object')
+            obj=self.heap[argument.object]
+            if not obj['storage_alive']or obj.get('record_state')not in{'constructing','alive','destroying'}:
+                self.undefined(node,'record reference helper returned outside object lifetime')
+            return result
         if node['op'] == 'record-result':
             if self.result_destination is None:
                 self.undefined(node, 'record return has no caller-owned result destination')
@@ -255,6 +267,8 @@ class LifetimeMachine(Machine):
         return active
 
     def statement(self, node):
+        if isinstance(node,dict)and node['op']=='record-reference-return':
+            raise Completion('return',node=node,value=self.expression(node['receiver']))
         if isinstance(node,dict) and node['op']=='nrvo-body':return self.statement(node['body'])
         if isinstance(node,dict) and node['op']=='nrvo-return':
             if self.nrvo is None:raise Completion('incomplete',node=node,reason='NRVO alternative context absent')
@@ -268,7 +282,7 @@ class LifetimeMachine(Machine):
                 self.expression(node['copy'])
                 self.heap[pointer.object].update(record_state='alive',alive=True,initialized=True)
             raise Completion('return',node=node)
-        if isinstance(node,dict) and node['op']=='defaulted-body':
+        if isinstance(node,dict) and node['op'] in {'defaulted-body','native-lifecycle-body'}:
             return self.statement(node['body'])
         if isinstance(node,dict) and node['op'] == 'full-expression':
             self.temporary_scopes.append([])
@@ -384,7 +398,8 @@ def execute_with_machine(report, profile_id, function_id, arguments, *, machine_
     from .schema import validate
     from . import current_implementation
     (validator or validate)(report)
-    implementation = implementation or (lambda:current_implementation(selected_definitions=tuple(report.get('selected_definitions',[]))))
+    from .builtin import report_targets
+    implementation = implementation or (lambda:current_implementation(selected_definitions=tuple(report.get('selected_definitions',[])),native_lifecycle_owners=tuple(report.get('native_lifecycle_owners',[])),builtin_targets=report_targets(report)))
     if report["implementation"]["fingerprint"] != implementation()["fingerprint"]:
         raise IRError("lifetime implementation changed; re-extract before execution")
     if step_limit <= 0 or (allocation_failure_at is not None and allocation_failure_at < 1):
@@ -395,7 +410,7 @@ def execute_with_machine(report, profile_id, function_id, arguments, *, machine_
     profile = next((p for p in report["profiles"] if p["id"] == profile_id), None)
     if profile is None or profile["status"] != "extracted":
         raise IRError("profile was not extracted")
-    machine = machine_class([*profile["functions"],*profile.get('supporting_definitions',[])], step_limit, allocation_failure_at, profile_id.rsplit("-", 1)[0])
+    machine = machine_class([*profile["functions"],*profile.get('supporting_definitions',[]),*profile.get('native_supporting_definitions',[])], step_limit, allocation_failure_at, profile_id.rsplit("-", 1)[0])
     machine.parameter_destruction_at_full_expression = parameter_destruction=='full-expression'
     machine.nrvo_policy=nrvo
     function = machine.functions.get(function_id)

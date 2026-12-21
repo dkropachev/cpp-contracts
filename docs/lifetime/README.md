@@ -56,6 +56,20 @@ without a resolved explicit constructor call remains unsupported.
 
 ## Record results, parameters and full-expressions
 
+Free functions returning a record reference currently require one same-record
+reference parameter. Each `record-reference-return` retains that exact parameter
+alias. `record-alias-call` invokes the actual canonical callee body, including
+its effects and exceptions, and checks the returned address against the caller's
+existing record before exposing the alias. It allocates no new owner or cleanup.
+The algebra reifier and independent emitter perform this invocation separately;
+neither replaces a helper with an identity axiom. A sole effectful subobject
+constructor argument is sequenced normally. Multiple effectful arguments still
+need evaluation-order rules. Member reference results, local-object reference
+escapes and unavailable concrete template bodies remain unsupported or incomplete
+at their actual extraction/dependency boundary. In particular, the pinned frontend
+does not expose an instantiated `std::move` body for the current Seastar guard
+constructor context. A body observed in another context cannot discharge it.
+
 A record-returning callee receives its caller's exact result allocation through
 `Reify.function(..., result_destination=binding)` and independently through
 `Emit.function(..., result_destination=storage)`. `record-result` aliases that
@@ -393,3 +407,70 @@ natural environmental values and cell indices. All allocated cells fit below
 machine cells below 2^64 and returns zero above that domain. This describes the
 closed, initially zero store used here; it supplies no arbitrary initial-heap
 or external-record entry guarantee.
+
+### Opt-in compiler-instantiated lifecycle bodies
+
+The lifetime extension consumes the shared `native_lifecycle_owners` selection.
+A record's exact canonical record ID and concrete USR must match one sealed
+`NativeLifecycleDefinition`. Its destructor is the distinct `native-lifecycle:`
+endpoint, with the genuine primary Clang source key retained as provenance.
+The selected native body is never replaced with a template-pattern CAPI body.
+
+The initial typed-body rule admits compound scopes, empty statements, boolean
+field reads and logical negation, boolean `if`, and a no-argument void member
+operator call with an exact canonical declaration join. Other native constructs
+remain unsupported and propagate through callers. The additive
+`native-lifecycle-body` NodeRule rederives the entire admitted ordinary IR body
+from the sealed typed native tree, exact receiver and joined fields; altered
+conditions, calls or bindings fail validation. Exact native source offsets are
+retained; unavailable line/column positions are explicitly zero. Reverse record
+member destruction uses the existing `destructor-body`/`destroy` rules, including
+exception unwinding and termination. The reference executor, generic Code
+reifier and independent Rattle emitter all index native supporting definitions.
+No internal constructor, callback or destructor is assumed as an axiom.
+
+These source components use the unchanged generic `Lifetime.run` algebra and
+all-Nat environmental domains. They do not by themselves establish MIR
+correspondence or close the complete issue. In particular, the original Seastar
+`deferred_action` destructor can be lowered through the native endpoint, while
+its actual `std::move` constructor helpers still need ordinary reference-result
+concrete instantiated bodies and explicit supporting-definition closure before its callers can be
+proved. Functional record construction and `decltype` category casts retain
+source-bound native occurrence joins; no type-name special case supplies them.
+
+Native-owner extraction requires an initially empty explicit
+`native_lifecycle_receipts` list. Persist its full sealed capture documents beside
+the report, including both original and final freshness observations. The stable
+schema 2 descriptors retain source, body, fields, callees, context, tools and
+producer binding; raw capture receipts stay outside semantic IR. Fresh semantic
+reports compare in full without filtering volatile fields. Validate each sidecar
+with the shared `validate_lifecycle_capture_receipt` helper and its descriptor.
+
+Pinned compiler reference primitive
+-----------------------------------
+
+`extract_lifetime(..., builtin_targets=(canonical_id,), builtin_receipts=[])`
+opts into the shared compiler-facts producer for an explicitly selected builtin.
+`LifetimeStrategy` accepts the same two keywords and adds the explicit
+`clang-ca7933-builtin-move-998-v1` frontend assumption. A successful full check
+using this strategy is conditional on that assumption. The default configuration
+rejects the extra operation.
+
+The initial rule admits only the pinned compiler's numeric `BImove` identifier
+998 with an exact free-function reference signature, canonical record USR,
+original call/argument extents, selected declaration, enclosing function and
+observing context. It consumes the public producer's typed descriptor and full
+capture validator. A spelling or function name never grants semantics. The
+`builtin-record-alias` node evaluates its original argument, including ordinary
+callee effects and exceptions, then preserves that object's address and xvalue
+category. It creates no object, cleanup obligation or callable definition.
+Reify and the independent imperative emitter implement this argument traversal
+separately using the existing lifetime algebra and store rules.
+
+The caller must retain the full separate builtin JSON/query capture receipts
+for both initial and final observations. Stable descriptors enter the complete
+semantic IR; raw receipts do not. Both observations must validate and complete
+IR equality stays strict. This transport is separate from native lifecycle
+receipts; neither kind may be replaced by an input hash alone. This frontend
+boundary does not resolve the documented native return-unwind discrepancy or
+establish a source-preservation or MIR theorem by itself.

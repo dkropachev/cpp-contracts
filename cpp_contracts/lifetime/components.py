@@ -90,7 +90,7 @@ def generate_component(ir,profile_id,function_id,contract,contracts,directory,an
     algebra_files=selected.algebra_files() if selected else {'Lifetime.antt':Path(__file__).with_name('Lifetime.antt').read_bytes()}
     operations=', '.join(selected.operations) if selected else OPERATIONS
     options={'validator':selected.validate,'implementation':lambda:selected.current_implementation(
-        selected_definitions=tuple(ir.get('selected_definitions',[])))} if selected else {}
+        selected_definitions=tuple(ir.get('selected_definitions',[])),native_lifecycle_owners=tuple(ir.get('native_lifecycle_owners',[])))} if selected else {}
     model=(selected.Reifier if selected else Reify)(ir,profile_id,function_id,contracts,context=context,**options)
     function=model.root
     if contracts.get('status')!='passed' or contract.get('status')!='ready':raise Unsupported('contract lint/annotation state is not ready')

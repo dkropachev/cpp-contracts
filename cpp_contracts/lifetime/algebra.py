@@ -82,7 +82,8 @@ class Reify:
         if (validator is None) != (implementation is None):
             raise Unsupported("source adapter requires both validation and implementation callbacks")
         validator = validate if validator is None else validator
-        implementation = (lambda:current_implementation(selected_definitions=tuple(report.get('selected_definitions',[])))) if implementation is None else implementation
+        from .builtin import report_targets
+        implementation = (lambda:current_implementation(selected_definitions=tuple(report.get('selected_definitions',[])),native_lifecycle_owners=tuple(report.get('native_lifecycle_owners',[])),builtin_targets=report_targets(report))) if implementation is None else implementation
         if not callable(validator) or not callable(implementation):
             raise Unsupported("source adapter callbacks must be installed callables")
         validator(report)
@@ -92,8 +93,10 @@ class Reify:
         profile = next((p for p in report["profiles"] if p["id"] == profile_id), None)
         if not profile or profile["status"] != "extracted":
             raise Unsupported("profile was not extracted")
-        self.functions = {f["id"]: f for f in [*profile["functions"],*profile.get('supporting_definitions',[])]}
+        self.functions = {f["id"]: f for f in [*profile["functions"],*profile.get('supporting_definitions',[]),*profile.get('native_supporting_definitions',[])]}
         self.root = self.functions[function_id]
+        if self.root['closure_status']!='extracted':
+            raise Unsupported('source root has no complete extracted dependency closure: '+str(self.root.get('unsupported',[])))
         self.scalar(self.root["result_type"])
         self.profile_id = profile_id
         self.root_bindings = {}
@@ -206,6 +209,14 @@ class Reify:
         pre = code('skip')
         if node['op'] == 'record-result':
             binding = self.result_destination
+        elif node['op']=='builtin-record-alias':
+            pre,binding=self.record(node['argument'])
+        elif node['op']=='record-alias-call':
+            invocation=node['invocation']
+            pre,binding=self.record(invocation['arguments'][0])
+            destination=self.temporary(node)
+            pre=seq(pre,code('invoke',self.function(invocation['target'],[binding],invocation),destination),
+                code('require',equal(cell(destination),lit(binding.address))))
         elif node['op'] in {'materialize-record','record-argument'}:
             if self.temporary_active is None:
                 raise Unsupported('record temporary lacks a full-expression cleanup boundary')
@@ -264,7 +275,7 @@ class Reify:
 
     def expression(self, node):
         op = node["op"]
-        if op in {'materialize-record','record-argument'}:
+        if op in {'materialize-record','record-argument','record-alias-call','builtin-record-alias'}:
             pre, record = self.record(node)
             return pre, lit(record.address)
         if op == "discard":
@@ -443,7 +454,7 @@ class Reify:
             action,_=self.expression(node['copy']);record=self.result_destination
             return seq(action,write(record.address,lit(2)),write(record.address+1,lit(1)),
                 write(record.address+2,lit(1)),code('checkpoint'),code('finish',1,lit(0),lit(0)))
-        if op == 'defaulted-body':return self.statement(node['body'])
+        if op in {'defaulted-body','native-lifecycle-body'}:return self.statement(node['body'])
         if op == 'full-expression':
             previous = self.temporary_active
             self.temporary_active = []
@@ -553,6 +564,9 @@ class Reify:
         if op == "return":
             pre,value = self.expression(node["value"]) if node["value"] is not None else (code("skip"),lit(0))
             return seq(pre,code("checkpoint"),code("finish",1,value,lit(0)))
+        if op=='record-reference-return':
+            pre,binding=self.record(node['receiver'])
+            return seq(pre,code('checkpoint'),code('finish',1,lit(binding.address),lit(0)))
         if op == "if":
             pre,condition=self.expression(node["condition"])
             return seq(pre,code("branch",condition,self.statement(node["then"]),self.statement(node["else"])))

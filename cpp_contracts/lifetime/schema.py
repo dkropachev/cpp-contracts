@@ -12,6 +12,8 @@ SCHEMA_VERSION = 4
 SEMANTICS = "cpp-contracts.record-lifetime-cpp23.v4"
 FIELDS = {**NODE_FIELDS,
           "record-reference": {"variable"},
+          "record-reference-return": {"receiver"},
+          "record-alias-call": {"invocation"},
           "field": {"receiver", "name", "requires"},
           "construct": {"variable", "invocation", "cleanup", "partial_construction"},
           "destroy": {"receiver", "invocation", "requires"},
@@ -32,6 +34,8 @@ FIELDS = {**NODE_FIELDS,
           "defaulted-body": {"body", "declaration"},
           "initialize-field": {"field", "value"}}
 CHILDREN = {**CHILD_FIELDS, "field": {"receiver": "expression"},
+            "record-reference-return": {"receiver":"expression"},
+            "record-alias-call": {"invocation":"expression"},
             "construct": {"invocation": "expression", "cleanup": "expression"},
             "destroy": {"receiver": "expression", "invocation": "expression?"},
             "subobject-reference": {"receiver": "expression"},
@@ -184,8 +188,8 @@ def _roles(value, seen, role="statement", function=None, full_expression=False, 
     if not isinstance(value, dict) or not isinstance(value.get("op"), str):
         raise IRError("lifetime child missing node discriminator")
     op = value["op"]
-    allowed = {"statement": STATEMENTS | {"construct", "initialize-field", "construct-subobject", "constructor-body", "destructor-body", "record-return", "full-expression", "defaulted-body", "nrvo-body", "nrvo-return"},
-               "expression": EXPRESSIONS | {"record-reference", "destroy", "subobject-reference", "record-result", "record-initializer", "materialize-record", "record-argument", "aggregate-initialize", "trivial-copy"},
+    allowed = {"statement": STATEMENTS | {"construct", "initialize-field", "construct-subobject", "constructor-body", "destructor-body", "record-return", "full-expression", "defaulted-body", "nrvo-body", "nrvo-return", "record-reference-return"},
+               "expression": EXPRESSIONS | {"record-reference", "destroy", "subobject-reference", "record-result", "record-initializer", "materialize-record", "record-argument", "aggregate-initialize", "trivial-copy", "record-alias-call"},
                "place": PLACES | {"field"}, "handler": {"catch"}}
     rule = node_rules.get(op)
     if op not in allowed.get(role, set()) and not (rule and role in rule.roles):
@@ -212,6 +216,23 @@ def _roles(value, seen, role="statement", function=None, full_expression=False, 
     if op == 'record-result' and (function is None or function['result_type'] != value['type']
                                   or value['type']['kind'] != 'record'):
         raise IRError('record destination must be the owning function result type')
+    if op=='record-reference-return':
+        parameters=function['parameters']if function else []
+        if (function is None or function['result_type']['kind']!='reference' or len(parameters)!=1
+                or parameters[0]['type']['kind']!='reference'
+                or parameters[0]['type']['referent']!=function['result_type']['referent']
+                or value['receiver'].get('op')!='record-reference'
+                or value['receiver'].get('variable')!=parameters[0]['id']
+                or value['receiver']['type']!=function['result_type']['referent']):
+            raise IRError('record reference return must retain its exact sole parameter alias')
+    if op=='return' and function and function['result_type']['kind']=='reference':
+        raise IRError('reference helper requires an explicit record alias return')
+    if op=='record-alias-call':
+        invocation=value['invocation']
+        if (invocation.get('op')!='call' or invocation['type']['kind']!='reference'
+                or invocation['type']['referent']!=value['type'] or len(invocation['arguments'])!=1
+                or invocation['arguments'][0]['type']!=value['type']):
+            raise IRError('record alias call must retain its actual reference invocation/argument')
     if op == 'record-initializer':
         fact = value['prvalue']
         if (value['receiver']['op'] not in {'record-reference','record-result','subobject-reference'}
@@ -219,8 +240,8 @@ def _roles(value, seen, role="statement", function=None, full_expression=False, 
                 or value['mode'] not in {'constructor', 'prvalue-call','aggregate','trivial-copy'}
                 or not isinstance(fact, dict) or set(fact) != {'native_kind','value_category','elision','source'}
                 or fact['native_kind'] not in ({'InitListExpr'} if value['mode']=='aggregate' else
-                    {'CXXTemporaryObjectExpr','CallExpr','CXXMemberCallExpr','CXXConstructExpr'}
-                    if parameter_initializer or value['mode']=='trivial-copy' else {'CXXTemporaryObjectExpr','CallExpr','CXXMemberCallExpr'})
+                    {'CXXTemporaryObjectExpr','CallExpr','CXXMemberCallExpr','CXXConstructExpr','CXXFunctionalCastExpr'}
+                    if parameter_initializer or value['mode']=='trivial-copy' else {'CXXTemporaryObjectExpr','CallExpr','CXXMemberCallExpr','CXXFunctionalCastExpr'})
                 or fact['value_category'] != 'prvalue'
                 or fact['elision'] != ('parameter-object' if parameter_initializer else
                     'memberwise-copy' if value['mode']=='trivial-copy' else 'mandatory-same-record-prvalue')
@@ -289,7 +310,7 @@ def _roles(value, seen, role="statement", function=None, full_expression=False, 
                     or not isinstance(parameter['function_id'],str) or type(parameter['index']) is not int
                     or parameter['index']<0):raise IRError('record argument lacks its actual callee parameter')
             _source(parameter['source'])
-    if op == 'defaulted-body':
+    if op in {'defaulted-body','native-lifecycle-body'}:
         declaration=value['declaration']
         rules={'defaulted-member-destructor','defaulted-scalar-copy','defaulted-scalar-move','defaulted-default-constructor'}
         if (function is None or value is not function['body'] or not isinstance(declaration,dict)
@@ -403,16 +424,71 @@ def validate(report, *, semantics=SEMANTICS, schema_version=SCHEMA_VERSION, node
     rules = _node_rules(node_rules)
     if rules and semantics == SEMANTICS:
         raise IRError('additional lifetime operations require a distinct dialect identity')
+    from .native import validate_native_body
+    native_rule=NodeRule('native-lifecycle-body',frozenset({'body','definition_id','definition_fingerprint'}),
+        {'body':'statement'},frozenset({'statement'}),validate_native_body)
+    if native_rule.operation in rules:raise IRError('native lifecycle rule cannot be overridden')
+    rules={**rules,native_rule.operation:native_rule}
+    from .builtin import report_targets, validate_alias, OPERATION
+    builtin_targets=report_targets(report)
+    if OPERATION in rules:raise IRError('builtin alias rule cannot be overridden')
+    if builtin_targets:
+        def check_alias(value, **options):
+            _source(value['argument_source'])
+            validate_alias(value,selected_targets=builtin_targets,**options)
+        rules[OPERATION]=NodeRule(OPERATION,frozenset({'argument','argument_source','descriptor'}),
+            {'argument':'expression'},frozenset({'expression'}),check_alias)
     fields = {**FIELDS, **{op:set(rule.fields) for op,rule in rules.items()}}
     core_validate(report, semantics=semantics, schema_version=schema_version, node_fields=fields, type_validator=validate_type, node_descriptor_validator=validate_node_descriptors)
     for profile in report["profiles"]:
-        functions={function['id']:function for function in [*profile['functions'],*profile.get('supporting_definitions',[])]}
+        functions={function['id']:function for function in [*profile['functions'],*profile.get('supporting_definitions',[]),*profile.get('native_supporting_definitions',[])]}
+        def native_records(value):
+            if isinstance(value,dict):
+                if value.get('kind')=='record' and str(value.get('destructor')).startswith('native-lifecycle:'):
+                    endpoint=functions.get(value['destructor'])
+                    descriptor=endpoint.get('native_lifecycle_definition') if endpoint else None
+                    if (not descriptor or value['id']!=descriptor['owner']['id'] or value['usr']!=descriptor['owner']['usr']
+                            or [(f['usr'],f['name'],f['source'])for f in value['fields']] !=
+                               [(f['usr'],f['name'],f['source'])for f in descriptor['fields']]):
+                        raise IRError('record destructor lacks its exact installed native lifecycle owner/fields')
+                    if endpoint['extraction_status']=='extracted':
+                        parameters=endpoint['parameters']
+                        if (len(parameters)!=1 or parameters[0]['type'].get('kind')!='reference'
+                                or value!=parameters[0]['type']['referent']):
+                            raise IRError('record differs from the exact native destructor receiver')
+                for child in value.values():native_records(child)
+            elif isinstance(value,list):
+                for child in value:native_records(child)
         for function in functions.values():
+            for key in ('parameters','result_type','body'):native_records(function[key])
             if function["extraction_status"] == "extracted":
                 _roles(function["body"], set(), function=function, node_rules=rules)
                 from cpp_contracts.ir.schema import walk_nodes
                 for node in walk_nodes(function['body']):
+                    if node['op']==OPERATION:
+                        context=node['descriptor']['source_context']
+                        if (context['profile_id']!=profile['id']
+                                or context['profile_input_fingerprint']!=profile['input_fingerprint']
+                                or context['source_revision']!=report['source_revision']
+                                or context['source_dirty']!=report['source_dirty']
+                                or tuple(context.get('selected_definitions',[]))!=tuple(report.get('selected_definitions',[]))
+                                or tuple(context.get('native_lifecycle_owners',[]))!=tuple(report.get('native_lifecycle_owners',[]))):
+                            raise IRError('builtin observation differs from the exact source/profile/selection inputs')
+                    if node['op']=='record-alias-call':
+                        invocation=node['invocation'];callee=functions.get(invocation['target'])
+                        if callee and callee['extraction_status']=='extracted':
+                            if (callee['result_type']!=invocation['type'] or len(callee['parameters'])!=1
+                                    or callee['parameters'][0]['type']['kind']!='reference'
+                                    or callee['parameters'][0]['type']['referent']!=node['type']):
+                                raise IRError('record alias call differs from its exact canonical callee')
                     if node['op']!='call':continue
+                    if 'native_lifecycle_definition' in function:
+                        callee=functions.get(node['target'])
+                        if callee and callee['extraction_status']=='extracted':
+                            if (callee['result_type']!=node['type'] or len(callee['parameters'])!=len(node['arguments'])
+                                    or any(p['type'].get('referent',p['type'])!=a['type']
+                                           for p,a in zip(callee['parameters'],node['arguments']))):
+                                raise IRError('native body call differs from canonical callee signature/receiver')
                     for index,argument in enumerate(node['arguments']):
                         if argument['op']!='record-argument':continue
                         parameter=argument['parameter'];callee=functions.get(node['target'])

@@ -20,7 +20,7 @@ class Storage:
 class Emit:
     def __init__(self, ir, profile_id, function_id, contracts, *, loop_bounds=None, loop_invariants=()):
         profile=next(p for p in ir['profiles'] if p['id']==profile_id)
-        self.functions={f['id']:f for f in [*profile['functions'],*profile.get('supporting_definitions',[])]}
+        self.functions={f['id']:f for f in [*profile['functions'],*profile.get('supporting_definitions',[]),*profile.get('native_supporting_definitions',[])]}
         self.root=self.functions[function_id]
         self.types={t['type_id']:t for t in contracts.get('types',[]) if t['profile_id']==profile_id}
         self.address=8; self.serial=0; self.lines=[]; self.environment={}; self.scopes=[]
@@ -109,6 +109,12 @@ class Emit:
         self.require(f'{value} == 0u64 || {storage} != 0u64',6)
     def record(self,n,*,unstarted=False):
         if n['op']=='record-result':r=self.result_destination
+        elif n['op']=='builtin-record-alias':r=self.record(n['argument'])
+        elif n['op']=='record-alias-call':
+            invocation=n['invocation'];r=self.record(invocation['arguments'][0]);destination=self.temporary(n)
+            body=self.capture(lambda:self.function(invocation['target'],[r],invocation))
+            self.guarded(body+f'\nif m0 == 1u64 {{m0=0u64;m{destination}=m1;}} else if m0 == 0u64 {{m{destination}=0u64;}}')
+            self.require(f'm{destination} == {r.address}u64')
         elif n['op']in{'materialize-record','record-argument'}:
             if self.temporary_scopes is None:raise Unsupported('Rattle temporary lacks full-expression cleanup')
             previous=self.scopes;self.scopes=self.temporary_scopes
@@ -149,7 +155,7 @@ class Emit:
         return self.tags[key]
     def expression(self,n):
         op=n['op']
-        if op in{'materialize-record','record-argument'}:return str(self.record(n).address)+'u64'
+        if op in{'materialize-record','record-argument','record-alias-call','builtin-record-alias'}:return str(self.record(n).address)+'u64'
         if op=='aggregate-initialize':
             r=self.record(n['receiver'],unstarted=True);self.require(f'm{r.address} == 1u64');return '0u64'
         if op=='trivial-copy':
@@ -275,7 +281,7 @@ class Emit:
             for child in n:self.statement(child)
             return
         op=n['op']
-        if op in{'defaulted-body','nrvo-body'}:self.statement(n['body'])
+        if op in{'defaulted-body','nrvo-body','native-lifecycle-body'}:self.statement(n['body'])
         elif op=='nrvo-return':
             if self.nrvo is None:raise Unsupported('Rattle NRVO return lacks its alternative context')
             r=self.result_destination
@@ -384,6 +390,8 @@ class Emit:
         elif op=='evaluate':self.expression(n['expression'])
         elif op=='return':
             value=self.expression(n['value'])if n['value']is not None else'0u64';self.checked();self.finish(1,value)
+        elif op=='record-reference-return':
+            r=self.record(n['receiver']);self.checked();self.finish(1,f'{r.address}u64')
         elif op=='if':
             value=self.expression(n['condition']);self.branch(f'{value} != 0u64',lambda:self.statement(n['then']),lambda:self.statement(n['else']))
         elif op=='while':
