@@ -162,6 +162,9 @@ def generate_component(ir,profile_id,function_id,contract,contracts,directory,an
             'root_bindings':{name:binding.address for name,binding in model.root_bindings.items()},'call_bindings':model.call_bindings,
             'allocations':model.allocations,'exception_types':model.exception_types,'program':model.program,'encoded':encoded,'context':context,
             'loops':model.loops},indent=2)}
+    from .correspondence import compiler_correspondence
+    files['specification/inputs/compiler-correspondence.json'] = json.dumps(
+        compiler_correspondence(ir,profile_id,function_id),sort_keys=True,indent=2)
     if selected:files['specification/inputs/adapter.json']=json.dumps(identity,sort_keys=True,indent=2)
     if (input_fingerprint!=verification_input_fingerprint(ir,profile_id,function_id,contract,contracts)
             or model.context!=context or (selected and (identity!=selected.implementation_identity()

@@ -1,11 +1,30 @@
 # Native frame implementation status
 
+The retained original development model now has checked universal model
+equations: all 13 natural-valued environmental slots and the entire natural
+store, including its arbitrary tail. The original 12 statements and 121
+supporting equations passed one combined BOTH check with no axioms. This is
+the historical model result described in the [acceptance map](acceptance.md).
+It establishes neither the original C++ execution relation nor the conservative
+storage-omission alternative's applicability. Default complete-coroutine source
+admission remains unsupported.
+
+The implementation milestones below describe earlier scoped checks as well as
+the installed candidate. Earlier failures and partial results remain evidence;
+they are not the current universal model result. The latest host source-rule
+candidate stops at the source-bound promise-address builtin/ABI relation before
+initial suspension. That relation and the full source-state simulation remain
+unproved. No proof or native run was repeated for the accepted-main integration.
+
+## Capture and generic operational rules
+
 The installed selected-constructor adapter uses the shared inventory
 `capture_query` transaction. Its static AsIs matcher asks Clang for the actual
 selected constructor declaration. The transaction binds the installed consumer
 module, original parse arguments, tool bytes, frozen parsed buffers,
 preprocessing, diagnostics, native transport and raw output. It retains the
-normal producer history; the producer issue7 whole-source gate is still pending.
+normal producer history. This transaction binds provenance; it does not prove
+coroutine execution semantics.
 
 `native_endpoints.capture_endpoints` joins diagnostic source anchors and native
 dump kinds/types to the original canonical declaration index and a unique
@@ -236,19 +255,21 @@ packet = evidence.snapshot()  # Save this complete packet before validation.
 evidence.validate(packet, ir, stage="initial")
 ```
 
-For a second extraction, call `begin_stage("final")` on the same sink and use
+For a second direct extraction, call `begin_stage("final")` on the same sink and use
 that same installed descriptor. The initial snapshot is immutable caller-owned
 JSON data; later snapshots include the unchanged initial stage. Outputs and stage
 names do not change the implementation identity. This standalone interface does
-not replace shared-verifier initial/final transport, which is still pending.
+not replace the accepted shared verifier's explicit `source_evidence`
+initial/final transport. Select the same installed extension and evidence sink
+when using that transport; raw evidence remains separate from semantic IR.
 
 The typed `coro-frame` candidate now retains common source declarations and
 record calls, one full-expression boundary per await, and explicit promise,
 caller-result, parameter-copy, phase and cleanup roles. Its test descriptor uses
 a distinct development dialect and leaves canonical callee closure unsupported.
 The default extension still refuses complete `CoroutineBodyStmt` entries. These
-nodes remain outside default admission. The development compiler below has not
-yet executed a complete source frame, and no independent runtime emitter exists.
+nodes remain outside default admission. The later development model result
+does not supply an independent runtime emitter.
 
 The current two-fresh regression has two logical tests in four bounded process
 phases: simple alignment/builtin evidence, original frame initial capture, original
@@ -285,9 +306,9 @@ closure lacks a record alias rule for the actual unary `*this` expression and
 the selected implicit copy constructor's actual formal binding. Additional
 ordinary standard-library callees also need explicit selected-definition
 admission. These are shared lifetime boundaries, not permission to infer a
-formal from signature text or substitute a class body. Consequently, the new
-factory and continuation compiler has no executed complete source model or
-checked source-frame theorem yet. The complete partial IR, source-closure
+formal from signature text or substitute a class body. At that checkpoint, the
+factory and continuation compiler had no executed complete source model or
+checked source-frame theorem. The complete partial IR, source-closure
 errors and raw evidence from that failed probe are retained.
 
 Separate generic checks quantify all natural-valued object states. Six equations
@@ -348,3 +369,13 @@ slots. No final source freshness, allocation eligibility, independent MIR or
 progress result is implied. Two earlier script failures remain retained: missing
 explicit unfolding, then an incorrectly indented unfolding directive. Internal
 tool suggestions and trial elaborations were not counted as retained proofs.
+
+Subsequent diagnostics found a materialization-cleanup association error in the
+candidate compiler. The exact-node/created-binding correction and old-mapping
+negative are described in the [coroutine integration plan](coroutines.md).
+Fresh initial extraction of the unchanged original source then produced the
+corrected Code hash recorded in the [acceptance map](acceptance.md). Its seven
+closed diagnostic goals and later universal 12 model statements are separate
+retained checks; neither promotes the earlier Code or closed vector into a
+universal C++ source theorem. The complete source-state relation, final
+freshness, omission eligibility, MIR and progress remain open.

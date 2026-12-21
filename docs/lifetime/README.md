@@ -157,10 +157,26 @@ supporting body stays incomplete; its signature is never an axiom.
 The pinned native Clang 22 omits a returned-object destructor after a local
 destructor throws, contrary to [except.ctor/2](https://eel.is/c++draft/except.ctor#2).
 The valid-lifecycle regression retains this actual disagreement and the upstream
-[LLVM report](https://github.com/llvm/llvm-project/issues/124306). Its normative
+[LLVM report](https://github.com/llvm/llvm-project/issues/12658) and
+[duplicate](https://github.com/llvm/llvm-project/issues/124306). Its normative
 source/kernel outcome remains unchanged. That case has a **failed native
 acceptance boundary**, even when its source-model proof passes; the discrepancy
 is not a native verification success or a reason to weaken cleanup.
+
+Generated projects retain `specification/inputs/compiler-correspondence.json`.
+This source-effect report follows canonical ordinary and supporting callees and
+identifies completed record returns with active potentially throwing local,
+parameter or return-expression cleanup. It retains each return, cleanup and
+callee source occurrence, including scalar allocation failure inside cleanup.
+Full-expression temporary cleanup does not remove a declaration from its enclosing
+lexical cleanup scope. A `noexcept` destructor is an escape barrier; an
+unproved destructor effect is not silently considered nonthrowing. This is a
+conservative inspection, including throws whose reachability it has not proved.
+Neither a feature match nor the absence of one establishes native code
+correctness. Every such report remains `unproved`; it supplies no proof verdict,
+changes no source contract, and does not change the lifetime model. The failed
+native fixture observation is separate from this generic source inspection and
+from the independent generated Rattle/MIR relation.
 
 ## Generic source components
 
@@ -271,6 +287,27 @@ out-of-range tail in separate lemmas. A checked exhaustive natural-number
 coverage lemma assembles the original universal return goal. These local proof
 premises add no executable precondition or public contract restriction, and
 the helpers retain the compiler's complete original context.
+
+For an emitted unsigned low-bit mask, the proof generator collects the exact
+operand from the independent target summary and instantiates
+`native.Bits.bit_and-two-pow-sub-one` at its mask width. This supplies the
+bitwise-mask/modulo equality without guessing an intermediate compiler-context
+field. Mask operands admit unsigned integer inputs/literals, integer casts,
+wrapping arithmetic and nested low-bit masks. Subtraction and multiplication
+import their actual operators. Conditional or Boolean operands are rejected
+before elaboration until their typed bridge rules exist. Other masks remain
+unsupported by this summary pass. Mask-free return proofs keep their existing
+tactic and imports.
+
+A proof-only diagnostic checked this repair against the unchanged historical
+issue 15 wrap project at `2639cfb`: all twelve selectors, the arbitrary tail,
+the original return goal and the low-mask equation had axiom-free dependency
+censuses after both kernels checked the complete nine-folder input sequence.
+Rattle elaboration succeeded. The whole checker still exited 1 for unrelated
+loaded `Prim.Axiom.ac` and `Prim.Axiom.lem`; it was not a whole-command pass.
+The diagnostic did not recapture current source inputs, run a fresh high-level
+verification, build an executable or execute native code. Those boundaries
+remain separate from this checked proof repair.
 
 Rattle specification modules retain the exact serialized program and generic
 algebra, with only the package qualification changed. The independently traversed
@@ -474,3 +511,48 @@ IR equality stays strict. This transport is separate from native lifecycle
 receipts; neither kind may be replaced by an input hash alone. This frontend
 boundary does not resolve the documented native return-unwind discrepancy or
 establish a source-preservation or MIR theorem by itself.
+## Retained native producer evidence
+
+High-level native lifecycle extraction uses the installed collector, with the
+same explicit owner tuple and selected definitions at both source captures:
+
+```python
+from cpp_contracts.lifetime.evidence import LifetimeEvidence
+from cpp_contracts.lifetime.verification import LifetimeStrategy
+from cpp_contracts.verification import assess_source_contracts
+
+evidence = LifetimeEvidence(native_lifecycle_owners=owners,
+                            builtin_targets=builtin_targets)
+strategy = LifetimeStrategy(expected_outcomes=expected_outcomes,
+                            builtin_targets=builtin_targets,
+                            source_evidence=evidence)
+report = assess_source_contracts(
+    source, database, profiles, lock, output, tools,
+    strategy=strategy, selected_definitions=selected_definitions,
+    native_lifecycle_owners=owners, source_evidence=evidence,
+    selected_profiles=["c++23-dev"])
+```
+
+The owners are genuine selected callable IDs observed by the shared producer;
+they are a subset of `selected_definitions`. The collector does not discover or
+invent owners. The verifier creates distinct empty native receipt sinks for
+initial and final extraction, saves the complete genuine producer JSON before
+callback ingestion, and binds the retained file hashes into stage receipts and
+history. Full builtin JSON/query packets also remain in each stage snapshot.
+The collector validates every actual IR descriptor against its public producer
+validator, owner, call, source context and current implementation. Strict full
+IR comparison remains unchanged. Missing packets, callback changes, mutations,
+verdict returns and raw-file replacement fail closed.
+
+An installed component adapter with its own collector can be composed through
+`LifetimeEvidence(delegate=adapter.extension.evidence, ...)`; the exact delegate
+must belong to the selected extension. Its observations remain in immutable
+stage history. Custom semantic adapters still require their own independent
+executable traversal. Evidence-bearing ordinary lifetime proofs use the actual
+installed `Reify`, base operations and `Lifetime.antt`; the internal adapter's
+full implementation identity is part of strategy provenance.
+
+`assess_source_contracts` always reports global/MIR status as unproved. Raw
+capture validation is not a source, refinement or MIR proof. The source-only
+collector integration does not resolve the recorded native result-unwind
+compiler discrepancy or establish coroutine progress.

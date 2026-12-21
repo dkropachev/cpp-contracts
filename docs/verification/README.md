@@ -216,6 +216,23 @@ means an inspectable incomplete report; exit 2 means a tool/input error.
 Unexamined profiles remain explicit. Passing an empty selection cannot establish
 an overall proved report. Failures do not narrow the scope to passing functions.
 
+The Python `verify` and `assess_source_contracts` APIs accept optional
+`checked_targets=[(profile_id, canonical_target_id), ...]`. This selects proof
+dispatch without changing source extraction, inventory or contract scope. The
+nonempty list or tuple is copied into immutable pairs. The complete selection
+must name distinct inventoried targets in examined profiles with ready contracts
+and extracted dependency closures before any generator or proof tool runs.
+Malformed, duplicate, unknown, unexamined and unready selections are errors.
+
+Every function remains in the report, with the full input IR, contracts,
+dependency closures, evidence and final freshness checks retained. Unselected
+rows have `outcome: unproved`, no checks and reason `not selected for proof
+checking`. Reports and each provenance binding record the exact `checked_targets`
+pairs. A partial selection always produces an incomplete full-verification
+report, even when all dispatched obligations succeed; source-only assessment
+remains unproved. `None`, the default, preserves ordinary full-scope dispatch.
+This option does not select supporting definitions or change annotations.
+
 ## Regression evidence
 
 `tests/fixtures/verification/src/cases.cc` is the actual compiled source input.

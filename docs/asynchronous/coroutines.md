@@ -103,9 +103,11 @@ The nested-materialization correction regression checks environmental values 0,
 index, the expected trace 1342, released inner/outer storage, both kernels with no
 axioms, rejection of the former positional mapping and a valid native reference.
 These finite input cases do not prove the remaining universal input obligations.
-Earlier universal tactic refusals and the full frame proof remain unproved;
-default complete-coroutine admission and exact allocation-omission refinement
-remain unavailable.
+Earlier universal tactic refusals remain retained failures. The subsequent
+original development model has a checked full-store theorem over all 13 natural
+environmental slots, as detailed in the [acceptance map](acceptance.md). That
+model theorem does not establish source correspondence; default complete-coroutine
+admission and exact allocation-omission refinement remain unavailable.
 
 The draft's [coroutine definition rules](https://eel.is/c++draft/dcl.fct.def.coroutine)
 also distinguish exceptions before initial-await-resume from later exceptions:

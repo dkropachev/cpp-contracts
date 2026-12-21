@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from test_lifetime_components import (prepare_source, LifetimeComponentTests,
     ENVIRONMENT, ANTT, CORE, RATTLE)
@@ -76,6 +77,54 @@ class RecordResultTests(unittest.TestCase):
                 self.assertEqual(emitter.origins,model.origins)
                 self.assertEqual(emitter.inputs,model.inputs)
                 (project/'independent.rt').write_text(emitter.render())
+
+    def test_actual_source_return_cleanup_compiler_boundary_is_separate(self):
+        from cpp_contracts.lifetime.correspondence import compiler_correspondence
+        positive = compiler_correspondence(self.ir,'c++23-dev',self.functions['return_unwind']['id'])
+        self.assertEqual(positive['boundary'],'completed-result-throwing-return-cleanup')
+        self.assertEqual(positive['status'],'unproved')
+        self.assertFalse(positive['native_binary_acceptance'])
+        self.assertTrue(any(item['function_id']==self.functions['failing_return']['id']
+                            for item in positive['occurrences']))
+        ordinary = compiler_correspondence(self.ir,'c++23-dev',self.functions['returned']['id'])
+        self.assertEqual(ordinary['boundary'],'not-identified')
+        self.assertFalse(ordinary['native_binary_acceptance'])
+
+    def test_same_source_missing_and_late_result_cleanup_are_checked_mutants(self):
+        # Candidate formal regressions: keep the actual C++/IR/contracts intact
+        # and corrupt only this source-bound reifier transition. Never execute
+        # these erroneous lifecycles in C++ or use them as an emitter model.
+        from cpp_contracts.lifetime.algebra import code, cell, equal, lit
+        from cpp_contracts.lifetime.counterevidence import generate as witness
+        function=self.functions['return_unwind'];callee=self.functions['failing_return']['id']
+        contract=self.joined['c++23-dev',function['id']]
+        before=json.dumps(self.ir,sort_keys=True)
+        original=Reify.protect_return_cleanup
+        for mutation in ('omit','after-earlier'):
+            def corrupt(model,destructor):
+                if not model.call_stack or model.call_stack[-1]!=callee:
+                    return original(model,destructor)
+                if mutation=='omit' or destructor!=model.active[0]:
+                    return destructor
+                destroy,_=model.expression(model.result_cleanup_node)
+                completed=equal(cell(model.result_destination.address),lit(2))
+                # Deliberately late: Earlier observes count before Ticket ends.
+                return code('cleanup',destructor,code('branch',completed,destroy,code('skip')))
+            project=self.artifacts/('result-cleanup-mutant-'+mutation)
+            with patch.object(Reify,'protect_return_cleanup',corrupt):
+                generate_component(self.ir,'c++23-dev',function['id'],contract,self.contracts,project,
+                    self.tools.antt_root,outcome_cases=[{'choices':[0],'kind':'normal','value':1},
+                                                      {'choices':[1],'kind':'terminate'}])
+            cache=project/'failed-proof-cache'
+            process=subprocess.run([ANTT,'check','src'],cwd=project/'antt',
+                env={**os.environ,'ANTT_CACHE_DIR':str(cache)},text=True,capture_output=True,timeout=120)
+            (project/'wrong-original-contract.log').write_text(process.stdout+process.stderr)
+            self.assertNotEqual(process.returncode,0)
+            self.assertIn('NoProofFound',process.stdout+process.stderr)
+            evidence=witness(self.ir,'c++23-dev',function['id'],contract,self.contracts,project,(19,),
+                             self.tools.antt_root)
+            self.check_project(evidence,('counterevidence.checked_counterexample',),negative=True)
+            self.assertEqual(json.dumps(self.ir,sort_keys=True),before)
 
     def test_empty_aggregate_and_implicit_trivial_cleanup_are_source_checked(self):
         from cpp_contracts.ir.schema import walk_nodes
@@ -376,7 +425,7 @@ class RecordResultTests(unittest.TestCase):
         self.assertEqual(process.returncode,0,process.stderr)
 
     def test_pinned_cpp_return_unwind_codegen_divergence_is_explicit(self):
-        # Clang 22 omits this result destructor (LLVM #51523/#124306).
+        # Clang 22 omits this result destructor (LLVM #12658/#124306).
         # [except.ctor]/2 requires it before unwinding Earlier; the source
         # model above checks that normative value 1. Retain the real native
         # disagreement as a toolchain limit, not as native acceptance of it.
