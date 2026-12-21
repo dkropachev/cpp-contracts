@@ -5,7 +5,7 @@ SQLite and streams the same logical JSON. There is deliberately no resume API.
 """
 
 from collections.abc import MutableMapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import gzip
 import hashlib
 import json
@@ -307,18 +307,26 @@ def inventory_durable(directory, source_root, compilation_database, profiles, to
         raise DurableError("durable output parent must not contain symlinks")
     directory.mkdir(mode=0o700)  # exclusive: never reset an old run
     identity = implementation_identity()
-    inputs = {"commands": json.loads(Path(compilation_database).read_text()),
-              "profiles": json.loads(Path(profiles).read_text()),
-              "lock": json.loads(Path(toolchain_lock).read_text())}
-    _atomic_json(directory / "incomplete.json", {"status": "incomplete", "implementation": identity, "inputs": inputs})
-    database = _Database(directory / "records.sqlite")
+    input_paths = {"commands": Path(compilation_database).absolute(),
+                   "profiles": Path(profiles).absolute(), "lock": Path(toolchain_lock).absolute()}
+    guards = ExitStack()
+    try:
+        raw_inputs = {key: guards.enter_context(_regular(path)).read() for key, path in input_paths.items()}
+        inputs = {key: json.loads(value) for key, value in raw_inputs.items()}
+        input_files = {key: {"path": str(input_paths[key]), "sha256": hashlib.sha256(value).hexdigest()}
+                       for key, value in raw_inputs.items()}
+        _atomic_json(directory / "incomplete.json", {"status": "incomplete", "implementation": identity,
+                                                   "inputs": inputs, "input_files": input_files})
+        database = _Database(directory / "records.sqlite")
+    except BaseException:
+        guards.close()
+        raise
     storage = _Storage(database)
     try:
         report = _inventory(source_root, compilation_database, profiles, toolchain_lock, _storage=storage, **options)
         storage.flush()
-        if inputs != {"commands": json.loads(Path(compilation_database).read_text()),
-                      "profiles": json.loads(Path(profiles).read_text()),
-                      "lock": json.loads(Path(toolchain_lock).read_text())} or implementation_identity() != identity:
+        if (any(_file_hash(input_paths[key]) != value["sha256"] for key, value in input_files.items())
+                or implementation_identity() != identity):
             raise DurableError("durable extraction inputs or implementation changed")
         metadata = {key: value for key, value in report.items() if key != "profiles"}
         metadata["profiles"] = []
@@ -343,16 +351,24 @@ def inventory_durable(directory, source_root, compilation_database, profiles, to
         database.close()
         database = None
         manifest = {"schema_version": 1, "kind": "durable-source-inventory", "implementation": identity,
-                    "inputs": inputs, "report": metadata, "collections": collections,
+                    "inputs": inputs, "input_files": input_files, "report": metadata, "collections": collections,
                     "logical_report_sha256": logical_hash,
                     "files": {name: _file_hash(directory / name) for name in ("records.sqlite", "inventory.json.gz", "incomplete.json")}}
         manifest["fingerprint"] = digest(manifest)
+        # The held regular-file guards also reject mutate/restore windows via
+        # inode/ctime checks before making any completed artifact authoritative.
+        guards.close()
+        if implementation_identity() != identity:
+            raise DurableError("durable installed implementation changed before publication")
         _atomic_json(directory / "manifest.json", manifest)
         return directory / "manifest.json"
     finally:
-        if database is not None:
-            storage.flush()
-            database.close()
+        try:
+            if database is not None:
+                storage.flush()
+                database.close()
+        finally:
+            guards.close()
 
 
 class DurableInventory:
@@ -362,14 +378,15 @@ class DurableInventory:
         self.directory = Path(directory).absolute()
         self.database = None
         with _regular(self.directory / "manifest.json") as stream:
-            self.manifest = json.load(stream)
+            raw_manifest = stream.read()
+        self.manifest = json.loads(raw_manifest)
         m = self.manifest
         if (m.get("kind") != "durable-source-inventory" or m.get("schema_version") != 1
                 or m.get("fingerprint") != digest({k: v for k, v in m.items() if k != "fingerprint"})
                 or m.get("implementation") != implementation_identity()
                 or set(m.get("files", {})) != {"records.sqlite", "inventory.json.gz", "incomplete.json"}):
             raise DurableError("invalid or stale durable inventory manifest")
-        self.manifest_hash = _file_hash(self.directory / "manifest.json")
+        self.manifest_hash = hashlib.sha256(raw_manifest).hexdigest()
         self.check_current()
         try:
             self.database = _Database(self.directory / "records.sqlite", readonly=True)

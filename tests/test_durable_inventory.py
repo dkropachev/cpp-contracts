@@ -159,12 +159,13 @@ class DurableInventoryTests(unittest.TestCase):
 
     def test_actual_cross_tu_conflict_preserves_original_failure(self):
         with (self.root / 'api.hh').open('a') as stream:
-            stream.write('\n#ifdef SECOND\nint conflict() noexcept;\n#else\nint conflict();\n#endif\n')
-        self.commands[1]['arguments'].insert(1, '-DSECOND')
+            stream.write('\n#define EXCEPTION noexcept(NOTHROW)\nstruct Explicit { Explicit() EXCEPTION = default; };\n')
+        self.commands[0]['arguments'].insert(1, '-DNOTHROW=0')
+        self.commands[1]['arguments'].insert(1, '-DNOTHROW=1')
         self.commands_path.write_text(json.dumps(self.commands))
         expected = self.extract()
         self.assertEqual(expected['profiles'][0]['status'], 'unsupported')
-        self.assertIn('conflicting canonical', expected['profiles'][0]['reason'])
+        self.assertIn('conflicting defaulted declaration type', expected['profiles'][0]['reason'])
         self.extract(durable=True)
         self.assertEqual(self.read_report(), expected)
 
@@ -218,6 +219,46 @@ class DurableInventoryTests(unittest.TestCase):
             # A restored content hash still cannot hide a write to the held FD.
             with self.assertRaisesRegex(DurableError, 'changed while reading'):
                 stored.close()
+
+    def test_config_mutate_restore_window_refused_before_completion(self):
+        checkpoint = _Storage.checkpoint
+        changed = False
+        def mutation(storage):
+            nonlocal changed
+            checkpoint(storage)
+            if not changed:
+                changed = True
+                original = self.commands_path.read_bytes()
+                self.commands_path.write_bytes(original + b' ')
+                self.commands_path.write_bytes(original)
+        with patch.object(_Storage, 'checkpoint', mutation), self.assertRaisesRegex(DurableError, 'changed while reading'):
+            self.extract(durable=True)
+        self.assertFalse((self.output / 'manifest.json').exists())
+
+    def test_atomic_completion_failure_cannot_publish_success(self):
+        replace = os.replace
+        def failure(source, destination):
+            if Path(destination).name == 'manifest.json':
+                raise OSError('injected final publication failure')
+            return replace(source, destination)
+        with patch('cpp_contracts.inventory.durable.os.replace', failure), self.assertRaisesRegex(OSError, 'publication failure'):
+            self.extract(durable=True)
+        self.assertFalse((self.output / 'manifest.json').exists())
+        with self.assertRaises(FileNotFoundError):
+            open_inventory(self.output)
+
+    def test_configuration_symlink_and_unexpected_journal_refused(self):
+        alternate = self.base / 'actual-commands.json'
+        self.commands_path.rename(alternate)
+        self.commands_path.symlink_to(alternate)
+        with self.assertRaisesRegex(DurableError, 'symlink'):
+            self.extract(durable=True)
+        self.commands_path.unlink(); alternate.rename(self.commands_path)
+        self.output = self.base / 'clean-durable'
+        self.extract(durable=True)
+        (self.output / 'records.sqlite-wal').write_bytes(b'unexpected')
+        with self.assertRaisesRegex(DurableError, 'unexpected durable journal'):
+            open_inventory(self.output)
 
     def test_symlink_and_full_archive_corruption_refused(self):
         self.extract(durable=True)
