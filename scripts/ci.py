@@ -40,10 +40,16 @@ FULL_PROOF_FILES = ("test_verification.py", "test_verification_resources.py", "t
 # Three actual fresh MIR traversals: CLI positive, checked wrong contract, and
 # source mutation while the exact owned Bazel build is held. This does not
 # attest to Rattle/kernel child liveness. The full matrix remains manual.
-BOUNDED_PROOF_TESTS = ("test_cli_proof.CliProofTests.test_real_cli_positive_checked_violation_and_freshness",
-    "test_verification.VerificationTests.test_actual_during_bazel_build_source_change_invalidates_fresh_report",
-    "test_verification.VerificationTests.test_missing_checker_reports_tool_error_without_proof")
-PROOF_SELECTIONS = {"bounded": BOUNDED_PROOF_TESTS,
+PROOF_SHARDS = {
+    "cli-positive": ("test_cli_proof.CliProofTests.test_real_cli_positive_and_freshness",),
+    "cli-violation": ("test_cli_proof.CliProofTests.test_real_cli_checked_violation",),
+    "source-freshness": (
+        "test_verification.VerificationTests.test_actual_during_bazel_build_source_change_invalidates_fresh_report",
+        "test_verification.VerificationTests.test_missing_checker_reports_tool_error_without_proof",
+    ),
+}
+BOUNDED_PROOF_TESTS = tuple(test for shard in PROOF_SHARDS.values() for test in shard)
+PROOF_SELECTIONS = {"bounded": BOUNDED_PROOF_TESTS, **PROOF_SHARDS,
     "tool-freshness": ("test_verification.VerificationTests.test_actual_during_bazel_build_tool_change_invalidates_fresh_report",),
     "preservation-exceptional": ("test_preservation_full_mir.PreservationFullMirTests.test_original_exceptional_complete_state_to_actual_mir",)}
 SUITES = {"source": SOURCE_FILES, "proof": ("test_cli_proof.py", "test_verification.py"), "full": FULL_PROOF_FILES}

@@ -273,13 +273,21 @@ class SourceRegistrationTests(unittest.TestCase):
 class ProofSelectionTests(unittest.TestCase):
     TOOL = 'test_verification.VerificationTests.test_actual_during_bazel_build_tool_change_invalidates_fresh_report'
     EXCEPTIONAL = 'test_preservation_full_mir.PreservationFullMirTests.test_original_exceptional_complete_state_to_actual_mir'
-    BOUNDED = ('test_cli_proof.CliProofTests.test_real_cli_positive_checked_violation_and_freshness',
-               'test_verification.VerificationTests.test_actual_during_bazel_build_source_change_invalidates_fresh_report',
-               'test_verification.VerificationTests.test_missing_checker_reports_tool_error_without_proof')
+    SHARDS = {
+        'cli-positive': ('test_cli_proof.CliProofTests.test_real_cli_positive_and_freshness',),
+        'cli-violation': ('test_cli_proof.CliProofTests.test_real_cli_checked_violation',),
+        'source-freshness': (
+            'test_verification.VerificationTests.test_actual_during_bazel_build_source_change_invalidates_fresh_report',
+            'test_verification.VerificationTests.test_missing_checker_reports_tool_error_without_proof',
+        ),
+    }
 
-    def test_finite_selection_keeps_default_three_and_one_distinct_tool_method(self):
-        self.assertEqual(ci.BOUNDED_PROOF_TESTS, self.BOUNDED)
-        self.assertEqual(ci.PROOF_SELECTIONS, {'bounded': self.BOUNDED, 'tool-freshness': (self.TOOL,), 'preservation-exceptional': (self.EXCEPTIONAL,)})
+    def test_finite_selections_cover_the_same_proofs_as_the_local_bounded_suite(self):
+        self.assertEqual(ci.PROOF_SHARDS, self.SHARDS)
+        bounded = tuple(test for shard in self.SHARDS.values() for test in shard)
+        self.assertEqual(ci.BOUNDED_PROOF_TESTS, bounded)
+        self.assertEqual(ci.PROOF_SELECTIONS, {'bounded': bounded, **self.SHARDS,
+            'tool-freshness': (self.TOOL,), 'preservation-exceptional': (self.EXCEPTIONAL,)})
         self.assertEqual(set(run_proof_ci.PROOF_SELECTIONS), set(ci.PROOF_SELECTIONS))
         self.assertEqual(ci.SUITES['proof'], ('test_cli_proof.py', 'test_verification.py'))
 
@@ -328,8 +336,8 @@ class ProofSelectionTests(unittest.TestCase):
         load.assert_called_once_with(expected)
         return code, root / 'build/proof'
 
-    def test_actual_dispatch_retains_exact_count_ids_and_selection_in_both_modes(self):
-        for selection in (None, 'tool-freshness', 'preservation-exceptional'):
+    def test_actual_dispatch_retains_exact_count_ids_and_selection(self):
+        for selection in (None, *self.SHARDS, 'tool-freshness', 'preservation-exceptional'):
             with self.subTest(selection=selection), tempfile.TemporaryDirectory() as temporary:
                 code, output = self.proof_fixture(Path(temporary), selection)
                 self.assertEqual(code, 0)
@@ -343,8 +351,8 @@ class ProofSelectionTests(unittest.TestCase):
                 self.assertEqual(len(evidence['class_artifact_directories']), 1)
                 self.assertIn('cli_process.py', evidence['test_files'])
 
-    def test_required_tool_case_skip_fails_and_wrong_selected_id_never_runs(self):
-        for mode, wrong in ((mode, wrong) for mode in ('tool-freshness', 'preservation-exceptional') for wrong in (False, True)):
+    def test_required_case_skip_fails_and_wrong_selected_id_never_runs(self):
+        for mode, wrong in ((mode, wrong) for mode in (*self.SHARDS, 'tool-freshness', 'preservation-exceptional') for wrong in (False, True)):
             with self.subTest(selection=mode, wrong_id=wrong), tempfile.TemporaryDirectory() as temporary:
                 code, output = self.proof_fixture(Path(temporary), mode, skipped=not wrong, wrong_id=wrong)
                 self.assertEqual(code, 2 if wrong else 1)
@@ -356,8 +364,8 @@ class ProofSelectionTests(unittest.TestCase):
                 else:
                     evidence = json.loads((output / 'tests.json').read_text())
                     self.assertEqual(evidence['status'], 'failed')
-                    self.assertEqual(len(evidence['skipped']), 1)
-                    self.assertEqual(evidence['tests_run'], 1)
+                    self.assertEqual(len(evidence['skipped']), len(ci.PROOF_SELECTIONS[mode]))
+                    self.assertEqual(evidence['tests_run'], len(ci.PROOF_SELECTIONS[mode]))
 
     def test_invalid_or_nonproof_selection_refuses_before_run_or_container(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -380,7 +388,8 @@ class ProofSelectionTests(unittest.TestCase):
             self.assertFalse(control.exists())
 
     def test_production_runner_forwards_only_finite_choice_and_preserves_caps_and_cleanup(self):
-        cases = ((None, 4, '4'), ('tool-freshness', 2.5, '2'), ('preservation-exceptional', 8, '4'))
+        cases = ((None, 4, '4'), ('cli-positive', 4, '4'), ('tool-freshness', 2.5, '2'),
+                 ('preservation-exceptional', 8, '4'))
         for selection, host_cpus, expected_cpus in cases:
             with self.subTest(selection=selection, host_cpus=host_cpus), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
@@ -454,10 +463,12 @@ class ProofSelectionTests(unittest.TestCase):
 
     def test_exceptional_workflow_is_manual_only_and_excludes_other_jobs(self):
         workflow = (Path(__file__).parents[1] / '.github/workflows/contract-checks.yml').read_text()
-        ordinary = "    if: ${{ github.event_name != 'workflow_dispatch' || inputs.proof_selection != 'preservation-exceptional' }}"
+        condition = "github.event_name != 'workflow_dispatch' || inputs.proof_selection != 'preservation-exceptional'"
+        ordinary = '    if: ${{ ' + condition + ' }}'
         selected = "    if: ${{ github.event_name == 'workflow_dispatch' && inputs.proof_selection == 'preservation-exceptional' }}"
-        for job in ('source-regressions', 'proof-regressions', 'tool-freshness-regression'):
+        for job in ('source-regressions', 'tool-freshness-regression', *('proof-' + name for name in self.SHARDS)):
             self.assertIn('  ' + job + ':\n' + ordinary, workflow)
+        self.assertIn('  proof-regressions:\n    if: ${{ always() && (' + condition + ') }}', workflow)
         self.assertIn('  exceptional-preservation:\n' + selected, workflow)
         self.assertIn('default: standard', workflow)
         self.assertIn('options: [standard, preservation-exceptional]', workflow)
@@ -475,6 +486,31 @@ class ProofSelectionTests(unittest.TestCase):
             self.assertIn(text, job)
         self.assertNotIn('--proof-selection bounded', job)
         self.assertNotIn('scripts/ci.py full', job)
+
+    def test_proof_workflow_gates_each_shard_and_retains_distinct_records(self):
+        workflows = Path(__file__).parents[1] / '.github/workflows'
+        workflow = (workflows / 'contract-checks.yml').read_text()
+        reusable = (workflows / 'proof-shard.yml').read_text()
+        for selection in self.SHARDS:
+            caller = workflow.split(f'  proof-{selection}:\n', 1)[1].split('\n\n', 1)[0]
+            self.assertIn('uses: ./.github/workflows/proof-shard.yml', caller)
+            self.assertIn(f'selection: {selection}', caller)
+        gate = workflow.split('  proof-regressions:\n', 1)[1].split('\n\n', 1)[0]
+        needs = ', '.join('proof-' + name for name in self.SHARDS)
+        self.assertIn(f'needs: [{needs}]', gate)
+        self.assertIn("PROOF_RESULTS: ${{ join(needs.*.result, ' ') }}", gate)
+        script = gate.split('        run: ', 1)[1]
+        for results, expected_exit in (('success success success', 0), ('success failure success', 1),
+                                       ('cancelled success success', 1), ('success skipped success', 1),
+                                       ('success success', 1)):
+            with self.subTest(results=results):
+                result = subprocess.run(['bash', '-c', script], env={**os.environ, 'PROOF_RESULTS': results})
+                self.assertEqual(result.returncode, expected_exit)
+        for text in ('workflow_call:', '--proof-selection "$PROOF_SELECTION"',
+                     'PROOF_SELECTION: ${{ inputs.selection }}', 'contract-proof-${{ inputs.selection }}-',
+                     '--recover --control-directory build/ci/proof-control', 'build/ci/proof/retained',
+                     'persist-credentials: false', run_proof_ci.IMAGE_ID):
+            self.assertIn(text, reusable)
 
     def positive_retention_fixture(self, root):
         directory, control = root / 'output', root / 'control'
@@ -528,7 +564,8 @@ class ProofSelectionTests(unittest.TestCase):
                 ci.retain_cleaned_positive(directory, control)
 
     def test_independent_workflow_job_uses_existing_runner_identity_bounds_and_valid_shell(self):
-        workflow = (Path(__file__).parents[1] / '.github/workflows/contract-checks.yml').read_text()
+        workflows = Path(__file__).parents[1] / '.github/workflows'
+        workflow = (workflows / 'contract-checks.yml').read_text()
         before, separator, job = workflow.partition('\n  tool-freshness-regression:\n')
         self.assertTrue(separator)
         self.assertNotIn('--proof-selection', before)
@@ -543,7 +580,8 @@ class ProofSelectionTests(unittest.TestCase):
         for text in ('self-hosted', 'secrets.', '--privileged', 'docker.sock'):
             self.assertNotIn(text, job)
         blocks, current = [], None
-        for line in workflow.splitlines():
+        shell_workflows = workflow + '\n' + (workflows / 'proof-shard.yml').read_text()
+        for line in shell_workflows.splitlines():
             if line == '        run: |':
                 if current is not None:
                     blocks.append('\n'.join(current))
