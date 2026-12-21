@@ -120,6 +120,8 @@ class PredicateEntry:
         store = arity+'(ℕ → ℕ)'
         memory = f'(λ index. cond (ltb index {self.model.next_address}) 0 p{self.model.frame_input})'
         prefix = 'from cpp_contracts_checked.Lifetime use eval\n'
+        prefix += '\nabbrev pub ordinary_complete_candidate : '+arity+'Bool\n'
+        prefix += 'ordinary_complete_candidate '+params+' = '+self.model.ordinary_complete_relation+'\n'
         prefix += f'\nabbrev pub source_inputs : {store}\nsource_inputs {params} = λ index. {environment}\n'
         prefix += f'\nabbrev pub entry_program : Code\nentry_program = {serialize(self.model.entry_program)}\n'
         prefix += f'\nabbrev pub entry_state : {store}\nentry_state {params} = run entry_program (source_inputs {params}) {memory}\n'
@@ -152,7 +154,7 @@ class PredicateEntry:
         return result
 
     def encoding(self):
-        return {'layout':self.model.entry_layout,'frame_input':self.model.frame_input,
+        return {'entry_admissibility':self.model.entry_analysis,'layout':self.model.entry_layout,'frame_input':self.model.frame_input,
                 'observation_input':self.model.observation_input,'allowed_external_cells':self.allowed,
                 'frame':self.frame,'verification_program':self.verification_program,
                 'observations':[{'target':o['target'],'entry':o['entry'],'node':o['node'],

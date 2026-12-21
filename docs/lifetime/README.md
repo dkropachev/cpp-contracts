@@ -1,7 +1,7 @@
 # Record lifetime extension (development)
 
 `extract_lifetime` opts into the record lifetime dialect through the shared IR
-extractor. Schema version 5 (`cpp-contracts.record-lifetime-cpp23.v5`)
+extractor. Schema version 6 (`cpp-contracts.record-lifetime-cpp23.v6`)
 invalidates earlier record reports. `LifetimeStrategy` supplies actual AnTT source components to the shared
 `assess_source_contracts` API. Full `verify` also generates an independent
 imperative Rattle program for the supported finite subset. Its state correspondence
@@ -644,3 +644,59 @@ and does not close any of the seven Seastar suite areas. Native return-unwind
 acceptance stays false as a separate original-C++ compiler boundary, not an
 additional prerequisite for a source-suite theorem. All new generated proof
 statements and schema-5 correspondence remain unverified until actual checks.
+
+## Schema 6 borrowed entry development boundary
+
+Schema6 adds the lifetime-owned `borrowed-entry-boundary` NodeRule. Its typed
+source descriptor wraps the unchanged ordinary member/reference-function body.
+It records canonical parameter/type/field paths, original extents, exact active
+source/profile/tool context and declared CV/mutable observations. Declared
+field facts use Clang qualifier/mutable APIs. Method constness is a declaration
+fact; implicit-object volatile qualification is currently unresolved. No type
+spelling, non-const signature or desired body result establishes runtime
+writability, object lifetime, initialization, alias or provenance.
+
+`ordinary_complete_candidate` is an explicit numeric conditional relation:
+completed records have state2/lifetime/init/storage1; scalar members have live
+storage and retain initialization0 OR1 and every original machine value. This
+is a development candidate, not a language-validity proof. Raw source execution
+and independently emitted Rattle are unchanged and unconditional on that
+relation; all original inputs, Nat selectors and arbitrary framed stores remain.
+Low-level generation additionally emits ordinary source/safety candidate goals.
+No complete-language or C++ caller proof follows from them.
+
+The mandatory base `LifetimeStrategy` preflight retains
+`specification/inputs/entry-obligations.json` and refuses borrowed source
+certification while runtime/caller/phase/alias/CV obligations remain unresolved.
+This is separate from unchanged user requires/type/ghost predicates. The sidecar
+lists exact required representation, coverage, type-invariant, source/getter/
+caller entry, footprint and raw-correspondence roots with unresolved/unproved
+statuses and source locations. It does not supply theorem verdicts. Constructor/
+destructor phase cases, source record returns, readonly/cast/provenance and
+owner models are not silently declared invalid. Adapters with another declared
+language retain their existing explicit admission rules; no generic source
+suite acceptance is inferred from them.
+
+`admissibility.diagnose` requires a complete typed raw assignment; no missing
+flag becomes zero. It can report incompatible model tags or unresolved numeric
+complete cases. There is deliberately no established-caller route yet: a
+Boolean, declared qualifier or string claiming proof cannot establish a caller.
+Absent-root status4 is expected model-domain refusal, not a valid-source bug.
+An initialized containing record does not force scalar values initialized;
+set-before-read may be defined, while the original getter on an uninitialized
+field still produces the existing source safety failure.
+
+This first increment has only pure/mocked host evidence. Schema5's real source
+capture/generation remains historical; no schema6 source capture, kernel or MIR
+checks have run. The original gate's optional/base/union/access paths, actual
+constructor representation invariants, old/call-based getters, owner-shard
+resource and full-domain MAX accounting decision remain unproved. All six gate
+clauses and seven actual Seastar suite areas remain required. Native/object/ABI
+assurance remains a separate extension; source-suite status is still UNPROVED.
+
+The numeric complete case is not an exhaustive classification of all ordinary
+C++ calls: ended/reused subobjects, phase contexts and readonly/cast access need
+actual source/world evidence. Such cases remain unresolved, rather than being
+removed from the language domain. Entry/caller/getter root names in the sidecar
+are pending mandatory obligations; this increment does not emit fake theorem
+proofs for them. The base strategy therefore refuses borrowed certification.

@@ -117,7 +117,7 @@ def getter_expression(function, contract, receiver_type):
             or parameters[0]['type']['referent'] != receiver_type):
         raise Unsupported('getter needs its exact sole source receiver alias')
     body = function['body']
-    while body['op'] in {'scope', 'full-expression'}:
+    while body['op'] in {'scope', 'full-expression', 'borrowed-entry-boundary'}:
         if body['op'] == 'scope':
             if len(body['statements']) != 1:
                 raise Unsupported('getter requires one original expression return; effects need another rule')

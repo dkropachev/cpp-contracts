@@ -55,7 +55,7 @@ def operands():
     contracts={'types':[],'contracts':[{'target_id':getter['id'],'profile_id':'unit-profile',
         'pure':True,'status':'pending','source_fingerprint':getter['source_fingerprint'],
         'dependency_fingerprint':getter['dependency_fingerprint']}]}
-    for function in (root,getter):function.update(observing_contexts=[],source_references=[])
+    for function in (root,getter):function.update(owner=SOURCE['begin'],observing_contexts=[],source_references=[])
     report={'implementation':{'test':'explicit unit operand'},'source_revision':'unit-only-not-Git',
         'source_root':'/unit-fixture','profiles':[{'id':'unit-profile','input_fingerprint':'unit-only',
         'status':'extracted','functions':[root,getter]}]}

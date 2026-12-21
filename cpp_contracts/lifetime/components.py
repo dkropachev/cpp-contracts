@@ -136,6 +136,11 @@ def generate_component(ir,profile_id,function_id,contract,contracts,directory,an
     if borrowed:
         claims['external_footprint']=borrowed.footprint(predicates['modifies'])
         claims.update(borrowed.getter_claims())
+        # Development relation only. Production strategy refuses source
+        # certification until the separately reported caller/world VCs exist.
+        numeric=model.ordinary_complete_relation
+        claims['ordinary_source_contract_candidate']='((not ('+numeric+')) || ('+claims['source_contract']+'))'
+        claims['ordinary_safety_candidate']='((not ('+numeric+')) || ('+claims['safety']+'))'
     if outcome_cases is not None:claims["expected_outcomes"]=expected_outcomes(model,params,state,outcome_cases)
     if extra_claims:
         additional=extra_claims(model,params,state)
@@ -188,6 +193,9 @@ def generate_component(ir,profile_id,function_id,contract,contracts,directory,an
             'allocations':model.allocations,'exception_types':model.exception_types,'program':model.program,'encoded':encoded,'context':context,
             'borrowed_entry':borrowed.encoding() if borrowed else None,
             'loops':model.loops},indent=2)}
+    if borrowed:
+        from .admissibility import SIDECAR, contract_obligations
+        files[SIDECAR]=json.dumps(contract_obligations(model.entry_analysis,contract,observations=model.observations),sort_keys=True,indent=2)
     from .correspondence import compiler_correspondence
     files['specification/inputs/compiler-correspondence.json'] = json.dumps(
         compiler_correspondence(ir,profile_id,function_id),sort_keys=True,indent=2)

@@ -57,6 +57,11 @@ class Emit:
             self.observation_input=len(self.inputs)
             self.inputs.append({'kind':'proof-observation-selector','type':{'kind':'bool'}})
         self.function(function_id,arguments,None)
+        self.entry_analysis=None
+        if self.entry_layout is not None:
+            from .admissibility import analyze, target_relation
+            self.entry_analysis=analyze(self.root,self.entry_layout,self.inputs)
+            self.ordinary_complete_relation=target_relation(self.entry_analysis)
 
     def import_borrowed(self,parameter):
         from .entry import field_binding
@@ -372,7 +377,7 @@ class Emit:
             for child in n:self.statement(child)
             return
         op=n['op']
-        if op in{'defaulted-body','nrvo-body','native-lifecycle-body'}:self.statement(n['body'])
+        if op in{'defaulted-body','nrvo-body','native-lifecycle-body','borrowed-entry-boundary'}:self.statement(n['body'])
         elif op=='nrvo-return':
             if self.nrvo is None:raise Unsupported('Rattle NRVO return lacks its alternative context')
             r=self.result_destination
@@ -717,6 +722,8 @@ def generate(ir, profile_id, function_id, contract, contracts, directory, rattle
         emitter.observe_contract(contract)
         source_observations=[(o['target'],o['entry'],o['receiver'],o['expression_source'])for o in borrowed['observations']]
         target_observations=[(o['target'],o['entry'],o['receiver'],o['expression_source'])for o in emitter.observations]
+        if emitter.entry_analysis!=borrowed['entry_admissibility']:
+            raise Unsupported('independent entry boundary/obligation associations differ')
         if (emitter.entry_layout!=borrowed['layout'] or emitter.frame_input!=borrowed['frame_input']
                 or emitter.observation_input!=borrowed['observation_input'] or source_observations!=target_observations):
             raise Unsupported('independent borrowed source/target entry association differs')
@@ -742,6 +749,7 @@ def generate(ir, profile_id, function_id, contract, contracts, directory, rattle
     files['specs/Lib.antt'] = 'pub from Rattle.checked.specs.Lifetime use bit\n'+files['specs/Lib.antt']
     files['specification/inputs/executable-layout.json'] = json.dumps({'inputs':emitter.inputs,
         'origins':emitter.origins,'cells':emitter.address,
+        'entry_admissibility':emitter.entry_analysis,'ordinary_complete_candidate':getattr(emitter,'ordinary_complete_relation',None),
         'runtime_selector_type':'u64', 'runtime_cell_type':'u64',
         'virtual_store_lifting':('run the machine selector below 2^64; zero above that domain; source_zero_tail proves zero outside the finite cell layout'if not borrowed else 'all u64 selectors with the represented framed cell; borrowed_frame separately quantifies arbitrary Nat-valued untouched stores'),
         'initial_store':('closed scalar source boundary, all cells zero'if not borrowed else 'borrowed record import with explicit lifetime/storage/value metadata inputs; arbitrary framed cell input'),

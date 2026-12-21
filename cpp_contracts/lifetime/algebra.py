@@ -156,6 +156,11 @@ class Reify:
             self.inputs.append({'kind':'proof-observation-selector','type':{'kind':'bool'}})
         self.program = seq(self.entry_program, self.function(function_id, self.root_arguments, None))
         self.program = self.resolve_allocated(self.program)
+        self.entry_analysis=None
+        if self.entry_layout is not None:
+            from .admissibility import analyze, source_relation
+            self.entry_analysis=analyze(self.root,self.entry_layout,self.inputs)
+            self.ordinary_complete_relation=source_relation(self.entry_analysis)
         if self.entry_layout is not None:
             from .entry import static_store_bound
             self.frame = static_store_bound(self.program, self.next_address)
@@ -540,7 +545,7 @@ class Reify:
             action,_=self.expression(node['copy']);record=self.result_destination
             return seq(action,write(record.address,lit(2)),write(record.address+1,lit(1)),
                 write(record.address+2,lit(1)),code('checkpoint'),code('finish',1,lit(0),lit(0)))
-        if op in {'defaulted-body','native-lifecycle-body'}:return self.statement(node['body'])
+        if op in {'defaulted-body','native-lifecycle-body','borrowed-entry-boundary'}:return self.statement(node['body'])
         if op == 'full-expression':
             previous = self.temporary_active
             self.temporary_active = []
