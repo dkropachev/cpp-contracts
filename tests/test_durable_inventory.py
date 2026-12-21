@@ -11,12 +11,13 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import tracemalloc
 import unittest
 from unittest.mock import patch
 
 from cpp_contracts.inventory import inventory
 from cpp_contracts.inventory.durable import (DurableError, _Database, _DiskEntries, _DiskList,
-    _Storage, canonical_chunks, inventory_durable, open_inventory, stream_digest)
+    _Storage, _Array, canonical_chunks, inventory_durable, open_inventory, stream_digest)
 from cpp_contracts.inventory.extract import Clang, _Entries, _finish, _merge, digest
 from cpp_contracts.contracts import lint, scaffold
 from cpp_contracts.contracts.durable import lint_durable, scaffold_durable
@@ -60,6 +61,26 @@ class DurableStorageTests(unittest.TestCase):
         self.database.connection.commit()
         with self.assertRaisesRegex(DurableError, 'length'):
             list(array)
+
+    def test_stream_hash_does_not_accumulate_the_logical_json_string(self):
+        # 64 MiB of logical JSON from a small repeatable source. This tests
+        # serialization storage, not fabricated compiler inventory evidence.
+        value = 'x' * (1024 * 1024)
+        expected = hashlib.sha256()
+        expected.update(b'[')
+        for index in range(64):
+            if index:
+                expected.update(b',')
+            expected.update(json.dumps(value).encode())
+        expected.update(b']')
+        tracemalloc.start()
+        try:
+            actual = stream_digest(_Array(value for _ in range(64)))
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(actual, expected.hexdigest())
+        self.assertLess(peak, 8 * 1024 * 1024)
 
     def test_existing_merge_conflict_and_defaulted_collision_rules(self):
         disk = _DiskEntries(self.database, 'entries')
@@ -146,6 +167,35 @@ class DurableInventoryTests(unittest.TestCase):
         self.assertEqual(check_durable(self.output, baseline)['status'], 'passed')
         path = self.root / 'api.hh.contracts.hpp'
         text = path.read_text(); path.write_text(text.replace('//@ status pending', '//@ status invalid', 1))
+        self.assertEqual(lint_durable(self.output)['status'], 'failed')
+
+    def test_rich_typed_models_private_fields_and_pure_calls_match(self):
+        for name in ('api.hh', 'api.cc'):
+            shutil.copyfile(Path(__file__).parent / 'fixtures/contracts' / name, self.root / name)
+        (self.root / 'second.cc').write_text('#include "api.hh"\nint second(int n) { return sample::overloaded(n); }\n')
+        self.extract(durable=True)
+        report = self.read_report()
+        scaffold_durable(self.output)
+        from cpp_contracts.contracts.sidecars import stub
+        entries = {e['qualified_name']: e for e in report['profiles'][0]['functions']}
+        path = self.root / 'api.hh.contracts.hpp'
+        text = path.read_text()
+        for name in ('sample::Counter::is_closed', 'sample::Counter::get_count'):
+            declaration = stub(entries[name])[0]
+            text = text.replace('//@ status pending\n' + declaration,
+                                '//@ status pending\n//@ pure\n' + declaration)
+        declaration = stub(entries['sample::Counter::enter'])[0]
+        comments = ('//@ status ready\n//@ model owner(self) -> bool = true\n'
+                    '//@ requires owner(self)\n//@ ensures result == !old(self.is_closed())\n'
+                    '//@ ensures self.get_count() == old(self.get_count()) + (result ? 1 : 0)\n'
+                    '//@ throws false\n//@ modifies self.count\n//@ ghost owns(self)\n')
+        text = text.replace('//@ status pending\n' + declaration, comments + declaration)
+        path.write_text(text)
+        expected = lint(report)
+        self.assertEqual(expected['status'], 'passed', expected['diagnostics'])
+        self.assertEqual(lint_durable(self.output), expected)
+        path.write_text(text.replace('//@ modifies self.count', '//@ modifies self.absent'))
+        self.assertEqual(lint_durable(self.output), lint(report))
         self.assertEqual(lint_durable(self.output)['status'], 'failed')
 
     def test_source_header_and_native_receipt_changes_still_replay(self):
