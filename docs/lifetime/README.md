@@ -474,3 +474,48 @@ IR equality stays strict. This transport is separate from native lifecycle
 receipts; neither kind may be replaced by an input hash alone. This frontend
 boundary does not resolve the documented native return-unwind discrepancy or
 establish a source-preservation or MIR theorem by itself.
+## Retained native producer evidence
+
+High-level native lifecycle extraction uses the installed collector, with the
+same explicit owner tuple and selected definitions at both source captures:
+
+```python
+from cpp_contracts.lifetime.evidence import LifetimeEvidence
+from cpp_contracts.lifetime.verification import LifetimeStrategy
+from cpp_contracts.verification import assess_source_contracts
+
+evidence = LifetimeEvidence(native_lifecycle_owners=owners,
+                            builtin_targets=builtin_targets)
+strategy = LifetimeStrategy(expected_outcomes=expected_outcomes,
+                            builtin_targets=builtin_targets,
+                            source_evidence=evidence)
+report = assess_source_contracts(
+    source, database, profiles, lock, output, tools,
+    strategy=strategy, selected_definitions=selected_definitions,
+    native_lifecycle_owners=owners, source_evidence=evidence,
+    selected_profiles=["c++23-dev"])
+```
+
+The owners are genuine selected callable IDs observed by the shared producer;
+they are a subset of `selected_definitions`. The collector does not discover or
+invent owners. The verifier creates distinct empty native receipt sinks for
+initial and final extraction, saves the complete genuine producer JSON before
+callback ingestion, and binds the retained file hashes into stage receipts and
+history. Full builtin JSON/query packets also remain in each stage snapshot.
+The collector validates every actual IR descriptor against its public producer
+validator, owner, call, source context and current implementation. Strict full
+IR comparison remains unchanged. Missing packets, callback changes, mutations,
+verdict returns and raw-file replacement fail closed.
+
+An installed component adapter with its own collector can be composed through
+`LifetimeEvidence(delegate=adapter.extension.evidence, ...)`; the exact delegate
+must belong to the selected extension. Its observations remain in immutable
+stage history. Custom semantic adapters still require their own independent
+executable traversal. Evidence-bearing ordinary lifetime proofs use the actual
+installed `Reify`, base operations and `Lifetime.antt`; the internal adapter's
+full implementation identity is part of strategy provenance.
+
+`assess_source_contracts` always reports global/MIR status as unproved. Raw
+capture validation is not a source, refinement or MIR proof. The source-only
+collector integration does not resolve the recorded native result-unwind
+compiler discrepancy or establish coroutine progress.

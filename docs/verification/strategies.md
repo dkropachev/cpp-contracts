@@ -195,3 +195,22 @@ The installed extension validator owns complete descriptor/context/source/tool
 joins and classification of retained diagnostic extras. Native lifecycle
 receipts continue to require their genuine producer-specific sink and validator;
 the generic transport does not synthesize lifecycle observations.
+Native lifecycle selections use the explicit `native_lifecycle_owners` keyword
+on `source_inputs`, `verify` and `assess_source_contracts`. The tuple is copied,
+validated and forwarded identically into the initial/final extractor identity
+and actual extraction; it is not passed to inventory or lint. Nonempty owner
+selection requires the exact attached installed source collector with callable
+`ingest_extractor_evidence(kind, observations)`. The only supported extractor
+packet kind is currently `native-lifecycle`. Each extraction receives a distinct
+plain list from the driver. A low-level `source_inputs` caller can supply an
+explicit initially empty `native_lifecycle_receipts` list with its collector.
+
+The driver writes the complete real producer output to a fresh regular stage
+file before ingestion. It passes a detached JSON copy, requires return `None`,
+and checks input/IR hashes and callback identity before and after ingestion.
+The raw file's original hash/reference enters the stage receipt and final
+history, so later mutation or symlink escape is rejected even if the snapshot
+copy remains unchanged. The optional callback implementation is included in
+evidence identity. Existing protocol-one collectors without native owners need
+no ingestion callback. These packets grant no proof status or arbitrary
+extraction hook.

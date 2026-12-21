@@ -19,10 +19,14 @@ class LifetimeStrategy:
     external_assumptions = ("standard-scalar-allocation-v1", "cxx-scalar-exception-unwinding-v1")
 
     def __init__(self, *, expected_outcomes=None, adapter=None, loop_bounds=None,
-                 builtin_targets=(), builtin_receipts=None):
+                 builtin_targets=(), builtin_receipts=None, source_evidence=None):
         from .builtin import targets, configure_extension, ASSUMPTION
         self.builtin_targets=targets(builtin_targets)
-        if self.builtin_targets and (type(builtin_receipts)is not list or builtin_receipts):
+        if source_evidence is not None:
+            from .evidence import LifetimeEvidence
+            if type(source_evidence) is not LifetimeEvidence:
+                raise ValueError('strategy needs the installed LifetimeEvidence collector')
+        if self.builtin_targets and source_evidence is None and (type(builtin_receipts)is not list or builtin_receipts):
             raise ValueError('builtin strategy requires an explicit initially empty receipt list')
         self.expected_outcomes=copy.deepcopy(expected_outcomes or {})
         self.loop_bounds=copy.deepcopy({} if loop_bounds is None else loop_bounds)
@@ -35,14 +39,29 @@ class LifetimeStrategy:
             self.schema_version=self.adapter.schema_version
             self.extension=self.adapter.extension
         if self.builtin_targets:
-            self.extension=configure_extension(self.extension,self.builtin_targets,builtin_receipts)
+            self.extension=configure_extension(self.extension,self.builtin_targets,builtin_receipts,evidence=source_evidence)
             if self.adapter:self.adapter=replace(self.adapter,extension=self.extension)
             self.external_assumptions=(*self.external_assumptions,ASSUMPTION)
+        self.source_evidence = source_evidence
+        if source_evidence is not None:
+            from .evidence import configure_evidence
+            if source_evidence.builtin_targets != self.builtin_targets:
+                raise ValueError('strategy and evidence builtin targets differ')
+            self.extension = configure_evidence(self.extension,source_evidence)
+            if self.adapter:self.adapter=replace(self.adapter,extension=self.extension)
+        self.component_adapter = self.adapter
+        if source_evidence is not None and self.component_adapter is None:
+            from pathlib import Path
+            from .adapters import ComponentAdapter
+            from .algebra import Reify
+            self.component_adapter = ComponentAdapter(self.extension,Reify,Path(__file__).with_name('Lifetime.antt'))
 
     def identity(self):
         data={"implementation":implementation_identity(),"expected_outcomes":self.expected_outcomes,"loop_bounds":self.loop_bounds,
             "adapter":self.adapter.implementation_identity() if self.adapter else None,
             "builtin_targets":list(self.builtin_targets),"extractor":self.extension.implementation_identity()}
+        if self.component_adapter is not None:
+            data['component_adapter'] = self.component_adapter.implementation_identity()
         return {**data,"fingerprint":digest(data)}
 
     def generate(self,ir,profile_id,function_id,contract,contracts,directory,rattle_root,antt_root):
@@ -51,7 +70,8 @@ class LifetimeStrategy:
         from .rattle import generate
         try:
             files,theorems=generate(ir,profile_id,function_id,contract,contracts,directory,rattle_root,antt_root,
-                outcome_cases=self.expected_outcomes.get(function_id),loop_bounds=self.loop_bounds)
+                outcome_cases=self.expected_outcomes.get(function_id),loop_bounds=self.loop_bounds,
+                source_adapter=self.component_adapter)
         except Unsupported as error:
             raise BackendUnsupported(str(error)) from error
         return GeneratedProject(1,self.semantics,
@@ -60,7 +80,7 @@ class LifetimeStrategy:
     def generate_source_contracts(self,ir,profile_id,function_id,contract,contracts,directory,rattle_root,antt_root):
         try:
             files,theorems=generate_component(ir,profile_id,function_id,contract,contracts,directory,antt_root,
-                outcome_cases=self.expected_outcomes.get(function_id),adapter=self.adapter,loop_bounds=self.loop_bounds)
+                outcome_cases=self.expected_outcomes.get(function_id),adapter=self.component_adapter,loop_bounds=self.loop_bounds)
         except Unsupported as error:
             raise BackendUnsupported(str(error)) from error
         return GeneratedProject(1,self.semantics,

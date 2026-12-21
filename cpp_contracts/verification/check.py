@@ -2,6 +2,7 @@
 
 from dataclasses import asdict, dataclass
 from contextlib import ExitStack
+import copy
 import hashlib
 import json
 import os
@@ -273,18 +274,43 @@ def provenance(ir, profile, function, contract, contracts, tools, *, strategy=No
 
 def source_inputs(source_root, compilation_database, profiles, toolchain_lock, *, extension=None,
                   selected_definitions=None, source_evidence=None, evidence_stage="capture",
-                  evidence_directory=None, **options):
+                  evidence_directory=None, native_lifecycle_owners=None,
+                  native_lifecycle_receipts=None, **options):
+    owners = () if native_lifecycle_owners is None else copy.deepcopy(native_lifecycle_owners)
+    selection = {} if selected_definitions is None else {"selected_definitions": copy.deepcopy(selected_definitions)}
+    if owners:
+        selection['native_lifecycle_owners'] = owners
+        if source_evidence is None or not callable(getattr(source_evidence, 'ingest_extractor_evidence', None)):
+            raise VerificationError('native lifecycle extraction requires installed source evidence ingestion')
+    # Validate the immutable selection even when it is empty/malformed.
+    current_implementation(extension=extension, native_lifecycle_owners=owners,
+                           selected_definitions=selection.get('selected_definitions', ()))
+    if native_lifecycle_receipts is not None and (type(native_lifecycle_receipts) is not list or native_lifecycle_receipts):
+        raise VerificationError('native lifecycle receipts require a fresh empty plain list')
+    if native_lifecycle_receipts is not None and not owners:
+        raise VerificationError('native lifecycle receipt sink requires selected owners')
+    receipts = [] if native_lifecycle_receipts is None else native_lifecycle_receipts
     with capture_evidence(source_evidence, extension, evidence_stage, evidence_directory) as stage:
-        selection = {} if selected_definitions is None else {"selected_definitions": selected_definitions}
         expected_implementation = current_implementation(extension=extension, **selection)
         original = inventory(source_root, compilation_database, profiles, toolchain_lock, **options)
         contracts = lint(original, library=options.get("library"))
         if contracts["status"] != "passed":
             raise VerificationError("contract lint failed: " + json.dumps(contracts["diagnostics"]))
-        ir = extract_ir(source_root, compilation_database, profiles, toolchain_lock,
-                        extension=extension, **selection, **options)
+        try:
+            ir = extract_ir(source_root, compilation_database, profiles, toolchain_lock,
+                            extension=extension, **selection,
+                            **({'native_lifecycle_receipts': receipts} if owners else {}), **options)
+        except BaseException as error:
+            if owners and stage is not None:
+                try:
+                    stage.retain_extractor_evidence('native-lifecycle', receipts)
+                except BaseException as retention_error:
+                    error.add_note('native lifecycle raw retention also failed: ' + repr(retention_error))
+            raise
         if stage is not None:
             stage.ir = ir
+            if owners:
+                stage.ingest_extractor_evidence('native-lifecycle', receipts)
         if ir["implementation"] != expected_implementation:
             raise VerificationError("extractor implementation changed")
         joined = {(entry["profile_id"], entry["target_id"]): entry for entry in contracts["contracts"]}
@@ -299,7 +325,7 @@ def source_inputs(source_root, compilation_database, profiles, toolchain_lock, *
 def _verify(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, *,
            selected_profiles=None, include_prefixes=(".",), exclude_prefixes=(), library=None, counterexamples=None,
            parse_excluded_translation_units=False, strategy=None, proof_scope="full", selected_definitions=None,
-           source_evidence=None):
+           source_evidence=None, native_lifecycle_owners=None):
     """Extract actual current C++ and check generated obligations with real tools.
 
     No API accepts a handwritten Rattle program as evidence for original source.
@@ -314,6 +340,13 @@ def _verify(source_root, compilation_database, profiles, toolchain_lock, output_
     backend_before = implementation_identity()
     strategy = ScalarStrategy() if strategy is None else strategy
     strategy_before = strategy_identity(strategy)
+    native_lifecycle_owners = () if native_lifecycle_owners is None else copy.deepcopy(native_lifecycle_owners)
+    selected_definitions = None if selected_definitions is None else copy.deepcopy(selected_definitions)
+    current_implementation(extension=getattr(strategy, 'extension', None),
+                           selected_definitions=() if selected_definitions is None else selected_definitions,
+                           native_lifecycle_owners=native_lifecycle_owners)
+    if native_lifecycle_owners and (source_evidence is None or not callable(getattr(source_evidence, 'ingest_extractor_evidence', None))):
+        raise VerificationError('native lifecycle verification requires installed source evidence ingestion')
     directory = Path(output_directory).resolve()
     if directory.exists():
         raise VerificationError("output directory must be fresh")
@@ -321,7 +354,8 @@ def _verify(source_root, compilation_database, profiles, toolchain_lock, output_
     options = {"selected_profiles": selected_profiles, "include_prefixes": include_prefixes,
                "exclude_prefixes": exclude_prefixes, "library": library,
                "parse_excluded_translation_units": parse_excluded_translation_units,
-               "extension": getattr(strategy, "extension", None), "selected_definitions": selected_definitions}
+               "extension": getattr(strategy, "extension", None), "selected_definitions": selected_definitions,
+               "native_lifecycle_owners": native_lifecycle_owners}
     evidence_options = ({"source_evidence": source_evidence, "evidence_stage": "initial",
                          "evidence_directory": directory / "source-evidence/initial"}
                         if source_evidence is not None else {})
@@ -345,6 +379,8 @@ def _verify(source_root, compilation_database, profiles, toolchain_lock, output_
         "inputs_fingerprint": inputs_fingerprint, "strategy": strategy_before, "backend": identity["backend"], "profiles": []}
     if "selected_definitions" in ir:
         report["selected_definitions"] = ir["selected_definitions"]
+    if "native_lifecycle_owners" in ir:
+        report["native_lifecycle_owners"] = ir["native_lifecycle_owners"]
     for profile in ir["profiles"]:
         result = {"id": profile["id"], "status": "checked" if profile["status"] == "extracted" else profile["status"], "reason": profile["reason"], "functions": []}
         report["profiles"].append(result)
@@ -440,7 +476,7 @@ def _verify(source_root, compilation_database, profiles, toolchain_lock, output_
 def verify(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, *,
            selected_profiles=None, include_prefixes=(".",), exclude_prefixes=(), library=None, counterexamples=None,
            parse_excluded_translation_units=False, strategy=None, proof_scope="full", selected_definitions=None,
-           source_evidence=None):
+           source_evidence=None, native_lifecycle_owners=None):
     """Check fresh source, preserving both raw extension capture stages if selected."""
     directory = Path(output_directory).resolve()
     # Never append an evidence manifest to an earlier run, including a failed run.
@@ -452,7 +488,7 @@ def verify(source_root, compilation_database, profiles, toolchain_lock, output_d
                          exclude_prefixes=exclude_prefixes, library=library, counterexamples=counterexamples,
                          parse_excluded_translation_units=parse_excluded_translation_units, strategy=strategy,
                          proof_scope=proof_scope, selected_definitions=selected_definitions,
-                         source_evidence=source_evidence)
+                         source_evidence=source_evidence, native_lifecycle_owners=native_lifecycle_owners)
     except BaseException as error:
         if source_evidence is not None:
             try:
