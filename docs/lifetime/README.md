@@ -290,8 +290,12 @@ For an emitted unsigned low-bit mask, the proof generator collects the exact
 operand from the independent target summary and instantiates
 `native.Bits.bit_and-two-pow-sub-one` at its mask width. This supplies the
 bitwise-mask/modulo equality without guessing an intermediate compiler-context
-field. Other masks remain unsupported by this summary pass. Mask-free return
-proofs keep their existing tactic and imports.
+field. Mask operands admit unsigned integer inputs/literals, integer casts,
+wrapping arithmetic and nested low-bit masks. Subtraction and multiplication
+import their actual operators. Conditional or Boolean operands are rejected
+before elaboration until their typed bridge rules exist. Other masks remain
+unsupported by this summary pass. Mask-free return proofs keep their existing
+tactic and imports.
 
 A proof-only diagnostic checked this repair against the unchanged historical
 issue 15 wrap project at `2639cfb`: all twelve selectors, the arbitrary tail,
