@@ -199,3 +199,12 @@ for each step. It retains intermediate single-child `UnexposedExpr` nodes
 that reference the same input field. Their cast semantics remain unresolved.
 Base edges between those fields still require distinct nonvirtual declarations
 and matching canonical types.
+
+`observe_borrowed_calls` connects a sequence of inline bodies to a final
+member expression. Supply a reviewed digest per body, the selected call
+occurrences and the terminal fields in receiver order. Each call must be a
+no-argument call to a const method on a field or a nonvirtual base of
+`this`. Both the call and the bound member reference must identify the same
+reviewed callee. The reader keeps the receiver expression and any intervening
+wrapper for further checking. It leaves implicit conversions, authority to
+access the base, object identity and runtime behavior unresolved.

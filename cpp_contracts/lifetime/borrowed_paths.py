@@ -48,15 +48,20 @@ def _record(records, key, buffers):
     return record
 
 
-def _resolve(records, buffers, receiver, method_id, path):
-    key = receiver
-    record = _record(records, key, buffers)
+def _method(record, method_id, buffers):
     method = _one(record["methods"], lambda m: m["canonical_inventory_id"] == method_id)
     _check(method_id and method["kind"] in {"CXXMethod", "CXXConversion"}
            and method["parent_usr"] == record["identity"]["usr"]
            and method["virtual"] is False and method["declared_method_static"] is False
            and method["body_origin"] != "template-pattern", "unsupported borrowed method")
     _source(method, buffers)
+    return method
+
+
+def _resolve(records, buffers, receiver, method_id, path):
+    key = receiver
+    record = _record(records, key, buffers)
+    method = _method(record, method_id, buffers)
     _check(isinstance(path, (list, tuple)) and path and len(path) <= len(records), "empty or cyclic borrowed path")
     visited, edges = set(), []
     for index, (kind, target) in enumerate(path):
@@ -111,7 +116,7 @@ def observe_borrowed_path(records, buffers, *, receiver, method_id, path, review
         raise IRError("incomplete borrowed declaration evidence") from error
 
 
-def _body_member(container, nodes, occurrence_id):
+def _body_node(container, nodes, occurrence_id):
     """Consume the observer's preorder forest, preserving repeated metadata."""
     name = container["id"]
     count = container["native_root_children"]
@@ -140,9 +145,8 @@ def _body_member(container, nodes, occurrence_id):
             selected = node
         pending.extend((path + [i], key) for i in reversed(range(children)))
     _check(not pending and len(bodies) == 1 and selected is not None
-           and selected["occurrence_path"][0] == bodies[0] and selected["kind"] == "MemberRefExpr"
-           and selected["native_child_count"] == 0,
-           "missing or ambiguous member in method body")
+           and selected["occurrence_path"][0] == bodies[0],
+           "missing or ambiguous occurrence in method body")
     return selected
 
 
@@ -158,6 +162,15 @@ def _in_method(node, method, buffers):
            and extent["end_offset"] <= owner["end_offset"], "member outside method source")
 
 
+def _definition(method, container, callable_record):
+    definition = {k: v for k, v in method.items() if k != "virtual"}
+    _check(callable_record["status"] == "observed-native-definition" and definition["is_definition"] is True
+           and definition["usr"] and definition["observation_id"] and digest(definition) == digest(container["owner"])
+           == digest(callable_record["definition"]) == digest(callable_record["declaration"]),
+           "method definition differs from borrowed receiver")
+    return definition
+
+
 def observe_borrowed_member(records, buffers, *, receiver, method_id, path, reviewed_digest,
                             container, callable_record, occurrence_id, reviewed_body_digest):
     """Join a specific source occurrence to the first field of a declaration path.
@@ -171,12 +184,10 @@ def observe_borrowed_member(records, buffers, *, receiver, method_id, path, revi
         _check(digest(body) == reviewed_body_digest, "unreviewed method body")
         result = observe_borrowed_path(records, buffers, receiver=receiver, method_id=method_id,
                                        path=path, reviewed_digest=reviewed_digest)
-        method = {k: v for k, v in result["method"].items() if k != "virtual"}
-        _check(callable_record["status"] == "observed-native-definition" and method["is_definition"] is True
-               and method["usr"] and method["observation_id"] and digest(method) == digest(container["owner"])
-               == digest(callable_record["definition"]) == digest(callable_record["declaration"]),
-               "method definition differs from borrowed receiver")
-        member = _body_member(container, callable_record["nodes"], occurrence_id)
+        method = _definition(result["method"], container, callable_record)
+        member = _body_node(container, callable_record["nodes"], occurrence_id)
+        _check(member["kind"] == "MemberRefExpr" and member["native_child_count"] == 0,
+               "expected a leaf member reference")
         _in_method(member, method, buffers)
         first = result["edges"][0]
         _check(first["kind"] == "field", "expected a direct field on the receiver")
@@ -237,3 +248,83 @@ def observe_borrowed_chain(records, buffers, *, receiver, method_id, path, revie
         raise
     except (KeyError, TypeError, IndexError, AttributeError, ValueError) as error:
         raise IRError("incomplete member chain evidence") from error
+
+
+def _receiver_call(container, body, occurrence, edge, callee, buffers):
+    """Resolve one no-argument call on a field or a nonvirtual base of this."""
+    owner = container["owner"]
+    nodes = {node["occurrence_id"]: node for node in body["nodes"]}
+    call = _body_node(container, body["nodes"], occurrence)
+
+    def child(node):
+        _check(node["native_child_count"] == 1, "expected one receiver child")
+        item = nodes[node["child_occurrences"][0]]
+        _in_method(item, owner, buffers)
+        inner, outer = item["source_slice"], node["source_slice"]
+        _check(outer["begin_offset"] <= inner["begin_offset"] and inner["end_offset"] <= outer["end_offset"],
+               "receiver outside enclosing expression")
+        return item
+
+    _in_method(call, owner, buffers)
+    _check(call["kind"] == "CallExpr", "expected member call")
+    function = child(call)
+    _check(function["kind"] == "MemberRefExpr", "expected bound member function")
+    for node in (call, function):
+        _check(node["referenced_observation"] == callee["observation_id"]
+               and digest(node["referenced"]) == digest(callee), "borrowed call target differs")
+    target = child(function)
+    receiver = child(target) if target["kind"] == "UnexposedExpr" else target
+    _check(receiver["native_child_count"] == 0 and callee["declared_method_const"] is True,
+           "expected leaf receiver for a const method")
+    expected_type = "const " + edge["edge"]["canonical_signature"]
+    if edge["kind"] == "field":
+        field = _field_declaration(edge["edge"])
+        _check(receiver["kind"] == "MemberRefExpr" and field["observation_id"]
+               and digest(receiver["referenced"]) == digest(field) == digest(target["referenced"])
+               and target["canonical_signature"] == expected_type
+               and receiver["canonical_signature"] in (field["canonical_signature"], expected_type),
+               "borrowed call receiver field differs")
+    else:
+        _check(target["kind"] == "UnexposedExpr" and receiver["kind"] == "CXXThisExpr"
+               and receiver["canonical_signature"] == "const " + edge["owner"]["cpp"] + " *"
+               and target["canonical_signature"] == expected_type + " *"
+               and owner["declared_method_const"] is True, "borrowed base receiver differs")
+    return deepcopy({"call": call, "function": function, "target": target, "receiver": receiver})
+
+
+def observe_borrowed_calls(records, buffers, *, receiver, path, reviewed_digest, bodies,
+                           reviewed_body_digests, call_occurrences, field_occurrences):
+    """Follow explicitly selected inline calls and a terminal field expression.
+
+    Supply ordered (container, callable record) pairs and an independent pin
+    for each. Each call consumes one path edge. The last body must contain the
+    field chain for all remaining edges. This describes syntax only.
+    """
+    try:
+        count = len(call_occurrences)
+        _check(0 < count < len(path) and len(bodies) == len(reviewed_body_digests) == count + 1,
+               "wrong number of borrowed call bodies")
+        _check(len({c["id"] for c, _ in bodies}) == len(bodies), "duplicate body container")
+        result = observe_borrowed_path(records, buffers, receiver=receiver, path=path,
+                                       method_id=bodies[0][0]["owner"]["canonical_inventory_id"],
+                                       reviewed_digest=reviewed_digest)
+        methods = []
+        for index, ((container, body), pin) in enumerate(zip(bodies, reviewed_body_digests, strict=True)):
+            _check(digest([container, body]) == pin, "unreviewed borrowed call body")
+            key = result["edges"][index]["owner"]["id"]
+            method = _method(records[key], container["owner"]["canonical_inventory_id"], buffers)
+            methods.append(_definition(method, container, body))
+        calls = [_receiver_call(*bodies[i], occurrence, result["edges"][i], methods[i + 1], buffers)
+                 for i, occurrence in enumerate(call_occurrences)]
+        container, body = bodies[-1]
+        terminal = observe_borrowed_chain(
+            records, buffers, receiver=result["edges"][count]["owner"]["id"],
+            method_id=methods[-1]["canonical_inventory_id"], path=path[count:],
+            reviewed_digest=reviewed_digest, container=container, callable_record=body,
+            field_occurrences=field_occurrences, reviewed_body_digest=reviewed_body_digests[-1])
+        _check([digest([c, b]) for c, b in bodies] == list(reviewed_body_digests), "borrowed call bodies changed")
+        return {**result, "body_digests": list(reviewed_body_digests), "calls": calls, "terminal": terminal}
+    except IRError:
+        raise
+    except (KeyError, TypeError, IndexError, AttributeError, ValueError) as error:
+        raise IRError("incomplete borrowed call evidence") from error

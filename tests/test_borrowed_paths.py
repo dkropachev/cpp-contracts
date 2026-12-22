@@ -5,7 +5,8 @@ import unittest
 
 from cpp_contracts.inventory.extract import digest
 from cpp_contracts.ir.schema import IRError
-from cpp_contracts.lifetime.borrowed_paths import observe_borrowed_chain, observe_borrowed_member, observe_borrowed_path
+from cpp_contracts.lifetime.borrowed_paths import (observe_borrowed_calls, observe_borrowed_chain,
+                                                  observe_borrowed_member, observe_borrowed_path)
 
 
 def node(kind, **values):
@@ -245,5 +246,88 @@ class BorrowedChain(unittest.TestCase):
         self.nodes[3]["kind"] = "UnexposedExpr"
         for key in ("source_slice", "extent"):
             self.nodes[2][key] = deepcopy(self.nodes[4][key])
+        with self.assertRaises(IRError):
+            self.observe()
+
+
+class BorrowedCalls(unittest.TestCase):
+    def setUp(self):
+        fixture = BorrowedMembers()
+        fixture.setUp()
+        self.records = fixture.records
+        owner = fixture.options["receiver"]
+        callee = fixture.container["owner"]
+        for method in (callee, fixture.call["definition"], fixture.call["declaration"],
+                       self.records[owner]["methods"][0]):
+            method["declared_method_const"] = True
+
+        receiver, parent = record("Parent")
+        self.records[receiver] = parent
+        caller = node("CXXMethod", parent_usr="usr:Parent", canonical_inventory_id="clang:parent",
+                      declared_method_static=False, declared_method_const=True,
+                      is_definition=True, usr="usr:parent", observation_id="parent")
+        parent["methods"].append(dict(caller, virtual=False))
+        field = node("FieldDecl", usr="child", parent_usr="usr:Parent", observation_id="child",
+                     canonical_signature="Owner")
+        parent["fields"].append(dict(field, initializer_nodes=[], record=owner,
+                                     declared_CV_mutable={"const": False, "volatile": False, "mutable": False}))
+        self.container = dict(id="capi-body/2", owner=caller, native_root_children=1,
+                              metadata_hash_is_occurrence_identity=False)
+        self.nodes = []
+        for i, kind in enumerate(["CompoundStmt", "CallExpr", "MemberRefExpr", "UnexposedExpr", "MemberRefExpr"]):
+            key = "capi-body/2/0" + ".0" * i
+            self.nodes.append(node(kind, occurrence_id=key, occurrence_path=[0] * (i + 1),
+                                   parent_occurrence=key[:-2] if i else None,
+                                   native_child_count=int(i < 4), child_occurrences=[key + ".0"] if i < 4 else []))
+        for n in self.nodes[1:3]:
+            n.update(referenced=deepcopy(callee), referenced_observation="method")
+        self.nodes[3].update(referenced=deepcopy(field), canonical_signature="const Owner")
+        self.nodes[4].update(referenced=deepcopy(field), canonical_signature="Owner")
+        body = dict(status="observed-native-definition", declaration=caller, definition=caller, nodes=self.nodes)
+        self.bodies = [(self.container, body), (fixture.container, fixture.call)]
+        self.args = dict(receiver=receiver, path=[("field", "child"), ("field", "field")],
+                         bodies=self.bodies, call_occurrences=["capi-body/2/0.0"],
+                         field_occurrences=[fixture.options["occurrence_id"]])
+
+    def observe(self, pins=None):
+        return observe_borrowed_calls(self.records, {"file": b"declaration"}, **self.args,
+                                      reviewed_digest=digest(self.records),
+                                      reviewed_body_digests=pins or list(map(digest, self.bodies)))
+
+    def test_field_receiver(self):
+        result = self.observe()
+        self.assertEqual(result["calls"][0]["receiver"]["referenced"]["usr"], "child")
+        self.assertEqual(result["terminal"]["field_occurrences"][0]["referenced"]["usr"], "field")
+        self.assertFalse(result["source_acceptance"])
+        self.assertEqual(result["outcome"], "unproved")
+
+    def test_base_receiver(self):
+        parent = self.records[self.args["receiver"]]
+        base = parent["fields"][0]["record"]
+        parent["bases"].append(node("C++ base class specifier", record=base, numeric_kind=44, access=3,
+                                    virtual=False, canonical_signature="Owner"))
+        self.args["path"][0] = ("base", base)
+        for n in self.nodes[3:]:
+            del n["referenced"]
+        self.nodes[3]["canonical_signature"] = "const Owner *"
+        self.nodes[4].update(kind="CXXThisExpr", canonical_signature="const Parent *")
+        self.assertEqual(self.observe()["language_entry"], "unresolved")
+        self.nodes[4]["canonical_signature"] = "const Other *"
+        with self.assertRaises(IRError):
+            self.observe()
+
+    def test_mutated_links_even_with_new_pins(self):
+        for i, key in [(1, "referenced_observation"), (2, "referenced_observation"),
+                       (3, "canonical_signature"), (4, "canonical_signature")]:
+            old = self.nodes[i][key]
+            self.nodes[i][key] = "changed"
+            with self.subTest(i=i), self.assertRaises(IRError):
+                self.observe()
+            self.nodes[i][key] = old
+
+    def test_wrong_selection_and_body_pin(self):
+        with self.assertRaises(IRError):
+            self.observe(["old", digest(self.bodies[1])])
+        self.args["call_occurrences"] = ["capi-body/2/0.0.0"]
         with self.assertRaises(IRError):
             self.observe()
