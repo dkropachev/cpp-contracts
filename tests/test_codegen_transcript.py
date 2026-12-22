@@ -22,6 +22,18 @@ def read(lines, code=0, **options):
 
 
 class TranscriptTests(unittest.TestCase):
+    def test_sealed_dependency_requires_exact_type_and_unfolding(self):
+        first = LINES[:8] + ['"A.test" {𝓁} : "A.type"', CENSUS, '']
+        view = 'sealed "A.test" {𝓁} : Sub ("A.type") [Υ "A.@{test}" ↦ "A.test.@unfolding" {𝓁} *]'
+        report = read(first + [view, ''] + LINES[11:])
+        self.assertEqual(len(report['root_records']), 2)
+        for changed in [view.replace('A.type', 'B.type'), view.replace('@{test}', '@{other}'),
+                        view.replace('A.test.@', 'B.test.@'), view.replace('𝓁', 'κ'), view + ' extra']:
+            with self.subTest(changed=changed), self.assertRaises(BackendError):
+                read(first + [changed, ''] + LINES[11:])
+        with self.assertRaises(BackendError):
+            read(first + [view, CENSUS] + LINES[11:])
+
     def test_report_observations_only(self):
         report = read(LINES)
         self.assertEqual(report['outcome'], 'unproved')

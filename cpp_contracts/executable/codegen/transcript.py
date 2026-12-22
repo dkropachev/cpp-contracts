@@ -46,6 +46,16 @@ def _phases(lines, directories):
     return end, int(total[1])
 
 
+def _sealed_dependency(name, statement):
+    """Build the exact Sub view emitted when a later root uses a sealed theorem."""
+    module, dot, local = name.rpartition(".")
+    head, _, body = statement.partition(" : ")
+    if not dot or head != f'"{name}" {{𝓁}}':
+        return None
+    return (f'sealed {head} : Sub ({body}) '
+            f'[Υ "{module}.@{{{local}}}" ↦ "{name}.@unfolding" {{𝓁}} *]')
+
+
 def kernel_observations(raw, *, directories, roots, whole_exit):
     """Read raw UTF-8 log bytes against independently selected directory and root lists.
 
@@ -72,10 +82,14 @@ def kernel_observations(raw, *, directories, roots, whole_exit):
         match = _STATEMENT.fullmatch(line)
         if match and match[1] in requested:
             name = match[1]
+            following = lines[index + 1] if index + 1 < len(lines) else ""
+            if line.startswith("sealed ") and following == "" and name in roots[:len(records)]:
+                _require(line == _sealed_dependency(name, declarations[name]),
+                         "conflicting sealed dependency")
+                continue
             _require(declarations.setdefault(name, line) == line, "conflicting requested statement")
             # An earlier or later root can depend on this definition. Such
             # entries print its body instead of a census and do not count.
-            following = lines[index + 1] if index + 1 < len(lines) else ""
             definition = following.removeprefix(f'"{name}" = ')
             if definition != following and definition.strip():
                 continue
