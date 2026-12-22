@@ -176,3 +176,18 @@ uses, the live union alternative, a valid borrow, initialization, runtime
 access rights or the owner shard. It cannot establish that an unlinked field
 is scalar. Those obligations remain open even when the path matches.
 The reader leaves owning construction and destruction rules unchanged.
+
+### Field references in borrowed methods
+
+Use `observe_borrowed_member` with the same record pin and path, an inline
+method definition, its body container, an exact occurrence ID and a separately
+reviewed digest of `[container, callable_record]`. The reader checks the full
+preorder forest, including root children outside the body. It requires a leaf
+`MemberRefExpr` in the method body and checks its referenced declaration against
+the first field of the path. Repeated metadata may occur at different tree
+positions. Only the selected occurrence identifies the source expression.
+
+For a reference to `_stopped`, the first edge binds the field in the method.
+Any subsequent optional payload edges describe the record layout declarations.
+The reader leaves the runtime receiver, private access, aliasing, lifetime,
+initialization and correspondence with emitted code unresolved.

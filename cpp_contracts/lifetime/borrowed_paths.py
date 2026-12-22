@@ -109,3 +109,75 @@ def observe_borrowed_path(records, buffers, *, receiver, method_id, path, review
         raise
     except (KeyError, TypeError, IndexError, AttributeError, ValueError) as error:
         raise IRError("incomplete borrowed declaration evidence") from error
+
+
+def _body_member(container, nodes, occurrence_id):
+    """Consume the observer's preorder forest, preserving repeated metadata."""
+    name = container["id"]
+    count = container["native_root_children"]
+    _check(isinstance(name, str) and name.startswith("capi-body/")
+           and name.removeprefix("capi-body/").isascii() and name.removeprefix("capi-body/").isdigit()
+           and container["metadata_hash_is_occurrence_identity"] is False, "invalid body container")
+    _check(type(nodes) is list and type(count) is int and 0 < count <= len(nodes) <= 50000,
+           "invalid body node count")
+    pending = [([index], None) for index in reversed(range(count))]
+    bodies = []
+    selected = None
+    for index, node in enumerate(nodes):
+        _check(pending, "extra body occurrence")
+        path, parent = pending.pop()
+        key = name + "/" + ".".join(map(str, path))
+        children = node["native_child_count"]
+        _check(type(children) is int and 0 <= children <= len(nodes) - index - 1 - len(pending),
+               "invalid native child count")
+        _check(node["occurrence_id"] == key and node["parent_occurrence"] == parent
+               and node["occurrence_path"] == path and all(type(i) is int for i in node["occurrence_path"])
+               and node["child_occurrences"] == [f"{key}.{i}" for i in range(children)],
+               "body child identity or order differs")
+        if parent is None and node["kind"] in {"CompoundStmt", "CXXTryStmt"}:
+            bodies.append(path[0])
+        if key == occurrence_id:
+            selected = node
+        pending.extend((path + [i], key) for i in reversed(range(children)))
+    _check(not pending and len(bodies) == 1 and selected is not None
+           and selected["occurrence_path"][0] == bodies[0] and selected["kind"] == "MemberRefExpr"
+           and selected["native_child_count"] == 0,
+           "missing or ambiguous member in method body")
+    return selected
+
+
+def observe_borrowed_member(records, buffers, *, receiver, method_id, path, reviewed_digest,
+                            container, callable_record, occurrence_id, reviewed_body_digest):
+    """Join a specific source occurrence to the first field of a declaration path.
+
+    A body digest covers the ordered pair [container, callable_record]. This
+    requires an inline definition and a direct field as the first edge. The
+    remaining edges describe declarations only, including private bases.
+    """
+    try:
+        body = [container, callable_record]
+        _check(digest(body) == reviewed_body_digest, "unreviewed method body")
+        result = observe_borrowed_path(records, buffers, receiver=receiver, method_id=method_id,
+                                       path=path, reviewed_digest=reviewed_digest)
+        method = {k: v for k, v in result["method"].items() if k != "virtual"}
+        _check(callable_record["status"] == "observed-native-definition" and method["is_definition"] is True
+               and method["usr"] and method["observation_id"] and digest(method) == digest(container["owner"])
+               == digest(callable_record["definition"]) == digest(callable_record["declaration"]),
+               "method definition differs from borrowed receiver")
+        member = _body_member(container, callable_record["nodes"], occurrence_id)
+        _source(member, buffers)
+        first = result["edges"][0]
+        _check(first["kind"] == "field", "expected a direct field on the receiver")
+        field = {k: v for k, v in first["edge"].items() if k not in {"declared_CV_mutable", "initializer_nodes", "record"}}
+        _check(digest(member["referenced"]) == digest(field) and field["observation_id"], "member refers to a different field")
+        extent = member["source_slice"]
+        owner = method["source_slice"]
+        _check(extent["buffer"] == owner["buffer"] and owner["begin_offset"] <= extent["begin_offset"]
+               and extent["end_offset"] <= owner["end_offset"], "member outside method source")
+        occurrence = deepcopy(member)
+        _check(digest(body) == reviewed_body_digest, "method body changed")
+        return {**result, "member_occurrence": occurrence, "body_digest": reviewed_body_digest}
+    except IRError:
+        raise
+    except (KeyError, TypeError, IndexError, AttributeError, ValueError) as error:
+        raise IRError("incomplete borrowed member evidence") from error
