@@ -62,7 +62,7 @@ def kernel_observations(raw, *, directories, roots, whole_exit):
         raise BackendError("invalid kernel transcript encoding") from exc
     end, checked = _phases(lines, directories)
     requested = set(roots)
-    seen, records, diagnostics = set(), [], []
+    declarations, records, diagnostics = {}, [], []
     for index in range(end + 1, len(lines)):
         line = lines[index]
         _require(not line.startswith(("kernel:", "checked:")) and not re.match(r'^"[^"]+": ', line),
@@ -71,10 +71,15 @@ def kernel_observations(raw, *, directories, roots, whole_exit):
             diagnostics.append(line)
         match = _STATEMENT.fullmatch(line)
         if match and match[1] in requested:
-            _require(match[1] not in seen, "duplicate requested statement")
-            seen.add(match[1])
-            _require(index + 1 < len(lines) and _CENSUS.fullmatch(lines[index + 1]),
-                     "missing adjacent axiom-free census")
+            name = match[1]
+            _require(declarations.setdefault(name, line) == line, "conflicting requested statement")
+            # An earlier or later root can depend on this definition. Such
+            # entries print its body instead of a census and do not count.
+            following = lines[index + 1] if index + 1 < len(lines) else ""
+            definition = following.removeprefix(f'"{name}" = ')
+            if definition != following and definition.strip():
+                continue
+            _require(_CENSUS.fullmatch(following), "missing adjacent axiom-free census")
         if line.startswith("-- it rests on"):
             census = _CENSUS.fullmatch(line)
             statement = _STATEMENT.fullmatch(lines[index - 1])

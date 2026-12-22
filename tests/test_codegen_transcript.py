@@ -34,6 +34,17 @@ class TranscriptTests(unittest.TestCase):
         self.assertEqual(second['native_dependencies'], 1)
         self.assertEqual(second['dependencies'], 3)
 
+    def test_dependency_definitions_are_not_root_observations(self):
+        definition = [LINES[8], '"A.test" = λ x. x']
+        lines = LINES[:7] + definition + LINES[7:10] + definition + LINES[10:]
+        self.assertEqual(read(lines)['root_records'][0]['raw_statement_line'], 11)
+        for bad in (['"A.test" {𝓁 κ} : "other"', definition[1]],
+                    [LINES[8], '"C.test" = λ x. x'], [LINES[8], '"A.test" = ']):
+            with self.subTest(bad=bad), self.assertRaises(BackendError):
+                read(LINES[:7] + bad + LINES[7:])
+        with self.assertRaises(BackendError):
+            read(LINES[:7] + definition + LINES[10:])
+
     def test_terminal_rejection_is_preserved(self):
         report = read(LINES + [GUARD], 1)
         self.assertEqual(report['kernel_exit'], 1)
