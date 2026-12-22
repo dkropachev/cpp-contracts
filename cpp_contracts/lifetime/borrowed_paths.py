@@ -146,6 +146,18 @@ def _body_member(container, nodes, occurrence_id):
     return selected
 
 
+def _field_declaration(edge):
+    return {k: v for k, v in edge.items() if k not in {"declared_CV_mutable", "initializer_nodes", "record"}}
+
+
+def _in_method(node, method, buffers):
+    _source(node, buffers)
+    extent = node["source_slice"]
+    owner = method["source_slice"]
+    _check(extent["buffer"] == owner["buffer"] and owner["begin_offset"] <= extent["begin_offset"]
+           and extent["end_offset"] <= owner["end_offset"], "member outside method source")
+
+
 def observe_borrowed_member(records, buffers, *, receiver, method_id, path, reviewed_digest,
                             container, callable_record, occurrence_id, reviewed_body_digest):
     """Join a specific source occurrence to the first field of a declaration path.
@@ -165,15 +177,11 @@ def observe_borrowed_member(records, buffers, *, receiver, method_id, path, revi
                == digest(callable_record["definition"]) == digest(callable_record["declaration"]),
                "method definition differs from borrowed receiver")
         member = _body_member(container, callable_record["nodes"], occurrence_id)
-        _source(member, buffers)
+        _in_method(member, method, buffers)
         first = result["edges"][0]
         _check(first["kind"] == "field", "expected a direct field on the receiver")
-        field = {k: v for k, v in first["edge"].items() if k not in {"declared_CV_mutable", "initializer_nodes", "record"}}
+        field = _field_declaration(first["edge"])
         _check(digest(member["referenced"]) == digest(field) and field["observation_id"], "member refers to a different field")
-        extent = member["source_slice"]
-        owner = method["source_slice"]
-        _check(extent["buffer"] == owner["buffer"] and owner["begin_offset"] <= extent["begin_offset"]
-               and extent["end_offset"] <= owner["end_offset"], "member outside method source")
         occurrence = deepcopy(member)
         _check(digest(body) == reviewed_body_digest, "method body changed")
         return {**result, "member_occurrence": occurrence, "body_digest": reviewed_body_digest}
@@ -181,3 +189,51 @@ def observe_borrowed_member(records, buffers, *, receiver, method_id, path, revi
         raise
     except (KeyError, TypeError, IndexError, AttributeError, ValueError) as error:
         raise IRError("incomplete borrowed member evidence") from error
+
+
+def observe_borrowed_chain(records, buffers, *, receiver, method_id, path, reviewed_digest,
+                           container, callable_record, field_occurrences, reviewed_body_digest):
+    """Bind every field in a single nested member expression, in receiver order.
+
+    Nonvirtual base steps are declaration edges. Single-child UnexposedExpr
+    wrappers must reference the same input field. No cast kind, implicit
+    receiver value or access permission is inferred from these wrappers.
+    """
+    try:
+        _check(type(field_occurrences) in (tuple, list) and field_occurrences, "missing field occurrences")
+        result = observe_borrowed_member(records, buffers, receiver=receiver, method_id=method_id,
+                                         path=path, reviewed_digest=reviewed_digest, container=container,
+                                         callable_record=callable_record, occurrence_id=field_occurrences[0],
+                                         reviewed_body_digest=reviewed_body_digest)
+        fields = [item["edge"] for item in result["edges"] if item["kind"] == "field"]
+        _check(len(fields) == len(field_occurrences), "field count differs from declaration path")
+        nodes = {node["occurrence_id"]: node for node in callable_record["nodes"]}
+        current = result["member_occurrence"]
+        members = [current]
+        wrappers = []
+        for target, field in zip(field_occurrences[1:], fields[1:], strict=True):
+            source = current["referenced"]
+            parent = nodes[current["parent_occurrence"]]
+            while parent["kind"] == "UnexposedExpr":
+                _check(parent["native_child_count"] == 1 and digest(parent["referenced"]) == digest(source),
+                       "unresolved intermediate member expression")
+                _in_method(parent, result["method"], buffers)
+                wrappers.append(deepcopy(parent))
+                parent = nodes[parent["parent_occurrence"]]
+            _check(parent["kind"] == "MemberRefExpr" and parent["occurrence_id"] == target
+                   and parent["native_child_count"] == 1, "selected member is not the next parent")
+            _in_method(parent, result["method"], buffers)
+            inner, outer = current["source_slice"], parent["source_slice"]
+            _check(inner["buffer"] == outer["buffer"] and outer["begin_offset"] <= inner["begin_offset"]
+                   and inner["end_offset"] < outer["end_offset"], "member source ranges are not nested")
+            expected = _field_declaration(field)
+            _check(expected["observation_id"] and digest(parent["referenced"]) == digest(expected),
+                   "nested field declaration differs")
+            current = deepcopy(parent)
+            members.append(current)
+        _check(digest([container, callable_record]) == reviewed_body_digest, "method body changed")
+        return {**result, "field_occurrences": members, "intermediate_expressions": wrappers}
+    except IRError:
+        raise
+    except (KeyError, TypeError, IndexError, AttributeError, ValueError) as error:
+        raise IRError("incomplete member chain evidence") from error

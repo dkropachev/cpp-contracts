@@ -5,7 +5,7 @@ import unittest
 
 from cpp_contracts.inventory.extract import digest
 from cpp_contracts.ir.schema import IRError
-from cpp_contracts.lifetime.borrowed_paths import observe_borrowed_member, observe_borrowed_path
+from cpp_contracts.lifetime.borrowed_paths import observe_borrowed_chain, observe_borrowed_member, observe_borrowed_path
 
 
 def node(kind, **values):
@@ -172,5 +172,78 @@ class BorrowedMembers(unittest.TestCase):
         self.nodes.append(node("DeclRefExpr", occurrence_path=[1, 1, 0], occurrence_id=child_id,
                                parent_occurrence=member["occurrence_id"], native_child_count=0,
                                child_occurrences=[]))
+        with self.assertRaises(IRError):
+            self.observe()
+
+
+class BorrowedChain(unittest.TestCase):
+    def setUp(self):
+        fixture = BorrowedMembers()
+        fixture.setUp()
+        self.records = fixture.records
+        child, nested = record("Child")
+        self.records[child] = nested
+        first = self.records[fixture.options["receiver"]]["fields"][0]
+        first.update(record=child, canonical_signature="Child")
+        terminal = deepcopy(first)
+        terminal.update(usr="nested", parent_usr="usr:Child", record=None,
+                        canonical_signature="bool", observation_id="nested")
+        nested["fields"].append(terminal)
+        self.options = fixture.options.copy()
+        del self.options["occurrence_id"]
+        self.options.update(reviewed_digest=digest(self.records), path=[("field", "field"), ("field", "nested")],
+                            container=fixture.container, callable_record=fixture.call)
+        outer, middle, inner = ["capi-body/1/1.0" + ".0" * i for i in range(3)]
+        self.options["field_occurrences"] = [inner, outer]
+        nodes = fixture.nodes
+        nodes[1].update(native_child_count=1, child_occurrences=[outer])
+        nodes[2].update(native_child_count=1, child_occurrences=[middle],
+                        referenced={k: v for k, v in terminal.items() if k not in
+                                    {"record", "declared_CV_mutable", "initializer_nodes"}})
+        nodes[3].update(kind="UnexposedExpr", occurrence_id=middle, parent_occurrence=outer,
+                        occurrence_path=[1, 0, 0], child_occurrences=[inner], native_child_count=1)
+        nodes[3]["referenced"]["canonical_signature"] = "Child"
+        nodes.append(deepcopy(nodes[3]))
+        nodes[4].update(kind="MemberRefExpr", occurrence_id=inner, parent_occurrence=middle,
+                        occurrence_path=[1, 0, 0, 0], child_occurrences=[], native_child_count=0)
+        for item in nodes[3:]:
+            item["source_slice"].update(end_offset=4, text="decl", bytes_sha256=hashlib.sha256(b"decl").hexdigest())
+            item["extent"]["end"]["offset"] = 4
+        self.nodes = nodes
+
+    def observe(self):
+        pin = digest([self.options["container"], self.options["callable_record"]])
+        return observe_borrowed_chain(self.records, {"file": b"declaration"}, reviewed_body_digest=pin, **self.options)
+
+    def test_exact_chain(self):
+        result = self.observe()
+        self.assertEqual([item["referenced"]["usr"] for item in result["field_occurrences"]], ["field", "nested"])
+        self.assertEqual(len(result["intermediate_expressions"]), 1)
+        self.assertFalse(result["source_acceptance"])
+        self.assertEqual(result["outcome"], "unproved")
+
+    def test_refuses_unrelated_parent_and_mismatched_wrapper(self):
+        for index in (2, 3, 4):
+            item = self.nodes[index]["referenced"]
+            old = item["usr"]
+            item["usr"] = "other"
+            with self.subTest(index=index), self.assertRaises(IRError):
+                self.observe()
+            item["usr"] = old
+
+    def test_refuses_omitted_or_wrong_field(self):
+        inner, outer = self.options["field_occurrences"]
+        for values in ([], [inner], [outer, inner], [inner, inner], [inner, outer, outer]):
+            self.options["field_occurrences"] = values
+            with self.subTest(values=values), self.assertRaises(IRError):
+                self.observe()
+
+    def test_refuses_unrelated_expression_and_equal_span(self):
+        self.nodes[3]["kind"] = "CallExpr"
+        with self.assertRaises(IRError):
+            self.observe()
+        self.nodes[3]["kind"] = "UnexposedExpr"
+        for key in ("source_slice", "extent"):
+            self.nodes[2][key] = deepcopy(self.nodes[4][key])
         with self.assertRaises(IRError):
             self.observe()

@@ -191,3 +191,11 @@ For a reference to `_stopped`, the first edge binds the field in the method.
 Any subsequent optional payload edges describe the record layout declarations.
 The reader leaves the runtime receiver, private access, aliasing, lifetime,
 initialization and correspondence with emitted code unresolved.
+
+Use `observe_borrowed_chain` for a nested expression such as
+`_M_payload._M_engaged`. Supply one occurrence ID per field in receiver
+order. The reader checks the enclosing member expression and source range
+for each step. It retains intermediate single-child `UnexposedExpr` nodes
+that reference the same input field. Their cast semantics remain unresolved.
+Base edges between those fields still require distinct nonvirtual declarations
+and matching canonical types.
