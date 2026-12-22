@@ -136,3 +136,19 @@ For example, `ImageMatches.bytes` is a public projection attached to the
 each declare `instructions_when_loaded`, so the reader returns qualified names
 for the kernel's print requests. The list establishes neither successful
 kernel checking nor an executable guarantee.
+
+## Reading kernel output
+
+Pass the original log bytes, the independently reviewed ordered cache paths,
+the requested qualified names and the checker exit code to
+`cpp_contracts.executable.codegen.transcript.kernel_observations`. The reader
+checks the two phases, directory summaries, item count and each printed
+statement with its immediately following axiom census. A directory containing
+only duplicate modules can report zero newly checked modules.
+
+The pinned checker can reject `Prim.Axiom.ac` and `Prim.Axiom.lem` globally
+even when every requested statement has an empty axiom census. The reader
+retains exit 1 and records that rejection. Other failure diagnostics require
+separate investigation. The outcome remains `unproved` even with a zero exit.
+Compare the verbatim statements with the expected types and verify the actual
+command, inputs, process and output hashes separately before using the evidence.
