@@ -8,6 +8,8 @@ program to that evaluator for every input in the original target types.
 import json
 from pathlib import Path
 
+from .backend import RATTLE_BUILD_FILE, rattle_module_file
+
 
 class Unsupported(ValueError):
     """A source or contract construct without a checked lowering rule."""
@@ -97,6 +99,8 @@ class Serialize:
         raise Unsupported("no checked expression rule for " + op)
 
     def code(self, node):
+        if isinstance(node, list):
+            raise Unsupported("declaration groups need checked local/lifetime semantics")
         op = node["op"]
         if op == "scope":
             if len(node["statements"]) != 1 or node["cleanup"] != {
@@ -133,7 +137,12 @@ class Emit:
             value = self.expr(node["value"])
             if node["type"]["kind"] == "bool":
                 return f"({value} != 0)"
-            return f"core::intrinsics::truncating_cast::<_, {rattle_type(node['type'])}>({value})"
+            # Rattle's public cast is checked, while C++ unsigned narrowing
+            # reduces modulo the destination width on the full source domain.
+            source_type = node["value"]["type"]
+            if source_type["bits"] > node["type"]["bits"]:
+                value = f"({value} % {2 ** node['type']['bits']}{rattle_type(source_type)})"
+            return f"({value} as {rattle_type(node['type'])})"
         if op == "binary":
             left, right, operator = self.expr(node["left"]), self.expr(node["right"]), node["operator"]
             methods = {"+": "wrapping_add", "-": "wrapping_sub", "*": "wrapping_mul"}
@@ -248,8 +257,8 @@ from std.Path use ◌≡◌
         "src/main.rt": program, "specs/Lib.antt": specs,
         "specs/Scalar.antt": Path(__file__).with_name("Scalar.antt").read_text(),
         "proofs/Lib.antt": "pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic\n",
-        "BUILD.bazel": 'load("@rattle//bazel:rules.bzl", "rattle_binary")\nrattle_binary(name = "checked", deps = ["@rattle//library/std"])\n',
-        "MODULE.bazel": 'bazel_dep(name = "rattle")\nlocal_path_override(module_name = "rattle", path = ' + json.dumps(str(Path(rattle_root).resolve())) + ')\n',
+        "BUILD.bazel": RATTLE_BUILD_FILE,
+        "MODULE.bazel": rattle_module_file(rattle_root),
         "antt/antt-project.json": json.dumps({"name": "obligations", "mounts": {"std": str(Path(antt_root).resolve() / "lib"), "native": str(Path(antt_root).resolve() / "lib/native"), "cpp_contracts_checked": "../specification"}, "native-extensions": ["nat"]}),
         "antt/src/Lib.antt": obligations,
         "specification/antt-project.json": json.dumps({"name": "cpp_contracts_checked", "mounts": {"std": str(Path(antt_root).resolve() / "lib"), "native": str(Path(antt_root).resolve() / "lib/native")}, "native-extensions": ["nat"]}),

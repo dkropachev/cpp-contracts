@@ -29,7 +29,7 @@ def parsed_with_mutation(parse, clang, path, arguments, mutation):
         yield unit
 
 
-class InventoryTests(unittest.TestCase):
+class InventoryFixture(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
         self.addCleanup(self.temporary.cleanup)
@@ -48,6 +48,8 @@ class InventoryTests(unittest.TestCase):
         return inventory(self.root, self.database, ENVIRONMENT / "profiles.json",
                          ENVIRONMENT / "toolchain.lock.json", **options)
 
+
+class InventoryTests(InventoryFixture):
     def selected(self, **options):
         return self.run_inventory(selected_profiles=["c++23-dev"], **options)["profiles"][0]
 
@@ -306,6 +308,56 @@ class InventoryTests(unittest.TestCase):
         self.assertNotEqual(old["source_fingerprint"], new["source_fingerprint"])
         self.assertEqual({entry["id"] for entry in before["functions"] if entry["qualified_name"] == "sample::member_constraint"},
                          {entry["id"] for entry in after["functions"] if entry["qualified_name"] == "sample::member_constraint"})
+
+    def test_constructor_templates_separate_constraints_from_initializers(self):
+        header = self.root / "include/constructor.hh"
+        header.write_text('''
+#include <functional>
+struct Base {};
+struct Constructor : Base {
+    int n;
+    template<class T> requires (sizeof(T) > 0 ? true : false)
+    Constructor(T);
+    template<class T> requires (sizeof(T) > 1 ? true : false)
+    Constructor(T);
+};
+template<class U> requires (sizeof(U) > 0 ? true : false)
+Constructor::Constructor(U) : Base(), n(1) {}
+template<class V> requires (sizeof(V) > 1 ? true : false)
+Constructor::Constructor(V) : Base(), n(1) {}
+inline std::function<void()> callback([] {});
+''')
+        for name in ("first", "second"):
+            (self.root / f"src/{name}.cc").write_text('#include "constructor.hh"\n')
+        before = self.run_inventory()
+        for profile in before["profiles"]:
+            self.assertEqual(profile["status"], "inventoried", profile)
+            constructors = [entry for entry in profile["functions"]
+                            if entry["qualified_name"] == "Constructor::Constructor"]
+            self.assertEqual(len(constructors), 2)
+            self.assertEqual(len({entry["id"] for entry in constructors}), 2)
+            self.assertTrue(all(len(entry["translation_units"]) == 2 for entry in constructors))
+            self.assertTrue(all(len(entry["declarations"]) == 2 for entry in constructors))
+        header.write_text(header.read_text().replace("Base(), n(1)", "Base{}, n(2)"))
+        after = self.run_inventory()
+        for old, new in zip(before["profiles"], after["profiles"]):
+            self.assertEqual(new["status"], "inventoried", new)
+            old_entries = {entry["id"]: entry for entry in old["functions"]
+                           if entry["qualified_name"] == "Constructor::Constructor"}
+            new_entries = {entry["id"]: entry for entry in new["functions"]
+                           if entry["qualified_name"] == "Constructor::Constructor"}
+            self.assertEqual(old_entries.keys(), new_entries.keys())
+            self.assertTrue(all(old_entries[key]["source_fingerprint"] != new_entries[key]["source_fingerprint"]
+                                for key in old_entries))
+        header.write_text(header.read_text().replace("sizeof(T) > 1", "sizeof(T) > 2")
+                          .replace("sizeof(V) > 1", "sizeof(V) > 2"))
+        changed = self.selected()
+        self.assertEqual(changed["status"], "inventoried", changed)
+        old_ids = {entry["id"] for entry in before["profiles"][0]["functions"]
+                   if entry["qualified_name"] == "Constructor::Constructor"}
+        new_ids = {entry["id"] for entry in changed["functions"]
+                   if entry["qualified_name"] == "Constructor::Constructor"}
+        self.assertEqual(len(old_ids & new_ids), 1)
 
     def test_constructor_failures_dispose_native_resources(self):
         clang = Clang()
@@ -575,6 +627,74 @@ inline int call_g() { return g(2.0); }
             self.assertTrue(call["references"])
             self.assertTrue(all(reference["id"] == primary["id"] for reference in call["references"]))
         self.assert_source_cursor_bindings()
+
+    def test_system_header_specializations_in_separate_namespace_blocks(self):
+        header = self.root / "include/system.hh"
+        header.write_text('''
+#pragma GCC system_header
+namespace library {
+template<class T> int first(T) { return 1; }
+template<> int first<int>(int);
+}
+namespace library {
+template<class T> int second(T) { return 2; }
+template<> int second<int>(int);
+}
+''')
+        file = self.root / "src/first.cc"
+        file.write_text('''#include "system.hh"
+int use() { return library::first(1) + library::first(1.0)
+                 + library::second(1) + library::second(1.0); }
+''')
+        self.commands = self.commands[:1]
+        self.write_commands()
+        profile = self.selected()
+        self.assertEqual(profile["status"], "inventoried", profile)
+        self.assertEqual(len(profile["functions"]), 1)
+        references = profile["functions"][0]["references"]
+        self.assertEqual(len({reference["id"] for reference in references}), 4)
+        clang = Clang()
+        source = SourceContext(self.root, (".",))
+        with clang.parse(file, ["-I" + str(self.root / "include"), "-std=c++23"]) as tu:
+            declarations = [child for namespace in clang.children(clang.getTranslationUnitCursor(tu.handle))
+                            if clang.kind(namespace) == "Namespace"
+                            for child in clang.children(namespace)
+                            if clang.kind(child) in {"FunctionTemplate", "FunctionDecl"}]
+            self.assertEqual(len(declarations), 4)
+            expected = {canonical_identity(clang, declaration, source)[0] for declaration in declarations}
+            self.assertEqual({reference["id"] for reference in references}, expected)
+            specialized = [declaration for declaration in declarations if clang.kind(declaration) == "FunctionDecl"]
+            self.assertEqual(len(specialized), 2)
+            self.assertTrue(all(not clang.isCursorDefinition(declaration) for declaration in specialized))
+
+    def test_standard_string_input_preserves_declaration_only_specialization(self):
+        file = self.root / "src/first.cc"
+        file.write_text('''#include <istream>
+#include <string>
+void read(std::istream& input, std::string& output) { input >> output; }
+''')
+        self.commands = self.commands[:1]
+        self.write_commands()
+        profile = self.selected()
+        self.assertEqual(profile["status"], "inventoried", profile)
+        entry = profile["functions"][0]
+        self.assertEqual(entry["qualified_name"], "read")
+        self.assertEqual(len({reference["id"] for reference in entry["references"]}), 1)
+        self.assertTrue(all(reference["external"] for reference in entry["references"]))
+        clang = Clang()
+        with clang.parse(file, profile["translation_units"][0]["arguments"]) as tu:
+            self.assertFalse(any(diagnostic["severity"] >= 3 for diagnostic in tu.diagnostics()))
+            source = SourceContext(self.root, (".",))
+            from cpp_contracts.inventory.extract import _source_nodes
+            calls = [clang.getCursorReferenced(node) for node, owner, _ in _source_nodes(clang, tu, source)
+                     if owner is not None and clang.kind(node) == "CallExpr"]
+            self.assertEqual(len(calls), 1)
+            selected = clang.getCanonicalCursor(calls[0])
+            self.assertFalse(clang.isCursorDefinition(selected))
+            self.assertEqual(entry["references"][0]["usr"], clang.string(clang.getCursorUSR(selected)))
+            primary = clang.getSpecializedCursorTemplate(selected)
+            self.assertNotEqual(clang.location(clang.getCursorLocation(primary)),
+                                clang.location(clang.getCursorLocation(selected)))
 
     def test_macro_lambda_spelling_anchors_and_ambiguous_nested_expansions(self):
         header = self.root / "include/lambda_macros.hh"

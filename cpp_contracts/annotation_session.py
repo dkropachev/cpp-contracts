@@ -1,0 +1,512 @@
+"""Opt-in lexical reuse of freshly recovered annotation source types.
+
+This adapter leaves producer-bound modules and ordinary APIs unchanged. Reuse
+still observes each original TU through the existing guarded native transaction;
+it caches neither annotation decisions nor an ambient filesystem assumption.
+"""
+
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+import copy
+import gzip
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+import threading
+
+from cpp_contracts.contracts import sidecars, source as source_module
+from cpp_contracts.coverage import policy
+from cpp_contracts.inventory import SourceContext, driver_identity
+from cpp_contracts.inventory import native_roles
+from cpp_contracts.inventory.durable import _regular, implementation_identity, open_inventory, stream_digest
+
+
+class AnnotationSessionError(ValueError):
+    pass
+
+
+_ACTIVE = ContextVar("cpp_contracts_annotation_session", default=None)
+_INSTALL = threading.Lock()
+_ORIGINALS = None
+_BASE_TYPES = sidecars.source_types
+_BASE_CLANG = source_module.Clang
+_BASE_QUERY = native_roles._capture_query
+GUARD_QUERIES = ("set traversal AsIs", "set bind-root false", "match decl(unless(decl()))")
+GUARD_TRANSPORT = "annotation-source-currentness-v1"
+_TRANSACTION_LIMIT = 64 * 1024 * 1024
+_CONTEXT = {"backend_fingerprint", "toolchain", "source_root", "working_directory", "source", "arguments",
+            "dependencies", "driver_only_dependencies", "semantic_read_guard", "compilation_diagnostics",
+            "preprocessing", "vfs"}
+
+
+def adapter_identity():
+    return {"kind": "annotation-source-session", "schema_version": 1,
+            "adapter_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
+            "dependencies": implementation_identity(), "guard_queries": list(GUARD_QUERIES),
+            "guard_transport": GUARD_TRANSPORT}
+
+
+def _current_session():
+    value = _ACTIVE.get()
+    return value if value is not None and value._entered and threading.get_ident() == value._owner else None
+
+
+def _source_types(report, library=None):
+    session = _current_session()
+    return session._types(report, library) if session else _BASE_TYPES(report, library)
+
+
+def _clang(library=None):
+    clang = _BASE_CLANG(library)
+    session = _current_session()
+    if session and session._recovering:
+        parse = clang.parse
+
+        @contextmanager
+        def observe(path, arguments):
+            with parse(path, arguments) as tu:
+                if "-ivfsoverlay" in arguments:
+                    yield tu
+                    return
+                command = session._next_recovery(path, arguments)
+                context = session._source(command)
+                yield tu
+                session._remember(getattr(tu, "native_role_receipt", None), context)
+        clang.parse = observe
+    return clang
+
+
+def _query(*args, **kwargs):
+    result = _BASE_QUERY(*args, **kwargs)
+    session = _current_session()
+    if session:
+        native_roles._check_query_result(result)
+        session._retain(result)
+    return result
+
+
+def _context(receipt):
+    if not isinstance(receipt, dict) or type(receipt.get("schema_version")) is not int or receipt["schema_version"] != 1:
+        raise AnnotationSessionError("unknown source guard receipt schema")
+    extra = {"facts_fingerprint", "macro_owner_evidence"} if receipt.get("kind") == "native-associated-roles" else set()
+    if receipt.get("kind") not in {"native-associated-roles", "native-query-transaction"}:
+        raise AnnotationSessionError("missing genuine source guard receipt")
+    required = set(native_roles._QUERY_RECEIPT_FIELDS) | (extra - {"macro_owner_evidence"})
+    accepted = (required, required | {"macro_owner_evidence"}) if extra else (required,)
+    if set(receipt) not in accepted or not _CONTEXT <= set(receipt):
+        raise AnnotationSessionError("unknown source guard receipt fields")
+    if receipt["fingerprint"] != stream_digest({k: v for k, v in receipt.items() if k != "fingerprint"}):
+        raise AnnotationSessionError("source guard receipt seal differs")
+    return {key: receipt[key] for key in sorted(_CONTEXT)}
+
+
+class AnnotationSession:
+    """Use one recovery with fresh guarded observations for subsequent calls.
+
+    The new output directory retains complete raw captures and a separate
+    transaction receipt. It is required evidence alongside returned ordinary
+    reports. Failure leaves it incomplete. There is no persisted cache API.
+    """
+
+    def __init__(self, inventory_directory, output_directory, *, library=None):
+        self.inventory_directory = inventory_directory
+        self.output = Path(output_directory).absolute()
+        self.library = library
+        self._library = library
+        self._stack = ExitStack()
+        self._fds = {}
+        self._metadata = None
+        self._recovering = False
+        self._contexts = []
+        self._captures = []
+        self._operations = []
+        self._entered = False
+        self._failure = None
+
+    def __enter__(self):
+        global _ORIGINALS
+        if not _INSTALL.acquire(blocking=False):
+            raise AnnotationSessionError("another annotation session is installed")
+        try:
+            if _ORIGINALS is not None or (sidecars.source_types, source_module.Clang, native_roles._capture_query) != (_BASE_TYPES, _BASE_CLANG, _BASE_QUERY):
+                raise AnnotationSessionError("annotation source entry point differs")
+            self.output.mkdir(mode=0o700)
+            self._stored = self._stack.enter_context(open_inventory(self.inventory_directory))
+            self._report = self._stack.enter_context(self._stored.consumer_report())
+            self._tu_arrays = [p["translation_units"] for p in self._report["profiles"]]
+            self._commands = [tu for p in self._report["profiles"] if p["status"] == "inventoried"
+                              for tu in p["translation_units"] if tu["status"] == "parsed"]
+            if not self._commands:
+                raise AnnotationSessionError("no complete original source contexts")
+            self._environment = dict(os.environ)
+            self._identity = adapter_identity()
+            self._hold_file(Path(__file__).resolve(), self._identity["adapter_sha256"])
+            for item in self._identity["dependencies"]["modules"]:
+                self._hold_file(Path(__file__).parent / item["module"], item["sha256"])
+            for item in self._stored.manifest["input_files"].values():
+                self._hold_file(item["path"], item["sha256"])
+            self._report_hash = self._report_identity()
+            self._owner = threading.get_ident()
+            _ORIGINALS = (sidecars.source_types, source_module.Clang, native_roles._capture_query)
+            sidecars.source_types, source_module.Clang, native_roles._capture_query = _source_types, _clang, _query
+            self._entered = True
+            self._receipt("incomplete")
+            return self
+        except BaseException:
+            self._restore()
+            raise
+
+    def _report_identity(self):
+        value = {**self._report, "profiles": []}
+        for index, profile in enumerate(self._report["profiles"]):
+            if profile["translation_units"] is not self._tu_arrays[index]:
+                raise AnnotationSessionError("original TU journal was replaced")
+            value["profiles"].append({k: v for k, v in profile.items() if k != "translation_units"})
+        return stream_digest({"artifact": self._stored.manifest_hash, "working_report": value})
+
+    def _check(self):
+        if self._failure is not None:
+            raise AnnotationSessionError("annotation session previously failed: " + self._failure)
+        if (not self._entered or threading.get_ident() != self._owner or dict(os.environ) != self._environment
+                or self.library != self._library
+                or adapter_identity() != self._identity or self._report_identity() != self._report_hash
+                or (sidecars.source_types, source_module.Clang, native_roles._capture_query) != (_source_types, _clang, _query)
+                or _ORIGINALS != (_BASE_TYPES, _BASE_CLANG, _BASE_QUERY)):
+            raise AnnotationSessionError("annotation session ownership, context or implementation changed")
+        self._stored.check_current()
+        for path, (fd, before, expected) in self._fds.items():
+            current = os.fstat(fd)
+            identity = lambda s: (s.st_dev, s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+            h = hashlib.sha256()
+            with os.fdopen(os.dup(fd), "rb") as f:
+                f.seek(0)
+                while chunk := f.read(1024 * 1024):
+                    h.update(chunk)
+            if identity(current) != before or identity(os.stat(path, follow_symlinks=False)) != before or h.hexdigest() != expected:
+                raise AnnotationSessionError("source input changed, including mutate/restore: " + str(path))
+        if self._metadata is not None and stream_digest(self._metadata) != self._metadata_hash:
+            raise AnnotationSessionError("sealed source metadata changed")
+        if self._metadata is not None and stream_digest(self._contexts) != self._contexts_hash:
+            raise AnnotationSessionError("sealed source contexts changed")
+
+    def _hold_file(self, path, expected):
+        path = Path(path).resolve(strict=True)
+        if path in self._fds:
+            if self._fds[path][2] != expected:
+                raise AnnotationSessionError("conflicting original input bytes")
+            return
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        value = os.fstat(fd)
+        if not stat.S_ISREG(value.st_mode):
+            os.close(fd)
+            raise AnnotationSessionError("input is not a regular file")
+        self._fds[path] = (fd, (value.st_dev, value.st_ino, value.st_mode, value.st_size,
+                               value.st_mtime_ns, value.st_ctime_ns), expected)
+
+    def _hold(self, source, receipt):
+        for item in receipt["dependencies"] + receipt["driver_only_dependencies"]:
+            # Receipts use source-root-relative paths, not raw driver paths
+            # relative to the original build working directory.
+            self._hold_file(source.root / item["path"], item["sha256"])
+        backend = self._report["toolchain"]["native_role_backend"]
+        for item in [*receipt["toolchain"].values(), backend["executable"], *backend["libraries"]]:
+            self._hold_file(item["path"], item["sha256"])
+
+    def _source(self, command):
+        directories = [arg[len("-working-directory="):] for arg in command["arguments"] if arg.startswith("-working-directory=")]
+        if len(directories) != 1:
+            raise AnnotationSessionError("missing exact working directory")
+        source = SourceContext(self._report["source_root"], self._report["scope"]["include_prefixes"],
+                               exclude_prefixes=self._report["scope"].get("exclude_prefixes", ()))
+        source.working_directory = Path(directories[0])
+        source.native_role_backend = self._report["toolchain"]["native_role_backend"]
+        return source
+
+    def _next_recovery(self, path, arguments):
+        index = len(self._contexts)
+        if index >= len(self._commands):
+            raise AnnotationSessionError("extra source recovery context")
+        command = self._commands[index]
+        if Path(path).resolve() != (Path(self._report["source_root"]) / command["file"]).resolve() or list(arguments) != command["arguments"]:
+            raise AnnotationSessionError("source recovery order/context changed")
+        return command
+
+    def _remember(self, receipt, source):
+        # Keep the working index compact; complete unprojected contexts/raw
+        # documents remain in the artifact and retained capture files.
+        if not isinstance(receipt, dict) or receipt.get("kind") != "native-associated-roles":
+            raise AnnotationSessionError("source recovery requires native-associated-roles evidence")
+        self._contexts.append(stream_digest(_context(receipt)))
+        self._hold(source, receipt)
+
+    def _capture(self, clang, tu, source):
+        result = native_roles.capture_query(clang, tu, source, queries=GUARD_QUERIES,
+                                            transport_id=GUARD_TRANSPORT)
+        # This query establishes context, NEVER associated roles or emptiness
+        # of the original function inventory. Any unexpected match is refused.
+        if native_roles._sections(result["raw_output"].decode(), expected_sections=1) != [[]]:
+            raise AnnotationSessionError("currentness guard has unexpected native matches")
+        expected = {"id": GUARD_TRANSPORT, "queries": list(GUARD_QUERIES),
+                    "caller": {"module": __name__, "implementation": {"path": str(Path(__file__).resolve()),
+                                                                        "sha256": self._identity["adapter_sha256"]}},
+                    "framing": "clang-query-match-sections-v1", "flags": list(native_roles.TRANSPORT_FLAGS)}
+        if result["receipt"]["transport"] != expected:
+            raise AnnotationSessionError("currentness guard transport/caller differs")
+        return result
+
+    def _validate_sources(self):
+        self._check()
+        clang = _ORIGINALS[1](self.library)
+        toolchain = self._report["toolchain"]
+        if (driver_identity() != toolchain["driver_executable"] or clang.library_identity() != toolchain["libclang_library"]
+                or native_roles.backend_identity() != toolchain["native_role_backend"]):
+            raise AnnotationSessionError("source tools changed")
+        for command, expected in zip(self._commands, self._contexts, strict=True):
+            source = self._source(command)
+            with clang.parse(Path(self._report["source_root"]) / command["file"], command["arguments"]) as tu:
+                actual = self._capture(clang, tu, source)
+                if stream_digest(_context(actual["receipt"])) != expected:
+                    raise AnnotationSessionError("current native source context differs from recovered types")
+                self._hold(source, actual["receipt"])
+        self._check()
+
+    def _types(self, report, library):
+        self._check()
+        if report is not self._report or library != self.library:
+            raise AnnotationSessionError("source types requested for another report/library")
+        if self._metadata is None:
+            for command in self._commands:
+                receipt = command.get("native_roles")
+                if not isinstance(receipt, dict) or receipt.get("kind") != "native-associated-roles":
+                    raise AnnotationSessionError("source recovery requires native-associated-roles evidence")
+                _context(receipt)
+            self._recovering = True
+            try:
+                recovered = _ORIGINALS[0](report, library)
+            finally:
+                self._recovering = False
+            if len(self._contexts) != len(self._commands):
+                raise AnnotationSessionError("incomplete original source recovery")
+            self._metadata = copy.deepcopy(recovered)
+            self._metadata_hash = stream_digest(self._metadata)
+            self._contexts_hash = stream_digest(self._contexts)
+        else:
+            self._validate_sources()
+        self._check()
+        return copy.deepcopy(self._metadata)
+
+    def _retain(self, result):
+        index = len(self._captures) + 1
+        paths = {}
+        for suffix in ("raw.gz", "receipt.json.gz"):
+            path = self.output / f"{index:06d}.{suffix}"
+            with path.open("xb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as stream:
+                if suffix == "raw.gz":
+                    stream.write(result["raw_output"])
+                else:
+                    total = 0
+                    for chunk in json.JSONEncoder(sort_keys=True, separators=(",", ":")).iterencode(result["receipt"]):
+                        encoded = chunk.encode()
+                        total += len(encoded)
+                        if total > 128 * 1024 * 1024:
+                            raise AnnotationSessionError("session receipt exceeds retained artifact bound")
+                        stream.write(encoded)
+            paths[suffix] = path.name
+        self._captures.append({"index": index, "files": paths, "fingerprint": result["receipt"]["fingerprint"],
+                               "raw_output_sha256": result["receipt"]["raw_output_sha256"]})
+
+    def _receipt(self, status, error=None):
+        receipt = {"kind": "annotation-source-session", "schema_version": 1, "status": status,
+                   "implementation": self._identity, "artifact": self._stored.manifest_hash,
+                   "working_report_fingerprint": self._report_hash, "metadata_fingerprint": getattr(self, "_metadata_hash", None),
+                   "source_contexts_fingerprint": getattr(self, "_contexts_hash", None),
+                   "metadata_recoveries": int(self._metadata is not None),
+                   "captures": self._captures, "operations": self._operations, "error": error}
+        receipt["fingerprint"] = stream_digest(receipt)
+        temporary = self.output / "transaction.json.writing"
+        total = 0
+        with temporary.open("wb") as stream:
+            for chunk in json.JSONEncoder(sort_keys=True, indent=2).iterencode(receipt):
+                encoded = chunk.encode()
+                total += len(encoded)
+                if total > _TRANSACTION_LIMIT:
+                    raise AnnotationSessionError("session manifest exceeds its bound")
+                stream.write(encoded)
+            if total + 1 > _TRANSACTION_LIMIT:
+                raise AnnotationSessionError("session manifest exceeds its bound")
+            stream.write(b"\n")
+        os.replace(temporary, self.output / "transaction.json")
+
+    def _call(self, name, function, *args):
+        try:
+            self._check()
+        except BaseException as error:
+            self._failure = str(error)
+            raise
+        if _ACTIVE.get() is not None:
+            raise AnnotationSessionError("annotation operations are not reentrant")
+        token = _ACTIVE.set(self)
+        try:
+            before = self._annotation_state()
+            result = function(self._report, *args, library=self.library)
+            after = self._annotation_state()
+            if (any(after.get(path) != value for path, value in before.items())
+                    or (name in {"lint", "check"} and before != after)):
+                raise AnnotationSessionError("annotation inputs changed during annotation operation")
+            self._validate_sources()
+            if self._annotation_state() != after:
+                raise AnnotationSessionError("annotation inputs changed during source validation")
+            self._operations.append({"operation": name, "result_fingerprint": stream_digest(result),
+                                     "source_metadata_fingerprint": self._metadata_hash,
+                                     "annotations_before": before, "annotations_after": after})
+            self._receipt("incomplete")
+            return result
+        except BaseException as error:
+            self._failure = str(error)
+            raise
+        finally:
+            _ACTIVE.reset(token)
+
+    def _annotation_state(self):
+        root = Path(self._report["source_root"])
+        source = self._source(self._commands[0])
+        state = {}
+        for directory, directories, files in os.walk(root):
+            directories[:] = [name for name in directories if name not in self._report["scope"]["excluded_path_components"] and name != ".git"]
+            for name in files:
+                if not name.endswith((".contracts.hpp", ".antt")):
+                    continue
+                path = Path(directory) / name
+                owner = str(path).removesuffix(".contracts.hpp")
+                if source.exclusion(owner):
+                    continue
+                if not stat.S_ISREG(path.lstat().st_mode) or path.lstat().st_nlink != 1:
+                    raise AnnotationSessionError("annotation input is not a regular unaliased path")
+                before = path.stat()
+                content = path.read_bytes()
+                after = path.stat()
+                stamp = lambda s: (s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
+                if stamp(before) != stamp(after):
+                    raise AnnotationSessionError("annotation changed while reading")
+                state[path.relative_to(root).as_posix()] = {"sha256": hashlib.sha256(content).hexdigest(), "identity": stamp(after)}
+        return state
+
+    def scaffold(self):
+        return self._call("scaffold", sidecars.scaffold)
+
+    def lint(self):
+        return self._call("lint", sidecars.lint)
+
+    def bootstrap(self, synchronization):
+        return self._call("bootstrap", policy.bootstrap, synchronization)
+
+    def check(self, baseline):
+        return self._call("check", policy.check, baseline)
+
+    def _restore(self):
+        global _ORIGINALS
+        changed = []
+        try:
+            if _ORIGINALS is not None:
+                surfaces = ((sidecars, "source_types", _source_types), (source_module, "Clang", _clang),
+                            (native_roles, "_capture_query", _query))
+                for (module, name, installed), original in zip(surfaces, _ORIGINALS, strict=True):
+                    if getattr(module, name) is installed:
+                        setattr(module, name, original)
+                    elif getattr(module, name) is not original:
+                        changed.append(module.__name__ + "." + name)
+                _ORIGINALS = None
+            self._stack.close()
+            if changed:
+                raise AnnotationSessionError("dispatcher changed externally; left untouched: " + ", ".join(changed))
+        finally:
+            for fd, _, _ in self._fds.values():
+                os.close(fd)
+            self._fds.clear()
+            self._entered = False
+            _INSTALL.release()
+
+    def __exit__(self, kind, error, traceback):
+        failure = None
+        try:
+            self._check()
+        except BaseException as exception:
+            failure = exception
+        try:
+            self._restore()
+        except BaseException as exception:
+            if failure is not None:
+                exception.add_note("earlier session validation failure: " + str(failure))
+            failure = exception
+        self._receipt("complete" if error is None and failure is None else "incomplete",
+                      None if error is None and failure is None else str(error) + "; " + str(failure))
+        if failure is not None:
+            raise failure
+
+
+def validate_session_receipt(directory):
+    """Validate retained complete raw observations and current adapter identity.
+
+    This is artifact validation, not a new source-currentness assertion. Only a
+    live session can establish current inputs. Callers must retain both kinds.
+    """
+    directory = Path(directory).absolute()
+    if directory.resolve(strict=True) != directory:
+        raise AnnotationSessionError("session artifacts must not use path aliases")
+    manifest = directory / "transaction.json"
+    stamp = lambda value: (value.st_dev, value.st_ino, value.st_mode, value.st_size,
+                           value.st_mtime_ns, value.st_ctime_ns)
+    file_stamps = {}
+    with _regular(manifest) as stream:
+        manifest_stamp = stamp(os.fstat(stream.fileno()))
+        content = stream.read(_TRANSACTION_LIMIT + 1)
+        if len(content) > _TRANSACTION_LIMIT:
+            raise AnnotationSessionError("session manifest exceeds its bound")
+        receipt = json.loads(content)
+        original_manifest_hash = hashlib.sha256(content).hexdigest()
+    fields = {"kind", "schema_version", "status", "implementation", "artifact", "working_report_fingerprint",
+              "metadata_fingerprint", "source_contexts_fingerprint", "metadata_recoveries",
+              "captures", "operations", "error", "fingerprint"}
+    if (set(receipt) != fields or receipt["kind"] != "annotation-source-session"
+            or type(receipt["schema_version"]) is not int or receipt["schema_version"] != 1
+            or receipt["status"] != "complete" or receipt["error"] is not None
+            or receipt["implementation"] != adapter_identity()
+            or receipt["fingerprint"] != stream_digest({k: v for k, v in receipt.items() if k != "fingerprint"})):
+        raise AnnotationSessionError("session receipt is incomplete, stale or malformed")
+    if (type(receipt["metadata_recoveries"]) is not int or receipt["metadata_recoveries"] not in {0, 1}
+            or (receipt["operations"] and receipt["metadata_recoveries"] != 1)):
+        raise AnnotationSessionError("session has no complete source recovery")
+    names = {"transaction.json"}
+    for index, record in enumerate(receipt["captures"], 1):
+        expected = {suffix: f"{index:06d}.{suffix}" for suffix in ("raw.gz", "receipt.json.gz")}
+        if (set(record) != {"index", "files", "fingerprint", "raw_output_sha256"}
+                or type(record["index"]) is not int or record["index"] != index or record["files"] != expected):
+            raise AnnotationSessionError("session capture framing differs")
+        paths = {key: directory / name for key, name in expected.items()}
+        for path in paths.values():
+            if not stat.S_ISREG(path.lstat().st_mode) or path.stat().st_nlink != 1:
+                raise AnnotationSessionError("session capture is not a regular unaliased file")
+        with _regular(paths["raw.gz"]) as stream, gzip.GzipFile(fileobj=stream) as f:
+            file_stamps[paths["raw.gz"]] = stamp(os.fstat(stream.fileno()))
+            raw = f.read(128 * 1024 * 1024 + 1)
+        with _regular(paths["receipt.json.gz"]) as stream, gzip.GzipFile(fileobj=stream) as f:
+            file_stamps[paths["receipt.json.gz"]] = stamp(os.fstat(stream.fileno()))
+            content = f.read(128 * 1024 * 1024 + 1)
+        if max(len(raw), len(content)) > 128 * 1024 * 1024:
+            raise AnnotationSessionError("session capture exceeds native artifact bound")
+        observed = json.loads(content)
+        native_roles._check_query_result({"raw_output": raw, "receipt": observed})
+        if observed["fingerprint"] != record["fingerprint"] or observed["raw_output_sha256"] != record["raw_output_sha256"]:
+            raise AnnotationSessionError("retained session capture differs from receipt")
+        names.update(expected.values())
+    if {p.name for p in directory.iterdir()} != names:
+        raise AnnotationSessionError("unexpected session artifact path")
+    with _regular(manifest) as stream:
+        if (stamp(os.fstat(stream.fileno())) != manifest_stamp
+                or hashlib.file_digest(stream, "sha256").hexdigest() != original_manifest_hash):
+            raise AnnotationSessionError("session manifest changed during validation")
+    if any(stamp(path.stat(follow_symlinks=False)) != expected for path, expected in file_stamps.items()):
+        raise AnnotationSessionError("session capture changed during validation")
+    return receipt

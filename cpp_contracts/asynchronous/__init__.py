@@ -1,0 +1,191 @@
+"""Source-linked asynchronous development evidence; no proof verdicts."""
+
+import base64
+import hashlib
+from pathlib import Path
+
+from cpp_contracts.inventory.extract import digest
+from cpp_contracts.ir.schema import IRError
+
+from .capture import coroutine_body, snapshot
+from .frames import frame_plan
+
+
+def implementation_identity():
+    from cpp_contracts.lifetime.schema import implementation_identity as lifetime_identity
+    lifetime = lifetime_identity()
+    modules = [{"module": "cpp_contracts.asynchronous." + path.stem,
+                "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+               for path in sorted(Path(__file__).parent.glob("*")) if path.suffix in {".py", ".antt"}]
+    docs = Path(__file__).resolve().parents[2] / "docs/asynchronous"
+    specification = {path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(docs.glob("*.md"))}
+    if not specification:
+        specification = {"state": "not-packaged"}
+    result = {"extractor": "cpp_contracts.asynchronous", "lifetime": lifetime,
+              "modules": modules, "specification": specification}
+    result["fingerprint"] = digest(result)
+    return result
+
+
+def extension(captures=None):
+    from cpp_contracts.lifetime import schema
+    from cpp_contracts.lifetime.lower import LifetimeLowerer
+
+    class CapturingLowerer(LifetimeLowerer):
+        def lower(self, cursor):
+            body = coroutine_body(self.clang, cursor)
+            if body is not None:
+                if captures is not None:
+                    evidence = snapshot(self.clang, self.tu, self.source, self.entry, cursor, body,
+                                        getattr(self, "source_context", None))
+                    captures[evidence["fingerprint"]] = evidence
+                self.fail(body, "actual coroutine AST requires checked suspension/resumption/frame cleanup semantics")
+            return super().lower(cursor)
+
+    class Extension:
+        Lowerer = CapturingLowerer
+        # Ordinary runtime bodies use exactly the lifetime dialect. No new
+        # scheduler or promise intrinsic is introduced by this adapter.
+        semantics = schema.SEMANTICS
+        schema_version = schema.SCHEMA_VERSION
+        implementation_identity = staticmethod(implementation_identity)
+        validate = staticmethod(schema.validate)
+
+    return Extension
+
+
+def current_implementation(*, selected_definitions=()):
+    from cpp_contracts.ir import current_implementation as core_implementation
+    return core_implementation(extension=extension(), selected_definitions=selected_definitions)
+
+
+def extract_async(*arguments, **options):
+    from cpp_contracts.ir import extract_ir
+    captures = {}
+    ir = extract_ir(*arguments, extension=extension(captures), **options)
+    result = {"kind": "async-source-development", "schema_version": 1,
+              "proof_status": "unproved", "ir": ir,
+              "coroutine_evidence": sorted(captures.values(), key=lambda item: item["fingerprint"])}
+    result["fingerprint"] = digest(result)
+    return validate(result)
+
+
+def validate(analysis):
+    from cpp_contracts.lifetime.schema import validate as lifetime_validate
+    if (not isinstance(analysis, dict) or set(analysis) != {"kind", "schema_version", "proof_status", "ir", "coroutine_evidence", "fingerprint"}
+            or analysis["kind"] != "async-source-development" or type(analysis["schema_version"]) is not int
+            or analysis["schema_version"] != 1 or analysis["proof_status"] != "unproved"):
+        raise IRError("invalid async source development artifact")
+    if digest({key: value for key, value in analysis.items() if key != "fingerprint"}) != analysis["fingerprint"]:
+        raise IRError("async source development artifact changed")
+    lifetime_validate(analysis["ir"])
+    if analysis["ir"]["implementation"] != current_implementation(selected_definitions=tuple(analysis["ir"].get("selected_definitions", []))):
+        raise IRError("async/lifetime/core implementation changed; re-extract")
+    if not isinstance(analysis["coroutine_evidence"], list):
+        raise IRError("invalid coroutine source evidence")
+    functions = {(function["id"], function["source_fingerprint"], function["dependency_fingerprint"])
+                 for profile in analysis["ir"]["profiles"] for function in profile["functions"]}
+    contexts = {(profile["id"], function["id"], function["source_fingerprint"], function["dependency_fingerprint"]): function["observing_contexts"]
+                for profile in analysis["ir"]["profiles"] for function in profile["functions"]}
+    for evidence in analysis["coroutine_evidence"]:
+        if (not isinstance(evidence, dict) or evidence.get("status") != "unsupported"
+                or (evidence.get("function"), evidence.get("source_fingerprint"), evidence.get("dependency_fingerprint")) not in functions
+                or digest({key: value for key, value in evidence.items() if key != "fingerprint"}) != evidence.get("fingerprint")):
+            raise IRError("coroutine evidence is not bound to current source extraction")
+        try:
+            if frame_plan(evidence) != evidence["frame_plan"]:
+                raise IRError("coroutine operation map differs from the actual captured AST")
+            if (not isinstance(evidence["callees"], list)
+                    or len({item["id"] for item in evidence["callees"]}) != len(evidence["callees"])):
+                raise IRError("invalid canonical coroutine callee closure")
+            for item in evidence["callees"]:
+                if item["status"] not in {"definition-captured", "definition-unavailable"}:
+                    raise IRError("unknown coroutine callee state")
+                if ("ast" in item) != (item["status"] == "definition-captured"):
+                    raise IRError("coroutine callee body state differs")
+            buffer = base64.b64decode(evidence["source_buffer"]["bytes_base64"], validate=True)
+            if hashlib.sha256(buffer).hexdigest() != evidence["source_buffer"]["sha256"]:
+                raise IRError("coroutine source buffer changed")
+            context = evidence["compilation_context"]
+            if context["status"] == "captured":
+                if (set(context) != {"status", "profile_id", "context", "translation_unit", "working_directory", "arguments", "dependencies",
+                                            "native_roles", "toolchain", "profile_input_fingerprint", "source_revision", "source_dirty"}
+                                    | ({"selected_definitions"} if analysis["ir"].get("selected_definitions") else set())
+                        or any(not isinstance(context[key], str) or not context[key] for key in ("profile_id", "context", "translation_unit", "working_directory"))
+                        or not isinstance(context["arguments"], list) or any(not isinstance(arg, str) for arg in context["arguments"])
+                        or not isinstance(context["dependencies"], list) or not isinstance(context["native_roles"], dict)):
+                    raise IRError("invalid active compilation context")
+                observing = next((profile for profile in analysis["ir"]["profiles"]
+                                  if profile["id"] == context["profile_id"]), None)
+                if (observing is None or context["profile_input_fingerprint"] != observing["input_fingerprint"]
+                        or context["toolchain"] != analysis["ir"]["toolchain"]
+                        or context["source_revision"] != analysis["ir"]["source_revision"]
+                        or type(context["source_dirty"]) is not bool
+                        or context["source_dirty"] != analysis["ir"]["source_dirty"]
+                        or context.get("selected_definitions", []) != analysis["ir"].get("selected_definitions", [])
+                        or context["context"] != context["translation_unit"] + "#" + digest(context["arguments"])[:16]
+                        or [arg for arg in context["arguments"] if arg.startswith("-working-directory=")]
+                            != ["-working-directory=" + context["working_directory"]]):
+                    raise IRError("coroutine active context differs from its current source/profile/toolchain binding")
+                key = (context["profile_id"], evidence["function"], evidence["source_fingerprint"], evidence["dependency_fingerprint"])
+                if context["context"] not in contexts.get(key, ()):
+                    raise IRError("coroutine AST is not associated with its exact observing profile/context")
+                if {"path": evidence["source_buffer"]["path"], "sha256": evidence["source_buffer"]["sha256"]} not in context["dependencies"]:
+                    raise IRError("coroutine source bytes differ from the active parsed dependency snapshot")
+                for source_buffer in evidence["callee_source_buffers"]:
+                    contents = base64.b64decode(source_buffer["bytes_base64"], validate=True)
+                    if (hashlib.sha256(contents).hexdigest() != source_buffer["sha256"]
+                            or {"path": source_buffer["path"], "sha256": source_buffer["sha256"]} not in context["dependencies"]):
+                        raise IRError("coroutine callee bytes differ from the active parsed dependency snapshot")
+            elif context["status"] != "active-context-not-exposed-by-shared-lowerer":
+                raise IRError("unknown coroutine context evidence state")
+        except IRError:
+            raise
+        except (KeyError, TypeError, ValueError) as error:
+            raise IRError("invalid coroutine parsed source buffer") from error
+    return analysis
+
+
+def inspect_entry(analysis, profile_id, function_id, *, progress_assumptions=()):
+    """Report distinct outstanding safety/progress work for a canonical entry.
+
+    User-declared scheduling assumptions are reported, never discharged or used
+    to upgrade safety. An unavailable source closure keeps its actual status.
+    """
+    validate(analysis)
+    if isinstance(progress_assumptions, str):
+        raise IRError("progress assumptions must be explicit nonempty statements")
+    assumptions = list(progress_assumptions)
+    if any(not isinstance(value, str) or not value.strip() for value in assumptions):
+        raise IRError("progress assumptions must be explicit nonempty statements")
+    profile = next((item for item in analysis["ir"]["profiles"] if item["id"] == profile_id), None)
+    if profile is None or profile["status"] != "extracted":
+        raise IRError("profile was not extracted")
+    function = next((item for item in profile["functions"] if item["id"] == function_id), None)
+    if function is None:
+        raise IRError("unknown canonical function identity")
+    status = "unproved" if function["closure_status"] == "extracted" else function["closure_status"]
+    return {"kind": "async-entry-development", "function": function_id, "profile": profile_id,
+            "source_revision": analysis["ir"]["source_revision"], "ir_fingerprint": function["ir_fingerprint"],
+            "source_artifact": analysis["fingerprint"],
+            "safety": {"status": status, "obligations": function["obligations"],
+                       "external_assumptions": function["assumptions"], "dependencies": function["dependencies"]},
+            "progress": {"status": status, "obligation": "eventual-completion",
+                         "scheduling_assumptions": assumptions, "checked": False}}
+
+
+def execute(analysis, profile_id, function_id, arguments, **options):
+    """A bounded reference trace, explicitly unproved, with no progress claim."""
+    from cpp_contracts.lifetime.execute import execute_with_machine
+    from cpp_contracts.lifetime.schema import validate as lifetime_validate
+    validate(analysis)
+    selection = tuple(analysis["ir"].get("selected_definitions", []))
+    result = execute_with_machine(analysis["ir"], profile_id, function_id, arguments,
+        validator=lifetime_validate,
+        implementation=lambda: current_implementation(selected_definitions=selection), **options)
+    result["progress"] = {"status": "unproved", "checked": False, "scheduling_assumptions": []}
+    result["source_artifact"] = analysis["fingerprint"]
+    return result
+
+
+__all__ = ["extract_async", "inspect_entry", "execute", "validate", "extension", "current_implementation"]
