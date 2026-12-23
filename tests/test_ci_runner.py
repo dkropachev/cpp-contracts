@@ -51,6 +51,19 @@ class RetainedRunnerTests(unittest.TestCase):
         Fixture.__qualname__ = name
         return Fixture
 
+    def test_proof_shards_run_each_exclusive_class_in_one_block(self):
+        # Keep the real selection order, replacing costly proofs with fixtures
+        # that require the same exclusive setup as NativeLifetimeTests.
+        for shard, selection in ci.PROOF_SHARDS.items():
+            with self.subTest(shard=shard), tempfile.TemporaryDirectory() as tmp:
+                names = [test.rsplit('.', 1)[0] for test in selection]
+                classes = {name: self.fixture(name, [], exclusive=True) for name in set(names)}
+                tests = unittest.TestSuite(classes[name]('test_first') for name in names)
+                result = unittest.TestResult()
+                RetainedTestSuite(tests, Path(tmp) / 'proof-evidence').run(result)
+                self.assertTrue(result.wasSuccessful(), result.errors + result.failures)
+                self.assertEqual(result.testsRun, len(selection))
+
     def test_classes_keep_distinct_roots_through_setup_teardown_and_retention(self):
         events = []
         with tempfile.TemporaryDirectory() as temporary, patch.dict(os.environ, {'CPP_CONTRACTS_TEST_ARTIFACTS': 'prior-value'}):
@@ -277,10 +290,10 @@ class ProofSelectionTests(unittest.TestCase):
         'cli-positive': (
             'test_cli_proof.CliProofTests.test_real_cli_positive_and_freshness',
             'test_lifetime_native.NativeLifetimeTests.test_caller_owned_unsigned_update_and_cleanup',
-            'test_getter_proof.GetterProofTests.test_getter_and_wrong_field',
             'test_lifetime_native.NativeLifetimeTests.test_actual_body_closure_cleanup_and_independent_emitter',
             'test_lifetime_native.NativeLifetimeTests.test_four_source_cleanup_paths_have_checked_nonvacuous_outcomes',
             'test_lifetime_native.NativeLifetimeTests.test_native_double_cleanup_has_checked_model_witness_and_wrong_outcome_rejects',
+            'test_getter_proof.GetterProofTests.test_getter_and_wrong_field',
         ),
         'closed-calls': (
             'test_composition_native.ClosedCallTests.test_selected_call_verdict_and_baseline_objects',
