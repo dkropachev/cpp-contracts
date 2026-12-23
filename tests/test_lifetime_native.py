@@ -57,6 +57,47 @@ class NativeLifetimeTests(unittest.TestCase):
         cls.joined={e['target_id']:e for e in cls.contracts['contracts'] if e['profile_id']=='c++23-dev'}
         assert cls.contracts['status']=='passed',cls.contracts
 
+    @unittest.skipUnless(ANTT.is_file() and CORE.is_file(), 'actual AnTT and both kernels required')
+    def test_caller_owned_unsigned_update_and_cleanup(self):
+        inputs, options = prepare_source(
+            self.artifacts / 'count-source', fixtures=Path(__file__).parent / 'fixtures/lifetime-borrowed',
+            postconditions={'update_count': 'result == (old(allowed) ? machine(old(initial) + 1) : old(initial))'})
+        ir = extract_lifetime(*inputs, **options)
+        contracts = lint(inventory(*inputs, **options))
+        self.assertEqual(contracts['status'], 'passed')
+        caller, = [f for f in ir['profiles'][0]['functions'] if f['qualified_name'] == 'update_count']
+        contract, = [c for c in contracts['contracts'] if c['target_id'] == caller['id']
+                     and c['profile_id'] == 'c++23-dev']
+
+        def claims(model, params, state):
+            self.assertEqual([(p['name'], p['type']['bits']) for p in model.inputs],
+                             [('initial', 64), ('allowed', 1)])
+            self.assertIsNone(model.entry_layout)
+            record, = model.record_layout()
+            root = record['address']
+            count = record['fields']['count']['address']
+            untouched = record['fields']['untouched']['address']
+            # Observe retained model cells, never a C++ read after destruction.
+            # State 4 is destroyed. Both scalar lifetime flags and all three
+            # storage flags must be clear when the caller returns.
+            released = [(root, 4), (root + 3, 0), (count + 1, 0), (count + 3, 0),
+                        (untouched + 1, 0), (untouched + 3, 0)]
+            boundary = '(source 18446744073709551615 1)'
+            return {
+                'normal_count': (f'eqb ({state} 0) 1 && eqb ({state} {count}) ({state} 1)'
+                                 f' && eqb ({state} {untouched}) 17'),
+                'released': ' && '.join(f'eqb ({state} {cell}) {expected}' for cell, expected in released),
+                'wrap': (f'eqb ({boundary} 0) 1 && eqb ({boundary} 1) 0'
+                         f' && not (eqb ({boundary} 1) (18446744073709551615 + 1))'),
+            }
+
+        project = self.artifacts / 'count-proof'
+        _, theorems = generate_component(ir, 'c++23-dev', caller['id'], contract, contracts, project,
+                                         Path('/opt/rattle/antt'), extra_claims=claims)
+        self.assertEqual(set(theorems), {'obligations.' + name for name in
+                         ('source_contract', 'safety', 'ownership_cleanup', 'normal_count', 'released', 'wrap')})
+        self.check_project(project, theorems)
+
     def test_actual_body_closure_cleanup_and_independent_emitter(self):
         p=self.ir['profiles'][0]
         self.assertEqual(p['status'],'extracted',p.get('reason'))
