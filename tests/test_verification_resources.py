@@ -1,20 +1,46 @@
 """Scheduling/argv functional tests; the recording executable proves no theorem."""
 
 from dataclasses import FrozenInstanceError, replace
+import hashlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import unittest
+
+from isolated_case import is_child, run_case
 
 from cpp_contracts.verification import BuildResources, ProofTools
 from cpp_contracts.verification.backend import rattle_build_file, rattle_module_file
+from cpp_contracts.verification.check import file_hash
 from cpp_contracts.verification.resources import build_resource_arguments, build_resource_settings
 
 
 class BuildResourceTests(unittest.TestCase):
+    def test_tool_hash_bounds_memory_and_detects_changed_tail(self):
+        if not is_child(self.id()):
+            run_case(self.id(), timeout=30)
+            return
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "tool"
+            data = bytes(range(256)) * 32768 + b"end"
+            path.write_bytes(data)
+            tracemalloc.start()
+            try:
+                actual = file_hash(path)
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+            self.assertEqual(actual, hashlib.sha256(data).hexdigest())
+            self.assertLess(peak, 2 * 1024 * 1024)
+            with path.open("r+b") as stream:
+                stream.seek(-1, os.SEEK_END)
+                stream.write(b"!")
+            self.assertNotEqual(file_hash(str(path)), actual)
+
     def test_suite_environment_selects_the_same_policy_for_race_tools(self):
         tests = Path(__file__).resolve().parent
         script = ("import sys; sys.path.insert(0, " + repr(str(tests)) + "); "
