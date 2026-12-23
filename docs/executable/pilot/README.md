@@ -19,8 +19,10 @@ and a `pilot.json` join. The shared run manifest finishes with exit code 1 and
 the executable outcome remains `unproved`, even when both component obligations
 check. Component tool errors retain exit code 2. Interrupted, stale or failed
 invocations cannot reuse earlier outputs.
-`require_current_components` rechecks current inputs and retained bytes; this is
-freshness checking, not proof authentication or a new semantic theorem.
+Pass the same explicit `targets` to `require_current_components`. It rebuilds
+the join from both retained reports, rechecks each selected source binding
+and compares the retained files and current inputs. This is a freshness
+check. Authentication of historical proof results remains outside its scope.
 
 `assess_source_scope` prepares an obligation map through the public lifetime
 extraction and typed-contract APIs. It retains the complete fresh IR and typed

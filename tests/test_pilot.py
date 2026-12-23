@@ -1,5 +1,6 @@
 """Actual checker component joins; these tests do not establish an executable."""
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,7 @@ from cpp_contracts.inventory import inventory
 from cpp_contracts.verification import ProofTools, VerificationError
 
 
-ENVIRONMENT = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", "/environment"))
+ENVIRONMENT = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", Path(__file__).resolve().parents[1] / "environment"))
 RATTLE = Path(os.environ.get("RATTLE_SOURCE", "/opt/rattle/rattle"))
 ANTT = Path(os.environ.get("ANTT", "/usr/local/bin/antt"))
 CORE = Path(os.environ.get("ANTT_CORE", "/usr/local/bin/antt-core"))
@@ -23,9 +24,13 @@ CORE = Path(os.environ.get("ANTT_CORE", "/usr/local/bin/antt-core"))
 class PilotTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.temporary = tempfile.TemporaryDirectory()
-        cls.addClassCleanup(cls.temporary.cleanup)
-        cls.root = Path(cls.temporary.name) / "source"
+        retained = os.environ.get("CPP_CONTRACTS_TEST_ARTIFACTS")
+        if retained:
+            cls.root = Path(retained).resolve() / "source"
+        else:
+            cls.temporary = tempfile.TemporaryDirectory()
+            cls.addClassCleanup(cls.temporary.cleanup)
+            cls.root = Path(cls.temporary.name) / "source"
         (cls.root / "src").mkdir(parents=True)
         cls.source = cls.root / "src/probe.cc"
         cls.source.write_text("unsigned probe() { return 16; }\n")
@@ -71,7 +76,30 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(sum(p["status"] == "unexamined" for p in report["profiles"]), 5)
         manifest = json.loads((self.output / "run.json").read_text())
         self.assertEqual((manifest["state"], manifest["exit_code"]), ("completed", 1))
-        self.assertTrue(require_current_components(self.output, *self.inputs, self.tools, **self.options))
+        self.assertTrue(require_current_components(self.output, *self.inputs, self.tools, targets=self.targets, **self.options))
+
+    def test_relabelled_or_rehashed_component_join_cannot_replace_selected_evidence(self):
+        other = (Target("c++23-dev", self.targets[0].target_id, "stateful-pilot"),)
+        with self.assertRaisesRegex(VerificationError, "selection"):
+            require_current_components(self.output, *self.inputs, self.tools, targets=other, **self.options)
+        record, manifest = self.output / "pilot.json", self.output / "run.json"
+        original, run = record.read_bytes(), manifest.read_bytes()
+        try:
+            for change in (lambda r: r.update(pending_edges=[]),
+                           lambda r: r["targets"][0].update(executable_outcome="proved"),
+                           lambda r: r["targets"][0].update(ast_model_to_ir=[]),
+                           lambda r: r.update(external_assumptions=["substituted"])):
+                data = json.loads(original)
+                change(data)
+                record.write_text(json.dumps(data))
+                updated = json.loads(run)
+                updated["artifacts"]["pilot.json"] = hashlib.sha256(record.read_bytes()).hexdigest()
+                manifest.write_text(json.dumps(updated))
+                with self.assertRaisesRegex(VerificationError, "selection"):
+                    require_current_components(self.output, *self.inputs, self.tools, targets=self.targets, **self.options)
+        finally:
+            record.write_bytes(original)
+            manifest.write_bytes(run)
 
     def test_wrong_source_contract_is_checked_refusal_not_executable_violation(self):
         original = self.sidecar.read_text()
@@ -99,7 +127,7 @@ class PilotTests(unittest.TestCase):
                 try:
                     path.write_text(transform(original))
                     with self.assertRaises(VerificationError):
-                        require_current_components(self.output, *self.inputs, self.tools, **self.options)
+                        require_current_components(self.output, *self.inputs, self.tools, targets=self.targets, **self.options)
                 finally:
                     path.write_text(original)
 

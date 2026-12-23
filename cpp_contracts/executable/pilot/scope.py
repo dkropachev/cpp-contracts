@@ -8,16 +8,7 @@ from cpp_contracts.lifetime import extension
 from cpp_contracts.runs import Run, load_run
 from cpp_contracts.verification.check import source_inputs, VerificationError
 
-from .check import Target, implementation_identity
-
-
-def _selection(targets):
-    targets = tuple(targets)
-    if not targets or any(type(t) is not Target for t in targets):
-        raise VerificationError("source scope needs explicit immutable pilot targets")
-    if len({(t.profile_id, t.target_id) for t in targets}) != len(targets):
-        raise VerificationError("duplicate pilot target selection")
-    return targets
+from .check import _selection, implementation_identity
 
 
 def _map(ir, joined, target):

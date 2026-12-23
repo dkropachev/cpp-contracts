@@ -27,7 +27,7 @@ SOURCE_FILES = ("test_inventory_instantiated.py", "test_inventory.py", "test_con
     "test_pilot_scope.py", "test_pilot_definition_map.py",
     "test_cli.py", "test_cli_options.py", "test_cli_suites.py", "test_cli_durable.py", "test_suites.py",
     "test_reports.py", "test_proof_resources.py", "test_cli_process.py", "test_ci_runner.py", "test_cli_proof_auxiliary.py")
-FULL_PROOF_FILES = ("test_verification.py", "test_verification_resources.py", "test_verification_selection.py",
+FULL_PROOF_FILES = ("test_pilot.py", "test_verification.py", "test_verification_resources.py", "test_verification_selection.py",
     "test_verification_evidence.py", "test_cli_proof.py", "test_native_capture.py", "test_native_query.py",
     "test_native_roles.py", "test_selected_definitions.py", "test_lifetime.py", "test_lifetime_adapters.py",
     "test_lifetime_components.py", "test_lifetime_loops.py", "test_asynchronous.py", "test_async_components.py",
@@ -43,7 +43,14 @@ FULL_PROOF_FILES = ("test_verification.py", "test_verification_resources.py", "t
 # attest to Rattle/kernel child liveness. The full matrix remains manual.
 PROOF_SHARDS = {
     "cli-positive": ("test_cli_proof.CliProofTests.test_real_cli_positive_and_freshness",),
-    "cli-violation": ("test_cli_proof.CliProofTests.test_real_cli_checked_violation",),
+    "cli-violation": (
+        "test_cli_proof.CliProofTests.test_real_cli_checked_violation",
+        "test_pilot.PilotTests.test_real_component_proofs_preserve_unproved_executable_scope",
+        "test_pilot.PilotTests.test_relabelled_or_rehashed_component_join_cannot_replace_selected_evidence",
+        "test_pilot.PilotTests.test_wrong_source_contract_is_checked_refusal_not_executable_violation",
+        "test_pilot.PilotTests.test_changed_source_contract_context_and_retained_theorem_invalidate",
+        "test_pilot.PilotTests.test_existing_outputs_and_unexamined_targets_do_not_reuse_success",
+    ),
     "source-freshness": (
         "test_verification.VerificationTests.test_actual_during_bazel_build_source_change_invalidates_fresh_report",
         "test_verification.VerificationTests.test_missing_checker_reports_tool_error_without_proof",
@@ -53,7 +60,7 @@ BOUNDED_PROOF_TESTS = tuple(test for shard in PROOF_SHARDS.values() for test in 
 PROOF_SELECTIONS = {"bounded": BOUNDED_PROOF_TESTS, **PROOF_SHARDS,
     "tool-freshness": ("test_verification.VerificationTests.test_actual_during_bazel_build_tool_change_invalidates_fresh_report",),
     "preservation-exceptional": ("test_preservation_full_mir.PreservationFullMirTests.test_original_exceptional_complete_state_to_actual_mir",)}
-SUITES = {"source": SOURCE_FILES, "proof": ("test_cli_proof.py", "test_verification.py"), "full": FULL_PROOF_FILES}
+SUITES = {"source": SOURCE_FILES, "proof": ("test_cli_proof.py", "test_verification.py", "test_pilot.py"), "full": FULL_PROOF_FILES}
 SUPPORT = {"source": ("contract_fixture.py", "cli_process.py", "isolated_case.py", "test_cli_proof.py",
                "fixtures/coverage/api.cc", "fixtures/coverage/api.hh", "fixtures/contracts/api.cc", "fixtures/contracts/api.hh",
                "fixtures/reports/lifetime-v4.json.gz"),

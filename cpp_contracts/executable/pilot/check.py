@@ -11,7 +11,7 @@ from cpp_contracts.preservation.check import (
 from cpp_contracts.runs import Run, load_run
 from cpp_contracts.verification import VerificationError, assess_source_contracts
 from cpp_contracts.verification.check import (
-    file_hash, implementation_identity as verification_identity, source_inputs,
+    file_hash, implementation_identity as verification_identity, provenance, source_inputs,
 )
 from cpp_contracts.verification.strategy import ScalarStrategy, strategy_identity
 
@@ -75,6 +75,58 @@ JOIN_FIELDS = (
 )
 
 
+def _selection(targets):
+    targets = tuple(targets)
+    if not targets or any(type(t) is not Target for t in targets):
+        raise VerificationError("pilot needs explicit immutable targets")
+    if len({(t.profile_id, t.target_id) for t in targets}) != len(targets):
+        raise VerificationError("duplicate pilot target selection")
+    return targets
+
+
+def _component_report(directory, source, preservation, targets, before):
+    """Join both scoped reports under the caller's ordered selection."""
+    if (source.get("kind") != "source-contract-assessment" or source.get("proof_scope") != "source-contracts"
+            or preservation.get("kind") != "preservation-development-assessment"
+            or preservation.get("implementation") != before["preservation"]):
+        raise VerificationError("pilot components have different proof scopes or implementations")
+    selected = []
+    for target in targets:
+        contract, bridge = find(source, target), find(preservation, target)
+        left, right = contract["binding"], bridge["binding"]["verification"]
+        if any(left[field] != right[field] for field in JOIN_FIELDS):
+            raise VerificationError("pilot component source/contract/profile bindings disagree")
+        selected.append({
+            **asdict(target), "source": contract["source"],
+            "annotation_status": contract["annotation_status"], "binding": left,
+            "source_contract": contract["checks"],
+            "ast_model_to_ir": bridge["relations"],
+            "component_outcomes": {"source": contract["outcome"], "preservation": bridge["outcome"]},
+            "executable_outcome": "unproved",
+        })
+    outcome = "tool-error" if any("tool-error" in item["component_outcomes"].values()
+                                  for item in selected) else "unproved"
+    return {
+        "schema_version": 1, "kind": "pilot-component-assessment", "outcome": outcome,
+        "claim": "fresh source-contract and AST-model-to-IR components only",
+        "implementation": before, "targets": selected,
+        "profiles": [{"id": p["id"], "status": p["status"]} for p in source["profiles"]],
+        "source_report": "source-contracts/report.json",
+        "preservation_report": "source-preservation/report.json",
+        "source_inputs_fingerprint": source["inputs_fingerprint"],
+        "evidence_files": {name: evidence_files(directory / name)
+                           for name in ("source-contracts", "source-preservation")},
+        "executable": None,
+        "pending_edges": ["IR-to-Rattle-MIR correspondence", "checked whole-program dev/O3 build",
+                          "ABI/link/runtime composition", "checked main/process observation",
+                          "stateful gate representation and source-linked contract"],
+        "trusted_components": source["trusted_components"],
+        "trusted_bridges": preservation["trusted_bridges"],
+        "external_assumptions": source["external_assumptions"],
+        "progress": {"outcome": "unproved", "reason": "safety components do not imply eventual completion"},
+    }
+
+
 def assess_components(source_root, compilation_database, profiles, toolchain_lock,
                       output_directory, tools, *, targets, **options):
     """Run both real source APIs in fresh outputs, retaining their exact scope.
@@ -82,11 +134,7 @@ def assess_components(source_root, compilation_database, profiles, toolchain_loc
     This API does not accept historical reports or caller-provided proof status.
     Its successful component checks never establish MIR or executable assurance.
     """
-    targets = tuple(targets)
-    if not targets or any(type(t) is not Target for t in targets):
-        raise VerificationError("pilot needs explicit immutable target selections")
-    if len({(t.profile_id, t.target_id) for t in targets}) != len(targets):
-        raise VerificationError("duplicate pilot target selection")
+    targets = _selection(targets)
     run = Run(output_directory, source_root, "pilot-components")
     before = implementation_identity()
     try:
@@ -97,41 +145,8 @@ def assess_components(source_root, compilation_database, profiles, toolchain_loc
         preservation = assess(
             source_root, compilation_database, profiles, toolchain_lock,
             run.directory / "source-preservation", ast_tools, **options)
-        selected = []
-        for target in targets:
-            contract, bridge = find(source, target), find(preservation, target)
-            left, right = contract["binding"], bridge["binding"]["verification"]
-            if any(left[field] != right[field] for field in JOIN_FIELDS):
-                raise VerificationError("pilot component source/contract/profile bindings disagree")
-            selected.append({
-                **asdict(target), "source": contract["source"],
-                "annotation_status": contract["annotation_status"], "binding": left,
-                "source_contract": contract["checks"],
-                "ast_model_to_ir": bridge["relations"],
-                "component_outcomes": {"source": contract["outcome"], "preservation": bridge["outcome"]},
-                "executable_outcome": "unproved",
-            })
-        outcome = "tool-error" if any("tool-error" in item["component_outcomes"].values()
-                                      for item in selected) else "unproved"
-        report = {
-            "schema_version": 1, "kind": "pilot-component-assessment", "outcome": outcome,
-            "claim": "fresh source-contract and AST-model-to-IR components only",
-            "implementation": before, "targets": selected,
-            "profiles": [{"id": p["id"], "status": p["status"]} for p in source["profiles"]],
-            "source_report": "source-contracts/report.json",
-            "preservation_report": "source-preservation/report.json",
-            "source_inputs_fingerprint": source["inputs_fingerprint"],
-            "evidence_files": {name: evidence_files(run.directory / name)
-                               for name in ("source-contracts", "source-preservation")},
-            "executable": None,
-            "pending_edges": ["IR-to-Rattle-MIR correspondence", "checked whole-program dev/O3 build",
-                              "ABI/link/runtime composition", "checked main/process observation",
-                              "stateful gate representation and source-linked contract"],
-            "trusted_components": source["trusted_components"],
-            "trusted_bridges": preservation["trusted_bridges"],
-            "external_assumptions": source["external_assumptions"],
-            "progress": {"outcome": "unproved", "reason": "safety components do not imply eventual completion"},
-        }
+        report = _component_report(run.directory, source, preservation, targets, before)
+        outcome = report["outcome"]
         current_ir, current_contracts, _ = source_inputs(
             source_root, compilation_database, profiles, toolchain_lock, **options)
         if digest({"ir": current_ir, "contracts": current_contracts}) != source["inputs_fingerprint"]:
@@ -152,26 +167,38 @@ def assess_components(source_root, compilation_database, profiles, toolchain_loc
 
 
 def require_current_components(directory, source_root, compilation_database, profiles,
-                               toolchain_lock, tools, **options):
-    """Recheck freshness only; never certify a historical theorem or executable."""
+                               toolchain_lock, tools, *, targets, **options):
+    """Recheck freshness only. No historical proof result is authenticated."""
+    targets = _selection(targets)
     manifest, artifacts = load_run(directory)
     if (manifest["command"] != "pilot-components" or manifest["state"] != "completed"
-            or manifest["exit_code"] not in {1, 2}):
+            or manifest["exit_code"] not in {1, 2} or set(artifacts) != {"pilot.json"}
+            or manifest.get("source_root") != str(Path(source_root).resolve(strict=True))):
         raise VerificationError("pilot component run is incomplete or has an invalid outcome")
-    report = artifacts.get("pilot.json", {})
-    if (report.get("kind") != "pilot-component-assessment"
-            or report.get("outcome") != ("tool-error" if manifest["exit_code"] == 2 else "unproved")
-            or report.get("executable") is not None or report.get("implementation") != implementation_identity()):
-        raise VerificationError("pilot component assessment identity changed")
+    before = implementation_identity()
     directory = Path(directory).resolve()
-    for name in ("source-contracts", "source-preservation"):
-        if evidence_files(directory / name) != report["evidence_files"][name]:
-            raise VerificationError("retained pilot component inputs or logs changed")
-    ir, contracts, _ = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
-    if digest({"ir": ir, "contracts": contracts}) != report["source_inputs_fingerprint"]:
-        raise VerificationError("pilot source/contract/profile/model/toolchain inputs are stale")
+    source = json.loads((directory / "source-contracts/report.json").read_text())
     preservation = json.loads((directory / "source-preservation/report.json").read_text())
+    expected = _component_report(directory, source, preservation, targets, before)
+    if (digest(expected) != digest(artifacts["pilot.json"])
+            or manifest["exit_code"] != (2 if expected["outcome"] == "tool-error" else 1)):
+        raise VerificationError("pilot component selection, reports or retained files differ")
+    ir, contracts, joined = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
+    if digest({"ir": ir, "contracts": contracts}) != expected["source_inputs_fingerprint"]:
+        raise VerificationError("pilot source/contract/profile/model/toolchain inputs are stale")
+    identity = tools.identity(json.loads(Path(toolchain_lock).read_text()), proof_scope="source-contracts")
+    for target in targets:
+        profile = next(p for p in ir["profiles"] if p["id"] == target.profile_id)
+        function = next(f for f in profile["functions"] if f["id"] == target.target_id)
+        contract = joined[target.profile_id, target.target_id]
+        binding = provenance(ir, profile, function, contract, contracts, identity, strategy=ScalarStrategy())
+        retained = find(source, target)
+        if (digest(binding) != digest(retained["binding"]) or retained["source"] != function["owner"]
+                or retained["annotation_status"] != contract["status"]):
+            raise VerificationError("pilot target differs from current source or proof inputs")
     ast_tools = AnTTTools(tools.antt_root, tools.antt, tools.antt_core, tools.timeout)
     require_current_inputs(preservation, source_root, compilation_database, profiles,
                            toolchain_lock, ast_tools, **options)
+    if before != implementation_identity():
+        raise VerificationError("pilot implementation changed during revalidation")
     return True
