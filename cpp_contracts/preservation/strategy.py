@@ -14,7 +14,7 @@ from cpp_contracts.lifetime.verification import LifetimeStrategy
 from cpp_contracts.lifetime.algebra import Reify, Unsupported as IRUnsupported
 from cpp_contracts.verification.generate import Unsupported as BackendUnsupported
 
-from .ast import capture
+from .ast import _capture
 from .check import implementation_identity
 from .generate import Unsupported
 from .builtin import source_model, related_calls, retain_receipts
@@ -87,7 +87,8 @@ class StateCorrespondenceStrategy:
     def _append_checked_inputs(self, manifest, ir, profile_id, function_id, contract, contracts, directory, antt_root):
         from cpp_contracts.lifetime.components import IMPORTS
         source_receipts = []
-        ast = capture(*self.inputs, builtin_targets=self.builtin_targets, builtin_receipts=source_receipts, **self.options)
+        ast = _capture((profile_id, function_id), *self.inputs, builtin_targets=self.builtin_targets,
+                       builtin_receipts=source_receipts, **self.options)
         actual_profile = next(p for p in ast["profiles"] if p["id"] == profile_id)
         inventory_profile = next(p for p in ast["inventory"]["profiles"] if p["id"] == profile_id)
         profile = next(p for p in ir["profiles"] if p["id"] == profile_id)
