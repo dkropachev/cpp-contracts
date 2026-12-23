@@ -5,6 +5,7 @@ public API boundary. These helpers never assign callable identities.
 """
 
 from contextlib import contextmanager
+from functools import cache
 import hashlib
 import json
 import os
@@ -87,7 +88,14 @@ def _snapshot(clang, tu, source, expected, limit):
     return buffers
 
 def _preprocessing(clang, tu, source):
-    branches = [{side: source.location(location) for side, location in extent.items()}
+    # A header can contribute thousands of locations. Resolve each spelling
+    # once per scan, independently for the original TU, replay and recheck.
+    path = cache(source.path)
+
+    def location(point):
+        return {**point, "file": path(point["file"]) if point["file"] else None}
+
+    branches = [{side: location(point) for side, point in extent.items()}
                 for extent in clang.skipped_ranges(tu)]
     expansions = []
     for cursor in clang.children(clang.getTranslationUnitCursor(tu.handle)):
@@ -95,7 +103,7 @@ def _preprocessing(clang, tu, source):
             name = clang.string(clang.getCursorSpelling(cursor))
             if name in {"__DATE__", "__TIME__", "__TIMESTAMP__"}:
                 raise NativeReplayError("native AST capture cannot replay active volatile preprocessing builtin " + name)
-            expansions.append({"name": name, "location": source.location(clang.location(clang.getCursorLocation(cursor)))})
+            expansions.append({"name": name, "location": location(clang.location(clang.getCursorLocation(cursor)))})
     # has_include/has_embed are conditional-directive operators. Changing their
     # result changes skipped ranges; embedded file reads must also be present in
     # the driver's dependency closure. No arbitrary filesystem-probe equivalence

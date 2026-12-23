@@ -31,6 +31,27 @@ class NativeQuerySessionTests(unittest.TestCase):
             self.clang, tu, self.source, queries=QUERIES, transport_id="session-fixture-v1",
             timeout=20, max_bytes=128 * 1024 * 1024, caller=self.caller, session=session)
 
+    def test_preprocessing_resolves_each_filename_again_on_the_next_scan(self):
+        header = self.root / "alias.hh"
+        self.path.write_text('#include "alias.hh"\n')
+        contents = '#define N 1\n#if 0\nint skipped;\n#endif\nint sum = N + N;\n'
+        for name in ("first.hh", "second.hh"):
+            (self.root / name).write_text(contents)
+        header.symlink_to("first.hh")
+        with self.clang.parse(self.path, ["-std=c++23"]) as tu:
+            for name in ("first.hh", "second.hh"):
+                if name == "second.hh":
+                    header.unlink()
+                    header.symlink_to(name)
+                with patch.object(self.source, "path", wraps=self.source.path) as resolve:
+                    record = native_roles.replay._preprocessing(self.clang, tu, self.source)
+                locations = [item["location"] for item in record["macro_expansions"]]
+                self.assertEqual([point["file"] for point in locations], [name, name])
+                self.assertNotEqual(locations[0]["offset"], locations[1]["offset"])
+                extent, = record["skipped_ranges"]
+                self.assertEqual([extent[side]["file"] for side in ("begin", "end")], [name, name])
+                resolve.assert_called_once_with(str(header))
+
     def test_one_immutable_preparation_but_every_query_revalidates(self):
         phases, timings = [], []
         run, semantic, frozen = native_roles.replay._run, native_roles._semantic_read_guard, native_roles.replay.frozen_overlay
