@@ -1,7 +1,7 @@
 """Extract source identities and conservative invalidation inputs, never proofs."""
 
 import hashlib
-from functools import lru_cache
+from functools import cache, lru_cache
 import json
 import os
 from pathlib import Path
@@ -805,10 +805,11 @@ def selected_definition_cursors(clang, tu, source, selected_definitions):
 def _extract(clang, tu, source, translation_unit):
     root = clang.getTranslationUnitCursor(tu.handle)
     macros, entries, excluded, owners = [], _Entries(), {}, {}
+    macro_exclusion = cache(source.exclusion)
     for cursor in clang.children(root):
         if clang.kind(cursor) == "macro expansion":
             location = clang.location(clang.getCursorLocation(cursor))
-            if source.exclusion(location["file"]):
+            if macro_exclusion(location["file"]):
                 continue
             extent = source.extent(clang, cursor)
             referenced = clang.getCursorReferenced(cursor)
