@@ -1,0 +1,88 @@
+
+-- A path through the model's request tree, with the precise replies exposed.
+-- The replies do not establish page-table validity or a process schedule.
+abbrev Interaction : Type 0
+Interaction = (q : Req) × Req-Ans q
+
+pub data Trace : Prog (Unit × Regs) → List Interaction → Regs → Type 0 where
+  done : {r : Regs} → Trace (ret (tt, r)) [] r
+  step : {q : Req} {k : Req-Ans q → Prog (Unit × Regs)} {a : Req-Ans q}
+       {tail : List Interaction} {r : Regs}
+       → Trace (k a) tail r → Trace (Prog.ask q k) ((q, a) ∷ tail) r
+
+-- One representative relocation and an aligned, identity-mapped stack.
+-- Leave other registers and the initial bytes of memory arbitrary.
+abbrev initial : UserConfig → Regs → Regs
+initial h r = record r {
+  hidden = HiddenRegs-initial;
+  system = UserConfig-systemRegs (record h { la57 = false }) 0;
+  cs = flatCode64 (Selector-ofBits USER_CS) ring3;
+  ss = flatData (Selector-ofBits USER_DS) ring3;
+  systemFlags = SystemFlags-ofBits X86_EFLAGS_IF;
+  rip = ofNat 64 (ELF_ET_DYN_BASE + site_address);
+  gpr = set r.gpr rsp (ofNat 64 0x7fffffffe000);
+}
+
+abbrev slot : Loc
+slot = [ 0x7fffffffdff8, 0x7fffffffdff9, 0x7fffffffdffa, 0x7fffffffdffb,
+         0x7fffffffdffc, 0x7fffffffdffd, 0x7fffffffdffe, 0x7fffffffdfff ]
+
+abbrev mapping : AccessKind → Interaction
+mapping kind = (Req.translate (ofNat 64 0x7fffffffdff8)
+  (record { kind = kind; privilege = Privilege.user; width = Size32Up.b64 }), Translation.ok 0x7fffffffdff8)
+
+abbrev saved_ip : X86.Base.Address.Bytes
+saved_ip = Loc-place slot (ofNat 64 (ELF_ET_DYN_BASE + site_address + 5))
+
+abbrev pushes : Bool → List Interaction
+pushes choice = [ (Req.choice Choice.badCallPushes, choice), mapping AccessKind.write,
+           (Req.store StoreKind.plain saved_ip, tt), (Req.fence Fence.discardRewritten, tt) ]
+
+-- The answer to the load uses the preceding store and no intervening writes.
+abbrev pops : Contents → List Interaction
+pops memory = [ mapping AccessKind.read,
+                (Req.load slot, Contents-read (Contents-write memory saved_ip) 64 slot),
+                (Req.fence Fence.discardRewritten, tt) ]
+
+abbrev execute_at : CpuModel → Regs → Instr → ℕ → Prog (Unit × Regs)
+execute_at cpu r insn len =
+    dispatch insn (record { cpu = cpu; start = r }) (record r { rip = ofNat 64 (toNat r.rip + len) })
+
+abbrev pub StackResult : CpuModel → UserConfig → Regs → Contents → Bool → Type 0
+StackResult cpu h r memory choice =
+    (at_main : Regs) × Trace (execute_at cpu (initial h r)
+        (Instr.branch (Branch.call Size16Up.b64 call_offset)) 5) (pushes choice) at_main
+    × (toNat at_main.rip ≡ (ELF_ET_DYN_BASE + main_address)) × (toNat (get at_main.gpr rsp) ≡ 0x7fffffffdff8)
+    × (body : Regs) × (execute_at cpu at_main load_result 5 ≡ ret (tt, body))
+    × (toNat body.rip ≡ (ELF_ET_DYN_BASE + main_address + 5))
+    × (back : Regs) × Trace (execute_at cpu body return_to_caller 1) (pops memory) back
+    × (toNat back.rip ≡ (ELF_ET_DYN_BASE + site_address + 5)) × (toNat (get back.gpr rsp) ≡ 0x7fffffffe000)
+    × (toNat (get back.gpr rax) ≡ status)
+    × (arg : Regs) × (execute_at cpu back pass_status 3 ≡ ret (tt, arg))
+    × (toNat arg.rip ≡ (ELF_ET_DYN_BASE + site_address + 8))
+    × (sys : Regs) × (execute_at cpu arg load_number 5 ≡ ret (tt, sys))
+    × (toNat sys.rip ≡ (ELF_ET_DYN_BASE + site_address + 13))
+    × (entered : Regs) × (execute_at cpu sys (Instr.far FarInstr.syscall) 2 ≡ ret (tt, entered))
+    × (Regs-inUserMode entered ≡ false)
+    × (toNat (syscallContext sys entered).rip ≡ (ELF_ET_DYN_BASE + site_address + 15))
+    × (decode (callNumber (syscallContext sys entered)) ≡ some Sysno.exit_group)
+    × ((A : Allocator) (scope : Scope) (i : ℕ)
+         → linux_dispatch A scope i (syscallContext sys entered)
+           ≡ kernel_bind (toWord (exitGroup i (ExitStatus.exited (ofNat 8 status))))
+              (syscallReturn i (syscallContext sys entered)))
+
+pub stack_result : (cpu : CpuModel) (h : UserConfig) (r : Regs) (memory : Contents) (choice : Bool) (v : Vendor)
+  → StackResult (record cpu { vendor = v }) h r memory choice
+unfolding x86_user_unfold
+stack_result cpu h r memory true Vendor.intel =
+    (_, step (step (step (step done))), refl, refl, _, refl, refl, _, step (step (step done)),
+     refl, refl, refl, _, refl, refl, _, refl, refl, _, refl, refl, refl, refl, λ A scope i. refl)
+stack_result cpu h r memory true Vendor.amd =
+    (_, step (step (step (step done))), refl, refl, _, refl, refl, _, step (step (step done)),
+     refl, refl, refl, _, refl, refl, _, refl, refl, _, refl, refl, refl, refl, λ A scope i. refl)
+stack_result cpu h r memory false Vendor.intel =
+    (_, step (step (step (step done))), refl, refl, _, refl, refl, _, step (step (step done)),
+     refl, refl, refl, _, refl, refl, _, refl, refl, _, refl, refl, refl, refl, λ A scope i. refl)
+stack_result cpu h r memory false Vendor.amd =
+    (_, step (step (step (step done))), refl, refl, _, refl, refl, _, step (step (step done)),
+     refl, refl, refl, _, refl, refl, _, refl, refl, _, refl, refl, refl, refl, λ A scope i. refl)
