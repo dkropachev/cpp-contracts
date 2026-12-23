@@ -34,7 +34,7 @@ SOURCE_FILES = ("test_inventory_instantiated.py", "test_inventory.py", "test_con
     "test_cli.py", "test_cli_options.py", "test_cli_suites.py", "test_cli_durable.py", "test_suites.py",
     "test_borrowed_paths.py", "test_borrowed_updates.py",
     "test_reports.py", "test_proof_resources.py", "test_cli_process.py", "test_ci_runner.py", "test_cli_proof_auxiliary.py")
-FULL_PROOF_FILES = ("test_pilot.py", "test_verification.py", "test_verification_resources.py", "test_verification_selection.py",
+FULL_PROOF_FILES = ("test_composition_native.py", "test_pilot.py", "test_verification.py", "test_verification_resources.py", "test_verification_selection.py",
     "test_verification_evidence.py", "test_cli_proof.py", "test_native_capture.py", "test_native_query.py",
     "test_native_roles.py", "test_selected_definitions.py", "test_lifetime.py", "test_lifetime_adapters.py",
     "test_lifetime_components.py", "test_lifetime_loops.py", "test_asynchronous.py", "test_async_components.py",
@@ -45,7 +45,7 @@ FULL_PROOF_FILES = ("test_pilot.py", "test_verification.py", "test_verification_
     "test_lifetime_evidence.py", "test_lifetime_mask_bridge.py", "test_lifetime_native.py",
     "test_lifetime_receiver.py", "test_lifetime_reference.py", "test_lifetime_results.py",
     "test_lifetime_static.py", "test_lifetime_traits.py", "test_suites.py")
-# Three actual fresh MIR traversals: CLI positive, checked wrong contract, and
+# Four fresh MIR traversals include closed calls, CLI positive, checked wrong contract and
 # source mutation while the exact owned Bazel build is held. This does not
 # attest to Rattle/kernel child liveness. The full matrix remains manual.
 PROOF_SHARDS = {
@@ -55,6 +55,7 @@ PROOF_SHARDS = {
         "test_lifetime_native.NativeLifetimeTests.test_actual_body_closure_cleanup_and_independent_emitter",
         "test_lifetime_native.NativeLifetimeTests.test_four_source_cleanup_paths_have_checked_nonvacuous_outcomes",
         "test_lifetime_native.NativeLifetimeTests.test_native_double_cleanup_has_checked_model_witness_and_wrong_outcome_rejects",
+        "test_composition_native.ClosedCallTests.test_selected_call_verdict_and_baseline_objects",
     ),
     "cli-violation": (
         "test_cli_proof.CliProofTests.test_real_cli_checked_violation",
@@ -77,7 +78,7 @@ SUITES = {"source": SOURCE_FILES, "proof": ("test_cli_proof.py", "test_verificat
 SUPPORT = {"source": ("contract_fixture.py", "cli_process.py", "isolated_case.py", "test_cli_proof.py",
                "fixtures/coverage/api.cc", "fixtures/coverage/api.hh", "fixtures/contracts/api.cc", "fixtures/contracts/api.hh",
                "fixtures/lifetime-borrowed/src/cases.cc", "fixtures/reports/lifetime-v4.json.gz"),
-           "proof": ("cli_process.py",), "full": ("cli_process.py",)}
+           "proof": ("cli_process.py", "test_composition_native.py", "fixtures/codegen/observable.cc"), "full": ("cli_process.py",)}
 
 
 CLEANUP_INPUTS = ("test_lifetime_native.py", "test_lifetime_components.py",
