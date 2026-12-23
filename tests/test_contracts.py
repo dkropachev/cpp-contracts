@@ -122,6 +122,41 @@ class ContractTests(unittest.TestCase):
         self.assertIn("stale-inventory", self.errors(lint(self.report)))
         self.assertIn("stale", self.errors(lint(self.inventory())))
 
+    def test_lint_formats_each_selector_once_across_sidecars(self):
+        with patch("cpp_contracts.contracts.sidecars.selector", wraps=selector) as formatted:
+            result = lint(self.report)
+        self.assertEqual(result["status"], "passed", result["diagnostics"])
+        self.assertCountEqual([call.args[0]["id"] for call in formatted.call_args_list],
+                              [entry["id"] for entry in self.entries])
+
+    def test_selector_diagnostics_distinguish_missing_and_invalid_bindings(self):
+        entry = self.entry("sample::Counter::enter")
+        unique = selector(entry)
+        ambiguous = selector(self.entry("sample::constrained"))
+        path = self.root / (entry["owner"]["file"] + ".contracts.hpp")
+        # A valid binding must still match its own target, even if another target exists.
+        text = path.read_text().replace("//@ target " + unique, "//@ target " + ambiguous)
+        path.write_text(text + f"""
+//@ target absent()
+void absent();
+//@ target {unique}
+void unique();
+//@ target {ambiguous}
+void ambiguous();
+//@ target {ambiguous}
+//@ bind {{}}
+void invalid();
+""")
+        with patch("cpp_contracts.contracts.sidecars.selector", wraps=selector) as formatted:
+            result = lint(self.report)
+        errors = result["diagnostics"]
+        self.assertEqual([d["code"] for d in errors], ["stale", "stale", "stale", "ambiguous", "stale", "missing"])
+        self.assertIn("full signature, template context", errors[0]["message"])
+        self.assertIn("does not identify", errors[1]["message"])
+        self.assertIn("one generated canonical binding is required", errors[2]["message"])
+        self.assertEqual(errors[-1]["target_id"], entry["id"])
+        self.assertEqual(formatted.call_count, len(self.entries))
+
     def test_constrained_target_without_context_is_ambiguous(self):
         entry = self.entry("sample::constrained")
         path = self.root / (entry["owner"]["file"] + ".contracts.hpp")
