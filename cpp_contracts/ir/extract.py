@@ -4,11 +4,12 @@ import copy
 import hashlib
 from pathlib import Path
 
-from cpp_contracts.inventory import (inventory, SourceContext, canonical_identity, function_cursors,
+from cpp_contracts.inventory import (SourceContext, canonical_identity, function_cursors,
                                      selected_definition_cursors, InventoryError)
 from cpp_contracts.inventory import native_roles
 from cpp_contracts.inventory.native_replay import _snapshot, NativeReplayError
-from cpp_contracts.inventory.extract import digest, _function, _definition_selection, FUNCTION_KINDS
+from cpp_contracts.inventory.extract import (digest, _function, _definition_selection, FUNCTION_KINDS,
+                                             _inventory, _check_toolchain, _InventoryChanged)
 
 from .clang import IRClang
 from .identity import implementation_identity
@@ -511,6 +512,30 @@ def _lower_native_definition(lowerer_class, clang, tu, source, compilation_conte
     return function
 
 
+def _requires_extension(arguments):
+    return any(arg in {"-fwrapv", "-ftrapv", "-fno-strict-overflow", "-fno-exceptions", "-ffreestanding"}
+               or arg.startswith("-ftrivial-auto-var-init=") for arg in arguments)
+
+
+def _can_reparse_inventory(report, options):
+    """Require repeatable scope options and a checked IR parse for every inventoried command."""
+    for key in ("selected_profiles", "include_prefixes", "exclude_prefixes"):
+        values = options.get(key)
+        if values is not None and (type(values) not in (tuple, list) or any(type(v) is not str for v in values)):
+            return False
+    library = options.get("library")
+    if (type(options.get("parse_excluded_translation_units", False)) is not bool
+            or (library is not None and type(library) not in (str, type(Path())))):
+        return False
+    for profile in report["profiles"]:
+        if profile["status"] != "inventoried" and profile["reason"] != "not selected":
+            return False
+        for unit in profile["translation_units"]:
+            if unit["status"] == "parsed" and _requires_extension(unit["arguments"]):
+                return False
+    return True
+
+
 def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, selected_profiles=None,
                include_prefixes=(".",), exclude_prefixes=(), parse_excluded_translation_units=False,
                library=None, extension=None, selected_definitions=(), native_lifecycle_owners=(),
@@ -520,6 +545,17 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
     Failed profiles publish no bodies. Failed functions publish no partial body.
     All internal functions remain unproved; extraction never introduces axioms.
     """
+    return _extract_ir(None, source_root, compilation_database, profiles, toolchain_lock,
+                       selected_profiles=selected_profiles, include_prefixes=include_prefixes,
+                       exclude_prefixes=exclude_prefixes, parse_excluded_translation_units=parse_excluded_translation_units,
+                       library=library, extension=extension, selected_definitions=selected_definitions,
+                       native_lifecycle_owners=native_lifecycle_owners, native_lifecycle_receipts=native_lifecycle_receipts)
+
+
+def _extract_ir(linted, /, source_root, compilation_database, profiles, toolchain_lock, *, selected_profiles=None,
+                include_prefixes=(".",), exclude_prefixes=(), parse_excluded_translation_units=False,
+                library=None, extension=None, selected_definitions=(), native_lifecycle_owners=(),
+                native_lifecycle_receipts=None):
     lowerer_class, semantics, schema_version, implementation, validator, extension_trust = _extension_configuration(extension)
     # Configuration validation does not depend on any profile/TU being examined.
     implementation = _lifecycle_implementation(
@@ -530,10 +566,14 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
             and (type(native_lifecycle_receipts) is not list or native_lifecycle_receipts)):
         raise IRError("native lifecycle extraction requires an empty receipt list outside semantic IR")
     source_root = Path(source_root).resolve()
-    inputs = inventory(source_root, compilation_database, profiles, toolchain_lock,
-                       selected_profiles=selected_profiles, include_prefixes=include_prefixes,
-                       exclude_prefixes=exclude_prefixes,
-                       parse_excluded_translation_units=parse_excluded_translation_units, library=library)
+    inputs = _inventory(source_root, compilation_database, profiles, toolchain_lock, linted,
+                        selected_profiles=selected_profiles, include_prefixes=include_prefixes,
+                        exclude_prefixes=exclude_prefixes,
+                        parse_excluded_translation_units=parse_excluded_translation_units, library=library)
+    if linted is not None:
+        include_prefixes = inputs["scope"]["include_prefixes"]
+        exclude_prefixes = inputs["scope"]["exclude_prefixes"]
+    mismatch = _InventoryChanged if linted is not None else IRError
     report = {"schema_version": schema_version, "kind": "verification-ir", "semantics": semantics,
               "source_root": inputs["source_root"],
               "implementation": implementation,
@@ -569,8 +609,7 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                 if evidence["status"] != "parsed":
                     continue
                 arguments = evidence["arguments"]
-                if any(arg in {"-fwrapv", "-ftrapv", "-fno-strict-overflow", "-fno-exceptions", "-ffreestanding"}
-                       or arg.startswith("-ftrivial-auto-var-init=") for arg in arguments):
+                if _requires_extension(arguments):
                     raise Unsupported("compiler mode requires a semantics extension", None)
                 filename = source_root / evidence["file"]
                 directories = [arg.split("=", 1)[1] for arg in arguments if arg.startswith("-working-directory=")]
@@ -581,13 +620,17 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                 source.native_role_backend = inputs["toolchain"]["native_role_backend"]
                 context = evidence["context"]
                 with clang.parse(filename, arguments) as tu:
-                    if any(item["severity"] >= 3 for item in tu.diagnostics()):
-                        raise IRError("Clang rejected extraction reparse")
+                    diagnostics = tu.diagnostics()
+                    if any(item["severity"] >= 3 for item in diagnostics):
+                        raise mismatch("Clang rejected extraction reparse")
+                    if linted is not None and evidence["diagnostics"] != [
+                            {**item, "location": source.location(item["location"])} for item in diagnostics]:
+                        raise _InventoryChanged("Clang diagnostics changed between inventory and IR parse")
                     actual = sorted(({"path": source.path(path),
                                       "sha256": hashlib.sha256(clang.file_contents(tu.handle, path)).hexdigest()}
                                      for path in tu.includes()), key=lambda item: item["path"])
                     if actual != evidence["dependencies"]:
-                        raise IRError("source/build inputs changed between inventory and IR parse")
+                        raise mismatch("source/build inputs changed between inventory and IR parse")
                     if evidence.get("native_roles", {}).get("kind") == "native-associated-roles":
                         try:
                             tu._native_role_facts = native_roles.capture(clang, tu, source)
@@ -595,7 +638,7 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                             raise IRError(str(error)) from error
                     actual_roles = getattr(tu, "native_role_receipt", {"status": "not-needed; no role-sensitive declarations"})
                     if actual_roles != evidence.get("native_roles"):
-                        raise IRError("native source-role evidence changed between inventory and IR parse")
+                        raise mismatch("native source-role evidence changed between inventory and IR parse")
 
                     supporting = selected_definition_cursors(clang, tu, source, selected_definitions)
                     if supporting:
@@ -693,7 +736,7 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                             observations.setdefault(identity, []).append((context, observation))
                     actual_roles = getattr(tu, "native_role_receipt", {"status": "not-needed; no role-sensitive declarations"})
                     if actual_roles != evidence.get("native_roles"):
-                        raise IRError("native source-role evidence changed between inventory and IR parse")
+                        raise mismatch("native source-role evidence changed between inventory and IR parse")
                     if supporting:
                         _snapshot(clang, tu, source, evidence["dependencies"], 64 * 1024 * 1024)
             for identity, entry in {**entries, **supporting_entries}.items():
@@ -748,12 +791,16 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                 result["supporting_definitions"] = []
             if native_lifecycle_owners:
                 result["native_supporting_definitions"] = []
+        except _InventoryChanged:
+            raise
         except (IRError, InventoryError, NativeReplayError, OSError, RuntimeError) as error:
             result.update(status="tool-error", reason=str(error), functions=[])
             if selected_definitions:
                 result["supporting_definitions"] = []
             if native_lifecycle_owners:
                 result["native_supporting_definitions"] = []
+    if linted is not None:
+        _check_toolchain(clang, inputs["toolchain"])
     if validator(report) is not report:
         raise IRError("extension validator must return the validated report")
     return report

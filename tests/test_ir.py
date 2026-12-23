@@ -11,7 +11,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from cpp_contracts.inventory import inventory
+from cpp_contracts.contracts import lint, scaffold
+from cpp_contracts.inventory import extract as inventory_extract, inventory, native_roles
+from cpp_contracts.verification import check
 from cpp_contracts.ir import extract_ir, IRError, validate, current_implementation, validate_node_descriptors
 from cpp_contracts.ir.clang import IRClang
 from cpp_contracts.ir.execute import execute
@@ -39,6 +41,97 @@ def prepare(root):
 def extract(root, **options):
     return extract_ir(root, root / "compile_commands.json", ENVIRONMENT / "profiles.json",
                       ENVIRONMENT / "toolchain.lock.json", include_prefixes=["src"], **options)
+
+
+class SourceCaptureTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.header = self.root / "value.hh"
+        self.header.write_text("#define VALUE 1u\n")
+        (self.root / "entry.cc").write_text('#include "value.hh"\nunsigned entry() { return VALUE; }\n')
+        self.database = self.root / "compile_commands.json"
+        self.commands = [{"file": "entry.cc", "directory": str(self.root), "arguments": ["clang++", "-c", "entry.cc"]}]
+        self.database.write_text(json.dumps(self.commands))
+        self.inputs = (self.root, self.database, ENVIRONMENT / "profiles.json", ENVIRONMENT / "toolchain.lock.json")
+        self.options = {"selected_profiles": ["c++23-dev"]}
+
+    def test_capture_shares_only_one_inventory_and_reparses_for_lint_and_ir(self):
+        manifest = json.loads(self.inputs[2].read_text())
+        manifest.update(dialects=["c++23"], modes={"dev": ["-O2"]}, preserve_compilation_flags=True)
+        profiles = self.root / "profiles.json"
+        profiles.write_text(json.dumps(manifest))
+        self.inputs = (*self.inputs[:2], profiles, self.inputs[3])
+        self.commands[0]["arguments"] = [shutil.which("clang++"), "-DKEEP_ME", "--target=" + manifest["target"],
+                                          "-march=" + manifest["cpu"], "-O2", "-std=c++23", "-c", "entry.cc"]
+        self.database.write_text(json.dumps(self.commands))
+        original = inventory(*self.inputs, **self.options)
+        scaffold(original)
+        expected = extract_ir(*self.inputs, **self.options)
+        with patch.object(inventory_extract, "_extract", wraps=inventory_extract._extract) as declarations, \
+                patch.object(native_roles, "_capture_query", wraps=native_roles._capture_query) as queries:
+            for capture in (1, 2):
+                ir, contracts, joined = check.source_inputs(*self.inputs, **self.options)
+                self.assertEqual(declarations.call_count, capture)
+                self.assertEqual(queries.call_count, 3 * capture)
+                self.assertEqual(ir, expected)
+                function, = ir["profiles"][0]["functions"]
+                contract, = contracts["contracts"]
+                self.assertIs(joined[("c++23-dev", function["id"])], contract)
+                self.assertIsNot(function["owner"], contract["source"])
+        for public in (inventory, extract_ir, check.source_inputs):
+            with self.subTest(public=public), self.assertRaises(TypeError):
+                public(*self.inputs, **self.options, linted=original)
+
+    def test_capture_rejects_changes_during_lint(self):
+        scaffold(inventory(*self.inputs, **self.options))
+        lock = self.root / "lock.json"
+        lock.write_bytes(self.inputs[3].read_bytes())
+        inputs = (*self.inputs[:3], lock)
+        changed = {**self.commands[0], "arguments": ["clang++", "-DCHANGED", "-c", "entry.cc"]}
+        for path, value, reason in (
+            (self.header, "#define VALUE 2u\n", "source/build inputs changed"),
+            (self.database, json.dumps([changed]), "compilation commands changed"),
+            (self.database, json.dumps(self.commands * 2), "compilation commands changed"),
+            (lock, json.dumps({**json.loads(lock.read_text()), "extra": True}), "toolchain changed"),
+        ):
+            def mutate(*args, **kwargs):
+                contracts = lint(*args, **kwargs)
+                path.write_text(value)
+                return contracts
+
+            before = path.read_bytes()
+            try:
+                with self.subTest(path=path), patch.object(check, "lint", mutate), \
+                        self.assertRaisesRegex(check.VerificationError, reason):
+                    check.source_inputs(*inputs, **self.options)
+            finally:
+                path.write_bytes(before)
+
+    def test_capture_rejects_changed_native_receipt_on_ir_reparse(self):
+        scaffold(inventory(*self.inputs, **self.options))
+        capture = native_roles.capture
+
+        def changed(clang, tu, source):
+            facts = capture(clang, tu, source)
+            if isinstance(clang, IRClang):
+                tu.native_role_receipt["facts_fingerprint"] = "changed"
+            return facts
+
+        with patch.object(native_roles, "capture", changed), \
+                self.assertRaisesRegex(check.VerificationError, "native source-role evidence changed"):
+            check.source_inputs(*self.inputs, **self.options)
+
+    def test_mode_rejected_before_ir_reparse_still_runs_second_inventory(self):
+        self.commands[0]["arguments"].insert(1, "-fwrapv")
+        self.database.write_text(json.dumps(self.commands))
+        scaffold(inventory(*self.inputs, **self.options))
+        with patch.object(inventory_extract, "_extract", wraps=inventory_extract._extract) as declarations:
+            ir, _, _ = check.source_inputs(*self.inputs, **self.options)
+        self.assertEqual(declarations.call_count, 2)
+        self.assertEqual(ir["profiles"][0]["status"], "unsupported")
+        self.assertEqual(ir["profiles"][0]["functions"], [])
 
 
 class IRTests(unittest.TestCase):

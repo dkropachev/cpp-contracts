@@ -982,7 +982,35 @@ def inventory(source_root, compilation_database, profiles, toolchain_lock, *, se
                       parse_excluded_translation_units=parse_excluded_translation_units, library=library)
 
 
-def _inventory(source_root, compilation_database, profiles, toolchain_lock, *, selected_profiles=None,
+class _InventoryChanged(InventoryError):
+    """A capture-local inventory no longer matches the requested inputs."""
+
+
+def _check_inventory_plan(linted, report, commands, declared, selected, command_plan):
+    """Compare the ordered request after lint. IR must still check each parsed TU."""
+    if (digest(report) != digest({**linted, "profiles": []})
+            or list(declared) != [p["id"] for p in linted["profiles"]]
+            or selected != {p["id"] for p in linted["profiles"] if p["status"] == "inventoried"}):
+        raise _InventoryChanged("source, profiles, scope or toolchain changed after inventory")
+    for profile in linted["profiles"]:
+        if profile["id"] not in selected:
+            continue
+        if len(profile["translation_units"]) != len(commands):
+            raise _InventoryChanged("compilation commands changed after inventory")
+        for command, evidence in zip(commands, profile["translation_units"]):
+            _, _, plan = command_plan(command, *declared[profile["id"]])
+            if any(key not in evidence or evidence[key] != value for key, value in plan.items()):
+                raise _InventoryChanged("compilation commands changed after inventory")
+
+
+def _check_toolchain(clang, toolchain):
+    driver = toolchain["driver_executable"]
+    if (driver_identity(driver["path"]) != driver or clang.library_identity() != toolchain["libclang_library"]
+            or native_roles.backend_identity() != toolchain["native_role_backend"]):
+        raise InventoryError("Clang driver or loaded-library file changed during inventory")
+
+
+def _inventory(source_root, compilation_database, profiles, toolchain_lock, linted=None, /, *, selected_profiles=None,
                include_prefixes=(".",), exclude_prefixes=(), parse_excluded_translation_units=False,
                library=None, _storage=None):
     """Return a JSON-compatible report. Failed profiles never expose partial entries.
@@ -1056,6 +1084,26 @@ def _inventory(source_root, compilation_database, profiles, toolchain_lock, *, s
                         "excluded_path_components": sorted(EXCLUDED_PARTS),
                         "compiler_implicit_functions": "excluded by libclang declaration traversal; lambda call operators recovered explicitly"},
               "profiles": []}
+
+    def command_plan(command, dialect, flags):
+        filename, arguments, directory = _arguments(
+            command, source.root, dialect, flags, profile_data["target"], profile_data["cpu"],
+            toolchain["resource_directory"], configured_driver=driver["path"] if configured else None)
+        tu_source = Source(source.root, include_prefixes, directory, exclude_prefixes)
+        tu_source.native_role_backend = toolchain["native_role_backend"]
+        exclusion = source.exclusion(filename)
+        name = source.path(filename)
+        if exclusion and not parse_excluded_translation_units:
+            return filename, tu_source, {"file": name, "status": "excluded", "reason": exclusion}
+        # A file can have multiple observing commands with distinct defines/includes.
+        return filename, tu_source, {"file": name, "context": name + "#" + digest(arguments)[:16],
+                                     "arguments": arguments, "status": "parsed",
+                                     "translation_unit_annotation_exclusion": exclusion}
+
+    if linted is not None:
+        _check_inventory_plan(linted, report, commands, declared, selected, command_plan)
+        return linted
+
     for profile_id, (dialect, flags) in declared.items():
         result = {"id": profile_id, "status": "unexamined", "reason": "not selected", "functions": [],
                   "translation_units": [], "excluded": {}}
@@ -1066,24 +1114,14 @@ def _inventory(source_root, compilation_database, profiles, toolchain_lock, *, s
         result.update(status="inventoried", reason=None)
         try:
             for command in commands:
-                filename, arguments, directory = _arguments(command, source.root, dialect, flags,
-                                                             profile_data["target"], profile_data["cpu"],
-                                                             toolchain["resource_directory"],
-                                                             configured_driver=driver["path"] if configured else None)
-                tu_source = Source(source.root, include_prefixes, directory, exclude_prefixes)
-                tu_source.native_role_backend = toolchain["native_role_backend"]
-                exclusion = source.exclusion(filename)
-                if exclusion and not parse_excluded_translation_units:
-                    result["translation_units"].append({"file": source.path(filename), "status": "excluded", "reason": exclusion})
+                filename, tu_source, evidence = command_plan(command, dialect, flags)
+                if evidence["status"] == "excluded":
+                    result["translation_units"].append(evidence)
                     continue
-                name = source.path(filename)
-                # A compile database may parse one file under several sets of
-                # defines/includes. Preserve every observing command context.
-                context = name + "#" + digest(arguments)[:16]
-                with clang.parse(filename, arguments) as tu:
+                context = evidence["context"]
+                with clang.parse(filename, evidence["arguments"]) as tu:
                     diagnostics = [{**item, "location": tu_source.location(item["location"])} for item in tu.diagnostics()]
-                    evidence = {"file": name, "context": context, "arguments": arguments,
-                                "diagnostics": diagnostics, "status": "parsed", "translation_unit_annotation_exclusion": exclusion}
+                    evidence["diagnostics"] = diagnostics
                     result["translation_units"].append(evidence)
                     if any(item["severity"] >= 3 for item in diagnostics):
                         result.update(status="unsupported", reason="Clang rejected a translation unit; no partial inventory")
@@ -1121,9 +1159,7 @@ def _inventory(source_root, compilation_database, profiles, toolchain_lock, *, s
             result.update(status="unsupported", reason=str(error), functions=[])
         except (OSError, RuntimeError) as error:
             result.update(status="tool-error", reason=str(error), functions=[])
-    if (driver_identity(driver["path"]) != driver or clang.library_identity() != library_receipt
-            or native_roles.backend_identity() != toolchain["native_role_backend"]):
-        raise InventoryError("Clang driver or loaded-library file changed during inventory")
+    _check_toolchain(clang, toolchain)
     visibility = {}
     for result in report["profiles"]:
         for entry in result["functions"]:
