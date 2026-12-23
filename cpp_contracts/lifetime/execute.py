@@ -282,7 +282,9 @@ class LifetimeMachine(Machine):
                 self.expression(node['copy'])
                 self.heap[pointer.object].update(record_state='alive',alive=True,initialized=True)
             raise Completion('return',node=node)
-        if isinstance(node,dict) and node['op'] in {'defaulted-body','native-lifecycle-body'}:
+        # Internal calls already bind the receiver to caller storage. The validated
+        # boundary is metadata. execute_with_machine still rejects external aliases.
+        if isinstance(node,dict) and node['op'] in {'defaulted-body','native-lifecycle-body','borrowed-entry-boundary'}:
             return self.statement(node['body'])
         if isinstance(node,dict) and node['op'] == 'full-expression':
             self.temporary_scopes.append([])

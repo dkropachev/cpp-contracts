@@ -8,7 +8,7 @@ import unittest
 
 from cpp_contracts.ir.schema import IRError, walk_nodes
 from cpp_contracts.reports import overview
-from cpp_contracts.lifetime import extract_lifetime
+from cpp_contracts.lifetime import execute as execute_source, extract_lifetime
 from cpp_contracts.lifetime.algebra import Reify
 from cpp_contracts.lifetime.boundary import extract
 from cpp_contracts.lifetime.rattle import Emit
@@ -80,6 +80,19 @@ class BorrowedUpdates(unittest.TestCase):
     def test_conditional_unsigned_increment(self):
         self.check_update("borrowed_entry::Counter::advance", "value", 32, 1)
         self.check_update("Accounting::increment", "count", 64, 1)
+
+    def test_internal_receiver_uses_live_caller_storage(self):
+        caller = self.functions["update_count"]
+        method = self.functions["Accounting::increment"]
+        self.assertEqual(caller["closure_status"], "extracted", caller["unsupported"])
+        self.assertEqual(extract(method)["external_caller"], "unresolved")
+        for old in (0, 1, 2**64 - 1):
+            for allowed in (0, 1):
+                with self.subTest(old=old, allowed=allowed):
+                    result = execute_source(self.report, "c++23-dev", caller["id"], [old, allowed])
+                    self.assertEqual(result["outcome"], {"kind": "normal", "value": (old + allowed) % 2**64})
+        with self.assertRaisesRegex(IRError, "external-memory model"):
+            execute_source(self.report, "c++23-dev", method["id"], [0, 1])
 
     def test_discarded_post_decrement(self):
         self.check_update("Accounting::decrement", "count", 64, -1)

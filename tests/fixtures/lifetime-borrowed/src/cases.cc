@@ -14,6 +14,7 @@ struct Counter {
 struct Accounting {
     unsigned long count;
     unsigned untouched;
+    explicit Accounting(unsigned long initial) noexcept : count(initial), untouched(17u) {}
     ~Accounting() noexcept {}
     unsigned long increment(bool allowed) noexcept { if (allowed) { ++count; } return count; }
     unsigned long decrement() noexcept { count--; return count; }
@@ -26,3 +27,8 @@ struct Small {
     ~Small() noexcept {}
     unsigned short increment() noexcept { ++count; return count; }
 };
+
+unsigned long update_count(unsigned long initial, bool allowed) {
+    Accounting receiver(initial);
+    return receiver.increment(allowed);
+}
