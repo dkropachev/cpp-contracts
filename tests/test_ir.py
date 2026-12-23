@@ -495,6 +495,23 @@ int lambdas(int x) {
             with self.assertRaisesRegex(IRError, "extension descriptor"):
                 extract(root, selected_profiles=["c++23-dev"], extension=object())
 
+    def test_scalar_lowering_skips_compilation_context_copies(self):
+        with patch("cpp_contracts.ir.extract.copy", wraps=copy) as copies:
+            profile = extract(self.root, selected_profiles=["c++23-dev"])["profiles"][0]
+        functions = self.functions(profile)
+        self.assertEqual(functions["plus_one"]["extraction_status"], "extracted")
+        self.assertEqual(functions["unsupported_switch"]["extraction_status"], "unsupported")
+        for name in ("plus_one", "unsupported_switch"):
+            self.assertEqual(len(functions[name]["observing_contexts"]), 1)
+
+        # The role receipt is copied when building a context and the entire
+        # context used to be copied again for every admitted definition.
+        for call in copies.deepcopy.call_args_list:
+            value = call.args[0]
+            if isinstance(value, dict):
+                self.assertNotEqual(value.get("kind"), "native-associated-roles")
+                self.assertNotIn("native_roles", value)
+
     def test_extension_source_context_identifies_actual_tu_and_profile(self):
         observations = []
 
@@ -508,12 +525,17 @@ int lambdas(int x) {
                     # another function's evidence in the same translation unit.
                     self.source_context["arguments"].clear()
                     self.source_context["dependencies"].clear()
+                    self.source_context["native_roles"]["vfs"]["files"].clear()
                 return super().lower(cursor)
 
         class Extension:
             Lowerer = ContextLowerer
             semantics = "cpp-contracts.test-active-context.v1"
             schema_version = SCHEMA_VERSION
+
+            def __bool__(self):
+                # Only None disables the extension.
+                return False
 
             @staticmethod
             def implementation_identity():
@@ -536,7 +558,7 @@ int lambdas(int x) {
             (root / "compile_commands.json").write_text(json.dumps(commands))
             expected = inventory(root, root / "compile_commands.json", ENVIRONMENT / "profiles.json",
                                  ENVIRONMENT / "toolchain.lock.json", include_prefixes=["src"])
-            report = extract(root, extension=Extension)
+            report = extract(root, extension=Extension())
             self.assertTrue(all(profile["status"] == "extracted" for profile in report["profiles"]), report)
             expected_by_context = {(profile["id"], tu["context"]): tu for profile in expected["profiles"]
                                    for tu in profile["translation_units"] if tu["status"] == "parsed"}
@@ -551,6 +573,7 @@ int lambdas(int x) {
                 self.assertEqual(active["translation_unit"], evidence["file"])
                 self.assertEqual(active["arguments"], evidence["arguments"])
                 self.assertEqual(active["dependencies"], evidence["dependencies"])
+                self.assertEqual(active["native_roles"], evidence["native_roles"])
                 self.assertIn("-working-directory=" + active["working_directory"], active["arguments"])
                 define = "-DOBSERVER=1" if active["translation_unit"] == "src/first.cc" else "-DOBSERVER=2"
                 self.assertIn(define, active["arguments"])
