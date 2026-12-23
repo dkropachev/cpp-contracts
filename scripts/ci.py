@@ -31,7 +31,7 @@ SOURCE_FILES = ("test_inventory_instantiated.py", "test_inventory.py", "test_con
     "test_annotation_session.py", "test_annotation_session_safety.py",
     "test_lifetime_entry.py", "test_lifetime_admissibility.py",
     "test_cli.py", "test_cli_options.py", "test_cli_suites.py", "test_cli_durable.py", "test_suites.py",
-    "test_borrowed_paths.py",
+    "test_borrowed_paths.py", "test_borrowed_updates.py",
     "test_reports.py", "test_proof_resources.py", "test_cli_process.py", "test_ci_runner.py", "test_cli_proof_auxiliary.py")
 FULL_PROOF_FILES = ("test_verification.py", "test_verification_resources.py", "test_verification_selection.py",
     "test_verification_evidence.py", "test_cli_proof.py", "test_native_capture.py", "test_native_query.py",
@@ -50,6 +50,7 @@ FULL_PROOF_FILES = ("test_verification.py", "test_verification_resources.py", "t
 PROOF_SHARDS = {
     "cli-positive": (
         "test_cli_proof.CliProofTests.test_real_cli_positive_and_freshness",
+        "test_lifetime_native.NativeLifetimeTests.test_caller_owned_unsigned_update_and_cleanup",
         "test_lifetime_native.NativeLifetimeTests.test_actual_body_closure_cleanup_and_independent_emitter",
         "test_lifetime_native.NativeLifetimeTests.test_four_source_cleanup_paths_have_checked_nonvacuous_outcomes",
         "test_lifetime_native.NativeLifetimeTests.test_native_double_cleanup_has_checked_model_witness_and_wrong_outcome_rejects",
@@ -67,11 +68,12 @@ PROOF_SELECTIONS = {"bounded": BOUNDED_PROOF_TESTS, **PROOF_SHARDS,
 SUITES = {"source": SOURCE_FILES, "proof": ("test_cli_proof.py", "test_verification.py"), "full": FULL_PROOF_FILES}
 SUPPORT = {"source": ("contract_fixture.py", "cli_process.py", "isolated_case.py", "test_cli_proof.py",
                "fixtures/coverage/api.cc", "fixtures/coverage/api.hh", "fixtures/contracts/api.cc", "fixtures/contracts/api.hh",
-               "fixtures/reports/lifetime-v4.json.gz"),
+               "fixtures/lifetime-borrowed/src/cases.cc", "fixtures/reports/lifetime-v4.json.gz"),
            "proof": ("cli_process.py",), "full": ("cli_process.py",)}
 
 
 CLEANUP_INPUTS = ("test_lifetime_native.py", "test_lifetime_components.py",
+                  "fixtures/lifetime-borrowed/src/cases.cc",
                   "fixtures/lifetime-native/src/cases.cc", "fixtures/lifetime-native/support.hh")
 PROOF_SELECTION_INPUTS = {
     "bounded": CLEANUP_INPUTS,

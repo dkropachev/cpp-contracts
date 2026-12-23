@@ -346,11 +346,13 @@ The workflow requires that exact manifest and accepted config
 Its public pull requires no registry login or package-access grant.
 
 The proof runner sets `CPP_CONTRACTS_TEST_ARTIFACTS` to a fresh evidence directory.
-The bounded `proof` selection names seven required tests. Hosted CI runs them in
+The bounded `proof` selection names eight required tests. Hosted CI runs them in
 three jobs using the same proof runner. `cli-positive` checks successful CLI
 verification, source components and freshness. It also checks the instantiated
 cleanup fixture with caller-owned receivers, four cleanup paths, a double
-cleanup witness and rejection of an incorrect outcome. These are source
+cleanup witness and rejection of an incorrect outcome. The accounting fixture
+checks both branches for every 64-bit count, including unsigned wrap and
+the release of the receiver and its scalar fields. These are source
 component checks with no MIR verdict for cleanup. `cli-violation` checks a wrong
 contract and its counterexample. `source-freshness` checks a source change while
 the exact owned Bazel build invocation is held and checks missing-tool classification.
