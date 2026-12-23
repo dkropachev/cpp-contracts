@@ -1,5 +1,6 @@
 """Bounded original-source CLI checks with actual MIR and both kernels."""
 
+from contextlib import chdir
 import json
 import os
 from pathlib import Path
@@ -77,6 +78,42 @@ class CliProofTests(unittest.TestCase):
         self.assertEqual(result.returncode, expected, result.stdout + result.stderr)
         return output, load_run(output)
 
+    def check_verdict_layers(self, positive, proved):
+        """Replay the positive fixture's exact verdict to retain its MIR and layer correspondence."""
+        from cpp_contracts.executable.codegen.actions import (
+            action_graph, input_snapshot, mir_arguments, sha256, verdict_action)
+        from cpp_contracts.executable.codegen.theorem import verdict_mir
+
+        project = positive / "proofs" / proved["binding"]["fingerprint"]
+        graph = project / "rattle-actions.json"
+        capture = proved["checks"]["backend_action_graph"]
+        self.assertEqual(sha256(graph), capture["log_sha256"])
+        action = verdict_action(action_graph(graph.read_text()))
+        self.assertEqual(action["arguments"], capture["selected_verdict"]["arguments"])
+        verdict = project / "bazel-bin/checked.verdict"
+        relative = Path(capture["selected_verdict"]["output"])
+        root = verdict.resolve(strict=True).parents[len(relative.parts) - 1]
+        self.assertTrue(root.is_relative_to((project / "bazel-output").resolve(strict=True)))
+        self.assertTrue((root / relative).samefile(verdict))
+        before = input_snapshot(root, action)
+        destination = self.root / "build/verdict-layers"
+        destination.mkdir()
+        output = destination / "verified.mir"
+        arguments = mir_arguments(action, output)
+        with chdir(root):
+            result = run_owned(arguments, timeout=600, env={**os.environ, **action["environment"]})
+        (destination / "mir.log").write_text(result.stdout + result.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(sha256(graph), capture["log_sha256"])
+        self.assertEqual(input_snapshot(root, action), before)
+        evidence = verdict_mir(output, root, action)
+        (destination / "layers.json").write_text(json.dumps(evidence, indent=2) + "\n")
+        self.assertEqual(evidence["outcome"], "unproved")
+        self.assertEqual(len(evidence["crates"]), 14)
+        self.assertEqual(len(evidence["layer_match"]["ordered_layers"]), 14)
+        self.assertEqual(evidence["layer_match"]["theorems"][-1]["sha256"],
+                         proved["checks"]["ir_to_rattle_mir"]["artifacts"]["bazel-bin/checked.theorem"])
+
     def test_real_cli_positive_and_freshness(self):
         positive, (manifest, artifacts) = self.invoke("positive", 0)
         self.assertEqual(manifest["state"], "completed")
@@ -85,6 +122,7 @@ class CliProofTests(unittest.TestCase):
         for check in ("source_contract", "source_contract_kernel", "ir_to_rattle_mir", "backend_action_graph"):
             self.assertEqual(proved["checks"][check]["status"], "checked")
         self.assertEqual(sum(p["status"] == "unexamined" for p in artifacts["verification.json"]["profiles"]), 5)
+        self.check_verdict_layers(positive, proved)
         component, (_, component_artifacts) = self.invoke("source-components", 1, "--source-components")
         assessment = component_artifacts["verification.json"]
         self.assertEqual(assessment["kind"], "source-contract-assessment")

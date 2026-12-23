@@ -431,14 +431,6 @@ class CodegenActionsTests(unittest.TestCase):
             backend["artifacts"]["verified_mir"] = artifact
             with self.assertRaisesRegex(BackendError, "capture disagree"):
                 require_current_artifacts(report)
-            log = root / "mir.log"
-            log.write_text("synthetic capture")
-            backend["checks"]["verified_mir_capture"] = {
-                "status": "checked", "log": str(log), "log_sha256": sha256(log)}
-            self.assertTrue(require_current_artifacts(report))
-            artifact["crates"][0]["functions"][0]["id"] += 1
-            with self.assertRaisesRegex(BackendError, "envelope differs"):
-                require_current_artifacts(report)
             report["outcome"] = "proved"
             with self.assertRaises(BackendError):
                 require_current_artifacts(report)

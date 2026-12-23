@@ -8,7 +8,7 @@ from cpp_contracts.inventory.extract import digest
 from cpp_contracts.verification.check import invoke, snapshot
 from cpp_contracts.verification.backend import BackendConfig, validate_verdict_action_graph
 
-from .mir import mir_envelope
+from .theorem import verdict_mir
 from .actions import (BackendError, action_graph, input_snapshot,
                       mir_arguments, notes_arguments, sha256, verdict_action)
 
@@ -57,7 +57,7 @@ def _collect(project, tools, directory):
     if checks["verified_mir_capture"]["status"] == "checked":
         if not output.is_file() or output.is_symlink() or output.stat().st_size == 0:
             raise BackendError("successful MIR verdict produced no fresh output")
-        artifacts["verified_mir"] = {"file": str(output), **mir_envelope(output)}
+        artifacts["verified_mir"] = {"file": str(output), **verdict_mir(output, root, action)}
     noted = directory / "noted.elf"
     checks["backend_notes_capture"] = invoke(notes_arguments(action, noted), root,
         directory / "backend-notes.log", timeout=tools.timeout, environment=action["environment"])
@@ -203,8 +203,10 @@ def require_current_artifacts(report):
                 capture = backend["checks"].get("verified_mir_capture", {})
                 if (capture.get("status") == "checked") != (mir is not None):
                     raise BackendError("MIR artifact and capture disagree")
-                if mir is not None and digest(mir) != digest({"file": mir["file"], **mir_envelope(mir["file"])}):
-                    raise BackendError("retained MIR envelope differs from artifact")
+                if mir is not None:
+                    current = verdict_mir(mir["file"], backend["execution_root"], action)
+                    if digest(mir) != digest({"file": mir["file"], **current}):
+                        raise BackendError("retained MIR envelope differs from artifact")
                 for check in backend["checks"].values():
                     if sha256(check["log"]) != check["log_sha256"]:
                         raise BackendError("retained backend log changed")
