@@ -355,7 +355,7 @@ It also runs a nonempty scalar entry through both dev and whole-program O3,
 compares the source and MIR layers, and rechecks artifact identities.
 The `proof-regressions` job requires success from all three jobs. The race uses
 a PID file descriptor to hold that build parent across the mutation; it does
-not attest that a Rattle or kernel child is live. This entails three fresh MIR traversals
+not attest that a Rattle or kernel child is live. This entails five fresh MIR traversals
 (two CLI invocations plus one race), source-component checks, original-source
 invalidation and explicit unexamined profiles. Tests cannot skip or become
 expected failures. `tests.json` records exact selected IDs, hashes, failures and

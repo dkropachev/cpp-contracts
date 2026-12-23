@@ -129,6 +129,21 @@ class LiteralElfTests(unittest.TestCase):
         struct.pack_into("<IIQQQQQQ", data, 64, 1, 5, 0, 0, 0, 4096, 4096, 4096)
         return data
 
+    def test_entry_requires_each_statement_and_adjacent_axiom_free_census(self):
+        from cpp_contracts.executable.codegen.observation import ROOTS, _checked
+        lines = ["kernel: new", "kernel: proved"]
+        for name in ROOTS:
+            lines += [f'"artifact_entry.{name}" : fixture',
+                      "-- it rests on 1 other items; items that took an answer from native code: 0; axioms: none"]
+        lines.append("passed")
+        self.assertTrue(_checked("\n".join(lines)))
+        for i in range(len(lines)):
+            with self.subTest(missing=i):
+                self.assertFalse(_checked("\n".join(lines[:i] + lines[i+1:])))
+        for row in (lines[2], "axioms: imported", "unexpected line"):
+            self.assertFalse(_checked("\n".join(lines[:3] + [row] + lines[3:])))
+        self.assertFalse(_checked("\n".join(lines).replace("axioms: none", "axioms: A", 1)))
+
     def test_full_literal_includes_bytes_outside_selected_code(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "example.elf"

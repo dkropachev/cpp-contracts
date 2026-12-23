@@ -230,3 +230,29 @@ verification, compares the source inputs and ordered MIR units, checks each
 noted ELF against its own verdict and checks the scalar AST relation with
 both kernels. The test never executes the produced ELF. Machine-level
 preservation and a process theorem remain separate obligations.
+
+### Source result in the loaded instruction bytes
+
+For a six-byte `checked::main` the collector creates a fresh AnTT project
+for each preset. It includes the original generated scalar obligations and
+source interpreter, all literal ELF bytes and the selected x86 model. The
+project checks the same source argument instance and the following statements
+with both kernels, using the native natural number extension.
+
+- The x86 user model parses the file to the stated ELF layout.
+- The first and last bytes of the selected function are in the specified
+  executable, nonwritable segment.
+- The segment bytes decode in baseline long mode to a move into EAX and
+  a near return. The immediate is computed from the source at the configured
+  arguments modulo 256, independently of the ELF.
+- Dispatch of that decoded move writes the source status into RAX, for
+  arbitrary CPU configuration and incoming registers with RIP advanced
+  past the instruction.
+
+The regression changes the immediate in the dev copy and the return opcode
+in the O3 copy. The elaborator must refuse each at its own decoding equation.
+No generated or mutated ELF runs. This proof trusts symbol selection. It
+leaves transfer from `_start`, the return stack, actual process behavior,
+and the complete compiler and link witnesses open. Its kernel input is the
+fresh literal component project. The earlier full-program kernel failures
+remain separate and unresolved.

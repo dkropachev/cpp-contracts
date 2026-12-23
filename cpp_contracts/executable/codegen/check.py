@@ -8,6 +8,7 @@ from cpp_contracts.inventory.extract import digest
 from cpp_contracts.verification.check import invoke, snapshot
 from cpp_contracts.verification.backend import BackendConfig, validate_verdict_action_graph
 
+from .observation import check_observation, require_current_observation
 from .theorem import verdict_mir
 from .actions import (BackendError, action_graph, input_snapshot,
                       mir_arguments, notes_arguments, sha256, verdict_action)
@@ -144,7 +145,16 @@ def assess(source_root, compilation_database, profiles, toolchain_lock, output_d
                         item["reason"] = "shared full source verification did not pass"
                         continue
                     project = source_directory / function["binding"]["fingerprint"]
-                    item["backend"] = _collect(project, selected_tools, directory / (preset + "-" + function["binding"]["fingerprint"]))
+                    capture = directory / (preset + "-" + function["binding"]["fingerprint"])
+                    backend = item["backend"] = _collect(project, selected_tools, capture)
+                    if "artifacts" in backend:
+                        if backend["generated_inputs"] != function["generated_inputs"]:
+                            raise BackendError("source-checked project changed before backend capture")
+                        checked = backend["artifacts"]["checked"]
+                        if checked["sha256"] != function["checks"]["ir_to_rattle_mir"]["artifacts"]["bazel-bin/checked"]:
+                            raise BackendError("executable changed after shared verification")
+                        backend["observation"] = check_observation(
+                            project, checked["file"], strategy.entry, selected_tools, capture / "observation")
         ast_tools = AnTTTools(tools.antt_root, tools.antt, tools.antt_core, tools.timeout)
         preservation = assess_preservation(source_root, compilation_database, profiles, toolchain_lock,
                                             directory / "ast-preservation", ast_tools, **options)
@@ -207,6 +217,11 @@ def require_current_artifacts(report):
                     current = verdict_mir(mir["file"], backend["execution_root"], action)
                     if digest(mir) != digest({"file": mir["file"], **current}):
                         raise BackendError("retained MIR envelope differs from artifact")
+                if "checked" in backend["artifacts"]:
+                    observation = backend.get("observation")
+                    if not observation:
+                        raise BackendError("missing entry observation")
+                    require_current_observation(observation, backend, report["entry"]["arguments"])
                 for check in backend["checks"].values():
                     if sha256(check["log"]) != check["log_sha256"]:
                         raise BackendError("retained backend log changed")

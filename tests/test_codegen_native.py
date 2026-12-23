@@ -17,7 +17,7 @@ from cpp_contracts.verification.check import snapshot
 @unittest.skipUnless(os.environ.get("CODEGEN_REAL_TOOLS") == "1" or os.environ.get("CPP_CONTRACTS_EXECUTION_IMAGE"),
                      "requires pinned real Clang/AnTT environment")
 class ObservableEntryProofTests(unittest.TestCase):
-    """Actual extraction and kernel checks; these do not check machine code."""
+    """Actual source, kernel and literal instruction checks without process execution."""
 
     @classmethod
     def setUpClass(cls):
@@ -90,7 +90,12 @@ class ObservableEntryProofTests(unittest.TestCase):
                 backend = function["backend"]
                 for check in ("execution_root", "verified_mir_capture", "backend_notes_capture"):
                     self.assertEqual(backend["checks"][check]["status"], "checked", backend["checks"][check])
+                observation = backend["observation"]
+                self.assertEqual(observation["outcome"], "unproved", observation.get("reason"))
+                self.assertEqual(observation["checks"]["elaboration"]["status"], "checked")
+                self.assertEqual(observation["checks"]["both_kernels"]["status"], "checked")
                 artifacts = backend["artifacts"]
+                self.assertEqual(observation["elf_sha256"], artifacts["checked"]["sha256"])
                 for key in ("checked.verdict", "noted_executable"):
                     self.assertEqual(artifacts[key]["sha256"], artifacts["checked"]["sha256"])
                 program = (Path(backend["project"]) / "src/main.rt").read_text()
@@ -108,6 +113,22 @@ class ObservableEntryProofTests(unittest.TestCase):
         for relation in source["relations"]:
             self.assertEqual(relation["checks"]["both_kernels"]["status"], "checked")
         self.assertTrue(require_current_artifacts(report))
+        from cpp_contracts.executable.codegen.elf import reify_elf
+        from cpp_contracts.executable.codegen.observation import check_observation
+        for config, offset, declined in zip(report["configurations"], (1, 5), ("decodes_load", "decodes_return"), strict=True):
+            function, = [f for p in config["profiles"] for f in p["functions"]]
+            backend = function["backend"]
+            executable = Path(backend["artifacts"]["checked"]["file"])
+            symbol, = [s for s in reify_elf(executable)["symbols"] if s["name"] == "checked::main"]
+            changed = bytearray(executable.read_bytes())
+            changed[symbol["offset"] + offset] ^= 1
+            path = self.artifacts / (declined + ".elf")
+            path.write_bytes(changed)
+            result = check_observation(backend["project"], path, EntryConfig((41,)), tools, self.artifacts / declined)
+            check = result["checks"]["elaboration"]
+            self.assertEqual(check["exit_code"], 1)
+            self.assertIn(f"TypeMismatch: in `{declined}`", Path(check["log"]).read_text())
+            self.assertNotIn("both_kernels", result["checks"])
 
     def test_entry_source_contract_is_checked_by_both_kernels(self):
         project, manifest = self.generate("valid-entry", (41,))

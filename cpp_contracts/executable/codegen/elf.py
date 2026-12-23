@@ -90,14 +90,29 @@ def reify_elf(path):
         alignments=alignments, phdr=phdrs[-1], phnum=phnum, symbols=symbols, relocations=relocations)
 
 
+def _literal_layout(model, data):
+    """Reify the whole file and the parser's expected result in both checkers."""
+    if hashlib.sha256(data).hexdigest() != model["sha256"]:
+        raise BackendError("ELF changed during reification")
+
+    def record(values):
+        return "record { " + " ".join(f"{k} = {str(v).lower()};" for k, v in values.items()) + " }"
+
+    source = _byte_definitions("elf_bytes", data)
+    names = [f"segment_{index}" for index in range(len(model["segments"]))]
+    for name, segment in zip(names, model["segments"]):
+        source += f"\nabbrev {name} : Segment\n{name} = {record(segment)}\n"
+    source += "\nabbrev pub expected : Elf\nexpected = record {\n  kind = Kind.dyn;\n"
+    source += f"  entry = {model['entry']};\n  segments = [ " + ", ".join(names) + " ];\n"
+    source += "  emptySegments = [];\n  alignments = [ " + ", ".join(map(str, model["alignments"])) + " ];\n"
+    source += f"  phdr = {model['phdr']};\n  phnum = {model['phnum']};\n  executableStack = false;\n  interpreter = none;\n}}\n"
+    return source, names
+
+
 def elf_parser_goal(path):
     """Return untrusted candidate data and an exact pinned-model parse goal."""
     model = reify_elf(path)
     data = Path(model["file"]).read_bytes()
-    if hashlib.sha256(data).hexdigest() != model["sha256"]:
-        raise BackendError("ELF changed during reification")
-    def record(values):
-        return "record { " + " ".join(f"{k} = {str(v).lower()};" for k, v in values.items()) + " }"
     source = """from RattleGenerated.Prelude use ThisTarget
 mod Elf {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ
@@ -110,14 +125,9 @@ from std.Bool use false, true, ◌&&◌
 from std.Option use none, some
 from std.Path use refl, ◌≡◌
 
-""" + _byte_definitions("elf_bytes", data)
-    names = [f"segment_{index}" for index in range(len(model["segments"]))]
-    for name, segment in zip(names, model["segments"]):
-        source += f"\nabbrev {name} : Segment\n{name} = {record(segment)}\n"
-    source += "\nabbrev pub expected : Elf\nexpected = record {\n  kind = Kind.dyn;\n"
-    source += f"  entry = {model['entry']};\n  segments = [ " + ", ".join(names) + " ];\n"
-    source += "  emptySegments = [];\n  alignments = [ " + ", ".join(map(str, model["alignments"])) + " ];\n"
-    source += f"  phdr = {model['phdr']};\n  phnum = {model['phnum']};\n  executableStack = false;\n  interpreter = none;\n}}\n"
+"""
+    layout, names = _literal_layout(model, data)
+    source += layout
     source += "\npub parses : parse (file_of elf_bytes) ≡ some expected\nunfolding x86_user_unfold\nparses = refl\n"
     predicate = "(λ (it : Segment). it.writable && it.executable ≡ false)"
     no_wx = f"All-nil {predicate}"
