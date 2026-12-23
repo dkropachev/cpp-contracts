@@ -273,11 +273,19 @@ The resulting registers leave user mode. Linux dispatch on the model's
 `syscallContext` reduces to the `exitGroup` operation with the source status
 and the usual return continuation.
 
-This trace supplies successful identity translations for the stack slot
-and assumes that the write is visible with no interference. It does not
-prove the loader establishes these addresses, fetch or reachability from
-`_start`, the seccomp decision, process termination, or the complete compiler
-and link witnesses. The kernel input is the fresh literal component project.
+The same syscall context also enters the Linux model's `syscall`. The
+`isolated` state selects a single root thread with the default allow-all
+seccomp filter, no other processes or file mappings, no pending group exit
+and no thread cleanup hooks. The `Ends` witness permits only reads of that
+unchanged state before a thread exit. It checks the resulting final status
+against the low byte of the source result. Replacing the filter with
+`killProcess` must invalidate the witness.
+
+The trace assumes successful identity translations for the stack slot and
+visibility of the write with no interference. It leaves loader placement,
+instruction fetch, reachability from `_start`, establishment of the isolated
+state, scheduling, general termination and the complete compiler and link
+witnesses open. The kernel input is the fresh literal component project.
 The earlier full-program kernel failures remain separate and unresolved.
 
 The regression changes the immediate, return opcode, call displacement

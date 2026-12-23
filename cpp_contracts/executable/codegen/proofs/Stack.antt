@@ -48,6 +48,25 @@ abbrev execute_at : CpuModel → Regs → Instr → ℕ → Prog (Unit × Regs)
 execute_at cpu r insn len =
     dispatch insn (record { cpu = cpu; start = r }) (record r { rip = ofNat 64 (toNat r.rip + len) })
 
+-- A single root thread with no other process or mapped files. The new
+-- task has no exit hooks and its seccomp filter permits every syscall.
+-- This is a hypothesis about the state at exit, not a reachability claim.
+abbrev isolated : State → State
+isolated x = record x {
+  isRoot = true; groupExit = none; threads = [ 0 ];
+  tasks = [ KernelTask-new 0 (1 # 64) (0 # 64) (0 # 64) ];
+  sharers = []; otherSpaces = []; mm = record x.mm { files = [] };
+}
+
+-- The only permitted requests are reads of the same state. A returned
+-- user context, a failure or an unmodelled call cannot finish this path.
+pub data Ends (x : State) : M UserRegs → Type 0 where
+  read_state : {k : State → M UserRegs} → Ends x (k x)
+       → Ends x (KernelProg.ask (KernelReq.getModify (λ y. y)) k)
+  finished : {last : State → ThreadEnd interface State}
+       → ((last x).status ≡ some (ExitStatus.exited (ofNat 8 status)))
+       → Ends x (KernelProg.exit (KernelExit.thread last))
+
 abbrev pub StackResult : CpuModel → UserConfig → Regs → Contents → Bool → Type 0
 StackResult cpu h r memory choice =
     (at_main : Regs) × Trace (execute_at cpu (initial h r)
@@ -70,19 +89,25 @@ StackResult cpu h r memory choice =
          → linux_dispatch A scope i (syscallContext sys entered)
            ≡ kernel_bind (toWord (exitGroup i (ExitStatus.exited (ofNat 8 status))))
               (syscallReturn i (syscallContext sys entered)))
+    × ((A : Allocator) (scope : Scope) (x : State)
+         → Ends (isolated x) (linux_syscall A scope 0 (syscallContext sys entered)))
 
 pub stack_result : (cpu : CpuModel) (h : UserConfig) (r : Regs) (memory : Contents) (choice : Bool) (v : Vendor)
   → StackResult (record cpu { vendor = v }) h r memory choice
 unfolding x86_user_unfold
 stack_result cpu h r memory true Vendor.intel =
     (_, step (step (step (step done))), refl, refl, _, refl, refl, _, step (step (step done)),
-     refl, refl, refl, _, refl, refl, _, refl, refl, _, refl, refl, refl, refl, λ A scope i. refl)
+     refl, refl, refl, _, refl, refl, _, refl, refl, _, refl, refl, refl, refl, (λ A scope i. refl),
+     λ A scope x. read_state (read_state (finished refl)))
 stack_result cpu h r memory true Vendor.amd =
     (_, step (step (step (step done))), refl, refl, _, refl, refl, _, step (step (step done)),
-     refl, refl, refl, _, refl, refl, _, refl, refl, _, refl, refl, refl, refl, λ A scope i. refl)
+     refl, refl, refl, _, refl, refl, _, refl, refl, _, refl, refl, refl, refl, (λ A scope i. refl),
+     λ A scope x. read_state (read_state (finished refl)))
 stack_result cpu h r memory false Vendor.intel =
     (_, step (step (step (step done))), refl, refl, _, refl, refl, _, step (step (step done)),
-     refl, refl, refl, _, refl, refl, _, refl, refl, _, refl, refl, refl, refl, λ A scope i. refl)
+     refl, refl, refl, _, refl, refl, _, refl, refl, _, refl, refl, refl, refl, (λ A scope i. refl),
+     λ A scope x. read_state (read_state (finished refl)))
 stack_result cpu h r memory false Vendor.amd =
     (_, step (step (step (step done))), refl, refl, _, refl, refl, _, step (step (step done)),
-     refl, refl, refl, _, refl, refl, _, refl, refl, _, refl, refl, refl, refl, λ A scope i. refl)
+     refl, refl, refl, _, refl, refl, _, refl, refl, _, refl, refl, refl, refl, (λ A scope i. refl),
+     λ A scope x. read_state (read_state (finished refl)))
