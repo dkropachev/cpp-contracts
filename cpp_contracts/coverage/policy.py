@@ -147,11 +147,18 @@ def bootstrap(report, synchronization, *, library=None):
 
 def check(report, baseline, *, library=None):
     """Reparse/lint current source and compare it with the immutable backlog."""
+    return _check(report, baseline, library=library)
+
+
+def _check(report, baseline, *, library, lint_results=None):
+    """Optionally expose the fresh lint to the CLI for retention."""
     if baseline.get("schema_version") != 1 or baseline.get("kind") != "annotation-baseline":
         raise CoverageError("requires schema-1 annotation-baseline")
     if baseline.get("baseline_fingerprint") != digest({k: v for k, v in baseline.items() if k != "baseline_fingerprint"}):
         raise CoverageError("baseline fingerprint mismatch")
     checked = lint(report, library=library)
+    if lint_results is not None:
+        lint_results.append(checked)
     if checked["status"] != "passed":
         return {"schema_version": 1, "kind": "annotation-coverage", "status": "failed",
                 "diagnostics": checked["diagnostics"], "lint": checked,
