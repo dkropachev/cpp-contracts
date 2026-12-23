@@ -26,7 +26,8 @@ class NativeLifetimeTests(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
-        retained=os.environ.get('CPP_CONTRACTS_NATIVE_LIFETIME_ARTIFACTS')
+        retained=(os.environ.get('CPP_CONTRACTS_NATIVE_LIFETIME_ARTIFACTS')
+                  or os.environ.get('CPP_CONTRACTS_TEST_ARTIFACTS'))
         if retained:
             cls.artifacts=Path(retained);cls.artifacts.mkdir(parents=True,exist_ok=False)
         else:
