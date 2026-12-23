@@ -48,7 +48,12 @@ FULL_PROOF_FILES = ("test_composition_native.py", "test_verification.py", "test_
 # source mutation while the exact owned Bazel build is held. This does not
 # attest to Rattle/kernel child liveness. The full matrix remains manual.
 PROOF_SHARDS = {
-    "cli-positive": ("test_cli_proof.CliProofTests.test_real_cli_positive_and_freshness",),
+    "cli-positive": (
+        "test_cli_proof.CliProofTests.test_real_cli_positive_and_freshness",
+        "test_lifetime_native.NativeLifetimeTests.test_actual_body_closure_cleanup_and_independent_emitter",
+        "test_lifetime_native.NativeLifetimeTests.test_four_source_cleanup_paths_have_checked_nonvacuous_outcomes",
+        "test_lifetime_native.NativeLifetimeTests.test_native_double_cleanup_has_checked_model_witness_and_wrong_outcome_rejects",
+    ),
     "cli-violation": ("test_cli_proof.CliProofTests.test_real_cli_checked_violation",),
     "source-freshness": (
         "test_verification.VerificationTests.test_actual_during_bazel_build_source_change_invalidates_fresh_report",
@@ -67,7 +72,11 @@ SUPPORT = {"source": ("contract_fixture.py", "cli_process.py", "isolated_case.py
            "proof": ("cli_process.py", "test_composition_native.py", "fixtures/codegen/observable.cc"), "full": ("cli_process.py",)}
 
 
+CLEANUP_INPUTS = ("test_lifetime_native.py", "test_lifetime_components.py",
+                  "fixtures/lifetime-native/src/cases.cc", "fixtures/lifetime-native/support.hh")
 PROOF_SELECTION_INPUTS = {
+    "bounded": CLEANUP_INPUTS,
+    "cli-positive": CLEANUP_INPUTS,
     "preservation-exceptional": ("test_preservation_full_mir.py", "test_lifetime_components.py",
         "fixtures/lifetime/driver.cc", "fixtures/lifetime/src/cases.cc",
         "fixtures/preservation/exceptional-scope.json", "fixtures/preservation/exceptional-contracts.nonbinding.hpp"),
