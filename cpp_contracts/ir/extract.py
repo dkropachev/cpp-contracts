@@ -38,8 +38,8 @@ class Lowerer:
         self.variables = {}
         self.loop_depth = 0
         self.allocation_replacements = allocation_replacements
-        # Filled by the shared extractor before lower(), never inferred from a
-        # function entry merged across observing translation units.
+        # Extensions receive an isolated context for the active parse. Scalar
+        # lowering uses the live source directly.
         self.source_context = None
         self.native_lifecycle_definitions = ()
 
@@ -638,16 +638,17 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                             supporting_entries[identity] = entry
                         else:
                             previous["dependency_fingerprint"] = entry["dependency_fingerprint"]
-                    compilation_context = {
-                        "profile_id": profile["id"], "context": context,
-                        "translation_unit": evidence["file"], "working_directory": directory,
-                        "arguments": list(arguments), "dependencies": copy.deepcopy(evidence["dependencies"]),
-                        "native_roles": copy.deepcopy(evidence["native_roles"]),
-                        "toolchain": copy.deepcopy(inputs["toolchain"]),
-                        "profile_input_fingerprint": profile["input_fingerprint"],
-                        "source_revision": inputs["source_revision"], "source_dirty": inputs["source_dirty"]}
-                    if selected_definitions:
-                        compilation_context["selected_definitions"] = list(selected_definitions)
+                    if extension is not None or native_lifecycle_owners:
+                        compilation_context = {
+                            "profile_id": profile["id"], "context": context,
+                            "translation_unit": evidence["file"], "working_directory": directory,
+                            "arguments": list(arguments), "dependencies": copy.deepcopy(evidence["dependencies"]),
+                            "native_roles": copy.deepcopy(evidence["native_roles"]),
+                            "toolchain": copy.deepcopy(inputs["toolchain"]),
+                            "profile_input_fingerprint": profile["input_fingerprint"],
+                            "source_revision": inputs["source_revision"], "source_dirty": inputs["source_dirty"]}
+                        if selected_definitions:
+                            compilation_context["selected_definitions"] = list(selected_definitions)
                     lifecycle_descriptors = ()
                     if native_lifecycle_owners:
                         compilation_context["native_lifecycle_owners"] = list(native_lifecycle_owners)
@@ -679,7 +680,8 @@ def extract_ir(source_root, compilation_database, profiles, toolchain_lock, *, s
                         if entry and admitted:
                             try:
                                 lowerer = lowerer_class(clang, tu, source, entry, allocation_replacements)
-                                lowerer.source_context = copy.deepcopy(compilation_context)
+                                if extension is not None:
+                                    lowerer.source_context = copy.deepcopy(compilation_context)
                                 lowerer.native_lifecycle_definitions = copy.deepcopy(lifecycle_descriptors)
                                 parameters, result_type, body = lowerer.lower(cursor)
                                 observation = {"parameters": parameters, "result_type": result_type, "body": body,
