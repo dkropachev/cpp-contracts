@@ -109,15 +109,17 @@ class Reader:
             return {'kind': 'Code', 'bytes': list(raw), 'relocations': relocs}
         if tag in [1, 2]:
 
+            remaining = 65536
+
             def run():
+                nonlocal remaining
                 raw = self.packed(8)
                 zeros = self.word(8)
-                if len(raw) + zeros > 65536:
+                if len(raw) + zeros > remaining:
                     raise Refusal('rope span above64KiB')
+                remaining -= len(raw) + zeros
                 return raw + b'\x00' * zeros
             raw = b''.join(self.listed(run))
-            if len(raw) > 65536:
-                raise Refusal('rope above64KiB')
             return {'kind': names[tag], 'bytes': list(raw), 'pointers': self.listed(self.pointer), 'align': self.word(8)}
         return {'kind': names[tag], 'size': self.word(8), 'align': self.word(8)}
 
@@ -135,13 +137,18 @@ def data_file(data, decode):
     return value
 
 def reify_object(path):
+    return _read_object(path, limit=65536, visit=None)
+
+
+def _read_object(path, *, limit, visit):
+    """Keep small literals for proof generation or visit one checked block at a time."""
     path = Path(path).resolve(strict=True)
-    if path.stat().st_size > 65536:
-        raise Refusal('RTO bound64KiB')
+    if path.stat().st_size > limit:
+        raise Refusal(f'RTO bound{limit // 1024}KiB')
     with path.open('rb') as stream:
-        raw = stream.read(65537)
-    if len(raw) > 65536:
-        raise Refusal('RTO bound64KiB')
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise Refusal(f'RTO bound{limit // 1024}KiB')
     line, sep, rest = raw.partition(b'\n')
     parts = line.split(b' ')
     if not sep or len(parts) != 3 or parts[0] != b'rattle' or (parts[2] != b'object'):
@@ -210,14 +217,30 @@ def reify_object(path):
     blocks = []
     if sum(idx['lengths']) != len(block_data):
         raise Refusal('incomplete/extra object blocks')
-    for length in idx['lengths']:
+    checksums = bytearray()
+    def visit_block(reader, ordinal):
+        count = reader.compact()
+        if count > len(reader.data) - reader.at:
+            raise Refusal('definition count beyond bounded block')
+        for position in range(count):
+            visit(ordinal, position, reader.definition())
+
+    for ordinal, length in enumerate(idx['lengths']):
         block = block_data[at:at + length]
-        values = data_file(block, lambda rr: rr.listed(rr.definition))
-        defs += values
-        blocks.append({'offset': offset + at, 'length': length, 'literal': list(block), 'definitions': values})
+        checksums.extend(block[-8:])
+        if visit is None:
+            values = data_file(block, lambda rr: rr.listed(rr.definition))
+            defs += values
+            blocks.append({'offset': offset + at, 'length': length, 'literal': list(block), 'definitions': values})
+        else:
+            data_file(block, lambda rr: visit_block(rr, ordinal))
         at += length
-    if list(b''.join((bytes(x['literal'][-8:]) for x in blocks))) != idx['checksums']:
+    if list(checksums) != idx['checksums']:
         raise Refusal('stored checksum list does not select these blocks')
     if listing_imports != idx['imports']:
         raise Refusal('listing and index import candidate mismatch')
+    if visit is not None:
+        return {'sha256': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw),
+                'compiler': parts[1].decode('ascii'), 'depth': depth,
+                'versions': versions_, 'imports': idx['imports'], 'blocks': len(idx['lengths'])}
     return {'kind': 'untrusted-complete-small-RTO-candidate', 'file': str(path), 'sha256': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw), 'literal': list(raw), 'envelope': {'compiler_source_hash': parts[1].decode('ascii'), 'kind': 'object', 'versions_literal': list(encoded_versions), 'versions_candidate': versions_, 'limits_literal': list(limits_file), 'max_type_depth_candidate': depth, 'object_payload_offset': offset}, 'object': {'definitions': defs, 'imports': idx['imports']}, 'object_payload_literal': list(payload), 'front_literal': list(front), 'listing_tail_literal': list(tail), 'index_literal': list(index_file), 'index': idx, 'blocks': blocks, 'listing_head_literal': list(head), 'listing_candidate': listing, 'listing_import_candidates': listing_imports, 'checked_roots': [], 'outcome': 'unproved', 'checksum_validation': 'component file checksums and import sums matched; page data and kernel decoder equalities remain unproved', 'origin': 'Absent from RTO; not an IsPiece/HasOrigin witness.'}
