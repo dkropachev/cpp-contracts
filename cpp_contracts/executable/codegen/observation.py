@@ -22,10 +22,10 @@ from .entry import EntryConfig
 ROOTS = ("source_contract", "entry_precondition", "entry_contract", "parses",
          "executable_range", "decodes_load", "decodes_return", "writes_result",
          "decodes_call", "targets_main", "decodes_exit", "exit_argument", "stack_result")
-SCOPE = "literal scalar call, stack return and syscall dispatch at a selected mapping"
+SCOPE = "literal scalar call, stack return and modeled exit for an isolated root at a selected mapping"
 PENDING = ("symbol selection and instruction boundaries", "reachability from _start",
            "loader placement, stack translation and memory replies", "instruction fetch and interference",
-           "seccomp, Linux process effects and termination")
+           "Linux state at syscall entry, other seccomp policies, scheduling and process progress")
 STACK = Path(__file__).parent / "proofs" / "Stack.antt"
 IMPORTS = """from X86.Base.Address use Loc, Loc-place, Contents, Contents-write, Contents-read
 from X86.Base.Size use Size32Up
@@ -45,7 +45,12 @@ from X86.State.Regs use HiddenRegs-initial
 from X86.State.Mode use Regs-inUserMode
 from X86User.Machine.Entry use syscallContext
 from X86User.Abi.Limits use ELF_ET_DYN_BASE
-from X86User.Linux.Kernel use dispatch as linux_dispatch
+from X86User.Linux.Kernel use dispatch as linux_dispatch, syscall as linux_syscall
+from X86User.Linux.State use State, KernelTask-new
+from X86User.Linux.Monad use M
+from X86User.Linux.Interface use interface
+from X86User.Machine.KernelProg use KernelProg, KernelReq, KernelExit, ThreadEnd
+from X86.State.Regs use UserRegs
 from X86User.Linux.Return use syscallReturn
 from X86User.Linux.Monad use toWord
 from X86User.Machine.KernelProg use bind as kernel_bind

@@ -1,5 +1,92 @@
 # Code-generation evidence development
 
+This component is **unproved**. No checked executable-preservation result has
+been produced. Issue 16 remains open. The accepted route is
+[closed generated Rattle](../route.md), with the pinned x86-64/Linux backend.
+
+`cpp_contracts.executable.codegen.assess` orchestrates the existing fresh-source
+verifier and AST-model preservation assessment. It accepts the source root,
+compilation database, profiles, toolchain lock, fresh output directory, concrete
+`ProofTools`, explicit `entry=EntryConfig((41,))` machine-domain arguments and
+source/profile selection options. It accepts no saved report,
+handwritten Rattle counterpart, command or claimed proof status as its input.
+
+Two independent full-verification runs use dev and O3 with whole-program
+optimization. Both disable whole-build retries. Individual generator declines
+can still select another generator; actual notes must remain visible. A preset
+describes the pinned policy, not proof that every function was optimized. The
+shared verifier owns bounded backend configuration, generation and checking.
+
+`ObservableScalarStrategy` implements that verifier's public adapter protocol.
+It delegates the independent source serializer and executable emitter to
+`ScalarStrategy`; the selected function keeps its original universal
+`result ≡ specs.source ...` contract. The generated `main() -> u8` calls that
+function on the configured arguments and returns its result modulo 256. Its
+postcondition states equality to the same encoded source computation modulo
+256. The entry adds checked source-precondition and source-contract instances;
+it cannot narrow the original function's input domain or assume its contract.
+An entry outside the original precondition fails the actual checker.
+
+Actual accepted-image development checks are retained under
+`build/observable-entry-7702-v2`: 11 tests passed with no skips, including actual
+Clang extraction and AnTT plus both kernels for the universal source contract
+and concrete entry obligations. The selected entry-contract proof has 199
+transitive dependencies, 16 native answers and no axioms. The source body is
+`return x + 1`, the entry argument is 41, and the precondition excludes unsigned
+overflow. Argument 4294967295 fails with `NoProofFound`. These source checks do
+not yet check the generated entry's MIR or its emitted machine code.
+
+A later focused dev run completed the fresh source obligations, full Rattle
+MIR proof/build and action capture with all six checks returning zero. The
+collector retained actual verified MIR and an ELF whose noted replay matched
+the published verdict bytes. A separate complete-cache inspection ran both
+kernels but returned 3: the proved kernel reached its default 50-million-step
+task limit in a heap lemma. It emitted no requested theorem statements or
+transitive censuses. That failed result is retained unchanged.
+
+A finite 200-million-step retry used the same complete producer DAG and exact
+17 cache inventories. Both kernels completed without limited tasks and printed
+all 11 requested roots with axiom-free transitive censuses. The selected
+function has 18,461 dependencies, main has 18,575, and `Program.theorem` has
+46,461. The latter states `IsVerified` for the actual quoted crates and entry.
+The whole command still returned 1: its final global guard rejected loaded
+`Prim.Axiom.ac` and `Prim.Axiom.lem`. The raw failure and scoped root statements
+are retained separately. No axiom allowlist or dependency removal was used.
+O3 and the artifact-specific backend refinement remain unproved.
+
+After a successful shared full check, the collector reads its actual Bazel
+`RattleVerdict` action and transitive inputs. Sliced, trial, foreign-image,
+axiom-bearing and unproved actions are rejected. It replays the action with
+only its output changed and `--mir` added, retaining the actual verified MIR.
+Another replay changes only the output and adds `--notes`, retaining a separate
+executable and compiler fallback diagnostics for that invocation. Diagnostics
+absent from the original build are not attributed to it.
+It retains `checked`, `checked.verdict`, `checked.theorem`, compiler identity,
+arguments/environment, selected action inputs and logs. ELF bytes are captured
+without executing them.
+
+`checked.theorem` is the crate theorem. Its presence is not an independently
+checked instantiation of `IsBuiltFrom` or `IsCompiledFrom` for these bytes.
+Successful commands, hashes, ELF recognition and action graphs cannot discharge
+the outstanding preservation obligations.
+
+The AST-model assessment independently re-extracts the same original source.
+All three captured IR and typed-contract reports must agree exactly. Clang
+parsing/capture, model adequacy and IR reification remain explicit trust; this
+model-level component does not establish the whole C++/MIR bridge.
+
+Reports use `kind: codegen-development-assessment` and overall `outcome` of
+`unproved` or `tool-error`. Each configuration separately retains source
+verification outcomes and assumptions. Unsupported source, incomplete internal
+dependencies, absent tools and failed proof checks cannot become executable
+success. No source termination or eventual async completion is inferred.
+
+`require_current_artifacts` checks retained generated/backend inputs, compiler,
+output bytes and logs. It neither authenticates caller JSON nor certifies its
+semantic claims. New source assessment requires a fresh run. Parser and
+byte-mutation tests use synthetic metadata and inert files; they establish no
+optimization proof or successful Rattle invocation.
+
 `kernel_cache_closure(graph, target="//:checked")` derives every proof-cache
 output from the transitive producer DAG of the selected actual verdict. It
 retains library contract and theorem caches, checked logic and verdict caches;
@@ -14,6 +101,25 @@ ELF bytes into a mandatory `Compiles` goal. Its derived `IsBuiltFrom` root
 requires an actual proof of that goal. It does not extract erased compiler
 postconditions into proof terms. The concrete backend witness, typed compiler
 model environment, and equality to the quoted program remain missing.
+
+## Remaining acceptance
+
+- Complete O3 checks and regenerate both presets using the accepted environment and final
+  dependencies. The accepted bootstrap image is now available; issues 9 and 15
+  remain development dependencies in this branch.
+- Retain and independently inspect the actual source/IR/MIR relation, build
+  theorem instantiation, kernel evidence and exact emitted bytes.
+- Retain the generated observable entry's checked MIR relation and establish
+  its process claim through an artifact-specific backend refinement theorem.
+- Compose source-to-compiler-IR evidence with the selected backend theorem and
+  issue 17's ABI/link/runtime/process treatment.
+- Exercise incorrect transformation/body fixtures with real proof failures;
+  source, contract, model, compiler, flag, MIR and binary mutations must
+  invalidate affected evidence. A failed proof alone stays unproved.
+- Retain target/profile, pass policy and fallbacks, runtime settings, trusted
+  components, assumptions and unsupported boundaries.
+- Complete mandatory review/fix cycles, current checks, final dependency
+  integration and the final main-targeted PR before merge.
 
 ## Runtime export selection
 
@@ -118,6 +224,13 @@ outside the selected slice. The reader records their names, IDs and byte spans
 and refuses a match if a boundary appears in the selected identifiers.
 It cannot establish call closure inside opaque bodies.
 
+The source freshness job also calls `assess` on the observable unsigned
+increment with argument 41. It requires fresh dev and whole-program O3
+verification, compares the source inputs and ordered MIR units, checks each
+noted ELF against its own verdict and checks the scalar AST relation with
+both kernels. The test never executes the produced ELF. Machine-level
+preservation and a process theorem remain separate obligations.
+
 ### Source result in the loaded instruction bytes
 
 For a six-byte `checked::main` and the selected runtime tail, the collector
@@ -160,9 +273,43 @@ The resulting registers leave user mode. Linux dispatch on the model's
 `syscallContext` reduces to the `exitGroup` operation with the source status
 and the usual return continuation.
 
-This trace supplies successful identity translations for the stack slot
-and assumes that the write is visible with no interference. It does not
-prove the loader establishes these addresses, fetch or reachability from
-`_start`, the seccomp decision, process termination, or the complete compiler
-and link witnesses. The kernel input is the fresh literal component project.
+The same syscall context also enters the Linux model's `syscall`. The
+`isolated` state selects a single root thread with the default allow-all
+seccomp filter, no other processes or file mappings, no pending group exit
+and no thread cleanup hooks. The `Ends` witness permits only reads of that
+unchanged state before a thread exit. It checks the resulting final status
+against the low byte of the source result. Replacing the filter with
+`killProcess` must invalidate the witness.
+
+The trace assumes successful identity translations for the stack slot and
+visibility of the write with no interference. It leaves loader placement,
+instruction fetch, reachability from `_start`, establishment of the isolated
+state, scheduling, general termination and the complete compiler and link
+witnesses open. The kernel input is the fresh literal component project.
 The earlier full-program kernel failures remain separate and unresolved.
+
+The regression changes the immediate, return opcode, call displacement
+and syscall number separately. Each change must fail its decoding equation.
+An independent change to the saved return address must fail the stack trace.
+No generated or mutated ELF runs.
+
+
+## Checking the printed Program
+
+For each preset, the assessment now runs both kernels on the ordered input
+directories of the actual Bazel verdict. The scalar fixture has 17 directories.
+It requires the printed `Program.theorem` to match the complete expected
+`IsVerified` statement, including x86-64, type-depth limit, Linux system calls
+and loader, main ID, entry guarantee and all 14 quoted code references.
+The MIR comparison supplies the layer order. An independent lookup in the
+verdict cache identifies the single public code definition of each library.
+A numbered piece may own that definition.
+
+The report retains the checker command, log digest, whole exit, input hashes
+and selected statement. Freshness checks repeat the comparisons. Both phases
+must cover all directories, and the selected statement must have an empty
+axiom list. The known whole-command rejection for `Prim.Axiom.ac` and
+`Prim.Axiom.lem` stays visible as `global_rejection`. Other failures abort
+the assessment. The program result remains `unproved` in either case.
+The comparison checks names and context. It leaves literal code equality,
+the compiler witness and the link to the observed ELF open.

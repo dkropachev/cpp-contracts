@@ -70,16 +70,22 @@ jobs:
     with:
       selection: source-freshness
 
+  proof-codegen:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.proof_selection != 'preservation-exceptional' }}
+    uses: ./.github/workflows/proof-shard.yml
+    with:
+      selection: codegen
+
   proof-regressions:
     if: ${{ always() && (github.event_name != 'workflow_dispatch' || inputs.proof_selection != 'preservation-exceptional') }}
-    needs: [proof-cli-positive, proof-closed-calls, proof-cli-violation, proof-source-freshness]
+    needs: [proof-cli-positive, proof-closed-calls, proof-cli-violation, proof-source-freshness, proof-codegen]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
       - name: Require success from every proof shard
         env:
           PROOF_RESULTS: ${{ join(needs.*.result, ' ') }}
-        run: test "$PROOF_RESULTS" = "success success success success"
+        run: test "$PROOF_RESULTS" = "success success success success success"
 
   tool-freshness-regression:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.proof_selection != 'preservation-exceptional' }}

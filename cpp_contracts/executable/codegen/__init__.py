@@ -1,4 +1,15 @@
+"""Development capture of the selected closed-program backend route."""
+
+from .check import assess, require_current_artifacts
+from .theorem import match_theorem_layers, theorem_layers
 from .entry import EntryConfig, ObservableScalarStrategy
 from .closure import kernel_cache_closure
+from .elf import (
+    elf_parser_goal, raw_instruction_goal, reify_elf, scalar_abi_goal,
+    scalar_body_goal, scalar_cpu_goal, scalar_fragment_sources, scalar_object_goal)
 from .mir import mir_envelope, mir_interface_goal, reify_mir_function, scalar_arithmetic_goal, scalar_call_sources
-from .theorem import match_theorem_layers, theorem_layers
+
+__all__ = ["assess", "require_current_artifacts", "EntryConfig", "ObservableScalarStrategy",
+           "match_theorem_layers", "theorem_layers", "kernel_cache_closure", "elf_parser_goal", "raw_instruction_goal", "reify_elf",
+           "scalar_abi_goal", "scalar_body_goal", "scalar_cpu_goal", "scalar_fragment_sources",
+           "scalar_object_goal", "mir_envelope", "mir_interface_goal", "reify_mir_function", "scalar_arithmetic_goal", "scalar_call_sources"]

@@ -296,6 +296,9 @@ class ProofSelectionTests(unittest.TestCase):
             'test_verification.VerificationTests.test_actual_during_bazel_build_source_change_invalidates_fresh_report',
             'test_verification.VerificationTests.test_missing_checker_reports_tool_error_without_proof',
         ),
+        'codegen': (
+            'test_codegen_native.ObservableEntryProofTests.test_observable_entry_both_presets',
+        ),
     }
 
     def test_finite_selections_cover_the_same_proofs_as_the_local_bounded_suite(self):
