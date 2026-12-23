@@ -277,6 +277,7 @@ class ProofSelectionTests(unittest.TestCase):
         'cli-positive': (
             'test_cli_proof.CliProofTests.test_real_cli_positive_and_freshness',
             'test_lifetime_native.NativeLifetimeTests.test_caller_owned_unsigned_update_and_cleanup',
+            'test_getter_proof.GetterProofTests.test_getter_and_wrong_field',
             'test_lifetime_native.NativeLifetimeTests.test_actual_body_closure_cleanup_and_independent_emitter',
             'test_lifetime_native.NativeLifetimeTests.test_four_source_cleanup_paths_have_checked_nonvacuous_outcomes',
             'test_lifetime_native.NativeLifetimeTests.test_native_double_cleanup_has_checked_model_witness_and_wrong_outcome_rejects',
