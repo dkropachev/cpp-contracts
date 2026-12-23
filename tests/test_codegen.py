@@ -13,6 +13,9 @@ from cpp_contracts.executable.codegen.actions import (
 from cpp_contracts.verification.check import snapshot
 from cpp_contracts.executable.codegen import EntryConfig, ObservableScalarStrategy
 from cpp_contracts.executable.codegen.certificate import prepare_compilation_certificate
+from cpp_contracts.executable.codegen.elf import (
+    elf_parser_goal, raw_instruction_goal, reify_elf, scalar_abi_goal,
+    scalar_body_goal, scalar_cpu_goal, scalar_fragment_sources, scalar_object_goal)
 from cpp_contracts.executable.encoding import checksum
 from cpp_contracts.executable.codegen.mir import mir_envelope, mir_interface_goal, reify_mir_function, scalar_arithmetic_goal, scalar_call_sources
 
@@ -111,6 +114,102 @@ class LiteralMirInterfaceTests(unittest.TestCase):
                                ("arithmetic_id", True), ("caller_id", 2**64)):
                 with self.subTest(field=field), self.assertRaises(BackendError):
                     scalar_call_sources(candidate, candidate, **dict(kwargs, **{field: bad}))
+
+
+class LiteralElfTests(unittest.TestCase):
+    """Untrusted reification boundaries; actual semantic checks are separate."""
+
+    @staticmethod
+    def minimal_elf():
+        data = bytearray(4096)
+        data[:7] = b"\x7fELF\x02\x01\x01"
+        struct.pack_into("<HHIQQQIHHHHHH", data, 16,
+            3, 62, 1, 256, 64, 0, 0, 64, 56, 1, 64, 0, 0)
+        struct.pack_into("<IIQQQQQQ", data, 64, 1, 5, 0, 0, 0, 4096, 4096, 4096)
+        return data
+
+    def test_full_literal_includes_bytes_outside_selected_code(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "example.elf"
+            data = self.minimal_elf()
+            path.write_bytes(data)
+            first, before = elf_parser_goal(path)
+            data[-1] = 255
+            path.write_bytes(data)
+            second, after = elf_parser_goal(path)
+            self.assertEqual(first["segments"], second["segments"])
+            self.assertNotEqual(first["sha256"], second["sha256"])
+            self.assertNotEqual(before, after)
+            self.assertIn("parse (file_of elf_bytes) ≡ some expected", after)
+
+    def test_unsupported_target_and_writable_code_fail_explicitly(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "example.elf"
+            for offset, value in ((18, 183), (68, 7), (16, 2)):
+                data = self.minimal_elf()
+                data[offset] = value
+                path.write_bytes(data)
+                with self.subTest(offset=offset), self.assertRaises(BackendError):
+                    reify_elf(path)
+
+    def test_truncation_is_not_a_candidate_parse_certificate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "example.elf"
+            data = self.minimal_elf()
+            for length in (0, 63, 100, 4095):
+                path.write_bytes(data[:length])
+                with self.subTest(length=length), self.assertRaises(BackendError):
+                    reify_elf(path)
+
+    def test_body_expected_result_does_not_follow_changed_immediate(self):
+        model = {"symbols": [{"name": "checked::main", "offset": 12288,
+            "size": 6, "bytes": [184, 41, 0, 0, 0, 195]}]}
+        source = scalar_body_goal(model, result=42)
+        self.assertIn("MovAbs Rax 42", source)
+        self.assertIn("184, 41, 0, 0, 0, 195", source)
+        self.assertNotIn("MovAbs Rax 41", source)
+
+    def test_fragment_bundle_includes_every_declared_module_and_full_literal(self):
+        data = self.minimal_elf()
+        data[256:262] = bytes([184, 42, 0, 0, 0, 195])
+        # Three section records: null, symbol names and one function symbol.
+        struct.pack_into("<Q", data, 40, 1024)
+        struct.pack_into("<H", data, 60, 3)
+        names = b"\x00checked::main\x00"
+        data[768:768 + len(names)] = names
+        struct.pack_into("<IIQQQQIIQQ", data, 1088, 0, 3, 0, 0, 768, len(names), 0, 0, 1, 0)
+        struct.pack_into("<IIQQQQIIQQ", data, 1152, 0, 2, 0, 0, 800, 24, 1, 0, 8, 24)
+        struct.pack_into("<IBBHQQ", data, 800, 1, 2, 0, 1, 256, 6)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "fragment.elf"
+            path.write_bytes(data)
+            model, sources = scalar_fragment_sources(path, function_id=123, result=42)
+            declared = re.findall(r"pub mod (\w+)", sources["Lib.antt"])
+            self.assertEqual({name + ".antt" for name in declared}, set(sources) - {"Lib.antt"})
+            self.assertIn("execute_return", sources["Cpu.antt"])
+            self.assertIn("HasReturned", sources["Cpu.antt"])
+            self.assertIn("HasBody 123 none code", sources["Object.antt"])
+            self.assertIn("interface = interface", sources["Object.antt"])
+            data[-1] = 255
+            path.write_bytes(data)
+            changed, after = scalar_fragment_sources(path, function_id=123, result=42)
+            self.assertNotEqual(model["sha256"], changed["sha256"])
+            self.assertNotEqual(sources["Elf.antt"], after["Elf.antt"])
+            self.assertEqual(sources["Cpu.antt"], after["Cpu.antt"])
+
+    def test_fragment_rejects_ambiguous_rx_view_and_non_u8_main(self):
+        body = {"name": "checked::main", "address": 256, "offset": 256,
+                "size": 6, "bytes": [184, 42, 0, 0, 0, 195]}
+        segment = {"executable": True, "addr": 0, "fileSize": 4096, "offset": 0}
+        model = {"symbols": [body], "segments": [segment, dict(segment)]}
+        with self.assertRaises(BackendError):
+            raw_instruction_goal(model)
+        for result in (True, -1, 256, "42"):
+            with self.subTest(result=result), self.assertRaises(BackendError):
+                scalar_cpu_goal(model, result=result)
+        for function_id in (True, -1, 2**64):
+            with self.subTest(function_id=function_id), self.assertRaises(BackendError):
+                scalar_object_goal(model, function_id=function_id)
 
 
 class CertificateBindingTests(unittest.TestCase):
