@@ -29,6 +29,27 @@ def parsed_with_mutation(parse, clang, path, arguments, mutation):
         yield unit
 
 
+class ConfiguredCommandTests(unittest.TestCase):
+    def test_configured_command_rejects_mismatches(self):
+        driver = '/tool/bin/clang++'
+        flags = ['--target=x86_64-unknown-linux-gnu', '-march=x86-64-v3', '-std=gnu++23', '-O2']
+        def parse(args):
+            command = dict(directory='/source', file='unit.cc', arguments=args)
+            return compilation_arguments(command, Path('/source'), 'gnu++23', ['-O2'],
+                                         'x86_64-unknown-linux-gnu', 'x86-64-v3', '/resource',
+                                         configured_driver=driver)
+        original = [driver, *flags, '-c', 'unit.cc']
+        self.assertEqual(parse(original)[1][:-4], flags)
+        for extra in ['-std=c++23', '-march=native', '--target=other', '-O0', '-x', '@args',
+                      '-include-pch', '-working-directory=elsewhere', '-o', 'other.cc']:
+            with self.subTest(extra=extra), self.assertRaises(InventoryError):
+                parse([driver, *flags, extra, '-c', 'unit.cc'])
+        for args in [original[:-1] + ['other.cc'], ['/other/clang++', *original[1:]],
+                     [driver, *flags[:-1], '-c', 'unit.cc']]:
+            with self.subTest(args=args), self.assertRaises(InventoryError):
+                parse(args)
+
+
 class InventoryFixture(unittest.TestCase):
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()

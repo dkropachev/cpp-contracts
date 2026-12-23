@@ -477,8 +477,10 @@ class DurableInventory:
             for index, evidence in enumerate(profile["translation_units"]):
                 if index >= len(inputs["commands"]):
                     raise DurableError("durable journal has extra command contexts")
+                driver = report["toolchain"]["driver_executable"]["path"] if definitions.get("preserve_compilation_flags") else None
                 filename, arguments, _ = _arguments(inputs["commands"][index], source.root, dialect, flags,
-                    definitions["target"], definitions["cpu"], report["toolchain"]["resource_directory"])
+                    definitions["target"], definitions["cpu"], report["toolchain"]["resource_directory"],
+                    configured_driver=driver)
                 if evidence["file"] != source.path(filename):
                     raise DurableError("durable original command order differs")
                 if evidence["status"] == "parsed" and evidence["arguments"] != arguments:

@@ -20,6 +20,22 @@ flags are removed; the declared profile's dialect, target, CPU and mode flags
 are appended. This lets dev/debug profiles remove `NDEBUG` and release profiles
 define it even if the original build used another mode.
 
+For a CMake header probe, set `"preserve_compilation_flags": true` in a
+separate profile manifest. Declare one dialect and one mode, for example
+`"dialects": ["gnu++23"]` and `"modes": {"dev": ["-O2"]}`. The optimization
+level, dialect, explicit target and CPU must each appear exactly once in
+the command and match the manifest. The mode is a check on the supplied
+flags. No `-UNDEBUG` or other smoke override is appended.
+
+This opt-in path accepts the pinned absolute `clang++` driver, a limited set
+of CMake flags, optional trailing `-o output`, and a final `-c source`.
+It keeps the flag order and original working directory. Libclang receives
+the selected resource directory, working directory and C++ input language
+explicitly. Unsupported shapes fail closed. Ordinary and disk-backed
+inventories replay the same argument selection. The new profile and
+implementation affect fingerprints. Review generated binding updates
+before reusing any contract assessment.
+
 ```sh
 python3 -m cpp_contracts.inventory \
   --source-root /source \
