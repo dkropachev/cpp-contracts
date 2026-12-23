@@ -45,7 +45,7 @@ class _Bytes:
         return (count - 1, self.take(self.word(4))) if count else (0, b"")
 
 
-def _ty(reader):
+def _ty(reader, references=None):
     tag = reader.word(1)
     plain = ("Unit", "Bool", "Usize", "Isize", "RawPointer", "NonNull")
     if tag < len(plain):
@@ -55,30 +55,57 @@ def _ty(reader):
         names = ("U8", "U16", "U32", "U64", "U128", "I8", "I16", "I32", "I64", "I128")
         if integer < len(names):
             return "Ty.Int IntTy." + names[integer]
+    if tag == 9 and references is not None:
+        index = reader.compact()
+        if index >= len(references) or references[index]["kind"] != "Named":
+            raise BackendError("MIR type does not reference an available named term")
+        return f"Ty.Term {index}"
     raise BackendError("restricted MIR header supports only primitive scalar types")
 
 
-def _types(reader):
+def _types(reader, references=None):
     count, payload = reader.raw()
     items = _Bytes(payload)
     if count > len(payload):
         raise BackendError("MIR type count exceeds its literal span")
-    result = [_ty(items) for _ in range(count)]
+    result = [_ty(items, references) for _ in range(count)]
     if items.at != len(payload):
         raise BackendError("MIR type payload has trailing bytes")
     return result
 
 
-def _terms(reader):
+def _term_indices(reader, references):
+    count, payload = reader.raw()
+    if count > len(payload):
+        raise BackendError("MIR term argument count exceeds its literal span")
+    args = _Bytes(payload)
+    indices = [args.compact() for _ in range(count)]
+    if args.at != len(payload) or any(i >= len(references) or references[i]["kind"] == "Impl" for i in indices):
+        raise BackendError("invalid MIR term arguments or unresolved reference")
+    return indices
+
+
+def _terms(reader, references=None):
     count, payload = reader.raw()
     terms = _Bytes(payload)
     if count > len(payload):
         raise BackendError("MIR term count exceeds its literal span")
     result = []
     for _ in range(count):
-        if terms.word(1) != 0:
-            raise BackendError("restricted MIR terms support only primitive Type terms")
-        result.append("Term.«Type» (" + _ty(terms) + ")")
+        tag = terms.word(1)
+        if tag == 0:
+            ty = _ty(terms, references)
+            result.append("Term.«Type» (" + ty + ")")
+            if references is not None:
+                references.append({"kind": "Type", "type": ty})
+        elif references is not None and tag in (4, 8):
+            kind = "Named" if tag == 4 else "Impl"
+            identifier = terms.word(8)
+            indices = _term_indices(terms, references)
+            references.append({"kind": kind, "id": identifier, "arguments": indices})
+            result.append(f"Term.{kind} {identifier} {indices}")
+        else:
+            raise BackendError("unsupported MIR term for the selected reader")
     if terms.at != len(payload):
         raise BackendError("MIR term payload has trailing bytes")
     return result
@@ -91,6 +118,58 @@ def reify_mir_function(path, *, function_id, max_span=65536):
     stay opaque literals. Only zero-parameter primitive scalar headers with
     primitive Type terms and Start entry are supported.
     """
+    return _reify(path, function_id, max_span, None)
+
+
+def reify_mir_header(path, *, function_id, max_span=65536):
+    """Read a literal function with named terms and implementation references.
+
+    This opt-in reader follows the same bounded envelope and Start-entry rules
+    as the scalar reader. Term identifiers are recorded with their candidate declaration spans. No layout,
+    calling convention, resolution or Program membership follows from them.
+    """
+    references = []
+    candidate = _reify(path, function_id, max_span, references)
+    return {**candidate, "term_references": references, "abi": "unresolved"}
+
+
+def _items(reader, crates):
+    for crate in range(crates):
+        for kind in ("function", "declaration"):
+            count = reader.compact()
+            if count > (len(reader.data) - reader.at) // 13:
+                raise BackendError("MIR item count exceeds envelope bytes")
+            for index in range(count):
+                named_at = reader.at
+                id_ = reader.word(8)
+                name_bytes = reader.take(reader.compact())
+                try:
+                    name = name_bytes.decode("utf-8")
+                except UnicodeDecodeError as error:
+                    raise BackendError("MIR name is not UTF8") from error
+                item_at, payload = reader.packed()
+                yield kind, crate, index, id_, name, name_bytes, named_at, item_at, payload
+
+
+def _term_declarations(data, start, crates, references, max_span):
+    requested = {term["id"] for term in references if "id" in term}
+    found = {}
+    if requested:
+        reader = _Bytes(data)
+        reader.at = start
+        for item in _items(reader, crates):
+            kind, crate, index, identifier, name, _, offset, _, _ = item
+            if kind != "declaration" or identifier not in requested:
+                continue
+            if identifier in found or reader.at - offset > max_span:
+                raise BackendError("ambiguous or oversized MIR term declaration")
+            found[identifier] = {"id": identifier, "crate": crate, "index": index, "name": name,
+                                 "named_offset": offset, "named_size": reader.at - offset,
+                                 "named_sha256": hashlib.sha256(data[offset:reader.at]).hexdigest()}
+    return [found[i] for i in sorted(found)], sorted(requested - found.keys())
+
+
+def _reify(path, function_id, max_span, references):
     if type(function_id) is not int or not 0 <= function_id < 2**64:
         raise BackendError("the selected function identifier must be unsigned64")
     if type(max_span) is not int or not 0 < max_span <= 65536:
@@ -104,27 +183,16 @@ def reify_mir_function(path, *, function_id, max_span=65536):
     if crates > len(data):
         raise BackendError("MIR crate count exceeds literal input")
     matches = []
-    for crate in range(crates):
-        for kind in ("function", "declaration"):
-            count = reader.compact()
-            if count > (len(data) - reader.at) // 13:
-                raise BackendError("MIR item count exceeds envelope bytes")
-            for index in range(count):
-                named_at = reader.at
-                id_ = reader.word(8)
-                name_bytes = reader.take(reader.compact())
-                try:
-                    name = name_bytes.decode("utf-8")
-                except UnicodeDecodeError as error:
-                    raise BackendError("MIR name is not UTF8") from error
-                item_at, payload = reader.packed()
-                if kind == "function" and id_ == function_id:
-                    if reader.at - named_at > max_span:
-                        raise BackendError("selected Named<PackedFunction> exceeds64KiB limit")
-                    matches.append(dict(crate=crate, index=index, id=id_, name=name,
-                        name_bytes=list(name_bytes), named_offset=named_at,
-                        named_bytes=list(data[named_at:reader.at]), item_offset=item_at,
-                        item_bytes=list(data[item_at:reader.at]), payload=payload))
+    start = reader.at
+    for item in _items(reader, crates):
+        kind, crate, index, id_, name, name_bytes, named_at, item_at, payload = item
+        if kind == "function" and id_ == function_id:
+            if reader.at - named_at > max_span:
+                raise BackendError("selected Named<PackedFunction> exceeds64KiB limit")
+            matches.append(dict(crate=crate, index=index, id=id_, name=name,
+                name_bytes=list(name_bytes), named_offset=named_at,
+                named_bytes=list(data[named_at:reader.at]), item_offset=item_at,
+                item_bytes=list(data[item_at:reader.at]), payload=payload))
     if len(matches) != 1:
         raise BackendError("expected one unique selected MIR function identifier")
     candidate = matches[0]
@@ -132,11 +200,11 @@ def reify_mir_function(path, *, function_id, max_span=65536):
     parameters = function.compact()
     if parameters:
         raise BackendError("restricted MIR header requires zero generic parameters")
-    terms = _terms(function)
-    arguments = _types(function)
-    result = _ty(function)
+    terms = _terms(function, references)
+    arguments = _types(function, references)
+    result = _ty(function, references)
     signature_end = function.at
-    variables = _types(function)
+    variables = _types(function, references)
     if function.word(1) != 0:
         raise BackendError("restricted MIR header requires Start entry")
     body_count, body_bytes = function.raw()
@@ -153,6 +221,9 @@ def reify_mir_function(path, *, function_id, max_span=65536):
         arguments=arguments, result=result, variables=variables,
         body_count=body_count, body_bytes=list(body_bytes), interface_bytes=list(interface),
         status="unproved", scope="candidate selected span; no whole MIR/Program membership or emitted-object proof")
+    if references is not None:
+        declarations, missing = _term_declarations(data, start, crates, references, max_span)
+        candidate.update(term_declarations=declarations, missing_term_declarations=missing)
     return candidate
 
 

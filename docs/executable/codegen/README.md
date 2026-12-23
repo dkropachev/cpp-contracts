@@ -152,3 +152,28 @@ retains exit 1 and records that rejection. Other failure diagnostics require
 separate investigation. The outcome remains `unproved` even with a zero exit.
 Compare the verbatim statements with the expected types and verify the actual
 command, inputs, process and output hashes separately before using the evidence.
+
+### Offline allocator interface comparison
+
+Use `mir.reify_mir_header` to inspect a bounded nongeneric MIR function with
+primitive, named and implementation terms. The original scalar reader retains
+its restrictions. The extended reader accepts only backward references to
+supported terms. It records the offset, length and SHA256 of each matching
+named declaration, reports missing IDs and refuses duplicate matches.
+Declaration payloads and function bodies remain opaque.
+
+`declarations.compare_mir_declaration` takes the MIR path, an independently
+selected `function_id` and a function declaration from the decoded object.
+It checks the interface checksum, framing, name, ID, retained term prefix,
+parameter types and result type. Both headers must resolve their type
+references independently. The result includes all additional MIR terms,
+even for a zero-term object interface.
+
+For the retained calls fixture, the four global allocator definitions and four
+heap allocator imports have matching parameter and result types. Their object
+headers omit one or two terms present in the corresponding MIR function. None
+has an identical complete header payload. Host checks identify five distinct
+term declaration spans across the eight functions. They leave the role of
+the omitted terms, recipe availability, layout, ABI, provider selection,
+kernel decoding and whole Program correspondence open. These results cannot
+authorize a link, replace a scalar proof or supply default signatures.
