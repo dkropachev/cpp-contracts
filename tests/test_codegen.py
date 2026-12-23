@@ -21,6 +21,72 @@ from cpp_contracts.executable.encoding import checksum
 from cpp_contracts.executable.codegen.mir import mir_envelope, mir_interface_goal, reify_mir_function, scalar_arithmetic_goal, scalar_call_sources
 
 
+class ProgramContextTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.cache = self.root / "cache"
+        self.cache.mkdir()
+        self.layers = [{"crate": name, "lower": level}
+                       for name, level in (("checked", None), ("checked", 0), ("heap", None))]
+        self.mir = {"main": 42, "max_type_depth": 128,
+                    "layer_match": {"main": 42, "ordered_layers": self.layers}}
+        self.module("Quoted-checked")
+        self.module("Quoted-checked-lower0")
+        self.module("Quoted-heap", ".piece'64")
+
+    def module(self, name, suffix="", **changes):
+        module = name + suffix
+        item = {"name": "code", "private": False, "axiom": False, "kind": "def",
+                "kernel": {"def": module + ".code"}, **changes}
+        interface = {"exports": [{"spelling": "code", "global": 0, "pub": True}], "globals": [item]}
+        path = self.cache / (module + ".oantt")
+        path.write_text(f"--@ module {module}\n--@ library {name}\n--@ interface {json.dumps(interface)}\n")
+        return path
+
+    def test_piece_is_a_unique_public_definition_in_its_own_library(self):
+        from cpp_contracts.executable.codegen.program import _statement
+
+        expected = _statement(self.cache, self.mir)
+        self.assertIn('"Quoted-heap.piece\'64.code"', expected)
+        extra = self.module("Quoted-heap")
+        with self.assertRaisesRegex(BackendError, "ambiguous"):
+            _statement(self.cache, self.mir)
+        extra.unlink()
+        for change in ({"private": True}, {"axiom": True}, {"kernel": {"def": "Quoted-heap.code"}}):
+            self.module("Quoted-heap", ".piece'64", **change)
+            with self.assertRaisesRegex(BackendError, "invalid quoted"):
+                _statement(self.cache, self.mir)
+        path = self.module("Quoted-heap", ".piece'64")
+        path.write_text(path.read_text().replace("library Quoted-heap", "library Quoted-core"))
+        with self.assertRaisesRegex(BackendError, "quotation module"):
+            _statement(self.cache, self.mir)
+
+    def test_context_mutations_with_fresh_log_hashes_fail(self):
+        from cpp_contracts.executable.codegen.program import _read, _statement
+
+        log = self.root / "program.log"
+        summary = ('"cache": 3 modules checked; not checked: 0 files with statements alone, '
+                   '0 second files with the same items; not read: 0 other files')
+        def read(statement):
+            lines = ["kernel: new", summary, "kernel: proved", summary, "checked: 9 items", statement,
+                     "-- it rests on 7 other items; items that took an answer from native code: 1; axioms: none"]
+            log.write_text("\n".join(lines) + "\n")
+            return _read(self.root, ["cache"], self.mir,
+                         {"log": str(log), "log_sha256": sha256(log), "exit_code": 0})
+
+        statement = _statement(self.cache, self.mir)
+        self.assertEqual(read(statement)["outcome"], "unproved")
+        for old, new in (("x86_64", "aarch64"), ("128", "64"), ("42", "43"), ("linux_loader", "other"),
+                         ("main-guarantee", "other"), ("piece'64", "piece'63"), ("lower0", "lower1")):
+            with self.subTest(old=old), self.assertRaisesRegex(BackendError, "Program statement"):
+                read(statement.replace(old, new))
+        self.layers.reverse()
+        with self.assertRaisesRegex(BackendError, "Program statement"):
+            read(statement)
+
+
 class LiteralMirInterfaceTests(unittest.TestCase):
     """Untrusted span extraction, not full-file or Program proof fixtures."""
 

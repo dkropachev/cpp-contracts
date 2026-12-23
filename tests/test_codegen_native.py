@@ -102,6 +102,13 @@ class ObservableEntryProofTests(unittest.TestCase):
                 self.assertIn("let observed = verified(41u32)", program)
                 mir = artifacts["verified_mir"]
                 self.assertEqual(mir["layer_match"]["theorems"][-1]["sha256"], artifacts["checked.theorem"]["sha256"])
+                program_check = backend["program"]
+                self.assertEqual(len(program_check["inputs"]), 17)
+                self.assertEqual(program_check["result"]["outcome"], "unproved")
+                statement, = program_check["result"]["root_records"]
+                self.assertEqual(statement["name"], "Program.theorem")
+                self.assertEqual(len(mir["layer_match"]["ordered_layers"]), 14)
+                self.assertEqual(program_check["result"]["kernel_exit"], program_check["run"]["exit_code"])
                 identities.append((config["source_inputs_fingerprint"], mir["main"],
                                    [layer["unit_sha256"] for layer in mir["layer_match"]["ordered_layers"]]))
         self.assertEqual(len(identities), 2)
@@ -145,6 +152,13 @@ class ObservableEntryProofTests(unittest.TestCase):
         from cpp_contracts.executable.codegen import observation as proof
 
         backend = dev["profiles"][0]["functions"][0]["backend"]
+        altered = copy.deepcopy(backend["program"])
+        altered["result"]["root_records"][0]["statement"] += " changed"
+        from cpp_contracts.executable.codegen.program import require_current_program
+        graph = action_graph(Path(backend["artifacts"]["action_graph"]["file"]).read_text())
+        with self.assertRaisesRegex(BackendError, "changed Program evidence"):
+            require_current_program(dict(backend, program=altered), graph, dev["tools"]["binaries"]["antt-core"],
+                                    backend["artifacts"]["verified_mir"])
         stack = proof.STACK.read_text()
         saved = "saved_ip = Loc-place slot (ofNat 64 (ELF_ET_DYN_BASE + site_address + 5))"
         task = "KernelTask-new 0 (1 # 64) (0 # 64) (0 # 64)"

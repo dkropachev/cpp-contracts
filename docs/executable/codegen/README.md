@@ -292,3 +292,24 @@ The regression changes the immediate, return opcode, call displacement
 and syscall number separately. Each change must fail its decoding equation.
 An independent change to the saved return address must fail the stack trace.
 No generated or mutated ELF runs.
+
+
+## Checking the printed Program
+
+For each preset, the assessment now runs both kernels on the ordered input
+directories of the actual Bazel verdict. The scalar fixture has 17 directories.
+It requires the printed `Program.theorem` to match the complete expected
+`IsVerified` statement, including x86-64, type-depth limit, Linux system calls
+and loader, main ID, entry guarantee and all 14 quoted code references.
+The MIR comparison supplies the layer order. An independent lookup in the
+verdict cache identifies the single public code definition of each library.
+A numbered piece may own that definition.
+
+The report retains the checker command, log digest, whole exit, input hashes
+and selected statement. Freshness checks repeat the comparisons. Both phases
+must cover all directories, and the selected statement must have an empty
+axiom list. The known whole-command rejection for `Prim.Axiom.ac` and
+`Prim.Axiom.lem` stays visible as `global_rejection`. Other failures abort
+the assessment. The program result remains `unproved` in either case.
+The comparison checks names and context. It leaves literal code equality,
+the compiler witness and the link to the observed ELF open.

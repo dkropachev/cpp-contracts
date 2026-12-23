@@ -10,6 +10,7 @@ from cpp_contracts.verification.backend import BackendConfig, validate_verdict_a
 
 from .observation import check_observation, require_current_observation
 from .theorem import verdict_mir
+from .program import check_program, require_current_program
 from .actions import (BackendError, action_graph, input_snapshot,
                       mir_arguments, notes_arguments, sha256, verdict_action)
 
@@ -49,7 +50,8 @@ def _collect(project, tools, directory):
     root = roots[0].resolve(strict=True)
     graph = project / "rattle-actions.json"
     graph_hash = sha256(graph)
-    action = verdict_action(action_graph(graph.read_text()))
+    parsed_graph = action_graph(graph.read_text())
+    action = verdict_action(parsed_graph)
     inputs = input_snapshot(root, action)
     executable = (root / action["arguments"][0]).resolve(strict=True)
     compiler = {"file": str(executable), "sha256": sha256(executable)}
@@ -79,12 +81,15 @@ def _collect(project, tools, directory):
     with (project / "bazel-bin/checked").open("rb") as stream:
         if stream.read(4) != b"\x7fELF":
             raise BackendError("verdict output is not an ELF artifact")
+    program = None
+    if "verified_mir" in artifacts:
+        program = check_program(parsed_graph, root, artifacts["verified_mir"], tools, directory)
     if (sha256(graph) != graph_hash or snapshot(project) != before or input_snapshot(root, action) != inputs
             or sha256(executable) != compiler["sha256"]):
         raise BackendError("generated project, compiler or verdict inputs changed")
     return {"outcome": "unproved", "checks": checks, "project": str(project), "generated_inputs": before,
             "execution_root": str(root), "action": action, "compiler": compiler,
-            "backend_inputs": inputs, "artifacts": artifacts,
+            "backend_inputs": inputs, "artifacts": artifacts, "program": program,
             "scope": "verdict/MIR/artifact capture; build-theorem composition remains unproved"}
 
 
@@ -119,7 +124,7 @@ def assess(source_root, compilation_database, profiles, toolchain_lock, output_d
                   "nontrivial entry/process claim reaching the selected source target",
                   "ABI/link/runtime/process composition", "accepted toolchain and dependency integration"],
               "trusted_components": ["Clang/extraction and declared semantics", "pinned Rattle driver/frontend/backend implementation",
-                  "AnTT elaborator/kernels/native Nat", "Bazel action graph, filesystem publication and digest implementation"],
+                  "AnTT elaborator/kernels/native nat, list, char and string", "Bazel action graph, filesystem publication and digest implementation"],
               "progress": "no source termination or async completion claim"}
     lock = json.loads(Path(toolchain_lock).read_text())
     try:
@@ -219,6 +224,10 @@ def require_current_artifacts(report):
                     current = verdict_mir(mir["file"], backend["execution_root"], action)
                     if digest(mir) != digest({"file": mir["file"], **current}):
                         raise BackendError("retained MIR envelope differs from artifact")
+                    require_current_program(backend, action_graph(graph.read_text()),
+                                            configuration["tools"]["binaries"]["antt-core"], mir)
+                elif backend.get("program") is not None:
+                    raise BackendError("Program check without a MIR capture")
                 if "checked" in backend["artifacts"]:
                     observation = backend.get("observation")
                     if not observation:
