@@ -1,4 +1,4 @@
-# Check the private proof-image consumer
+# Check the proof-image consumer
 
 This issue13 companion checks the proof consumer's own `packages:read` workflow
 token. The publisher's `packages:write` download is a separate check. Merge and
@@ -60,7 +60,20 @@ authenticated pull and successful runtime preflight. A queued run, local probe,
 fixture test or artifact alone is insufficient. The artifact is retained30days.
 No proof-image variable, package visibility or personal-token scope is changed.
 
-This validates same-repository consumption only. A Seastar-fork workflow still
-needs an explicit package Actions-access grant and its own authenticated pull.
-The package remains private. Full issue13 stays in PR28: real proof regressions,
+This validates the same-repository consumer invocation. The actual published
+package is public: anonymous manifest and small config-blob reads returned200,
+with the exact accepted hashes. The user explicitly authorized using that
+existing public image pinned by digest; no visibility or personal-token scope
+change was made. Public consumption requires no package Actions-access grant.
+This read-token run establishes functional pull/runtime behavior, not private-only
+access enforcement. A downstream Seastar-fork CI invocation must still be run
+and checked on its own inputs. Full issue13 stays in PR28: real proof regressions,
 manual full verification, downstream suites and fork policy CI remain required.
+
+Actual retained consumer run [50660354887](https://github.com/dkropachev/cpp-contracts/actions/runs/50660354887)
+passed at reviewed6f23c3b. It pulled manifest
+`sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e`,
+checked config7702, installed lock, all six binary hashes, runtime commands and
+C++23 syntax, and completed owned-container cleanup. Artifact17380365552
+retains the exact result until2027-01-19; this remains environment evidence,
+without a full source-linked verification claim.

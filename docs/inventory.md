@@ -288,6 +288,42 @@ Cache consumers must also use the profile `input_fingerprint` and toolchain
 `lock_fingerprint`; a ready annotation or an inventoried function is never proof
 evidence. `source_revision` and function names are insufficient cache keys.
 
+Some nested macros give CAPI an intermediate spelling location while the native
+AST diagnostic retains the entire expansion stack. The exact endpoint lookup
+remains the first path. Its fallback only enumerates stacks containing the real
+expansion and intermediate spelling anchors; those shared anchors cannot select
+a declaration. A guarded native matcher must independently match the genuine
+CAPI declaration kind, qualified name, raw/canonical function type and supported
+namespace/linkage context, returning exactly one complete recorded owner stack.
+Repeated or constraint-different same-signature matches remain unsupported.
+Unknown contexts, incomplete transport, root overlap and missing constraint
+coverage retain their existing failures.
+
+The fallback prepares metadata before publishing each TU receipt, deduplicates
+selectors and prepares the complete deterministic query census before the first
+supplement. Version 2 packs exact typed selectors into bounded native
+`decl(eachOf(...))` commands with independent alphabetic binding discriminators.
+A native record must name exactly one planned discriminator from its command;
+all matching occurrences remain separate, including repeated/shared anchors.
+Unknown/multiple tags, truncation, zero and ambiguous matches retain strict
+refusals. Transport labels never become callable identities.
+
+Packing retains the existing 960-owner, 65536-character command, 256KiB aggregate,
+128-command and output bounds. Commands are partitioned into guarded transactions
+only when all caps hold. The plain-data pre-query plan records every selector,
+label, command, transaction and stable fingerprint before execution, and enters
+normalized fact identity. Observers can retain it even when a later query fails.
+It performs no frontend replay for each declaration. Supplemental diagnostic-only raw outputs
+and complete query receipts are retained in `native_roles.macro_owner_evidence`;
+they contain no process addresses and remain part of exact fresh-report and
+historical-replay comparison. The toolchain receipt binds the helper bytes,
+transport version and bounds. Every supplemental seal is checked independently;
+its complete original input context and transport caller/framing/flags must
+equal the base transaction. This includes availability-only dependencies,
+preprocessing, VFS, diagnostics and tools, so bytes cannot change between
+otherwise valid transactions. This mechanism supplies declaration-role evidence,
+not a body, annotation readiness, proof or an expansion of annotation scope.
+
 ## Python integration and checks
 
 `cpp_contracts.inventory.inventory(source_root, compilation_database, profiles,
@@ -317,3 +353,20 @@ private/unnamed types, generic/zero-parameter lambdas, macros, repeated includes
 profile visibility and failure handling. Mutation checks cover source,
 macro-dependency, command and post-parse disk changes. They do not claim a
 whole-library Seastar inventory or any proof result.
+
+Associated-role capture holds a private lexical query session across its base
+query and supplemental macro-owner batches. It reuses only original-buffer
+semantic-read preparation and one verified frozen-overlay CAPI replay. Each
+actual query still rereads original CAPI buffers and preprocessing/diagnostics,
+discovers current driver-only availability, reads probe bytes, verifies owned
+overlay bytes and physical aliases, runs closed dependency replay, compares
+diagnostics, and rechecks tools/caller and context before and after execution.
+A changed closure is rejected rather than adopted. Public `capture_query` calls
+each own a fresh session; no cache crosses TUs or capture lifetimes.
+
+The existing TU epoch token tracks wrapper lifetime only. It does not represent
+a native reparse revision. Session reuse separately verifies original invocation,
+parsed bytes, preprocessing and diagnostics. The CAPI wrapper has no reparse
+method; tests use the official native reparse API to demonstrate that a changed
+AST at the same handle/epoch is rejected, while an unchanged reparse can retain
+identical evidence. Disposed/replaced TUs are rejected before native access.

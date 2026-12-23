@@ -150,18 +150,14 @@ It never prunes other containers, runners, images or tags. The accepted local
 image and prepared archive are retained. Check the actual run's terminal state;
 a cancellation request is not a successful publication.
 
-First GHCR publication defaults to private. This helper does not change package
-visibility, broaden personal-token scopes, or configure the proof-image variable.
-Before variable usage, verify actual publishing-repository association and an
-authenticated `packages:read` pull from the intended repository workflow. A
-Seastar-fork consumer additionally needs explicit package Actions access; common
-ownership does not establish it. Public visibility is an irreversible settings
-change and is not required by this issue. See [GitHub package access controls](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility).
-
-Only after actual identity and consumer-access checks, configure the repository
-variable to the receipt's `ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:...`
-manifest reference. Full issue #13 acceptance still requires real bounded proof
-regressions, manual full verification, downstream suites and fork policy CI.
+GitHub defaults a newly created package to private; an existing package can
+have different visibility. The helper changes no visibility or personal-token
+scopes. Actual package access must be observed rather than inferred from that
+default. The completed publication below is publicly readable, and the user
+authorized that existing public image pinned by digest. Public pulls require no
+package Actions-access grant. The separate read-token consumer demonstrates
+functional use without establishing private-only enforcement. See
+[GitHub package access controls](https://docs.github.com/en/packages/learn-github-packages/configuring-a-packages-access-control-and-visibility).
 
 ## First actual publication attempt
 
@@ -206,3 +202,24 @@ successful workflow without a matching receipt still fails. Controller exception
 persist `status: failed` and a failure diagnostic before ownership-checked
 cleanup. A listener exit 0 or historical `running` state cannot establish success.
 No automatic retry is added: a new reviewed, prepared attempt is required.
+
+
+## Actual verified publication and selected access policy
+
+Attempt003 used reviewed merge6f23c3b and the unchanged accepted image.
+[Run50651331799](https://github.com/dkropachev/cpp-contracts/actions/runs/50651331799)
+completed successfully. Its immutable registry manifest is
+`sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e`;
+its referenced config remains accepted7702. The exact source archive, all11
+uncompressed layer identities and installed lock matched the full remote
+roundtrip. Controller exit0, owned runner/container cleanup and the retained
+publication receipt all completed. Artifact17379228736 retains the matching
+receipt until2027-01-19. Earlier attempts001/002 remain preserved failures.
+
+The actual package is public; anonymous manifest and config-blob reads matched
+the published identities. The user chose this existing public image pinned by
+digest. No visibility mutation, personal-token scope broadening or new upload
+was required for that choice. The separate [consumer](toolchain-consumer.md)
+passed functional pull/runtime/cleanup checks. Publication and runtime identity
+are supplementary evidence; original issue13 still requires source-linked CLI
+proofs, bounded hosted regressions, full manual verification and downstream CI.
