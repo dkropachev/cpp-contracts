@@ -115,6 +115,7 @@ class CompositionTests(unittest.TestCase):
 
     def test_already_dirty_loader_and_limits_changes_invalidate_captures(self):
         for i, name in enumerate(("x86-model/x86-user/antt/X86User/Abi/Elf.antt",
+                                  "rattle/compiler/base/specs/Item.antt",
                                   "rattle/compiler/limits/src/lib.rt")):
             with self.subTest(name=name):
                 path = self.rattle / name
