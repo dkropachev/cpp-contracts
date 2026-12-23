@@ -86,9 +86,6 @@ class Emit:
 
     def observe_getter(self,node,*,entry=False):
         from .entry import getter_expression
-        key=(node['dependency'],entry)
-        existing=next((o for o in self.observations if o['key']==key),None)
-        if existing is not None:return existing
         base=node.get('self')
         if not base or base.get('op')!='symbol' or node['arguments']:
             raise Unsupported('Rattle getter needs an exact imported receiver')
@@ -101,6 +98,14 @@ class Emit:
         target=self.functions.get(node['dependency'])
         if target is None:raise Unsupported('Rattle getter source body absent')
         self.scalar(target['result_type'])
+        # Repeated postconditions can share a getter execution only after
+        # checking each occurrence's receiver, arguments and result type.
+        from cpp_contracts.contracts.expressions import same
+        if base['type'].get('kind') != 'record' or not same(node['type'], target['result_type']):
+            raise Unsupported('getter observation has a different receiver or result type')
+        key=(node['dependency'],entry)
+        existing=next((o for o in self.observations if o['key']==key),None)
+        if existing is not None:return existing
         expression=getter_expression(target,self.contracts.get((self.profile_id,target['id'])),receiver.type)
         previous=self.environment;self.environment={target['parameters'][0]['id']:receiver}
         try:

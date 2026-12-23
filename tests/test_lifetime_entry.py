@@ -175,6 +175,19 @@ class BorrowedEntryTests(unittest.TestCase):
         self.assertIn(' == 2u64 {',text)
         self.assertEqual(view.encoding()['status'],'obligations emitted; no checked verdict')
 
+    def test_repeated_getter_still_requires_the_original_typed_receiver(self):
+        call = {'op': 'model-call', 'dependency': 'unit-get', 'arguments': [], 'type': U32,
+                'self': {'op': 'symbol', 'name': 'self', 'type': {'kind': 'record', 'id': RECORD['id']}}}
+        for encoder in self.models():
+            original = encoder.observe_getter(call)
+            self.assertIs(encoder.observe_getter(copy.deepcopy(call)), original)
+            for edit in ({'arguments': [call]}, {'type': BOOL}, {'self': None},
+                         {'self': dict(call['self'], name='input')},
+                         {'self': dict(call['self'], type={'kind': 'record', 'id': 'other'})}):
+                with self.subTest(encoder=type(encoder).__name__, edit=edit), self.assertRaises(Unsupported):
+                    encoder.observe_getter({**call, **edit})
+            self.assertEqual(encoder.observations, [original])
+
     def test_incorrect_independent_write_changes_the_differential_trace(self):
         report,contracts=operands()
         class WrongWrite(Emit):

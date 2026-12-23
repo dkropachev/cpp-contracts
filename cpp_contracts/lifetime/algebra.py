@@ -197,10 +197,6 @@ class Reify:
         from .entry import getter_expression, static_store_bound
         if self.entry_layout is None:
             raise Unsupported('model-call requires a represented borrowed receiver')
-        key = (node['dependency'], entry)
-        existing = next((o for o in self.observations if o['key'] == key), None)
-        if existing is not None:
-            return existing
         base = node.get('self')
         if (not base or base.get('op') != 'symbol' or node['arguments']):
             raise Unsupported('getter observation needs its exact sole borrowed receiver')
@@ -214,6 +210,15 @@ class Reify:
         if target is None:
             raise Unsupported('getter canonical source body is absent')
         self.scalar(target['result_type'])
+        # Repeated postconditions can share a getter execution only after
+        # checking each occurrence's receiver, arguments and result type.
+        from cpp_contracts.contracts.expressions import same
+        if base['type'].get('kind') != 'record' or not same(node['type'], target['result_type']):
+            raise Unsupported('getter observation has a different receiver or result type')
+        key = (node['dependency'], entry)
+        existing = next((o for o in self.observations if o['key'] == key), None)
+        if existing is not None:
+            return existing
         expression = getter_expression(target, self.contracts.get((self.profile_id,target['id'])), receiver.type)
         previous = self.environment
         self.environment = {target['parameters'][0]['id']:receiver}
