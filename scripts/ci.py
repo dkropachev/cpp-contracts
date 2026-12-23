@@ -22,6 +22,7 @@ from proof_resources import inspect_resources
 
 
 SOURCE_FILES = ("test_inventory_instantiated.py", "test_inventory.py", "test_contracts.py", "test_coverage.py", "test_ir.py",
+    "test_codegen.py",
     "test_durable_inventory.py", "test_native_macro_owners.py", "test_native_query_session.py",
     "test_composition.py", "test_composition_evidence.py", "test_composition_interfaces.py",
     "test_composition_literal.py", "test_composition_selected.py", "test_checked_interfaces.py",
