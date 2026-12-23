@@ -262,7 +262,7 @@ class ClosedCallTests(unittest.TestCase):
         before = input_snapshot(root, {"inputs": caches})
         log = self.out / "program.log"
         show = [word for name in CALL_ROOTS for word in ("--show", name)]
-        run = invoke([self.tools.antt_core, "--kernel", "both", "-j", "2", "--process-memory", "10GiB",
+        run = invoke([self.tools.antt_core, "--kernel", "both", "-j", "4", "--process-memory", "10GiB",
                       "--step-limit", "200000000", "--allow-native-ext", "nat,list,char,string", *show, *caches],
                      root, log, timeout=1800)
         save(self.out / "program.json", {"run": run, "inputs": before, "outcome": "unproved"})
