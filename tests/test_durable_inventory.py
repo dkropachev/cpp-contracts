@@ -140,6 +140,29 @@ class DurableInventoryTests(unittest.TestCase):
         with gzip.open(self.output / 'inventory.json.gz', 'rt') as stream:
             return json.load(stream)
 
+    def test_configured_profile_preserves_build_flags_through_replay(self):
+        manifest = json.loads((ENVIRONMENT / 'profiles.json').read_text())
+        manifest.update(dialects=['gnu++23'], modes={'dev': ['-O2']}, preserve_compilation_flags=True)
+        profiles = self.base / 'configured.json'
+        profiles.write_text(json.dumps(manifest))
+        flags = ['-I.', '-DKEEP_ME', '--target=' + manifest['target'], '-march=' + manifest['cpu'],
+                 '-O2', '-std=gnu++23', '-Wall']
+        with (self.root / 'api.hh').open('a') as stream:
+            stream.write('\n#if defined(__STRICT_ANSI__) || !defined(KEEP_ME)\n#error wrong profile\n#endif\n')
+        for command in self.commands:
+            command['arguments'] = [shutil.which('clang++'), *flags, '-o', command['file'] + '.o',
+                                    '-c', command['file']]
+        self.commands_path.write_text(json.dumps(self.commands))
+        inputs = (self.root, self.commands_path, profiles, ENVIRONMENT / 'toolchain.lock.json')
+        expected = inventory(*inputs)
+        profile = expected['profiles'][0]
+        self.assertEqual(profile['status'], 'inventoried', profile['reason'])
+        for unit in profile['translation_units']:
+            self.assertEqual(unit['arguments'][:-4], flags)
+        inventory_durable(self.output, *inputs)
+        with open_inventory(self.output) as stored:
+            self.assertEqual(stream_digest(stored.report), digest(expected))
+
     def test_full_multitu_report_and_profile_fingerprint_equivalence(self):
         expected = self.extract()
         self.extract(durable=True)

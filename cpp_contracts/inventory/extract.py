@@ -872,7 +872,42 @@ def _raw_arguments(command):
     return arguments
 
 
-def _arguments(command, root, profile, mode_flags, target, cpu, resource_directory=None):
+def _configured_flags(arguments, filename, directory, profile, mode_flags, target, cpu, driver):
+    """Replay a single CMake C++ configuration without applying smoke overrides."""
+    compiler = Path(arguments[0])
+    if not compiler.is_absolute() or compiler.name != "clang++" or compiler.resolve() != Path(driver):
+        raise InventoryError("configured command needs the pinned absolute clang++ driver")
+    if (len(arguments) < 3 or arguments[-2] != "-c"
+            or (directory / arguments[-1]).resolve() != filename):
+        raise InventoryError("configured command must end in -c and the named source")
+    flags = arguments[1:-2]
+    if len(flags) >= 2 and flags[-2] == "-o" and not flags[-1].startswith("-"):
+        flags = flags[:-2]
+    if len(mode_flags) != 1 or not re.fullmatch(r"-O[0-3]", mode_flags[0]):
+        raise InventoryError("configured mode needs a single optimization level")
+    for prefix, expected in (("-std=", profile), ("--target=", target), ("-march=", cpu),
+                             ("-O", mode_flags[0][2:])):
+        if [flag for flag in flags if flag.startswith(prefix)] != [prefix + expected]:
+            raise InventoryError("configured command disagrees with profile for " + prefix)
+    # Restrict this route to plain CMake flags. In particular, do not strip
+    # unknown options or let another input, config file or language override in.
+    for i, flag in enumerate(flags):
+        if flag == "-isystem" and i + 1 < len(flags) and Path(flags[i + 1]).is_absolute():
+            continue
+        if i and flags[i - 1] == "-isystem" and Path(flag).is_absolute():
+            continue
+        if len(flag) > 2 and flag.startswith(("-D", "-U", "-I")):
+            continue
+        if re.fullmatch(r"-W[\w=#-]+", flag) or flag.startswith(("-std=", "--target=", "-march=", "-O")):
+            continue
+        if flag not in {"-fstack-clash-protection", "-fno-semantic-interposition",
+                        "-fvisibility=hidden", "-gz", "-g"}:
+            raise InventoryError("unsupported configured compiler argument: " + flag)
+    return flags
+
+
+def _arguments(command, root, profile, mode_flags, target, cpu, resource_directory=None, *,
+               configured_driver=None):
     arguments = _raw_arguments(command)
     directory = Path(command["directory"])
     directory = (root / directory).resolve() if not directory.is_absolute() else directory.resolve()
@@ -880,6 +915,13 @@ def _arguments(command, root, profile, mode_flags, target, cpu, resource_directo
     filename = (directory / filename).resolve() if not filename.is_absolute() else filename.resolve()
     if not arguments or Path(arguments[0]).name in {"ccache", "sccache", "env"}:
         raise InventoryError("compilation database needs an unwrapped compiler command")
+    if configured_driver is not None:
+        if resource_directory is None:
+            raise InventoryError("configured command requires the pinned Clang resource directory")
+        flags = _configured_flags(arguments, filename, directory, profile, mode_flags, target, cpu,
+                                  configured_driver)
+        return filename, [*flags, "-resource-dir=" + resource_directory,
+                          "-working-directory=" + str(directory), "-x", "c++"], directory
     cleaned, skip = [], False
     for argument in arguments[1:]:
         if skip:
@@ -976,6 +1018,9 @@ def _inventory(source_root, compilation_database, profiles, toolchain_lock, *, s
         raise InventoryError("this inventory schema supports Linux x86-64 GNU profiles")
     declared = {f"{dialect}-{mode}": (dialect, flags)
                 for dialect in profile_data["dialects"] for mode, flags in profile_data["modes"].items()}
+    configured = profile_data.get("preserve_compilation_flags", False)
+    if type(configured) is not bool or (configured and len(declared) != 1):
+        raise InventoryError("preserve_compilation_flags requires a boolean and a single configured profile")
     selected = set(declared) if selected_profiles is None else set(selected_profiles)
     if not selected <= declared.keys():
         raise InventoryError("unknown profile(s): " + ", ".join(sorted(selected - declared.keys())))
@@ -1023,7 +1068,8 @@ def _inventory(source_root, compilation_database, profiles, toolchain_lock, *, s
             for command in commands:
                 filename, arguments, directory = _arguments(command, source.root, dialect, flags,
                                                              profile_data["target"], profile_data["cpu"],
-                                                             toolchain["resource_directory"])
+                                                             toolchain["resource_directory"],
+                                                             configured_driver=driver["path"] if configured else None)
                 tu_source = Source(source.root, include_prefixes, directory, exclude_prefixes)
                 tu_source.native_role_backend = toolchain["native_role_backend"]
                 exclusion = source.exclusion(filename)
