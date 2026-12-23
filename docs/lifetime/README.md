@@ -741,6 +741,25 @@ component on represented inputs. It assumes entry with a live, initialized
 field and valid access. It cannot certify a C++ caller, infer a sidecar
 contract, or establish correctness of an original native executable.
 
+## Reading through a const subobject getter
+
+`lower_member(..., getters=...)` accepts a map from a callee USR to an
+`InlineGetter`. Supply the records, source buffers and arguments for
+`observe_borrowed_getter` from the same live capture. The lowerer checks the
+reviewed path and each definition again when it reaches the call. It requires
+the call to use a direct field of the enclosing object, with matching source
+buffer, declaration, const receiver conversion, type and layout. It rejects
+an expression summary for the same call.
+
+The emitted load starts at cell 8 and adds each byte offset in receiver
+order, including nonvirtual base adjustments. The sum must fit a 64-bit word.
+The receipt records the body digests, terminal field and individual offsets.
+Each callee must directly return the selected scalar or the next const
+getter in the chain. The result remains conditional on a live and initialized
+subobject path, a valid scalar representation and permission to read it.
+This does not cover mutable access, union activation, constructor effects,
+virtual dispatch or other internal calls.
+
 ## Borrowed nonvirtual member components
 
 `cpp_contracts.lifetime.member.capture_members` reads a selected set of

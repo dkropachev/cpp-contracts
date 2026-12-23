@@ -98,7 +98,7 @@ class Summary:
     role: str  # expression, statement or return
 
 
-def lower_member(projection, usr, *, reviewed_digest, summaries=None):
+def lower_member(projection, usr, *, reviewed_digest, summaries=None, getters=None):
     """Lower a reviewed method into Lifetime.Code. No implicit call intrinsics.
 
     Receiver cells use 8 plus the byte offset. Cells 0..3 are control and
@@ -112,6 +112,8 @@ def lower_member(projection, usr, *, reviewed_digest, summaries=None):
     fields = projection["layout"]["fields"]
     assumptions, variables = [], {}
     summaries = summaries or {}
+    getters = getters or {}
+    reads = []
 
     def summary(node, role):
         key = digest(node)
@@ -152,6 +154,13 @@ def lower_member(projection, usr, *, reviewed_digest, summaries=None):
             # Expressions have no writes. Preserve short circuit selection.
             return expr("select", value(left), value(right), lit(0))
         if kind == "CallExpr":
+            if node["usr"] in getters:
+                getter = getters[node["usr"]]
+                require(type(getter) is InlineGetter and digest(node) not in summaries,
+                        "ambiguous or invalid inline getter rule")
+                term, receipt = getter.lower(projection["layout"], method, node)
+                reads.append(receipt)
+                return term
             return summary(node, "expression")
         raise IRError("unsupported member expression " + kind)
 
@@ -192,6 +201,75 @@ def lower_member(projection, usr, *, reviewed_digest, summaries=None):
         steps.append(code("finish", 1, lit(0), lit(0)))
     else:
         require(steps and body["children"][-1]["kind"] == "ReturnStmt", "missing member result")
-    return dict(id=method["id"], program=seq(*steps), assumptions=assumptions,
+    return dict(id=method["id"], program=seq(*steps), assumptions=assumptions, inline_reads=reads,
                 receiver="live complete object, initialized fields, exclusive access, no lifetime transition",
                 source_acceptance=False, status="unproved")
+
+
+@dataclass(frozen=True)
+class InlineGetter:
+    """Clang bodies and independent review pins for a const subobject call.
+
+    Keep the observations until lowering. A precomputed address, a cached
+    success flag or a replacement Expr cannot stand in for the getter body.
+    """
+    records: dict
+    buffers: dict
+    selection: dict
+
+    def lower(self, layout, caller, call):
+        from .borrowed_paths import observe_borrowed_getter
+
+        def operand(node):
+            require(len(node["children"]) == 1, "expected one getter receiver")
+            return node["children"][0]
+
+        resolved = observe_borrowed_getter(self.records, self.buffers, **self.selection)
+        method = resolved["method"]
+        scalar = resolved["scalar"]
+        require(resolved["size_bytes"] == {"bool": 1, "unsigned long": 8}[scalar]
+                and call["type"] == scalar and call["usr"] == method["usr"]
+                and call["callee_type"] == method["canonical_signature"],
+                "different inline getter type or definition")
+        function = operand(call)
+        require(function["kind"] == "MemberRefExpr" and function["usr"] == method["usr"],
+                "getter call does not reference the selected definition")
+        receiver = operand(function)
+        record = self.records[resolved["receiver"]]
+        ty = record["identity"]["cpp"]
+        require(receiver["type"] == "const " + ty, "getter receiver qualification differs")
+        if receiver["kind"] == "UnexposedExpr":
+            receiver = operand(receiver)
+        require(receiver["kind"] == "MemberRefExpr" and not receiver["children"]
+                and receiver["type"] in (ty, "const " + ty), "expected direct subobject receiver")
+        field = layout["fields"].get(receiver["usr"])
+        require(field and field["type"] == ty and not any(field["qualifiers"].values())
+                and field["size"] == record["size_bytes"], "different inline getter subobject")
+        owners = [r for r in self.records.values() if r["identity"] == layout["identity"]]
+        require(len(owners) == 1 and owners[0]["size_bytes"] == layout["size_bytes"]
+                and owners[0]["align_bytes"] == layout["align_bytes"], "different enclosing object")
+        declaration = owners[0]["declaration"]["source_slice"]
+        source = caller["source"]["source_slice"]
+        require(declaration["buffer"] == source["buffer"]
+                and declaration["buffer_sha256"] == source["buffer_sha256"]
+                and declaration["begin_offset"] <= source["begin_offset"]
+                and source["end_offset"] <= declaration["end_offset"], "different enclosing definition")
+        edges = [f for f in owners[0]["fields"] if f["usr"] == receiver["usr"]]
+        require(len(edges) == 1 and edges[0]["record"] == resolved["receiver"]
+                and edges[0]["parent_usr"] == layout["identity"]["usr"]
+                and edges[0]["canonical_signature"] == ty and edges[0]["bit_field"] is False
+                and edges[0]["offset_bits"] == 8 * field["offset"]
+                and edges[0]["size_bytes"] == field["size"]
+                and edges[0]["declared_CV_mutable"] == field["qualifiers"],
+                "unresolved subobject declaration")
+        # Retain the individual nonvirtual base and field adjustments in Code.
+        offsets = [field["offset"], *(step["edge"]["offset_bits"] // 8 for step in resolved["edges"])]
+        require(8 + sum(offsets) < 2**64, "getter address exceeds logical word")
+        address = lit(8)
+        for offset in offsets:
+            address = expr("add", 2**64, address, lit(offset))
+        receipt = dict(callee=method["canonical_inventory_id"], field=receiver["usr"],
+                       call_digest=digest(call), records_digest=self.selection["reviewed_digest"],
+                       bodies=list(self.selection["reviewed_body_digests"]), offsets=offsets,
+                       terminal=resolved["edges"][-1]["edge"]["usr"], scalar=scalar)
+        return cell(address), receipt
