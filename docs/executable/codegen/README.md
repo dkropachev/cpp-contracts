@@ -46,3 +46,43 @@ retains exit 1 and records that rejection. Other failure diagnostics require
 separate investigation. The outcome remains `unproved` even with a zero exit.
 Compare the verbatim statements with the expected types and verify the actual
 command, inputs, process and output hashes separately before using the evidence.
+
+### Offline allocator interface comparison
+
+Use `mir.reify_mir_header` to inspect a bounded nongeneric MIR function with
+primitive, named and implementation terms. The original scalar reader retains
+its restrictions. The extended reader accepts only backward references to
+supported terms. It records the offset, length and SHA256 of each matching
+named declaration, reports missing IDs and refuses duplicate matches.
+Declaration payloads and function bodies remain opaque.
+
+`declarations.compare_mir_declaration` takes the MIR path, an independently
+selected `function_id` and a function declaration from the decoded object.
+It checks the interface checksum, framing, name, ID, retained term prefix,
+parameter types and result type. Both headers must resolve their type
+references independently. The result includes all additional MIR terms,
+even for a zero-term object interface.
+
+For the retained calls fixture, the four global allocator definitions and four
+heap allocator imports have matching parameter and result types. Their object
+headers omit one or two terms present in the corresponding MIR function. None
+has an identical complete header payload. Host checks identify five distinct
+term declaration spans across the eight functions. They leave the role of
+the omitted terms, recipe availability, layout, ABI, provider selection,
+kernel decoding and whole Program correspondence open. These results cannot
+authorize a link, replace a scalar proof or supply default signatures.
+
+### Complete MIR file framing
+
+The backend capture records the limits, main ID, ordered crates, named function
+and declaration spans, and each optimizer hint run in `verified_mir`.
+`mir_envelope(path)` checks the Rattle file checksum, exact consumption,
+the 64-bit hint length and a unique main function. It retains zero runs by
+length. A change to any crate or hint affects the file identity.
+`require_current_artifacts` reconstructs this index and checks the compiler
+path, arguments, environment and preset against the retained Bazel graph.
+
+The packed bodies remain opaque at this layer. Reference decoding and the
+join with Program.theorem require kernel evidence. The source regression job
+runs framing and mutation tests. The separate `test_codegen_native.py` suite
+requires the pinned proof tools or an actual retained project.
