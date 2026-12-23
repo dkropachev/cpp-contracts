@@ -1,0 +1,8 @@
+#![targets("x86_64-linux")]
+#![total]
+
+fn main() -> u8
+    ensures { result ≡ 17 }
+{
+    bridge::forward(17u32) as u8
+}
