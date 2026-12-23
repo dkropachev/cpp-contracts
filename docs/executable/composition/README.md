@@ -44,7 +44,7 @@ Input capture binds the exact ordered link inputs, repeated inputs, runtime
 bytes, ABI configuration, external-model names and contents, backend report,
 executable and selected Rattle model sources. It records physical targets of
 symlinks, revision and dirty state. The model source index covers nonignored
-files under the complete backend (including object formats and x86 support), logic and library
+files under the complete backend (including object formats and x86 support), compiler base and limits, logic and library
 directories. It does not establish a complete build closure or include every
 ignored/generated file. Actual Bazel action inputs, generated objects and
 theorem dependencies must discharge that separate obligation.
@@ -412,3 +412,19 @@ targets without definitions consist of 316 runtime symbols and static
 references cover the full objects, including potentially unreachable code.
 The baseline files have no optimized origin witness. Runtime construction,
 reachable target placement, loading and the kernel link relation stay open.
+
+
+The version 2 baseline report also checks the local declaration rule from
+`Link.antt`. Each pointer and relocation must name a local definition or
+import unless it refers to a linker marker or a runtime symbol, including
+static 2001. Runtime references still need definitions. A regression changes
+a bridge relocation to an existing core function without importing it and
+updates the block and index checksums. The scanner rejects this reference.
+
+The host computes the layout bounds over those ten objects, including
+unused definitions. It checks symbol and content kinds, alignment,
+pointer slots and addends, name sizes, and the range for relocations
+without stubs. In the local capture the image bound was 9,116,592 bytes,
+the name budget used was 1,559,277 bytes and the largest alignment was 16.
+These bounds exclude missing runtime definitions. Adding those definitions
+requires recomputing the bounds and checking the complete link in the kernel.

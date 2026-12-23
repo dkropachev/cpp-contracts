@@ -18,6 +18,7 @@ from cpp_contracts.executable.composition.calls import materialize_closed_calls
 from cpp_contracts.executable.composition.elf import rattle_load_layout
 from cpp_contracts.executable.composition.rto import Refusal, reify_object
 from cpp_contracts.executable.composition.selected import selected_signatures
+from cpp_contracts.executable.encoding import checksum
 from cpp_contracts.inventory import inventory
 from cpp_contracts.verification import BuildResources, ProofTools, assess_source_contracts
 from cpp_contracts.verification.check import invoke
@@ -103,6 +104,11 @@ class ClosedCallTests(unittest.TestCase):
         save(self.out / "baseline.json", report)
         self.assertEqual(report["outcome"], "unproved")
         self.assertFalse(report["runtime_start_defined"])
+        self.assertTrue(report["layout_bounds"]["has_near"])
+        self.assertGreater(report["layout_bounds"]["name_bytes"], 0)
+        self.assertGreater(report["layout_bounds"]["image_bytes"], 8 * 4096)
+        self.assertTrue(all(row["target"][0] == "Runtime" or row["target"] == ["Static", 2001]
+                            for row in report["unresolved_targets"]))
         self.assertIn(["Static", 2001], [row["target"] for row in report["unresolved_targets"]])
         edges = Counter((row["consumer"], row["provider"]) for row in report["imports"])
         for pair in (("calls", "bridge"), ("bridge", "leaf"), ("leaf", "core")):
@@ -117,6 +123,32 @@ class ClosedCallTests(unittest.TestCase):
         try:
             path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
             with self.assertRaises(Refusal):
+                inspect_baseline(dest)
+        finally:
+            path.write_bytes(data)
+
+        # Redirect bridge's only function relocation to leaf's provider in
+        # core. It exists globally but bridge never imported that function.
+        path = dest / "bridge.rto"
+        data = path.read_bytes()
+        model = reify_object(path)
+        block, = model["blocks"]
+        old, = model["object"]["imports"]
+        new, = reify_object(dest / "leaf.rto")["object"]["imports"]
+        self.assertEqual(old["symbol"][0], "Function")
+        self.assertEqual(new["symbol"][0], "Function")
+        payload = bytes(block["literal"][:-8])
+        target = old["symbol"][1].to_bytes(8, "little")
+        self.assertEqual(payload.count(target), 1)
+        changed = payload.replace(target, new["symbol"][1].to_bytes(8, "little"))
+        index = bytes(model["index_literal"][:-8])
+        self.assertEqual(index.count(checksum(payload)), 1)
+        updated = index.replace(checksum(payload), checksum(changed))
+        try:
+            path.write_bytes(data.replace(bytes(block["literal"]), changed + checksum(changed))
+                             .replace(bytes(model["index_literal"]), updated + checksum(updated)))
+            self.assertEqual(reify_object(path)["object"]["imports"], [old])
+            with self.assertRaisesRegex(Refusal, "bridge uses undeclared target"):
                 inspect_baseline(dest)
         finally:
             path.write_bytes(data)

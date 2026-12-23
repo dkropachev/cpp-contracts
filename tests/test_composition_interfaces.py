@@ -14,6 +14,9 @@ from cpp_contracts.executable.composition.interfaces import (
     FUNCTIONS, GAPS, PROGRAM_ROOTS, _function_spans, _header_goals, _parse_exact_log,
     object_boundary_matrix, prepare_interface_composition, revalidate_interface_composition,
 )
+from cpp_contracts.executable.composition.layout import (
+    Layout, MAX_IMAGE_BYTES, MAX_NAME_BYTES, MAX_OFFSET, require_declarations,
+)
 from cpp_contracts.executable.composition.rto import Refusal, reify_object
 from cpp_contracts.executable.encoding import checksum
 from cpp_contracts.executable.composition.selected import _file
@@ -79,6 +82,56 @@ def functions_fixture():
                    'result': 'Ty.Int IntTy.U8' if role == 'main' else 'Ty.Int IntTy.U32',
                    'terms': [], 'interface_bytes': [9, 0, 0, 0, 1]}
             for i, (role, (module, _, name)) in enumerate(FUNCTIONS.items())}
+
+
+class BaselineLayoutTests(unittest.TestCase):
+    def test_slot_pointer_and_name_accounting(self):
+        layout = Layout()
+        pointer = {"offset": 1, "addend": MAX_IMAGE_BYTES}
+        value = {"kind": "Constant", "bytes": bytes(9), "align": 16, "pointers": [pointer]}
+        layout.add(("Static", 9), b"module::unnamed-1", value)
+        layout.add(("Thunk", 7), b"foo", {"kind": "Code", "bytes": b"x", "relocations": [{"field": ["Near"]}]})
+        layout.add(("Static", 8), b"a-b::named", dict(value, pointers=[]))
+        layout.add(("Shortcut", 6), b"memo", {"kind": "Cache", "size": 0, "align": 1})
+        self.assertEqual(layout.image_bytes, 8 * 4096 + 32 + 24 + 16 + 32)
+        self.assertEqual(layout.name_bytes, 10 + len(b"a-b::named") + 1)
+        self.assertEqual(layout.max_alignment, 16)
+        self.assertTrue(layout.has_near)
+        layout.validate()
+
+    def test_invalid_definition_or_pointer(self):
+        for symbol, kind in ((("Function", 1), "Constant"), (("Runtime", "Start"), "Constant"),
+                             (("Static", 2000), "Constant"), (("Static", 2002), "Variable"),
+                             (("Static", 8), "ThreadLocal"), (("ThreadLocal", 4), "Zeroed"),
+                             (("Marker", "PointersEnd"), "Code"), (("Shortcut", 1), "Code")):
+            with self.subTest(symbol=symbol), self.assertRaises(Refusal):
+                Layout().add(symbol, b"", {"kind": kind, "bytes": b"x", "align": 1})
+        for align, offset, addend in ((0, 0, 0), (3, 0, 0), (1, 1, 0), (1, 0, MAX_IMAGE_BYTES + 1)):
+            with self.subTest(align=align, offset=offset, addend=addend), self.assertRaises(Refusal):
+                Layout().add(("Static", 8), b"", {"kind": "Variable", "bytes": bytes(8), "align": align,
+                                                   "pointers": [{"offset": offset, "addend": addend}]})
+
+    def test_size_alignment_and_near_limits(self):
+        Layout(image_bytes=MAX_IMAGE_BYTES, max_alignment=4096, name_bytes=MAX_NAME_BYTES - 1).validate()
+        Layout(image_bytes=MAX_OFFSET, has_near=True).validate()
+        for layout in (Layout(image_bytes=MAX_IMAGE_BYTES + 1), Layout(name_bytes=MAX_NAME_BYTES),
+                       Layout(image_bytes=MAX_IMAGE_BYTES, max_alignment=8192),
+                       Layout(image_bytes=MAX_OFFSET + 1, has_near=True)):
+            with self.subTest(layout=layout), self.assertRaises(Refusal):
+                layout.validate()
+        for field in ("Near", "Address", "NearOrStub", "AddressOrStub", "WordLow"):
+            layout = Layout()
+            layout.add(("Function", 5), b"f", {"kind": "Code", "bytes": bytes(7),
+                                               "relocations": [{"field": [field]}]})
+            self.assertEqual(layout.has_near, field in ("Near", "Address"))
+
+    def test_local_declarations_and_runtime_exceptions(self):
+        declared = {("Function", 1)}
+        require_declarations("a", [("Marker", "LoadAddress"), ("Static", 2001), ("Runtime", "Copy"),
+                                    ("Function", 1)], declared)
+        for key in (("Static", 2000), ("Static", 2002), ("Function", 2), ("Recipe", 2)):
+            with self.subTest(key=key), self.assertRaisesRegex(Refusal, "undeclared target"):
+                require_declarations("a", [key], declared)
 
 
 class ObjectAndGoalTests(unittest.TestCase):
