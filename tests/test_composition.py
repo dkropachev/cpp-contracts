@@ -113,6 +113,17 @@ class CompositionTests(unittest.TestCase):
         new.write_text("-- newly introduced model source\n")
         self.assert_stale(report)
 
+    def test_already_dirty_loader_and_limits_changes_invalidate_captures(self):
+        for i, name in enumerate(("x86-model/x86-user/antt/X86User/Abi/Elf.antt",
+                                  "rattle/compiler/limits/src/lib.rt")):
+            with self.subTest(name=name):
+                path = self.rattle / name
+                path.parent.mkdir(parents=True)
+                path.write_text("first observation")
+                report = capture_composition(**self.arguments, directory=self.root / str(i))
+                path.write_text("second observation")
+                self.assert_stale(report)
+
     def test_backend_external_model_abi_and_binary_mutations_are_stale(self):
         for kind in ["backend", "external", "abi", "binary"]:
             with self.subTest(kind=kind):

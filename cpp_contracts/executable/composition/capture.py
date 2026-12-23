@@ -10,7 +10,7 @@ import json
 from pathlib import Path
 import subprocess
 
-from .elf import ELFError, inspect_elf
+from .elf import ELFError, inspect_elf, rattle_load_layout
 
 
 SCHEMA_VERSION = 1
@@ -18,7 +18,7 @@ ROUTE = "closed-generated-rattle-x86_64-linux"
 RATTLE_REVISION = "3237c1496bb7566637d2bacf51c67d8c984d4e56"
 BOUNDARIES = {"allocation", "cpp-unwinding", "assembly", "system-calls", "foreign-code"}
 ROLES = {"rattle-object", "rattle-runtime", "rattle-theorem", "foreign-object", "unclassified"}
-MODEL_PREFIXES = ("rattle/compiler/backend/", "rattle/logic/", "rattle/library/")
+MODEL_PREFIXES = ("rattle/compiler/backend/", "rattle/compiler/limits/", "rattle/logic/", "rattle/library/", "x86-model/")
 
 
 class CompositionError(ValueError):
@@ -115,8 +115,10 @@ def _capture(backend_assessment, rattle_root, ordered_link_inputs, abi_configura
 
 
 def _implementation():
-    return {p.name: _digest(p.read_bytes()) for p in sorted(Path(__file__).parent.iterdir())
-            if p.is_file() and p.suffix in {".py", ".json"}}
+    files = {p.name: _digest(p.read_bytes()) for p in sorted(Path(__file__).parent.iterdir())
+             if p.is_file() and p.suffix in {".py", ".json"}}
+    files["../encoding.py"] = _digest((Path(__file__).parents[1] / "encoding.py").read_bytes())
+    return files
 
 
 def capture_composition(*, backend_assessment, rattle_root, ordered_link_inputs,
@@ -152,7 +154,14 @@ def capture_composition(*, backend_assessment, rattle_root, ordered_link_inputs,
         unsupported.append("requested C++ unwinding, foreign code or assembly has no checked adapter")
     if snapshot["executable"] is not None:
         try:
-            observations = inspect_elf(Path(snapshot["executable"]["resolved_path"]).read_bytes())
+            data = Path(snapshot["executable"]["resolved_path"]).read_bytes()
+            if _digest(data) != snapshot["executable"]["sha256"]:
+                raise CompositionError("executable changed during ELF inspection")
+            observations = inspect_elf(data)
+            try:
+                observations["rattle_load_layout"] = rattle_load_layout(data)
+            except ELFError as error:
+                unsupported.append("unsupported Rattle load layout, " + str(error))
             # Rattle's static PIE contains PT_DYNAMIC for relative relocations
             # and tool metadata, without importing a dynamic dependency.
             if observations["interpreters"] or any(

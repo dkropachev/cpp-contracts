@@ -21,7 +21,6 @@ from cpp_contracts.coverage import policy
 from cpp_contracts.inventory import SourceContext, driver_identity
 from cpp_contracts.inventory import native_roles
 from cpp_contracts.inventory.durable import _regular, implementation_identity, open_inventory, stream_digest
-from cpp_contracts.inventory.extract import digest as command_digest
 
 
 class AnnotationSessionError(ValueError):
@@ -71,7 +70,8 @@ def _clang(library=None):
                 if "-ivfsoverlay" in arguments:
                     yield tu
                     return
-                context = session._source(session._next_recovery(path, arguments))
+                command = session._next_recovery(path, arguments)
+                context = session._source(command)
                 yield tu
                 session._remember(getattr(tu, "native_role_receipt", None), context)
         clang.parse = observe
@@ -135,19 +135,10 @@ class AnnotationSession:
             self.output.mkdir(mode=0o700)
             self._stored = self._stack.enter_context(open_inventory(self.inventory_directory))
             self._report = self._stack.enter_context(self._stored.consumer_report())
-            self._tu_arrays = tuple(p["translation_units"] for p in self._report["profiles"])
-            # Keep only positions and seals. Each durable read decodes a fresh
-            # full record, including the native receipt and source buffers.
-            # Individual records are plain JSON, so use the producer’s canonical
-            # encoder here. The complete report still needs streaming digests.
-            self._locators = tuple(
-                (profile_index, index, command_digest(command))
-                for profile_index, profile in enumerate(self._report["profiles"])
-                if profile["status"] == "inventoried"
-                for index, command in enumerate(self._tu_arrays[profile_index])
-                if command["status"] == "parsed"
-            )
-            if not self._locators:
+            self._tu_arrays = [p["translation_units"] for p in self._report["profiles"]]
+            self._commands = [tu for p in self._report["profiles"] if p["status"] == "inventoried"
+                              for tu in p["translation_units"] if tu["status"] == "parsed"]
+            if not self._commands:
                 raise AnnotationSessionError("no complete original source contexts")
             self._environment = dict(os.environ)
             self._identity = adapter_identity()
@@ -173,8 +164,7 @@ class AnnotationSession:
             if profile["translation_units"] is not self._tu_arrays[index]:
                 raise AnnotationSessionError("original TU journal was replaced")
             value["profiles"].append({k: v for k, v in profile.items() if k != "translation_units"})
-        return stream_digest({"artifact": self._stored.manifest_hash, "working_report": value,
-                              "parsed_commands": self._locators})
+        return stream_digest({"artifact": self._stored.manifest_hash, "working_report": value})
 
     def _check(self):
         if self._failure is not None:
@@ -234,18 +224,11 @@ class AnnotationSession:
         source.native_role_backend = self._report["toolchain"]["native_role_backend"]
         return source
 
-    def _command(self, position):
-        profile_index, index, digest = self._locators[position]
-        command = self._tu_arrays[profile_index][index]
-        if command.get("status") != "parsed" or command_digest(command) != digest:
-            raise AnnotationSessionError("original TU record changed")
-        return command
-
     def _next_recovery(self, path, arguments):
         index = len(self._contexts)
-        if index >= len(self._locators):
+        if index >= len(self._commands):
             raise AnnotationSessionError("extra source recovery context")
-        command = self._command(index)
+        command = self._commands[index]
         if Path(path).resolve() != (Path(self._report["source_root"]) / command["file"]).resolve() or list(arguments) != command["arguments"]:
             raise AnnotationSessionError("source recovery order/context changed")
         return command
@@ -280,15 +263,13 @@ class AnnotationSession:
         if (driver_identity() != toolchain["driver_executable"] or clang.library_identity() != toolchain["libclang_library"]
                 or native_roles.backend_identity() != toolchain["native_role_backend"]):
             raise AnnotationSessionError("source tools changed")
-        for index, expected in zip(range(len(self._locators)), self._contexts, strict=True):
-            command = self._command(index)
+        for command, expected in zip(self._commands, self._contexts, strict=True):
             source = self._source(command)
             with clang.parse(Path(self._report["source_root"]) / command["file"], command["arguments"]) as tu:
                 actual = self._capture(clang, tu, source)
                 if stream_digest(_context(actual["receipt"])) != expected:
                     raise AnnotationSessionError("current native source context differs from recovered types")
                 self._hold(source, actual["receipt"])
-            del command, actual
         self._check()
 
     def _types(self, report, library):
@@ -296,18 +277,17 @@ class AnnotationSession:
         if report is not self._report or library != self.library:
             raise AnnotationSessionError("source types requested for another report/library")
         if self._metadata is None:
-            for index in range(len(self._locators)):
-                receipt = self._command(index).get("native_roles")
+            for command in self._commands:
+                receipt = command.get("native_roles")
                 if not isinstance(receipt, dict) or receipt.get("kind") != "native-associated-roles":
                     raise AnnotationSessionError("source recovery requires native-associated-roles evidence")
                 _context(receipt)
-                del receipt
             self._recovering = True
             try:
                 recovered = _ORIGINALS[0](report, library)
             finally:
                 self._recovering = False
-            if len(self._contexts) != len(self._locators):
+            if len(self._contexts) != len(self._commands):
                 raise AnnotationSessionError("incomplete original source recovery")
             self._metadata = copy.deepcopy(recovered)
             self._metadata_hash = stream_digest(self._metadata)
@@ -391,7 +371,7 @@ class AnnotationSession:
 
     def _annotation_state(self):
         root = Path(self._report["source_root"])
-        source = self._source(self._command(0))
+        source = self._source(self._commands[0])
         state = {}
         for directory, directories, files in os.walk(root):
             directories[:] = [name for name in directories if name not in self._report["scope"]["excluded_path_components"] and name != ".git"]
