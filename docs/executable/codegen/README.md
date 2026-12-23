@@ -117,3 +117,52 @@ beside the MIR. Library theorems can contain foreign or assembly declarations
 outside the selected slice. The reader records their names, IDs and byte spans
 and refuses a match if a boundary appears in the selected identifiers.
 It cannot establish call closure inside opaque bodies.
+
+### Source result in the loaded instruction bytes
+
+For a six-byte `checked::main` and the selected runtime tail, the collector
+creates a fresh AnTT project for each preset. It includes the original generated scalar obligations and
+source interpreter, all literal ELF bytes and the selected x86 model. The
+project checks the same source argument instance and the following statements
+with both kernels, using the native natural number extension.
+
+- The x86 user model parses the file to the stated ELF layout.
+- The first and last bytes of the selected function are in the specified
+  executable, nonwritable segment.
+- The segment bytes decode in baseline long mode to a move into EAX and
+  a near return. The immediate is computed from the source at the configured
+  arguments modulo 256, independently of the ELF.
+- Dispatch of that decoded move writes the source status into RAX, for
+  arbitrary CPU configuration and incoming registers with RIP advanced
+  past the instruction.
+- In these two runtimes a 15-byte sequence starts 20 bytes from the end
+  of `_start`. The kernel checks its segment bounds and decodes the direct
+  call, both subsequent moves and the syscall instruction. The relative
+  call destination at the file's virtual addresses equals the main address.
+- Assume control resumes immediately after the call with the result in RAX.
+  All other caller registers are arbitrary. The two moves then place the
+  result in RDI and 231 in EAX. The Linux model decodes the call number
+  as `exit_group`, and its handler reduces to `exitGroup` with the source
+  status. This is a conditional argument transfer, with no kernel entry,
+  syscall filtering, or termination guarantee.
+
+The additional `stack_result` theorem checks one concrete stack and relocation.
+It starts at the direct call with the file addresses shifted by the x86 user
+model's `ELF_ET_DYN_BASE`. RSP starts at `0x7fffffffe000` with a flat user
+code segment, four-level paging, initial hidden registers and no shadow stack.
+The theorem covers both model vendors and both answers to `badCallPushes`.
+The CALL must request a plain store of the exact eight return-address bytes
+at RSP minus eight. The RET load reads from that write over arbitrary initial
+memory. The trace checks the requested translations and fences, the main and
+return instruction pointers, restored RSP and the source result in RAX.
+It passes the returned registers through both moves and the syscall instruction.
+The resulting registers leave user mode. Linux dispatch on the model's
+`syscallContext` reduces to the `exitGroup` operation with the source status
+and the usual return continuation.
+
+This trace supplies successful identity translations for the stack slot
+and assumes that the write is visible with no interference. It does not
+prove the loader establishes these addresses, fetch or reachability from
+`_start`, the seccomp decision, process termination, or the complete compiler
+and link witnesses. The kernel input is the fresh literal component project.
+The earlier full-program kernel failures remain separate and unresolved.
