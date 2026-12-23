@@ -346,7 +346,7 @@ The workflow requires that exact manifest and accepted config
 Its public pull requires no registry login or package-access grant.
 
 The proof runner sets `CPP_CONTRACTS_TEST_ARTIFACTS` to a fresh evidence directory.
-The bounded `proof` selection names fourteen required tests. Hosted CI runs them in
+The bounded `proof` selection names fifteen required tests. Hosted CI runs them in
 three jobs using the same proof runner. `cli-positive` checks successful CLI
 verification, source components and freshness. It also checks the instantiated
 cleanup fixture with caller-owned receivers, four cleanup paths, a double
@@ -361,10 +361,12 @@ contract and its counterexample. It also runs the pilot's scalar source and
 AST component checks, including the incorrect contract, stale inputs and
 relabelled reports. `source-freshness` checks a source change while
 the exact owned Bazel build invocation is held and checks missing-tool classification.
+It also runs a nonempty scalar entry through both dev and whole-program O3,
+compares the source and MIR layers, and rechecks artifact identities.
 The `proof-regressions` job requires success from all three jobs. The race uses
 a PID file descriptor to hold that build parent across the mutation; it does
-not attest that a Rattle or kernel child is live. This entails four fresh MIR traversals
-(two CLI invocations, the race and the closed-call program), source-component checks, original-source
+not attest that a Rattle or kernel child is live. This entails six fresh MIR traversals
+(two CLI invocations, the build race, the three-crate program and two scalar presets), source-component checks, original-source
 invalidation and explicit unexamined profiles. Tests cannot skip or become
 expected failures. `tests.json` records exact selected IDs, hashes, failures and
 the full test files deferred by this bounded selection. Each hosted job uploads

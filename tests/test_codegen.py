@@ -10,6 +10,7 @@ import unittest
 
 from cpp_contracts.executable.codegen.actions import (
     BackendError, action_graph, input_snapshot, mir_arguments, notes_arguments, sha256, verdict_action)
+from cpp_contracts.executable.codegen.check import assess, implementation_identity, require_current_artifacts
 from cpp_contracts.verification.check import snapshot
 from cpp_contracts.executable.codegen import EntryConfig, ObservableScalarStrategy
 from cpp_contracts.executable.codegen.certificate import prepare_compilation_certificate
@@ -18,6 +19,72 @@ from cpp_contracts.executable.codegen.elf import (
     scalar_body_goal, scalar_cpu_goal, scalar_fragment_sources, scalar_object_goal)
 from cpp_contracts.executable.encoding import checksum
 from cpp_contracts.executable.codegen.mir import mir_envelope, mir_interface_goal, reify_mir_function, scalar_arithmetic_goal, scalar_call_sources
+
+
+class ProgramContextTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.cache = self.root / "cache"
+        self.cache.mkdir()
+        self.layers = [{"crate": name, "lower": level}
+                       for name, level in (("checked", None), ("checked", 0), ("heap", None))]
+        self.mir = {"main": 42, "max_type_depth": 128,
+                    "layer_match": {"main": 42, "ordered_layers": self.layers}}
+        self.module("Quoted-checked")
+        self.module("Quoted-checked-lower0")
+        self.module("Quoted-heap", ".piece'64")
+
+    def module(self, name, suffix="", **changes):
+        module = name + suffix
+        item = {"name": "code", "private": False, "axiom": False, "kind": "def",
+                "kernel": {"def": module + ".code"}, **changes}
+        interface = {"exports": [{"spelling": "code", "global": 0, "pub": True}], "globals": [item]}
+        path = self.cache / (module + ".oantt")
+        path.write_text(f"--@ module {module}\n--@ library {name}\n--@ interface {json.dumps(interface)}\n")
+        return path
+
+    def test_piece_is_a_unique_public_definition_in_its_own_library(self):
+        from cpp_contracts.executable.codegen.program import _statement
+
+        expected = _statement(self.cache, self.mir)
+        self.assertIn('"Quoted-heap.piece\'64.code"', expected)
+        extra = self.module("Quoted-heap")
+        with self.assertRaisesRegex(BackendError, "ambiguous"):
+            _statement(self.cache, self.mir)
+        extra.unlink()
+        for change in ({"private": True}, {"axiom": True}, {"kernel": {"def": "Quoted-heap.code"}}):
+            self.module("Quoted-heap", ".piece'64", **change)
+            with self.assertRaisesRegex(BackendError, "invalid quoted"):
+                _statement(self.cache, self.mir)
+        path = self.module("Quoted-heap", ".piece'64")
+        path.write_text(path.read_text().replace("library Quoted-heap", "library Quoted-core"))
+        with self.assertRaisesRegex(BackendError, "quotation module"):
+            _statement(self.cache, self.mir)
+
+    def test_context_mutations_with_fresh_log_hashes_fail(self):
+        from cpp_contracts.executable.codegen.program import _read, _statement
+
+        log = self.root / "program.log"
+        summary = ('"cache": 3 modules checked; not checked: 0 files with statements alone, '
+                   '0 second files with the same items; not read: 0 other files')
+        def read(statement):
+            lines = ["kernel: new", summary, "kernel: proved", summary, "checked: 9 items", statement,
+                     "-- it rests on 7 other items; items that took an answer from native code: 1; axioms: none"]
+            log.write_text("\n".join(lines) + "\n")
+            return _read(self.root, ["cache"], self.mir,
+                         {"log": str(log), "log_sha256": sha256(log), "exit_code": 0})
+
+        statement = _statement(self.cache, self.mir)
+        self.assertEqual(read(statement)["outcome"], "unproved")
+        for old, new in (("x86_64", "aarch64"), ("128", "64"), ("42", "43"), ("linux_loader", "other"),
+                         ("main-guarantee", "other"), ("piece'64", "piece'63"), ("lower0", "lower1")):
+            with self.subTest(old=old), self.assertRaisesRegex(BackendError, "Program statement"):
+                read(statement.replace(old, new))
+        self.layers.reverse()
+        with self.assertRaisesRegex(BackendError, "Program statement"):
+            read(statement)
 
 
 class LiteralMirInterfaceTests(unittest.TestCase):
@@ -318,6 +385,14 @@ class CodegenActionsTests(unittest.TestCase):
         other = ObservableScalarStrategy(EntryConfig((42,)))
         self.assertNotEqual(strategy.identity(), other.identity())
 
+    def test_public_assessment_requires_the_real_concrete_driver(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with self.assertRaises(BackendError):
+                assess(root, root / "compile_commands.json", root / "profiles.json",
+                       root / "lock.json", root / "new-output", object())
+            self.assertFalse((root / "new-output").exists())
+
     def test_graph_preserves_actual_preset_and_transitive_inputs(self):
         action = verdict_action(action_graph("INFO: capture\n" + json.dumps(graph_fixture())))
         self.assertEqual(action["inputs"], ["bin/checked.theorem", "logic"])
@@ -385,3 +460,62 @@ class CodegenActionsTests(unittest.TestCase):
             changed = input_snapshot(execution, action)
             (external / "new.antt").write_text("new imported model")
             self.assertNotEqual(changed, input_snapshot(execution, action))
+
+    def test_byte_input_flag_and_compiler_mutations_invalidate_retained_metadata(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            project = root / "project"
+            for name in ("BUILD.bazel", "MODULE.bazel", "antt/antt-project.json", "src/main.rt"):
+                path = project / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("synthetic metadata test, no theorem")
+            execution = root / "execution"
+            execution.mkdir()
+            (execution / "input").write_bytes(b"backend input")
+            compiler = execution / "tool"
+            compiler.write_bytes(b"synthetic compiler identity")
+            output = root / "output"
+            output.write_bytes(b"retained bytes; never executed")
+            graph = graph_fixture()
+            graph["actions"][0]["arguments"][3] = "bazel-out/k8/bin/checked.verdict"
+            graph["pathFragments"][3]["label"] = "input"
+            graph["depSetOfFiles"][1]["transitiveDepSetIds"] = []
+            graph_path = project / "rattle-actions.json"
+            graph_path.write_text(json.dumps(graph))
+            action = verdict_action(graph)
+            backend = {"project": str(project), "generated_inputs": snapshot(project),
+                "execution_root": str(execution), "action": action, "backend_inputs": input_snapshot(execution, action),
+                "compiler": {"file": str(compiler), "sha256": sha256(compiler)},
+                "artifacts": {"executable": {"file": str(output), "sha256": sha256(output)},
+                              "action_graph": {"file": str(graph_path), "sha256": sha256(graph_path)}}, "checks": {}}
+            report = {"kind": "codegen-development-assessment", "outcome": "unproved", "implementation": implementation_identity(),
+                "configurations": [{"preset": "o3", "profiles": [{"functions": [{"backend": backend}]}]}]}
+            self.assertTrue(require_current_artifacts(report))
+            report["configurations"][0]["preset"] = "dev"
+            with self.assertRaisesRegex(BackendError, "preset"):
+                require_current_artifacts(report)
+            report["configurations"][0]["preset"] = "o3"
+            action["arguments"].remove("-O3")
+            with self.assertRaisesRegex(BackendError, "compiler action"):
+                require_current_artifacts(report)
+            backend["action"] = verdict_action(json.loads(graph_path.read_text()))
+            for path in (project / "BUILD.bazel", project / "src/main.rt", execution / "input", compiler, output):
+                original = path.read_bytes()
+                path.write_bytes(original + b"mutation")
+                with self.subTest(path=path), self.assertRaises(BackendError):
+                    require_current_artifacts(report)
+                path.write_bytes(original)
+            mir = root / "verified.mir"
+            payload = LiteralMirInterfaceTests.envelope()[:-8]
+            mir.write_bytes(payload + checksum(payload))
+            artifact = {"file": str(mir), **mir_envelope(mir)}
+            backend["artifacts"]["verified_mir"] = artifact
+            with self.assertRaisesRegex(BackendError, "capture disagree"):
+                require_current_artifacts(report)
+            report["outcome"] = "proved"
+            with self.assertRaises(BackendError):
+                require_current_artifacts(report)
+
+
+if __name__ == "__main__":
+    unittest.main()
