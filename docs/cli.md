@@ -352,7 +352,7 @@ verification, source components and freshness. `cli-violation` checks a wrong
 contract and its counterexample. `source-freshness` checks a source change while
 the exact owned Bazel build invocation is held and checks missing-tool classification.
 That shard also builds the three-crate program, retains the verdict's MIR
-and theorem inputs, and checks separately compiled baseline declarations.
+and proof inputs, and checks separately compiled baseline declarations.
 The `proof-regressions` job requires success from all three jobs. The race uses
 a PID file descriptor to hold that build parent across the mutation; it does
 not attest that a Rattle or kernel child is live. This entails four fresh MIR traversals

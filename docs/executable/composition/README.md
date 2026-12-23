@@ -391,7 +391,9 @@ issue 16. Starting with a fresh C++23 inventory, it checks the source and the
 entry at 41 with both kernels. The leaf keeps the generated function, and
 the bridge and main call through its contract. The proved dev rule builds
 the three crates together. CI repeats the verdict with `--mir` and retains
-the ordered theorem files, compiler hash, inputs, verdict and published ELF.
+the ordered proof inputs, compiler hash, verdict and published ELF. The
+proof inputs consist of seven library theorems, the type-checked leaf and
+bridge files, and the main theorem.
 The regression never executes the ELF.
 
 A separate pass runs the pinned compiler's `interface` and `object --baseline`

@@ -122,6 +122,21 @@ class ClosedCallTests(unittest.TestCase):
             path.write_bytes(data)
         self.assertEqual(inspect_baseline(dest), report)
 
+    def ordered_proofs(self, argv, inputs):
+        # The pinned verdict uses the type-checked files for ordinary
+        # libraries and theorem files for the sliced standard library and main.
+        suffixes = (".theorem", ".typing")
+        names = [word for word in argv if word.endswith(suffixes)]
+        expected = [name + (".typing" if name in {"leaf", "bridge"} else ".theorem")
+                    for name in DEPENDENCIES]
+        self.assertEqual([Path(name).name for name in names], expected)
+        self.assertEqual(names, argv[-len(names):])
+        self.assertEqual(set(names), {n for n in inputs if n.endswith(suffixes)})
+        bodies = [argv[i+1] for i, arg in enumerate(argv) if arg == "--bodies"]
+        self.assertEqual(bodies, [str(Path(name).with_suffix(".rtb")) for name in names])
+        self.assertEqual(set(bodies), {n for n in inputs if n.endswith(".rtb")})
+        return names
+
     def test_selected_call_verdict_and_baseline_objects(self):
         self.generate()
         self.baseline()
@@ -152,10 +167,7 @@ class ClosedCallTests(unittest.TestCase):
         self.assertEqual(input_snapshot(root, action), inputs)
         layers = self.out / "theorems"
         layers.mkdir()
-        names = [word for word in argv if word.endswith(".theorem")]
-        self.assertEqual(len(names), 10)
-        self.assertEqual(names, argv[-len(names):])
-        self.assertEqual(set(names), {n for n in inputs if n.endswith(".theorem")})
+        names = self.ordered_proofs(argv, inputs)
         for index, name in enumerate(names):
             copy = layers / f"{index:03d}-{Path(name).name}"
             shutil.copyfile(root / name, copy)
