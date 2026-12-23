@@ -112,6 +112,21 @@ class DurableStorageTests(unittest.TestCase):
         self.assertEqual(actual, expected.hexdigest())
         self.assertLess(peak, 8 * 1024 * 1024)
 
+    def test_stream_hash_bounds_memory_for_many_short_tokens(self):
+        if not is_child(self.id()):
+            run_case(self.id(), timeout=30)
+            return
+        values = [None, True, False, 'é', ''] * 10000
+        expected = digest(values)
+        tracemalloc.start()
+        try:
+            actual = stream_digest(values)
+            _, peak = tracemalloc.get_traced_memory()
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(actual, expected)
+        self.assertLess(peak, 1024 * 1024)
+
     def test_existing_merge_conflict_and_defaulted_collision_rules(self):
         disk = _DiskEntries(self.database, 'entries')
         base = {'id': 'clang:a', 'usr': 'u', 'classification': 'defaulted', 'kind': 'CXXConstructor',
