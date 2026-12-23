@@ -29,6 +29,7 @@ SOURCE_FILES = ("test_inventory_instantiated.py", "test_inventory.py", "test_con
     "test_composition_literal.py", "test_composition_selected.py", "test_checked_interfaces.py",
     "test_application_inputs.py",
     "test_annotation_session.py", "test_annotation_session_safety.py",
+    "test_lifetime_entry.py", "test_lifetime_admissibility.py",
     "test_cli.py", "test_cli_options.py", "test_cli_suites.py", "test_cli_durable.py", "test_suites.py",
     "test_borrowed_paths.py",
     "test_reports.py", "test_proof_resources.py", "test_cli_process.py", "test_ci_runner.py", "test_cli_proof_auxiliary.py")
