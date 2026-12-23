@@ -208,3 +208,16 @@ no-argument call to a const method on a field or a nonvirtual base of
 reviewed callee. The reader keeps the receiver expression and any intervening
 wrapper for further checking. It leaves implicit conversions, authority to
 access the base, object identity and runtime behavior unresolved.
+
+### Discarded counter updates
+
+The lifetime lowerer handles discarded prefix and postfix increments and
+decrements on direct implicit receiver fields of nonvolatile unsigned int,
+long or long long at 32 or 64 bits. The emitted program loads the same
+field, adds or subtracts one modulo its width and writes it back. A consumed
+result, an explicit receiver or a narrow operand needing promotion stays
+unsupported. The borrowed fixture checks the branch, return and unchanged
+neighboring field at both wrap boundaries. In particular, incrementing the
+maximum count yields zero. A mathematical count contract still needs a
+separate bound or counterexample. Caller authority and source certification
+remain unresolved.

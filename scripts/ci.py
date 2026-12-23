@@ -25,7 +25,7 @@ SOURCE_FILES = ("test_inventory_instantiated.py", "test_inventory.py", "test_con
     "test_durable_inventory.py", "test_native_macro_owners.py", "test_native_query_session.py",
     "test_annotation_session.py", "test_annotation_session_safety.py",
     "test_cli.py", "test_cli_options.py", "test_cli_suites.py", "test_cli_durable.py", "test_suites.py",
-    "test_borrowed_paths.py", "test_lifetime_entry.py", "test_lifetime_admissibility.py",
+    "test_borrowed_paths.py", "test_borrowed_updates.py", "test_lifetime_entry.py", "test_lifetime_admissibility.py",
     "test_reports.py", "test_proof_resources.py", "test_cli_process.py", "test_ci_runner.py", "test_cli_proof_auxiliary.py")
 FULL_PROOF_FILES = ("test_verification.py", "test_verification_resources.py", "test_verification_selection.py",
     "test_verification_evidence.py", "test_cli_proof.py", "test_native_capture.py", "test_native_query.py",
@@ -56,7 +56,7 @@ PROOF_SELECTIONS = {"bounded": BOUNDED_PROOF_TESTS, **PROOF_SHARDS,
 SUITES = {"source": SOURCE_FILES, "proof": ("test_cli_proof.py", "test_verification.py"), "full": FULL_PROOF_FILES}
 SUPPORT = {"source": ("contract_fixture.py", "cli_process.py", "isolated_case.py", "test_cli_proof.py",
                "fixtures/coverage/api.cc", "fixtures/coverage/api.hh", "fixtures/contracts/api.cc", "fixtures/contracts/api.hh",
-               "fixtures/reports/lifetime-v4.json.gz"),
+               "fixtures/lifetime-borrowed/src/cases.cc", "fixtures/reports/lifetime-v4.json.gz"),
            "proof": ("cli_process.py",), "full": ("cli_process.py",)}
 
 
