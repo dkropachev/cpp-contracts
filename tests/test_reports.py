@@ -103,6 +103,8 @@ class HistoricalReportTests(unittest.TestCase):
         mutations = [lambda ir: ir.update(semantics='foreign.v4'),
                      lambda ir: ir.update(schema_version=True),
                      lambda ir: ir.update(schema_version=3),
+                     lambda ir: ir.update(schema_version=5),
+                     lambda ir: ir.update(schema_version=6),
                      lambda ir: ir['profiles'][0]['functions'][0]['body'].update(op='unknown')]
         for mutate in mutations:
             ir = copy.deepcopy(original)

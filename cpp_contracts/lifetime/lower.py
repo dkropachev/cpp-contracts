@@ -191,7 +191,7 @@ class LifetimeLowerer(Lowerer):
         fields, destructor = [], None
         for child in c.children(declaration):
             kind = c.kind(child)
-            if kind in {"CXXBaseSpecifier", "ClassTemplate"} or (kind.endswith("Attr") and kind != "WarnUnusedResultAttr"):
+            if kind in {"C++ base class specifier", "ClassTemplate"} or (kind.endswith("Attr") and kind != "WarnUnusedResultAttr"):
                 self.fail(child, "base subobjects/record attributes require partial-construction rules")
             if kind in {"CXXMethod", "CXXDestructor"} and c.CXXMethod_isVirtual(child):
                 self.fail(child, "virtual dispatch requires an object-layout extension")
@@ -200,6 +200,9 @@ class LifetimeLowerer(Lowerer):
                     self.fail(child, "deleted destructor cannot supply cleanup")
                 destructor = canonical_identity(c, child, self.source)[0]
         for child in instantiated_fields(c,c.getCursorType(declaration)):
+            from .boundary import declared_field
+            if not hasattr(self,'entry_declared_fields'):self.entry_declared_fields={}
+            self.entry_declared_fields[identity['id'],c.string(c.getCursorUSR(child))]=declared_field(c,child)
             self.default_member_initializer(child)
             field_type=self.type(c.getCursorType(child),child)
             if field_type['kind'] not in {'integer','bool','pointer','record'}:
@@ -631,7 +634,8 @@ class LifetimeLowerer(Lowerer):
         if kind=='FunctionDecl':
             result=self.type(c.getCursorResultType(cursor),cursor)
             if result['kind']!='reference':
-                return self.finish_nrvo(*super().lower(cursor),cursor)
+                from .boundary import wrap
+                return wrap(self,cursor,self.finish_nrvo(*super().lower(cursor),cursor))
             if (self.entry['template_context']or self.entry['template_parameters'])and not concrete_selected:
                 self.fail(cursor,'reference-result template needs an exact selected concrete definition')
             if self.entry['qualifiers']['exception_specification']not in{0,1,4,9}:
@@ -655,7 +659,8 @@ class LifetimeLowerer(Lowerer):
             self.reference_parameters=parameters
             bodies=[child for child in children if c.kind(child)=='CompoundStmt']
             if len(bodies)!=1:self.fail(cursor,'reference helper requires its actual unique source body')
-            return parameters,result,self.statement(bodies[0])
+            from .boundary import wrap
+            return wrap(self,cursor,(parameters,result,self.statement(bodies[0])))
         if kind not in {"CXXConstructor", "CXXDestructor", "CXXMethod", "CXXConversion"} or ((self.entry["template_context"] or self.entry["template_parameters"]) and not concrete_selected):
             self.fail(cursor, "member/template requires a specialization rule")
         static = self.entry['qualifiers']['static']
@@ -768,4 +773,5 @@ class LifetimeLowerer(Lowerer):
             body=self.node(cursor,'defaulted-body',body=body,declaration={'id':self.entry['id'],
                 'usr':c.string(c.getCursorUSR(cursor)),'kind':kind,'source':self.source.extent(c,cursor),
                 'defaulted':True,'deleted':False,'rule':special_rule})
-        return self.finish_nrvo(parameters, self.result_type, body, cursor)
+        from .boundary import wrap
+        return wrap(self,cursor,self.finish_nrvo(parameters, self.result_type, body, cursor))
