@@ -279,6 +279,7 @@ class ProofSelectionTests(unittest.TestCase):
         'source-freshness': (
             'test_verification.VerificationTests.test_actual_during_bazel_build_source_change_invalidates_fresh_report',
             'test_verification.VerificationTests.test_missing_checker_reports_tool_error_without_proof',
+            'test_codegen_native.ObservableEntryProofTests.test_observable_entry_both_presets',
         ),
     }
 

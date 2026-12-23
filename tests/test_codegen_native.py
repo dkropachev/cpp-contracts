@@ -1,6 +1,7 @@
 """Compiler and kernel checks requiring the pinned tools or retained project."""
 
 import copy
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -13,7 +14,8 @@ from cpp_contracts.executable.codegen.actions import BackendError, action_graph,
 from cpp_contracts.verification.check import snapshot
 
 
-@unittest.skipUnless(os.environ.get("CODEGEN_REAL_TOOLS") == "1", "requires pinned real Clang/AnTT environment")
+@unittest.skipUnless(os.environ.get("CODEGEN_REAL_TOOLS") == "1" or os.environ.get("CPP_CONTRACTS_EXECUTION_IMAGE"),
+                     "requires pinned real Clang/AnTT environment")
 class ObservableEntryProofTests(unittest.TestCase):
     """Actual extraction and kernel checks; these do not check machine code."""
 
@@ -31,7 +33,7 @@ class ObservableEntryProofTests(unittest.TestCase):
         database = cls.root / "compile_commands.json"
         database.write_text(json.dumps([{"directory": str(cls.root), "file": "observable.cc",
                                         "arguments": ["clang++", "-c", "observable.cc"]}]))
-        environment = Path(os.environ["CPP_CONTRACTS_ENVIRONMENT"])
+        environment = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", Path(__file__).resolve().parents[1] / "environment"))
         cls.inputs = (cls.root, database, environment / "profiles.json", environment / "toolchain.lock.json")
         cls.options = {"selected_profiles": ["c++23-dev"], "include_prefixes": ["."]}
         captured = inventory(*cls.inputs, **cls.options)
@@ -54,8 +56,10 @@ class ObservableEntryProofTests(unittest.TestCase):
         cls.function = cls.profile["functions"][0]
         cls.contract = next(c for c in cls.contracts["contracts"] if c["target_id"] == cls.function["id"])
         cls.artifacts = artifacts
-        cls.tools = ProofTools(Path(os.environ["RATTLE_SOURCE"]), Path(os.environ["ANTT"]),
-                               Path(os.environ["ANTT_CORE"]), Path(os.environ["BAZEL"]), timeout=120)
+        cls.tools = ProofTools(Path(os.environ.get("RATTLE_SOURCE", "/opt/rattle/rattle")),
+                               Path(os.environ.get("ANTT", "/usr/local/bin/antt")),
+                               Path(os.environ.get("ANTT_CORE", "/usr/local/bin/antt-core")),
+                               Path(os.environ.get("BAZEL", "/usr/local/bin/bazel")), timeout=120)
         for name, data in (("input-ir.json", cls.ir), ("input-contracts.json", cls.contracts)):
             (artifacts / name).write_text(json.dumps(data, indent=2) + "\n")
         cls.identity = cls.tools.identity(json.loads(cls.inputs[3].read_text()), proof_scope="source-contracts")
@@ -66,6 +70,44 @@ class ObservableEntryProofTests(unittest.TestCase):
             self.ir, self.profile["id"], self.function["id"], self.contract,
             self.contracts, project, self.tools.rattle_root, self.tools.antt_root)
         return project, manifest
+
+    def test_observable_entry_both_presets(self):
+        from cpp_contracts.executable.codegen import assess, require_current_artifacts
+        from cpp_contracts.verification import BuildResources
+
+        tools = replace(self.tools, timeout=3600, build_resources=BuildResources(
+            jobs=int(os.environ.get("CPP_CONTRACTS_TEST_BUILD_JOBS", "2")),
+            memory_mb=int(os.environ.get("CPP_CONTRACTS_TEST_BUILD_MEMORY_MB", "12000"))))
+        report = assess(*self.inputs, self.artifacts / "presets", tools, entry=EntryConfig((41,)), **self.options)
+        self.assertEqual(report["outcome"], "unproved", report.get("reason"))
+        self.assertEqual([c["preset"] for c in report["configurations"]], ["dev", "o3"])
+        identities = []
+        for config in report["configurations"]:
+            with self.subTest(preset=config["preset"]):
+                function, = [f for p in config["profiles"] for f in p["functions"]]
+                self.assertEqual(function["target_id"], self.function["id"])
+                self.assertEqual(function["source_outcome"], "proved", config["source_report"])
+                backend = function["backend"]
+                for check in ("execution_root", "verified_mir_capture", "backend_notes_capture"):
+                    self.assertEqual(backend["checks"][check]["status"], "checked", backend["checks"][check])
+                artifacts = backend["artifacts"]
+                for key in ("checked.verdict", "noted_executable"):
+                    self.assertEqual(artifacts[key]["sha256"], artifacts["checked"]["sha256"])
+                program = (Path(backend["project"]) / "src/main.rt").read_text()
+                self.assertIn("let observed = verified(41u32)", program)
+                mir = artifacts["verified_mir"]
+                self.assertEqual(mir["layer_match"]["theorems"][-1]["sha256"], artifacts["checked.theorem"]["sha256"])
+                identities.append((config["source_inputs_fingerprint"], mir["main"],
+                                   [layer["unit_sha256"] for layer in mir["layer_match"]["ordered_layers"]]))
+        self.assertEqual(len(identities), 2)
+        self.assertEqual(*identities)
+        preservation = json.loads(Path(report["source_preservation"]["file"]).read_text())
+        source, = [f for p in preservation["profiles"] for f in p["functions"]]
+        self.assertEqual(source["target_id"], self.function["id"])
+        self.assertTrue(source["relations"])
+        for relation in source["relations"]:
+            self.assertEqual(relation["checks"]["both_kernels"]["status"], "checked")
+        self.assertTrue(require_current_artifacts(report))
 
     def test_entry_source_contract_is_checked_by_both_kernels(self):
         project, manifest = self.generate("valid-entry", (41,))

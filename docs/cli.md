@@ -346,11 +346,13 @@ The workflow requires that exact manifest and accepted config
 Its public pull requires no registry login or package-access grant.
 
 The proof runner sets `CPP_CONTRACTS_TEST_ARTIFACTS` to a fresh evidence directory.
-The bounded `proof` selection names four required tests. Hosted CI runs them in
+The bounded `proof` selection names five required tests. Hosted CI runs them in
 three jobs using the same proof runner. `cli-positive` checks successful CLI
 verification, source components and freshness. `cli-violation` checks a wrong
 contract and its counterexample. `source-freshness` checks a source change while
 the exact owned Bazel build invocation is held and checks missing-tool classification.
+It also runs a nonempty scalar entry through both dev and whole-program O3,
+compares the source and MIR layers, and rechecks artifact identities.
 The `proof-regressions` job requires success from all three jobs. The race uses
 a PID file descriptor to hold that build parent across the mutation; it does
 not attest that a Rattle or kernel child is live. This entails three fresh MIR traversals

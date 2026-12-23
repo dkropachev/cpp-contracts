@@ -39,7 +39,8 @@ FULL_PROOF_FILES = ("test_verification.py", "test_verification_resources.py", "t
     "test_lifetime_evidence.py", "test_lifetime_mask_bridge.py", "test_lifetime_native.py",
     "test_lifetime_receiver.py", "test_lifetime_reference.py", "test_lifetime_results.py",
     "test_lifetime_static.py", "test_lifetime_traits.py", "test_suites.py")
-# Three actual fresh MIR traversals: CLI positive, checked wrong contract, and
+# Five actual fresh MIR traversals including observable dev and O3,
+# CLI positive, checked wrong contract and
 # source mutation while the exact owned Bazel build is held. This does not
 # attest to Rattle/kernel child liveness. The full matrix remains manual.
 PROOF_SHARDS = {
@@ -48,6 +49,7 @@ PROOF_SHARDS = {
     "source-freshness": (
         "test_verification.VerificationTests.test_actual_during_bazel_build_source_change_invalidates_fresh_report",
         "test_verification.VerificationTests.test_missing_checker_reports_tool_error_without_proof",
+        "test_codegen_native.ObservableEntryProofTests.test_observable_entry_both_presets",
     ),
 }
 BOUNDED_PROOF_TESTS = tuple(test for shard in PROOF_SHARDS.values() for test in shard)
@@ -58,7 +60,7 @@ SUITES = {"source": SOURCE_FILES, "proof": ("test_cli_proof.py", "test_verificat
 SUPPORT = {"source": ("contract_fixture.py", "cli_process.py", "isolated_case.py", "test_cli_proof.py",
                "fixtures/coverage/api.cc", "fixtures/coverage/api.hh", "fixtures/contracts/api.cc", "fixtures/contracts/api.hh",
                "fixtures/reports/lifetime-v4.json.gz"),
-           "proof": ("cli_process.py",), "full": ("cli_process.py",)}
+           "proof": ("cli_process.py", "test_codegen_native.py", "fixtures/codegen/observable.cc"), "full": ("cli_process.py",)}
 
 
 PROOF_SELECTION_INPUTS = {

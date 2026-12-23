@@ -215,3 +215,18 @@ The capture and freshness APIs obtain these inputs from the Bazel action.
 This is a structural comparison. It leaves packed grammar, logic compatibility,
 the full proof interface, axiom checks and the kernel equality to
 `Program.theorem` open. It cannot establish a compilation or executable verdict.
+
+### Replaying the bounded entries
+
+The positive CLI check keeps each theorem input in verdict argument order
+beside the MIR. Library theorems can contain foreign or assembly declarations
+outside the selected slice. The reader records their names, IDs and byte spans
+and refuses a match if a boundary appears in the selected identifiers.
+It cannot establish call closure inside opaque bodies.
+
+The source freshness job also calls `assess` on the observable unsigned
+increment with argument 41. It requires fresh dev and whole-program O3
+verification, compares the source inputs and ordered MIR units, checks each
+noted ELF against its own verdict and checks the scalar AST relation with
+both kernels. The test never executes the produced ELF. Machine-level
+preservation and a process theorem remain separate obligations.
