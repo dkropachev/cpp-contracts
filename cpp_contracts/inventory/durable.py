@@ -8,6 +8,7 @@ from collections.abc import MutableMapping, Sequence
 from contextlib import ExitStack, contextmanager
 import gzip
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -70,15 +71,16 @@ def canonical_chunks(value):
 
 
 def _buffered_chunks(value):
-    buffer, size = [], 0
+    # Copy tokens as they arrive so a batch of small fields does not keep
+    # thousands of individual bytes objects alive until the next write.
+    buffer = io.BytesIO()
     for chunk in canonical_chunks(value):
-        buffer.append(chunk)
-        size += len(chunk)
-        if size >= 65536:
-            yield b"".join(buffer)
-            buffer, size = [], 0
-    if buffer:
-        yield b"".join(buffer)
+        buffer.write(chunk)
+        if buffer.tell() >= 65536:
+            yield buffer.getvalue()
+            buffer = io.BytesIO()
+    if buffer.tell():
+        yield buffer.getvalue()
 
 
 def stream_digest(value):
