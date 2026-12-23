@@ -6,13 +6,16 @@ from pathlib import Path
 
 from cpp_contracts.inventory.extract import digest
 from cpp_contracts.verification.check import invoke, snapshot
+from cpp_contracts.verification.backend import BackendConfig, validate_verdict_action_graph
 
+from .mir import mir_envelope
 from .actions import (BackendError, action_graph, input_snapshot,
                       mir_arguments, notes_arguments, sha256, verdict_action)
 
 
 def implementation_identity():
     files = {path.name: sha256(path) for path in sorted(Path(__file__).parent.glob("*.py"))}
+    files["../encoding.py"] = sha256(Path(__file__).parents[1] / "encoding.py")
     documentation = Path(__file__).resolve().parents[3] / "docs/executable/codegen/README.md"
     files["specification"] = sha256(documentation) if documentation.is_file() else "not-packaged"
     return {"files": files, "fingerprint": digest(files)}
@@ -54,7 +57,7 @@ def _collect(project, tools, directory):
     if checks["verified_mir_capture"]["status"] == "checked":
         if not output.is_file() or output.is_symlink() or output.stat().st_size == 0:
             raise BackendError("successful MIR verdict produced no fresh output")
-        artifacts["verified_mir"] = {"file": str(output), "sha256": sha256(output), "size": output.stat().st_size}
+        artifacts["verified_mir"] = {"file": str(output), **mir_envelope(output)}
     noted = directory / "noted.elf"
     checks["backend_notes_capture"] = invoke(notes_arguments(action, noted), root,
         directory / "backend-notes.log", timeout=tools.timeout, environment=action["environment"])
@@ -90,7 +93,6 @@ def assess(source_root, compilation_database, profiles, toolchain_lock, output_d
     """
     from cpp_contracts.preservation.check import AnTTTools, assess as assess_preservation, require_current_inputs
     from cpp_contracts.verification import ProofTools, verify
-    from cpp_contracts.verification.backend import BackendConfig
     from .entry import EntryConfig, ObservableScalarStrategy
 
     if type(tools) is not ProofTools or tools.timeout < 1:
@@ -178,6 +180,18 @@ def require_current_artifacts(report):
                 backend = function.get("backend")
                 if not backend or "backend_inputs" not in backend:
                     continue
+                graph = Path(backend["project"]) / "rattle-actions.json"
+                if backend["artifacts"].get("action_graph", {}).get("file") != str(graph):
+                    raise BackendError("missing or displaced verdict action graph")
+                preset = configuration["preset"]
+                try:
+                    validate_verdict_action_graph(graph, BackendConfig(preset=preset, whole_program=preset == "o3"))
+                    action = verdict_action(action_graph(graph.read_text()))
+                except ValueError as error:
+                    raise BackendError("retained verdict no longer matches backend preset") from error
+                compiler = (Path(backend["execution_root"]) / action["arguments"][0]).resolve(strict=True)
+                if action != backend["action"] or str(compiler) != backend["compiler"]["file"]:
+                    raise BackendError("retained compiler action differs from the captured graph")
                 if (snapshot(backend["project"]) != backend["generated_inputs"]
                         or input_snapshot(backend["execution_root"], backend["action"]) != backend["backend_inputs"]
                         or sha256(backend["compiler"]["file"]) != backend["compiler"]["sha256"]):
@@ -185,6 +199,12 @@ def require_current_artifacts(report):
                 for artifact in backend["artifacts"].values():
                     if sha256(artifact["file"]) != artifact["sha256"]:
                         raise BackendError("generated executable or MIR bytes changed")
+                mir = backend["artifacts"].get("verified_mir")
+                capture = backend["checks"].get("verified_mir_capture", {})
+                if (capture.get("status") == "checked") != (mir is not None):
+                    raise BackendError("MIR artifact and capture disagree")
+                if mir is not None and digest(mir) != digest({"file": mir["file"], **mir_envelope(mir["file"])}):
+                    raise BackendError("retained MIR envelope differs from artifact")
                 for check in backend["checks"].values():
                     if sha256(check["log"]) != check["log_sha256"]:
                         raise BackendError("retained backend log changed")

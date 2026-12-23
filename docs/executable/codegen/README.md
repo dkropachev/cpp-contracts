@@ -177,3 +177,18 @@ term declaration spans across the eight functions. They leave the role of
 the omitted terms, recipe availability, layout, ABI, provider selection,
 kernel decoding and whole Program correspondence open. These results cannot
 authorize a link, replace a scalar proof or supply default signatures.
+
+### Complete MIR file framing
+
+The backend capture records the limits, main ID, ordered crates, named function
+and declaration spans, and each optimizer hint run in `verified_mir`.
+`mir_envelope(path)` checks the Rattle file checksum, exact consumption,
+the 64-bit hint length and a unique main function. It retains zero runs by
+length. A change to any crate or hint affects the file identity.
+`require_current_artifacts` reconstructs this index and checks the compiler
+path, arguments, environment and preset against the retained Bazel graph.
+
+The packed bodies remain opaque at this layer. Reference decoding and the
+join with Program.theorem require kernel evidence. The source regression job
+runs framing and mutation tests. The separate `test_codegen_native.py` suite
+requires the pinned proof tools or an actual retained project.

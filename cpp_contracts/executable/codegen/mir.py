@@ -8,6 +8,7 @@ roots must be checked independently before using even the candidate header.
 from pathlib import Path
 import hashlib
 
+from ..encoding import checksum
 from .actions import BackendError
 from .certificate import _byte_definitions
 
@@ -149,6 +150,54 @@ def _items(reader, crates):
                     raise BackendError("MIR name is not UTF8") from error
                 item_at, payload = reader.packed()
                 yield kind, crate, index, id_, name, name_bytes, named_at, item_at, payload
+
+
+def mir_envelope(path):
+    """Index the complete verified CLI file without unfolding packed bodies.
+
+    Mirrors Compiling.mir_file at the pinned Rattle revision. The hints are
+    a Rope, so even a very large zero suffix costs only one integer here.
+    This does not establish the reference Grammar or Program equalities.
+    """
+    data = Path(path).read_bytes()
+    if len(data) < 8 or checksum(data[:-8]) != data[-8:]:
+        raise BackendError("MIR file checksum differs")
+    reader = _Bytes(data[:-8])
+    depth, main, count = reader.word(4), reader.word(8), reader.compact()
+    if not count or count > (len(reader.data) - reader.at) // 2:
+        raise BackendError("invalid MIR crate count")
+    crates = []
+    entries = []
+    for kind, crate, index, identifier, name, _, start, item, _ in _items(reader, count):
+        while len(crates) <= crate:
+            crates.append({"functions": [], "declarations": []})
+        record = {"id": identifier, "name": name, "named_offset": start,
+                  "named_size": reader.at - start, "item_offset": item,
+                  "named_sha256": hashlib.sha256(data[start:reader.at]).hexdigest()}
+        crates[crate][kind + "s"].append(record)
+        if kind == "function" and identifier == main:
+            entries.append({"crate": crate, "index": index})
+    if len(entries) != 1:
+        raise BackendError("MIR main does not identify exactly one function")
+    crates.extend({"functions": [], "declarations": []} for _ in range(count - len(crates)))
+    runs = []
+    length = 0
+    for _ in range(reader.compact()):
+        size = reader.word(8)
+        offset = reader.at
+        literal = reader.take(size)
+        zeros = reader.word(8)
+        length += size + zeros
+        if length >= 1 << 64:
+            raise BackendError("MIR hint rope length exceeds u64")
+        runs.append({"offset": offset, "size": size, "sha256": hashlib.sha256(literal).hexdigest(),
+                     "zeros": zeros})
+    if reader.at != len(reader.data):
+        raise BackendError("trailing MIR bytes before checksum")
+    return {"sha256": hashlib.sha256(data).hexdigest(), "size": len(data),
+            "max_type_depth": depth, "main": main, "entry": entries[0], "crates": crates,
+            "hint_runs": runs, "hint_length": length, "outcome": "unproved",
+            "scope": "complete file framing only; packed shapes and Program membership unchecked"}
 
 
 def _term_declarations(data, start, crates, references, max_span):

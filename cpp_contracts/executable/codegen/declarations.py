@@ -1,30 +1,13 @@
 """Offline MIR and RTO header comparison. No ABI or kernel result is issued."""
 
 import hashlib
-import struct
+
+from ..encoding import checksum as _checksum
 
 from .actions import BackendError
 from .certificate import _byte_definitions
 from .mir import (_Bytes, _DECODER_UNFOLD, _mir_function_goal, _terms, _ty, _types,
                   reify_mir_header)
-
-
-def _checksum(payload):
-    """Rattle compiler/encoding/src/checksum.rt, including the final padded block."""
-    mask = (1 << 64) - 1
-    multiplier = 0x8F3AD52C69E41B7D
-
-    def mix(state, word):
-        bits = state ^ (word * 0xD6B14C937E25A8F7 & mask)
-        return ((bits << 29) | (bits >> 35)) * multiplier & mask
-
-    lanes = [multiplier] * 4
-    for block in struct.iter_unpack("<4Q", payload + bytes(32 - len(payload) % 32)):
-        lanes = [mix(lane, word) for lane, word in zip(lanes, block)]
-    result = len(payload)
-    for lane in lanes:
-        result = mix(result, lane)
-    return result.to_bytes(8, "little")
 
 
 def _literal(values):
