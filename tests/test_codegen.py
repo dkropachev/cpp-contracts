@@ -14,6 +14,103 @@ from cpp_contracts.verification.check import snapshot
 from cpp_contracts.executable.codegen import EntryConfig, ObservableScalarStrategy
 from cpp_contracts.executable.codegen.certificate import prepare_compilation_certificate
 from cpp_contracts.executable.encoding import checksum
+from cpp_contracts.executable.codegen.mir import mir_envelope, mir_interface_goal, reify_mir_function, scalar_arithmetic_goal, scalar_call_sources
+
+
+class LiteralMirInterfaceTests(unittest.TestCase):
+    """Untrusted span extraction, not full-file or Program proof fixtures."""
+
+    @staticmethod
+    def envelope(function_id=123, copies=1, terms=b"\x00"):
+        # Nongeneric []→u8; one packed u32 variable uses encoded count2.
+        payload = bytes([0]) + terms + bytes([0, 6, 0, 2, 2, 0, 0, 0, 6, 2, 0, 0])
+        named = (function_id.to_bytes(8, "little") + bytes([4]) + b"main"
+                 + len(payload).to_bytes(4, "little") + payload)
+        return (bytes([128, 0, 0, 0]) + function_id.to_bytes(8, "little")
+                + bytes([1, copies]) + named * copies + bytes(10))
+
+    def test_raw_count_and_canonical_header_use_exact_pinned_conventions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.mir"
+            path.write_bytes(self.envelope())
+            candidate = reify_mir_function(path, function_id=123)
+            self.assertEqual(candidate["variables"], ["Ty.Int IntTy.U32"])
+            self.assertEqual(candidate["body_count"], 0)
+            self.assertEqual(candidate["interface_bytes"], [8, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0])
+            goal = mir_interface_goal(candidate, expected_id=123)
+            self.assertIn("selected.result ≡ Ty.Int IntTy.U8", goal)
+            self.assertIn("format.read item_bytes ≡ some (selected, [])", goal)
+            self.assertEqual(candidate["status"], "unproved")
+
+    def test_duplicate_truncated_and_oversized_selected_spans_fail(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.mir"
+            for data, limit in ((self.envelope(copies=2), 65536),
+                                (self.envelope()[:25], 65536),
+                                (self.envelope(), 10)):
+                path.write_bytes(data)
+                with self.subTest(length=len(data), limit=limit), self.assertRaises(BackendError):
+                    reify_mir_function(path, function_id=123, max_span=limit)
+
+    def test_other_file_bytes_do_not_become_proved_membership(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.mir"
+            data = bytearray(self.envelope())
+            path.write_bytes(data)
+            before = reify_mir_function(path, function_id=123)
+            data[-1] = 255
+            path.write_bytes(data)
+            after = reify_mir_function(path, function_id=123)
+            self.assertNotEqual(before["sha256"], after["sha256"])
+            self.assertEqual(before["named_bytes"], after["named_bytes"])
+            self.assertEqual(after["status"], "unproved")
+            goal = mir_interface_goal(after, expected_id=124)
+            self.assertIn("named.id ≡ 124", goal)
+            self.assertIn("id = 123;", goal)
+
+    def test_type_terms_are_retained_and_unsupported_terms_fail(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.mir"
+            raw_terms = bytes([2, 3, 0, 0, 0, 0, 6, 2])
+            path.write_bytes(self.envelope(terms=raw_terms))
+            candidate = reify_mir_function(path, function_id=123)
+            self.assertEqual(candidate["generic_parameter_count"], 0)
+            self.assertEqual(candidate["terms"], ["Term.«Type» (Ty.Int IntTy.U32)"])
+            self.assertIn(raw_terms, bytes(candidate["interface_bytes"]))
+            goal = scalar_arithmetic_goal(candidate, expected_id=123)
+            self.assertIn("terms = [ Term.«Type» (Ty.Int IntTy.U32) ]", goal)
+            self.assertIn("generics.terms ≡ [ type_term (int u32) ]", goal)
+            path.write_bytes(self.envelope(terms=raw_terms[:5] + bytes([1, 6, 2])))
+            with self.assertRaises(BackendError):
+                reify_mir_function(path, function_id=123)
+            data = bytearray(self.envelope())
+            path.write_bytes(data)
+            before = reify_mir_function(path, function_id=123)
+            data[before["item_offset"] + 4] = 1
+            path.write_bytes(data)
+            with self.assertRaises(BackendError):
+                reify_mir_function(path, function_id=123)
+
+    def test_semantic_expected_operands_are_independent_of_candidates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "input.mir"
+            path.write_bytes(self.envelope())
+            candidate = reify_mir_function(path, function_id=123)
+            kwargs = dict(caller_id=123, callee_id=456, arithmetic_id=789,
+                          argument=41, increment=1)
+            sources = scalar_call_sources(candidate, candidate, **kwargs)
+            self.assertEqual(set(sources), {"Interface.antt", "Callee.antt", "Semantic.antt"})
+            self.assertIn("named.id ≡ 456", sources["Callee.antt"])
+            self.assertIn("function 456 []", sources["Semantic.antt"])
+            self.assertIn("constant (int u32) 41", sources["Semantic.antt"])
+            changed = scalar_call_sources(candidate, candidate, **dict(kwargs, argument=40))
+            self.assertEqual(sources["Interface.antt"], changed["Interface.antt"])
+            self.assertEqual(sources["Callee.antt"], changed["Callee.antt"])
+            self.assertNotEqual(sources["Semantic.antt"], changed["Semantic.antt"])
+            for field, bad in (("argument", 2**32), ("increment", -1),
+                               ("arithmetic_id", True), ("caller_id", 2**64)):
+                with self.subTest(field=field), self.assertRaises(BackendError):
+                    scalar_call_sources(candidate, candidate, **dict(kwargs, **{field: bad}))
 
 
 class CertificateBindingTests(unittest.TestCase):
