@@ -15,6 +15,7 @@ from cpp_contracts.executable.composition.interfaces import (
     object_boundary_matrix, prepare_interface_composition, revalidate_interface_composition,
 )
 from cpp_contracts.executable.composition.rto import Refusal, reify_object
+from cpp_contracts.executable.encoding import checksum
 from cpp_contracts.executable.composition.selected import _file
 
 
@@ -26,20 +27,27 @@ def packed(b):
     return len(b).to_bytes(4, 'little') + b
 
 
-def fake_data_file(b):
-    # Placeholder checksums deliberately are NOT reference-decoder proofs.
-    return b + bytes(8)
+def data_file(payload):
+    return payload + checksum(payload)
 
 
-def small_object_bytes():
-    block = fake_data_file(b'\0')
-    index = fake_data_file(b'\0' + packed(len(block).to_bytes(8, 'little')) + packed(block[-8:]))
-    front = block + index + fake_data_file(len(index).to_bytes(4, 'little'))
-    head = fake_data_file(packed(b'') * 5 + bytes(4) + len(front).to_bytes(8, 'little') + bytes(4))
-    footer = fake_data_file(len(head).to_bytes(4, 'little')) * 2
-    versions = fake_data_file(bytes(2))
+def small_object_bytes(*, symbol=7, sum_delta=0, trailing=b''):
+    block = data_file(b'\0')
+    name, interface = b'leaf', b'parameters'
+    declaration = bytes(1) + (7).to_bytes(8, 'little') + compact(len(name)) + name + packed(interface)
+    index = data_file(b'\1' + declaration + packed(len(block).to_bytes(8, 'little')) + packed(block[-8:]))
+    front = block + index + data_file(len(index).to_bytes(4, 'little'))
+    import_sum = (3 * int.from_bytes(checksum(name), 'little')
+                  + int.from_bytes(checksum(interface), 'little') + sum_delta) % (1 << 64)
+    row = (bytes(1) + symbol.to_bytes(8, 'little') + import_sum.to_bytes(8, 'little')
+           + bytes(4) + len(declaration).to_bytes(4, 'little'))
+    declared = declaration + trailing
+    head = data_file(packed(b'') * 5 + bytes(3) + b'\1' + row + len(front).to_bytes(8, 'little')
+                     + len(declared).to_bytes(4, 'little'))
+    footer = data_file(len(head).to_bytes(4, 'little')) + data_file((len(head) + len(declared)).to_bytes(4, 'little'))
+    versions = data_file(bytes(2))
     return (b'rattle synthetic object\n' + len(versions).to_bytes(8, 'little') + versions
-            + fake_data_file((128).to_bytes(4, 'little')) + front + head + footer)
+            + data_file((128).to_bytes(4, 'little')) + front + declared + head + footer)
 
 
 def objects_fixture():
@@ -74,17 +82,32 @@ def functions_fixture():
 
 
 class ObjectAndGoalTests(unittest.TestCase):
-    def test_full_synthetic_envelope_is_retained_without_checksum_promotion(self):
+    def test_original_allocator_checksum(self):
+        raw = bytes.fromhex("0e0000000000040300000004020200000000e80f81d056345d2a")
+        self.assertEqual(checksum(raw[:-8]), raw[-8:])
+
+    def test_checked_components_and_imports_still_require_kernel_evidence(self):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / 'empty.rto'
             data = small_object_bytes()
             path.write_bytes(data)
             model = reify_object(path)
             self.assertEqual(model['literal'], list(data))
-            self.assertEqual(model['object'], {'definitions': [], 'imports': []})
+            self.assertEqual(model['object']['definitions'], [])
+            self.assertEqual(model['object']['imports'][0]['symbol'], ['Function', 7])
             self.assertEqual(len(model['blocks']), 1)
             self.assertEqual(model['checked_roots'], [])
-            self.assertIn('NOT checked by Python', model['checksum_validation'])
+            self.assertIn('kernel decoder equalities remain unproved', model['checksum_validation'])
+            for offset in range(data.index(b'\n') + 1, len(data)):
+                mutated = bytearray(data)
+                mutated[offset] ^= 1
+                path.write_bytes(mutated)
+                with self.subTest(offset=offset), self.assertRaises(Refusal):
+                    reify_object(path)
+            for change in (dict(symbol=9), dict(sum_delta=1), dict(trailing=b'x')):
+                path.write_bytes(small_object_bytes(**change))
+                with self.subTest(change=change), self.assertRaisesRegex(Refusal, 'listing'):
+                    reify_object(path)
             path.write_bytes(data[:-1])
             with self.assertRaises(Refusal):
                 reify_object(path)

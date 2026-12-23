@@ -115,8 +115,10 @@ def _capture(backend_assessment, rattle_root, ordered_link_inputs, abi_configura
 
 
 def _implementation():
-    return {p.name: _digest(p.read_bytes()) for p in sorted(Path(__file__).parent.iterdir())
-            if p.is_file() and p.suffix in {".py", ".json"}}
+    files = {p.name: _digest(p.read_bytes()) for p in sorted(Path(__file__).parent.iterdir())
+             if p.is_file() and p.suffix in {".py", ".json"}}
+    files["../encoding.py"] = _digest((Path(__file__).parents[1] / "encoding.py").read_bytes())
+    return files
 
 
 def capture_composition(*, backend_assessment, rattle_root, ordered_link_inputs,

@@ -368,3 +368,13 @@ authorize a job. Full object-origin/backend/load proofs remain conditional
 issue16 edges for a source-to-machine guarantee; proving every OS/C++ ABI
 behavior is not an additional issue17 requirement. A representative typed
 composition and precise drift/unsupported propagation remain required.
+
+### Object file consistency
+
+The bounded RTO reader checks the versions and limits, both listing lengths,
+the listing head, the object index and its length, and every definition block
+against their Rattle file checksums. It matches import symbols and declaration
+sums, accounts for the declaration bytes in order and compares each full
+declaration with the index. This rejects damaged inputs before composing
+the selected interfaces. Page contents, layout agreement, kernel decoder
+equalities and actual linking still require independent evidence.

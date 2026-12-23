@@ -5,6 +5,7 @@ not the reference decoder, source origin, or a CanLink/IsPiece witness.
 """
 from pathlib import Path
 import hashlib
+from ..encoding import checksum
 from .capture import CompositionError
 
 class Refusal(CompositionError):
@@ -126,6 +127,8 @@ class Reader:
 def data_file(data, decode):
     if len(data) < 8:
         raise Refusal('missing file checksum')
+    if checksum(data[:-8]) != data[-8:]:
+        raise Refusal('object file component checksum differs')
     r = Reader(data[:-8])
     value = decode(r)
     r.done()
@@ -150,13 +153,13 @@ def reify_object(path):
         return {'own': rr.listed(lambda: [rr.text(), rr.word(8)]), 'used': rr.listed(lambda: [rr.text(), rr.word(8)])}
     versions_ = data_file(encoded_versions, versions)
     limits_file = r.take(12)
-    depth = int.from_bytes(limits_file[:4], 'little')
+    depth = data_file(limits_file, lambda rr: rr.word(4))
     offset = len(line) + 1 + r.at
     payload = r.take(len(r.data) - r.at)
     if len(payload) < 24:
         raise Refusal('missing listing footer')
-    head_len = int.from_bytes(payload[-24:-20], 'little')
-    whole_len = int.from_bytes(payload[-12:-8], 'little')
+    head_len = data_file(payload[-24:-12], lambda rr: rr.word(4))
+    whole_len = data_file(payload[-12:], lambda rr: rr.word(4))
     if not 0 < head_len <= whole_len <= len(payload) - 24:
         raise Refusal('invalid listing bounds')
     front = payload[:len(payload) - 24 - whole_len]
@@ -175,15 +178,25 @@ def reify_object(path):
         raise Refusal('listing front/declarations out of range')
     declared = tail[:listing['declared']]
     listing_imports = []
+    cursor = 0
     for row in listing['imports']:
-        if not 0 <= row['start'] <= row['end'] <= len(declared):
+        if not cursor == row['start'] < row['end'] <= len(declared):
             raise Refusal('listing import span')
         rr = Reader(declared[row['start']:row['end']])
-        listing_imports.append(rr.declaration())
+        declaration = rr.declaration()
         rr.done()
+        # compiler/backend/object/src/directory.rt, Declaration::sum
+        name = int.from_bytes(checksum(bytes(declaration['name'])), 'little')
+        interface = int.from_bytes(checksum(bytes(declaration['interface'])), 'little')
+        if row['symbol'] != declaration['symbol'] or row['sum'] != (3 * name + interface) % (1 << 64):
+            raise Refusal('listing import symbol or sum differs')
+        listing_imports.append(declaration)
+        cursor = row['end']
+    if cursor != len(declared):
+        raise Refusal('unaccounted listing declaration bytes')
     if len(front) < 12:
         raise Refusal('missing object index footer')
-    index_len = int.from_bytes(front[-12:-8], 'little')
+    index_len = data_file(front[-12:], lambda rr: rr.word(4))
     if not 0 < index_len <= len(front) - 12:
         raise Refusal('index length')
     index_file = front[-12 - index_len:-12]
@@ -207,4 +220,4 @@ def reify_object(path):
         raise Refusal('stored checksum list does not select these blocks')
     if listing_imports != idx['imports']:
         raise Refusal('listing and index import candidate mismatch')
-    return {'kind': 'untrusted-complete-small-RTO-candidate', 'file': str(path), 'sha256': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw), 'literal': list(raw), 'envelope': {'compiler_source_hash': parts[1].decode('ascii'), 'kind': 'object', 'versions_literal': list(encoded_versions), 'versions_candidate': versions_, 'limits_literal': list(limits_file), 'max_type_depth_candidate': depth, 'object_payload_offset': offset}, 'object': {'definitions': defs, 'imports': idx['imports']}, 'object_payload_literal': list(payload), 'front_literal': list(front), 'listing_tail_literal': list(tail), 'index_literal': list(index_file), 'index': idx, 'blocks': blocks, 'listing_head_literal': list(head), 'listing_candidate': listing, 'listing_import_candidates': listing_imports, 'checked_roots': [], 'outcome': 'unproved', 'checksum_validation': 'NOT checked by Python; mandatory upstream reference decoder equalities remain unproved', 'origin': 'Absent from RTO; not an IsPiece/HasOrigin witness.'}
+    return {'kind': 'untrusted-complete-small-RTO-candidate', 'file': str(path), 'sha256': hashlib.sha256(raw).hexdigest(), 'bytes': len(raw), 'literal': list(raw), 'envelope': {'compiler_source_hash': parts[1].decode('ascii'), 'kind': 'object', 'versions_literal': list(encoded_versions), 'versions_candidate': versions_, 'limits_literal': list(limits_file), 'max_type_depth_candidate': depth, 'object_payload_offset': offset}, 'object': {'definitions': defs, 'imports': idx['imports']}, 'object_payload_literal': list(payload), 'front_literal': list(front), 'listing_tail_literal': list(tail), 'index_literal': list(index_file), 'index': idx, 'blocks': blocks, 'listing_head_literal': list(head), 'listing_candidate': listing, 'listing_import_candidates': listing_imports, 'checked_roots': [], 'outcome': 'unproved', 'checksum_validation': 'component file checksums and import sums matched; page data and kernel decoder equalities remain unproved', 'origin': 'Absent from RTO; not an IsPiece/HasOrigin witness.'}
