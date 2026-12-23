@@ -60,6 +60,27 @@ class _Proof(_Bytes):
     def named_ids(self):
         return [(self.word(8), self.text()) for _ in range(self.compact())]
 
+    def boundaries(self, kind):
+        # A sliced library can carry unused foreign and assembly declarations.
+        # Record each exact span, even when it drops out of the final slice.
+        records = []
+        for _ in range(self.compact()):
+            start = self.at
+            item = {"kind": kind, "id": self.word(8), "name": self.text()}
+            if kind == "assembly":
+                self.packed()
+                item["requires_avx512"] = self.flag()
+                self.take(self.compact())
+            else:
+                item["has_linkage"] = self.flag()
+                if item["has_linkage"]:
+                    self.packed()
+                    self.take(self.compact())
+                self.text()
+            records.append({**item, "offset": start, "size": self.at - start,
+                            "sha256": hashlib.sha256(self.data[start:self.at]).hexdigest()})
+        return records
+
     def layer(self):
         # prover/specs/Formats/Theorem.antt. Keep the original Unit bytes,
         # including the counts and every non-entry function and declaration.
@@ -87,16 +108,14 @@ class _Proof(_Bytes):
         sliced = self.flag()
         linked = self.named_ids()
         lower = self.word(4) if self.flag() else None
-        if self.compact():
-            raise BackendError("assembly is outside the verified MIR route")
+        boundaries = self.boundaries("assembly")
         inherited = self.named_ids()
-        if self.compact():
-            raise BackendError("foreign declarations are outside the closed verdict route")
+        boundaries.extend(self.boundaries("foreign"))
         return {"crate": crate, "lower": lower, "offset": start, "size": len(unit),
                 "unit_sha256": hashlib.sha256(unit).hexdigest(), "owners": owners,
                 "items": items, "headers": headers, "named": named, "sliced": sliced,
                 "used": used, "linked": linked, "inherited": inherited,
-                "typed_depth": typed_depth, "type_depth": type_depth}
+                "typed_depth": typed_depth, "type_depth": type_depth, "boundaries": boundaries}
 
 
 def theorem_layers(path):
@@ -169,6 +188,11 @@ def _cut_to_slices(layers):
                                 for dep in deps if dep not in own}
         else:
             layer["imports"] = {key for key, _ in layer["used"]}
+    selected = reached | {key for layer in layers for rows in layer["owners"].values() for key, _ in rows}
+    for layer in layers:
+        for record in layer["boundaries"]:
+            if record["id"] in selected:
+                raise BackendError("selected foreign or assembly boundary is unsupported: " + record["name"])
 
 
 def _verdict_order(layers):
@@ -222,7 +246,7 @@ def _join(envelope, theorem_paths, main_crate):
             actual = envelope["crates"][position][kind + "s"]
             if [(item["id"], item["named_sha256"]) for item in actual] != records:
                 raise BackendError(f"theorem {kind} bytes differ in MIR crate {position}")
-        joined.append({key: layer[key] for key in ("input", "crate", "lower", "sliced", "offset", "size", "unit_sha256")})
+        joined.append({key: layer[key] for key in ("input", "crate", "lower", "sliced", "offset", "size", "unit_sha256", "boundaries")})
     entry = envelope["entry"]
     function = envelope["crates"][entry["crate"]]["functions"][entry["index"]]
     # base/src/item.rt applies ItemId::child twice, including each separator.
@@ -235,7 +259,7 @@ def _join(envelope, theorem_paths, main_crate):
     return {"outcome": "unproved", "mir_sha256": envelope["sha256"], "main": envelope["main"],
             "theorems": [{k: v for k, v in proof.items() if k != "layers"} for proof in proofs],
             "ordered_layers": joined,
-            "scope": "structural layer correspondence; logic, kernels and Program.theorem equality unchecked"}
+            "scope": "structural layer correspondence; opaque bodies, external interfaces, logic and Program.theorem equality unchecked"}
 
 
 def match_theorem_layers(mir, theorem_paths, *, main_crate):

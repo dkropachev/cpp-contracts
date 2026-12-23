@@ -3,6 +3,7 @@
 from contextlib import chdir
 import json
 import os
+import shutil
 from pathlib import Path
 import sys
 import tempfile
@@ -106,6 +107,12 @@ class CliProofTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(sha256(graph), capture["log_sha256"])
         self.assertEqual(input_snapshot(root, action), before)
+        # Keep the library theorems outside the disposable Bazel tree so a
+        # failed structural comparison can be reproduced without a rebuild.
+        for index, name in enumerate(arg for arg in action["arguments"] if arg.endswith(".theorem")):
+            saved = destination / f"{index:03d}-{Path(name).name}"
+            shutil.copyfile(root / name, saved)
+            self.assertEqual(sha256(saved), before[name]["files"][""])
         evidence = verdict_mir(output, root, action)
         (destination / "layers.json").write_text(json.dumps(evidence, indent=2) + "\n")
         self.assertEqual(evidence["outcome"], "unproved")

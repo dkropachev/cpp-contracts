@@ -33,14 +33,14 @@ def named(identifier, name, body=b"opaque"):
     return word(identifier) + text(name) + word(len(body), 4) + body
 
 
-def layer(crate, unit, *, sliced=False, used=(), named_ids=(), headers=(), items=(), linked=(), lower=None):
+def layer(crate, unit, *, sliced=False, used=(), named_ids=(), headers=(), items=(), linked=(), lower=None, assembly=(), foreign=()):
     def edges(rows):
         return counted(*(word(i) + text("name") + counted(*map(word, needs)) for i, needs in rows))
 
     return (text(crate) + unit + bytes(6) + edges(headers) + counted(*map(word, named_ids))
             + bytes(5) + word(128, 4) + bytes(3) + counted(*(word(i) + word(1) for i in used))
             + edges(items) + bytes([sliced]) + counted(*(word(i) + text("name") for i in linked))
-            + (b"\0" if lower is None else b"\1" + word(lower, 4)) + bytes(3))
+            + (b"\0" if lower is None else b"\1" + word(lower, 4)) + counted(*assembly) + bytes(1) + counted(*foreign))
 
 
 def proof(*layers, compiler=b"123456789abcdef0"):
@@ -94,6 +94,22 @@ class LayerTests(unittest.TestCase):
         for incorrect in (self.helper, both, self.data):
             with self.assertRaisesRegex(BackendError, "bytes differ"):
                 self.join(self.main, incorrect)
+
+    def test_unused_boundary_metadata_is_retained_but_selected_interfaces_are_refused(self):
+        for kind, encoded in (("assembly", named(17, "routine") + bytes([1, 2, 25, 33])),
+                              ("foreign", word(17) + text("unused") + bytes(1) + text("no crossing")),
+                              ("foreign", word(17) + text("import") + bytes([1]) + word(2, 4) + b"fn"
+                               + bytes([1, 34]) + text("contract"))):
+            with self.subTest(kind=kind):
+                for used in ([], [17]):
+                    self.lib.write_bytes(proof(layer("lib", self.helper, sliced=True, items=[(2, used)],
+                                                     **{kind: [encoded]})))
+                    if used:
+                        with self.assertRaisesRegex(BackendError, "boundary"):
+                            self.join(self.main, self.helper)
+                    else:
+                        record, = self.join(self.main, self.helper)["ordered_layers"][1]["boundaries"]
+                        self.assertEqual((record["id"], record["kind"], record["size"]), (17, kind, len(encoded)))
 
     def test_cycles_missing_linked_items_and_different_compilers_are_refused(self):
         for data, reason in ((proof(layer("lib", self.helper, used=[MAIN])), "cyclic"),
