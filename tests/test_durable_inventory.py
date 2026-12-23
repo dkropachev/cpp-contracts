@@ -18,7 +18,7 @@ from isolated_case import is_child, run_case
 
 from cpp_contracts.inventory import inventory
 from cpp_contracts.inventory.durable import (DurableError, DurableInventory, _Database, _DiskEntries, _DiskList,
-    _Storage, _Array, canonical_chunks, inventory_durable, open_inventory, stream_digest)
+    _Storage, _Array, _buffered_chunks, canonical_chunks, inventory_durable, open_inventory, stream_digest)
 from cpp_contracts.inventory.extract import Clang, _Entries, _finish, _merge, digest
 from cpp_contracts.contracts import lint, scaffold
 from cpp_contracts.contracts.durable import lint_durable, scaffold_durable
@@ -142,7 +142,13 @@ class DurableInventoryTests(unittest.TestCase):
 
     def test_full_multitu_report_and_profile_fingerprint_equivalence(self):
         expected = self.extract()
-        self.extract(durable=True)
+        with patch('cpp_contracts.inventory.durable._buffered_chunks', wraps=_buffered_chunks) as encode:
+            manifest = json.loads(self.extract(durable=True).read_text())
+        reports = [value for (value,), _ in encode.call_args_list
+                   if isinstance(value, dict) and value.get('kind') == 'source-inventory']
+        self.assertEqual(len(reports), 1)
+        with gzip.open(self.output / 'inventory.json.gz') as stream:
+            self.assertEqual(manifest['logical_report_sha256'], hashlib.file_digest(stream, 'sha256').hexdigest())
         actual = self.read_report()
         self.assertEqual(expected, actual)
         self.assertEqual(actual['profiles'][0]['status'], 'inventoried', actual['profiles'][0].get('reason'))

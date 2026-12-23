@@ -353,19 +353,20 @@ def inventory_durable(directory, source_root, compilation_database, profiles, to
                     copied[key] = None
             metadata["profiles"].append(copied)
         temporary = directory / "inventory.json.gz.partial"
+        logical_hash = hashlib.sha256()
         with temporary.open("xb") as raw:
             with gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as stream:
                 for chunk in _buffered_chunks(report):
                     stream.write(chunk)
+                    logical_hash.update(chunk)
             raw.flush()
             os.fsync(raw.fileno())
-        logical_hash = stream_digest(report)
         os.replace(temporary, directory / "inventory.json.gz")
         database.close()
         database = None
         manifest = {"schema_version": 1, "kind": "durable-source-inventory", "implementation": identity,
                     "inputs": inputs, "input_files": input_files, "report": metadata, "collections": collections,
-                    "logical_report_sha256": logical_hash,
+                    "logical_report_sha256": logical_hash.hexdigest(),
                     "files": {name: _file_hash(directory / name) for name in ("records.sqlite", "inventory.json.gz", "incomplete.json")}}
         manifest["fingerprint"] = digest(manifest)
         # The held regular-file guards also reject mutate/restore windows via
