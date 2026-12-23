@@ -15,6 +15,8 @@ fresh directories inside the original source's `build` directory. The complete
 IR, typed contracts, bindings, generated programs and checker receipts remain in
 `verification/`. Input changes are checked by the shared verifier; suite plan
 and implementation changes are also checked before its report is written.
+The [API and report contract](api.md) specifies its arguments, selection and
+evidence semantics, retained artifacts and CLI integration boundary.
 
 A `Suite` declares required semantic areas and canonical target/profile `Case`
 records. Each area needs a positive case. A negative case requires the verifier's
@@ -127,9 +129,9 @@ acceptance remains false.
 New runtime receipts retain actual immutable 7702 created/running/terminal
 image, CID, PID and resource observations. They do not retroactively repair the
 earlier owner10 tag-only image-attestation and unknown source-Git gaps. The
-shared high-level strategy evidence integration still needs native lifecycle
-owner/receipt transport. The development component recipe cannot pass this
-runner's full-verification policy.
+installed high-level strategy now transports native lifecycle owner/receipt
+evidence. The development component recipe cannot pass this runner's
+full-verification policy.
 
 The actual original abort_source header now has 22 pending adjacent contracts,
 with typed partial constructor fields and query purity permissions. Callback,
@@ -153,7 +155,69 @@ global status. Named MIR/provider inspection and native compiler adequacy remain
 pending. This is not a complete suite result. Applying the installed collector
 to all four original callers remains planned.
 
-Eight host policy/API classification tests pass. These synthetic policy checks
+Thirteen host policy/consumer tests pass. These synthetic or mocked checks
 do not establish source or MIR acceptance. All seven semantic areas and the
 remaining source-preservation, negative, freshness and progress obligations
 remain required.
+
+### Borrowed declaration paths
+
+`cpp_contracts.lifetime.borrowed_paths.observe_borrowed_path` checks a path
+in a reviewed map of concrete record declarations. Supply the canonical
+receiver ID, method ID, original parsed buffers, an independent record-map
+digest and the ordered edges. A base edge uses the canonical base record ID.
+A field edge uses the field USR. The path ends at a field. The reader checks
+the source extent, full buffer and slice digests, nonvirtual receiver method,
+owner identity and declared qualifiers. Its current scope requires exact
+canonical spelling at each intermediate record edge.
+
+This is a declaration check. It cannot infer which path the method actually
+uses, the live union alternative, a valid borrow, initialization, runtime
+access rights or the owner shard. It cannot establish that an unlinked field
+is scalar. Those obligations remain open even when the path matches.
+The reader leaves owning construction and destruction rules unchanged.
+
+### Field references in borrowed methods
+
+Use `observe_borrowed_member` with the same record pin and path, an inline
+method definition, its body container, an exact occurrence ID and a separately
+reviewed digest of `[container, callable_record]`. The reader checks the full
+preorder forest, including root children outside the body. It requires a leaf
+`MemberRefExpr` in the method body and checks its referenced declaration against
+the first field of the path. Repeated metadata may occur at different tree
+positions. Only the selected occurrence identifies the source expression.
+
+For a reference to `_stopped`, the first edge binds the field in the method.
+Any subsequent optional payload edges describe the record layout declarations.
+The reader leaves the runtime receiver, private access, aliasing, lifetime,
+initialization and correspondence with emitted code unresolved.
+
+Use `observe_borrowed_chain` for a nested expression such as
+`_M_payload._M_engaged`. Supply one occurrence ID per field in receiver
+order. The reader checks the enclosing member expression and source range
+for each step. It retains intermediate single-child `UnexposedExpr` nodes
+that reference the same input field. Their cast semantics remain unresolved.
+Base edges between those fields still require distinct nonvirtual declarations
+and matching canonical types.
+
+`observe_borrowed_calls` connects a sequence of inline bodies to a final
+member expression. Supply a reviewed digest per body, the selected call
+occurrences and the terminal fields in receiver order. Each call must be a
+no-argument call to a const method on a field or a nonvirtual base of
+`this`. Both the call and the bound member reference must identify the same
+reviewed callee. The reader keeps the receiver expression and any intervening
+wrapper for further checking. It leaves implicit conversions, authority to
+access the base, object identity and runtime behavior unresolved.
+
+### Discarded counter updates
+
+The lifetime lowerer handles discarded prefix and postfix increments and
+decrements on direct implicit receiver fields of nonvolatile unsigned int,
+long or long long at 32 or 64 bits. The emitted program loads the same
+field, adds or subtracts one modulo its width and writes it back. A consumed
+result, an explicit receiver or a narrow operand needing promotion stays
+unsupported. The borrowed fixture checks the branch, return and unchanged
+neighboring field at both wrap boundaries. In particular, incrementing the
+maximum count yields zero. A mathematical count contract still needs a
+separate bound or counterexample. Caller authority and source certification
+remain unresolved.

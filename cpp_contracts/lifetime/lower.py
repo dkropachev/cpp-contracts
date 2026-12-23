@@ -336,9 +336,39 @@ class LifetimeLowerer(Lowerer):
         return self.node(cursor, "field", type_=fields[name]["type"], receiver=receiver, name=name,
                          requires=["record-alive-or-under-construction-or-destruction"])
 
+    def discarded_field_update(self, cursor):
+        c = self.clang
+        # Only the discarded forms have identical pre/post effects. A
+        # direct implicit receiver has no operand effects to duplicate.
+        children = c.children(cursor)
+        if (not getattr(self, "self_variable", None) or len(children) != 1
+                or c.kind(children[0]) != "MemberRefExpr" or c.children(children[0])):
+            self.fail(cursor, "discarded update needs an implicit receiver field")
+        member = children[0]
+        declared = c.getCursorType(member)
+        type_ = self.type(declared, member)
+        if (type_["kind"] != "integer" or type_["signed"] or type_["bits"] not in {32, 64}
+                or c.getCanonicalType(declared).kind not in {9, 10, 11}
+                or c.isVolatileQualifiedType(declared)):
+            self.fail(cursor, "discarded field update needs a nonvolatile unsigned int, long or long long")
+        field = self.field(member)
+        usr = c.string(c.getCursorUSR(c.getCursorReferenced(member)))
+        if field["type"] != type_ or not any(
+                f["name"] == field["name"] and f["usr"] == usr for f in field["receiver"]["type"]["fields"]):
+            self.fail(cursor, "discarded update differs from its receiver declaration")
+        operator = c.operator(cursor, "Unary")[0]
+        value = self.node(cursor, "binary", type_=type_, operator=operator,
+                          left=self.expression(member), right=self.node(cursor, "literal", type_=type_, value=1),
+                          domain=self.domain(type_), requires=[], evaluation="pure-operands")
+        assignment = self.node(cursor, "assign", type_=type_, place=field, value=value, operator="=",
+                               domain=self.domain(type_), requires=[], evaluation="right-before-left")
+        return self.node(cursor, "discard", place=None, expression=assignment)
+
     def discarded(self, cursor):
         c = self.clang
         kind = c.kind(cursor)
+        if kind == "UnaryOperator" and c.operator(cursor, "Unary") in {"++", "--"}:
+            return self.discarded_field_update(cursor)
         if kind in {'DeclRefExpr', 'UnexposedExpr'} and c.getCanonicalType(c.getCursorType(cursor)).kind in {103, 104, 105}:
             if kind == 'UnexposedExpr':
                 children = [child for child in c.children(cursor)

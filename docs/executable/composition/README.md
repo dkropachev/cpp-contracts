@@ -384,7 +384,22 @@ declaration with the index. This rejects damaged inputs before composing
 the selected interfaces. Page contents, layout agreement, kernel decoder
 equalities and actual linking still require independent evidence.
 
-## Separate baseline link
+## Rebuilding the selected call and library objects
+
+The `cli-positive` job checks the C++23 entry at 41 with both kernels.
+It builds main, bridge and the generated leaf. CI retains the compiler hash,
+seven library theorems, leaf and bridge typing files, main theorem, verdict,
+ELF and MIR replay. Neither the verdict nor the baseline ELF runs.
+
+Both kernels recheck all 23 producer caches. The printed x86-64 Program
+must match the MIR main and its 16 layers in order. Each quoted library
+must export one public code definition. Heap exports it from a numbered
+piece. CI retains the transcript, exit and cache hashes before and after.
+The 15 selected statements must have empty axiom lists. Global rejection
+for `Prim.Axiom.ac` and `Prim.Axiom.lem` remains a failure. Other failures
+also fail this regression. Quoted code equality and the build remain open.
+
+### Separate baseline link
 
 `inspect_baseline(directory, linked=elf_bytes)` reads ten RTOs up to 16 MiB
 each. The literal proof generator retains its 64 KiB limit. The scan checks
@@ -395,8 +410,11 @@ runtime static 2001. Adding definitions requires recomputing layout bounds.
 
 For `rattle link --unproved`, the host checks four relocated bodies, recipe
 distances, thunks, descriptor pointers, startup call, exit and overflow trap
-without symbol names.
+without symbol names. Both kernels check 81 Intel and AMD instruction steps
+from that call through bridge, leaf, arithmetic and exit. Stack loads use
+earlier writes. A leaf adding two passes placement and fails both paths.
 
-The comparison leaves 317 external targets unresolved. The full runtime,
-startup reachability, execution, pruning, optimized origin and complete
-link correspondence remain open.
+This assumes a load address, aligned stack, limit, frame pointer, successful
+translations, no interference and an isolated Linux root thread with default
+seccomp, no exit hooks and no mapped files. Startup reachability, loader,
+pruning, optimized origin and complete link correspondence remain open.

@@ -262,19 +262,38 @@ def _inputs(directory):
             if path.is_file() and path.suffix in {".antt", ".json"} and "cache" not in path.relative_to(directory).parts}
 
 
-def _checked(log):
+def _checked(log, roots=ROOTS):
     lines = log.splitlines()
     if ([line for line in lines if line.startswith("kernel:")] != ["kernel: new", "kernel: proved"]
             or not lines or lines[-1] != "passed"):
         return False
     census = re.compile(r"-- it rests on \d+ other items; items that took an answer from native code: \d+; axioms: none")
-    if sum("axioms:" in line for line in lines) != len(ROOTS):
+    if sum("axioms:" in line for line in lines) != len(roots):
         return False
-    for root in ROOTS:
+    for root in roots:
         matches = [i for i, line in enumerate(lines) if line.startswith(f'"artifact_entry.{root}" : ')]
         if len(matches) != 1 or matches[0] + 1 >= len(lines) or not census.fullmatch(lines[matches[0] + 1]):
             return False
     return True
+
+
+def check_roots(directory, tools, roots):
+    """Elaborate a fresh literal project and require both kernels for each named root."""
+    if not roots or len(set(roots)) != len(roots):
+        raise BackendError("expected distinct proof roots")
+    cache = directory / "cache"
+    cache.mkdir()
+    checks = {"elaboration": invoke([tools.antt, "check", "src"], directory, directory / "antt.log",
+                                    timeout=tools.timeout, environment={"ANTT_CACHE_DIR": str(cache)})}
+    if checks["elaboration"]["status"] == "checked":
+        log = directory / "kernel.log"
+        show = [arg for root in roots for arg in ("--show", "artifact_entry." + root)]
+        kernel = invoke([tools.antt_core, "--kernel", "both", "--allow-native-ext", "nat", *show, cache],
+                        directory, log, timeout=tools.timeout)
+        if kernel["status"] == "checked" and not _checked(log.read_text(), roots):
+            kernel.update(status="tool-error", reason="missing kernel phase, statement or axiom-free census")
+        checks["both_kernels"] = kernel
+    return checks
 
 
 def check_observation(project, executable, entry, tools, directory):
@@ -291,18 +310,7 @@ def check_observation(project, executable, entry, tools, directory):
     models = _models(model_root)
     _project(directory, project, model_root, tools.antt_root / "lib", goal)
     inputs = _inputs(directory)
-    cache = directory / "cache"
-    cache.mkdir()
-    checks = {"elaboration": invoke([tools.antt, "check", "src"], directory, directory / "antt.log",
-                                    timeout=tools.timeout, environment={"ANTT_CACHE_DIR": str(cache)})}
-    if checks["elaboration"]["status"] == "checked":
-        log = directory / "kernel.log"
-        show = [arg for root in ROOTS for arg in ("--show", "artifact_entry." + root)]
-        kernel = invoke([tools.antt_core, "--kernel", "both", "--allow-native-ext", "nat", *show, cache],
-                        directory, log, timeout=tools.timeout)
-        if kernel["status"] == "checked" and not _checked(log.read_text()):
-            kernel.update(status="tool-error", reason="missing kernel phase, statement or axiom-free census")
-        checks["both_kernels"] = kernel
+    checks = check_roots(directory, tools, ROOTS)
     if (inputs != _inputs(directory) or snapshot(project) != before
             or sha256(executable) != model["sha256"] or _models(model_root) != models):
         raise BackendError("entry observation inputs changed")

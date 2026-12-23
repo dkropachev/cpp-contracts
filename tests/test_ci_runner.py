@@ -276,11 +276,20 @@ class ProofSelectionTests(unittest.TestCase):
     SHARDS = {
         'cli-positive': (
             'test_cli_proof.CliProofTests.test_real_cli_positive_and_freshness',
+            'test_lifetime_native.NativeLifetimeTests.test_caller_owned_unsigned_update_and_cleanup',
             'test_lifetime_native.NativeLifetimeTests.test_actual_body_closure_cleanup_and_independent_emitter',
             'test_lifetime_native.NativeLifetimeTests.test_four_source_cleanup_paths_have_checked_nonvacuous_outcomes',
             'test_lifetime_native.NativeLifetimeTests.test_native_double_cleanup_has_checked_model_witness_and_wrong_outcome_rejects',
+            'test_composition_native.ClosedCallTests.test_selected_call_verdict_and_baseline_objects',
         ),
-        'cli-violation': ('test_cli_proof.CliProofTests.test_real_cli_checked_violation',),
+        'cli-violation': (
+            'test_cli_proof.CliProofTests.test_real_cli_checked_violation',
+            'test_pilot.PilotTests.test_real_component_proofs_preserve_unproved_executable_scope',
+            'test_pilot.PilotTests.test_relabelled_or_rehashed_component_join_cannot_replace_selected_evidence',
+            'test_pilot.PilotTests.test_wrong_source_contract_is_checked_refusal_not_executable_violation',
+            'test_pilot.PilotTests.test_changed_source_contract_context_and_retained_theorem_invalidate',
+            'test_pilot.PilotTests.test_existing_outputs_and_unexamined_targets_do_not_reuse_success',
+        ),
         'source-freshness': (
             'test_verification.VerificationTests.test_actual_during_bazel_build_source_change_invalidates_fresh_report',
             'test_verification.VerificationTests.test_missing_checker_reports_tool_error_without_proof',
@@ -295,10 +304,11 @@ class ProofSelectionTests(unittest.TestCase):
         self.assertEqual(ci.PROOF_SELECTIONS, {'bounded': bounded, **self.SHARDS,
             'tool-freshness': (self.TOOL,), 'preservation-exceptional': (self.EXCEPTIONAL,)})
         self.assertEqual(set(run_proof_ci.PROOF_SELECTIONS), set(ci.PROOF_SELECTIONS))
-        self.assertEqual(ci.SUITES['proof'], ('test_cli_proof.py', 'test_verification.py'))
+        self.assertEqual(ci.SUITES['proof'], ('test_cli_proof.py', 'test_verification.py', 'test_pilot.py'))
 
     def test_cleanup_selection_retains_both_sources_and_the_shared_generator(self):
         required = {"test_lifetime_native.py", "test_lifetime_components.py",
+                    "fixtures/lifetime-borrowed/src/cases.cc",
                     "fixtures/lifetime-native/src/cases.cc", "fixtures/lifetime-native/support.hh"}
         for selection in ("bounded", "cli-positive"):
             self.assertTrue(required <= set(ci.registered_inputs("proof", proof_selection=selection)))
