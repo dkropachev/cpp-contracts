@@ -244,7 +244,7 @@ _DECODER_UNFOLD = " ".join(
     for name in names.split())
 
 
-def _mir_function_goal(candidate, module_name):
+def _mir_function_goal(candidate, module_name, *, scalar_bridge=True):
     """Literal formats shared by the caller and callee goals."""
     for field in ("named_bytes", "item_bytes", "name_bytes", "envelope_main_bytes",
                   "interface_bytes", "body_bytes"):
@@ -255,9 +255,14 @@ def _mir_function_goal(candidate, module_name):
     text = """from RattleGenerated.Prelude use ThisTarget
 mod Interface {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ
-from Rattle.artifact_elf.specs.Object {𝓁} use code, definitions, has_body
+"""
+    if scalar_bridge:
+        text += """from Rattle.artifact_elf.specs.Object {𝓁} use code, definitions, has_body
 from Rattle.artifact_elf.specs.Abi {𝓁} use signature
-from Rattle.codegen.specs.Formats.UnitNamed use format as named_format
+"""
+    else:
+        text += "from Rattle.encoding.specs.File use read_file\n"
+    text += """from Rattle.codegen.specs.Formats.UnitNamed use format as named_format
 from Rattle.codegen.specs.Internal.Definitions use HasBody
 from Rattle.codegen.types use unit-Named as Named
 from Rattle.encoding.specs.Formats.ItemItemId use format as id_format

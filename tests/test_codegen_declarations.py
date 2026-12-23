@@ -5,7 +5,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from cpp_contracts.executable.codegen.actions import BackendError
-from cpp_contracts.executable.codegen.declarations import _checksum, compare_mir_declaration
+from cpp_contracts.executable.codegen.declarations import _checksum, compare_mir_declaration, declaration_goal
 from cpp_contracts.executable.codegen.mir import reify_mir_function, reify_mir_header
 
 
@@ -99,3 +99,42 @@ class Declarations(unittest.TestCase):
         self.path.write_bytes(envelope + b"\x02" + declaration * 2)
         with self.assertRaisesRegex(BackendError, "ambiguous"):
             self.compare()
+
+    def goal(self):
+        return declaration_goal(self.path, function_id=1, declaration=self.declaration)
+
+    def test_distinct_object_and_mir_goals(self):
+        with self.assertRaisesRegex(BackendError, "missing named"):
+            self.goal()
+        names = b"".join(i.to_bytes(8, "little") + b"\x01T" + packed(b"opaque")
+                         for i in (99, 101))
+        self.path.write_bytes(self.path.read_bytes()[:-1] + b"\x02" + names)
+        goal = self.goal()
+        selected, obj = goal.split("abbrev pub object_header")
+        self.assertIn("Term.Impl 99 []", selected)
+        self.assertNotIn("Term.Impl", obj)
+        for part in (selected, obj):
+            self.assertIn("Term.Named 101 [0]", part)
+            self.assertIn("result = Ty.Term 1", part)
+        self.assertIn("read_file format object_bytes ≡ some object_header", obj)
+        self.assertIn("object_bytes_part_0 = [ " + ", ".join(map(str, self.declaration["interface"])) + " ]", goal)
+        self.assertIn("same_signature : (shapes : Shapes)", obj)
+        self.assertEqual(obj.count("signature_for shapes"), 2)
+        for forbidden in ("in_word", "artifact_elf", "object_header ≡ header", "axiom"):
+            self.assertNotIn(forbidden, goal)
+        self.declaration["interface"][-1] ^= 1
+        with self.assertRaisesRegex(BackendError, "checksum"):
+            self.goal()
+
+    def test_no_terms_or_source_name_interpolation(self):
+        payload = header([], result=b"\x00")
+        self.install(payload)
+        self.interface(payload)
+        name = b"x\naxiom forged"
+        self.path.write_bytes(self.path.read_bytes().replace(b"\x01f", bytes([len(name)]) + name, 1))
+        self.declaration["name"] = list(name)
+        goal = self.goal()
+        self.assertNotIn("forged", goal)
+        self.assertIn("terms = []", goal)
+        self.assertIn("mod Declaration1 ", goal)
+        self.assertEqual(goal.count("= refl"), 7)
