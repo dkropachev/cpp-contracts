@@ -706,3 +706,39 @@ actual source/world evidence. Such cases remain unresolved, rather than being
 removed from the language domain. Entry/caller/getter root names in the sidecar
 are pending mandatory obligations; this increment does not emit fake theorem
 proofs for them. The base strategy therefore refuses borrowed certification.
+
+## Borrowed nonvirtual member components
+
+`cpp_contracts.lifetime.member.capture_members` reads a selected set of
+nullary, nonstatic, nonvirtual `noexcept` methods using a live `IRClang`
+translation unit. It records the enclosing source buffer, canonical identities,
+typed statement trees, complete object size and alignment, field offsets and
+the virtual destructor identity. A virtual destructor is allowed on the
+borrowed complete object. The component neither calls it nor constructs a
+partial record in the ordinary lifetime IR. Base receivers, bit-fields,
+overlap and virtual calls are outside this fragment.
+
+`lower_member` takes a separately reviewed digest of the entire projection
+and emits the existing `Lifetime.Code` algebra. A conditional component assumes
+a live, fully initialized receiver and exclusive access throughout the call.
+The caller retains cleanup responsibility. Control cells 0 through 3 retain
+their existing meanings. Cell 4 holds one automatic Boolean. A supported field
+occupies one natural-valued cell at 8 plus its byte offset. This addresses
+logical field values, not machine bytes. Other cells, including virtual
+dispatch state, remain opaque. Direct unsigned reads and discarded prefix
+updates use the declared field and its width. A conditional block evaluates
+its guard after earlier writes. Short-circuit conjunction selects its right
+operand only for a true left operand.
+
+An installed consumer can provide explicit `Summary` terms for reviewed
+call expressions, statement effects, assertion expansions and non-scalar
+return transfers. Each term must match the exact typed subtree digest and
+role. The report retains the premise descriptions. These are trusted model
+inputs. Reviewing the projection and the summaries is essential, especially
+for implicit conversions, macro expansions and internal calls. A changed
+projection or an absent required summary stops lowering. Consumers should
+also recheck the compilation context, sidecar, library dependencies and
+toolchain. Use the generated program with the shared AnTT algebra to check
+component equations. This API always returns `unproved` and
+`source_acceptance=false`. It provides no proof of caller admissibility,
+callee implementations, dynamic destruction or independent MIR correspondence.
