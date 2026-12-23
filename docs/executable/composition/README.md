@@ -448,3 +448,19 @@ The report retains unresolved targets from the entire input set. The
 remaining runtime bytes, pruning, actual loader actions, optimized verdict
 and kernel link correspondence are still open. The baseline ELF cannot
 substitute for the verdict executable.
+
+The native test also checks the complete literal baseline ELF with the
+x86 model and both kernels. For input 41, the Intel and AMD paths start
+at the call to main. They check 81 instruction steps through bridge, leaf,
+the arithmetic helper and back to the exit syscall. Each step checks the
+PC, decodes executable bytes and matches all dispatch requests. Stack loads
+use the preceding modeled writes. The result and the exit status must
+agree with the original generated source model. Rebuilding and relinking
+a leaf that adds two instead of one still passes placement, but fails
+both path proofs. Neither executable runs.
+
+This path assumes a particular load address, aligned stack, limit and
+frame pointer, successful address translations and no interference. The
+Linux exit check assumes an isolated root thread with default seccomp,
+no exit hooks and no mapped files. The check leaves startup reachability,
+the loader, other schedules and whole-program preservation open.

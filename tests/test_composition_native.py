@@ -18,6 +18,7 @@ from cpp_contracts.executable.composition.calls import materialize_closed_calls
 from cpp_contracts.executable.composition.elf import rattle_load_layout
 from cpp_contracts.executable.composition.rto import Refusal, reify_object
 from cpp_contracts.executable.composition.selected import selected_signatures
+from cpp_contracts.executable.composition.trace import check_baseline_trace
 from cpp_contracts.executable.encoding import checksum
 from cpp_contracts.inventory import inventory
 from cpp_contracts.verification import BuildResources, ProofTools, assess_source_contracts
@@ -74,6 +75,7 @@ class ClosedCallTests(unittest.TestCase):
             self.assertEqual(function["checks"][key]["status"], "checked")
         self.assertIs(function["binding"]["source_dirty"], False)
         original = directory / function["binding"]["fingerprint"]
+        self.original = original
         self.capture = materialize_closed_calls(original, self.project)
         signatures = selected_signatures(self.project)
         self.assertEqual(signatures["leaf"], signatures["bridge"])
@@ -99,14 +101,22 @@ class ClosedCallTests(unittest.TestCase):
                 if step == "interface":
                     args += ["--codegen-output", dest / (name + ".rtc")]
                 self.checked(name + "-" + step, [*args, root], dest)
+                if name == "leaf" and step == "object":
+                    leaf_args = args.copy()
 
         # The baseline linker is separate from the verdict. Never execute its output.
         binary = self.out / "baseline.elf"
         objects = [dest / (crate + ".rto") for crate in DEPENDENCIES]
-        self.checked("baseline-link", [compiler, "link", "--unproved", "--crate-name", "calls",
-                                      "--threads", "1", "--output", binary, *objects], dest)
+        link = [compiler, "link", "--unproved", "--crate-name", "calls", "--threads", "1", "--output"]
+        self.checked("baseline-link", [*link, binary, *objects], dest)
         data = binary.read_bytes()
-        report = inspect_baseline(dest, linked=data)
+        trace = check_baseline_trace(self.original, dest, binary, self.tools, self.out / "trace")
+        report = trace["baseline"]
+        save(self.out / "trace.json", trace)
+        self.assertEqual(trace["outcome"], "unproved")
+        for root in ("elaboration", "both_kernels"):
+            self.assertEqual(trace["checks"][root]["status"], "checked", trace["checks"])
+
         placement = report["placement"]
         self.assertEqual(placement["outcome"], "unproved")
         self.assertEqual(placement["layout"]["sha256"], sha256(binary))
@@ -120,6 +130,34 @@ class ClosedCallTests(unittest.TestCase):
                 mutated = bytearray(data)
                 mutated[at] ^= 1
                 inspect_baseline(dest, linked=mutated)
+
+        # Rebuild and relink a valid object with the same signature but a
+        # different increment. Placement must still match its own ELF.
+        wrong = self.out / "wrong"
+        materialize_closed_calls(self.original, wrong, wrong_leaf=True)
+        altered = wrong / "objects"
+        altered.mkdir()
+        for obj in objects:
+            if obj.name != "leaf.rto":
+                shutil.copyfile(obj, altered / obj.name)
+        leaf_args[leaf_args.index("--output") + 1] = altered / "leaf.rto"
+        self.checked("wrong-leaf", [*leaf_args, wrong / "leaf/src/lib.rt"], altered)
+        other = wrong / "baseline.elf"
+        self.checked("wrong-link", [*link, other, *(altered / obj.name for obj in objects)], altered)
+        negative = check_baseline_trace(self.original, altered, other, self.tools, wrong / "trace")
+        self.assertNotEqual(other.read_bytes(), data)
+        self.assertEqual(set(negative["checks"]), {"elaboration"})
+        self.assertEqual(negative["checks"]["elaboration"]["exit_code"], 1)
+        diagnostic = (wrong / "trace/antt.log").read_text()
+        for vendor in ("intel", "amd"):
+            self.assertIn(f"TypeMismatch: in `{vendor}_path`", diagnostic)
+
+        altered_source = wrong / "assessment"
+        shutil.copytree(self.original, altered_source, ignore=shutil.ignore_patterns("proof-cache"))
+        model = altered_source / "specification/src/Lib.antt"
+        model.write_text(model.read_text() + "\n-- changed after assessment\n")
+        with self.assertRaisesRegex(Refusal, "source model differs"):
+            check_baseline_trace(altered_source, dest, binary, self.tools, wrong / "stale")
 
         save(self.out / "baseline.json", report)
         self.assertEqual(report["outcome"], "unproved")
