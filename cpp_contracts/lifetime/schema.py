@@ -427,7 +427,9 @@ def validate(report, *, semantics=SEMANTICS, schema_version=SCHEMA_VERSION, node
     from .boundary import OPERATION as ENTRY_BOUNDARY, validate_node as validate_entry
     entry_rule=NodeRule(ENTRY_BOUNDARY,frozenset({'body','descriptor'}),{'body':'statement'},frozenset({'statement'}),validate_entry)
     if entry_rule.operation in rules:raise IRError('source entry boundary rule cannot be overridden')
-    rules={**rules,entry_rule.operation:entry_rule}
+    # Archived v4 and v5 reports predate source-bound entry descriptors.
+    if schema_version not in {4, 5}:
+        rules[entry_rule.operation] = entry_rule
     from .native import validate_native_body
     native_rule=NodeRule('native-lifecycle-body',frozenset({'body','definition_id','definition_fingerprint'}),
         {'body':'statement'},frozenset({'statement'}),validate_native_body)
