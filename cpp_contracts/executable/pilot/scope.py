@@ -8,7 +8,7 @@ from cpp_contracts.lifetime import extension
 from cpp_contracts.runs import Run, load_run
 from cpp_contracts.verification.check import source_inputs, VerificationError
 
-from .check import _selection, implementation_identity
+from .check import Target, _selection, implementation_identity
 
 
 def _map(ir, joined, target):

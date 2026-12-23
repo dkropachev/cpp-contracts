@@ -188,9 +188,12 @@ def require_current_components(directory, source_root, compilation_database, pro
         raise VerificationError("pilot source/contract/profile/model/toolchain inputs are stale")
     identity = tools.identity(json.loads(Path(toolchain_lock).read_text()), proof_scope="source-contracts")
     for target in targets:
-        profile = next(p for p in ir["profiles"] if p["id"] == target.profile_id)
-        function = next(f for f in profile["functions"] if f["id"] == target.target_id)
-        contract = joined[target.profile_id, target.target_id]
+        matches = [(p, f) for p in ir["profiles"] if p["id"] == target.profile_id
+                   for f in p["functions"] if f["id"] == target.target_id]
+        contract = joined.get((target.profile_id, target.target_id))
+        if len(matches) != 1 or contract is None:
+            raise VerificationError("pilot target has no unique current source and contract")
+        profile, function = matches[0]
         binding = provenance(ir, profile, function, contract, contracts, identity, strategy=ScalarStrategy())
         retained = find(source, target)
         if (digest(binding) != digest(retained["binding"]) or retained["source"] != function["owner"]
