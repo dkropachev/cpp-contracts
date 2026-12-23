@@ -205,16 +205,17 @@ def run_durable_source(options, run):
             return code
         # The installed check performs ordinary fresh full-source lint itself.
         # A separate lint_durable call here would repeat that expensive recovery.
-        from .coverage.durable import check_durable
+        from .coverage import check
         baseline, evidence = trusted_baseline(Path(options.source_root).resolve(), options.base_revision, options.baseline_path)
         run.add("baseline.json", evidence)
-        covered = check_durable(directory, baseline, library=options.library)
+        with stored._dispatch_report() as report:
+            covered = check(report, baseline, library=options.library)
         run.add("coverage.json", covered)
         return lint_exit(covered)
 
 
 def run_durable_contracts(options, run):
-    from .contracts.durable import scaffold_durable, lint_durable
+    from .contracts import lint, scaffold
     from .durable_runs import absolute_directory, retain_inventory
     from .inventory.durable import open_inventory
     run.manifest["durable_inventory_request"] = {"kind": "external", "path": str(absolute_directory(options.inventory_directory))}
@@ -226,16 +227,15 @@ def run_durable_contracts(options, run):
         retain_inventory(run, options.inventory_directory, owned=False)
         if code is not None:
             return code
-        # Installed entrypoints replay every original source/native context;
-        # the outer reader does not perform another source_types recovery.
-        if options.command == "scaffold":
-            created = scaffold_durable(options.inventory_directory, library=options.library)
-            result = {"schema_version": 1, "kind": "contract-scaffold", "source_root": run.manifest["source_root"],
-                      "created": created, "proof_status": "unproved"}
-            code = 0
-        else:
-            result = lint_durable(options.inventory_directory, library=options.library)
-            code = lint_exit(result)
+        with stored._dispatch_report() as report:
+            if options.command == "scaffold":
+                created = scaffold(report, library=options.library)
+                result = {"schema_version": 1, "kind": "contract-scaffold", "source_root": run.manifest["source_root"],
+                          "created": created, "proof_status": "unproved"}
+                code = 0
+            else:
+                result = lint(report, library=options.library)
+                code = lint_exit(result)
         run.add(options.command + ".json", result)
         return code
 

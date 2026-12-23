@@ -98,8 +98,25 @@ def _file_hash(path):
         return result.hexdigest()
 
 
+def _file_identity(value):
+    return (value.st_dev, value.st_ino, value.st_mode, value.st_nlink,
+            value.st_size, value.st_mtime_ns, value.st_ctime_ns)
+
+
+def _check_file(path, fd, before):
+    if (_file_identity(os.fstat(fd)) != _file_identity(before)
+            or _file_identity(os.stat(path, follow_symlinks=False)) != _file_identity(before)):
+        raise DurableError("durable artifact changed while reading")
+
+
 @contextmanager
 def _regular(path):
+    with _regular_with_identity(path) as (stream, _):
+        yield stream
+
+
+@contextmanager
+def _regular_with_identity(path):
     path = Path(path).absolute()
     if path.resolve(strict=True) != path:
         raise DurableError("durable artifact paths must not contain symlinks")
@@ -109,12 +126,8 @@ def _regular(path):
         if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
             raise DurableError("durable artifact must be a regular, unaliased file")
         with os.fdopen(fd, "rb", closefd=False) as stream:
-            yield stream
-        after = os.fstat(fd)
-        identity = lambda value: (value.st_dev, value.st_ino, value.st_mode, value.st_nlink,
-                                  value.st_size, value.st_mtime_ns, value.st_ctime_ns)
-        if identity(before) != identity(after) or identity(os.stat(path, follow_symlinks=False)) != identity(after):
-            raise DurableError("durable artifact changed while reading")
+            yield stream, before
+        _check_file(path, fd, before)
     finally:
         os.close(fd)
 
@@ -125,10 +138,11 @@ class _Database:
         self.readonly = readonly
         self.guard = None
         if readonly:
-            self.guard = _regular(self.path)
-            stream = self.guard.__enter__()
+            self.guard = _regular_with_identity(self.path)
+            stream, self._before = self.guard.__enter__()
             try:
-                self.connection = sqlite3.connect(f"file:/proc/self/fd/{stream.fileno()}?mode=ro&immutable=1", uri=True)
+                self._fd = stream.fileno()
+                self.connection = sqlite3.connect(f"file:/proc/self/fd/{self._fd}?mode=ro&immutable=1", uri=True)
                 self.connection.execute("PRAGMA query_only=ON")
             except BaseException:
                 self.guard.__exit__(None, None, None)
@@ -141,6 +155,11 @@ class _Database:
             self.connection.execute("PRAGMA synchronous=FULL")
             self.connection.execute("CREATE TABLE records (collection TEXT, key TEXT, payload TEXT, sha TEXT, PRIMARY KEY(collection,key))")
         self.connection.execute("PRAGMA cache_size=-8192")
+
+    def check_current(self):
+        if self.guard is None:
+            raise DurableError("durable database reader is not open")
+        _check_file(self.path, self._fd, self._before)
 
     def put(self, collection, key, value):
         payload = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
@@ -445,7 +464,7 @@ class DurableInventory:
             self.close()
             raise
 
-    def _validate_profiles(self):
+    def _validate_profiles(self, *, commands_only=False):
         report, inputs = self.report, self.manifest["inputs"]
         if (report.get("kind") != "source-inventory" or report.get("schema_version") != 1
                 or not isinstance(report.get("source_root"), str)
@@ -496,6 +515,9 @@ class DurableInventory:
                 continue
             if len(profile["translation_units"]) != len(inputs["commands"]):
                 raise DurableError("incomplete inventoried profile journal")
+            # Only the sealed records participate in the remaining checks.
+            if commands_only:
+                continue
             expected = stream_digest({"profile": report["profile_definitions"], "lock": inputs["lock"],
                                       "toolchain": report["toolchain"], "translation_units": profile["translation_units"]})
             if expected != profile["input_fingerprint"]:
@@ -516,6 +538,26 @@ class DurableInventory:
         for name, expected in self.manifest["files"].items():
             if _file_hash(self.directory / name) != expected:
                 raise DurableError("durable artifact changed: " + name)
+
+    @contextmanager
+    def _dispatch_report(self):
+        """Reuse the CLI's validated reader after retention and baseline work."""
+        database = self.database
+        if database is None:
+            raise DurableError("durable inventory is closed")
+        self.check_current()
+        # A matching hash alone misses replacement or changes restored on disk
+        # while SQLite still has pages cached on the original descriptor.
+        database.check_current()
+        # Command paths (including excluded units) depend on the live filesystem.
+        self._validate_profiles(commands_only=True)
+        database.check_current()
+        try:
+            with self.consumer_report() as report:
+                database.check_current()
+                yield report
+        finally:
+            database.check_current()
 
     @contextmanager
     def consumer_report(self):
