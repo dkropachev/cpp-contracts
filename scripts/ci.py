@@ -27,7 +27,7 @@ SOURCE_FILES = ("test_inventory_instantiated.py", "test_inventory.py", "test_con
     "test_durable_inventory.py", "test_native_macro_owners.py", "test_native_query_session.py",
     "test_composition.py", "test_composition_evidence.py", "test_composition_interfaces.py",
     "test_composition_literal.py", "test_composition_selected.py", "test_checked_interfaces.py",
-    "test_application_inputs.py",
+    "test_provider_evidence.py", "test_application_inputs.py",
     "test_annotation_session.py", "test_annotation_session_safety.py",
     "test_lifetime_entry.py", "test_lifetime_admissibility.py",
     "test_cli.py", "test_cli_options.py", "test_cli_suites.py", "test_cli_durable.py", "test_suites.py",
