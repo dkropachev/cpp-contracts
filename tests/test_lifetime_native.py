@@ -231,3 +231,63 @@ class NativeLifetimeTests(unittest.TestCase):
         (self.artifacts/'native.log').write_text(process.stdout+process.stderr)
         self.assertEqual(process.returncode,0,process.stderr)
         (self.artifacts/'runtime-receipt.json').write_text(json.dumps(receipts,indent=2))
+
+
+class NativeGetterTests(unittest.TestCase):
+    def test_instantiated_conversion_and_private_base(self):
+        from cpp_contracts.inventory.extract import digest
+        from cpp_contracts.lifetime.borrowed_capture import BorrowedCapture
+        from cpp_contracts.lifetime.borrowed_paths import observe_borrowed_getter
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'read.cc'
+            path.write_text("""
+                struct Base { bool flag; bool read() const noexcept { return flag; } };
+                template<class T> struct Box : private Base {
+                    explicit operator bool() const noexcept { return this->read(); }
+                };
+                struct Owner {
+                    virtual ~Owner() {}
+                    Box<int> member;
+                    bool get() const noexcept { return bool(member); }
+                };
+                bool use(const Owner& o) { return o.get(); }
+            """)
+            c = IRClang()
+
+            def visit(node):
+                yield node
+                for child in c.children(node):
+                    yield from visit(child)
+
+            with c.parse(path, ['-std=c++23']) as tu:
+                self.assertFalse(tu.diagnostics())
+                cap = BorrowedCapture(c, tu, SourceContext(directory, ('read.cc',)))
+                owner, = [x for x in c.children(c.getTranslationUnitCursor(tu.handle))
+                          if c.string(c.getCursorSpelling(x)) == 'Owner']
+                getter, = [x for x in c.children(owner) if c.kind(x) == 'CXXMethod']
+                root = cap.method(getter)
+                method = getter
+                for i in range(2):
+                    call, = [x for x in visit(method) if c.kind(x) == 'CallExpr']
+                    method = c.getCursorDefinition(c.getCursorReferenced(call))
+                    cap.method(method)
+                    if i == 0:
+                        base = cap.record(cap.base(c.getCursorSemanticParent(method), 'Base'))
+                bodies = list(cap.bodies.values())
+                calls = [n['occurrence_id'] for _, b in bodies for n in b['nodes'] if n['kind'] == 'CallExpr']
+                member, = cap.records[root]['fields']
+                field, = cap.records[base]['fields']
+                leaf = bodies[-1][1]['nodes'][-1]
+
+            def observe():
+                return observe_borrowed_getter(
+                    cap.records, cap.buffers, receiver=root, scalar='bool', bodies=bodies,
+                    path=[('field', member['usr']), ('base', base), ('field', field['usr'])],
+                    reviewed_digest=digest(cap.records), reviewed_body_digests=list(map(digest, bodies)),
+                    call_occurrences=calls, field_occurrences=[leaf['occurrence_id']])
+
+            self.assertEqual(observe()['offset_bytes'], 8)
+            leaf['referenced'] = member
+            with self.assertRaises(IRError):
+                observe()
