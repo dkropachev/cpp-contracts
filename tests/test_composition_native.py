@@ -1,0 +1,172 @@
+"""Actual three-crate verdict and separate baseline declaration joins."""
+
+from collections import Counter
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import unittest
+
+from cpp_contracts.contracts import scaffold
+from cpp_contracts.executable.codegen.actions import (
+    action_graph, input_snapshot, mir_arguments, sha256, verdict_action,
+)
+from cpp_contracts.executable.codegen.entry import EntryConfig, ObservableScalarStrategy
+from cpp_contracts.executable.composition.baseline import DEPENDENCIES, inspect_baseline
+from cpp_contracts.executable.composition.calls import materialize_closed_calls
+from cpp_contracts.executable.composition.elf import rattle_load_layout
+from cpp_contracts.executable.composition.rto import Refusal, reify_object
+from cpp_contracts.executable.composition.selected import selected_signatures
+from cpp_contracts.inventory import inventory
+from cpp_contracts.verification import BuildResources, ProofTools, assess_source_contracts
+from cpp_contracts.verification.check import invoke
+from cpp_contracts.verification.resources import build_resource_arguments
+
+
+def save(path, data):
+    path.write_text(json.dumps(data, indent=2) + "\n")
+
+
+@unittest.skipUnless(os.environ.get("CPP_CONTRACTS_TEST_ARTIFACTS") or
+                     os.environ.get("CPP_CONTRACTS_EXECUTION_IMAGE"), "requires installed proof tools")
+class ClosedCallTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.out = Path(os.environ["CPP_CONTRACTS_TEST_ARTIFACTS"]).resolve()
+        cls.out.mkdir(parents=True)
+        cls.tools = ProofTools(Path("/opt/rattle/rattle"), Path("/usr/local/bin/antt"),
+                               Path("/usr/local/bin/antt-core"), Path("/usr/local/bin/bazel"), timeout=120)
+        cls.project = cls.out / "project"
+
+    def checked(self, name, args, cwd, *, environment=None, timeout=120):
+        result = invoke(args, cwd, self.out / (name + ".log"), timeout=timeout,
+                        stderr_log=self.out / (name + ".stderr.log"), environment=environment)
+        save(self.out / (name + ".json"), result)
+        self.assertEqual(result["status"], "checked", result)
+
+    def generate(self):
+        source = self.out / "source"
+        source.mkdir()
+        shutil.copyfile(Path(__file__).parent / "fixtures/codegen/observable.cc", source / "observable.cc")
+        database = source / "compile_commands.json"
+        save(database, [{"directory": str(source), "file": "observable.cc",
+                         "arguments": ["clang++", "-c", "observable.cc"]}])
+        env = Path(__file__).resolve().parents[1] / "environment"
+        inputs = source, database, env / "profiles.json", env / "toolchain.lock.json"
+        options = {"selected_profiles": ["c++23-dev"], "include_prefixes": ["."]}
+        scaffold(inventory(*inputs, **options))
+        sidecar = source / "observable.cc.contracts.hpp"
+        sidecar.write_text(sidecar.read_text().replace("//@ status pending\n",
+            "//@ status ready\n//@ requires x < 4294967295\n//@ ensures result == x + 1\n"
+            "//@ throws false\n//@ modifies nothing\n"))
+        for args in (["init", "-q"], ["add", "."], ["-c", "commit.gpgsign=false", "-c", "user.name=Fixture",
+                     "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Record source input"]):
+            subprocess.run(["git", "-C", source, *args], check=True, timeout=30)
+        directory = self.out / "assessment"
+        report = assess_source_contracts(*inputs, directory, self.tools, **options,
+            strategy=ObservableScalarStrategy(EntryConfig((41,))))
+        function, = [f for p in report["profiles"] for f in p["functions"]]
+        self.assertEqual(report["status"], "unproved")
+        for key in ("source_contract", "source_contract_kernel", "kernel:obligations.entry_precondition",
+                    "kernel:obligations.entry_contract"):
+            self.assertEqual(function["checks"][key]["status"], "checked")
+        self.assertIs(function["binding"]["source_dirty"], False)
+        original = directory / function["binding"]["fingerprint"]
+        self.capture = materialize_closed_calls(original, self.project)
+        signatures = selected_signatures(self.project)
+        self.assertEqual(signatures["leaf"], signatures["bridge"])
+
+    def baseline(self):
+        dest = self.out / "baseline"
+        dest.mkdir()
+        compiler = self.tools.rattle_root / "build/rattle"
+        for name, dependencies in DEPENDENCIES.items():
+            library = name not in ("leaf", "bridge", "calls")
+            root = (self.tools.rattle_root / "library" / name / "src/lib.rt" if library else
+                    self.project / ("src/main.rt" if name == "calls" else name + "/src/lib.rt"))
+            for step, extension in (("interface", ".rti"), ("object", ".rto")):
+                args = [compiler, step, "--crate-name", name]
+                if library:
+                    args += ["--library-crates", name]
+                args += ["--threads", "1", "--output", dest / (name + extension)]
+                if step == "object":
+                    args += ["--baseline"]
+                for option, suffix in (("--interface", ".rti"), ("--codegen-interface", ".rtc")):
+                    for dep in dependencies:
+                        args += [option, dest / (dep + suffix)]
+                if step == "interface":
+                    args += ["--codegen-output", dest / (name + ".rtc")]
+                self.checked(name + "-" + step, [*args, root], dest)
+
+        report = inspect_baseline(dest)
+        save(self.out / "baseline.json", report)
+        self.assertEqual(report["outcome"], "unproved")
+        self.assertFalse(report["runtime_start_defined"])
+        self.assertIn(["Static", 2001], [row["target"] for row in report["unresolved_targets"]])
+        edges = Counter((row["consumer"], row["provider"]) for row in report["imports"])
+        for pair in (("calls", "bridge"), ("bridge", "leaf"), ("leaf", "core")):
+            self.assertEqual(edges[pair], 1)
+        self.assertEqual(edges["alloc", "calls"], 4)
+        for name in ("calls", "bridge", "leaf"):
+            model = reify_object(dest / (name + ".rto"))
+            self.assertEqual(model["object"]["imports"],
+                             [e["declaration"] for e in report["imports"] if e["consumer"] == name])
+        path = dest / "heap.rto"
+        data = path.read_bytes()
+        try:
+            path.write_bytes(data[:-1] + bytes([data[-1] ^ 1]))
+            with self.assertRaises(Refusal):
+                inspect_baseline(dest)
+        finally:
+            path.write_bytes(data)
+        self.assertEqual(inspect_baseline(dest), report)
+
+    def test_selected_call_verdict_and_baseline_objects(self):
+        self.generate()
+        self.baseline()
+        project = self.project
+        resources = BuildResources(jobs=int(os.environ.get("CPP_CONTRACTS_TEST_BUILD_JOBS", "2")),
+                                   memory_mb=int(os.environ.get("CPP_CONTRACTS_TEST_BUILD_MEMORY_MB", "12000")))
+        bazel = [self.tools.bazel, "--batch", "--ignore_all_rc_files",
+                 "--output_user_root=" + str(project / "bazel-output")]
+        flags = ["--repo_contents_cache=", "--define=checked=off"]
+        self.checked("build", [*bazel, "build", *flags, *build_resource_arguments(resources), "//:calls"],
+                     project, timeout=3600)
+        self.checked("actions", [*bazel, "aquery", *flags, "--output=jsonproto", "--include_artifacts=true",
+                                 "--include_commandline=true", "--include_param_files=true", "deps(//:calls)"], project)
+        self.checked("execution-root", [*bazel, "info", "--repo_contents_cache=", "execution_root"], project)
+        root, = [Path(line.strip()) for line in (self.out / "execution-root.log").read_text().splitlines()
+                 if line.strip().startswith("/") and Path(line.strip()).is_dir()]
+        graph = action_graph((self.out / "actions.log").read_text())
+        action = verdict_action(graph, crate="calls")
+        argv = action["arguments"]
+        self.assertEqual(argv[argv.index("--crate-name") + 1], "calls")
+        self.assertIn("--no-fallback", argv)
+        self.assertNotIn("-O3", argv)
+        self.assertEqual(sha256(root / argv[0]), sha256(self.tools.rattle_root / "build/rattle"))
+        inputs = input_snapshot(root, action)
+        mir = self.out / "calls.mir"
+        self.checked("mir", mir_arguments(action, mir), root, environment=action["environment"], timeout=600)
+        self.assertGreater(mir.stat().st_size, 0)
+        self.assertEqual(input_snapshot(root, action), inputs)
+        layers = self.out / "theorems"
+        layers.mkdir()
+        names = [word for word in argv if word.endswith(".theorem")]
+        self.assertEqual(len(names), 10)
+        self.assertEqual(names, argv[-len(names):])
+        self.assertEqual(set(names), {n for n in inputs if n.endswith(".theorem")})
+        for index, name in enumerate(names):
+            copy = layers / f"{index:03d}-{Path(name).name}"
+            shutil.copyfile(root / name, copy)
+            self.assertEqual(sha256(copy), inputs[name]["files"][""])
+        for name in ("calls", "calls.verdict", "calls.theorem"):
+            shutil.copyfile(project / "bazel-bin" / name, self.out / name)
+        elf = (self.out / "calls").read_bytes()
+        self.assertEqual(elf, (self.out / "calls.verdict").read_bytes())
+        self.assertEqual(rattle_load_layout(elf)["sha256"], sha256(self.out / "calls"))
+        self.assertEqual(self.capture["generated_inputs"],
+                         {n: sha256(project / n) for n in self.capture["generated_inputs"]})
+        save(self.out / "verdict-inputs.json", {"action": action, "inputs": inputs,
+            "compiler": sha256(root / argv[0]), "outcome": "unproved",
+            "scope": "MIR verdict and separate baseline objects. No origin or process theorem."})

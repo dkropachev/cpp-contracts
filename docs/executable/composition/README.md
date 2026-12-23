@@ -383,3 +383,30 @@ sums, accounts for the declaration bytes in order and compares each full
 declaration with the index. This rejects damaged inputs before composing
 the selected interfaces. Page contents, layout agreement, kernel decoder
 equalities and actual linking still require independent evidence.
+
+## Rebuilding the selected call and library objects
+
+The source-freshness shard uses the observable entry generator shared with
+issue 16. Starting with a fresh C++23 inventory, it checks the source and the
+entry at 41 with both kernels. The leaf keeps the generated function, and
+the bridge and main call through its contract. The proved dev rule builds
+the three crates together. CI repeats the verdict with `--mir` and retains
+the ordered theorem files, compiler hash, inputs, verdict and published ELF.
+The regression never executes the ELF.
+
+A separate pass runs the pinned compiler's `interface` and `object --baseline`
+steps for all ten crates. `composition.baseline.inspect_baseline(directory)`
+reads each named RTO up to 16 MiB and retains complete import declarations
+and provider locations. The literal proof generator still limits objects
+to 64 KiB. The scan verifies dependency versions and compares each import
+to a unique definition using the symbol, name and entire interface. It
+resolves imports after reading all objects because the application supplies
+allocator wrappers to the allocation library.
+
+The local development capture found 78,609 definitions, 1,921 matching
+imports and 265,270 pointer or relocation references. The 317 distinct
+targets without definitions consist of 316 runtime symbols and static
+2001, the runtime's input bounds in `compiler/base/src/item.rt`. These
+references cover the full objects, including potentially unreachable code.
+The baseline files have no optimized origin witness. Runtime construction,
+reachable target placement, loading and the kernel link relation stay open.
