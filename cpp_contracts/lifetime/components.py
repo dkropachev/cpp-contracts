@@ -13,8 +13,12 @@ from std.Path use ◌≡◌, refl
 '''
 OPERATIONS = ", ".join(BASE_OPERATIONS)
 
-def predicate(node, current, entry, result):
+def predicate(node, current, entry, result, *, resolver=None, snapshot=False):
     op=node['op']
+    def recur(value, names=current, old=entry, *, at_entry=snapshot):
+        return predicate(value,names,old,result,resolver=resolver,snapshot=at_entry)
+    if op in {'field','model-call'} and resolver is not None:
+        return resolver(node,snapshot)
     if op=='literal':
         if node['type']['kind']=='bool':return 'true' if node['value'] else 'false'
         if not isinstance(node['value'],int) or node['value']<0:raise Unsupported('negative contract arithmetic')
@@ -25,12 +29,12 @@ def predicate(node, current, entry, result):
             if node['name'] not in current:raise Unsupported('unbound contract parameter')
             value=current[node['name']]
         return f'(not (eqb {value} 0))' if node['type']['kind']=='bool' else value
-    if op=='old':return predicate(node['value'],entry,entry,result)
-    if op=='to-math':return predicate(node['value'],current,entry,result)
-    if op=='unary!':return '(not '+predicate(node['value'],current,entry,result)+')'
-    if op=='conditional':return '(cond '+' '.join(predicate(node[k],current,entry,result) for k in ('condition','then','otherwise'))+')'
+    if op=='old':return recur(node['value'],entry,entry,at_entry=True)
+    if op=='to-math':return recur(node['value'])
+    if op=='unary!':return '(not '+recur(node['value'])+')'
+    if op=='conditional':return '(cond '+' '.join(recur(node[k]) for k in ('condition','then','otherwise'))+')'
     if 'left' in node and 'right' in node:
-        left,right=(predicate(node[k],current,entry,result) for k in ('left','right'))
+        left,right=(recur(node[k]) for k in ('left','right'))
         if op in {'+','*'}:
             value=f'({left} {op} {right})'
             if node.get('domain')=='machine':
@@ -52,7 +56,8 @@ def predicate(node, current, entry, result):
 def proof_clauses(name, inputs, hypotheses):
     """Cover zero and arbitrary successors; all environmental Nats remain."""
     params=['p'+str(i) for i in range(len(inputs))]
-    choices=[i for i,data in enumerate(inputs) if data['kind']!='source-parameter']
+    from .entry import machine_input
+    choices=[i for i,data in enumerate(inputs) if not machine_input(data)]
     clauses=[]
     def descend(position,patterns,lemmas):
         if position==len(choices):
@@ -99,13 +104,17 @@ def generate_component(ir,profile_id,function_id,contract,contracts,directory,an
     if contract['models'] or contract.get('proof'):raise Unsupported('model/handwritten proof needs explicit correspondence')
     predicates=contract['predicates']
     if predicates['ghost']:raise Unsupported('root ownership requires an external memory entry model')
-    if not predicates['modifies'] or any(p['op']!='empty-footprint' for p in predicates['modifies']):raise Unsupported('only empty external footprint for closed scalar-input functions is supported')
+    if not predicates['modifies']:raise Unsupported('explicit external footprint required')
+    if model.entry_layout is None and any(p['op']!='empty-footprint' for p in predicates['modifies']):raise Unsupported('nonempty external footprint needs a borrowed entry relation')
     if not predicates['throws']:raise Unsupported('explicit exceptional contract required')
     params=['p'+str(i) for i in range(len(model.inputs))];binders=' '.join(f'({p} : ℕ)' for p in params)
-    application='source '+' '.join(params);state='('+application+')'
-    entry={p['name']:params[i] for i,p in enumerate(function['parameters'])}
-    current={p['name']:f'({state} {model.root_bindings[p["id"]].address})' for p in function['parameters']}
-    def conjunction(kind,names,result):return ' && '.join(predicate(p,names,entry,result) for p in predicates[kind]) or 'true'
+    application=('source_main 'if model.entry_layout is not None else 'source ')+' '.join(params);state='('+application+')'
+    entry={p['name']:params[model.parameter_inputs[p['id']]] for p in function['parameters'] if p['id'] in model.parameter_inputs}
+    current={p['name']:f'({state} {model.root_bindings[p["id"]].address})' for p in function['parameters'] if p['id'] in model.parameter_inputs}
+    from .borrowed import PredicateEntry
+    borrowed=PredicateEntry(model,params,state) if model.entry_layout is not None else None
+    resolver=borrowed.resolve if borrowed else None
+    def conjunction(kind,names,result):return ' && '.join(predicate(p,names,entry,result,resolver=resolver,snapshot=kind=='requires') for p in predicates[kind]) or 'true'
     pre=conjunction('requires',entry,'0');post=conjunction('ensures',current,f'({state} 1)')
     typed=[p for p in predicates['throws'] if 'exception_type' in p]
     if typed:
@@ -124,29 +133,50 @@ def generate_component(ir,profile_id,function_id,contract,contracts,directory,an
     if model.loops:
         claims['loop_bound_complete']=f'not (eqb ({state} 0) 7)'
         claims['source_contract']='('+claims['source_contract']+' && '+claims['loop_bound_complete']+')'
+    if borrowed:
+        claims['external_footprint']=borrowed.footprint(predicates['modifies'])
+        claims.update(borrowed.getter_claims())
+        # Development relation only. Production strategy refuses source
+        # certification until the separately reported caller/world VCs exist.
+        numeric=model.ordinary_complete_relation
+        claims['ordinary_source_contract_candidate']='((not ('+numeric+')) || ('+claims['source_contract']+'))'
+        claims['ordinary_safety_candidate']='((not ('+numeric+')) || ('+claims['safety']+'))'
     if outcome_cases is not None:claims["expected_outcomes"]=expected_outcomes(model,params,state,outcome_cases)
     if extra_claims:
         additional=extra_claims(model,params,state)
-        if not isinstance(additional,dict) or set(additional)&{'source_contract','safety','ownership_cleanup','expected_outcomes'}:raise Unsupported('extra claims cannot replace required component obligations')
+        if not isinstance(additional,dict) or set(additional)&set(claims):raise Unsupported('extra claims cannot replace required component obligations')
         claims.update(additional)
     environment='0'
     for i,p in reversed(list(enumerate(params))):environment=f'cond (eqb index {i}) {p} ({environment})'
     encoded=model.encoded()
+    if borrowed:
+        borrowed.finalize()
+        params=['p'+str(i) for i in range(len(model.inputs))]
+        binders=' '.join(f'({p} : ℕ)' for p in params)
+        environment='0'
+        for i,p in reversed(list(enumerate(params))):environment=f'cond (eqb index {i}) {p} ({environment})'
     if not isinstance(encoded,str) or not encoded:raise Unsupported('adapter encoder must emit an actual algebra term')
     if model.loops:
         algebra_files={**algebra_files,'Loops.antt':Path(__file__).with_name('Loops.antt').read_bytes()}
     declarations=''.join('pub mod '+Path(name).stem+'\n' for name in sorted(algebra_files))
     loop_imports='from cpp_contracts_checked.Loops use unroll, Trace, loop_step, test_condition, unroll_adequate\n' if model.loops else ''
-    specification=IMPORTS+declarations+'from cpp_contracts_checked.Lifetime use '+operations+'\n'+loop_imports+'\nabbrev pub program : Code\nprogram = '+encoded+'\n\nabbrev pub source : '+'ℕ → '*len(params)+'(ℕ → ℕ)\nsource '+' '.join(params)+' = run program (λ index. '+environment+') (λ _. 0)\n'
-    ranges=[f'{p} < {2**data["type"]["bits"]}' for p,data in zip(params,model.inputs) if data['kind']=='source-parameter']
-    hypotheses=['h'+str(i) for i,data in enumerate(model.inputs) if data['kind']=='source-parameter']+['pre']
+    specification=IMPORTS+declarations+'from cpp_contracts_checked.Lifetime use '+operations+'\n'+loop_imports+'\nabbrev pub program : Code\nprogram = '+encoded+'\n'
+    if borrowed:
+        specification+=borrowed.declarations(environment)
+    else:
+        specification+='\nabbrev pub source : '+'ℕ → '*len(params)+'(ℕ → ℕ)\nsource '+' '.join(params)+' = run program (λ index. '+environment+') (λ _. 0)\n'
+    from .entry import machine_input
+    ranges=[f'{p} < {2**data["type"]["bits"]}' for p,data in zip(params,model.inputs) if machine_input(data)]
+    hypotheses=['h'+str(i) for i,data in enumerate(model.inputs) if machine_input(data)]+['pre']
     loop_names=', '.join('loop_'+str(i)+'_'+part for i in range(len(model.loops)) for part in ('entry','result'))
     obligations=IMPORTS+'pub mod ProofLemmas\nfrom obligations.ProofLemmas use equal_self, failure_nonzero, simplify_reflexivity\nfrom cpp_contracts_checked use source'+(', '+loop_names if loop_names else '')+'\n'
     if model.loops:
         obligations+=loop_imports+'from cpp_contracts_checked.Lifetime use '+operations+'\n'
+    if borrowed:obligations+=borrowed.imports()
     obligations+='\n'
     for name,claim in claims.items():
         obligations+=name+' : '+(binders+' → ' if binders else '')+' → '.join(ranges+[f'({pre}) ≡ true',f'({claim}) ≡ true'])+'\n'+proof_clauses(name,model.inputs,hypotheses)+'\n'
+    if borrowed:obligations+=borrowed.frame_obligation(ranges,hypotheses,pre)
     from .loops import declarations as loop_declarations
     loop_spec,loop_proofs,loop_theorems=loop_declarations(model,ranges,hypotheses,pre,proof_clauses)
     specification+=loop_spec
@@ -161,7 +191,11 @@ def generate_component(ir,profile_id,function_id,contract,contracts,directory,an
         'specification/inputs/encoding.json':json.dumps({'inputs':model.inputs,'origins':model.origins,'records':model.record_layout(),
             'root_bindings':{name:binding.address for name,binding in model.root_bindings.items()},'call_bindings':model.call_bindings,
             'allocations':model.allocations,'exception_types':model.exception_types,'program':model.program,'encoded':encoded,'context':context,
+            'borrowed_entry':borrowed.encoding() if borrowed else None,
             'loops':model.loops},indent=2)}
+    if borrowed:
+        from .admissibility import SIDECAR, contract_obligations
+        files[SIDECAR]=json.dumps(contract_obligations(model.entry_analysis,contract,observations=model.observations),sort_keys=True,indent=2)
     from .correspondence import compiler_correspondence
     files['specification/inputs/compiler-correspondence.json'] = json.dumps(
         compiler_correspondence(ir,profile_id,function_id),sort_keys=True,indent=2)
@@ -172,7 +206,7 @@ def generate_component(ir,profile_id,function_id,contract,contracts,directory,an
         raise Unsupported('component adapter or actual source inputs changed during generation')
     for name,content in files.items():
         path=root/name;path.parent.mkdir(parents=True,exist_ok=True);path.write_text(content)
-    return tuple(files),(*('obligations.'+name for name in claims),*loop_theorems)
+    return tuple(files),(*('obligations.'+name for name in claims),*(('obligations.borrowed_frame',)if borrowed else ()),*loop_theorems)
 
 
 def generate_counterevidence(project, contract, expected_status, *, source_arguments=(), require_leak=False):
@@ -182,6 +216,8 @@ def generate_counterevidence(project, contract, expected_status, *, source_argum
     correspondence remains necessary before a source-level violated outcome.
     """
     project=Path(project);encoding=json.loads((project/'specification/inputs/encoding.json').read_text())
+    if encoding.get('borrowed_entry'):
+        raise Unsupported('borrowed counterevidence needs an explicit typed receiver-state witness')
     source_inputs=[d for d in encoding['inputs'] if d['kind']=='source-parameter']
     if len(source_arguments)!=len(source_inputs):raise Unsupported('counterexample argument count differs')
     if expected_status not in {1,4,5}:raise Unsupported('counterexample needs guard/ownership failure')
@@ -211,11 +247,13 @@ def generate_counterevidence(project, contract, expected_status, *, source_argum
 
 def expected_outcomes(model, params, state, cases):
     """Fully cover environmental choices with checked expectations, not axioms."""
-    choices=[i for i,data in enumerate(model.inputs) if data['kind']!='source-parameter']
+    from .entry import machine_input
+    choices=[i for i,data in enumerate(model.inputs) if not machine_input(data) and data['kind']!='proof-observation-selector']
     if len(choices)>8:raise Unsupported('outcome enumeration needs a smaller case algebra')
     if not isinstance(cases,(list,tuple)) or not cases:raise Unsupported('expected outcomes must be nonempty')
     required=set(itertools.product((0,1),repeat=len(choices)));seen=set();claims=[]
-    entry={parameter['name']:params[i] for i,parameter in enumerate(model.root['parameters'])}
+    entry={parameter['name']:params[model.parameter_inputs[parameter['id']]]
+           for parameter in model.root['parameters']if parameter['id']in model.parameter_inputs}
     for case in cases:
         if not isinstance(case,dict) or set(case)-{'choices','kind','value','exception_type'}:raise Unsupported('invalid outcome case fields')
         vector=case.get('choices')

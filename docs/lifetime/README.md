@@ -1,7 +1,7 @@
 # Record lifetime extension (development)
 
 `extract_lifetime` opts into the record lifetime dialect through the shared IR
-extractor. Schema version 4 (`cpp-contracts.record-lifetime-cpp23.v4`)
+extractor. Schema version 6 (`cpp-contracts.record-lifetime-cpp23.v6`)
 invalidates earlier record reports. `LifetimeStrategy` supplies actual AnTT source components to the shared
 `assess_source_contracts` API. Full `verify` also generates an independent
 imperative Rattle program for the supported finite subset. Its state correspondence
@@ -556,3 +556,91 @@ full implementation identity is part of strategy provenance.
 capture validation is not a source, refinement or MIR proof. The source-only
 collector integration does not resolve the recorded native result-unwind
 compiler discrepancy or establish coroutine progress.
+
+## Borrowed record entry (unverified development increment)
+
+Schema 5 derives an external entry layout from one actual record-reference
+parameter and its validated canonical record/field identities. The original
+lowerer already retains those identities; this increment does not invent a
+constructor occurrence or change the C++ body. The entry importer supports
+nonunion records with recursively supported unsigned32/64 and bool fields.
+Original root and member identities, source extents, parent/root addresses and
+field paths remain in the generated encoding and independent allocation
+receipts. Both reference categories refer to existing storage; neither adds
+root or child destruction to the automatic cleanup stack.
+
+Reference syntax supplies no constant imported object-state invariant. Every
+root and nonunion member record has an explicit state-tag input. Every record
+and scalar has independent lifetime, initialization and storage inputs, in
+addition to the scalar's original machine value. Thus a still-live parent does
+not silently imply that a previously destroyed child is alive. No count bound,
+zero-value restriction, hidden initialized-value assumption or finite value
+enumeration is added. The generated source theorem quantifies all these inputs;
+no new metadata premise is added to the original requires clause. A source read
+or specification field observation must discharge its actual lifetime/storage
+and initialization requirements. Invalid metadata or an unconstrained
+uninitialized field can therefore prevent a positive safety/definedness theorem.
+An ownership/entry-state validity interpretation still needs its own checked
+rules. Existing closed scalar inputs retain their old behavior.
+
+The source reifier and imperative emitter independently import values and flags
+and execute ordinary original IR. Internal reference calls alias the exact
+borrowed `Binding`/`Storage`; they do not create another owner. Multiple external
+root references currently refuse because possible same-object/subobject overlap
+requires an explicit alias relation. Pointer-valued entry fields also refuse
+until their provenance and reachable storage have an entry rule. Signed fields,
+volatile/bit fields, base subobjects, virtual layout/dispatch and unions retain
+their existing extraction refusals. Borrowed-loop invariants require another
+snapshot rule. These refusals do not assert that the original source is wrong.
+
+Typed field predicates resolve through the actual imported source layout.
+`old` uses `entry_state`, including reachable field values and initialization
+metadata; normal postconditions use `source_main`. Nonempty scalar-field
+`modifies` clauses produce an explicit external-footprint obligation. They may
+change that field's value/initialization state, while preserving its lifetime
+and storage, every other imported field, root and child lifetime metadata.
+Whole-record lifetime footprints and root ownership predicates still refuse.
+Named AnTT predicates, including an undefined owner-shard predicate, do not
+acquire an interpretation from this entry layout.
+
+A pure-model call requires the exact current canonical source body, parameter
+alias, source/dependency fingerprints and explicit pure declaration. The first
+read-only getter rule admits one expression return over original scalar fields,
+with supported conversions/arithmetic. It refuses stores, calls, temporaries,
+throwing expressions or any unavailable concrete callee. A pending annotation
+supplies no axiom: the generator emits separate normality, value and purity
+obligations from the actual getter Code at each required snapshot. In the full
+route an additional universal proof-observation selector chooses the original
+operation or independently traversed entry/exit getter body. These selector
+cases are retained in the whole-store correspondence, not validated by a stored
+success bit. Primary source-contract claims still concern `source_main`.
+
+The frame has two explicit obligations. The independent Rattle function retains
+an arbitrary unsigned64 value for an out-of-layout output cell rather than
+returning zero; `source_frame_tail` and the unchanged universal selector bridge
+must check it. Separately, `borrowed_frame` quantifies an arbitrary Nat-valued
+untouched store and every Nat selector, relating `source_framed` to the finite
+access footprint. A static locality validator refuses dynamic/out-of-footprint
+algebra accesses in this increment. That validator is not a theorem: the actual
+source-frame, full-store and MIR obligations must still pass their checkers.
+Private control/local cells and imported cells have separate generated origins;
+this representation makes no native address/layout or ABI claim.
+
+Legacy positional scalar counterexample APIs refuse borrowed entry reports;
+they cannot silently set imported fields, flags and framed state to zero. A
+borrowed negative needs an explicit typed receiver-state witness. Pure host tests
+exercise import/alias associations, snapshots, initialization flags, unchanged
+lifetimes/fields, generated obligations, target differential traces and failure
+boundaries. They do not run Clang, AnTT, MIR, an executable or a container. The
+`lifetime-borrowed` C++ fixture is prepared for a later pinned frontend/checker
+run and has not been extracted or proved by those host tests.
+
+Actual Seastar gate support is still incomplete. Its exact six original clauses
+and full machine count domain are unchanged; its concrete optional conversion,
+base/union/promise representation and ownership/shard interpretation must still
+be supported and checked. The maximum-count mathematical-accounting witness
+remains unchecked. This increment proves neither `try_enter` nor `close`/`leave`
+and does not close any of the seven Seastar suite areas. Native return-unwind
+acceptance stays false as a separate original-C++ compiler boundary, not an
+additional prerequisite for a source-suite theorem. All new generated proof
+statements and schema-5 correspondence remain unverified until actual checks.

@@ -21,14 +21,13 @@ def objects(value, field):
 
 def overview(report, ir=None):
     kind = report.get("kind")
-    versions = {1, 2, 4} if kind == "verification-ir" else {1}
+    versions = {1, 2, 4, 5, 6} if kind == "verification-ir" else {1}
     if type(report.get("schema_version")) is not int or report["schema_version"] not in versions or kind not in KINDS:
         raise RunError("unknown report kind or schema")
-    if kind == "verification-ir" and report["schema_version"] == 4:
+    if kind == "verification-ir" and report["schema_version"] in {4, 5, 6}:
         from .lifetime.schema import validate
-        # The installed v4 validator checks the exact lifetime dialect and IR;
-        # accepting its version number alone would also admit unrelated JSON.
-        validate(report)
+        version = report["schema_version"]
+        validate(report, schema_version=version, semantics=f"cpp-contracts.record-lifetime-cpp23.v{version}")
     if kind == "verification-ir" and report["schema_version"] in {1, 2}:
         # Historical dialect readers check identities, not every old node rule.
         if not isinstance(report.get("semantics"), str) or not report["semantics"]:

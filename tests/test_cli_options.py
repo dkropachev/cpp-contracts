@@ -37,7 +37,8 @@ class VerificationOptionsTests(unittest.TestCase):
         for name in ('lifetime', 'async', 'state-preservation'):
             with self.subTest(strategy=name):
                 strategy = verification_strategy(self.options('--strategy', name))
-                self.assertEqual(strategy.schema_version, 4)
+                self.assertEqual(strategy.schema_version, 6)
+                self.assertEqual(strategy.semantics, "cpp-contracts.record-lifetime-cpp23.v6")
 
     def test_installed_lifetime_collector_is_shared_with_its_extension(self):
         from cpp_contracts.lifetime.evidence import LifetimeEvidence
