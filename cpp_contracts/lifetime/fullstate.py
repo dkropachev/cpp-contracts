@@ -122,7 +122,7 @@ coverage (suc limit) (suc index) P at tail = coverage limit index P (λ cell sma
 """
 
 
-def return_bridge(form, tail, cells, *, mask_facts=()):
+def return_bridge(form, tail, cells, *, mask_facts=(), tail_theorem="source_zero_tail"):
     """Factor the same actual MIR goal over every cell and its unbounded tail.
 
     Definitional equality exposes the compiler's existing context type; no
@@ -139,6 +139,7 @@ from Prim.Native.Nat use ℕ, zero, suc, ◌<◌, ◌≤◌
 from std.Path use ◌≡◌, refl, ap
 from Rattle.checked.specs use source_zero_tail
 """
+    proof=proof.replace("from Rattle.checked.specs use source_zero_tail", "from Rattle.checked.specs use "+tail_theorem)
     if mask_facts:
         proof+='from Prim.Native.Nat use bit_and, ◌%◌, ◌+◌\n'
         arithmetic = [f'◌{operator}◌' for operator in ('-', '*')
@@ -168,10 +169,11 @@ from Rattle.checked.specs use source_zero_tail
 def generate(text,inputs,cells):
     if type(cells)is not int or not 4<=cells<2**64:
         raise Unsupported('finite source store must fit the unsigned64 selector domain')
-    choices=[i for i,item in enumerate(inputs) if item['kind']!='source-parameter']
+    from .entry import machine_input
+    choices=[i for i,item in enumerate(inputs) if not machine_input(item)]
     term=summarize(text,{'p'+str(i) for i in choices})
     params=['p'+str(i) for i in range(len(inputs))]
-    source_indices=[i for i,item in enumerate(inputs) if item['kind']=='source-parameter']
+    source_indices=[i for i,item in enumerate(inputs) if machine_input(item)]
     ranges=[f'p{i} < {2**inputs[i]["type"]["bits"]}' for i in source_indices]
     hypotheses=['h'+str(i) for i in source_indices]
     proof='\n'
@@ -209,18 +211,22 @@ def generate(text,inputs,cells):
         index=successor(address) if address<cells else far
         extra=['rest'] if address==cells else []
         proof+='source_form '+' '.join(params+[index]+hypotheses)+' = source_cell_'+str(address)+' '+' '.join(params+extra+hypotheses)+'\n'
-    proof+='pub source_zero_tail : '+binders+' → '+' → '.join(ranges+[f'ltb cell_index {cells} ≡ false','source '+call+' ≡ 0'])+'\n'
-    proof+='source_zero_tail '+' '.join(params+['cell_index']+hypotheses+['outside'])+' = rw (source_form '+' '.join(params+['cell_index']+hypotheses)+') (summary_simplify (λ witness trivial. simp (summary_equal_self, summary_outside cell_index outside) (grind only (outside))))\n'
+    frame_inputs=[i for i,item in enumerate(inputs)if item['kind']=='frame-value']
+    if len(frame_inputs)>1:raise Unsupported('multiple independent frame values need an alias relation')
+    tail_theorem='source_frame_tail'if frame_inputs else 'source_zero_tail'
+    tail_value='p'+str(frame_inputs[0])if frame_inputs else '0'
+    proof+='pub '+tail_theorem+' : '+binders+' → '+' → '.join(ranges+[f'ltb cell_index {cells} ≡ false','source '+call+' ≡ '+tail_value])+'\n'
+    proof+=tail_theorem+' '+' '.join(params+['cell_index']+hypotheses+['outside'])+' = rw (source_form '+' '.join(params+['cell_index']+hypotheses)+') (summary_simplify (λ witness trivial. simp (summary_equal_self, summary_outside cell_index outside) (grind only (outside))))\n'
     arguments=[];bounds=[]
     for i,item in enumerate(inputs):
-        if item['kind']=='source-parameter' and item['type']['kind']=='bool':
+        if machine_input(item) and item['type']['kind']=='bool':
             arguments.append('(bit known.args.p'+str(i)+')')
             bounds.append('(bit_range known.args.p'+str(i)+')')
         else:
             arguments.append('known.args.p'+str(i))
-            if item['kind']=='source-parameter':bounds.append('known.ranges.p'+str(i))
+            if machine_input(item):bounds.append('known.ranges.p'+str(i))
     invocation='source_form '+' '.join(arguments+['known.args.cell_index']+bounds)
-    tail='source_zero_tail '+' '.join(arguments+['known.args.cell_index']+bounds+['(grind only (outside))'])
+    tail=tail_theorem+' '+' '.join(arguments+['known.args.cell_index']+bounds+['(grind only (outside))'])
     facts=low_mask_facts(term,dict(zip(params,arguments)))
-    mirror=return_bridge(invocation,tail,cells,mask_facts=facts)
+    mirror=return_bridge(invocation,tail,cells,mask_facts=facts,tail_theorem=tail_theorem)
     return proof,mirror
