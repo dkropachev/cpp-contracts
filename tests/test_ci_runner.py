@@ -280,6 +280,8 @@ class ProofSelectionTests(unittest.TestCase):
             'test_lifetime_native.NativeLifetimeTests.test_actual_body_closure_cleanup_and_independent_emitter',
             'test_lifetime_native.NativeLifetimeTests.test_four_source_cleanup_paths_have_checked_nonvacuous_outcomes',
             'test_lifetime_native.NativeLifetimeTests.test_native_double_cleanup_has_checked_model_witness_and_wrong_outcome_rejects',
+        ),
+        'closed-calls': (
             'test_composition_native.ClosedCallTests.test_selected_call_verdict_and_baseline_objects',
         ),
         'cli-violation': (
@@ -293,6 +295,8 @@ class ProofSelectionTests(unittest.TestCase):
         'source-freshness': (
             'test_verification.VerificationTests.test_actual_during_bazel_build_source_change_invalidates_fresh_report',
             'test_verification.VerificationTests.test_missing_checker_reports_tool_error_without_proof',
+        ),
+        'codegen': (
             'test_codegen_native.ObservableEntryProofTests.test_observable_entry_both_presets',
         ),
     }
@@ -522,9 +526,9 @@ class ProofSelectionTests(unittest.TestCase):
         self.assertIn(f'needs: [{needs}]', gate)
         self.assertIn("PROOF_RESULTS: ${{ join(needs.*.result, ' ') }}", gate)
         script = gate.split('        run: ', 1)[1]
-        for results, expected_exit in (('success success success', 0), ('success failure success', 1),
-                                       ('cancelled success success', 1), ('success skipped success', 1),
-                                       ('success success', 1)):
+        successes = ['success'] * len(self.SHARDS)
+        for first, expected_exit in (('success', 0), ('failure', 1), ('cancelled', 1), ('skipped', 1), ('', 1)):
+            results = ' '.join([first, *successes[1:]]).strip()
             with self.subTest(results=results):
                 result = subprocess.run(['bash', '-c', script], env={**os.environ, 'PROOF_RESULTS': results})
                 self.assertEqual(result.returncode, expected_exit)

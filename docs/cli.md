@@ -347,13 +347,13 @@ Its public pull requires no registry login or package-access grant.
 
 The proof runner sets `CPP_CONTRACTS_TEST_ARTIFACTS` to a fresh evidence directory.
 The bounded `proof` selection names fifteen required tests. Hosted CI runs them in
-three jobs using the same proof runner. `cli-positive` checks successful CLI
+five jobs using the same proof runner. `cli-positive` checks successful CLI
 verification, source components and freshness. It also checks the instantiated
 cleanup fixture with caller-owned receivers, four cleanup paths, a double
 cleanup witness and rejection of an incorrect outcome. The accounting fixture
 checks both branches for every 64-bit count, including unsigned wrap and
 the release of the receiver and its scalar fields. These are source
-component checks with no MIR verdict for cleanup. The positive job also
+component checks with no MIR verdict for cleanup. The separate `closed-calls` job
 builds the three-crate program, retains the verdict's MIR and proof inputs,
 and checks separately compiled baseline declarations.
 `cli-violation` checks a wrong
@@ -361,9 +361,9 @@ contract and its counterexample. It also runs the pilot's scalar source and
 AST component checks, including the incorrect contract, stale inputs and
 relabelled reports. `source-freshness` checks a source change while
 the exact owned Bazel build invocation is held and checks missing-tool classification.
-It also runs a nonempty scalar entry through both dev and whole-program O3,
+The `codegen` job runs a nonempty scalar entry through both dev and whole-program O3,
 compares the source and MIR layers, and rechecks artifact identities.
-The `proof-regressions` job requires success from all three jobs. The race uses
+The `proof-regressions` job requires success from all five jobs. The race uses
 a PID file descriptor to hold that build parent across the mutation; it does
 not attest that a Rattle or kernel child is live. This entails six fresh MIR traversals
 (two CLI invocations, the build race, the three-crate program and two scalar presets), source-component checks, original-source

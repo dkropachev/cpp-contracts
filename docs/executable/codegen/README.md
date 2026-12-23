@@ -224,7 +224,7 @@ outside the selected slice. The reader records their names, IDs and byte spans
 and refuses a match if a boundary appears in the selected identifiers.
 It cannot establish call closure inside opaque bodies.
 
-The source freshness job also calls `assess` on the observable unsigned
+The `codegen` job calls `assess` on the observable unsigned
 increment with argument 41. It requires fresh dev and whole-program O3
 verification, compares the source inputs and ordered MIR units, checks each
 noted ELF against its own verdict and checks the scalar AST relation with

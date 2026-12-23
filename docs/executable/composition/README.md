@@ -386,7 +386,7 @@ equalities and actual linking still require independent evidence.
 
 ## Rebuilding the selected call and library objects
 
-The `cli-positive` job checks the C++23 entry at 41 with both kernels.
+The `closed-calls` job checks the C++23 entry at 41 with both kernels.
 It builds main, bridge and the generated leaf. CI retains the compiler hash,
 seven library theorems, leaf and bridge typing files, main theorem, verdict,
 ELF and MIR replay. Neither the verdict nor the baseline ELF runs.
