@@ -72,6 +72,16 @@ generated model copies, both during assessment and on a later freshness check.
 Artifacts must remain immutable; publication and
 the digest/checking implementation remain trusted.
 
+Standalone reports set `ast_fingerprint_format` to
+`cpp-contracts.ast-buffer-digests.v1`. For each fresh capture, the assessment
+hashes each shared `parsed_buffers` list once, including paths, Base64 content
+and entry order. It substitutes that canonical SHA-256 digest for the list in
+each top-level observation when computing two fingerprints. The aggregate
+`inputs_fingerprint` covers `format`, `ir`, `contracts` and `ast`. Each function’s
+`ast_observations` binding covers `format` and its ordered `observations`.
+Both use the reported format value. Regenerate reports from older versions.
+`input-ast.json` and generated projects still contain all inline buffer bytes.
+
 `cpp_contracts.preservation.operand.assess_scalar_operand` joins a fresh scalar
 source assessment to an existing literal AnTT operand. Alongside the four source
 input paths, output directory and concrete `AnTTTools`, it requires

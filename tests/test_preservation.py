@@ -11,12 +11,14 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from cpp_contracts.contracts import scaffold
 from cpp_contracts.contracts.sidecars import stub
 from cpp_contracts.inventory import inventory
+from cpp_contracts.inventory.extract import digest
 from cpp_contracts.ir.schema import walk_nodes
-from cpp_contracts.preservation import Unsupported, generate
+from cpp_contracts.preservation import Unsupported, check, generate
 from cpp_contracts.preservation.check import AnTTTools, assess, require_current_inputs
 from cpp_contracts.verification.check import VerificationError
 
@@ -25,6 +27,24 @@ ENVIRONMENT = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", Path(__file__).pa
 RATTLE_SOURCE = Path(os.environ.get("RATTLE_SOURCE", "/opt/rattle/rattle"))
 ANTT = Path(os.environ.get("ANTT", "/usr/local/bin/antt"))
 ANTT_CORE = Path(os.environ.get("ANTT_CORE", "/usr/local/bin/antt-core"))
+
+
+class BufferFingerprintTests(unittest.TestCase):
+    def test_shared_lists_are_hashed_once_per_capture_and_in_order(self):
+        buffers = [{"path": "a.cc", "base64": "YQ=="}, {"path": "b.hh", "base64": "Yg=="}]
+        observations = [{"target_id": name, "context": 1, "parsed_buffers": buffers} for name in ("f", "g")]
+        other = list(reversed(buffers))
+        observations.append({"target_id": "f", "context": 2, "parsed_buffers": other})
+        ast = {"profiles": [{"observations": observations}]}
+        with patch.object(check, "digest", wraps=digest) as hashed:
+            fingerprint, views = check._fingerprint_inputs({}, {}, ast)
+        self.assertEqual([call.args[0] for call in hashed.call_args_list if isinstance(call.args[0], list)],
+                         [buffers, other])
+        self.assertEqual([views[id(o)]["parsed_buffers"] for o in observations],
+                         [digest(buffers), digest(buffers), digest(other)])
+        self.assertEqual(fingerprint, check._fingerprint_inputs({}, {}, json.loads(json.dumps(ast)))[0])
+        buffers[0]["base64"] = "Yw=="
+        self.assertNotEqual(fingerprint, check._fingerprint_inputs({}, {}, ast)[0])
 
 
 @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file(), "requires actual pinned AnTT and both kernels")
@@ -93,6 +113,23 @@ class PreservationTests(unittest.TestCase):
         self.assertIn("source_ast = (compound (return_value (sum 4294967296", source)
         self.assertIn("verification_ir = (scope (returns (add 4294967296", source)
         self.assertIn("p0 < 4294967296", source)
+
+    def test_inline_evidence_reproduces_aggregate_and_function_fingerprints(self):
+        version = self.report["ast_fingerprint_format"]
+        ast = copy.deepcopy(self.ast)
+        observations = ast["profiles"][0]["observations"]
+        for observation in observations:
+            observation["parsed_buffers"] = digest(observation["parsed_buffers"])
+        self.assertEqual(self.report["inputs_fingerprint"], digest({
+            "format": version, "ir": self.ir, "contracts": self.contracts, "ast": ast}))
+        for function in self.results.values():
+            matches = [o for o in observations if o["target_id"] == function["target_id"]]
+            self.assertEqual(function["binding"]["ast_observations"],
+                             digest({"format": version, "observations": matches}))
+        legacy = self.report.copy()
+        del legacy["ast_fingerprint_format"]
+        with self.assertRaisesRegex(VerificationError, "fingerprint format"):
+            require_current_inputs(legacy, *self.inputs, self.tools, **self.options)
 
     def test_wrong_operations_widths_and_branches_fail_real_correspondence(self):
         for mutation in ("operation", "width", "branch"):
