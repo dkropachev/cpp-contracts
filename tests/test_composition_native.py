@@ -231,6 +231,29 @@ class ClosedCallTests(unittest.TestCase):
         self.assertEqual(set(bodies), {n for n in inputs if n.endswith(".rtb")})
         return names
 
+    def quoted_code(self, cache, layer):
+        library = "Quoted-" + layer["crate"]
+        if layer["lower"] is not None:
+            library += f'-lower{layer["lower"]}'
+        # A large quotation can export code from a numbered piece.
+        bindings = []
+        for path in cache.glob("Quoted-*.oantt"):
+            if not re.fullmatch(re.escape(library) + r"(?:\.piece'[0-9]+)?", path.stem):
+                continue
+            with path.open("rb") as stream:
+                for label, name in (("module", path.stem), ("library", library)):
+                    header = next(line for line in stream if line.startswith(f"--@ {label} ".encode()))
+                    self.assertEqual(header.decode().strip(), f"--@ {label} {name}")
+                interface = json.loads(next(line[14:] for line in stream if line.startswith(b"--@ interface ")))
+            for export in interface["exports"]:
+                if export["spelling"] == "code" and export["pub"]:
+                    item = interface["globals"][export["global"]]
+                    self.assertEqual(item["kernel"], {"def": path.stem + ".code"})
+                    self.assertFalse(item["axiom"] or item["private"])
+                    bindings.append(path.stem)
+        binding, = bindings
+        return binding
+
     def check_program(self, graph, root, mir, names):
         layers = match_theorem_layers(mir, [root / n for n in names], main_crate="calls")
         save(self.out / "layers.json", layers)
@@ -252,9 +275,8 @@ class ClosedCallTests(unittest.TestCase):
         self.assertIn('"RattleGuarantees.Verified.IsVerified"', program)
         self.assertIn('"RattleLanguage.Target.x86_64"', program)
         self.assertIn(f'(\\nat {layers["main"]}) ("Rattle-calls-contracts.main-guarantee"', program)
-        expected = [row["crate"] + ("" if row["lower"] is None else f'-lower{row["lower"]}')
-                    for row in layers["ordered_layers"]]
-        self.assertEqual(re.findall(r'"Quoted-([^"]+)\.code"', program), expected)
+        expected = [self.quoted_code(root / caches[-1], row) for row in layers["ordered_layers"]]
+        self.assertEqual(re.findall(r'"(Quoted-[^"]+)\.code"', program), expected)
 
     def test_selected_call_verdict_and_baseline_objects(self):
         self.generate()

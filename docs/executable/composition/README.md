@@ -386,56 +386,35 @@ equalities and actual linking still require independent evidence.
 
 ## Rebuilding the selected call and library objects
 
-The source-freshness job checks the C++23 source and entry at 41 with both
-kernels. The generated function lives in leaf. Bridge and main call through
-its contract. The dev build uses seven library theorems, leaf and bridge
-typing files and the main theorem. CI retains these ten inputs, the compiler
-hash, verdict, ELF and MIR replay. It never executes the ELF.
+The source-freshness job checks the C++23 entry at 41 with both kernels.
+It builds main, bridge and the generated leaf. CI retains the compiler hash,
+seven library theorems, leaf and bridge typing files, main theorem, verdict,
+ELF and MIR replay. Neither the verdict nor the baseline ELF runs.
 
-CI compares all 16 MIR layers to those inputs and checks the 23 producer
-cache directories with both kernels. It retains their file hashes before
-and after the run, the command, exit, transcript and 15 selected statements.
-The printed x86-64 Program must name the same main and ordered quoted crates.
-Every selected statement needs an axiom-free census. A global rejection
-for `Prim.Axiom.ac` and `Prim.Axiom.lem` stays recorded as a failure.
-The regression checks the selected statements and rejects other failures.
-It leaves equality of the quoted code, build and executable unproved.
+Both kernels recheck all 23 producer caches. The printed x86-64 Program
+must match the MIR main and its 16 layers in order. Each quoted library
+must export one public code definition. Heap exports it from a numbered
+piece. CI retains the transcript, exit and cache hashes before and after.
+The 15 selected statements must have empty axiom lists. Global rejection
+for `Prim.Axiom.ac` and `Prim.Axiom.lem` remains a failure. Other failures
+also fail this regression. Quoted code equality and the build remain open.
 
-### Baseline layout
+### Separate baseline link
 
-A separate pass builds ten interfaces and baseline objects.
-`composition.baseline.inspect_baseline(directory)` reads RTOs up to 16 MiB.
-The literal proof generator retains its 64 KiB limit. The scan checks
-dependency versions and resolves each import by symbol, name and complete
-interface after reading every object, including application allocator wrappers.
+`inspect_baseline(directory, linked=elf_bytes)` reads ten RTOs up to 16 MiB
+each. The literal proof generator retains its 64 KiB limit. The scan checks
+versions, symbols, names, interfaces and local declarations across all objects.
+A repaired checksum cannot justify an undeclared bridge relocation.
+Of 265,270 references, 317 distinct targets still need definitions, including
+runtime static 2001. Adding definitions requires recomputing layout bounds.
 
-The development capture had 78,609 definitions, 1,921 matched imports and
-265,270 pointers or relocations. The full objects include unreachable code.
-316 runtime symbols and static 2001 (input bounds in `compiler/base/src/item.rt`)
-still need definitions. Each other reference must name a local definition,
-import or linker marker. The regression redirects a bridge relocation to a
-real undeclared function and repairs both checksums. The scanner rejects it.
+For `rattle link --unproved`, the host checks four relocated bodies, recipe
+distances, thunks, descriptor pointers, startup call, exit and overflow trap
+without symbol names. Both kernels check 81 Intel and AMD instruction steps
+from that call through bridge, leaf, arithmetic and exit. Stack loads use
+earlier writes. A leaf adding two passes placement and fails both paths.
 
-The host checks kinds, alignment, pointer slots, addends, names and relocation
-ranges without stubs. The image bound was 9,116,592 bytes, the names used
-1,559,277 bytes and maximum alignment was 16. Adding runtime definitions
-requires recomputing those bounds and proving the full link.
-
-### Selected baseline link
-
-The separate `rattle link --unproved` step prunes unused definitions. For this
-Linux startup layout, `inspect_baseline(directory, linked=elf_bytes)` checks
-four relocated bodies, recipe distances, empty thunks, descriptor pointers,
-the startup call, exit sequence and overflow trap without ELF symbol names.
-
-Both kernels check the literal baseline ELF. Starting at the call to main,
-the Intel and AMD paths decode 81 steps through bridge, leaf, arithmetic
-and the exit syscall. Each checks dispatch requests, stack reads against
-earlier writes and status against the source at 41. Rebuilding a leaf that
-adds two still passes placement and fails both path proofs.
-
-The trace assumes a load address, aligned stack, limit and frame pointer,
-successful translations and no interference. Linux exit assumes an isolated
-root thread with default seccomp, no exit hooks and no mapped files. Startup
-reachability, loader behavior, other schedules, optimized origin and full
-link correspondence remain open.
+This assumes a load address, aligned stack, limit, frame pointer, successful
+translations, no interference and an isolated Linux root thread with default
+seccomp, no exit hooks and no mapped files. Startup reachability, loader,
+pruning, optimized origin and complete link correspondence remain open.
