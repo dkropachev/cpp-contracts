@@ -149,16 +149,18 @@ class VerificationOptionsTests(unittest.TestCase):
             with self.subTest(diagnostic=diagnostic):
                 run = Run(self.root / 'build' / diagnostic, self.root, 'check-annotations')
                 failed = {'status': 'failed', 'diagnostics': [{'code': diagnostic, 'message': 'reparse failed'}]}
-                # Use the real coverage policy: its second lint is where an
-                # inaccessible compiler library differs from a stale annotation.
+                # The policy's fresh lint distinguishes tool errors from stale annotations.
                 with patch('cpp_contracts.inventory.inventory', return_value=inventory), \
-                        patch('cpp_contracts.contracts.lint', return_value={'status': 'passed'}), \
-                        patch('cpp_contracts.coverage.policy.lint', return_value=failed), \
+                        patch('cpp_contracts.contracts.lint') as preflight, \
+                        patch('cpp_contracts.coverage.policy.lint', return_value=failed) as lint, \
                         patch('cpp_contracts.cli.trusted_baseline', return_value=(baseline,
                             {'schema_version': 1, 'kind': 'ci-baseline'})):
                     self.assertEqual(run_source(options, run), expected)
+                    preflight.assert_not_called()
+                    lint.assert_called_once_with(inventory, library=options.library)
                 run.finish(expected)
                 _, artifacts = load_run(run.directory)
+                self.assertEqual(artifacts['lint.json'], failed)
                 self.assertEqual(artifacts['coverage.json']['diagnostics'], failed['diagnostics'])
 
 

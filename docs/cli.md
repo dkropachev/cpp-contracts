@@ -164,6 +164,13 @@ module, and identify source/synchronization revisions ancestral to that base.
 The policy file's exact blob hash and base revision enter the retained report.
 Editing or deleting the head copy does not reset the gate.
 
+After successful inventory, ordinary `check` validates the trusted base and
+runs source lint once. Coverage uses that same fresh result. With a valid
+base, the command retains `lint.json`, `baseline.json` and `coverage.json`
+even when lint fails. If base lookup or validation fails, the command still
+runs lint and saves `lint.json`. A lint failure determines the exit code.
+If lint passes, the command reports the base error and exits with code 2.
+
 The gate rejects missing and stale bindings, newly introduced or changed pending
 functions, narrowed visibility and previously examined profiles that disappear.
 Unchanged pending entries remain explicit backlog. Completing annotations does

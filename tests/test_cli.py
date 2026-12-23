@@ -9,8 +9,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from cpp_contracts.contracts import scaffold
+from cpp_contracts import cli
+from cpp_contracts.contracts import scaffold, sidecars
 from contract_fixture import refresh_bindings
 from cpp_contracts.coverage import bootstrap
 from cpp_contracts.coverage.policy import digest
@@ -109,6 +111,36 @@ class CliTests(unittest.TestCase):
         self.assertTrue(all(f["proof_status"] == "unproved" for f in artifacts["coverage.json"]["functions"]))
         self.assertEqual(artifacts["baseline.json"]["revision"], self.base)
         self.assertIn("current source and proofs have not been revalidated", self.invoke("report", "--run", output).stdout)
+
+    def test_check_recovers_source_once_after_baseline_lookup(self):
+        def check_once(expected, *, combined=False):
+            output = self.output()
+            args = self.source_args(output)
+            if combined:
+                index = args.index("--compilation-database")
+                args[index:index + 2] = ["--configuration", "c++23-dev=" + str(self.database)]
+            with patch.object(sidecars, "source_types", wraps=sidecars.source_types) as recover, patch("sys.stdout"):
+                code = cli.main(["check", *map(str, args), "--base-revision", self.base,
+                                 "--baseline-path", "annotations.json"])
+            self.assertEqual(recover.call_count, 1)
+            self.assertEqual(code, expected)
+            return load_run(output)[1]
+
+        artifacts = check_once(0)
+        self.assertEqual(artifacts["lint.json"]["status"], "passed")
+        self.assertEqual(artifacts["coverage.json"]["counts"]["backlog"], 4)
+
+        trusted_baseline = cli.trusted_baseline
+
+        def remove_binding(*args):
+            baseline = trusted_baseline(*args)
+            (self.root / "api.cc.contracts.hpp").unlink()
+            return baseline
+
+        with patch.object(cli, "trusted_baseline", side_effect=remove_binding):
+            artifacts = check_once(1, combined=True)
+        self.assertEqual(artifacts["coverage.json"]["lint"], artifacts["lint.json"])
+        self.assertIn("missing", {row["code"] for row in artifacts["lint.json"]["diagnostics"]})
 
     def test_missing_stale_and_reviewed_changed_pending_are_rejected(self):
         path = self.root / "api.cc.contracts.hpp"
@@ -283,12 +315,39 @@ class CliTests(unittest.TestCase):
         output = self.output()
         self.invoke("check", *self.source_args(output), "--base-revision", "0" * 40,
                     "--baseline-path", "annotations.json", expected=2)
-        self.assertEqual(load_run(output)[0]["state"], "tool-error")
+        manifest, artifacts = load_run(output)
+        self.assertEqual(manifest["state"], "tool-error")
+        self.assertEqual(artifacts["lint.json"]["status"], "passed")
+        self.assertNotIn("baseline.json", artifacts)
         malformed = self.root / "malformed.json"
         malformed.write_text("[]")
         self.invoke("lint", "--inventory", malformed, "--output-directory", self.output(), expected=2)
         with self.assertRaises(RunError):
             Run(self.root / "outside", self.root, "inventory")
+
+    def test_lint_failure_takes_precedence_over_unreachable_base(self):
+        (self.root / "api.cc.contracts.hpp").unlink()
+        output = self.output()
+        self.invoke("check", *self.source_args(output), "--base-revision", "0" * 40,
+                    "--baseline-path", "annotations.json", expected=1)
+        manifest, artifacts = load_run(output)
+        self.assertEqual(manifest["state"], "completed")
+        self.assertEqual(set(artifacts), {"inventory.json", "lint.json"})
+        self.assertIn("missing", {row["code"] for row in artifacts["lint.json"]["diagnostics"]})
+
+    def test_comparison_error_retains_lint_and_trusted_base(self):
+        baseline = json.loads(self.baseline_path.read_text())
+        del baseline["functions"]
+        del baseline["baseline_fingerprint"]
+        baseline["baseline_fingerprint"] = digest(baseline)
+        self.baseline_path.write_text(json.dumps(baseline))
+        self.git("commit", "-qam", "Omit function list from coverage baseline")
+        self.base = self.git("rev-parse", "HEAD").strip()
+        _, (manifest, artifacts) = self.check(expected=2)
+        self.assertEqual(manifest["state"], "tool-error")
+        self.assertEqual(artifacts["lint.json"]["status"], "passed")
+        self.assertEqual(artifacts["baseline.json"]["revision"], self.base)
+        self.assertNotIn("coverage.json", artifacts)
 
     def test_backend_and_strategy_arguments_fail_before_proof_execution(self):
         for extra in (("--whole-program",), ("--async-factor-target", "function-id"),

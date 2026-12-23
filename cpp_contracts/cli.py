@@ -164,16 +164,28 @@ def run_source(options, run):
     code = inventory_exit(current, options.selected_profiles)
     if options.command == "inventory" or code:
         return code
-    from .contracts import lint
-    checked = lint(current, library=options.library)
-    run.add("lint.json", checked)
-    code = lint_exit(checked)
-    if code:
-        return code
-    from .coverage import check
-    baseline, evidence = trusted_baseline(Path(options.source_root).resolve(), options.base_revision, options.baseline_path)
-    run.add("baseline.json", evidence)
-    covered = check(current, baseline, library=options.library)
+    from .coverage.policy import _check
+    try:
+        baseline, evidence = trusted_baseline(Path(options.source_root).resolve(), options.base_revision, options.baseline_path)
+    except Exception:
+        # Lint diagnostics still take precedence over an unusable base.
+        from .contracts import lint
+        checked = lint(current, library=options.library)
+        run.add("lint.json", checked)
+        code = lint_exit(checked)
+        if code:
+            return code
+        raise
+
+    # Let the policy compare its fresh lint before writing artifacts.
+    # Keep the lint and base even if comparison raises.
+    lint_results = []
+    try:
+        covered = _check(current, baseline, library=options.library, lint_results=lint_results)
+    finally:
+        if lint_results:
+            run.add("lint.json", lint_results[0])
+            run.add("baseline.json", evidence)
     run.add("coverage.json", covered)
     return lint_exit(covered)
 
