@@ -86,3 +86,34 @@ The packed bodies remain opaque at this layer. Reference decoding and the
 join with Program.theorem require kernel evidence. The source regression job
 runs framing and mutation tests. The separate `test_codegen_native.py` suite
 requires the pinned proof tools or an actual retained project.
+
+### Verdict layer correspondence
+
+The CLI positive regression uses the retained Bazel verdict action to emit
+MIR for the existing identity fixture. The original executable stays untouched.
+The regression keeps the MIR and diagnostics under `build/verdict-layers` in
+the fixture and compares it with the ordered theorem inputs. The identity
+fixture's empty main exercises serialization only. The nonempty observable
+entry and both presets remain separate acceptance requirements.
+
+`theorem_layers(path)` reads the stamped proof header, checks the encoded
+header checksum and interface prefix, and decodes the lower and upper layers.
+`match_theorem_layers(mir, theorem_paths, main_crate="checked")` expects the
+full list of theorem files in verdict argument order. It computes the
+transitive slice of library items and headers, stacks the first ready layer
+at each step, and reverses the stack for the compiler. It compares every
+retained function and declaration in order by ID and full named-span digest.
+It also checks the main identity and the upper layers' depth requirements.
+The capture and freshness APIs obtain these inputs from the Bazel action.
+
+This is a structural comparison. It leaves packed grammar, logic compatibility,
+the full proof interface, axiom checks and the kernel equality to
+`Program.theorem` open. It cannot establish a compilation or executable verdict.
+
+### Replaying the bounded entries
+
+The positive CLI check keeps each theorem input in verdict argument order
+beside the MIR. Library theorems can contain foreign or assembly declarations
+outside the selected slice. The reader records their names, IDs and byte spans
+and refuses a match if a boundary appears in the selected identifiers.
+It cannot establish call closure inside opaque bodies.
