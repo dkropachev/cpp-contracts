@@ -156,8 +156,10 @@ def _constraint_key(clang, cursor, source):
 
     collect(children, "$B", True)
     parent, depth = clang.getCursorSemanticParent(cursor), 0
-    while parent.kind and clang.kind(parent) not in {"TranslationUnit", "InvalidFile", "NoDeclFound"}:
-        collect(clang.children(parent), "$C" + str(depth) + ".")
+    while parent.kind and (kind := clang.kind(parent)) not in {"TranslationUnit", "InvalidFile", "NoDeclFound"}:
+        # Namespace children declare functions and templates, never their parameters.
+        if kind != "Namespace":
+            collect(clang.children(parent), "$C" + str(depth) + ".")
         parent, depth = clang.getCursorSemanticParent(parent), depth + 1
     def normalize(token):
         referenced = clang.getCursorReferenced(token["cursor"])

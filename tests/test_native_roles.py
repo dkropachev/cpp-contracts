@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch
 
 from cpp_contracts.contracts import lint, scaffold
-from cpp_contracts.inventory import SourceContext, inventory
+from cpp_contracts.inventory import SourceContext, function_cursors, inventory
 from cpp_contracts.inventory.clang import Clang
 from cpp_contracts.inventory.extract import _constraint_key
 from cpp_contracts.inventory import native_roles
@@ -67,6 +67,28 @@ inline int use_lambda() { return constrained_lambda(1); }
             self.assertEqual(observed["returned_requirement"], [[]])
             self.assertTrue(all(observed["constrained"]))
         self.assertIn("native_roles", profile["translation_units"][0])
+
+    def test_constraint_bindings_skip_namespace_siblings_and_keep_template_parameters(self):
+        self.source.write_text('''
+namespace outer::inner {
+void first();
+void second();
+template<class, class> concept Fits = true;
+template<class T, Fits<T> U> void constrained(T, U);
+template<class T> struct Owner { template<Fits<T> U> void member(U); };
+}
+''')
+        clang, source = Clang(), SourceContext(self.root, (".",))
+        with clang.parse(self.source, ["-std=c++23"]) as tu:
+            functions = {clang.string(clang.getCursorSpelling(cursor)): clang.getCanonicalCursor(cursor)
+                         for cursor, _ in function_cursors(clang, tu, source)}
+            with patch.object(clang, "children", wraps=clang.children) as children:
+                keys = {name: _constraint_key(clang, cursor, source) for name, cursor in functions.items()}
+            self.assertEqual(keys["first"], [])
+            self.assertEqual(keys["second"], [])
+            self.assertIn("$B0", keys["constrained"][0]["tokens"])
+            self.assertIn("$C0.0", keys["member"][0]["tokens"])
+            self.assertNotIn("Namespace", [clang.kind(call.args[0]) for call in children.call_args_list])
 
     def test_actual_std_contains_return_type_and_shared_ptr_initializer_are_not_constraints(self):
         self.source.write_text('''
