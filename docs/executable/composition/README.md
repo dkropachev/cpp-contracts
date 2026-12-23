@@ -44,7 +44,7 @@ Input capture binds the exact ordered link inputs, repeated inputs, runtime
 bytes, ABI configuration, external-model names and contents, backend report,
 executable and selected Rattle model sources. It records physical targets of
 symlinks, revision and dirty state. The model source index covers nonignored
-files under the complete backend (including object formats and x86 support), logic and library
+files under the complete backend (including object formats and x86 support), compiler base and limits, logic and library
 directories. It does not establish a complete build closure or include every
 ignored/generated file. Actual Bazel action inputs, generated objects and
 theorem dependencies must discharge that separate obligation.
@@ -383,3 +383,20 @@ sums, accounts for the declaration bytes in order and compares each full
 declaration with the index. This rejects damaged inputs before composing
 the selected interfaces. Page contents, layout agreement, kernel decoder
 equalities and actual linking still require independent evidence.
+
+## Separate baseline link
+
+`inspect_baseline(directory, linked=elf_bytes)` reads ten RTOs up to 16 MiB
+each. The literal proof generator retains its 64 KiB limit. The scan checks
+versions, symbols, names, interfaces and local declarations across all objects.
+A repaired checksum cannot justify an undeclared bridge relocation.
+Of 265,270 references, 317 distinct targets still need definitions, including
+runtime static 2001. Adding definitions requires recomputing layout bounds.
+
+For `rattle link --unproved`, the host checks four relocated bodies, recipe
+distances, thunks, descriptor pointers, startup call, exit and overflow trap
+without symbol names.
+
+The comparison leaves 317 external targets unresolved. The full runtime,
+startup reachability, execution, pruning, optimized origin and complete
+link correspondence remain open.
