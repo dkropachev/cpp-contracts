@@ -222,31 +222,37 @@ class DurableCliTests(unittest.TestCase):
         covered = {"schema_version": 1, "kind": "annotation-coverage", "status": "failed",
                    "diagnostics": [{"code": "completion-required"}], "proof_status": "unproved"}
         baseline = {"immutable": "fixture"}
+        reader = self.reader()
         with patch("cpp_contracts.inventory.durable.inventory_durable", side_effect=self.extract), \
-                patch("cpp_contracts.inventory.durable.open_inventory", return_value=self.reader()), \
+                patch("cpp_contracts.inventory.durable.open_inventory", return_value=reader), \
                 patch("cpp_contracts.cli.trusted_baseline", return_value=(baseline, {"kind": "ci-baseline"})) as trusted, \
-                patch("cpp_contracts.coverage.durable.check_durable", return_value=covered) as checked, \
-                patch("cpp_contracts.contracts.durable.lint_durable", side_effect=AssertionError("duplicate recovery")):
+                patch("cpp_contracts.coverage.check", return_value=covered) as checked, \
+                patch("cpp_contracts.contracts.lint", side_effect=AssertionError("duplicate recovery")):
             code = self.invoke(self.arguments("check") + ["--durable", "--base-revision", "a" * 40,
                                                         "--baseline-path", "initial-backlog.json"])
         self.assertEqual(code, 1)
-        checked.assert_called_once_with(self.output / "inventory", baseline, library=None)
+        dispatch = reader.__enter__.return_value._dispatch_report
+        dispatch.assert_called_once_with()
+        checked.assert_called_once_with(dispatch.return_value.__enter__.return_value, baseline, library=None)
         trusted.assert_called_once_with(self.root, "a" * 40, "initial-backlog.json")
         self.assertEqual(load_run(self.output)[1]["coverage.json"], covered)
 
-    def test_scaffold_and_lint_use_actual_explicit_directory_consumers(self):
+    def test_scaffold_and_lint_use_the_open_reader_projection(self):
         for command, outcome in (("scaffold", ["created.contracts.hpp"]),
                                  ("lint", {"schema_version": 1, "kind": "contract-lint", "status": "passed", "diagnostics": []})):
             with self.subTest(command=command):
                 directory = self.root / command
                 store(directory, self.root)
                 self.output = self.root / "build" / command
-                target = "cpp_contracts.contracts.durable." + command + "_durable"
+                reader = self.reader()
+                target = "cpp_contracts.contracts." + command
                 with patch(target, return_value=outcome) as consumer, \
-                        patch("cpp_contracts.inventory.durable.open_inventory", return_value=self.reader()):
+                        patch("cpp_contracts.inventory.durable.open_inventory", return_value=reader):
                     self.assertEqual(self.invoke([command, "--inventory-directory", str(directory),
                                                   "--output-directory", str(self.output)]), 0)
-                consumer.assert_called_once_with(directory, library=None)
+                dispatch = reader.__enter__.return_value._dispatch_report
+                dispatch.assert_called_once_with()
+                consumer.assert_called_once_with(dispatch.return_value.__enter__.return_value, library=None)
                 self.assertFalse((self.output / "inventory").exists())
                 self.assertEqual(load_run(self.output)[1]["durable-inventory.json"]["location"]["kind"], "external")
 
@@ -258,7 +264,7 @@ class DurableCliTests(unittest.TestCase):
             seal(directory, manifest)
             self.output = self.root / "build" / state
             with patch("cpp_contracts.inventory.durable.open_inventory", return_value=self.reader(manifest["report"])), \
-                    patch("cpp_contracts.contracts.durable.lint_durable", side_effect=AssertionError("rejected profile")):
+                    patch("cpp_contracts.contracts.lint", side_effect=AssertionError("rejected profile")):
                 self.assertEqual(self.invoke(["lint", "--inventory-directory", str(directory),
                                               "--output-directory", str(self.output)]), code)
 
@@ -272,7 +278,7 @@ class DurableCliTests(unittest.TestCase):
                 if failure == "final-seal":
                     reader.__exit__.side_effect = RunError("store changed after consumer")
                 with patch("cpp_contracts.inventory.durable.open_inventory", return_value=reader), \
-                        patch("cpp_contracts.contracts.durable.lint_durable",
+                        patch("cpp_contracts.contracts.lint",
                               side_effect=ValueError("original source changed") if failure == "source" else None,
                               return_value={"status": "passed", "diagnostics": []}):
                     self.assertEqual(self.invoke(["lint", "--inventory-directory", str(directory),

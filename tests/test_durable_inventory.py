@@ -16,7 +16,9 @@ import unittest
 from unittest.mock import patch
 from isolated_case import is_child, run_case
 
-from cpp_contracts.inventory import inventory
+from cpp_contracts import cli
+from cpp_contracts.inventory import durable, inventory
+from cpp_contracts.contracts import sidecars
 from cpp_contracts.inventory.durable import (DurableError, DurableInventory, _Database, _DiskEntries, _DiskList,
     _Storage, _Array, _buffered_chunks, canonical_chunks, inventory_durable, open_inventory, stream_digest)
 from cpp_contracts.inventory.extract import Clang, _Entries, _finish, _merge, digest
@@ -358,6 +360,80 @@ class DurableInventoryTests(unittest.TestCase):
             # A restored content hash still cannot hide a write to the held FD.
             with self.assertRaisesRegex(DurableError, 'changed while reading'):
                 stored.close()
+
+    def test_durable_cli_validates_once_and_replays_each_command(self):
+        self.extract(durable=True)
+        for command in ('scaffold', 'lint', 'check'):
+            run = cli.Run(self.root / 'build' / command, self.root, command)
+            if command == 'check':
+                baseline, _ = bootstrap_durable(self.output, self.sync)
+                args = [command, '--durable', '--source-root', str(self.root),
+                        '--compilation-database', str(self.commands_path), '--profile', 'c++23-dev',
+                        '--profiles', str(ENVIRONMENT / 'profiles.json'),
+                        '--toolchain-lock', str(ENVIRONMENT / 'toolchain.lock.json'),
+                        '--base-revision', self.sync['baseline']['sha'], '--baseline-path', 'baseline.json']
+            else:
+                args = [command, '--inventory-directory', str(self.output)]
+            options = cli.parser().parse_args([*args, '--output-directory', str(run.directory)])
+            with self.subTest(command=command), patch.object(durable, 'DurableInventory', wraps=DurableInventory) as opened, \
+                    patch.object(durable, 'stream_digest', wraps=stream_digest) as digests, \
+                    patch.object(durable, '_arguments', wraps=durable._arguments) as arguments, \
+                    patch.object(sidecars, 'source_types', wraps=sidecars.source_types) as replay:
+                if command == 'check':
+                    with patch.object(cli, 'trusted_baseline', return_value=(baseline, {'kind': 'ci-baseline'})):
+                        self.assertEqual(cli.run_durable_source(options, run), 0)
+                else:
+                    self.assertEqual(cli.run_durable_contracts(options, run), 0)
+                opened.assert_called_once()
+                # Extraction also hashes dependency arrays on the owned check path.
+                reports = [value for (value,), _ in digests.call_args_list if isinstance(value, dict)]
+                self.assertEqual(len(reports), 2)  # full report and one profile fingerprint
+                self.assertEqual(arguments.call_count, 2 * len(self.commands))
+                replay.assert_called_once()
+
+    def test_durable_scaffold_rejects_changes_between_validation_and_publication(self):
+        self.extract(durable=True, exclude_prefixes=['second.cc'])
+        path = self.output / 'records.sqlite'
+        before = path.read_bytes()
+
+        def restore():
+            path.write_bytes(before + b'changed')
+            path.write_bytes(before)
+
+        for mutation in ('replace', 'restore', 'consumer', 'publication', 'excluded'):
+            run = cli.Run(self.root / 'build' / mutation, self.root, 'scaffold')
+            options = cli.parser().parse_args(['scaffold', '--inventory-directory', str(self.output),
+                                               '--output-directory', str(run.directory)])
+            add = run.add
+
+            def publish(name, value):
+                add(name, value)
+                if name == 'scaffold.json' and mutation == 'publication':
+                    restore()
+                if name != 'durable-inventory.json':
+                    return
+                if mutation == 'replace':
+                    path.rename(self.base / 'previous')
+                    shutil.copyfile(self.base / 'previous', path)
+                elif mutation == 'restore':
+                    restore()
+                elif mutation == 'excluded':
+                    excluded = self.root / 'second.cc'
+                    excluded.unlink()
+                    excluded.symlink_to(self.root / 'api.cc')
+
+            def consume(report, *, library):
+                if mutation == 'consumer':
+                    restore()
+                return []
+
+            with self.subTest(mutation=mutation), patch.object(run, 'add', publish), \
+                    patch('cpp_contracts.contracts.scaffold', side_effect=consume) as consumer:
+                reason = 'command order' if mutation == 'excluded' else 'changed while reading'
+                with self.assertRaisesRegex(DurableError, reason):
+                    cli.run_durable_contracts(options, run)
+                self.assertEqual(consumer.called, mutation in ('consumer', 'publication'))
+                self.assertEqual('scaffold.json' in run.manifest['artifacts'], mutation == 'publication')
 
     def test_config_mutate_restore_window_refused_before_completion(self):
         checkpoint = _Storage.checkpoint

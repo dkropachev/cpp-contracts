@@ -95,9 +95,11 @@ python3 -m cpp_contracts lint \
 ```
 
 `scaffold` and `lint` accept mutually exclusive `--inventory` JSON and
-`--inventory-directory` durable inputs. The latter calls the installed durable
-consumer, which validates the complete store and recovers types and native
-evidence from every original TU. `check --durable` still extracts current source
+`--inventory-directory` durable inputs. Each durable command validates the complete
+store once and keeps the reader open through result publication. Before annotation
+or coverage work it rechecks the store and resolves the original command paths
+again. Annotation consumers recover types and native evidence from every
+originally parsed TU. `check --durable` still extracts current source
 and runs the installed coverage policy against the immutable trusted-base
 baseline. It does not bootstrap a baseline or accept a historical store as
 evidence for changed source. These operations require separate finite compiler,
