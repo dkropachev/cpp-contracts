@@ -39,9 +39,11 @@ class AnTTTools:
 
     def identity(self, lock):
         root = Path(self.antt_root).resolve()
-        revision = subprocess.run(["git", "-C", str(root), "rev-parse", "HEAD"], check=True,
+        # The locked image owns the repository, while proof CI runs as the host UID.
+        git = ["git", "-c", "safe.directory=" + str(root.parent), "-C", str(root)]
+        revision = subprocess.run([*git, "rev-parse", "HEAD"], check=True,
                                   capture_output=True, text=True).stdout.strip()
-        dirty = subprocess.run(["git", "-C", str(root), "status", "--porcelain", "--untracked-files=no"], check=True,
+        dirty = subprocess.run([*git, "status", "--porcelain", "--untracked-files=no"], check=True,
                                capture_output=True, text=True).stdout
         if revision != lock["antt"]["revision"] or dirty:
             raise VerificationError("AnTT repository must be clean and match the pinned revision")
