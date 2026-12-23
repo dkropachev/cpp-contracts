@@ -31,7 +31,7 @@ SOURCE_FILES = ("test_inventory_instantiated.py", "test_inventory.py", "test_con
     "test_annotation_session.py", "test_annotation_session_safety.py",
     "test_pilot_scope.py", "test_pilot_definition_map.py",
     "test_cli.py", "test_cli_options.py", "test_cli_suites.py", "test_cli_durable.py", "test_suites.py",
-    "test_borrowed_paths.py", "test_borrowed_updates.py", "test_member.py", "test_lifetime_entry.py", "test_lifetime_admissibility.py",
+    "test_borrowed_paths.py", "test_borrowed_updates.py", "test_member.py", "test_automatic.py", "test_lifetime_entry.py", "test_lifetime_admissibility.py",
     "test_reports.py", "test_proof_resources.py", "test_cli_process.py", "test_ci_runner.py", "test_cli_proof_auxiliary.py")
 FULL_PROOF_FILES = ("test_composition_native.py", "test_pilot.py", "test_verification.py", "test_verification_resources.py", "test_verification_selection.py",
     "test_verification_evidence.py", "test_cli_proof.py", "test_native_capture.py", "test_native_query.py",
