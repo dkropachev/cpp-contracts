@@ -7,6 +7,7 @@ from pathlib import Path
 
 from .capture import _implementation
 from .layout import Layout, require_declarations
+from .placement import ITEMS, compare_placement
 from .rto import Refusal, _read_object
 
 
@@ -25,12 +26,13 @@ def _interface(declaration):
     return bytes(declaration["name"]), bytes(declaration["interface"])
 
 
-def inspect_baseline(directory):
-    """Resolve every import against complete declarations in the ten selected files."""
+def inspect_baseline(directory, *, linked=None):
+    """Resolve imports in the ten objects and optionally compare baseline ELF bytes."""
     directory = Path(directory).resolve(strict=True)
     definitions, imports, versions, objects = {}, [], {}, []
     targets = Counter()
     layout = Layout()
+    selected = []
     compiler = None
     for crate, dependencies in DEPENDENCIES.items():
         path = directory / (crate + ".rto")
@@ -45,6 +47,8 @@ def inspect_baseline(directory):
             if key in definitions:
                 raise Refusal("duplicate baseline definition " + str(key))
             definitions[key] = (crate, block, index, _interface(declaration))
+            if linked is not None and key[1] in ITEMS:
+                selected.append((key[1], key[0], crate, definition))
             declared.add(key)
             layout.add(key, bytes(declaration["name"]), definition["contents"])
             for kind in ("pointers", "relocations"):
@@ -89,7 +93,8 @@ def inspect_baseline(directory):
         with (directory / (record["crate"] + ".rto")).open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != record["sha256"]:
                 raise Refusal("baseline object changed during inspection")
-    return {"kind": "rattle-baseline-declarations-v2", "outcome": "unproved",
+    extra = {} if linked is None else {"placement": compare_placement(selected, linked)}
+    return {**extra, "kind": "rattle-baseline-declarations-v2", "outcome": "unproved",
             "implementation": _implementation(), "objects": objects, "imports": edges,
             "layout_bounds": asdict(layout), "definitions": len(definitions), "references": sum(targets.values()),
             "unresolved_targets": missing, "runtime_start_defined": ("Runtime", "Start") in definitions,

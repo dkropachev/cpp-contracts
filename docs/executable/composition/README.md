@@ -428,3 +428,23 @@ without stubs. In the local capture the image bound was 9,116,592 bytes,
 the name budget used was 1,559,277 bytes and the largest alignment was 16.
 These bounds exclude missing runtime definitions. Adding those definitions
 requires recomputing the bounds and checking the complete link in the kernel.
+
+### Selected baseline link
+
+The native test passes the same ten objects in dependency order to
+`rattle link --unproved` in a separate step. It inspects the resulting
+`baseline.elf` without executing it. Passing its bytes as `linked` to
+`inspect_baseline` adds a placement check for the four selected Program
+items. The host derives the function addresses from the ordered recipes,
+empty thunks, body lengths and alignment. It checks the relocated bodies,
+the recipe distances, the four relative descriptor pointers, and the
+startup call through the exit sequence and overflow trap. It does not
+use the ELF symbol table to select addresses.
+
+The comparison is restricted to this Linux baseline startup layout.
+Changing the code or the linker may require a new layout check. The
+unproved linker prunes unused definitions before it constructs the runtime.
+The report retains unresolved targets from the entire input set. The
+remaining runtime bytes, pruning, actual loader actions, optimized verdict
+and kernel link correspondence are still open. The baseline ELF cannot
+substitute for the verdict executable.

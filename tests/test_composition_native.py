@@ -100,7 +100,27 @@ class ClosedCallTests(unittest.TestCase):
                     args += ["--codegen-output", dest / (name + ".rtc")]
                 self.checked(name + "-" + step, [*args, root], dest)
 
-        report = inspect_baseline(dest)
+        # The baseline linker is separate from the verdict. Never execute its output.
+        binary = self.out / "baseline.elf"
+        objects = [dest / (crate + ".rto") for crate in DEPENDENCIES]
+        self.checked("baseline-link", [compiler, "link", "--unproved", "--crate-name", "calls",
+                                      "--threads", "1", "--output", binary, *objects], dest)
+        data = binary.read_bytes()
+        report = inspect_baseline(dest, linked=data)
+        placement = report["placement"]
+        self.assertEqual(placement["outcome"], "unproved")
+        self.assertEqual(placement["layout"]["sha256"], sha256(binary))
+        self.assertEqual([row["role"] for row in placement["functions"]],
+                         ["arithmetic", "leaf", "bridge", "main"])
+        # Modify bytes without disturbing the static PIE program headers.
+        bridge = placement["functions"][2]["address"]
+        for at, reason in [(4096 + 16, "relative pointer"), (bridge - 10, "recipe bytes"),
+                           (bridge + 40, "body of bridge"), (placement["main_call"] + 1, "startup call")]:
+            with self.subTest(offset=at), self.assertRaisesRegex(Refusal, reason):
+                mutated = bytearray(data)
+                mutated[at] ^= 1
+                inspect_baseline(dest, linked=mutated)
+
         save(self.out / "baseline.json", report)
         self.assertEqual(report["outcome"], "unproved")
         self.assertFalse(report["runtime_start_defined"])
@@ -152,7 +172,7 @@ class ClosedCallTests(unittest.TestCase):
                 inspect_baseline(dest)
         finally:
             path.write_bytes(data)
-        self.assertEqual(inspect_baseline(dest), report)
+        self.assertEqual(inspect_baseline(dest, linked=binary.read_bytes()), report)
 
     def ordered_proofs(self, argv, inputs):
         # The pinned verdict uses the type-checked files for ordinary

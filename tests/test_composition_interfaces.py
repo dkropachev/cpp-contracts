@@ -17,6 +17,7 @@ from cpp_contracts.executable.composition.interfaces import (
 from cpp_contracts.executable.composition.layout import (
     Layout, MAX_IMAGE_BYTES, MAX_NAME_BYTES, MAX_OFFSET, require_declarations,
 )
+from cpp_contracts.executable.composition.placement import _body
 from cpp_contracts.executable.composition.rto import Refusal, reify_object
 from cpp_contracts.executable.encoding import checksum
 from cpp_contracts.executable.composition.selected import _file
@@ -85,6 +86,20 @@ def functions_fixture():
 
 
 class BaselineLayoutTests(unittest.TestCase):
+    def test_baseline_call_requires_the_expected_provider_and_offset(self):
+        code = {"kind": "Code", "bytes": list(bytes.fromhex("0f8c00000000e800000000")),
+                "relocations": [{"offset": 2, "field": ["Near"], "target": ["Runtime", "Overflow"]},
+                                {"offset": 7, "field": ["Near"], "target": ["Function", 3]}]}
+        callee = {"address": 90, "item": 3}
+        self.assertEqual(_body(code, 100, 120, callee), bytes.fromhex("0f8c0e000000e8ebffffff"))
+        for change in ({"target": ["Function", 4]}, {"field": ["WordLow"]}, {"offset": 3}):
+            changed = deepcopy(code)
+            changed["relocations"][1].update(change)
+            with self.subTest(change=change), self.assertRaisesRegex(Refusal, "relocation"):
+                _body(changed, 100, 120, callee)
+        with self.assertRaisesRegex(Refusal, "out of range"):
+            _body(code, 100, 106 + 2**31, callee)
+
     def test_slot_pointer_and_name_accounting(self):
         layout = Layout()
         pointer = {"offset": 1, "addend": MAX_IMAGE_BYTES}
