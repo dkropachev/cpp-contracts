@@ -204,7 +204,13 @@ class PreservationTests(unittest.TestCase):
     def test_installed_verification_model_and_serializer_changes_invalidate(self):
         installed = self.directory / "isolated-installation"
         repository = Path(__file__).parents[1]
-        shutil.copytree(repository / "cpp_contracts", installed / "cpp_contracts", ignore=shutil.ignore_patterns("__pycache__"))
+        shutil.copytree(repository / "cpp_contracts", installed / "cpp_contracts",
+                        ignore=shutil.ignore_patterns("__pycache__", "inventory"))
+        # Native role receipts bind the resolved inventory module path. Keep
+        # that input fixed while mutating the isolated verification package.
+        inventory_link = installed / "cpp_contracts/inventory"
+        inventory_link.symlink_to((repository / "cpp_contracts/inventory").resolve(), target_is_directory=True)
+        self.addCleanup(inventory_link.unlink)
         shutil.copytree(repository / "docs", installed / "docs")
         script = """import json,pathlib,sys
 from cpp_contracts.preservation.check import AnTTTools,require_current_inputs
