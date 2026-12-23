@@ -1,5 +1,6 @@
 """Adjacent declaration scaffolds and source-linked annotation linting."""
 
+from collections import Counter
 import hashlib
 import json
 from pathlib import Path
@@ -172,6 +173,8 @@ def lint(report, *, library=None):
         return {**common, "status": "failed", "diagnostics": diagnostics, "contracts": [], "types": []}
     scope = SourceContext(root, report["scope"]["include_prefixes"], exclude_prefixes=report["scope"].get("exclude_prefixes", ()))
     files = {path for path in root.rglob("*.contracts.hpp") if not scope.exclusion(str(path)[:-len(".contracts.hpp")])}
+    selectors = None
+    selector_counts = None
     for path in sorted(files):
         relative = path.relative_to(root).as_posix()
         for block in blocks(path):
@@ -187,17 +190,23 @@ def lint(report, *, library=None):
                 error("detached", "annotation group requires exactly one target followed by its declaration", relative, block["line"])
                 continue
             target = annotations["target"][0][0]
-            matches = [item for item in entries.values() if selector(item["entry"]) == target]
-            if len(matches) != 1 and "bind" not in annotations:
-                error("ambiguous" if len(matches) > 1 else "stale", "target does not identify exactly one full signature/template context", relative, block["line"])
-                continue
+            # Keep malformed inventory errors outside the binding diagnostic handler.
+            if selectors is None:
+                selectors = {identifier: selector(item["entry"]) for identifier, item in entries.items()}
+            if "bind" not in annotations:
+                if selector_counts is None:
+                    selector_counts = Counter(selectors.values())
+                matches = selector_counts[target]
+                if matches != 1:
+                    error("ambiguous" if matches > 1 else "stale", "target does not identify exactly one full signature/template context", relative, block["line"])
+                    continue
             try:
                 if len(annotations.get("bind", [])) != 1:
                     raise ContractError("one generated canonical binding is required")
                 payload = json.loads(annotations["bind"][0][0])
                 item = entries[payload["id"]]
                 entry = item["entry"]
-                if selector(entry) != target or any(payload.get(k) != v for k, v in binding(entry).items()):
+                if selectors[entry["id"]] != target or any(payload.get(k) != v for k, v in binding(entry).items()):
                     raise ContractError("full signature, template context, qualifiers or canonical owner changed")
                 if payload.get("profiles") != item["profiles"] or payload.get("toolchain") != report["toolchain"]["lock_fingerprint"]:
                     raise ContractError("source, dependencies, profiles or toolchain changed; review and refresh the binding")
@@ -215,7 +224,8 @@ def lint(report, *, library=None):
     for identifier, item in entries.items():
         if identifier not in seen:
             owner = item["entry"]["owner"]
-            error("missing", "missing adjacent canonical contract: " + selector(item["entry"]), owner["file"], owner["line"], identifier)
+            target = selectors[identifier] if selectors is not None else selector(item["entry"])
+            error("missing", "missing adjacent canonical contract: " + target, owner["file"], owner["line"], identifier)
 
     # Source methods become callable specifications only through an explicit
     # pure marker. This is a typing permission, never a proof/trust assertion.
