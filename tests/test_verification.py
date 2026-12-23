@@ -9,6 +9,8 @@ import errno
 from dataclasses import replace
 import json
 import os
+import signal
+import sys
 from pathlib import Path
 import shutil
 import subprocess
@@ -16,6 +18,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 
 from cpp_contracts.contracts import lint, scaffold
 from cpp_contracts.contracts.sidecars import stub
@@ -23,7 +26,7 @@ from cpp_contracts.inventory import inventory
 from cpp_contracts.ir import extract_ir
 from cpp_contracts.ir.execute import execute
 from cpp_contracts.verification.check import ProofTools, provenance, source_inputs
-from cpp_contracts.verification import (assess_source_contracts, BackendConfig, backend_identity,
+from cpp_contracts.verification import (assess_source_contracts, BackendConfig, backend_identity, BuildResources,
                                        GeneratedProject, rattle_build_file, ScalarStrategy, VerificationError, verify)
 from cpp_contracts.verification.backend import validate_verdict_action_graph
 from cpp_contracts.verification.strategy import select_backend, validate_manifest, verification_input_fingerprint
@@ -35,6 +38,61 @@ RATTLE = Path(os.environ.get("RATTLE_SOURCE", "/opt/rattle/rattle"))
 ANTT = Path(os.environ.get("ANTT", "/usr/local/bin/antt"))
 ANTT_CORE = Path(os.environ.get("ANTT_CORE", "/usr/local/bin/antt-core"))
 BAZEL = Path(os.environ.get("BAZEL", "/usr/local/bin/bazel"))
+TEST_BUILD_RESOURCES = BuildResources(
+    jobs=int(os.environ.get("CPP_CONTRACTS_TEST_BUILD_JOBS", "2")),
+    memory_mb=int(os.environ.get("CPP_CONTRACTS_TEST_BUILD_MEMORY_MB", "12000")))
+
+
+def proof_tools(*arguments, **keywords):
+    """One explicit scheduling policy for every real tool invocation in this suite."""
+    return ProofTools(*arguments, build_resources=TEST_BUILD_RESOURCES, **keywords)
+
+
+def checker_identity(pid):
+    text = Path(f"/proc/{pid}/stat").read_text()
+    fields = text[text.rfind(")") + 2:].split()
+    return {"pid": pid, "start_ticks": fields[19], "state": fields[0]}
+
+
+def mutate_live_checker(process, identity, mutation, *, timeout=5):
+    """Hold this owned invocation across mutation; stale log text is insufficient."""
+    if process.poll() is not None:
+        raise AssertionError("checker already exited before mutation")
+    descriptor = os.pidfd_open(process.pid)
+    try:
+        current = checker_identity(process.pid)
+        if (identity["pid"] != process.pid or current["start_ticks"] != identity["start_ticks"]
+                or os.getpgid(process.pid) != process.pid):
+            raise AssertionError("checker process identity or owned session changed")
+        signal.pidfd_send_signal(descriptor, signal.SIGSTOP)
+        try:
+            deadline = time.monotonic() + timeout
+            while True:
+                before = checker_identity(process.pid)
+                if before["start_ticks"] != identity["start_ticks"] or before["state"] == "Z":
+                    raise AssertionError("checker exited or changed before mutation")
+                if before["state"] == "T":
+                    break
+                if time.monotonic() >= deadline:
+                    raise TimeoutError("checker did not acknowledge stop within the local bound")
+                time.sleep(0.01)
+            began = time.time_ns()
+            mutation()
+            ended = time.time_ns()
+            after = checker_identity(process.pid)
+            if after["start_ticks"] != identity["start_ticks"] or after["state"] != "T":
+                raise AssertionError("checker was not held across mutation")
+            return {"before": before, "after": after, "mutation_begin_ns": began,
+                    "mutation_end_ns": ended, "command": list(map(str, process.args))}
+        finally:
+            try:
+                signal.pidfd_send_signal(descriptor, signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+    finally:
+        os.close(descriptor)
+
+
 CONDITIONS = {
     "identity": ("true", "result == old(x)"),
     "larger": ("true", "result >= x && result >= y"),
@@ -162,14 +220,14 @@ class VerificationTests(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         select_backend(selected, backend=config, **arguments)
                     with self.assertRaises(VerificationError):
-                        ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=config).check(project, manifest=selected)
+                        proof_tools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=config).check(project, manifest=selected)
                 (project / "BUILD.bazel").write_text(rattle_build_file(config))
                 with self.assertRaises(VerificationError):
-                    ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=replace(config, fallback=not config.fallback)).check(project, manifest=selected)
+                    proof_tools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=replace(config, fallback=not config.fallback)).check(project, manifest=selected)
                 module = project / "MODULE.bazel"
                 module.write_text(module.read_text().replace(str(RATTLE.resolve()), "/unrelated/compiler"))
                 with self.assertRaises(VerificationError):
-                    ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=config).check(project, manifest=selected)
+                    proof_tools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=config).check(project, manifest=selected)
         # Missing or unrelated action captures cannot certify a backend association.
         graph = Path(self.temporary.name) / "invalid-actions.json"
         for data in ({}, {"actions": [{"mnemonic": "RattleVerdict", "arguments": ["rattle", "verdict"]}]}):
@@ -178,7 +236,7 @@ class VerificationTests(unittest.TestCase):
                 validate_verdict_action_graph(graph, BackendConfig())
 
     def antt(self, project, *, counterexample=False):
-        tools = ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL)
+        tools = proof_tools(RATTLE, ANTT, ANTT_CORE, BAZEL)
         if counterexample:
             return tools.check_counterexample(project)
         cache = project / "proof-cache"
@@ -186,6 +244,143 @@ class VerificationTests(unittest.TestCase):
         process = subprocess.run([ANTT, "check", "src"], cwd=project / "antt", capture_output=True, text=True,
                                  env={**os.environ, "ANTT_CACHE_DIR": str(cache)}, timeout=120)
         return process, cache
+
+    def test_interrupted_checker_is_terminated_with_its_descendant(self):
+        directory = Path(tempfile.mkdtemp(dir=self.temporary.name))
+        marker = directory / "processes.json"
+        checker = directory / "checker.py"
+        checker.write_text("import json, os, pathlib, subprocess, sys, time\n"
+            "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+            "marker = pathlib.Path(sys.argv[1])\n"
+            "pending = marker.with_suffix('.pending')\n"
+            "record = json.dumps([os.getpid(), child.pid])\n"
+            "with pending.open('w') as output:\n"
+            "    output.write(record[:1]); output.flush()\n"
+            "    time.sleep(0.05)\n"
+            "    output.write(record[1:])\n"
+            "pending.replace(marker)\n"
+            "time.sleep(60)\n")
+        driver = directory / "driver.py"
+        driver.write_text("import pathlib, sys\nfrom cpp_contracts.verification.check import invoke\n"
+            "try:\n    invoke([sys.executable, sys.argv[1], sys.argv[2]], pathlib.Path(sys.argv[1]).parent, "
+            "pathlib.Path(sys.argv[1]).with_suffix('.log'), timeout=30)\n"
+            "except KeyboardInterrupt:\n    raise SystemExit(42)\n")
+        processes = []
+        process = subprocess.Popen([sys.executable, driver, checker, marker], start_new_session=True,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        def running(pid):
+            try:
+                text = Path(f"/proc/{pid}/stat").read_text()
+            except FileNotFoundError:
+                return False
+            return text[text.rfind(")") + 2:].split()[0] != "Z"
+        try:
+            deadline = time.monotonic() + 10
+            while not marker.exists() and time.monotonic() < deadline:
+                if process.poll() is not None:
+                    self.fail("checker driver exited before starting its child")
+                time.sleep(0.01)
+            self.assertTrue(marker.exists(), "checker did not start within the local bound")
+            processes = json.loads(marker.read_text())
+            self.assertEqual(os.getpgid(processes[0]), processes[0])
+            process.send_signal(signal.SIGINT)
+            self.assertEqual(process.wait(timeout=10), 42)
+            deadline = time.monotonic() + 5
+            while any(running(pid) for pid in processes) and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertFalse(any(running(pid) for pid in processes), processes)
+        finally:
+            try:
+                if process.poll() is None:
+                    process.send_signal(signal.SIGINT)
+                    try:
+                        process.wait(timeout=5)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait(timeout=5)
+            finally:
+                if not processes and marker.exists():
+                    try:
+                        processes = json.loads(marker.read_text())
+                    except (OSError, ValueError):
+                        pass
+                if processes:
+                    try:
+                        os.killpg(processes[0], signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+
+    @unittest.skipUnless(RATTLE.is_dir(), "requires pinned proof repository identity")
+    def test_actual_declaration_groups_are_unsupported_at_top_and_nested_scopes(self):
+        directory = Path(tempfile.mkdtemp(dir=self.temporary.name))
+        root = directory / "source"
+        (root / "src").mkdir(parents=True)
+        source = root / "src/declarations.cc"
+        source.write_text("unsigned top(unsigned x) { unsigned y = (throw x, 0u); }\n"
+                          "unsigned nested(unsigned x) { { unsigned y = (throw x, 0u); } }\n")
+        subprocess.run(["clang++", "-std=c++23", "-fsyntax-only", source], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        database = root / "compile_commands.json"
+        database.write_text(json.dumps([{"directory": str(root), "file": "src/declarations.cc",
+                                         "arguments": ["clang++", "-c", "src/declarations.cc"]}]))
+        inputs = (root, database, *self.inputs[2:])
+        original = inventory(*inputs, **self.options)
+        scaffold(original)
+        for function in original["profiles"][0]["functions"]:
+            path = root / (function["owner"]["file"] + ".contracts.hpp")
+            declaration = stub(function)[0]
+            path.write_text(path.read_text().replace("//@ status pending\n" + declaration,
+                "//@ status ready\n//@ requires true\n//@ ensures true\n//@ throws false\n//@ modifies nothing\n" + declaration))
+        ir, contracts, joined = source_inputs(*inputs, **self.options)
+        functions = ir["profiles"][0]["functions"]
+        self.assertEqual(len(functions), 2)
+        for function in functions:
+            self.assertEqual(function["closure_status"], "extracted")
+            body = function["body"]
+            if function["qualified_name"] == "nested":
+                body = body["statements"][0]
+            self.assertIsInstance(body["statements"][0], list)
+            with self.subTest(function=function["qualified_name"]), self.assertRaisesRegex(Unsupported, "declaration groups"):
+                generate(function, joined["c++23-dev", function["id"]], directory / function["qualified_name"],
+                         RATTLE, RATTLE.parent / "antt")
+        report = verify(*inputs, directory / "verification", proof_tools(RATTLE, ANTT, ANTT_CORE, BAZEL), **self.options)
+        self.assertEqual(report["status"], "incomplete")
+        self.assertEqual([f["outcome"] for f in report["profiles"][0]["functions"]], ["unsupported", "unsupported"])
+        self.assertTrue((directory / "verification/report.json").is_file())
+
+    @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file(), "requires actual source checker receipt")
+    def test_missing_optional_counterexample_generator_retains_completed_receipt(self):
+        # UNIT control flow only: the synthetic MIR marker below is not proof
+        # evidence. It never contributes to genuine MIR acceptance counts.
+        class NoCounterexampleStrategy:
+            protocol_version = ScalarStrategy.protocol_version
+            semantics = ScalarStrategy.semantics
+            schema_version = ScalarStrategy.schema_version
+            extension = None
+            external_assumptions = ()
+            identity = staticmethod(ScalarStrategy.identity)
+            generate = staticmethod(ScalarStrategy.generate)
+
+        tools = proof_tools(RATTLE, ANTT, ANTT_CORE, BAZEL)
+        completed = tools.check(self.project("broken"), proof_scope="source-contracts")
+        self.assertEqual(completed["outcome"], "unproved")
+        self.assertEqual(completed["checks"]["source_contract"]["exit_code"], 1)
+        self.assertEqual(completed["checks"]["ir_to_rattle_mir"]["status"], "unproved")
+        completed["checks"]["ir_to_rattle_mir"] = {
+            "status": "checked", "reason": "UNIT-ONLY synthetic branch marker; no MIR proof ran"}
+        directory = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "unit-only-report"
+        with patch.object(ProofTools, "check", side_effect=lambda *args, **kwargs: copy.deepcopy(completed)):
+            report = verify(*self.inputs, directory, tools, strategy=NoCounterexampleStrategy(),
+                            counterexamples={self.functions["broken"]["id"]: [0]}, **self.options)
+        target = next(f for f in report["profiles"][0]["functions"] if f["target_id"] == self.functions["broken"]["id"])
+        self.assertEqual(target["outcome"], "unproved")
+        self.assertEqual(target["counterevidence"], {"status": "unproved", "reason": "strategy has no counterexample generator"})
+        retained = json.loads((directory / target["binding"]["fingerprint"] / "result.json").read_text())
+        self.assertEqual(retained["checks"], completed["checks"])
+        self.assertEqual(retained["outcome"], "unproved")
+        self.assertEqual(retained["counterevidence"], target["counterevidence"])
+        self.assertIn("obligations", retained)
+        self.assertEqual(report["status"], "incomplete")
 
     def test_generate_exact_ir_and_universal_correspondence_clause(self):
         for name in CONDITIONS:
@@ -262,7 +457,7 @@ class VerificationTests(unittest.TestCase):
     @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file(), "requires real pinned AnTT tools")
     def test_actual_high_level_component_assessment_never_certifies_missing_mir(self):
         output = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "assessment"
-        tools = ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL)
+        tools = proof_tools(RATTLE, ANTT, ANTT_CORE, BAZEL)
         report = assess_source_contracts(*self.inputs, output, tools, **self.options,
                                         counterexamples={self.functions["broken"]["id"]: [0]})
         self.assertEqual(report["kind"], "source-contract-assessment")
@@ -287,7 +482,7 @@ class VerificationTests(unittest.TestCase):
     def test_actual_source_only_strategy_needs_no_placeholder_rattle_program(self):
         output = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "source-only"
         strategy = SourceOnlyScalarStrategy()
-        report = assess_source_contracts(*self.inputs, output, ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL),
+        report = assess_source_contracts(*self.inputs, output, proof_tools(RATTLE, ANTT, ANTT_CORE, BAZEL),
                                         strategy=strategy, **self.options)
         self.assertEqual(report["status"], "unproved")
         identity = next(f for f in report["profiles"][0]["functions"] if f["qualified_name"] == "checked::identity")
@@ -307,7 +502,7 @@ class VerificationTests(unittest.TestCase):
     def test_actual_o3_component_assessment_binds_configuration_without_claiming_codegen(self):
         output = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "o3-assessment"
         config = BackendConfig("o3", True, False)
-        tools = ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=config)
+        tools = proof_tools(RATTLE, ANTT, ANTT_CORE, BAZEL, backend=config)
         report = assess_source_contracts(*self.inputs, output, tools, **self.options)
         self.assertEqual(report["status"], "unproved")
         self.assertEqual(report["backend"], backend_identity(config))
@@ -386,7 +581,25 @@ class VerificationTests(unittest.TestCase):
 
     def _check_actual_freshness_race(self, inputs, output, tools, mutation):
         stop, triggered = threading.Event(), threading.Event()
-        failures = []
+        failures, registered, handshakes = [], [], []
+        original_popen = subprocess.Popen
+        def capture_checker(arguments, *positional, **keywords):
+            process = original_popen(arguments, *positional, **keywords)
+            try:
+                log = getattr(keywords.get("stdout"), "name", None)
+                if log and Path(log).name == "rattle.log" and Path(log).parent.parent == output:
+                    command = list(map(str, arguments))
+                    if command[0] != str(tools.bazel) or "build" not in command or command[-1] != "//:checked":
+                        raise AssertionError("unexpected checker command for the freshness handshake")
+                    registered.append((process, checker_identity(process.pid)))
+            except BaseException:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                process.wait(timeout=5)
+                raise
+            return process
         def watch_actual_checker():
             deadline = time.monotonic() + tools.timeout
             while not stop.wait(0.05):
@@ -394,22 +607,25 @@ class VerificationTests(unittest.TestCase):
                     started = any("Analyzing:" in path.read_text(errors="replace")
                                   for path in output.glob("*/rattle.log"))
                     if started:
-                        mutation()
+                        if len(registered) != 1:
+                            raise AssertionError("expected exactly one owned checker invocation")
+                        handshakes.append(mutate_live_checker(*registered[0], mutation))
                         triggered.set()
                         return
                     if time.monotonic() >= deadline:
-                        raise TimeoutError("actual Rattle invocation did not reach analysis")
+                        raise TimeoutError("Bazel build invocation did not emit analysis output")
                 except Exception as error:
                     failures.append(repr(error))
                     return
         watcher = threading.Thread(target=watch_actual_checker, daemon=True)
-        watcher.start()
-        try:
-            with self.assertRaises(VerificationError):
-                verify(*inputs, output, tools, **self.options)
-        finally:
-            stop.set()
-            watcher.join(timeout=10)
+        with patch("cpp_contracts.verification.check.subprocess.Popen", side_effect=capture_checker):
+            watcher.start()
+            try:
+                with self.assertRaises(VerificationError):
+                    verify(*inputs, output, tools, **self.options)
+            finally:
+                stop.set()
+                watcher.join(timeout=10)
         self.assertFalse(watcher.is_alive())
         self.assertTrue(triggered.is_set(), failures)
         self.assertFalse(failures)
@@ -420,21 +636,23 @@ class VerificationTests(unittest.TestCase):
         self.assertEqual(len(results), 1)
         self.assertEqual(results[0]["outcome"], "proved", results)
         self.assertEqual(results[0]["checks"]["ir_to_rattle_mir"]["status"], "checked")
-        (output / "freshness-test.json").write_text(json.dumps({"mutation_during_actual_rattle_analysis": True,
+        self.assertEqual(len(handshakes), 1)
+        (output / "freshness-test.json").write_text(json.dumps({"mutation_during_live_bazel_build_invocation": True,
+            "bazel_build_handshake": handshakes[0],
             "final_verification_rejected": True, "global_report_exists": False,
             "captured_input_result": results[0]["binding"]["fingerprint"]}, indent=2))
 
     @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file() and (RATTLE / "build/rattle").is_file() and BAZEL.is_file(), "requires fully bootstrapped pinned Rattle")
-    def test_actual_during_proof_source_change_invalidates_fresh_report(self):
+    def test_actual_during_bazel_build_source_change_invalidates_fresh_report(self):
         inputs, source, output = self._fresh_race_inputs()
         def mutation():
             source.write_text(source.read_text().replace("return x;", "return 0u;"))
         self._check_actual_freshness_race(inputs, output,
-            ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, timeout=3600), mutation)
+            proof_tools(RATTLE, ANTT, ANTT_CORE, BAZEL, timeout=3600), mutation)
         self.assertIn("return 0u;", source.read_text())
 
     @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file() and (RATTLE / "build/rattle").is_file() and BAZEL.is_file(), "requires fully bootstrapped pinned Rattle")
-    def test_actual_during_proof_tool_change_invalidates_fresh_report(self):
+    def test_actual_during_bazel_build_tool_change_invalidates_fresh_report(self):
         from cpp_contracts.verification.check import file_hash
         inputs, source, output = self._fresh_race_inputs()
         copied_tool = output.parent / "antt-private-copy"
@@ -447,7 +665,7 @@ class VerificationTests(unittest.TestCase):
             replacement.chmod(copied_tool.stat().st_mode & 0o777)
             replacement.replace(copied_tool)
         self._check_actual_freshness_race(inputs, output,
-            ProofTools(RATTLE, copied_tool, ANTT_CORE, BAZEL, timeout=3600), mutation)
+            proof_tools(RATTLE, copied_tool, ANTT_CORE, BAZEL, timeout=3600), mutation)
         self.assertNotEqual(before, file_hash(copied_tool))
         self.assertEqual(before, file_hash(ANTT))
         (output / "tool-mutation.json").write_text(json.dumps({"original_sha256": before,
@@ -457,7 +675,7 @@ class VerificationTests(unittest.TestCase):
     def test_missing_checker_reports_tool_error_without_proof(self):
         project = self.project("identity")
         absent = project / "absent-antt"
-        result = ProofTools(RATTLE, absent, ANTT_CORE, BAZEL).check(project, proof_scope="source-contracts")
+        result = proof_tools(RATTLE, absent, ANTT_CORE, BAZEL).check(project, proof_scope="source-contracts")
         self.assertEqual(result["outcome"], "tool-error")
         self.assertEqual(result["checks"]["source_contract"]["status"], "tool-error")
         self.assertIsNone(result["checks"]["source_contract"]["exit_code"])
@@ -468,7 +686,7 @@ class VerificationTests(unittest.TestCase):
 
     @unittest.skipUnless(ANTT.is_file() and ANTT_CORE.is_file() and (RATTLE / "build/rattle").is_file() and BAZEL.is_file(), "requires fully bootstrapped pinned Rattle")
     def test_actual_rattle_correspondence_and_program_encoding_mutations(self):
-        tools = ProofTools(RATTLE, ANTT, ANTT_CORE, BAZEL, timeout=3600)
+        tools = proof_tools(RATTLE, ANTT, ANTT_CORE, BAZEL, timeout=3600)
         report_directory = Path(tempfile.mkdtemp(dir=self.temporary.name)) / "full-verification"
         report = verify(*self.inputs, report_directory, tools, **self.options)
         results = {f["qualified_name"].split("::")[-1]: f for f in report["profiles"][0]["functions"]}
@@ -536,6 +754,93 @@ class VerificationTests(unittest.TestCase):
                 (project / "result.json").write_text(json.dumps(checked, indent=2))
                 self.assertEqual(checked["outcome"], "proved" if mutation is None else "unproved", checked)
                 self.assertEqual(checked["checks"]["ir_to_rattle_mir"]["status"], "checked" if mutation is None else "unproved")
+
+
+class CheckerHandshakeTests(unittest.TestCase):
+    def setUp(self):
+        artifacts = os.environ.get("CPP_CONTRACTS_TEST_ARTIFACTS")
+        if artifacts:
+            Path(artifacts).mkdir(parents=True, exist_ok=True)
+        self.temporary = tempfile.TemporaryDirectory(prefix="checker-handshake-", dir=artifacts,
+                                                     delete=not bool(artifacts))
+        if not artifacts:
+            self.addCleanup(self.temporary.cleanup)
+        self.directory = Path(self.temporary.name)
+        self.children = []
+        self.identities = {}
+        self.addCleanup(self.cleanup_children)
+
+    def cleanup_children(self):
+        receipts = []
+        for process in self.children:
+            if process.poll() is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            process.wait(timeout=5)
+            receipts.append({**self.identities[process.pid], "exit_code": process.returncode, "reaped": True})
+        (self.directory / "processes.json").write_text(json.dumps(receipts, indent=2))
+
+    def start_checker(self, program):
+        process = subprocess.Popen([sys.executable, "-c", program, str(self.directory)], start_new_session=True,
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.children.append(process)
+        identity = checker_identity(process.pid)
+        self.identities[process.pid] = identity
+        return process, identity
+
+    def test_delayed_watcher_rejects_completed_checker_despite_analysis_log(self):
+        process, identity = self.start_checker("import pathlib, sys; "
+            "(pathlib.Path(sys.argv[1]) / 'rattle.log').write_text('Analyzing: retained\\n')")
+        self.assertEqual(process.wait(timeout=5), 0)
+        self.assertIn("Analyzing:", (self.directory / "rattle.log").read_text())
+        changed = []
+        with self.assertRaisesRegex(AssertionError, "already exited"):
+            mutate_live_checker(process, identity, lambda: changed.append(True))
+        self.assertEqual(changed, [])
+
+    def test_live_checker_is_held_across_mutation_then_completes(self):
+        process, identity = self.start_checker("import pathlib, sys, time\n"
+            "root = pathlib.Path(sys.argv[1])\n"
+            "(root / 'rattle.log').write_text('Analyzing: live\\n')\n"
+            "deadline = time.monotonic() + 10\n"
+            "while not (root / 'mutation').exists():\n"
+            "    if time.monotonic() >= deadline: raise SystemExit(3)\n"
+            "    time.sleep(0.01)\n"
+            "(root / 'observed').write_text((root / 'mutation').read_text())\n")
+        deadline = time.monotonic() + 5
+        while not (self.directory / "rattle.log").exists() and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertTrue((self.directory / "rattle.log").exists())
+        receipt = mutate_live_checker(process, identity,
+            lambda: (self.directory / "mutation").write_text("changed while invocation held"))
+        self.assertEqual(receipt["before"]["state"], "T")
+        self.assertEqual(receipt["before"], receipt["after"])
+        self.assertEqual(process.wait(timeout=5), 0)
+        self.assertEqual((self.directory / "observed").read_text(), "changed while invocation held")
+        (self.directory / "handshake.json").write_text(json.dumps(receipt, indent=2))
+
+    def test_mutation_failure_resumes_owned_checker_before_cleanup(self):
+        process, identity = self.start_checker("import time; time.sleep(30)")
+        def fail():
+            self.assertEqual(checker_identity(process.pid)["state"], "T")
+            raise RuntimeError("mutation failed")
+        with self.assertRaisesRegex(RuntimeError, "mutation failed"):
+            mutate_live_checker(process, identity, fail)
+        deadline = time.monotonic() + 5
+        while checker_identity(process.pid)["state"] == "T" and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertNotEqual(checker_identity(process.pid)["state"], "T")
+
+    def test_wrong_process_start_identity_rejects_mutation(self):
+        process, identity = self.start_checker("import time; time.sleep(30)")
+        changed = []
+        for wrong in ({**identity, "start_ticks": "wrong"}, {**identity, "pid": process.pid + 1}):
+            with self.subTest(identity=wrong), self.assertRaisesRegex(AssertionError, "identity"):
+                mutate_live_checker(process, wrong, lambda: changed.append(True))
+        self.assertEqual(changed, [])
+        self.assertNotEqual(checker_identity(process.pid)["state"], "T")
 
 
 if __name__ == "__main__":

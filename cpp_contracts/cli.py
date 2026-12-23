@@ -1,0 +1,470 @@
+"""Run fresh source-linked checks and inspect historical reports."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path, PurePosixPath
+import re
+import subprocess
+import sys
+
+from .runs import Run, RunError, read_json
+
+
+def parser():
+    result = argparse.ArgumentParser(description=__doc__)
+    commands = result.add_subparsers(dest="command", required=True)
+    for command in ("inventory", "check", "verify"):
+        sub = commands.add_parser(command)
+        for name in ("source-root", "profiles", "toolchain-lock", "output-directory"):
+            sub.add_argument("--" + name, type=Path, required=True)
+        if command == "verify":
+            sub.add_argument("--compilation-database", type=Path, required=True)
+        else:
+            databases = sub.add_mutually_exclusive_group(required=True)
+            databases.add_argument("--compilation-database", type=Path)
+            databases.add_argument("--configuration", action="append", help="repeat PROFILE=actual-compilation-database")
+            sub.add_argument("--durable", action="store_true",
+                             help="retain a complete disk-backed inventory; requires one compilation database")
+        sub.add_argument("--profile", dest="selected_profiles", action="append", required=True)
+        sub.add_argument("--include-prefix", action="append", default=[])
+        sub.add_argument("--exclude-prefix", action="append", default=[])
+        sub.add_argument("--libclang", dest="library")
+        sub.add_argument("--parse-excluded-translation-units", action="store_true")
+        if command == "check":
+            sub.add_argument("--base-revision", required=True)
+            sub.add_argument("--baseline-path", required=True)
+        if command == "verify":
+            for name in ("rattle-root", "antt", "antt-core", "bazel"):
+                sub.add_argument("--" + name, type=Path, required=True)
+            sub.add_argument("--timeout", type=int, default=1800)
+            sub.add_argument("--build-jobs", type=int, default=2)
+            sub.add_argument("--build-memory-mb", type=int, default=12000)
+            sub.add_argument("--counterexamples", type=Path)
+            sub.add_argument("--backend", choices=("dev", "o3"), default="dev")
+            sub.add_argument("--whole-program", action="store_true")
+            sub.add_argument("--allow-backend-fallback", action="store_true")
+            sub.add_argument("--strategy", choices=("scalar", "lifetime", "async", "state-preservation"), default="scalar")
+            sub.add_argument("--source-components", action="store_true",
+                             help="check source components only; never returns proved or exit 0")
+            sub.add_argument("--expected-outcomes", type=Path,
+                             help="reviewed strategy's canonical-ID outcome map")
+            sub.add_argument("--async-factor-target", action="append", default=[])
+            sub.add_argument("--selected-definition", action="append", default=[],
+                             help="repeat a canonical supporting definition ID; does not narrow annotation scope")
+            sub.add_argument("--checked-target", action="append", default=[], metavar="PROFILE=CANONICAL_ID",
+                             help="check only these targets; other input rows remain unproved")
+            sub.add_argument("--native-lifecycle-owner", action="append", default=[],
+                             help="repeat a canonical method ID for the installed lifetime collector")
+            sub.add_argument("--builtin-target", action="append", default=[],
+                             help="repeat a canonical builtin target ID for the installed lifetime collector")
+            sub.add_argument("--loop-bounds", type=Path,
+                             help="lifetime strategy JSON map from canonical loop IDs to bounds 0..8")
+            sub.add_argument("--suite", type=Path,
+                             help="declarative Suite plan; runs the installed full-verification suite API")
+    for command in ("scaffold", "lint"):
+        sub = commands.add_parser(command)
+        inputs = sub.add_mutually_exclusive_group(required=True)
+        inputs.add_argument("--inventory", type=Path)
+        inputs.add_argument("--inventory-directory", type=Path,
+                            help="explicit complete durable inventory directory; never loads its full JSON archive")
+        sub.add_argument("--output-directory", type=Path, required=True)
+        sub.add_argument("--libclang", dest="library")
+    sub = commands.add_parser("report")
+    sub.add_argument("--run", type=Path, required=True)
+    sub.add_argument("--format", choices=("text", "json"), default="text")
+    return result
+
+
+def inventory_options(options):
+    values = {"selected_profiles": options.selected_profiles,
+              "include_prefixes": options.include_prefix or ["."],
+              "exclude_prefixes": options.exclude_prefix, "library": options.library}
+    if hasattr(options, "parse_excluded_translation_units"):
+        values["parse_excluded_translation_units"] = options.parse_excluded_translation_units
+    return values
+
+
+def inventory_exit(report, selected):
+    profiles = report["profiles"]
+    if not selected or set(selected) - {p["id"] for p in profiles}:
+        raise RunError("selected profiles are absent from the declared inventory")
+    if any(p["status"] == "tool-error" for p in profiles):
+        return 2
+    return 0 if all(p["status"] == "inventoried" for p in profiles if p["id"] in selected) else 1
+
+
+def lint_exit(report):
+    if any(row["code"] == "tool-error" for row in report.get("diagnostics", [])):
+        return 2
+    return 0 if report["status"] == "passed" else 1
+
+
+def trusted_baseline(source_root, revision, path):
+    """Read policy from a caller-selected immutable base, never from PR-head bytes."""
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise RunError("base revision must be a full 40-character Git commit SHA")
+    relative = PurePosixPath(path)
+    if relative.is_absolute() or ".." in relative.parts or not relative.parts or path != relative.as_posix():
+        raise RunError("baseline path must be a normalized repository-relative path")
+    git = ["git", "-c", "safe.directory=" + str(source_root), "-C", str(source_root)]
+    def require_commit(identifier):
+        result = subprocess.run([*git, "cat-file", "-t", identifier], capture_output=True, text=True, timeout=30)
+        if result.returncode or result.stdout.strip() != "commit":
+            raise RunError("baseline revision must identify an available commit object")
+    require_commit(revision)
+    ancestor = subprocess.run([*git, "merge-base", "--is-ancestor", revision, "HEAD"], capture_output=True, timeout=30)
+    if ancestor.returncode:
+        raise RunError("base commit must be an available ancestor of the source checkout")
+    result = subprocess.run([*git, "cat-file", "blob", revision + ":" + path], capture_output=True, check=True, timeout=30)
+    value = json.loads(result.stdout)
+    if not isinstance(value, dict):
+        raise RunError("base annotation policy must be a JSON object")
+    from .coverage.policy import digest
+    if (value.get("schema_version") != 1 or value.get("kind") != "annotation-baseline"
+            or value.get("baseline_fingerprint") != digest({k: v for k, v in value.items() if k != "baseline_fingerprint"})):
+        raise RunError("base policy schema or fingerprint is invalid")
+    for origin in (value["source_revision"], value["synchronization"]["revision"]):
+        if not isinstance(origin, str) or not re.fullmatch(r"[0-9a-f]{40}", origin):
+            raise RunError("base policy requires immutable source and synchronization revisions")
+        require_commit(origin)
+        relation = subprocess.run([*git, "merge-base", "--is-ancestor", origin, revision], capture_output=True, timeout=30)
+        if relation.returncode:
+            raise RunError("baseline provenance does not belong to the selected source history")
+    evidence = {"schema_version": 1, "kind": "ci-baseline", "revision": revision, "path": path,
+                "sha256": hashlib.sha256(result.stdout).hexdigest(),
+                "trust": "caller must select the trusted PR base commit; PR-head policy bytes are ignored"}
+    return value, evidence
+
+
+def run_source(options, run):
+    if getattr(options, "durable", False):
+        return run_durable_source(options, run)
+    from .inventory import inventory
+    values = inventory_options(options)
+    if options.configuration:
+        from .coverage import combine
+        configurations = {}
+        for item in options.configuration:
+            identifier, separator, filename = item.partition("=")
+            if not separator or not filename or identifier in configurations:
+                raise RunError("configurations require distinct PROFILE=compilation-database pairs")
+            configurations[identifier] = Path(filename)
+        if set(configurations) != set(options.selected_profiles):
+            raise RunError("configuration IDs must exactly match the explicitly selected profiles")
+        reports = {}
+        for index, (identifier, database) in enumerate(sorted(configurations.items())):
+            reports[identifier] = inventory(options.source_root, database, options.profiles, options.toolchain_lock,
+                                            **{**values, "selected_profiles": [identifier]})
+            run.add(f"inventory-profile-{index}.json", reports[identifier])
+        current = combine(reports)
+    else:
+        current = inventory(options.source_root, options.compilation_database, options.profiles, options.toolchain_lock, **values)
+    run.add("inventory.json", current)
+    code = inventory_exit(current, options.selected_profiles)
+    if options.command == "inventory" or code:
+        return code
+    from .contracts import lint
+    checked = lint(current, library=options.library)
+    run.add("lint.json", checked)
+    code = lint_exit(checked)
+    if code:
+        return code
+    from .coverage import check
+    baseline, evidence = trusted_baseline(Path(options.source_root).resolve(), options.base_revision, options.baseline_path)
+    run.add("baseline.json", evidence)
+    covered = check(current, baseline, library=options.library)
+    run.add("coverage.json", covered)
+    return lint_exit(covered)
+
+
+def run_durable_source(options, run):
+    from .inventory.durable import inventory_durable, open_inventory
+    from .durable_runs import retain_inventory
+    directory = run.directory / "inventory"
+    run.manifest["durable_inventory_request"] = {"kind": "owned", "path": "inventory"}
+    run.save()
+    inventory_durable(directory, options.source_root, options.compilation_database,
+                      options.profiles, options.toolchain_lock, **inventory_options(options))
+    with open_inventory(directory) as stored:
+        code = inventory_exit(stored.report, options.selected_profiles)
+        retain_inventory(run, directory, owned=True)
+        if options.command == "inventory" or code:
+            return code
+        # The installed check performs ordinary fresh full-source lint itself.
+        # A separate lint_durable call here would repeat that expensive recovery.
+        from .coverage.durable import check_durable
+        baseline, evidence = trusted_baseline(Path(options.source_root).resolve(), options.base_revision, options.baseline_path)
+        run.add("baseline.json", evidence)
+        covered = check_durable(directory, baseline, library=options.library)
+        run.add("coverage.json", covered)
+        return lint_exit(covered)
+
+
+def run_durable_contracts(options, run):
+    from .contracts.durable import scaffold_durable, lint_durable
+    from .durable_runs import absolute_directory, retain_inventory
+    from .inventory.durable import open_inventory
+    run.manifest["durable_inventory_request"] = {"kind": "external", "path": str(absolute_directory(options.inventory_directory))}
+    run.save()
+    # Hold the original reader's seal through dispatch and final output. Its
+    # exit check rejects a store replaced between metadata and consumer calls.
+    with open_inventory(options.inventory_directory) as stored:
+        code = contract_inventory_exit(stored.report, run)
+        retain_inventory(run, options.inventory_directory, owned=False)
+        if code is not None:
+            return code
+        # Installed entrypoints replay every original source/native context;
+        # the outer reader does not perform another source_types recovery.
+        if options.command == "scaffold":
+            created = scaffold_durable(options.inventory_directory, library=options.library)
+            result = {"schema_version": 1, "kind": "contract-scaffold", "source_root": run.manifest["source_root"],
+                      "created": created, "proof_status": "unproved"}
+            code = 0
+        else:
+            result = lint_durable(options.inventory_directory, library=options.library)
+            code = lint_exit(result)
+        run.add(options.command + ".json", result)
+        return code
+
+
+def run_contracts(options, original, run):
+    from .contracts import lint, scaffold
+    code = contract_inventory_exit(original, run)
+    if code is not None:
+        return code
+    if options.command == "scaffold":
+        result = {"schema_version": 1, "kind": "contract-scaffold", "source_root": original["source_root"],
+                  "created": scaffold(original, library=options.library), "proof_status": "unproved"}
+        run.add("scaffold.json", result)
+        return 0
+    result = lint(original, library=options.library)
+    run.add("lint.json", result)
+    return lint_exit(result)
+
+
+def contract_inventory_exit(original, run):
+    profiles = original["profiles"]
+    if not isinstance(profiles, list) or not profiles or any(not isinstance(p, dict) for p in profiles):
+        raise RunError("inventory requires declared profile objects")
+    if any(p["status"] not in {"inventoried", "unexamined", "unsupported", "tool-error"} for p in profiles):
+        raise RunError("unknown source inventory profile status")
+    if any(p["status"] == "tool-error" for p in profiles):
+        run.manifest["diagnostic"] = "contract operation requires an inventory without tool errors"
+        return 2
+    if any(p["status"] == "unsupported" for p in profiles) or not any(p["status"] == "inventoried" for p in profiles):
+        run.manifest["diagnostic"] = "contract operation requires supported inventoried source"
+        return 1
+    return None
+
+
+def run_verify(options, run):
+    from .contracts import lint
+    from .inventory import inventory
+    from .verification import BackendConfig, BuildResources, ProofTools, assess_source_contracts, verify
+    if options.timeout < 1:
+        raise RunError("checker timeout must be positive")
+    backend = BackendConfig(options.backend, options.whole_program, options.allow_backend_fallback)
+    resources = BuildResources(options.build_jobs, options.build_memory_mb)
+    selection = verification_selection(options)
+    suite = verification_suite(options)
+    strategy = verification_strategy(options)
+    evidence = getattr(strategy, "source_evidence", None)
+    run.manifest["verification_request"] = {"strategy": options.strategy,
+        "proof_scope": "source-contracts" if options.source_components else "full",
+        "backend": {"preset": backend.preset, "whole_program": backend.whole_program, "fallback": backend.fallback},
+        "build_resources": {"jobs": resources.jobs, "memory_mb": resources.memory_mb},
+        **selection, "builtin_targets": list(options.builtin_target),
+        "suite": suite.name if suite else None,
+        "cache_policy": "fresh extraction and checker outputs; no successful-result reuse"}
+    run.save()
+    # Retain ordinary source/annotation rejection before entering a backend
+    # whose exceptions also cover genuine proof-tool failures. The backend
+    # independently re-extracts and revalidates its inputs before checking.
+    current = inventory(options.source_root, options.compilation_database, options.profiles,
+                        options.toolchain_lock, **inventory_options(options))
+    run.add("inventory.json", current)
+    code = inventory_exit(current, options.selected_profiles)
+    if code:
+        return code
+    checked = lint(current, library=options.library)
+    run.add("lint.json", checked)
+    code = lint_exit(checked)
+    if code:
+        return code
+    tools = ProofTools(options.rattle_root.resolve(), options.antt.resolve(), options.antt_core.resolve(),
+                       options.bazel.resolve(), options.timeout, backend, resources)
+    # Verification always extracts current original source and requires a new
+    # evidence directory. An arbitrary pre-generated program cannot enter here.
+    inputs = (options.source_root, options.compilation_database, options.profiles, options.toolchain_lock)
+    check_options = {**inventory_options(options), **selection, "strategy": strategy, "source_evidence": evidence,
+                     "counterexamples": read_json(options.counterexamples) if options.counterexamples else None}
+    if suite:
+        from .suites import run_suite
+        suite_result = run_suite(suite, *inputs, run.directory / "suite", tools, **check_options)
+        proof_directory = run.directory / "suite/verification"
+        result = read_json(proof_directory / "report.json")
+        run.add("suite-plan.json", {"schema_version": 1, "kind": "source-suite-plan",
+                                   "suite": read_json(run.directory / "suite/suite.json")})
+        run.add("suite-report.json", suite_result)
+    else:
+        check = assess_source_contracts if options.source_components else verify
+        proof_directory = run.directory / "proofs"
+        result = check(*inputs, proof_directory, tools, **check_options)
+    run.add("ir.json", read_json(proof_directory / "input-ir.json"))
+    run.add("verified-contracts.json", read_json(proof_directory / "input-contracts.json"))
+    run.add("verification.json", result)
+    if any(p["status"] == "tool-error" or any(f["outcome"] == "tool-error" for f in p["functions"]) for p in result["profiles"]):
+        return 2
+    if suite:
+        return 0 if suite_result["status"] == "passed" else 1
+    selected = [p for p in result["profiles"] if p["id"] in options.selected_profiles]
+    return 0 if result["status"] == "proved" and selected and all(p["status"] == "checked" for p in selected) else 1
+
+
+def verification_selection(options):
+    """Select proof work without changing the source/annotation input scope."""
+    selections = {}
+    for attribute, key in (("selected_definition", "selected_definitions"),
+                           ("native_lifecycle_owner", "native_lifecycle_owners"),
+                           ("builtin_target", "builtin_targets")):
+        values = getattr(options, attribute)
+        if (len(set(values)) != len(values)
+                or any(not re.fullmatch(r"clang:[0-9a-f]{64}", value) for value in values)):
+            raise RunError(attribute.replace("_", " ") + " requires distinct canonical IDs")
+        if key != "builtin_targets":
+            selections[key] = tuple(values) if values else None
+    pairs = []
+    for item in options.checked_target:
+        profile, separator, target = item.partition("=")
+        if (not separator or profile not in options.selected_profiles
+                or not re.fullmatch(r"clang:[0-9a-f]{64}", target)):
+            raise RunError("checked targets require selected PROFILE=canonical ID pairs")
+        pairs.append((profile, target))
+    if len(pairs) != len(set(pairs)):
+        raise RunError("checked targets must be distinct")
+    selections["checked_targets"] = tuple(pairs) if pairs else None
+    if options.strategy != "lifetime" and (options.native_lifecycle_owner or options.builtin_target
+                                            or options.loop_bounds):
+        raise RunError("native lifecycle owners, builtin targets and loop bounds require the lifetime strategy")
+    return selections
+
+
+def verification_suite(options):
+    """Translate data into the installed immutable suite constructors only."""
+    if options.suite is None:
+        return None
+    if options.source_components:
+        raise RunError("proof suites require full verification; source components cannot satisfy a suite")
+    from .suites import Case, Suite
+    value = read_json(options.suite)
+    required = {"name", "required_areas", "cases"}
+    if not required <= value.keys() or value.keys() - (required | {"progress_premises"}):
+        raise RunError("suite plan requires name, required_areas, cases and optional progress_premises")
+    def strings(values):
+        if type(values) is not list or any(type(v) is not str or not v for v in values):
+            raise RunError("suite collections must be arrays of nonempty strings")
+        return tuple(values)
+    if type(value["cases"]) is not list:
+        raise RunError("suite cases must be an array")
+    cases = []
+    for row in value["cases"]:
+        fields = {"name", "target_id", "profile_id", "areas"}
+        if (type(row) is not dict or not fields <= row.keys()
+                or row.keys() - (fields | {"expected_outcome", "external_assumptions"})):
+            raise RunError("suite case has missing or unknown fields")
+        if (type(row["target_id"]) is not str or not re.fullmatch(r"clang:[0-9a-f]{64}", row["target_id"])
+                or row["profile_id"] not in options.selected_profiles):
+            raise RunError("suite cases require canonical targets in explicitly selected profiles")
+        cases.append(Case(row["name"], row["target_id"], row["profile_id"], strings(row["areas"]),
+                          row.get("expected_outcome", "proved"), strings(row.get("external_assumptions", []))))
+    suite = Suite(value["name"], strings(value["required_areas"]), tuple(cases),
+                  strings(value.get("progress_premises", [])))
+    suite.validate()
+    return suite
+
+
+def verification_strategy(options):
+    """Only installed, named integrations; input cannot import executable plugins."""
+    outcomes = read_json(options.expected_outcomes) if options.expected_outcomes else None
+    if options.strategy == "scalar":
+        if outcomes is not None or options.async_factor_target:
+            raise RunError("scalar strategy accepts neither expected outcomes nor async factor targets")
+        return None
+    if options.strategy != "async" and options.async_factor_target:
+        raise RunError("async factor targets require the async strategy")
+    if options.strategy == "lifetime":
+        from .lifetime.evidence import LifetimeEvidence
+        from .lifetime.verification import LifetimeStrategy
+        evidence = (LifetimeEvidence(native_lifecycle_owners=tuple(options.native_lifecycle_owner),
+                                     builtin_targets=tuple(options.builtin_target))
+                    if options.native_lifecycle_owner or options.builtin_target else None)
+        return LifetimeStrategy(expected_outcomes=outcomes, source_evidence=evidence,
+                                builtin_targets=tuple(options.builtin_target),
+                                loop_bounds=read_json(options.loop_bounds) if options.loop_bounds else None)
+    if options.strategy == "async":
+        from .asynchronous.proofs import AsyncProofStrategy
+        return AsyncProofStrategy(expected_outcomes=outcomes, factor_targets=options.async_factor_target)
+    from .preservation.strategy import StateCorrespondenceStrategy
+    return StateCorrespondenceStrategy(options.source_root, options.compilation_database,
+        options.profiles, options.toolchain_lock, expected_outcomes=outcomes, **inventory_options(options))
+
+
+def main(argv=None):
+    options = parser().parse_args(argv)
+    run = None
+    try:
+        if options.command == "report":
+            from .reports import render_text, summarize
+            result = summarize(options.run)
+            print(json.dumps(result, indent=2, sort_keys=True) if options.format == "json" else render_text(result), end="\n" if options.format == "json" else "")
+            return result["run"].get("exit_code", 2)
+        original = None
+        if getattr(options, "durable", False) and options.configuration:
+            raise RunError("durable mode requires one compilation database; configuration combination remains JSON-only")
+        if options.command in {"lint", "scaffold"}:
+            if options.inventory_directory:
+                from .durable_runs import inventory_metadata
+                original = inventory_metadata(options.inventory_directory)["report"]
+                root = original["source_root"]
+            else:
+                original = read_json(options.inventory)
+                if original.get("schema_version") != 1 or original.get("kind") != "source-inventory":
+                    raise RunError("requires a schema-1 source-inventory")
+                root = original["source_root"]
+        else:
+            root = options.source_root
+        run = Run(options.output_directory, root, options.command)
+        if options.command in {"inventory", "check"}:
+            code = run_source(options, run)
+        elif options.command == "verify":
+            code = run_verify(options, run)
+        elif options.inventory_directory:
+            code = run_durable_contracts(options, run)
+        else:
+            run.add("inventory.json", original)
+            code = run_contracts(options, original, run)
+        run.finish(code)
+        print(str(run.directory / "run.json"))
+        return code
+    except KeyboardInterrupt:
+        if run:
+            try:
+                run.fail("invocation interrupted; no completed result", interrupted=True)
+            except OSError as error:
+                print("could not record interruption: " + str(error), file=sys.stderr)
+        print("cpp-contracts: interrupted", file=sys.stderr)
+        return 130
+    except Exception as error:
+        message = type(error).__name__ + ": " + str(error)
+        if run:
+            try:
+                run.fail(message)
+            except OSError as recording_error:
+                print("could not record tool error: " + str(recording_error), file=sys.stderr)
+        print("cpp-contracts tool-error: " + message, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -1,0 +1,93 @@
+-- Installed coroutine control operations over the unchanged scalar lifetime Code.
+-- Caller-supplied Code is the actual source callee/body, never a specification.
+pub from cpp_contracts_checked.ScalarLifetime use Expr, literal, input, cell, add, subtract, multiply, equal, less, less_equal, both, either, negate, nonzero, convert, select, Code, skip, sequence, write, require, assertion, pointer_guard, branch, finish, cleanup, invoke, recover, nonthrowing, run
+-- Preserve the public evaluator equations used by checked state decomposition.
+pub from cpp_contracts_checked.ScalarLifetime use eval, bit, truth, put, control, after_cleanup
+from Prim.Native.Nat use ℕ
+
+-- Frame lifecycle lives in a distinct source-object slot, not control cell zero:
+-- 0 absent, 1 initializing, 2 suspended, 3 running, 4 final-suspended,
+-- 5 destroying, 6 destroyed. Program counters denote actual source continuations.
+abbrev pub frame_step : ℕ → ℕ → ℕ → ℕ → Code → Code
+frame_step state pc current next body =
+  branch (both (equal (cell (literal state)) (literal 3))
+               (equal (cell (literal pc)) (literal current)))
+    (sequence body
+      (branch (both (equal (cell (literal state)) (literal 3))
+                    (equal (cell (literal pc)) (literal current)))
+        (write (literal pc) (literal next)) skip)) skip
+
+abbrev pub frame_suspend : ℕ → ℕ → ℕ → Code
+frame_suspend state pc continuation =
+  sequence (write (literal pc) (literal continuation)) (write (literal state) (literal 2))
+
+abbrev pub frame_resume : ℕ → ℕ → ℕ → ℕ → Code → Code
+frame_resume storage state pc final body =
+  sequence (require (both (equal (cell (literal storage)) (literal 1))
+    (both (equal (cell (literal state)) (literal 2))
+          (negate (equal (cell (literal pc)) (literal final))))))
+    (sequence (write (literal state) (literal 3)) body)
+
+-- A suspension retains a scope. Ordinary completion and exception routes use
+-- the same cleanup/after_cleanup rules as every other source object.
+abbrev pub frame_scope_cleanup : ℕ → Code → Code
+frame_scope_cleanup state destruction =
+  branch (either (equal (cell (literal state)) (literal 2))
+                 (equal (cell (literal state)) (literal 4))) skip destruction
+
+abbrev pub frame_destroy : ℕ → ℕ → Code → Code → Code
+frame_destroy storage state completed_objects release =
+  sequence (require (both (equal (cell (literal storage)) (literal 1))
+    (either (equal (cell (literal state)) (literal 2))
+            (equal (cell (literal state)) (literal 4)))))
+    (sequence (write (literal state) (literal 5))
+      (cleanup completed_objects
+        (sequence release (sequence (write (literal storage) (literal 0))
+                                    (write (literal state) (literal 6))))))
+
+-- The caller marks suspension BEFORE calling the actual await_suspend body.
+-- An exception resumes and rethrows without invoking await_resume. A false
+-- Boolean result resumes immediately. A void result remains suspended.
+abbrev pub frame_await_suspend_bool : ℕ → ℕ → Code → Code
+frame_await_suspend_bool state result invocation =
+  sequence
+    (recover invocation
+      (sequence (require (equal (cell (literal state)) (literal 2)))
+        (sequence (write (literal state) (literal 3))
+          (finish 2 (cell (literal 1)) (cell (literal 3))))))
+    (branch (negate (cell (literal result)))
+      (sequence (require (equal (cell (literal state)) (literal 2))) (write (literal state) (literal 3))) skip)
+
+abbrev pub frame_await_suspend_void : ℕ → Code → Code
+frame_await_suspend_void state invocation =
+  recover invocation
+    (sequence (require (equal (cell (literal state)) (literal 2)))
+      (sequence (write (literal state) (literal 3))
+        (finish 2 (cell (literal 1)) (cell (literal 3)))))
+
+-- A callback may publish the handle, resume it and suspend at a later await.
+-- False/exception routes must still refer to this exact saved continuation.
+-- Normal void/true routes do not inspect the frame after publishing the handle.
+abbrev pub frame_await_suspend_void_at : ℕ → ℕ → ℕ → Code → Code
+frame_await_suspend_void_at state pc continuation invocation =
+  recover invocation
+    (sequence (require (both (equal (cell (literal state)) (literal 2))
+                            (equal (cell (literal pc)) (literal continuation))))
+      (sequence (write (literal state) (literal 3))
+        (finish 2 (cell (literal 1)) (cell (literal 3)))))
+
+abbrev pub frame_await_suspend_bool_at : ℕ → ℕ → ℕ → ℕ → Code → Code
+frame_await_suspend_bool_at state pc continuation result invocation =
+  sequence (frame_await_suspend_void_at state pc continuation invocation)
+    (branch (negate (cell (literal result)))
+      (sequence (require (both (equal (cell (literal state)) (literal 2))
+                              (equal (cell (literal pc)) (literal continuation))))
+        (write (literal state) (literal 3))) skip)
+
+-- done() is defined only for a live suspended frame, including final suspend.
+abbrev pub frame_done : ℕ → ℕ → ℕ → Code
+frame_done storage state result =
+  sequence (require (both (equal (cell (literal storage)) (literal 1))
+    (either (equal (cell (literal state)) (literal 2))
+            (equal (cell (literal state)) (literal 4)))))
+    (write (literal result) (equal (cell (literal state)) (literal 4)))

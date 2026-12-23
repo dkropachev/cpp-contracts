@@ -13,7 +13,8 @@ from unittest.mock import patch
 import unittest
 
 from cpp_contracts.contracts import lint, scaffold
-from cpp_contracts.contracts.sidecars import binding, stub
+from cpp_contracts.contracts.sidecars import stub
+from contract_fixture import refresh_bindings
 from cpp_contracts.coverage import CoverageError, bootstrap, check, combine
 from cpp_contracts.coverage.policy import digest
 from cpp_contracts.inventory import inventory
@@ -46,24 +47,7 @@ class CoverageTests(unittest.TestCase):
                          selected_profiles=["c++23-dev"], **options)
 
     def refresh(self, report, ready=False):
-        # An explicit test-only reviewed binding refresh: keep annotations, never
-        # call bootstrap again to excuse new or changed pending work.
-        grouped = {}
-        for profile in report["profiles"]:
-            for entry in profile["functions"]:
-                item = grouped.setdefault(entry["id"], (entry, {}))
-                item[1][profile["id"]] = {k: entry[k] for k in ("source_fingerprint", "dependency_fingerprint")}
-        for path in self.root.glob("*.contracts.hpp"):
-            lines = path.read_text().splitlines()
-            for index, line in enumerate(lines):
-                if line.startswith("//@ bind "):
-                    payload = json.loads(line.removeprefix("//@ bind "))
-                    entry, profiles = grouped[payload["id"]]
-                    lines[index] = "//@ bind " + json.dumps({**binding(entry), "profiles": profiles, "toolchain": report["toolchain"]["lock_fingerprint"]}, sort_keys=True)
-            text = "\n".join(lines) + "\n"
-            if ready:
-                text = text.replace("//@ status pending", "//@ status ready\n//@ requires true\n//@ ensures true\n//@ throws false\n//@ modifies nothing")
-            path.write_text(text)
+        refresh_bindings(self.root, report, ready=ready)
 
     def test_initial_backlog_classification_and_profiles(self):
         result = check(self.report, self.baseline)

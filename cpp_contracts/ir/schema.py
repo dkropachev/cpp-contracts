@@ -231,8 +231,65 @@ def validate(report, *, semantics=SEMANTICS, schema_version=SCHEMA_VERSION, node
                 or not isinstance(profile.get("id"), str) or not isinstance(profile.get("status"), str)
                 or profile["status"] not in {"extracted", "unexamined", "unsupported", "tool-error"}):
             raise IRError("invalid IR profile")
+        supporting = profile.get("supporting_definitions", [])
+        if not isinstance(supporting, list):
+            raise IRError("invalid supporting definition list")
+        selected = report.get("selected_definitions", [])
+        if (not isinstance(selected, list) or any(not isinstance(item, str) for item in selected)
+                or len(set(selected)) != len(selected)
+                or (profile["status"] == "extracted" and {item.get("id") for item in supporting
+                    if isinstance(item, dict)} != set(selected))):
+            raise IRError("supporting definitions differ from the explicit selection")
+        for function in supporting:
+            record = function.get("selected_definition") if isinstance(function, dict) else None
+            if (not isinstance(record, dict) or record.get("id") != function.get("id")
+                    or type(record.get("is_definition")) is not bool or not record.get("selected_usr")
+                    or not record.get("annotation_exclusion") or record.get("usr") != function.get("usr")):
+                raise IRError("supporting definition has no native selection evidence")
+            fields = {"id", "usr", "kind", "selected_usr", "canonical_selected_usr", "specialized_template_usr",
+                      "signature", "canonical_signature", "location", "spelling_location", "extent",
+                      "annotation_exclusion", "is_definition", "defaulted", "deleted", "definition_buffer"}
+            if (set(record) != fields or any(not isinstance(record[key], str) or not record[key] for key in (
+                    "id", "usr", "kind", "selected_usr", "canonical_selected_usr", "signature",
+                    "canonical_signature", "annotation_exclusion"))
+                    or not isinstance(record["specialized_template_usr"], str)
+                    or type(record["defaulted"]) is not bool or type(record["deleted"]) is not bool
+                    or (not record["is_definition"] and not (record["defaulted"] and not record["deleted"]))):
+                raise IRError("invalid supporting native definition facts")
+            _source(record["extent"])
+            _source({"begin": record["location"], "end": record["spelling_location"]})
+            buffer = record["definition_buffer"]
+            if (not isinstance(buffer, dict) or set(buffer) != {"path", "sha256"}
+                    or buffer["path"] != record["location"]["file"] or not isinstance(buffer["sha256"], str)
+                    or len(buffer["sha256"]) != 64 or any(c not in "0123456789abcdef" for c in buffer["sha256"])):
+                raise IRError("invalid supporting parsed definition buffer")
+        native_supporting = profile.get("native_supporting_definitions", [])
+        native_owners = report.get("native_lifecycle_owners", [])
+        if (not isinstance(native_supporting, list) or not isinstance(native_owners, list)
+                or any(not isinstance(item, str) for item in native_owners)
+                or len(native_owners) != len(set(native_owners)) or not set(native_owners) <= set(selected)):
+            raise IRError("invalid native lifecycle definition selection")
+        if native_supporting:
+            from .native_lifecycle import validate_lifecycle_descriptor
+            for function in native_supporting:
+                definition = function.get("native_lifecycle_definition") if isinstance(function, dict) else None
+                validate_lifecycle_descriptor(definition)
+                if (definition["id"] != function.get("id") or definition["source_usr"] != function.get("usr")
+                        or definition["owner"]["selected_method_id"] not in native_owners
+                        or definition["source_context"]["profile_id"] != profile["id"]
+                        or definition["producer"] != report.get("implementation", {}).get("native_lifecycle_producer")):
+                    raise IRError("native lifecycle definition differs from selected function/context")
+        if profile["status"] == "extracted" and {item["native_lifecycle_definition"]["owner"]["selected_method_id"]
+                for item in native_supporting} != set(native_owners):
+            raise IRError("native lifecycle definitions differ from the complete explicit selection")
+        if native_owners and profile["status"] == "extracted":
+            bindings = [{"id": item["id"], "fingerprint": item["native_lifecycle_definition"]["fingerprint"]}
+                        for item in native_supporting]
+            for function in [*profile["functions"], *supporting]:
+                if function.get("observing_contexts") and function.get("native_lifecycle_inputs") != bindings:
+                    raise IRError("ordinary extraction differs from its installed native lifecycle inputs")
         identities = set()
-        for function in profile["functions"]:
+        for function in [*profile["functions"], *supporting, *native_supporting]:
             if not isinstance(function, dict) or not isinstance(function.get("id"), str) or not function["id"]:
                 raise IRError("invalid function identity")
             if (not isinstance(function.get("closure_status"), str)

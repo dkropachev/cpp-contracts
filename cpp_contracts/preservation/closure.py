@@ -16,6 +16,7 @@ class AstClosure(AstState):
         self.objects, self.allocations, self.inputs, self.exception_types = [], [], [], {}
         self.next_address = 2048
         self.functions, self.sites = [], []
+        self.calls = []
         parameters = [n for n in observation["tree"]["children"] if n["kind"] == "ParmDecl"]
         if not unsigned(observation["result_type"]) or any(not unsigned(n["type"]) for n in parameters):
             raise Unsupported("source closure root requires unsigned32/64 by-value inputs/result")
@@ -48,7 +49,7 @@ class AstClosure(AstState):
         if len(bodies) != 1 or len(parameters) != len(arguments):
             raise Unsupported("source callable attributes/default arguments/body shape need another rule")
         result_type = observation["result_type"]
-        if result_type["clang_kind"] != 2 and not unsigned(result_type):
+        if not self.callable_result(result_type):
             raise Unsupported("source callee result needs unsigned32/64 or void")
         if result_type["clang_kind"] != 2 and may_fallthrough(bodies[0]):
             raise Unsupported("non-void source function may fall through without a returned value")
@@ -57,6 +58,7 @@ class AstClosure(AstState):
         self.receiver = receiver
         self.functions.append(identity)
         self.sites.append(site)
+        self.calls.append(self.context())
         prefix, cleanup = [], []
         try:
             for index, (parameter, value) in enumerate(zip(parameters, arguments)):
@@ -71,7 +73,7 @@ class AstClosure(AstState):
                 self.bind(parameter, binding)
                 prefix.extend([self.reserve(binding, alive=1, initialized=1), save(binding["address"], value)])
                 cleanup.append(self.end(binding))
-            body = followed(self.callable_prefix(observation, extras, receiver), self.statement(bodies[0]))
+            body = self.callable_body(observation, extras, bodies[0], receiver)
             result = followed(*prefix, action("finally_do", body, followed(*reversed(cleanup))))
             return action("noexcept_body", result) if observation["noexcept"] else result
         finally:
@@ -84,10 +86,17 @@ class AstClosure(AstState):
         return kind == "FunctionDecl" and receiver is None
 
     @staticmethod
+    def callable_result(result_type):
+        return result_type["clang_kind"] == 2 or unsigned(result_type)
+
+    @staticmethod
     def callable_prefix(observation, extras, receiver):
         if extras:
             raise Unsupported("source callable attributes/initializer shape needs another rule")
         return action("nothing")
+
+    def callable_body(self, observation, extras, body, receiver):
+        return followed(self.callable_prefix(observation, extras, receiver), self.statement(body))
 
     def bind_record_parameter(self, parameter, binding):
         raise Unsupported("source record reference parameters need an independent record rule")
@@ -136,8 +145,27 @@ def ir_context(context, target):
     translated = [None]
     for index in range(1, len(functions)):
         parent = target.functions.get(functions[index - 1])
-        candidates = [node for node in walk_nodes(parent["body"]) if node["op"] == "call"
-                      and node["target"] == functions[index] and node["source"] == sites[index]] if parent else []
+        site = sites[index]
+        if isinstance(site, dict) and "implicit_field_cleanup" in site:
+            descriptor = site["implicit_field_cleanup"]
+            candidates = []
+            if parent and descriptor["parent_function_id"] == parent["id"]:
+                for wrapper in walk_nodes(parent["body"]):
+                    if wrapper["op"] not in {"constructor-body", "destructor-body"}:
+                        continue
+                    for cleanup, origin in zip(wrapper["cleanups"], wrapper["cleanup_origins"]):
+                        invocation = cleanup["invocation"]
+                        if (origin["parent_function_id"] == parent["id"]
+                                and origin["field_usr"] == descriptor["field_usr"]
+                                and origin["field_source"] == descriptor["field_source"]
+                                and origin["cleanup_node_id"] == cleanup["id"]
+                                and origin["invocation_node_id"] == invocation["id"]
+                                and cleanup["receiver"]["field_usr"] == descriptor["field_usr"]
+                                and invocation["target"] == functions[index]):
+                            candidates.append(invocation)
+        else:
+            candidates = [node for node in walk_nodes(parent["body"]) if node["op"] == "call"
+                          and node["target"] == functions[index] and node["source"] == site] if parent else []
         if len(candidates) != 1:
             raise Unsupported("original canonical call/site has no unique actual IR call")
         translated.append(candidates[0]["id"])
@@ -148,6 +176,8 @@ def closure_objects(source, target):
     """Complete finite scalar object bijection under canonical source contexts."""
     from cpp_contracts.ir.schema import walk_nodes
     functions = target.functions
+    for context in source.calls:
+        ir_context(context, target)  # Also check empty callees with no storage.
     layouts = target.record_layout()
     source_records = {obj["address"]: obj for obj in source.objects if obj["kind"] == "record"}
     joined_records = {}
@@ -155,9 +185,14 @@ def closure_objects(source, target):
         context = ir_context(obj["call_context"], target)
         candidates = [layout for layout in layouts if layout["call_context"] == context
                       and layout["source"] == obj["source"] and layout["type_id"] == obj["type"]["id"]
-                      and layout["usr"] == obj["type"]["usr"]]
+                      and layout["usr"] == obj["type"]["usr"] and layout["field_path"] == obj["field_path"]]
         if len(candidates) != 1:
             raise Unsupported("source original record has no unique canonical IR construction/layout")
+        parent = obj["parent_address"]
+        expected_parent = joined_records[parent]["address"] if parent is not None and parent in joined_records else None
+        if (parent is not None and parent not in joined_records or candidates[0]["parent_address"] != expected_parent
+                or candidates[0]["root_address"] != (joined_records[obj["root_address"]]["address"] if parent is not None else candidates[0]["address"])):
+            raise Unsupported("source canonical subobject parent/root differs from actual IR layout")
         joined_records[address] = candidates[0]
     pairs = []
     for obj in source.objects:
@@ -170,9 +205,11 @@ def closure_objects(source, target):
         elif obj["kind"] == "field":
             layout = joined_records[obj["record"]]
             field = layout["fields"].get(obj["field_name"])
-            if field is None or field["source"] != obj["source"]:
+            if field is None or field["source"] != obj["source"] or field["usr"] != obj["field_usr"]:
                 raise Unsupported("source original FieldDecl differs from canonical IR record field")
-            candidates = [origin for origin in origins if origin["address"] == field["address"]]
+            candidates = [origin for origin in origins if origin["address"] == field["address"]
+                          and origin["field_path"] == obj["field_path"] and origin["parent_address"] == layout["address"]
+                          and origin["root_address"] == joined_records[obj["root_address"]]["address"]]
         elif obj["kind"] in {"parameter", "callee-parameter"}:
             index = obj["parameter"]
             if index >= len(function["parameters"]):

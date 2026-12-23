@@ -120,7 +120,7 @@ class StatePreservationTests(unittest.TestCase):
         report = assess_source_contracts(*self.inputs, self.directory / "shared-source", tools,
                                          strategy=strategy, **self.options)
         self.assertEqual(report["status"], "unproved")
-        self.assertIn("restricted-cpp-ast-state-model-v2", report["external_assumptions"])
+        self.assertIn("restricted-cpp-ast-state-model-v5", report["external_assumptions"])
         for item in report["profiles"][0]["functions"]:
             self.assertEqual(item["outcome"], "unproved")
             self.assertEqual(item["checks"]["source_contract_kernel"]["status"], "checked")

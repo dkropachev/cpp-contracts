@@ -15,6 +15,8 @@ from cpp_contracts.ir import IRError
 from cpp_contracts.lifetime import extension
 from cpp_contracts.lifetime.adapters import ComponentAdapter, BASE_OPERATIONS
 from cpp_contracts.lifetime.algebra import Reify, Unsupported
+from cpp_contracts.lifetime.lower import LifetimeLowerer
+from cpp_contracts.lifetime import schema as lifetime_schema
 from cpp_contracts.lifetime.components import generate_component
 from cpp_contracts.lifetime.verification import LifetimeStrategy
 from cpp_contracts.verification import assess_source_contracts, ProofTools, verification_input_fingerprint
@@ -41,6 +43,47 @@ class MutatingReify(ConfiguredReify):
     def encoded(self):
         self.context['configuration']['enabled'] = False
         return super().encoded()
+
+
+class IdentityLowerer(LifetimeLowerer):
+    def expression(self, cursor, place=False):
+        result=super().expression(cursor,place=place)
+        if not place and result['type']['kind']=='integer':
+            return self.node(cursor,'identity-observation',type_=result['type'],operand=result)
+        return result
+
+
+def validate_identity_node(node, *, function, role):
+    if role!='expression' or node['type']!=node['operand']['type']:
+        raise IRError('identity observation must preserve its actual operand type')
+
+
+IDENTITY_RULE=lifetime_schema.NodeRule('identity-observation',frozenset({'operand'}),
+    {'operand':'expression'},frozenset({'expression'}),validate_identity_node)
+
+
+def validate_identity(report):
+    return lifetime_schema.validate(report,semantics='cpp-contracts.test-identity.v1',schema_version=1,
+        node_rules=(IDENTITY_RULE,))
+
+
+def identity_implementation():
+    return {'fingerprint':hashlib.sha256((Path(__file__).read_text()+
+        lifetime_schema.implementation_identity()['fingerprint']).encode()).hexdigest()}
+
+
+class IdentityExtension:
+    Lowerer=IdentityLowerer
+    semantics='cpp-contracts.test-identity.v1'
+    schema_version=1
+    validate=staticmethod(validate_identity)
+    implementation_identity=staticmethod(identity_implementation)
+
+
+class IdentityReify(Reify):
+    def expression(self,node):
+        if node['op']=='identity-observation':return self.expression(node['operand'])
+        return super().expression(node)
 
 
 @unittest.skipUnless(ANTT.is_file() and CORE.is_file(), 'actual AnTT and both kernels are required')
@@ -71,6 +114,36 @@ class LifetimeAdapterTests(unittest.TestCase):
     def generate(self, path, adapter=None, **options):
         return generate_component(self.ir,'c++23-dev',self.function_id,self.contract,self.contracts,
             path,self.tools.antt_root,adapter=adapter,**options)
+
+    def test_additive_nodes_keep_common_roles_and_actual_kernel_checks(self):
+        from cpp_contracts.ir.schema import walk_nodes
+        ir,contracts,joined=source_inputs(*self.inputs,extension=IdentityExtension,**self.options)
+        adapter=ComponentAdapter(IdentityExtension,IdentityReify,
+            Path(__file__).parents[1]/'cpp_contracts/lifetime/Lifetime.antt')
+        strategy=LifetimeStrategy(adapter=adapter,expected_outcomes={self.function_id:[
+            {'choices':[],'kind':'normal','value':{'entry':'value'}}]})
+        report=assess_source_contracts(*self.inputs,self.artifacts/'identity-assessment',self.tools,
+            strategy=strategy,**self.options)
+        target=report['profiles'][0]['functions'][0]
+        self.assertEqual(target['outcome'],'unproved')
+        for name in ('source_contract','source_contract_kernel','kernel:obligations.safety',
+                     'kernel:obligations.ownership_cleanup','kernel:obligations.expected_outcomes'):
+            self.assertEqual(target['checks'][name]['status'],'checked',target['checks'])
+        validate_identity(ir)
+        with self.assertRaises(IRError):lifetime_schema.validate(ir)
+        changed=copy.deepcopy(ir)
+        wrapper=next(node for node in walk_nodes(changed['profiles'][0]['functions'][0]['body'])
+                     if node['op']=='identity-observation')
+        wrapper['operand']['requires']=[]
+        with self.assertRaises(IRError):validate_identity(changed)
+        changed=copy.deepcopy(ir)
+        wrapper=next(node for node in walk_nodes(changed['profiles'][0]['functions'][0]['body'])
+                     if node['op']=='identity-observation')
+        wrapper['type']={'kind':'bool','bits':1,'signed':False}
+        with self.assertRaises(IRError):validate_identity(changed)
+        overriding=lifetime_schema.NodeRule('call',frozenset(),{},frozenset({'expression'}),validate_identity_node)
+        with self.assertRaises(IRError):lifetime_schema.validate(ir,semantics=IdentityExtension.semantics,
+            schema_version=1,node_rules=(overriding,))
 
     def test_actual_installed_adapter_checked_by_shared_assessor(self):
         adapter=self.adapter();strategy=LifetimeStrategy(adapter=adapter,
