@@ -411,6 +411,34 @@ inline std::function<void()> callback([] {});
     def test_source_cursor_bindings_cover_every_inventory_identity(self):
         self.assert_source_cursor_bindings()
 
+    def test_source_walk_resolves_only_function_and_lambda_scope(self):
+        from cpp_contracts.inventory.extract import _source_nodes
+
+        header = self.root / "include/other.hh"
+        header.write_text("int ignored() { return 1; }\nauto hidden = [] { return 2; };\n")
+        file = self.root / "src/first.cc"
+        file.write_text('#include "other.hh"\nint twice(int x) { return x + x; }\n')
+        clang, source = Clang(), SourceContext(self.root, ["src"])
+        with clang.parse(file, ["-I" + str(header.parent), "-std=c++23"]) as tu:
+            with patch.object(source, "absolute", wraps=source.absolute) as resolve:
+                nodes = list(_source_nodes(clang, tu, source))
+            self.assertEqual([Path(call.args[0]) for call in resolve.call_args_list], [header, header, file])
+            # The excluded function stops descent, but the excluded lambda still yields its body.
+            self.assertEqual([(clang.kind(node), clang.string(clang.getCursorSpelling(owner)) if owner else None)
+                              for node, owner, _ in nodes if clang.kind(node) in {"IntegerLiteral", "DeclRefExpr"}],
+                             [("IntegerLiteral", None), ("DeclRefExpr", "twice"), ("DeclRefExpr", "twice")])
+
+    def test_source_walk_propagates_later_scope_resolution_failure(self):
+        file = self.root / "src/first.cc"
+        file.write_text("void f() { auto local = [] {}; }\n")
+        clang, source = Clang(), SourceContext(self.root, ["."])
+        with clang.parse(file, ["-std=c++23"]) as tu:
+            functions = function_cursors(clang, tu, source)
+            self.assertEqual(clang.string(clang.getCursorSpelling(next(functions)[0])), "f")
+            with patch.object(source, "absolute", side_effect=OSError("path resolution failed")):
+                with self.assertRaisesRegex(OSError, "path resolution failed"):
+                    list(functions)
+
     def test_generated_wrapper_tus_parse_in_scope_headers_without_annotations(self):
         generated = self.root / "build/checkheaders/api.hh.cc"
         generated.parent.mkdir(parents=True)

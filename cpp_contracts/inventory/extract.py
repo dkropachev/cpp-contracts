@@ -665,16 +665,14 @@ def _source_nodes(clang, tu, source):
                 return
             visited_functions.add(cursor_key)
         location = clang.getCursorLocation(cursor)
-        physical = clang.location(location)
         if clang.Location_isInSystemHeader(location):
             return
-        exclusion = source.exclusion(physical["file"])
         if kind in FUNCTION_KINDS:
-            if exclusion:
+            if source.exclusion(clang.location(location)["file"]):
                 yield cursor, None, is_lambda
                 return
             owner = cursor
-        elif kind == "LambdaExpr" and not exclusion:
+        elif kind == "LambdaExpr" and not source.exclusion(clang.location(location)["file"]):
             lambda_key = (cursor.kind, cursor.xdata, *cursor.data)
             if lambda_key in visited_lambdas:
                 return
