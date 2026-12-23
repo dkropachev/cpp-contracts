@@ -686,9 +686,15 @@ An initialized containing record does not force scalar values initialized;
 set-before-read may be defined, while the original getter on an uninitialized
 field still produces the existing source safety failure.
 
-This first increment has only pure/mocked host evidence. Schema5's real source
-capture/generation remains historical; no schema6 source capture, kernel or MIR
-checks have run. The original gate's optional/base/union/access paths, actual
+The schema 6 accounting fixture constructs an object inside `update_count`
+and calls its original increment method. Both kernels check the machine
+arithmetic postcondition, normal return, preservation of the other field
+and cleanup for every 64-bit input and both Boolean values. A separate
+boundary statement checks the wrap to zero and disagreement with the
+mathematical successor. The post-destruction observations describe retained
+model cells. The C++ caller never reads a destroyed field.
+
+The original gate's optional/base/union/access paths, actual
 constructor representation invariants, old/call-based getters, owner-shard
 resource and full-domain MAX accounting decision remain unproved. All six gate
 clauses and seven actual Seastar suite areas remain required. Native/object/ABI

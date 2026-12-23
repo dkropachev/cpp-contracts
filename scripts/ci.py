@@ -50,6 +50,7 @@ FULL_PROOF_FILES = ("test_verification.py", "test_verification_resources.py", "t
 PROOF_SHARDS = {
     "cli-positive": (
         "test_cli_proof.CliProofTests.test_real_cli_positive_and_freshness",
+        "test_lifetime_native.NativeLifetimeTests.test_caller_owned_unsigned_update_and_cleanup",
         "test_lifetime_native.NativeLifetimeTests.test_actual_body_closure_cleanup_and_independent_emitter",
         "test_lifetime_native.NativeLifetimeTests.test_four_source_cleanup_paths_have_checked_nonvacuous_outcomes",
         "test_lifetime_native.NativeLifetimeTests.test_native_double_cleanup_has_checked_model_witness_and_wrong_outcome_rejects",
@@ -72,6 +73,7 @@ SUPPORT = {"source": ("contract_fixture.py", "cli_process.py", "isolated_case.py
 
 
 CLEANUP_INPUTS = ("test_lifetime_native.py", "test_lifetime_components.py",
+                  "fixtures/lifetime-borrowed/src/cases.cc",
                   "fixtures/lifetime-native/src/cases.cc", "fixtures/lifetime-native/support.hh")
 PROOF_SELECTION_INPUTS = {
     "bounded": CLEANUP_INPUTS,
