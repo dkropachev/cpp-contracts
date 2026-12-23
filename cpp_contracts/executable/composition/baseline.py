@@ -1,10 +1,13 @@
 """Inspect independently emitted baseline objects. No optimized origin or link verdict."""
 
 from collections import Counter
+from dataclasses import asdict
 import hashlib
 from pathlib import Path
 
 from .capture import _implementation
+from .layout import Layout, require_declarations
+from .placement import ITEMS, compare_placement
 from .rto import Refusal, _read_object
 
 
@@ -23,16 +26,20 @@ def _interface(declaration):
     return bytes(declaration["name"]), bytes(declaration["interface"])
 
 
-def inspect_baseline(directory):
-    """Resolve every import against complete declarations in the ten selected files."""
+def inspect_baseline(directory, *, linked=None):
+    """Resolve imports in the ten objects and optionally compare baseline ELF bytes."""
     directory = Path(directory).resolve(strict=True)
     definitions, imports, versions, objects = {}, [], {}, []
     targets = Counter()
+    layout = Layout()
+    selected = []
     compiler = None
     for crate, dependencies in DEPENDENCIES.items():
         path = directory / (crate + ".rto")
         if path.is_symlink() or not path.is_file():
             raise Refusal("missing regular baseline object for " + crate)
+
+        declared, references = set(), Counter()
 
         def visit(block, index, definition):
             declaration = definition["declaration"]
@@ -40,9 +47,13 @@ def inspect_baseline(directory):
             if key in definitions:
                 raise Refusal("duplicate baseline definition " + str(key))
             definitions[key] = (crate, block, index, _interface(declaration))
+            if linked is not None and key[1] in ITEMS:
+                selected.append((key[1], key[0], crate, definition))
+            declared.add(key)
+            layout.add(key, bytes(declaration["name"]), definition["contents"])
             for kind in ("pointers", "relocations"):
                 for reference in definition["contents"].get(kind, ()):
-                    targets[tuple(reference["target"])] += 1
+                    references[tuple(reference["target"])] += 1
 
         before = len(definitions)
         record = _read_object(path, limit=16 * 1024**2, visit=visit)
@@ -57,9 +68,13 @@ def inspect_baseline(directory):
             raise Refusal("baseline dependency versions differ for " + crate)
         versions[crate] = own
         rows = record.pop("imports")
+        declared.update(tuple(row["symbol"]) for row in rows)
+        require_declarations(crate, references, declared)
+        targets.update(references)
         imports.extend((crate, index, item) for index, item in enumerate(rows))
         objects.append({"crate": crate, **record, "definitions": len(definitions) - before, "imports": len(rows)})
 
+    layout.validate()
     # alloc imports allocator wrappers that the application supplies last.
     # Resolving while reading would miss these four reverse dependencies.
     edges = []
@@ -73,14 +88,15 @@ def inspect_baseline(directory):
         edges.append({"consumer": crate, "ordinal": ordinal, "provider": owner,
                       "block": block, "index": index, "declaration": item})
     missing = [{"target": list(key), "references": targets[key]}
-               for key in sorted(targets.keys() - definitions.keys())]
+               for key in sorted(targets.keys() - definitions.keys()) if key[0] != "Marker"]
     for record in objects:
         with (directory / (record["crate"] + ".rto")).open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != record["sha256"]:
                 raise Refusal("baseline object changed during inspection")
-    return {"kind": "rattle-baseline-declarations-v1", "outcome": "unproved",
+    extra = {} if linked is None else {"placement": compare_placement(selected, linked)}
+    return {**extra, "kind": "rattle-baseline-declarations-v2", "outcome": "unproved",
             "implementation": _implementation(), "objects": objects, "imports": edges,
-            "definitions": len(definitions), "references": sum(targets.values()),
+            "layout_bounds": asdict(layout), "definitions": len(definitions), "references": sum(targets.values()),
             "unresolved_targets": missing, "runtime_start_defined": ("Runtime", "Start") in definitions,
             "pending": ["runtime and loader", "target placement and reachability",
                         "kernel decoder and ABI correspondence", "compiler origin and optimized linking"]}

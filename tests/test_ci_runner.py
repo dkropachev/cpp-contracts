@@ -274,7 +274,12 @@ class ProofSelectionTests(unittest.TestCase):
     TOOL = 'test_verification.VerificationTests.test_actual_during_bazel_build_tool_change_invalidates_fresh_report'
     EXCEPTIONAL = 'test_preservation_full_mir.PreservationFullMirTests.test_original_exceptional_complete_state_to_actual_mir'
     SHARDS = {
-        'cli-positive': ('test_cli_proof.CliProofTests.test_real_cli_positive_and_freshness',),
+        'cli-positive': (
+            'test_cli_proof.CliProofTests.test_real_cli_positive_and_freshness',
+            'test_lifetime_native.NativeLifetimeTests.test_actual_body_closure_cleanup_and_independent_emitter',
+            'test_lifetime_native.NativeLifetimeTests.test_four_source_cleanup_paths_have_checked_nonvacuous_outcomes',
+            'test_lifetime_native.NativeLifetimeTests.test_native_double_cleanup_has_checked_model_witness_and_wrong_outcome_rejects',
+        ),
         'cli-violation': (
             'test_cli_proof.CliProofTests.test_real_cli_checked_violation',
             'test_pilot.PilotTests.test_real_component_proofs_preserve_unproved_executable_scope',
@@ -298,11 +303,17 @@ class ProofSelectionTests(unittest.TestCase):
         self.assertEqual(set(run_proof_ci.PROOF_SELECTIONS), set(ci.PROOF_SELECTIONS))
         self.assertEqual(ci.SUITES['proof'], ('test_cli_proof.py', 'test_verification.py', 'test_pilot.py'))
 
+    def test_cleanup_selection_retains_both_sources_and_the_shared_generator(self):
+        required = {"test_lifetime_native.py", "test_lifetime_components.py",
+                    "fixtures/lifetime-native/src/cases.cc", "fixtures/lifetime-native/support.hh"}
+        for selection in ("bounded", "cli-positive"):
+            self.assertTrue(required <= set(ci.registered_inputs("proof", proof_selection=selection)))
+
     def proof_fixture(self, root, selection, *, skipped=False, wrong_id=False, mutate_support=False):
         (root / 'environment').mkdir()
         (root / 'environment/toolchain.lock.json').write_bytes(b'{}')
         (root / 'tests').mkdir()
-        for name in (*ci.SUITES['proof'], *ci.SUPPORT['proof'], *ci.PROOF_SELECTION_INPUTS.get(selection, ())):
+        for name in (*ci.SUITES['proof'], *ci.SUPPORT['proof'], *ci.PROOF_SELECTION_INPUTS.get(selection or "bounded", ())):
             (root / 'tests' / name).parent.mkdir(parents=True, exist_ok=True)
             (root / 'tests' / name).write_text('# synthetic input identity: ' + name)
         expected = ci.PROOF_SELECTIONS[selection or 'bounded']
@@ -453,7 +464,7 @@ class ProofSelectionTests(unittest.TestCase):
             'fixtures/preservation/exceptional-scope.json', 'fixtures/preservation/exceptional-contracts.nonbinding.hpp'}
         self.assertEqual(set(ci.PROOF_SELECTION_INPUTS['preservation-exceptional']), required)
         self.assertTrue(required <= set(ci.registered_inputs('proof', proof_selection='preservation-exceptional')))
-        self.assertTrue(required.isdisjoint(ci.registered_inputs('proof')))
+        self.assertEqual(required.intersection(ci.registered_inputs('proof')), {'test_lifetime_components.py'})
         with tempfile.TemporaryDirectory() as temporary:
             code, output = self.proof_fixture(Path(temporary), 'preservation-exceptional', mutate_support=True)
             self.assertEqual(code, 2)

@@ -27,7 +27,7 @@ SOURCE_FILES = ("test_inventory_instantiated.py", "test_inventory.py", "test_con
     "test_durable_inventory.py", "test_native_macro_owners.py", "test_native_query_session.py",
     "test_composition.py", "test_composition_evidence.py", "test_composition_interfaces.py",
     "test_composition_literal.py", "test_composition_selected.py", "test_checked_interfaces.py",
-    "test_application_inputs.py",
+    "test_provider_evidence.py", "test_application_inputs.py",
     "test_annotation_session.py", "test_annotation_session_safety.py",
     "test_pilot_scope.py", "test_pilot_definition_map.py",
     "test_lifetime_entry.py", "test_lifetime_admissibility.py",
@@ -49,7 +49,12 @@ FULL_PROOF_FILES = ("test_pilot.py", "test_verification.py", "test_verification_
 # source mutation while the exact owned Bazel build is held. This does not
 # attest to Rattle/kernel child liveness. The full matrix remains manual.
 PROOF_SHARDS = {
-    "cli-positive": ("test_cli_proof.CliProofTests.test_real_cli_positive_and_freshness",),
+    "cli-positive": (
+        "test_cli_proof.CliProofTests.test_real_cli_positive_and_freshness",
+        "test_lifetime_native.NativeLifetimeTests.test_actual_body_closure_cleanup_and_independent_emitter",
+        "test_lifetime_native.NativeLifetimeTests.test_four_source_cleanup_paths_have_checked_nonvacuous_outcomes",
+        "test_lifetime_native.NativeLifetimeTests.test_native_double_cleanup_has_checked_model_witness_and_wrong_outcome_rejects",
+    ),
     "cli-violation": (
         "test_cli_proof.CliProofTests.test_real_cli_checked_violation",
         "test_pilot.PilotTests.test_real_component_proofs_preserve_unproved_executable_scope",
@@ -74,7 +79,11 @@ SUPPORT = {"source": ("contract_fixture.py", "cli_process.py", "isolated_case.py
            "proof": ("cli_process.py",), "full": ("cli_process.py",)}
 
 
+CLEANUP_INPUTS = ("test_lifetime_native.py", "test_lifetime_components.py",
+                  "fixtures/lifetime-native/src/cases.cc", "fixtures/lifetime-native/support.hh")
 PROOF_SELECTION_INPUTS = {
+    "bounded": CLEANUP_INPUTS,
+    "cli-positive": CLEANUP_INPUTS,
     "preservation-exceptional": ("test_preservation_full_mir.py", "test_lifetime_components.py",
         "fixtures/lifetime/driver.cc", "fixtures/lifetime/src/cases.cc",
         "fixtures/preservation/exceptional-scope.json", "fixtures/preservation/exceptional-contracts.nonbinding.hpp"),
