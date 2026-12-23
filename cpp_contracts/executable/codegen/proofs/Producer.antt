@@ -1,0 +1,64 @@
+-- Exact decoder data and the semantic evidence needed to produce a certificate.
+-- The backend argument is mandatory; native compiler output supplies no such term.
+from RattleGenerated.Prelude use ThisTarget
+mod Producer {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ
+from Rattle.artifact_certificate.specs.Compiling {𝓁} use Compiles, IsUsual, mir_file
+from Rattle.codegen.specs.Closed use IsClosed
+from Rattle.codegen.specs.Crate use Crate
+from Rattle.codegen.specs.Program use code_of, program_of
+from Rattle.encoding.specs.File use read_file
+from Rattle.link.specs.Loading use file_of
+from Rattle.linux.specs.Executable use IsCompiledFrom
+from RattleBehavior.Budget use RuntimeConfig
+from RattleLanguage.Limits use CompilationConfig
+from std.List use List, map
+from std.Option use Option, none, some, IsSome
+from std.Path use refl, ◌≡◌
+
+abbrev pub Payload : Type 0
+Payload = (CompilationConfig × ℕ) × (List Crate × List ℕ)
+
+-- This computes the full reference decoder. A proof of its success is required.
+abbrev pub answer : List ℕ → Option Payload
+answer input = read_file mir_file input
+
+pub value_of : (answer : Option Payload) → IsSome answer → Payload
+value_of none impossible = absurd impossible
+value_of (some value) _ = value
+
+pub value_agrees : (answer : Option Payload) (valid : IsSome answer)
+    → answer ≡ some (value_of answer valid)
+unfolding value_of
+value_agrees none impossible = absurd impossible
+value_agrees (some value) _ = refl
+
+pub record Decoded (input : List ℕ) : Type 0 where
+  pub value : Payload
+  pub agrees : answer input ≡ some value
+
+pub decode : (input : List ℕ) → IsSome (answer input) → Decoded input
+decode input valid = record {
+  value = value_of (answer input) valid;
+  agrees = value_agrees (answer input) valid;
+}
+
+-- Construct the exact Compiles record from decoded bytes and a checked backend
+-- refinement. All four decoded components come from the same decoder result.
+pub certify : {input output : List ℕ} (decoded : Decoded input)
+    (config : RuntimeConfig) → IsUsual config
+    → (IsClosed (program_of decoded.value.0.0 (map code_of decoded.value.1.0))
+        → IsCompiledFrom config
+            (program_of decoded.value.0.0 (map code_of decoded.value.1.0))
+            decoded.value.0.1 (file_of output))
+    → Compiles input output
+certify decoded config usual backend = record {
+  limits = decoded.value.0.0;
+  main = decoded.value.0.1;
+  crates = decoded.value.1.0;
+  hints = decoded.value.1.1;
+  is_mir = decoded.agrees;
+  config = config;
+  is_usual = usual;
+  is_compiled = backend;
+}
