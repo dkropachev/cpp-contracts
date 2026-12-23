@@ -1,6 +1,7 @@
 """Fresh source/contract obligation maps, without executing proof or build tools."""
 
 from dataclasses import asdict
+from pathlib import Path
 
 from cpp_contracts.inventory.extract import digest
 from cpp_contracts.lifetime import extension
@@ -61,6 +62,22 @@ def _map(ir, joined, target):
             "source_contract_outcome": "unproved", "executable_outcome": "unproved"}
 
 
+def _scope_report(ir, contracts, joined, targets, before):
+    selected = [_map(ir, joined, target) for target in targets]
+    inputs = {"ir": ir, "contracts": contracts}
+    return {"schema_version": 1, "kind": "pilot-source-scope", "outcome": "unproved",
+            "claim": "source/typed-contract obligation mapping only; no checked theorem",
+            "implementation": before, "inputs_fingerprint": digest(inputs), "targets": selected,
+            "profiles": [{"id": p["id"], "status": p["status"]} for p in ir["profiles"]],
+            "selected_definitions": ir.get("selected_definitions", []),
+            "executable": None, "checked_theorems": [],
+            "pending_edges": ["source contract and representation obligations", "AST-model correspondence",
+                              "IR/MIR correspondence", "checked dev/O3 backend and literal artifact",
+                              "ABI/link/runtime/loader", "constructed entry and process observation"],
+            "trusted_components": ir["trusted_components"],
+            "progress": "no termination, resource sufficiency or eventual-completion claim"}
+
+
 def assess_source_scope(source_root, compilation_database, profiles, toolchain_lock,
                         output_directory, *, targets, **options):
     """Retain fresh public lifetime extraction and exact typed source contracts.
@@ -76,19 +93,7 @@ def assess_source_scope(source_root, compilation_database, profiles, toolchain_l
     try:
         ir, contracts, joined = source_inputs(source_root, compilation_database, profiles,
                                               toolchain_lock, extension=extension(), **options)
-        selected = [_map(ir, joined, target) for target in targets]
-        inputs = {"ir": ir, "contracts": contracts}
-        report = {"schema_version": 1, "kind": "pilot-source-scope", "outcome": "unproved",
-                  "claim": "source/typed-contract obligation mapping only; no checked theorem",
-                  "implementation": before, "inputs_fingerprint": digest(inputs), "targets": selected,
-                  "profiles": [{"id": p["id"], "status": p["status"]} for p in ir["profiles"]],
-                  "selected_definitions": ir.get("selected_definitions", []),
-                  "executable": None, "checked_theorems": [],
-                  "pending_edges": ["source contract and representation obligations", "AST-model correspondence",
-                                    "IR/MIR correspondence", "checked dev/O3 backend and literal artifact",
-                                    "ABI/link/runtime/loader", "constructed entry and process observation"],
-                  "trusted_components": ir["trusted_components"],
-                  "progress": "no termination, resource sufficiency or eventual-completion claim"}
+        report = _scope_report(ir, contracts, joined, targets, before)
         fresh_ir, fresh_contracts, _ = source_inputs(source_root, compilation_database, profiles,
                                                     toolchain_lock, extension=extension(), **options)
         if digest({"ir": fresh_ir, "contracts": fresh_contracts}) != report["inputs_fingerprint"]:
@@ -109,20 +114,21 @@ def assess_source_scope(source_root, compilation_database, profiles, toolchain_l
 
 
 def require_current_source_scope(directory, source_root, compilation_database, profiles,
-                                 toolchain_lock, **options):
-    """Reparse exact current inputs; freshness is not semantic certification."""
+                                 toolchain_lock, *, targets, **options):
+    """Reparse the requested selection and compare every retained artifact."""
+    targets = _selection(targets)
     manifest, artifacts = load_run(directory)
-    report = artifacts.get("scope.json", {})
     if (manifest["command"] != "pilot-source-scope" or manifest["state"] != "completed"
-            or manifest["exit_code"] != 1 or report.get("kind") != "pilot-source-scope"
-            or report.get("outcome") != "unproved" or report.get("executable") is not None
-            or report.get("checked_theorems") != [] or report.get("implementation") != implementation_identity()):
+            or manifest["exit_code"] != 1 or manifest.get("source_root") != str(Path(source_root).resolve(strict=True))
+            or set(artifacts) != {"input-ir.json", "input-contracts.json", "scope.json"}):
         raise VerificationError("pilot source scope is incomplete or stale")
+    before = implementation_identity()
     ir, contracts, joined = source_inputs(source_root, compilation_database, profiles,
                                           toolchain_lock, extension=extension(), **options)
-    if digest({"ir": ir, "contracts": contracts}) != report["inputs_fingerprint"]:
-        raise VerificationError("pilot source/contract/profile/selection inputs are stale")
-    targets = _selection(Target(item["profile_id"], item["target_id"], item["role"]) for item in report["targets"])
-    if [_map(ir, joined, target) for target in targets] != report["targets"]:
-        raise VerificationError("pilot source obligation map differs from current source")
+    expected = _scope_report(ir, contracts, joined, targets, before)
+    for name, fresh in (("input-ir.json", ir), ("input-contracts.json", contracts), ("scope.json", expected)):
+        if digest(artifacts[name]) != digest(fresh):
+            raise VerificationError("pilot source scope differs from current inputs: " + name)
+    if before != implementation_identity():
+        raise VerificationError("pilot implementation changed during revalidation")
     return True

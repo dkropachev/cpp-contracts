@@ -29,8 +29,9 @@ definitions and source-located unsupported obligations. Supporting definitions
 remain outside annotation scope. An empty lowered dependency list does not
 establish closure when source lowering stopped. Missing source references stay
 explicit. The output has no checked theorems or executable, and its completed
-run returns 1. `require_current_source_scope` reparses the same inputs and
-selection to check freshness. The shared source APIs use Clang/native AST
+run returns 1. Pass the same explicit `targets` to `require_current_source_scope`.
+It reparses the inputs and compares the retained IR, typed contracts and
+complete map, including target roles, assumptions and pending obligations. The shared source APIs use Clang/native AST
 tooling. Neither pilot API checks a theorem, builds Rattle MIR/backend artifacts
 or executes the pilot, and an extracted body is not a proof.
 

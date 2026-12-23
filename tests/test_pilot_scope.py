@@ -1,5 +1,6 @@
 """Actual selected source maps and stale-input refusal, without proof jobs."""
 
+import hashlib
 import json
 from pathlib import Path
 import tempfile
@@ -53,10 +54,10 @@ class PilotScopeTests(unittest.TestCase):
         self.assertEqual(target["unselected_references"], [])
         self.assertEqual(target["contract"]["status"], "ready")
         self.assertEqual(json.loads((output / "run.json").read_text())["exit_code"], 1)
-        self.assertTrue(require_current_source_scope(output, *self.inputs,
+        self.assertTrue(require_current_source_scope(output, *self.inputs, targets=self.targets,
             selected_definitions=self.selected, **self.options))
         with self.assertRaises(VerificationError):
-            require_current_source_scope(output, *self.inputs, **self.options)
+            require_current_source_scope(output, *self.inputs, targets=self.targets, **self.options)
         for path, change in (
             (self.root / "src/entry.cc", lambda s: s.replace("plus(n)", "plus(n) + 1u")),
             (self.header, lambda s: s.replace("2u", "3u")),
@@ -68,12 +69,39 @@ class PilotScopeTests(unittest.TestCase):
                 try:
                     path.write_text(change(original))
                     with self.assertRaises(VerificationError):
-                        require_current_source_scope(output, *self.inputs,
+                        require_current_source_scope(output, *self.inputs, targets=self.targets,
                             selected_definitions=self.selected, **self.options)
                 finally:
                     path.write_text(original)
-        self.assertTrue(require_current_source_scope(output, *self.inputs,
+        self.assertTrue(require_current_source_scope(output, *self.inputs, targets=self.targets,
             selected_definitions=self.selected, **self.options))
+
+    def test_rehashed_artifacts_and_relabelled_selection_do_not_replace_actual_inputs(self):
+        output = self.root / "build/replay"
+        assess_source_scope(*self.inputs, output, targets=self.targets, **self.options)
+        other = (Target("c++23-dev", self.entry["id"], "integration-probe"),)
+        with self.assertRaises(VerificationError):
+            require_current_source_scope(output, *self.inputs, targets=other, **self.options)
+        manifest = output / "run.json"
+        original = manifest.read_bytes()
+        for name, field, replacement in (
+            ("input-ir.json", "profiles", []),
+            ("input-contracts.json", "profiles", []),
+            ("scope.json", "pending_edges", []),
+            ("scope.json", "progress", "proved"),
+            ("scope.json", "trusted_components", ["substituted"]),
+        ):
+            with self.subTest(name=name, field=field):
+                path = output / name
+                data = path.read_bytes()
+                path.write_text(json.dumps({**json.loads(data), field: replacement}))
+                updated = json.loads(original)
+                updated["artifacts"][name] = hashlib.sha256(path.read_bytes()).hexdigest()
+                manifest.write_text(json.dumps(updated))
+                with self.assertRaisesRegex(VerificationError, name):
+                    require_current_source_scope(output, *self.inputs, targets=self.targets, **self.options)
+                path.write_bytes(data)
+                manifest.write_bytes(original)
 
     def test_missing_support_is_unselected_instead_of_an_assumed_callee(self):
         report = assess_source_scope(*self.inputs, self.root / "build/missing", targets=self.targets, **self.options)
