@@ -3,6 +3,7 @@
 from collections import Counter
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -12,9 +13,12 @@ from cpp_contracts.contracts import scaffold
 from cpp_contracts.executable.codegen.actions import (
     action_graph, input_snapshot, mir_arguments, sha256, verdict_action,
 )
+from cpp_contracts.executable.codegen.closure import kernel_cache_closure
 from cpp_contracts.executable.codegen.entry import EntryConfig, ObservableScalarStrategy
+from cpp_contracts.executable.codegen.theorem import match_theorem_layers
 from cpp_contracts.executable.composition.baseline import DEPENDENCIES, inspect_baseline
 from cpp_contracts.executable.composition.calls import materialize_closed_calls
+from cpp_contracts.executable.composition.evidence import CALL_ROOTS, _parse_kernel_log
 from cpp_contracts.executable.composition.elf import rattle_load_layout
 from cpp_contracts.executable.composition.rto import Refusal, reify_object
 from cpp_contracts.executable.composition.selected import selected_signatures
@@ -227,6 +231,31 @@ class ClosedCallTests(unittest.TestCase):
         self.assertEqual(set(bodies), {n for n in inputs if n.endswith(".rtb")})
         return names
 
+    def check_program(self, graph, root, mir, names):
+        layers = match_theorem_layers(mir, [root / n for n in names], main_crate="calls")
+        save(self.out / "layers.json", layers)
+        caches = kernel_cache_closure(graph, target="//:calls")["kernel_inputs"]
+        self.assertEqual(len(caches), 23)
+        before = input_snapshot(root, {"inputs": caches})
+        log = self.out / "program.log"
+        show = [word for name in CALL_ROOTS for word in ("--show", name)]
+        run = invoke([self.tools.antt_core, "--kernel", "both", "-j", "2", "--process-memory", "10GiB",
+                      "--step-limit", "200000000", "--allow-native-ext", "nat,list,char,string", *show, *caches],
+                     root, log, timeout=1800)
+        save(self.out / "program.json", {"run": run, "inputs": before, "outcome": "unproved"})
+        after = input_snapshot(root, {"inputs": caches})
+        save(self.out / "program-after.json", after)
+        self.assertEqual(after, before)
+        terms = _parse_kernel_log(log.read_text(), CALL_ROOTS, exit_code=run["exit_code"], cache_count=len(caches))
+        save(self.out / "statements.json", terms)
+        program = terms["terms"][-1]["statement"]
+        self.assertIn('"RattleGuarantees.Verified.IsVerified"', program)
+        self.assertIn('"RattleLanguage.Target.x86_64"', program)
+        self.assertIn(f'(\\nat {layers["main"]}) ("Rattle-calls-contracts.main-guarantee"', program)
+        expected = [row["crate"] + ("" if row["lower"] is None else f'-lower{row["lower"]}')
+                    for row in layers["ordered_layers"]]
+        self.assertEqual(re.findall(r'"Quoted-([^"]+)\.code"', program), expected)
+
     def test_selected_call_verdict_and_baseline_objects(self):
         self.generate()
         self.baseline()
@@ -272,3 +301,5 @@ class ClosedCallTests(unittest.TestCase):
         save(self.out / "verdict-inputs.json", {"action": action, "inputs": inputs,
             "compiler": sha256(root / argv[0]), "outcome": "unproved",
             "scope": "MIR verdict and separate baseline objects. No origin or process theorem."})
+        self.check_program(graph, root, mir, names)
+        self.assertEqual(input_snapshot(root, action), inputs)
