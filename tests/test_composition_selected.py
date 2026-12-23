@@ -4,12 +4,14 @@ from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from cpp_contracts.executable.composition import CompositionError
+from cpp_contracts.executable.composition.elf import ELFError, rattle_load_layout
 from cpp_contracts.executable.composition.selected import (
     Scalar, SelectedAbi, prepare_selected_composition, revalidate_selected,
     selected_signatures,
@@ -18,6 +20,45 @@ from cpp_contracts.executable.composition.selected import (
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def load_stimulus():
+    """Synthetic load headers with one relative pointer and no instructions."""
+    image = bytearray(0x5000)
+    image[:7] = b"\x7fELF\x02\x01\x01"
+    struct.pack_into("<HHIQQQIHHHHHH", image, 16, 3, 62, 1, 0x3010, 64, 0, 0, 64, 56, 7, 0, 0, 0)
+    for i, (kind, flags, start, size, mem, align) in enumerate([
+            (6, 4, 64, 392, 392, 8), (1, 4, 0, 12288, 12288, 4096),
+            (1, 5, 12288, 4096, 4096, 4096), (1, 6, 16384, 4096, 8192, 4096),
+            (2, 4, 520, 160, 160, 8), (0x6474E551, 6, 0, 0, 0, 0),
+            (4, 4, 456, 24, 24, 4)]):
+        struct.pack_into("<IIQQQQQQ", image, 64 + i * 56, kind, flags, start, start, start, size, mem, align)
+    struct.pack_into("<IIII", image, 504, 1, 1, 0, 0)
+    for i, (tag, value) in enumerate([(0x6FFFFFFB, 0x8000000), (7, 4096), (8, 24), (9, 24),
+                                      (6, 480), (11, 24), (5, 680), (10, 1), (4, 504), (0, 0)]):
+        struct.pack_into("<QQ", image, 520 + i * 16, tag, value)
+    struct.pack_into("<QQQ", image, 4096, 16384, 8, 12288)
+    return image
+
+
+class LoadLayoutTests(unittest.TestCase):
+    def test_load_checks_keep_pointer_targets_unproved(self):
+        image = load_stimulus()
+        result = rattle_load_layout(image)
+        self.assertEqual(result["outcome"], "unproved")
+        self.assertEqual(result["relative_pointer_count"], 1)
+        image[4112] ^= 1
+        self.assertNotEqual(result["pointer_table_sha256"], rattle_load_layout(image)["pointer_table_sha256"])
+
+    def test_foreign_header_permissions_mapping_and_relative_entries_are_rejected(self):
+        for at, fmt, value in [(16, "H", 2), (24, "Q", 0x4000), (180, "I", 7), (208, "Q", 0),
+                               (236, "I", 1), (348, "I", 7), (524, "I", 1), (544, "Q", 0),
+                               (560, "Q", 25), (560, "Q", 24 * 256), (576, "Q", 16),
+                               (4096, "Q", 0x3000), (4096, "Q", 0x4ff9), (4104, "Q", 1 << 32 | 8)]:
+            with self.subTest(at=at, value=value), self.assertRaises(ELFError):
+                image = load_stimulus()
+                struct.pack_into("<" + fmt, image, at, value)
+                rattle_load_layout(image)
 
 
 class SelectedCompositionTests(unittest.TestCase):
@@ -58,7 +99,10 @@ class SelectedCompositionTests(unittest.TestCase):
         artifacts = {}
         for name in ("calls", "calls.verdict", "calls.theorem", "calls.mir"):
             path = self.run / name
-            path.write_text("synthetic artifact bytes")
+            if name in ("calls", "calls.verdict"):
+                path.write_bytes(load_stimulus())
+            else:
+                path.write_text("synthetic artifact bytes")
             artifacts[name] = {"path": str(path), "sha256": digest(path)}
         receipt = {"materialization": str(self.project / "materialization.json"),
                    "selected_verdict_action": action, "execution_root": str(self.execution), "artifacts": artifacts}
@@ -143,6 +187,17 @@ class SelectedCompositionTests(unittest.TestCase):
             graph["actions"][0]["arguments"][5], graph["actions"][0]["arguments"][3])
         graph_path.write_text(json.dumps(graph))
         self.assertFalse(revalidate_selected(report, **self.arguments)["current"])
+
+    def test_matching_rehashed_executable_and_verdict_cannot_hide_bad_layout(self):
+        receipt = json.loads((self.run / "status.json").read_text())
+        for name in ("calls", "calls.verdict"):
+            image = load_stimulus()
+            image[180] = 7
+            (self.run / name).write_bytes(image)
+            receipt["artifacts"][name]["sha256"] = digest(self.run / name)
+        (self.run / "status.json").write_text(json.dumps(receipt))
+        with self.assertRaisesRegex(CompositionError, "load layout"):
+            self.prepare()
 
     def test_object_and_assembler_model_sources_are_in_freshness_scope(self):
         report = self.prepare()

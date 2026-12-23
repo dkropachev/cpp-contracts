@@ -11,6 +11,7 @@ import json
 from pathlib import Path
 import re
 
+from .elf import ELFError, rattle_load_layout
 from .capture import CompositionError, RATTLE_REVISION, ROUTE, _implementation, _models
 
 
@@ -146,6 +147,12 @@ def _snapshot(positive_run, kernel_audit, rattle_root, abi, external_models):
         raise CompositionError("actual retained executable/MIR/proof artifact changed")
     if artifacts["calls"]["sha256"] != artifacts["calls.verdict"]["sha256"]:
         raise CompositionError("published bytes differ from actual verdict bytes")
+    try:
+        layout = rattle_load_layout(Path(artifacts["calls"]["path"]).read_bytes())
+    except (ELFError, UnicodeError) as error:
+        raise CompositionError("selected call executable has no matching Rattle load layout") from error
+    if layout["sha256"] != artifacts["calls"]["sha256"]:
+        raise CompositionError("selected executable changed during load inspection")
     if not isinstance(external_models, dict) or any(not isinstance(name, str) or not name for name in external_models):
         raise CompositionError("external models need explicit nonempty names")
     models = _models(rattle_root)
@@ -161,7 +168,7 @@ def _snapshot(positive_run, kernel_audit, rattle_root, abi, external_models):
             "generated_inputs": generated, "source_generated_inputs": observed,
             "source_binding": materialization["source_binding"], "source_manifest": materialization["source_manifest"],
             "ordered_actual_MIR_link_inputs": ordered, "actual_verdict_action": action,
-            "artifacts": artifacts, "rattle_models": models,
+            "artifacts": artifacts, "rattle_load_layout": layout, "rattle_models": models,
             "external_models": {name: _file(path) for name, path in sorted(external_models.items())},
             "owned_model": _file(Path(__file__).with_name("model") / "Lib.antt"),
             "implementation": _implementation()}

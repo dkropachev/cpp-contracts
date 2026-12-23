@@ -79,11 +79,16 @@ types it used. `IsClosed` also covers generic method targets, function pointers
 and static function references. A list of ordinary direct-call names is
 insufficient. These predicates are not yet checked by this collector.
 
-The ELF reader only observes the ELF64 little-endian x86-64 envelope, segment
-ranges, interpreter and dynamic entries. A PT_DYNAMIC segment is compatible
-with Rattle's static PIE and is not by itself evidence of foreign libraries.
-A PT_INTERP or DT_NEEDED entry exposes an unsupported dynamic-loader boundary.
-The reader establishes no instruction semantics, link closure or loader proof.
+The ELF reader compares the x86-64 static PIE load layout to the pinned
+Rattle linker in `backend/link/src/elf.rt`. It checks the seven ordered
+program headers, file-backed entry, page boundaries, dynamic table, empty
+dynamic symbols and the relative relocation records. Each pointer write
+must fit in the writable data bytes. A matching layout leaves target words,
+symbol placement, loading and execution unproved. The selected call collector
+rejects a different layout even if executable and verdict digests agree.
+The general collector retains unsupported envelopes as diagnostics. The
+model snapshot includes `x86-model/` and `rattle/compiler/limits/` so a
+change to loader semantics or image limits invalidates the inputs.
 
 ## Runtime and external boundaries
 
