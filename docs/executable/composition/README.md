@@ -147,3 +147,107 @@ or resource failure does not. Materialization returns `unproved`. A successful
 cross-crate MIR check still leaves the concrete ABI/backend/process theorem and
 the emitted-machine relation conditional. The current public source operand
 component joins this exact leaf to the original restricted C++ AST model.
+
+## Selected typed ABI and checked call evidence
+
+The retained dev example uses `main → bridge.forward → leaf.verified`. Leaf
+and bridge take and return `u32`; main takes no parameter and returns `u8`.
+The call at input 41 remains observable. Its actual build, verdict, action
+graph capture and MIR replay passed. The selected action graph has 48 producer
+actions and 464 edges; its complete kernel input closure has 23 directories.
+Both kernels completed those inputs with no limited task, and all 15 selected
+root statements have `axioms: none`. The **whole kernel command exited 1**:
+its final global guard rejected loaded `Prim.Axiom.ac` and `Prim.Axiom.lem`.
+The scoped root evidence and that whole-command failure are retained separately.
+
+The real wrong-bridge negative adds one after the checked leaf call while
+retaining the original universal postcondition. Rattle rejected its return
+goal with input 0, leaf result 1 and bridge result 2. All positive inputs,
+artifacts and 23 proof-cache inventories remained unchanged. The exact positive
+ELF also returned 42 in one constrained functional observation. That single
+observation is not a compiler or ABI theorem.
+
+`prepare_selected_composition` derives ordered MIR/proof inputs from the
+actual selected verdict action, checks the selected source headers, and binds
+the actual printed `IsVerified` context: main ID, quoted crates and limits.
+It prepares [model/Lib.antt](../../../cpp_contracts/executable/composition/model/Lib.antt)
+against the pinned upstream ABI definitions. All eleven obligations have now checked with both kernels and `axioms: none`.
+The full producer closure contains 53 kernel inputs (120 actions, 2731 edges).
+Both phases completed without limited tasks. The whole command exited 1 on
+the final global `Prim.Axiom.ac`/`Prim.Axiom.lem` guard; this failure is retained
+separately from the scoped terms. Their scope is:
+
+| Selected boundary | Actual pinned model and obligation |
+| --- | --- |
+| `u32 → u32` leaf and bridge | `Internal.Frame.signature_for` gives one word parameter and one word result, independently of generic layout answers. |
+| Argument/result carriers | `Convention.word_register 0 = Rdi`, `result_register 0 = Rax`, and the scalar signature spills no argument. |
+| Scalar layout | `Convention.type_size` gives four bytes for `u32` and one for `u8` on x86-64. |
+| Call entry/return | `Convention.IsStart` requires `rsp % 16 = 8`, valid argument representation, generic tables, TLS and stack-limit conditions. `HasReturned` requires the result representation, return address, stack restoration and preserved registers. |
+| Link interface | The actual upstream `CanLink` requires placement and unique definitions, runtime `Start`, complete declaration equality for imports, all relocation/pointer targets and reachability. Its full predicate is an explicit premise until actual objects are exported. |
+
+This is Rattle's direct-call convention, shared across optimization levels.
+It does not assert that a foreign C++/System V call can use it. The compiler's
+preservation of this convention and the equality of its actual objects to the
+model inputs remain explicit conditional dependencies; the actual internal
+callee bodies are checked and are never replaced by callee assumptions.
+
+The new API takes `positive_run`, `kernel_audit`, `rattle_root`, a fresh
+`directory`, a `SelectedAbi` profile and explicitly named `external_models`.
+`revalidate_selected` checks those current inputs again. Runtime body/proof
+bytes, argument order and repetition, source/specification bindings, ABI
+settings, external models, all selected backend sources and the owned model
+implementation participate in freshness. A matching snapshot leaves the
+conditional result `unproved`. Model proof success must be established by an
+actual checker invocation; no JSON status is a premise.
+
+The prepared model-only check uses existing upstream model contracts read-only,
+with at most two CPUs, 4 GiB and 120 seconds per proof attempt (600-second outer
+bound). It requires no compiler build, MIR rerun or cache copying. Source/profile
+correspondence uses issue 15's public scalar operand API at `8fb3426` for this
+exact generated scalar program.
+Allocation and system calls retain the pinned runtime/host assumptions;
+ordinary C++ unwinding, foreign code and user assembly remain unsupported.
+
+
+## Composing current source and model components
+
+`compose_selected_evidence` extends the selected preparation with
+`call_kernel_run`, `model_kernel_run`, `source_operand_report` and concrete
+public `AnTTTools`. It reads the actual retained BOTH-kernel transcripts,
+extracts all 15 call roots and 11 scalar ABI roots, checks complete current
+cache inventories and preserves each whole-command exit. A selected term with
+an axiom, a missing phase, a limited task or another failure is rejected.
+Neither a saved `status` nor an edited `outcome` supplies a theorem.
+
+For source correspondence the API calls
+`preservation.operand.require_current_scalar_operand_inputs`. It compares the
+full original source binding, typed contract, canonical target, profile and
+observing contexts, and checks that the imported `Lib.antt` and `Scalar.antt`
+are the byte-unaltered selected leaf operands. The three actual source roots
+relate the independent AST model, verification IR and `Rattle.leaf.specs.source`
+for every uint32 input, including wraparound. Their whole source kernel commands
+passed with no axioms. Source parsing, restricted AST-model adequacy, reification,
+installed kernels/native extensions and retained execution/publication remain
+explicit trusted bridges.
+
+The resulting chain joins that source-model equality to the checked leaf,
+forwarder and nonempty main contracts, and retains the upstream direct-call
+scalar ABI facts. It returns global `unproved` with conditional applicability.
+It does not construct `CanLink` for actual emitted objects. The exact backend
+certificate still needs literal actual17 MIR/ELF `Compiles`, including MIR
+`read_file` equality and `is_compiled`, then `IsBuiltFrom`; its decoded
+limits/main/crates/hints/configuration must join the selected `Program.theorem`.
+Actual `CanLink`, `IsLinked` and `IsCompiledFrom` witnesses, exported object
+layouts, signatures, relocation targets and ABI equality also remain conditional. Issue 16's mathematical model context and certificate
+consumer do not supply those missing witnesses.
+
+`revalidate_composed` repeats the public source freshness check, rehashes all
+selected cache and transcript inputs, and revalidates the selected source,
+runtime, ordered link inputs, external models and typed ABI. Any changed
+component invalidates the chain. It always returns `unproved`; the one native
+exit-42 observation is not an input. No additional proof, compiler or native
+execution occurs during composition or freshness checking. Consumers must
+select the same pinned libclang (the retained binding records its exact path
+and bytes); the public freshness API rejects another installed libclang even
+when its release version matches. Independent reviews
+remain 0/3 and issue 17 acceptance remains open.
