@@ -50,6 +50,32 @@ class DurableStorageTests(unittest.TestCase):
         with self.assertRaisesRegex(DurableError, 'order'):
             list(array)
 
+    def test_finalize_reuses_rows_across_key_pages_and_profiles(self):
+        storage = _Storage(self.database)
+        entries, _ = storage.profile('dev', {})
+        other, _ = storage.profile('debug', {})
+        other['x'] = {'id': 'x'}
+        expected = [{'id': f'clang:{i:04d}', 'line': i} for i in range(257)]
+        for entry in reversed(expected):
+            entries[entry['id']] = entry
+        storage.checkpoint()
+        functions = storage.functions('dev', entries)
+        self.assertEqual(len(entries), 0)
+        self.assertEqual(list(functions), expected)
+        self.assertEqual(other['x'], {'id': 'x'})
+        functions[128] = {**functions[128], 'profile_visibility': {'dev': 'visible'}}
+        storage.flush()
+        self.assertEqual(functions[128]['profile_visibility'], {'dev': 'visible'})
+        self.assertEqual(functions[129], expected[129])
+
+    def test_finalize_preserves_record_corruption_checks(self):
+        storage = _Storage(self.database)
+        entries, _ = storage.profile('dev', {})
+        entries['x'] = {'id': 'x'}
+        self.database.connection.execute("UPDATE records SET payload='{}'")
+        with self.assertRaisesRegex(DurableError, 'corrupt'):
+            list(storage.functions('dev', entries))
+
     def test_full_record_corruption_and_missing_journal_refused(self):
         array = _DiskList(self.database, 'commands')
         array.append({'all': {'receipt': [1, 2]}})

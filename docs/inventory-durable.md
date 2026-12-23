@@ -26,8 +26,12 @@ report; annotation consumers reject failed profiles, as the ordinary APIs do.
 
 Storage uses SQLite for canonical entries, the defaulted-declaration collision
 index, dependencies, complete ordered TU evidence and final functions. Completed
-TU writes commit together. Native parsing and per-TU extraction retain their
-existing resource needs; only profile accumulation moves to disk. The original
+TU writes commit together. Once a profile is finalized, its function rows move
+from the canonical ID index into the ordered function array. Each row keeps its
+payload and checksum until the profile visibility update.
+
+Native parsing and per-TU extraction retain their existing resource needs.
+Only profile accumulation moves to disk. The original
 full record fields remain in storage and in `inventory.json.gz`. A canonical
 stream encoder computes the exact ordinary logical profile input fingerprint
 without constructing the entire JSON string in memory. After final validation,

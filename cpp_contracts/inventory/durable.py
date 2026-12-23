@@ -168,6 +168,18 @@ class _Database:
             for row in rows:
                 yield row[0]
 
+    def move_to_array(self, source, destination):
+        # Finalization no longer needs the ID index. Reuse its rows in
+        # canonical key order, keeping each payload and its original checksum.
+        # keys() closes each page cursor before we update that page.
+        count = self.count(source)
+        moved = self.connection.executemany(
+            "UPDATE records SET collection=?, key=? WHERE collection=? AND key=?",
+            ((destination, f"{index:09d}", source, key)
+             for index, key in enumerate(self.keys(source))))
+        if moved.rowcount != count:
+            raise DurableError("incomplete durable function transfer")
+
     def count(self, collection):
         return self.connection.execute("SELECT count(*) FROM records WHERE collection=?", (collection,)).fetchone()[0]
 
@@ -282,10 +294,9 @@ class _Storage:
                 _DiskMap(self.database, identifier + ":dependencies"))
 
     def functions(self, identifier, entries):
-        result = self.array(identifier + ":functions")
-        for entry in entries.values():
-            result.append(entry)
-        return result
+        collection = identifier + ":functions"
+        self.database.move_to_array(entries.collection, collection)
+        return self.array(collection)
 
     def checkpoint(self):
         for value in self.lists:
