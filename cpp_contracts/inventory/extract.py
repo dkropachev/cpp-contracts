@@ -954,6 +954,22 @@ def _finish(entries, dependencies, source, *, stream_digest=None):
             if file["path"] in snapshots and snapshots[file["path"]] != file["sha256"]:
                 raise InventoryError(f"source changed between translation units: {file['path']}")
             snapshots[file["path"]] = file["sha256"]
+
+    # Context rows are complete for this profile. Keep only a few path unions
+    # and fingerprints so durable inventory can still stream the file records.
+    @lru_cache(maxsize=8)
+    def dependency_summary(contexts):
+        paths = set()
+
+        def records():
+            for context in contexts:
+                files = dependencies[context]
+                paths.update(file["path"] for file in files)
+                yield {"translation_unit": context, "files": files}
+
+        fingerprint = digest(list(records())) if stream_digest is None else stream_digest(records())
+        return sorted(paths), fingerprint
+
     for entry in entries.values():
         entry["declarations"].sort(key=lambda item: (item["location"]["file"] or "", item["location"]["offset"]))
         definitions = [item for item in entry["declarations"] if item["is_definition"]]
@@ -961,15 +977,10 @@ def _finish(entries, dependencies, source, *, stream_digest=None):
         entry["ownership"] = "definition" if definitions else "declaration"
         files = {item["location"]["file"] for item in entry["declarations"]}
         entry["source_fingerprint"] = digest([{"path": filename, "sha256": snapshots[filename]} for filename in sorted(files)])
-        entry["dependencies"] = sorted({dep["path"] for tu in entry["translation_units"] for dep in dependencies[tu]})
-        contexts = sorted(entry["translation_units"])
-        if stream_digest is None:
-            entry["dependency_fingerprint"] = digest([
-                {"translation_unit": tu, "files": dependencies[tu]} for tu in contexts])
-        else:
-            entry["dependency_fingerprint"] = stream_digest(
-                {"translation_unit": tu, "files": dependencies[tu]} for tu in contexts)
         entry["translation_units"].sort()
+        paths, fingerprint = dependency_summary(tuple(entry["translation_units"]))
+        entry["dependencies"] = paths.copy()
+        entry["dependency_fingerprint"] = fingerprint
         entries[entry["id"]] = entry
 
 

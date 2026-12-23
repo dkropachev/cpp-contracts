@@ -127,6 +127,49 @@ class DurableStorageTests(unittest.TestCase):
         self.assertEqual(actual, expected)
         self.assertLess(peak, 1024 * 1024)
 
+    def test_finish_reuses_only_matching_command_sequences(self):
+        header = {'path': 'api.hh', 'sha256': 'a'}
+        extra = {'path': 'extra.hh', 'sha256': 'b'}
+        rows = {'a': [header], 'b': [header, extra, extra], 'c': [header, extra, extra]}
+        storage = _Storage(self.database)
+        disk, dependencies = storage.profile('dev', {})
+        dependencies.update(rows)
+        for entries, deps, stream in ((_Entries(), rows, None), (disk, dependencies, storage.array_digest)):
+            with self.subTest(durable=stream is not None):
+                for key, contexts, file in (('x', ['b', 'a'], header), ('y', ['a', 'c'], header),
+                                            ('z', ['a', 'b'], extra)):
+                    declaration = {'location': {'file': file['path'], 'offset': 1}, 'is_definition': True}
+                    entries[key] = {'id': key, 'translation_units': contexts, 'declarations': [declaration]}
+                with patch.object(self.database, 'get', wraps=self.database.get) as get:
+                    _finish(entries, deps, None, stream_digest=stream)
+                if stream:
+                    # One snapshot pass, then one read per context on each of two misses.
+                    reads = [json.loads(key) for (collection, key), _ in get.call_args_list
+                             if collection == dependencies.collection]
+                    self.assertCountEqual(reads, ['a', 'b', 'c', 'a', 'b', 'a', 'c'])
+                for key, contexts in (('x', ['a', 'b']), ('y', ['a', 'c']), ('z', ['a', 'b'])):
+                    entry = entries[key]
+                    self.assertEqual(entry['translation_units'], contexts)
+                    self.assertEqual(entry['dependencies'], ['api.hh', 'extra.hh'])
+                    self.assertEqual(entry['dependency_fingerprint'], digest([
+                        {'translation_unit': context, 'files': rows[context]} for context in contexts]))
+                self.assertEqual(entries['x']['source_fingerprint'], digest([header]))
+                self.assertEqual(entries['z']['source_fingerprint'], digest([extra]))
+                self.assertIsNot(entries['x']['dependencies'], entries['z']['dependencies'])
+
+    def test_finish_rechecks_all_snapshot_hashes_across_profiles(self):
+        entry = {'id': 'x', 'translation_units': ['a'], 'declarations': [
+            {'location': {'file': 'api.hh', 'offset': 1}, 'is_definition': True}]}
+        rows = {'a': [{'path': 'api.hh', 'sha256': 'old'}]}
+        _finish({'x': entry}, rows, None)
+        previous = entry['dependency_fingerprint']
+        rows['a'][0]['sha256'] = 'new'
+        _finish({'x': entry}, rows, None)
+        self.assertNotEqual(entry['dependency_fingerprint'], previous)
+        rows['unused'] = [{'path': 'api.hh', 'sha256': 'old'}]
+        with self.assertRaisesRegex(ValueError, 'source changed between translation units'):
+            _finish({'x': entry}, rows, None)
+
     def test_existing_merge_conflict_and_defaulted_collision_rules(self):
         disk = _DiskEntries(self.database, 'entries')
         base = {'id': 'clang:a', 'usr': 'u', 'classification': 'defaulted', 'kind': 'CXXConstructor',
