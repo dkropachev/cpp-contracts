@@ -2,7 +2,8 @@
 
 The symbol selection is untrusted. The kernel checks the ELF parse, instruction
 bytes, relative destination and register transfer to the Linux exit model.
-Reaching the call, stack safety, the return and process exit remain open.
+The stack trace uses explicit translation and memory replies. Reaching the
+call, general stack safety and process exit remain open.
 """
 
 import json
@@ -20,11 +21,35 @@ from .entry import EntryConfig
 
 ROOTS = ("source_contract", "entry_precondition", "entry_contract", "parses",
          "executable_range", "decodes_load", "decodes_return", "writes_result",
-         "decodes_call", "targets_main", "decodes_exit", "exit_argument")
-SCOPE = "literal main and direct call with conditional exit_group argument"
+         "decodes_call", "targets_main", "decodes_exit", "exit_argument", "stack_result")
+SCOPE = "literal scalar call, stack return and syscall dispatch at a selected mapping"
 PENDING = ("symbol selection and instruction boundaries", "reachability from _start",
-           "CALL and RET stack semantics with RAX preserved", "system entry and process semantics")
-IMPORTS = """from X86.Base.Bits use Byte, ofNat, toNat
+           "loader placement, stack translation and memory replies", "instruction fetch and interference",
+           "seccomp, Linux process effects and termination")
+STACK = Path(__file__).parent / "proofs" / "Stack.antt"
+IMPORTS = """from X86.Base.Address use Loc, Loc-place, Contents, Contents-write, Contents-read
+from X86.Base.Size use Size32Up
+from X86.Config.Choice use Choice
+from X86.Machine.Memory use Fence, StoreKind
+from X86.Machine.Prog use Prog
+from X86.Machine.Request use Req, Req-Ans
+from X86.State.Regs.Gpr use rsp
+from X86.State.Segment use Selector-ofBits, flatCode64, flatData, ring3
+from X86.State.Control use SystemFlags-ofBits
+from X86.State.Translation use AccessKind, Privilege, Translation
+from X86User.Abi.ElfNumbers use USER_CS, USER_DS, X86_EFLAGS_IF
+from X86User.Exec.SystemRegs use UserConfig-systemRegs
+from X86User.Machine.UserConfig use UserConfig
+from X86.Config.Config use Vendor
+from X86.State.Regs use HiddenRegs-initial
+from X86.State.Mode use Regs-inUserMode
+from X86User.Machine.Entry use syscallContext
+from X86User.Abi.Limits use ELF_ET_DYN_BASE
+from X86User.Linux.Kernel use dispatch as linux_dispatch
+from X86User.Linux.Return use syscallReturn
+from X86User.Linux.Monad use toWord
+from X86User.Machine.KernelProg use bind as kernel_bind
+from X86.Base.Bits use Byte, ofNat, toNat
 from X86.Base.Size use Size, Size16Up
 from X86.Base.Table use get, set
 from X86.Config.Config use CpuModel
@@ -183,7 +208,13 @@ pub exit_argument : (cpu : CpuModel) (r caller : Regs) (A : Allocator) (scope : 
     × (doSyscall A scope i sys.user Sysno.exit_group ≡ exitGroup i (ExitStatus.exited (ofNat 8 status)))
 unfolding x86_user_unfold
 exit_argument cpu r caller A scope i = (_, refl, _, refl, _, refl, refl, refl)
-"""
+
+abbrev site_address : ℕ
+site_address = {site}
+
+abbrev main_address : ℕ
+main_address = {pc}
+""" + STACK.read_text()
 
 
 def _models(root):

@@ -30,7 +30,9 @@ def action_graph(text):
     return graph
 
 
-def verdict_action(graph):
+def verdict_action(graph, *, crate="checked"):
+    if crate not in ("checked", "calls"):
+        raise BackendError("unsupported closed program target")
     fragments = {str(item["id"]): item for item in graph.get("pathFragments", [])}
 
     def path(identifier, visiting=()):
@@ -49,17 +51,17 @@ def verdict_action(graph):
     targets = {str(item["id"]): item["label"] for item in graph.get("targets", [])}
     candidates = [item for item in graph.get("actions", [])
                   if item.get("mnemonic") == "RattleVerdict"
-                  and targets.get(str(item.get("targetId"))) == "//:checked"
-                  and any(artifacts.get(str(identifier), "").endswith("/checked.verdict")
+                  and targets.get(str(item.get("targetId"))) == "//:" + crate
+                  and any(artifacts.get(str(identifier), "").endswith("/" + crate + ".verdict")
                           for identifier in item.get("outputIds", []))]
     if len(candidates) != 1:
-        raise BackendError("expected exactly one closed checked verdict action")
+        raise BackendError("expected exactly one closed verdict action")
     action = candidates[0]
     arguments = action.get("arguments")
     if (not isinstance(arguments, list) or len(arguments) < 4
             or any(not isinstance(word, str) for word in arguments)
             or arguments[1] != "verdict"
-            or any(word in arguments for word in ("--unproved", "--image", "--axiom", "--trial", "--only", "--sliced"))
+            or any(word in arguments for word in ("--unproved", "--unproved-module", "--image", "--axiom", "--trial", "--only", "--sliced"))
             or arguments.count("--output") != 1):
         raise BackendError("action is not the supported unsliced closed verdict")
     sets = {str(item["id"]): item for item in graph.get("depSetOfFiles", [])}

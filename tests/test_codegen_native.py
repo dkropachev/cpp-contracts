@@ -140,6 +140,24 @@ class ObservableEntryProofTests(unittest.TestCase):
             self.assertIn(f"TypeMismatch: in `{declined}`", Path(check["log"]).read_text())
             self.assertNotIn("both_kernels", result["checks"])
 
+        # Change the stack claim alone, keeping all ELF and source bytes intact.
+        from unittest.mock import patch
+        from cpp_contracts.executable.codegen import observation as proof
+
+        backend = dev["profiles"][0]["functions"][0]["backend"]
+        damaged = self.artifacts / "wrong-stack.antt"
+        stack = proof.STACK.read_text()
+        expected = "saved_ip = Loc-place slot (ofNat 64 (ELF_ET_DYN_BASE + site_address + 5))"
+        self.assertEqual(stack.count(expected), 1)
+        damaged.write_text(stack.replace(expected, expected.replace("+ 5", "+ 6")))
+        with patch.object(proof, "STACK", damaged):
+            result = check_observation(backend["project"], backend["artifacts"]["checked"]["file"],
+                                       EntryConfig((41,)), tools, self.artifacts / "wrong-stack")
+        check = result["checks"]["elaboration"]
+        self.assertEqual(check["exit_code"], 1)
+        self.assertIn("TypeMismatch: in `stack_result`", Path(check["log"]).read_text())
+        self.assertNotIn("both_kernels", result["checks"])
+
     def test_entry_source_contract_is_checked_by_both_kernels(self):
         project, manifest = self.generate("valid-entry", (41,))
         result = self.tools.check(project, manifest=manifest, proof_scope="source-contracts")

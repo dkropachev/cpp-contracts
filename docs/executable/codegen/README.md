@@ -259,11 +259,28 @@ with both kernels, using the native natural number extension.
   status. This is a conditional argument transfer, with no kernel entry,
   syscall filtering, or termination guarantee.
 
-The regression independently changes the immediate, return opcode, call
-displacement and syscall number. The elaborator must refuse each at its own
-decoding equation. No generated or mutated ELF runs. The proof trusts symbol
-selection and instruction boundaries. It leaves reachability from `_start`,
-relocation, the return stack, actual process behavior, and the complete
-compiler and link witnesses open. Its kernel input is the
-fresh literal component project. The earlier full-program kernel failures
-remain separate and unresolved.
+The additional `stack_result` theorem checks one concrete stack and relocation.
+It starts at the direct call with the file addresses shifted by the x86 user
+model's `ELF_ET_DYN_BASE`. RSP starts at `0x7fffffffe000` with a flat user
+code segment, four-level paging, initial hidden registers and no shadow stack.
+The theorem covers both model vendors and both answers to `badCallPushes`.
+The CALL must request a plain store of the exact eight return-address bytes
+at RSP minus eight. The RET load reads from that write over arbitrary initial
+memory. The trace checks the requested translations and fences, the main and
+return instruction pointers, restored RSP and the source result in RAX.
+It passes the returned registers through both moves and the syscall instruction.
+The resulting registers leave user mode. Linux dispatch on the model's
+`syscallContext` reduces to the `exitGroup` operation with the source status
+and the usual return continuation.
+
+This trace supplies successful identity translations for the stack slot
+and assumes that the write is visible with no interference. It does not
+prove the loader establishes these addresses, fetch or reachability from
+`_start`, the seccomp decision, process termination, or the complete compiler
+and link witnesses. The kernel input is the fresh literal component project.
+The earlier full-program kernel failures remain separate and unresolved.
+
+The regression changes the immediate, return opcode, call displacement
+and syscall number separately. Each change must fail its decoding equation.
+An independent change to the saved return address must fail the stack trace.
+No generated or mutated ELF runs.

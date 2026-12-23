@@ -16,6 +16,8 @@ from .actions import (BackendError, action_graph, input_snapshot,
 
 def implementation_identity():
     files = {path.name: sha256(path) for path in sorted(Path(__file__).parent.glob("*.py"))}
+    for proof in sorted((Path(__file__).parent / "proofs").glob("*.antt")):
+        files["proofs/" + proof.name] = sha256(proof)
     files["../encoding.py"] = sha256(Path(__file__).parents[1] / "encoding.py")
     documentation = Path(__file__).resolve().parents[3] / "docs/executable/codegen/README.md"
     files["specification"] = sha256(documentation) if documentation.is_file() else "not-packaged"
