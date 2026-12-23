@@ -328,3 +328,74 @@ def observe_borrowed_calls(records, buffers, *, receiver, path, reviewed_digest,
         raise
     except (KeyError, TypeError, IndexError, AttributeError, ValueError) as error:
         raise IRError("incomplete borrowed call evidence") from error
+
+
+def observe_borrowed_getter(records, buffers, *, receiver, path, bodies, reviewed_digest,
+                            reviewed_body_digests, call_occurrences, field_occurrences, scalar):
+    """Require the selected path to supply the sole return in each const body.
+
+    Supports no-argument scalar getters, including an explicit bool conversion.
+    The result is a declaration-relative layout observation only. In particular,
+    an in-bounds offset says nothing about whether a subobject is active.
+    """
+    try:
+        _check(scalar in {"bool", "unsigned long"} and len(bodies) == len(call_occurrences) + 1
+               == len(reviewed_body_digests), "unsupported getter chain")
+        common = dict(receiver=receiver, path=path, reviewed_digest=reviewed_digest,
+                      field_occurrences=field_occurrences)
+        if call_occurrences:
+            result = observe_borrowed_calls(records, buffers, **common, bodies=bodies,
+                                            reviewed_body_digests=reviewed_body_digests,
+                                            call_occurrences=call_occurrences)
+        else:
+            container, body = bodies[0]
+            result = observe_borrowed_chain(records, buffers, **common, container=container,
+                                            method_id=container["owner"]["canonical_inventory_id"],
+                                            callable_record=body, reviewed_body_digest=reviewed_body_digests[0])
+        selections = [*call_occurrences, field_occurrences[-1]]
+        for (container, body), selected in zip(bodies, selections, strict=True):
+            method = container["owner"]
+            _check(method["declared_method_const"] is True and
+                   method["canonical_signature"] == scalar + " () const noexcept", "wrong getter type")
+            nodes = {n["occurrence_id"]: n for n in body["nodes"]}
+            expr = nodes[selected]
+            _check(expr["canonical_signature"] in (scalar, "const " + scalar), "wrong returned scalar")
+            parent = nodes[expr["parent_occurrence"]]
+            if parent["kind"] == "UnexposedExpr":
+                _in_method(parent, method, buffers)
+                _check(parent["native_child_count"] == 1 and parent["canonical_signature"] == scalar
+                       and digest(parent["referenced"]) == digest(expr["referenced"]), "redirected scalar read")
+                parent = nodes[parent["parent_occurrence"]]
+            if parent["kind"] == "CXXFunctionalCastExpr":
+                _in_method(parent, method, buffers)
+                _check(parent["native_child_count"] == 1 and parent["canonical_signature"] == scalar == "bool"
+                       and expr["kind"] == "CallExpr" and expr["referenced"]["kind"] == "CXXConversion",
+                       "unsupported getter cast")
+                parent = nodes[parent["parent_occurrence"]]
+            _check(parent["kind"] == "ReturnStmt" and parent["native_child_count"] == 1,
+                   "selected expression is not returned directly")
+            block = nodes[parent["parent_occurrence"]]
+            _check(block["kind"] == "CompoundStmt" and block["parent_occurrence"] is None
+                   and block["native_child_count"] == 1, "expected a single return statement")
+            _in_method(parent, method, buffers)
+            _in_method(block, method, buffers)
+
+        offset = 0
+        for step in result["edges"]:
+            edge = step["edge"]
+            bits = edge["offset_bits"]
+            size = records[step["owner"]["id"]]["size_bytes"]
+            _check(type(size) is int and type(bits) is int and 0 <= bits < 8 * size and bits % 8 == 0,
+                   "invalid borrowed subobject offset")
+            if step["kind"] == "field":
+                width = edge["size_bytes"]
+                _check(type(width) is int and 0 < width <= size - bits // 8 and edge["bit_field"] is False
+                       and not any(edge["declared_CV_mutable"].values()), "unsupported getter field")
+            offset += bits // 8
+        _check(edge["canonical_signature"] == scalar and offset + width <= records[receiver]["size_bytes"],
+               "terminal scalar or complete object layout differs")
+        return {**result, "offset_bytes": offset, "size_bytes": width, "scalar": scalar}
+    except IRError:
+        raise
+    except (KeyError, TypeError, IndexError, AttributeError, ValueError) as error:
+        raise IRError("incomplete borrowed getter evidence") from error

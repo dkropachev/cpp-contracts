@@ -331,3 +331,50 @@ class BorrowedCalls(unittest.TestCase):
         self.args["call_occurrences"] = ["capi-body/2/0.0.0"]
         with self.assertRaises(IRError):
             self.observe()
+
+
+class BorrowedGetter(unittest.TestCase):
+    def setUp(self):
+        fixture = BorrowedMembers()
+        fixture.setUp()
+        self.records = fixture.records
+        self.receiver = fixture.options["receiver"]
+        self.body = fixture.container, fixture.call
+        owner = self.records[self.receiver]
+        owner["size_bytes"] = 16
+        for method in (owner["methods"][0], fixture.container["owner"], fixture.call["definition"],
+                       fixture.call["declaration"]):
+            method.update(declared_method_const=True, canonical_signature="unsigned long () const noexcept")
+        field = owner["fields"][0]
+        field.update(offset_bits=64, size_bytes=8, bit_field=False, canonical_signature="unsigned long")
+        self.nodes = fixture.nodes
+        _, block, ret, expr = self.nodes
+        block.update(native_child_count=1, child_occurrences=[ret["occurrence_id"]])
+        ret.update(kind="ReturnStmt", native_child_count=1, child_occurrences=[ret["occurrence_id"] + ".0"])
+        del ret["referenced"]
+        expr.update(occurrence_id=ret["occurrence_id"] + ".0", parent_occurrence=ret["occurrence_id"],
+                    occurrence_path=[1, 0, 0], canonical_signature="const unsigned long")
+        expr["referenced"].update(offset_bits=64, size_bytes=8, bit_field=False, canonical_signature="unsigned long")
+
+    def observe(self):
+        from cpp_contracts.lifetime.borrowed_paths import observe_borrowed_getter
+        return observe_borrowed_getter(
+            self.records, {"file": b"declaration"}, receiver=self.receiver, path=[("field", "field")],
+            bodies=[self.body], reviewed_digest=digest(self.records), reviewed_body_digests=[digest(self.body)],
+            call_occurrences=[], field_occurrences=[self.nodes[-1]["occurrence_id"]], scalar="unsigned long")
+
+    def test_returned_scalar(self):
+        result = self.observe()
+        self.assertEqual((result["offset_bytes"], result["size_bytes"]), (8, 8))
+        self.assertFalse(result["source_acceptance"])
+
+    def test_rejects_redirected_getter_even_if_repinned(self):
+        for item, key, value in [(self.nodes[2], "kind", "UnaryOperator"),
+                                 (self.nodes[3]["referenced"], "usr", "decoy"),
+                                 (self.nodes[3], "canonical_signature", "bool"),
+                                 (self.records[self.receiver], "size_bytes", 15)]:
+            old = item[key]
+            item[key] = value
+            with self.subTest(key=key), self.assertRaises(IRError):
+                self.observe()
+            item[key] = old
