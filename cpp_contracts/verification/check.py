@@ -15,8 +15,9 @@ import subprocess
 import cpp_contracts.contracts as contracts_package
 from cpp_contracts.contracts import lint
 from cpp_contracts.inventory import inventory
-from cpp_contracts.inventory.extract import digest
+from cpp_contracts.inventory.extract import digest, _InventoryChanged
 from cpp_contracts.ir import current_implementation, extract_ir
+from cpp_contracts.ir.extract import _can_reparse_inventory, _extract_ir
 
 from .evidence import capture_evidence, stage_reference, validate_history, retain_run_index
 from .generate import Unsupported
@@ -302,9 +303,17 @@ def source_inputs(source_root, compilation_database, profiles, toolchain_lock, *
         if contracts["status"] != "passed":
             raise VerificationError("contract lint failed: " + json.dumps(contracts["diagnostics"]))
         try:
-            ir = extract_ir(source_root, compilation_database, profiles, toolchain_lock,
-                            extension=extension, **selection,
-                            **({'native_lifecycle_receipts': receipts} if owners else {}), **options)
+            if extension is None and not owners and _can_reparse_inventory(original, options):
+                # Keep contracts independent of the inventory locations exposed in IR.
+                contracts = copy.deepcopy(contracts)
+                ir = _extract_ir(original, source_root, compilation_database, profiles, toolchain_lock,
+                                 **selection, **options)
+            else:
+                ir = extract_ir(source_root, compilation_database, profiles, toolchain_lock,
+                                extension=extension, **selection,
+                                **({'native_lifecycle_receipts': receipts} if owners else {}), **options)
+        except _InventoryChanged as error:
+            raise VerificationError(str(error)) from error
         except BaseException as error:
             if owners and stage is not None:
                 try:

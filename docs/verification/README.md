@@ -49,6 +49,14 @@ extractor/backend identities, matching pinned tools and the canonical
 source/contract join. Final verification reparses the original inputs again.
 A user-supplied Rattle counterpart is not an input to `verify`.
 
+Each scalar source capture builds a fresh inventory for lint. IR extraction
+can use that inventory within the same capture after checking the source
+revision, toolchain, profiles, scope and ordered compilation commands again.
+Lint and IR still parse the sources independently. The IR parse checks
+diagnostics, dependency hashes and native role receipts against the inventory.
+Extensions, native lifecycle captures, non-repeatable selections and compiler
+modes that stop extraction before a reparse use separate inventories.
+
 ## Declared semantics and supported subset
 
 `cpp_contracts/verification/Scalar.antt` defines a finite, deterministic fragment
