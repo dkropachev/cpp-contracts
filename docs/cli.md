@@ -326,6 +326,8 @@ The suite API integration is not evidence that the Seastar core suite has passed
 
 The tooling workflow runs strict source regressions in the pinned base image and
 required proof regressions in a separately configured accepted proof image.
+Pushing a new commit to a pull request cancels its previous automatic tooling
+run. Explicit reruns, pushes to main and manual proof runs remain independent.
 `scripts/ci.py` fails when a required test skips, is an expected failure, fails or errors; missing proof
 tools are not a successful CI configuration. Source tests exercise real Clang
 inventory, contract lint and immutable historical-policy comparisons, including
