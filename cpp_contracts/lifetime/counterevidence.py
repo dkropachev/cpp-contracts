@@ -13,6 +13,8 @@ from .components import IMPORTS, predicate
 def generate(ir, profile_id, function_id, contract, contracts, project, arguments, antt_root):
     project = Path(project)
     encoding = json.loads((project / 'specification/inputs/encoding.json').read_text())
+    if encoding.get('borrowed_entry'):
+        raise Unsupported('borrowed counterevidence needs an explicit typed receiver-state witness')
     source_inputs = [item for item in encoding['inputs'] if item['kind'] == 'source-parameter']
     if not isinstance(arguments, (list, tuple)) or len(arguments) != len(source_inputs):
         raise Unsupported('counterexample arguments must match the original source parameters')

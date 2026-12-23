@@ -64,9 +64,31 @@ class LifetimeStrategy:
             data['component_adapter'] = self.component_adapter.implementation_identity()
         return {**data,"fingerprint":digest(data)}
 
+    def _require_entry(self,ir,profile_id,function_id,contract,contracts,directory):
+        from .algebra import Reify
+        from .admissibility import require_source_entry
+        # Preserve installed adapter behavior. Base borrowed source certification
+        # needs actual caller/world obligations, never numeric metadata alone.
+        if self.adapter is not None:return
+        profile=next(p for p in ir['profiles']if p['id']==profile_id)
+        function=next(f for f in [*profile['functions'],*profile.get('supporting_definitions',[]),
+            *profile.get('native_supporting_definitions',[])]if f['id']==function_id)
+        if not any(p['type']['kind']=='reference'for p in function['parameters']):return
+        try:
+            selected=self.component_adapter
+            options={}if selected is None else {'validator':selected.validate,
+                'implementation':lambda:selected.current_implementation(
+                    selected_definitions=tuple(ir.get('selected_definitions',[])),
+                    native_lifecycle_owners=tuple(ir.get('native_lifecycle_owners',[])))}
+            model=Reify(ir,profile_id,function_id,contracts,**options)
+            require_source_entry(model,contract,directory)
+        except Unsupported as error:
+            raise BackendUnsupported(str(error)) from error
+
     def generate(self,ir,profile_id,function_id,contract,contracts,directory,rattle_root,antt_root):
         if self.adapter:
             raise BackendUnsupported("installed component adapter needs its own independent executable traversal")
+        self._require_entry(ir,profile_id,function_id,contract,contracts,directory)
         from .rattle import generate
         try:
             files,theorems=generate(ir,profile_id,function_id,contract,contracts,directory,rattle_root,antt_root,
@@ -78,6 +100,7 @@ class LifetimeStrategy:
             verification_input_fingerprint(ir,profile_id,function_id,contract,contracts),files,theorems)
 
     def generate_source_contracts(self,ir,profile_id,function_id,contract,contracts,directory,rattle_root,antt_root):
+        self._require_entry(ir,profile_id,function_id,contract,contracts,directory)
         try:
             files,theorems=generate_component(ir,profile_id,function_id,contract,contracts,directory,antt_root,
                 outcome_cases=self.expected_outcomes.get(function_id),adapter=self.component_adapter,loop_bounds=self.loop_bounds)
