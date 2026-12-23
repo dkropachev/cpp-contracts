@@ -114,12 +114,22 @@ class ObservableEntryProofTests(unittest.TestCase):
             self.assertEqual(relation["checks"]["both_kernels"]["status"], "checked")
         self.assertTrue(require_current_artifacts(report))
         from cpp_contracts.executable.codegen.elf import reify_elf
-        from cpp_contracts.executable.codegen.observation import check_observation
-        for config, offset, declined in zip(report["configurations"], (1, 5), ("decodes_load", "decodes_return"), strict=True):
+        from cpp_contracts.executable.codegen.observation import check_observation, require_current_observation
+        dev, o3 = report["configurations"]
+        for config, name, offset, declined in (
+            (dev, "checked::main", 1, "decodes_load"),
+            (o3, "checked::main", 5, "decodes_return"),
+            (dev, "_start", -19, "decodes_call"),
+            (o3, "_start", -11, "decodes_exit"),
+        ):
             function, = [f for p in config["profiles"] for f in p["functions"]]
             backend = function["backend"]
             executable = Path(backend["artifacts"]["checked"]["file"])
-            symbol, = [s for s in reify_elf(executable)["symbols"] if s["name"] == "checked::main"]
+            with self.assertRaisesRegex(BackendError, "relabelled"):
+                require_current_observation(dict(backend["observation"], pending=[]), backend, [41])
+            symbol, = [s for s in reify_elf(executable)["symbols"] if s["name"] == name]
+            if offset < 0:
+                offset += symbol["size"]
             changed = bytearray(executable.read_bytes())
             changed[symbol["offset"] + offset] ^= 1
             path = self.artifacts / (declined + ".elf")

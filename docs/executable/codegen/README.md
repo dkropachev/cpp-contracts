@@ -233,8 +233,8 @@ preservation and a process theorem remain separate obligations.
 
 ### Source result in the loaded instruction bytes
 
-For a six-byte `checked::main` the collector creates a fresh AnTT project
-for each preset. It includes the original generated scalar obligations and
+For a six-byte `checked::main` and the selected runtime tail, the collector
+creates a fresh AnTT project for each preset. It includes the original generated scalar obligations and
 source interpreter, all literal ELF bytes and the selected x86 model. The
 project checks the same source argument instance and the following statements
 with both kernels, using the native natural number extension.
@@ -248,11 +248,22 @@ with both kernels, using the native natural number extension.
 - Dispatch of that decoded move writes the source status into RAX, for
   arbitrary CPU configuration and incoming registers with RIP advanced
   past the instruction.
+- In these two runtimes a 15-byte sequence starts 20 bytes from the end
+  of `_start`. The kernel checks its segment bounds and decodes the direct
+  call, both subsequent moves and the syscall instruction. The relative
+  call destination at the file's virtual addresses equals the main address.
+- Assume control resumes immediately after the call with the result in RAX.
+  All other caller registers are arbitrary. The two moves then place the
+  result in RDI and 231 in EAX. The Linux model decodes the call number
+  as `exit_group`, and its handler reduces to `exitGroup` with the source
+  status. This is a conditional argument transfer, with no kernel entry,
+  syscall filtering, or termination guarantee.
 
-The regression changes the immediate in the dev copy and the return opcode
-in the O3 copy. The elaborator must refuse each at its own decoding equation.
-No generated or mutated ELF runs. This proof trusts symbol selection. It
-leaves transfer from `_start`, the return stack, actual process behavior,
-and the complete compiler and link witnesses open. Its kernel input is the
+The regression independently changes the immediate, return opcode, call
+displacement and syscall number. The elaborator must refuse each at its own
+decoding equation. No generated or mutated ELF runs. The proof trusts symbol
+selection and instruction boundaries. It leaves reachability from `_start`,
+relocation, the return stack, actual process behavior, and the complete
+compiler and link witnesses open. Its kernel input is the
 fresh literal component project. The earlier full-program kernel failures
 remain separate and unresolved.

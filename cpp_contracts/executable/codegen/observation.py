@@ -1,8 +1,8 @@
 """Check the source-derived result against a literal scalar main on x86-64.
 
 The symbol selection is untrusted. The kernel checks the ELF parse, instruction
-bytes, decoding and MOV semantics. Nothing here proves transfer from _start,
-stack safety, return to a caller or a process exit.
+bytes, relative destination and register transfer to the Linux exit model.
+Reaching the call, stack safety, the return and process exit remain open.
 """
 
 import json
@@ -19,19 +19,31 @@ from .entry import EntryConfig
 
 
 ROOTS = ("source_contract", "entry_precondition", "entry_contract", "parses",
-         "executable_range", "decodes_load", "decodes_return", "writes_result")
+         "executable_range", "decodes_load", "decodes_return", "writes_result",
+         "decodes_call", "targets_main", "decodes_exit", "exit_argument")
+SCOPE = "literal main and direct call with conditional exit_group argument"
+PENDING = ("symbol selection and instruction boundaries", "reachability from _start",
+           "CALL and RET stack semantics with RAX preserved", "system entry and process semantics")
 IMPORTS = """from X86.Base.Bits use Byte, ofNat, toNat
 from X86.Base.Size use Size, Size16Up
-from X86.Base.Table use get
+from X86.Base.Table use get, set
 from X86.Config.Config use CpuModel
 from X86.Decode.Encodable use decodeBytes
 from X86.Encode.Portable use baseline
 from X86.Insn.Instr use dispatch
+from X86.Insn.General.Branch use relativeTarget
+from X86User.Abi.Sysno use Sysno, decode
+from X86User.Linux.Exit use exitGroup
+from X86User.Linux.Interface use ExitStatus
+from X86User.Linux.Mm.Allocator use Allocator
+from X86User.Linux.Monad use callNumber
+from X86User.Linux.State use Scope
+from X86User.Linux.Syscalls use doSyscall
 from X86.Machine.Prog.Prog use ret
 from X86.State.Mode use Mode
-from X86.State.Regs use Regs
-from X86.State.Regs.Gpr use rax
-from X86.Syntax.General use Move, Branch
+from X86.State.Regs use Regs, eqGpr
+from X86.State.Regs.Gpr use rax, rdi
+from X86.Syntax.General use Move, Branch, FarInstr
 from X86.Syntax.Instr use Instr
 from X86.Syntax.Operand use Reg, TwoOperands, RegMemImm
 from X86.Init use ◌#◌
@@ -52,6 +64,16 @@ def _goal(project, model, entry):
     index, = [i for i, segment in enumerate(model["segments"])
               if segment["executable"] and segment["addr"] <= pc
               and pc + 6 <= segment["addr"] + segment["fileSize"]]
+    # Both supported runtimes end _start in a direct call, a ten-byte
+    # exit sequence and a five-byte jump to the overflow path. Use the
+    # fixed position even on negative inputs. The kernel checks the bytes.
+    starts = [s for s in model["symbols"] if s["name"] == "_start"]
+    if len(starts) != 1 or starts[0]["address"] != model["entry"] or starts[0]["size"] < 20:
+        raise BackendError("the observation requires one _start at the ELF entry with a call tail")
+    site = model["entry"] + starts[0]["size"] - 20
+    segment = model["segments"][index]
+    if not segment["addr"] <= site <= segment["addr"] + segment["fileSize"] - 15:
+        raise BackendError("call tail and main require the same executable segment")
     layout, segments = _literal_layout(model, Path(model["file"]).read_bytes())
     code = segments[index]
     if type(entry) is not EntryConfig:
@@ -66,7 +88,11 @@ def _goal(project, model, entry):
     if (project / "specification/src/Scalar.antt").read_bytes() != (project / "specs/Scalar.antt").read_bytes():
         raise BackendError("source and Rattle scalar semantics differ")
     source = (project / "antt/src/Lib.antt").read_text()
-    load_bytes = ", ".join(f"byte {pc+i}" for i in range(5))
+    def window(address, length):
+        return ", ".join(f"byte {address+i}" for i in range(length))
+
+    resume = site + 5
+    displacement = (pc - resume) % (1 << 64)
     return IMPORTS + source + "\n" + layout + f"""
 abbrev pub executable : File
 executable = File-ofList (map (ofNat 8) elf_bytes)
@@ -77,8 +103,9 @@ parses = refl
 
 pub executable_range : ({code}.executable ≡ true) × ({code}.writable ≡ false)
   × (Segment-contains {code} {pc} ≡ true) × (Segment-contains {code} {pc+5} ≡ true)
+  × (Segment-contains {code} {site} ≡ true) × (Segment-contains {code} {site+14} ≡ true)
 unfolding x86_user_unfold
-executable_range = (refl, refl, refl, refl)
+executable_range = (refl, refl, refl, refl, refl, refl)
 
 abbrev pub status : ℕ
 status = ({call}) % 256
@@ -93,7 +120,7 @@ abbrev byte : ℕ → Byte
 byte a = Segment-byte {code} executable a
 
 abbrev load : X86.Init.Option Instr
-load = decodeBytes (baseline Mode.long64 []) [ {load_bytes} ]
+load = decodeBytes (baseline Mode.long64 []) [ {window(pc, 5)} ]
 
 pub decodes_load : load ≡ some load_result
 unfolding x86_user_unfold
@@ -110,6 +137,52 @@ pub writes_result : (cpu : CpuModel) (r : Regs)
     × (toNat (get after.gpr rax) ≡ status)
 unfolding x86_user_unfold
 writes_result cpu r = (load_result, decodes_load, _, refl, refl)
+
+abbrev call_offset : X86.Base.Bits.Bits 64
+call_offset = ofNat 64 {displacement}
+
+pub decodes_call :
+    decodeBytes (baseline Mode.long64 []) [ {window(site, 5)} ]
+    ≡ some (Instr.branch (Branch.call Size16Up.b64 call_offset))
+unfolding x86_user_unfold
+decodes_call = refl
+
+pub targets_main : (cpu : CpuModel) (r : Regs)
+  → (let next : Regs = record r {{ rip = ofNat 64 {resume} }} in
+        relativeTarget Size.b64 call_offset (record {{ cpu = cpu; start = r }}) next
+        ≡ ret (ofNat 64 {pc}, next))
+unfolding x86_user_unfold
+targets_main cpu r = refl
+
+abbrev pass_status : Instr
+pass_status = Instr.move (Move.mov Size.b64 (TwoOperands.reg (Reg.low rdi) (RegMemImm.reg (Reg.low rax))))
+
+abbrev load_number : Instr
+load_number = Instr.move (Move.mov Size.b32 (TwoOperands.reg (Reg.low rax) (RegMemImm.imm (ofNat 32 231))))
+
+pub decodes_exit :
+    (decodeBytes (baseline Mode.long64 []) [ {window(resume, 3)} ] ≡ some pass_status)
+  × (decodeBytes (baseline Mode.long64 []) [ {window(resume+3, 5)} ] ≡ some load_number)
+  × (decodeBytes (baseline Mode.long64 []) [ {window(resume+8, 2)} ] ≡ some (Instr.far FarInstr.syscall))
+unfolding x86_user_unfold
+decodes_exit = (refl, refl, refl)
+
+-- Model the ABI boundary explicitly. The caller can differ in every
+-- register except the result and the assumed return address.
+abbrev resumed : Regs → Regs → Regs
+resumed caller body = record caller {{ gpr = set caller.gpr rax (get body.gpr rax); rip = ofNat 64 {resume} }}
+
+pub exit_argument : (cpu : CpuModel) (r caller : Regs) (A : Allocator) (scope : Scope) (i : ℕ)
+  → (body : Regs) × (dispatch load_result (record {{ cpu = cpu; start = r }})
+       (record r {{ rip = ofNat 64 {pc+5} }}) ≡ ret (tt, body))
+    × (arg : Regs) × (dispatch pass_status (record {{ cpu = cpu; start = resumed caller body }})
+       (record (resumed caller body) {{ rip = ofNat 64 {resume+3} }}) ≡ ret (tt, arg))
+    × (sys : Regs) × (dispatch load_number (record {{ cpu = cpu; start = arg }})
+       (record arg {{ rip = ofNat 64 {resume+8} }}) ≡ ret (tt, sys))
+    × (decode (callNumber sys.user) ≡ some Sysno.exit_group)
+    × (doSyscall A scope i sys.user Sysno.exit_group ≡ exitGroup i (ExitStatus.exited (ofNat 8 status)))
+unfolding x86_user_unfold
+exit_argument cpu r caller A scope i = (_, refl, _, refl, _, refl, refl, refl)
 """
 
 
@@ -197,11 +270,11 @@ def check_observation(project, executable, entry, tools, directory):
     if (inputs != _inputs(directory) or snapshot(project) != before
             or sha256(executable) != model["sha256"] or _models(model_root) != models):
         raise BackendError("entry observation inputs changed")
-    return {"outcome": "unproved", "scope": "literal main MOV result and RET decode only",
+    return {"outcome": "unproved", "scope": SCOPE,
             "model_root": str(model_root), "model_digest": models,
             "directory": str(directory), "source_inputs": digest(before), "inputs": inputs,
             "arguments": list(entry.arguments), "elf_sha256": model["sha256"], "checks": checks,
-            "pending": ["selection of checked::main by symbol", "transfer from _start", "RET stack and process semantics"]}
+            "pending": list(PENDING)}
 
 
 def require_current_observation(value, backend, arguments):
@@ -213,7 +286,8 @@ def require_current_observation(value, backend, arguments):
         if value == {"outcome": "unsupported", "reason": str(error), "checks": {}}:
             return
         raise
-    if value.get("outcome") != "unproved":
+    if (value.get("outcome") != "unproved" or value.get("scope") != SCOPE
+            or value.get("pending") != list(PENDING)):
         raise BackendError("missing or relabelled entry observation")
     directory = Path(value["directory"])
     if ((directory / "src/Lib.antt").read_text() != goal
