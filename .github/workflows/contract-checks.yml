@@ -13,6 +13,12 @@ on:
         default: standard
         options: [standard, preservation-exceptional]
 
+# Only automatic runs of the same pull request share a group. Keep explicit
+# reruns independent so replaying an older commit cannot cancel its successor.
+concurrency:
+  group: contract-checks-${{ github.event_name == 'pull_request' && github.run_attempt == '1' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
