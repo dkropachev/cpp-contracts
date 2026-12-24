@@ -220,10 +220,11 @@ def _step(stack, regs, line, prev, symbol, frame, tls, vtable, invoke):
         elif m := re.fullmatch(r"call void @llvm\.lifetime\.(start|end)\.p0\(ptr nonnull (%\d+)\)(?: #\d+)?", expr):
             stack.lifetime(m[1], ptr(m[2]), frame)
         elif m := re.fullmatch(r"(?:tail )?call void @llvm\.memset\.p0\.i64\(ptr noundef nonnull align 8 "
-                               r"dereferenceable\(16\) (%\d+), i8 0, i64 16, i1 false\)", expr):
-            p = ptr(m[1])
-            stack.check(p, 16, 8)
-            for i in (0, 8):
+                               r"dereferenceable\((16|32)\) (%\d+), i8 0, i64 (16|24), i1 false\)", expr):
+            extent, p, count = int(m[1]), ptr(m[2]), int(m[3])
+            require((extent, count) in {(16, 16), (32, 24)}, "unsupported pointer zeroing range")
+            stack.check(p, extent, 8)
+            for i in range(0, count, 8):
                 stack.access("store", Address(p.allocation, p.offset + i), "ptr", 8, None)
         elif re.fullmatch(r"call void @llvm\.experimental\.noalias\.scope\.decl\(metadata !\d+\)", expr):
             pass
