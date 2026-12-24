@@ -199,6 +199,10 @@ def main():
         if resources["status"] != "passed":
             raise ValueError("host resource preflight failed: " + "; ".join(resources["failures"]))
         cpus = min(4, int(resources["effective_cpus"]))
+        # Leave room for the JVM and keep large library theorems exclusive.
+        # Only overlap smaller actions on a full four-CPU codegen runner.
+        parallel = options.proof_selection == "codegen" and cpus == 4
+        jobs, memory_mb = (2, 8192) if parallel else (1, 12000)
         if command(["docker", "image", "inspect", options.image, "--format", "{{.Id}}"] ) != IMAGE_ID:
             raise ValueError("proof image config differs from the accepted image")
         common = Path(command(["git", "-C", str(root), "rev-parse", "--path-format=absolute", "--git-common-dir"]))
@@ -210,7 +214,7 @@ def main():
         arguments += ["--workdir", str(root), "--env", "HOME=/tmp/cpp-contracts-proof-home",
             "--env", "PYTHONDONTWRITEBYTECODE=1", "--env", "LIBCLANG_LIBRARY=/usr/local/lib64/libclang.so",
             "--env", "CPP_CONTRACTS_EXECUTION_IMAGE=" + options.image,
-            "--env", "CPP_CONTRACTS_TEST_BUILD_JOBS=1", "--env", "CPP_CONTRACTS_TEST_BUILD_MEMORY_MB=12000",
+            "--env", f"CPP_CONTRACTS_TEST_BUILD_JOBS={jobs}", "--env", f"CPP_CONTRACTS_TEST_BUILD_MEMORY_MB={memory_mb}",
             options.image, "sh", "-c", 'mkdir -p "$HOME"; exec python3 scripts/ci.py proof --proof-selection "$2" --output-directory "$1"',
             "proof-ci", str(options.output_directory.resolve()), options.proof_selection]
         save(control / "command.json", {"arguments": arguments, "proof_selection": options.proof_selection, "timeout_seconds": TIMEOUT,
