@@ -14,14 +14,16 @@ from cpp_contracts.lifetime.member import Summary
 
 class AutomaticTests(unittest.TestCase):
     def capture(self, body="T t; return t.get();", field="unsigned long n = 7;",
-                ctor="T() noexcept {}", cleanup="", getter="return n;"):
+                ctor="T() noexcept {}", cleanup="", getter="return n;", *, helper="", guarded=False):
         c = IRClang()
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "probe.cc"
-            path.write_text(f"""struct Extra {{}};
+            path.write_text(f"""void fail();
+struct Extra {{}};
 struct T {{
     {field}
     {ctor}
+    {helper}
     virtual ~T() {{ {cleanup} }}
     unsigned long get() const noexcept {{ {getter} }}
 }};
@@ -29,7 +31,48 @@ unsigned long caller() noexcept {{ {body} }}""")
             with c.parse(path, ["-std=gnu++23"]) as tu:
                 self.assertEqual(tu.diagnostics(), [])
                 caller = c.children(c.getTranslationUnitCursor(tu.handle))[-1]
-                return capture_automatic_getter(c, tu, SourceContext(directory, (".",)), caller)
+                return capture_automatic_getter(c, tu, SourceContext(directory, (".",)), caller,
+                                                guarded_cleanup=guarded)
+
+    guard = 'do { if (!(!n && "outstanding")) {{ fail(); }} } while (0); check();'
+    helper = "void check() const noexcept {}"
+
+    def test_complete_object_zero_guard(self):
+        scope = self.capture(field="unsigned long n = 0;", cleanup=self.guard, helper=self.helper, guarded=True)
+        pin = digest(scope)
+        result = lower_automatic_getter(scope, reviewed_digest=pin)
+        self.assertEqual(result["assumptions"], [])
+        self.assertFalse(result["source_acceptance"])
+        self.assertTrue(scope["guarded_cleanup"]["destructor_id"].startswith("clang:"))
+        self.assertEqual(result["destroy"], seq(write(4, lit(3)), code("require", expr("negate", cell(16))),
+                                               write(5, lit(0)), write(4, lit(4)), write(7, lit(0))))
+        key = digest(dict(declaration=scope["destructor"], role="destructor-body"))
+        with self.assertRaisesRegex(IRError, "ambiguous"):
+            lower_automatic_getter(scope, reviewed_digest=pin,
+                                   summaries={key: Summary("skip", code("skip"), "destructor-body")})
+        scope["guarded_cleanup"]["definition"]["body"]["children"].append({"kind": "NullStmt"})
+        with self.assertRaisesRegex(IRError, "unreviewed"):
+            lower_automatic_getter(scope, reviewed_digest=pin)
+        with self.assertRaisesRegex(IRError, "empty cleanup helper"):
+            lower_automatic_getter(scope, reviewed_digest=digest(scope))
+
+    def test_reject_uncovered_destructor_effects(self):
+        variants = [
+            (self.guard.replace("!n", "n"), self.helper),
+            (self.guard.replace("!n", "!++n"), self.helper),
+            (self.guard.replace("&&", "||"), self.helper),
+            (self.guard.replace('"outstanding"', "n == 1"), self.helper),
+            (self.guard.replace("while (0)", "while (1)"), self.helper),
+            (self.guard.replace("} } while", "} else ++n; } while"), self.helper),
+            (self.guard + " ++n;", self.helper),
+            (self.guard, "virtual " + self.helper),
+            (self.guard, "void check() const noexcept { fail(); }"),
+            (self.guard, "void check() const noexcept;"),
+        ]
+        for cleanup, helper in variants:
+            with self.subTest(cleanup=cleanup, helper=helper), self.assertRaises(IRError):
+                scope = self.capture(cleanup=cleanup, helper=helper, guarded=True)
+                lower_automatic_getter(scope, reviewed_digest=digest(scope))
 
     def test_return_saved_before_cleanup(self):
         scope = self.capture()
