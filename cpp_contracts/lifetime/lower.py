@@ -395,6 +395,12 @@ class LifetimeLowerer(Lowerer):
         c = self.clang
         kind = c.kind(cursor)
         canonical = c.getCanonicalType(c.getCursorType(cursor))
+        if kind == "CXXFunctionalCastExpr" and not place and getattr(self, "self_variable", None):
+            view = self.self_variable["type"]["referent"].get("borrowed_getter", {})
+            if "conversion" in view:
+                from .conversion_path import OPERATION
+                return self.node(cursor, OPERATION, type_=self.type(c.getCursorType(cursor), cursor),
+                                 variable=self.self_variable["id"], projection=view["fingerprint"])
         if kind == 'CXXFunctionalCastExpr' and canonical.kind != 105:
             children=[child for child in c.children(cursor)
                       if c.kind(child) not in {'TypeRef','TemplateRef','NamespaceRef'}]

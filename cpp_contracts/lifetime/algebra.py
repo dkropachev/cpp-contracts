@@ -73,6 +73,7 @@ class Binding:
     parent_address: int | None = None
     root_address: int | None = None
     field_path: tuple = ()
+    projected: tuple = ()
 
 
 class Reify:
@@ -175,6 +176,8 @@ class Reify:
         from .entry import field_binding
         node = {'id':parameter['id'], 'source':parameter['source']}
         record = self.reserve_record(parameter['type']['referent'], node)
+        from .conversion_path import allocate
+        allocate(record, node, self.fresh)
         for origin in self.origins:
             if origin['root_address'] == record.address:
                 origin['entry_parameter'] = {'id':parameter['id'], 'source':parameter['source']}
@@ -241,11 +244,14 @@ class Reify:
             return
         raise Unsupported("proof algebra supports unsigned32/64 and bool source values")
 
-    def fresh(self, type_, node, fields=False, *, parent=None, field=None):
+    def fresh(self, type_, node, fields=False, *, parent=None, field=None, projection_step=None):
         address = self.next_address
         self.next_address += 4
-        path = parent.field_path + ({'record_type_id':parent.type['id'], 'record_usr':parent.type['usr'],
-            'field_usr':field['usr'], 'source':field['source']},) if parent else ()
+        path = ()
+        if parent:
+            step = projection_step or dict(record_type_id=parent.type['id'], record_usr=parent.type['usr'],
+                                           field_usr=field['usr'], source=field['source'])
+            path = parent.field_path + (step,)
         binding = Binding(address, type_, {} if fields else None, parent.address if parent else None,
                           parent.root_address if parent else address, path)
         self.origins.append({"address": address, "type": type_, "node": node["id"] if node else None,
@@ -371,6 +377,13 @@ class Reify:
 
     def expression(self, node):
         op = node["op"]
+        if op == "borrowed-conversion-read":
+            root = self.environment[node["variable"]]
+            records = (root, *root.projected[:-1])
+            checks = [code("require", both(equal(cell(r.address), lit(2)), cell(r.address + 1),
+                                            cell(r.address + 2), cell(r.address + 3))) for r in records]
+            address = root.projected[-1].address
+            return seq(*checks, self.access(lit(address))), cell(address)
         if op in {'materialize-record','record-argument','record-alias-call','builtin-record-alias'}:
             pre, record = self.record(node)
             return pre, lit(record.address)

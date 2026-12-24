@@ -666,6 +666,29 @@ aliasing and ownership to be established. Source certification still
 refuses this borrowed entry. Virtual dispatch, virtual deletion and
 construction of the receiver remain unsupported.
 
+## Borrowed Boolean conversion through nonvirtual bases
+
+A second projection covers a single `return bool(member)` on the same
+kind of complete receiver. The conversion must return a call on a direct
+nonvirtual base of `this`. The helper must return an ordinary Boolean
+field reached through a payload member and an unambiguous chain of
+nonvirtual bases. All three definitions must be nonvirtual, nullary,
+`const noexcept` and visible in the translation unit.
+
+The `borrowed-conversion-read` node binds the receiver to those three
+definitions and the selected field and base declarations. Its entry
+layout retains the full path with byte-aligned offsets. Every record
+along that path, including a base at offset zero, has a distinct logical
+block for phase, lifetime, initialization and storage. The terminal
+block holds the Boolean value and its own metadata. Both translations
+require complete live records, initialized storage and a readable
+terminal field. A failed check stops the model with status 4.
+
+The projection cannot construct, destroy or copy an object. It leaves
+the actual subobject lifetimes, base adjustments, access rights and
+caller ownership unresolved. A successful read of the imported logical
+state does not certify a C++ caller or the enclosing contract.
+
 ## Schema 6 borrowed entry development boundary
 
 Schema6 adds the lifetime-owned `borrowed-entry-boundary` NodeRule. Its typed

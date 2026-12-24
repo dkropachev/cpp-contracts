@@ -1,4 +1,4 @@
-"""Borrow one direct scalar field of a complete polymorphic object for one read."""
+"""Borrow one selected scalar path of a complete polymorphic object for one read."""
 
 from cpp_contracts.contracts import canonical_record_identity
 from cpp_contracts.inventory import canonical_identity
@@ -27,11 +27,25 @@ def project(lowerer, method):
         require(len(destructors) == 1 and not c.CXXMethod_isDeleted(destructors[0]),
                 "requires one nondeleted virtual destructor")
         require(not any(c.kind(m).endswith("Attr") for m in members), "unsupported record attribute")
-        read = capture_read(c, lowerer.tu, lowerer.source, method)
+        result_type = c.getCanonicalType(c.getCursorResultType(method))
+        require(c.string(c.getTypeSpelling(result_type)) in {"bool", "unsigned long"},
+                "expected a supported scalar result")
         observed = capture_members(c, lowerer.tu, lowerer.source, owner, {usr})
         target = observed["methods"][usr]
         layout = observed["layout"]
         identity = canonical_record_identity(c, c.getCursorType(owner), lowerer.source)
+        destructor = canonical_identity(c, destructors[0], lowerer.source)[0]
+        if target["result"] == "bool":
+            from .conversion_path import capture
+            read = capture(c, lowerer.tu, lowerer.source, method)
+            require(layout["identity"] == identity and target["id"] == lowerer.entry["id"],
+                    "different method or receiver")
+            data = dict(target=target["id"], layout=layout, destructor=destructor, conversion=read)
+            record = dict(kind="record", **identity, fields=[], destructor=destructor,
+                          borrowed_getter=dict(**data, fingerprint=digest(data)))
+            validate_record(record)
+            return record
+        read = capture_read(c, lowerer.tu, lowerer.source, method)
         field_usr = read["field"]["usr"]
         require(layout["identity"] == identity and target["id"] == read["id"] == lowerer.entry["id"]
                 and target["source"] == read["source"] and read["owner"] == identity["usr"]
@@ -46,7 +60,6 @@ def project(lowerer, method):
                 "expected ordinary unsigned field")
         descriptor = dict(name=c.string(c.getCursorSpelling(field)), usr=field_usr,
                           source=lowerer.source.extent(c, field), type=lowerer.type(c.getCursorType(field), field))
-        destructor = canonical_identity(c, destructors[0], lowerer.source)[0]
         data = dict(target=target["id"], layout=layout, field=field_usr, destructor=destructor,
                     read_sha256=digest(read), declaration_sha256=digest(descriptor))
         record = dict(kind="record", **identity, fields=[descriptor], destructor=destructor,
@@ -60,12 +73,13 @@ def project(lowerer, method):
 
 def validate_record(record):
     view = record["borrowed_getter"]
-    keys = {"target", "layout", "field", "destructor", "read_sha256", "declaration_sha256", "fingerprint"}
+    conversion = isinstance(view, dict) and "conversion" in view
+    keys = {"target", "layout", "destructor", "fingerprint"}
+    keys.update({"conversion"} if conversion else {"field", "read_sha256", "declaration_sha256"})
     require(isinstance(view, dict) and set(view) == keys
-            and isinstance(view["read_sha256"], str) and len(view["read_sha256"]) == 64
             and isinstance(view["target"], str) and view["target"].startswith("clang:")
             and view["fingerprint"] == digest({k: v for k, v in view.items() if k != "fingerprint"})
-            and view["destructor"] == record["destructor"] and len(record["fields"]) == 1,
+            and view["destructor"] == record["destructor"] and len(record["fields"]) == (0 if conversion else 1),
             "invalid borrowed getter binding")
     layout = view["layout"]
     require(isinstance(layout, dict) and layout.get("identity") == {k: record[k] for k in ("id", "usr", "cpp")}
@@ -81,6 +95,11 @@ def validate_record(record):
         require(0 <= begin < end <= layout["size_bytes"] and all(end <= a or begin >= b for a, b in spans),
                 "invalid or overlapping borrowed field extent")
         spans.append((begin, end))
+    if conversion:
+        from .conversion_path import validate
+        validate(view["conversion"], layout, view["target"])
+        return
+    require(isinstance(view["read_sha256"], str) and len(view["read_sha256"]) == 64, "missing read hash")
     selected, = record["fields"]
     field = layout["fields"].get(selected["usr"])
     scalar = selected["type"]
@@ -103,6 +122,12 @@ def validate_use(function, record):
     result = body["statements"][0]
     if result["op"] == "full-expression":
         result = result["body"]
+    if "conversion" in record["borrowed_getter"]:
+        from .conversion_path import OPERATION, validate_node
+        require(result["op"] == "return" and result["value"] and result["value"]["op"] == OPERATION,
+                "unexpected conversion return")
+        validate_node(result["value"], function=function)
+        return
     require(result["op"] == "return" and result["value"] and result["value"]["op"] == "load",
             "unexpected projected getter return")
     load = result["value"]

@@ -34,6 +34,9 @@ def analyze(function, layout, inputs):
         if view:
             unresolved.append(dict(kind="complete-object-field-projection", parameter_id=parameter["id"],
                                    fingerprint=view["fingerprint"], status="unresolved"))
+            if "conversion" in view:
+                unresolved.append(dict(kind="nonvirtual-subobject-path", parameter_id=parameter["id"],
+                                       conversion=copy.deepcopy(view["conversion"]), status="unresolved"))
     if boundary is None:
         unresolved.append({'kind': 'source-boundary', 'source': function['owner'], 'status': 'unresolved'})
     for parameter in layout and [layout['parameter_id']] or []:
