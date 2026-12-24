@@ -44,11 +44,11 @@ define hidden void @notify(ptr noundef nonnull align 8 dereferenceable(16) %0) #
 
 
 class LocalReplayTests(unittest.TestCase):
-    def replay(self, caller=CALLER, callee=CALLEE, pins=None):
+    def replay(self, caller=CALLER, callee=CALLEE, pins=None, *, size=16):
         modules = dict(a=caller, b=callee)
         return replay_local(modules, pins or {k: sha256(v.encode()).hexdigest() for k, v in modules.items()},
                             {"caller": "a", "notify": "b"}, "caller",
-                            sizes={"object": 16}, tls="shard", vtable="table")
+                            sizes={"object": size}, tls="shard", vtable="table")
 
     def test_reached_callee_and_storage(self):
         result = self.replay()
@@ -104,3 +104,16 @@ class LocalReplayTests(unittest.TestCase):
   %4 = load <2 x ptr>""").replace("store <2 x ptr> %3", "store <2 x ptr> %4")
         caller = CALLER.replace("  store ptr null, ptr %1, align 8\n", "")
         self.assertIn(["store", [1, 0], "ptr", None], self.replay(caller, callee)["events"])
+
+    def test_zero_three_pointer_slots_without_touching_the_tail(self):
+        line = ("  call void @llvm.memset.p0.i64(ptr noundef nonnull align 8 "
+                "dereferenceable(32) %1, i8 0, i64 24, i1 false)")
+        caller = CALLER.replace('type { ptr, i64 }', 'type { ptr, ptr, ptr, i64 }').replace(
+            '  store ptr %5', line + '\n  store ptr %5')
+        with self.assertRaisesRegex(IRError, "bounds"):
+            self.replay(caller)
+        result = self.replay(caller, size=32)
+        self.assertEqual([e[1][1] for e in result["events"] if e[0] == "store" and e[3] is None],
+                         [0, 8, 16, 0])
+        with self.assertRaisesRegex(IRError, "zeroing range"):
+            self.replay(caller.replace("dereferenceable(32)", "dereferenceable(16)"), size=32)

@@ -993,3 +993,27 @@ and zero bytes for a null pointer. It trusts compiler metadata and the
 translation to the recorded events. It does not establish source-level
 exclusivity, subobject lifetimes, optimizer correctness or a verdict for
 a linked executable. The result always retains `source_acceptance=false`.
+
+### Checking the order of base-pointer conversions
+
+`base_order.constructor_order` follows an instantiated Clang JSON
+`DerivedToBase` conversion to the exact embedded field declaration.
+It checks semantic initializer order. Passing a pointer to a member's
+base as a direct base constructor argument happens before the member's
+construction, even if the source lists the member first. A direct
+assignment or member call in the constructor body follows construction.
+See [C++23 construction and destruction](https://timsong-cpp.github.io/cppwp/n4950/class.cdtor)
+and [initializer order](https://timsong-cpp.github.io/cppwp/n4950/class.base.init).
+
+`replacement_order` distinguishes saving a base pointer before placement
+from assigning a member and then binding its base. In the first case a
+later use needs a new justification. [C++23 object lifetime](https://timsong-cpp.github.io/cppwp/n4950/basic.life)
+excludes [base subobjects](https://timsong-cpp.github.io/cppwp/n4950/intro.object)
+from automatic pointer retargeting.
+
+`check_order` emits a restricted lifetime obligation from a reviewed
+observation. It assumes an ordinary member lifetime, no intervening
+reconstruction, a successful assignment and the selected callee bodies.
+The caller must bind the selected symbol, source extent, compiler and
+dependencies. An unsupported expression stops extraction. A successful
+local check provides no whole-program verdict.
