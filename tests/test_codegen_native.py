@@ -11,7 +11,7 @@ import unittest
 
 from cpp_contracts.executable.codegen import EntryConfig, ObservableScalarStrategy, kernel_cache_closure
 from cpp_contracts.executable.codegen.actions import BackendError, action_graph, sha256
-from cpp_contracts.verification.check import snapshot
+from cpp_contracts.verification.check import _fresh_preset_cache, snapshot
 
 
 @unittest.skipUnless(os.environ.get("CODEGEN_REAL_TOOLS") == "1" or os.environ.get("CPP_CONTRACTS_EXECUTION_IMAGE"),
@@ -78,7 +78,9 @@ class ObservableEntryProofTests(unittest.TestCase):
         tools = replace(self.tools, timeout=3600, build_resources=BuildResources(
             jobs=int(os.environ.get("CPP_CONTRACTS_TEST_BUILD_JOBS", "2")),
             memory_mb=int(os.environ.get("CPP_CONTRACTS_TEST_BUILD_MEMORY_MB", "12000"))))
-        report = assess(*self.inputs, self.artifacts / "presets", tools, entry=EntryConfig((41,)), **self.options)
+        presets = self.artifacts / "presets"
+        with _fresh_preset_cache(presets):
+            report = assess(*self.inputs, presets, tools, entry=EntryConfig((41,)), **self.options)
         self.assertEqual(report["outcome"], "unproved", report.get("reason"))
         self.assertEqual([c["preset"] for c in report["configurations"]], ["dev", "o3"])
         identities = []
@@ -90,6 +92,12 @@ class ObservableEntryProofTests(unittest.TestCase):
                 backend = function["backend"]
                 for check in ("execution_root", "verified_mir_capture", "backend_notes_capture"):
                     self.assertEqual(backend["checks"][check]["status"], "checked", backend["checks"][check])
+                graph = action_graph(Path(backend["artifacts"]["action_graph"]["file"]).read_text())
+                target, = [t["id"] for t in graph["targets"] if t["label"] == "//:checked"]
+                actions = [a for a in graph["actions"] if a["targetId"] == target and a["mnemonic"].startswith("Rattle")]
+                self.assertIn("RattleVerdict", [a["mnemonic"] for a in actions])
+                for action in actions:
+                    self.assertIn("no-cache", [item["key"] for item in action["executionInfo"]], action["mnemonic"])
                 observation = backend["observation"]
                 self.assertEqual(observation["outcome"], "unproved", observation.get("reason"))
                 self.assertEqual(observation["checks"]["elaboration"]["status"], "checked")
@@ -103,6 +111,9 @@ class ObservableEntryProofTests(unittest.TestCase):
                 mir = artifacts["verified_mir"]
                 self.assertEqual(mir["layer_match"]["theorems"][-1]["sha256"], artifacts["checked.theorem"]["sha256"])
                 program_check = backend["program"]
+                self.assertEqual(program_check["run"]["command"][1:9],
+                                 ["--kernel", "both", "-j", "4", "--process-memory", "10GiB",
+                                  "--step-limit", "200000000"])
                 self.assertEqual(len(program_check["inputs"]), 17)
                 self.assertEqual(program_check["result"]["outcome"], "unproved")
                 statement, = program_check["result"]["root_records"]

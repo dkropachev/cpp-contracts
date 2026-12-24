@@ -395,6 +395,18 @@ class LifetimeLowerer(Lowerer):
         c = self.clang
         kind = c.kind(cursor)
         canonical = c.getCanonicalType(c.getCursorType(cursor))
+        if kind == "CallExpr" and not place and getattr(self, "self_variable", None):
+            update = self.self_variable["type"]["referent"].get("borrowed_update")
+            if update and self.source.extent(c, cursor) == update["call_source"]:
+                from .conversion_path import OPERATION
+                return self.node(cursor, OPERATION, type_=self.type(c.getCursorType(cursor), cursor),
+                                 variable=self.self_variable["id"], projection=update["fingerprint"])
+        if kind == "CXXFunctionalCastExpr" and not place and getattr(self, "self_variable", None):
+            view = self.self_variable["type"]["referent"].get("borrowed_getter", {})
+            if "conversion" in view:
+                from .conversion_path import OPERATION
+                return self.node(cursor, OPERATION, type_=self.type(c.getCursorType(cursor), cursor),
+                                 variable=self.self_variable["id"], projection=view["fingerprint"])
         if kind == 'CXXFunctionalCastExpr' and canonical.kind != 105:
             children=[child for child in c.children(cursor)
                       if c.kind(child) not in {'TypeRef','TemplateRef','NamespaceRef'}]
@@ -696,7 +708,10 @@ class LifetimeLowerer(Lowerer):
         static = self.entry['qualifiers']['static']
         specification = self.entry["qualifiers"]["exception_specification"]
         literal_may_throw = specification == 5 and c.string(c.getTypeSpelling(c.getCursorType(cursor))).endswith(" noexcept(false)")
-        record_type = None if static else self.record(c.getCursorType(c.getCursorSemanticParent(cursor)), cursor)
+        from .projected_getter import project
+        record_type = None if static else project(self, cursor)
+        if not static and record_type is None:
+            record_type = self.record(c.getCursorType(c.getCursorSemanticParent(cursor)), cursor)
         scalar_defaulted = (not static and bool(c.CXXMethod_isDefaulted(cursor))
             and not any(field['type']['kind']=='record' for field in record_type['fields'])
             and (kind=='CXXDestructor' or (kind=='CXXConstructor' and

@@ -30,6 +30,33 @@ def parsed_with_mutation(parse, clang, path, arguments, mutation):
 
 
 class ConfiguredCommandTests(unittest.TestCase):
+    def test_exact_cmake_build_modes(self):
+        driver = "/tool/bin/clang++"
+        debug = ["-g", "-fsanitize=address", "-fsanitize=undefined", "-fsanitize=vptr"]
+        release = ["-O2", "-g", "-DNDEBUG"]
+        for dialect in ("gnu++23", "gnu++26"):
+            common = ["--target=x86_64-unknown-linux-gnu", "-march=x86-64-v3"]
+            def replay(mode, flags):
+                args = [driver, *common, *flags, "-o", "unit.o", "-c", "unit.cc"]
+                return compilation_arguments(dict(directory="/source", file="unit.cc", arguments=args),
+                                             Path("/source"), dialect, mode, "x86_64-unknown-linux-gnu",
+                                             "x86-64-v3", "/resource", configured_driver=driver)[1][:-4]
+
+            for mode in (debug, release):
+                flags = [mode[0], "-std=" + dialect, "-gz", *mode[1:]]
+                self.assertEqual(replay(mode, flags), [*common, *flags])
+                for extra in ("-O0", "-g", "-DNDEBUG", "-DNDEBUG=1", "-UNDEBUG",
+                              "-D NDEBUG=1", "-DNDEBUG(x)=1", "-fsanitize=address",
+                              "-fno-sanitize=all", "-fsanitize=thread"):
+                    with self.subTest(mode=mode, extra=extra), self.assertRaises(InventoryError):
+                        replay(mode, [*flags, extra])
+                for changed in (flags[:-1], flags[::-1], flags[1:]):
+                    with self.subTest(mode=mode, flags=changed), self.assertRaises(InventoryError):
+                        replay(mode, changed)
+            for mode in (["-O2"], ["-O2", "-fsanitize=address"]):
+                with self.assertRaises(InventoryError):
+                    replay(mode, ["-O2", "-std=" + dialect, "-fsanitize=address"])
+
     def test_configured_command_rejects_mismatches(self):
         driver = '/tool/bin/clang++'
         flags = ['--target=x86_64-unknown-linux-gnu', '-march=x86-64-v3', '-std=gnu++23', '-O2']

@@ -22,10 +22,19 @@ define it even if the original build used another mode.
 
 For a CMake header probe, set `"preserve_compilation_flags": true` in a
 separate profile manifest. Declare one dialect and one mode, for example
-`"dialects": ["gnu++23"]` and `"modes": {"dev": ["-O2"]}`. The optimization
-level, dialect, explicit target and CPU must each appear exactly once in
-the command and match the manifest. The mode is a check on the supplied
-flags. No `-UNDEBUG` or other smoke override is appended.
+`"dialects": ["gnu++23"]` and `"modes": {"dev": ["-O2"]}`. The dialect,
+explicit target and CPU must each appear exactly once and match the manifest.
+Three mode shapes are supported.
+
+* A single optimization level from `-O0` to `-O3` checks just the optimization
+  level and disallows sanitizers. CMake controls debug info and macros.
+* For sanitized Debug use `["-g", "-fsanitize=address", "-fsanitize=undefined", "-fsanitize=vptr"]`.
+  Clang's default optimization remains implicit.
+* For RelWithDebInfo use `["-O2", "-g", "-DNDEBUG"]`.
+
+The two full modes check the ordered optimization, `-g`, sanitizer and
+`NDEBUG` flags, including absence where omitted. Other permitted arguments
+can appear between them. No `-UNDEBUG` or other smoke override is appended.
 
 This opt-in path accepts the pinned absolute `clang++` driver, a limited set
 of CMake flags, optional trailing `-o output`, and a final `-c source`.

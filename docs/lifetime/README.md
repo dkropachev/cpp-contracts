@@ -635,15 +635,122 @@ boundaries. They do not run Clang, AnTT, MIR, an executable or a container. The
 `lifetime-borrowed` C++ fixture is prepared for a later pinned frontend/checker
 run and has not been extracted or proved by those host tests.
 
-Actual Seastar gate support is still incomplete. Its exact six original clauses
-and full machine count domain are unchanged; its concrete optional conversion,
-base/union/promise representation and ownership/shard interpretation must still
-be supported and checked. The maximum-count mathematical-accounting witness
-remains unchecked. This increment proves neither `try_enter` nor `close`/`leave`
+The initial Seastar experiment used six clauses and the full machine count
+domain. The [fork's revised contract](https://github.com/dkropachev/seastar/commit/45fef47245f7b5dd5039db441891d5647db46367)
+requires spare capacity only for open entry. The optional conversion,
+base/union/promise representation and ownership/shard interpretation still
+need general source correspondence. This increment proves neither `try_enter` nor `close`/`leave`
 and does not close any of the seven Seastar suite areas. Native return-unwind
 acceptance stays false as a separate original-C++ compiler boundary, not an
 additional prerequisite for a source-suite theorem. All new generated proof
 statements and schema-5 correspondence remain unverified until actual checks.
+
+## Direct getter on a polymorphic receiver
+
+The lifetime extractor can import one field of a complete borrowed object
+with a virtual destructor. The field must be an ordinary nonmutable,
+unqualified 64-bit `unsigned long`. The nonvirtual `const noexcept` method
+must take no arguments and return that field directly. Both the member
+layout capture and the independent getter observation must agree on the
+receiver, method, field and address. The IR records the getter observation
+digest and full field layout in `borrowed_getter`. Only the selected
+field enters the lifetime store. Other fields and dispatch state remain
+opaque. The layout offsets are byte positions in the C++ object, separate
+from the logical addresses of lifetime cells.
+
+The validator restricts that view to the original direct load. It cannot
+serve as a subobject, local object or cleanup rule. The complete-object
+projection is an explicit unresolved entry obligation. A successful
+extraction leaves caller provenance, lifetime phase, initialization,
+aliasing and ownership to be established. Source certification still
+refuses this borrowed entry. Virtual dispatch, virtual deletion and
+construction of the receiver remain unsupported.
+
+## Borrowed Boolean conversion through nonvirtual bases
+
+A second projection covers a single `return bool(member)` on the same
+kind of complete receiver. The conversion must return a call on a direct
+nonvirtual base of `this`. The helper must return an ordinary Boolean
+field reached through a payload member and an unambiguous chain of
+nonvirtual bases. All three definitions must be nonvirtual, nullary,
+`const noexcept` and visible in the translation unit.
+
+The `borrowed-conversion-read` node binds the receiver to those three
+definitions and the selected field and base declarations. Its entry
+layout retains the full path with byte-aligned offsets. Every record
+along that path, including a base at offset zero, has a distinct logical
+block for phase, lifetime, initialization and storage. The terminal
+block holds the Boolean value and its own metadata. Both translations
+require complete live records, initialized storage and a readable
+terminal field. A failed check stops the model with status 4.
+
+The projection cannot construct, destroy or copy an object. It leaves
+the actual subobject lifetimes, base adjustments, access rights and
+caller ownership unresolved. A successful read of the imported logical
+state does not certify a C++ caller or the enclosing contract.
+
+## Borrowed conditional increment
+
+The nonconst rule admits a single automatic Boolean initialized by
+negating the conversion above. The same variable must control a sole
+prefix increment and supply the return value. The destination must be
+a separate, ordinary 64-bit `unsigned long` field. The extractor retains
+the original declaration, branch and discarded increment. It also
+records the conversion call site, subobject path and destination field
+in `borrowed_update`.
+
+Both translations preserve the unsigned update, including wrap at the
+maximum. Any mathematical postcondition that excludes wrap still needs
+a separate caller precondition. A false branch does not read the counter.
+An observation can use a getter on this receiver only when the complete
+layout and the selected counter declaration or the exact conversion
+path and helper bodies match. The ordinary borrowed entry and model
+correspondence obligations remain open.
+
+## Borrowed release prefix
+
+`projected_release.lower_release_prefix` takes a Clang definition, the
+companion increment's `Reify` instance and its two getter expressions.
+It checks the layout and recaptures the companion conversion in the
+release translation unit. It accepts a prefix decrement followed by
+`if (!count && state) { notify(); }` with the same unsigned field and
+conversion as the increment. The terminal statement must be a void call.
+The getter bindings supply the guard and logical address of each read.
+Only a zero result after the decrement evaluates the conversion.
+
+The returned program stops with status 7 before evaluating the terminal
+call, including its receiver and arguments. Its receipt identifies the
+definition, call site, selected callee and typed subtree. Before resuming
+at that point a client must independently bind the full call and establish
+its effects. An unsigned decrement at zero still wraps. The caller must
+supply a positive count for a non-wrapping release. This component leaves
+the method's ordinary extraction status and source obligations unchanged.
+
+## Borrowed close branches
+
+`projected_close.lower_close_branches` checks two reads on the same
+receiver as the companion increment and release. It recognizes a
+single-iteration assertion on a Boolean conversion with a literal message,
+an overloaded assignment on that member, a notification guarded by a zero
+count and a handle return through the same arrow operator. A different
+member, count field or control path fails extraction.
+
+Each fragment imports a separate receiver state. Both return status 7
+at a pending effect. Cell 1 identifies the operation at that point.
+
+| Fragment | Guard | Pending operation | Cell 1 |
+| --- | --- | --- | --- |
+| `before_install` | Member engaged | Assertion handler | 0 |
+| `before_install` | Member empty | Assignment, including evaluation of its operands | 1 |
+| `after_install` | Count zero | Notification through the installed member | 2 |
+| `after_install` | Count nonzero | Handle construction and return | 3 |
+
+The receipt binds each operation to the selected callee and the complete
+typed statement in the source definition. The caller must establish
+successful installation and the resulting state before using the second
+fragment. If the notification runs, its post-state must feed the return.
+No effect, result-object lifetime, or normal exit is inferred from these
+reads. The complete method retains its ordinary extraction status.
 
 ## Schema 6 borrowed entry development boundary
 
@@ -696,7 +803,7 @@ model cells. The C++ caller never reads a destroyed field.
 
 The original gate's optional/base/union/access paths, actual
 constructor representation invariants, old/call-based getters, owner-shard
-resource and full-domain MAX accounting decision remain unproved. All six gate
+resource and capacity at each caller remain unproved. The revised gate
 clauses and seven actual Seastar suite areas remain required. Native/object/ABI
 assurance remains a separate extension; source-suite status is still UNPROVED.
 
@@ -814,10 +921,22 @@ alias expressions, intervening calls, temporaries and static storage.
 capture. It emits construction, getter and destruction programs as well as
 the composed lifetime program. The getter saves its result before cleanup.
 Other fields are destroyed in reverse declaration order after the destructor
-body. Every nonempty destructor body and each modeled field operation needs
+body. Each modeled field operation and each unhandled destructor body needs
 a `Summary` keyed by the digest of the declaration and role. Callers must
 review the source and toolchain dependencies of each assumption, including
 the possibility of escape, reentry or shard changes.
+
+With `guarded_cleanup=True`, the capture resolves the complete object's
+destructor and an empty, nonvirtual `void () const noexcept` helper. The
+destructor must check the same unsigned field that the caller read, using
+`do { if (!(!field && "message")) ... } while (0)`, then call the helper
+on the same receiver. The literal converts to a non-null pointer. The
+lowerer emits a requirement that the field is zero. A nonzero value stops
+the model with incomplete status 4 before the excluded branch. The rule
+provides no semantics for failure handling. It refuses a second summary
+for the destructor body. The exact automatic type fixes the destructor
+even when its declaration is virtual. Deletion through a base pointer
+and virtual calls in the destructor still require separate rules.
 
 The component uses one private receiver per synchronous invocation. Input 0
 identifies the executing shard. Logical cells 4 through 7 hold the phase
@@ -832,3 +951,19 @@ cell 4. Direct getters need no scratch.
 A checked equation about this particular caller remains conditional on its
 summaries and synchronous shard model. It supplies no general borrowed-entry
 verdict. The production admissibility gate remains in force.
+
+### Consecutive calls on one automatic receiver
+
+`automatic_trace.capture_automatic_trace` takes a live Clang caller and a
+selected local. It records default construction, a contiguous sequence of
+direct nullary member calls, their result declarations and the destructor
+of the complete object. Repeated calls have distinct sites and share the
+member definition. Every explicit reference to the local must be accounted
+for. The typed caller includes statements before and after the sequence so
+a consumer can check the surrounding code separately.
+
+`capture_thread_slot` follows a direct unsigned load through a helper that
+returns the address of one static thread-local variable. A consumer must
+check initialization and thread identity and rule out intervening writes.
+Both captures remain unproved. They do not establish that a callee keeps
+the receiver private, that control returns normally or that cleanup runs.

@@ -47,6 +47,11 @@ def describe(parameters):
             else:
                 raise Unsupported('borrowed field needs a supported scalar/provenance entry rule')
     visit(root, [])
+    view = root.get("borrowed_getter", root.get("borrowed_update", {}))
+    if "conversion" in view:
+        from .conversion_path import objects as projected_objects
+        objects.extend(projected_objects(view))
+        fields.append(dict(path=objects[-1]["path"], type=objects[-1]["type"]))
     return {'schema_version': 1, 'parameter_id': parameter['id'], 'parameter_source': parameter['source'],
             'record_id': root['id'], 'record_usr': root['usr'], 'fields': fields, 'objects':objects,
             'lifetime': 'explicit root/subobject state, lifetime, initialization and storage inputs',
@@ -55,6 +60,10 @@ def describe(parameters):
 
 
 def field_binding(record, path):
+    if record.projected and path and 'kind' in path[0]:
+        if len(path) > len(record.projected) or record.projected[len(path) - 1].field_path != tuple(path):
+            raise Unsupported("different borrowed conversion path")
+        return record.projected[len(path) - 1]
     for step in path:
         if record.fields is None or record.type.get('kind')!='record':
             raise Unsupported('borrowed field path crosses a scalar object')
@@ -113,9 +122,13 @@ def getter_expression(function, contract, receiver_type):
             or any(contract[k] != function[k] for k in ('source_fingerprint', 'dependency_fingerprint'))):
         raise Unsupported('getter needs its complete original source closure and exact pure declaration')
     parameters = function['parameters']
-    if (len(parameters) != 1 or parameters[0]['type']['kind'] != 'reference'
-            or parameters[0]['type']['referent'] != receiver_type):
+    if len(parameters) != 1 or parameters[0]['type']['kind'] != 'reference':
         raise Unsupported('getter needs its exact sole source receiver alias')
+    selected = parameters[0]['type']['referent']
+    if selected != receiver_type:
+        from .projected_update import contains_getter
+        if not contains_getter(receiver_type, selected):
+            raise Unsupported('getter needs its exact sole source receiver alias')
     body = function['body']
     while body['op'] in {'scope', 'full-expression', 'borrowed-entry-boundary'}:
         if body['op'] == 'scope':
@@ -129,7 +142,7 @@ def getter_expression(function, contract, receiver_type):
     result = body['value']
     def receiver(node):
         if node['op'] == 'record-reference':
-            if node['variable'] != parameters[0]['id'] or node['type'] != receiver_type:
+            if node['variable'] != parameters[0]['id'] or node['type'] != selected:
                 raise Unsupported('getter receiver differs from its canonical alias')
         elif node['op'] == 'subobject-reference':
             receiver(node['receiver'])
@@ -138,6 +151,10 @@ def getter_expression(function, contract, receiver_type):
     def read(node):
         op = node['op']
         if op == 'literal':
+            return
+        if op == 'borrowed-conversion-read':
+            from .conversion_path import validate_node
+            validate_node(node, function=function)
             return
         if op == 'load' and node['place']['op'] == 'field':
             receiver(node['place']['receiver'])
