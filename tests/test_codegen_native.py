@@ -103,6 +103,9 @@ class ObservableEntryProofTests(unittest.TestCase):
                 mir = artifacts["verified_mir"]
                 self.assertEqual(mir["layer_match"]["theorems"][-1]["sha256"], artifacts["checked.theorem"]["sha256"])
                 program_check = backend["program"]
+                self.assertEqual(program_check["run"]["command"][1:9],
+                                 ["--kernel", "both", "-j", "4", "--process-memory", "10GiB",
+                                  "--step-limit", "200000000"])
                 self.assertEqual(len(program_check["inputs"]), 17)
                 self.assertEqual(program_check["result"]["outcome"], "unproved")
                 statement, = program_check["result"]["root_records"]
