@@ -395,6 +395,12 @@ class LifetimeLowerer(Lowerer):
         c = self.clang
         kind = c.kind(cursor)
         canonical = c.getCanonicalType(c.getCursorType(cursor))
+        if kind == "CallExpr" and not place and getattr(self, "self_variable", None):
+            update = self.self_variable["type"]["referent"].get("borrowed_update")
+            if update and self.source.extent(c, cursor) == update["call_source"]:
+                from .conversion_path import OPERATION
+                return self.node(cursor, OPERATION, type_=self.type(c.getCursorType(cursor), cursor),
+                                 variable=self.self_variable["id"], projection=update["fingerprint"])
         if kind == "CXXFunctionalCastExpr" and not place and getattr(self, "self_variable", None):
             view = self.self_variable["type"]["referent"].get("borrowed_getter", {})
             if "conversion" in view:

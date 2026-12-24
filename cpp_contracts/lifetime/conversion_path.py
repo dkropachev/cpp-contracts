@@ -16,7 +16,7 @@ OPERATION = "borrowed-conversion-read"
 BOOL = dict(kind="bool", bits=1, signed=False)
 
 
-def capture(c, tu, context, method):
+def capture(c, tu, context, method, *, update=None):
     cap = BorrowedCapture(c, tu, context)
 
     def chain(parent, *kinds):
@@ -43,16 +43,19 @@ def capture(c, tu, context, method):
     def record_of(field):
         return c.getTypeDeclaration(c.getCanonicalType(c.getCursorType(field)))
 
-    def field(node):
+    def field(node, prefix="const "):
         decl = c.getCursorReferenced(node)
-        require(c.kind(decl) == "FieldDecl" and cap.signature(node) == "const " + cap.signature(decl),
-                "expected a const field access")
+        require(c.kind(decl) == "FieldDecl" and cap.signature(node) == prefix + cap.signature(decl),
+                "different field qualification")
         return decl
 
-    _, _, _, cast, call, ref, receiver = chain(method, "CompoundStmt", "ReturnStmt",
-        "CXXFunctionalCastExpr", "UnexposedExpr", "CallExpr", "MemberRefExpr", "MemberRefExpr")
+    if update is None:
+        _, _, _, cast, call, ref, receiver = chain(method, "CompoundStmt", "ReturnStmt",
+            "CXXFunctionalCastExpr", "UnexposedExpr", "CallExpr", "MemberRefExpr", "MemberRefExpr")
+    else:
+        cast, call, ref, receiver, _ = update
     conversion = callee(call, ref, "CXXConversion")
-    outer = field(receiver)
+    outer = field(receiver, "const " if update is None else "")
     require(cap.signature(cast) == "bool" and cap.usr(parent(outer)) == cap.usr(parent(method))
             and cap.usr(record_of(outer)) == cap.usr(parent(conversion)), "different conversion receiver")
     _, _, invoke, helper_ref, adjustment, this = chain(conversion, "CompoundStmt", "ReturnStmt",
@@ -70,7 +73,9 @@ def capture(c, tu, context, method):
 
     definitions = []
     for function in (method, conversion, helper):
-        require(cap.signature(function) == "bool () const noexcept" and c.CXXMethod_isConst(function)
+        const = function is not method or update is None
+        signature = "bool () const noexcept" if const else "bool () noexcept"
+        require(cap.signature(function) == signature and bool(c.CXXMethod_isConst(function)) == const
                 and not c.CXXMethod_isVirtual(function) and not c.CXXMethod_isStatic(function)
                 and c.isCursorDefinition(function), "unsupported conversion method")
         cap.method(function)
@@ -182,7 +187,8 @@ def validate_node(node, *, function, **_):
     require(len(params) == 1 and params[0]["type"]["kind"] == "reference"
             and node["variable"] == params[0]["id"] and node["type"] == function["result_type"] == BOOL,
             "invalid conversion receiver")
-    view = params[0]["type"]["referent"].get("borrowed_getter", {})
+    record = params[0]["type"]["referent"]
+    view = record.get("borrowed_getter", record.get("borrowed_update", {}))
     require("conversion" in view and node["projection"] == view["fingerprint"]
             and view["target"] == function["id"] and view["conversion"]["definitions"][0]["source"] == params[0]["source"],
             "unbound conversion read")
@@ -203,7 +209,7 @@ def objects(view):
 
 def allocate(record, node, fresh):
     """Allocate distinct logical locations even for zero-offset bases."""
-    view = record.type.get("borrowed_getter", {})
+    view = record.type.get("borrowed_getter", record.type.get("borrowed_update", {}))
     if "conversion" not in view:
         return
     parent = record
