@@ -967,3 +967,29 @@ returns the address of one static thread-local variable. A consumer must
 check initialization and thread identity and rule out intervening writes.
 Both captures remain unproved. They do not establish that a callee keeps
 the receiver private, that control returns normally or that cleanup runs.
+
+### Checking stack links in optimized code
+
+`local_memory.replay_local` accepts reviewed, complete Clang module
+digests, a mapping from symbols to modules, record sizes and a nullary
+caller returning the current thread's unsigned ID. It follows the reached
+blocks across direct calls. Pointer values retain an allocation identity
+and byte offset across scalar and two-lane loads and stores. The replay
+checks every access against the live allocation and its alignment,
+requires initialized typed loads and rejects overlapping typed cells.
+An allocation cannot end while a different live allocation still stores
+a pointer into it. The lifetime markers describe stack storage only.
+
+The replay permits two external addresses. The thread-local slot is
+read-only and the vtable address is opaque. The slot's i32 value remains
+symbolic and the caller must return it. Reached unknown calls, pointer
+casts, writes outside live local storage, repeated blocks, recursive
+calls and unsupported instructions stop the replay. Untaken branches
+supply no evidence about other executions.
+
+This check assumes well-formed optimized x86-64 Clang output, the reviewed
+ABI and layout, the selected definitions at link time, a stable thread
+and zero bytes for a null pointer. It trusts compiler metadata and the
+translation to the recorded events. It does not establish source-level
+exclusivity, subobject lifetimes, optimizer correctness or a verdict for
+a linked executable. The result always retains `source_acceptance=false`.
