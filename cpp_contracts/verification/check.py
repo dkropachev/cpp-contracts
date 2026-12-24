@@ -54,7 +54,9 @@ def _preset_arguments(project, backend):
     scope = _preset_cache.get()
     if scope is None or project.parent != scope[0] / backend.preset:
         return []
-    return ["--disk_cache=" + scope[1]]
+    # The separate kernel check reads intermediate proof directories that
+    # Bazel's default top-level download policy can leave unmaterialized.
+    return ["--disk_cache=" + scope[1], "--remote_download_outputs=all"]
 
 
 def file_hash(path):

@@ -35,6 +35,7 @@ class PresetCacheTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "interrupted"):
                 with _fresh_preset_cache(root):
                     args = _preset_arguments(project, dev)
+                    self.assertIn("--remote_download_outputs=all", args)
                     self.assertEqual(args, _preset_arguments(root / "o3" / "target", o3))
                     self.assertEqual(_preset_arguments(project, o3), [])
                     self.assertEqual(_preset_arguments(root.parent / "dev" / "target", dev), [])
