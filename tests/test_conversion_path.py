@@ -7,11 +7,14 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from cpp_contracts.inventory import SourceContext
 from cpp_contracts.inventory.extract import digest
+from cpp_contracts.ir.clang import IRClang
 from cpp_contracts.ir.schema import IRError
 from cpp_contracts.lifetime import extract_lifetime
-from cpp_contracts.lifetime.algebra import Reify
+from cpp_contracts.lifetime.algebra import Reify, cell, code, expr, lit, seq, write
 from cpp_contracts.lifetime.projected_getter import validate_use
+from cpp_contracts.lifetime.projected_release import lower_release_prefix
 from cpp_contracts.lifetime.rattle import Emit
 from cpp_contracts.lifetime.schema import validate_type
 from cpp_contracts.lifetime.target import Parser, execute
@@ -46,6 +49,18 @@ struct Owner {
         if (open) { ++count; }
         return open;
     }
+    void notify() noexcept;
+    void different() noexcept;
+    void release() noexcept { --count; if (!count && state) { notify(); } }
+    void redirected() noexcept { --count; if (!count && state) { different(); } }
+    void other_counter() noexcept { --other_count; if (!count && state) { notify(); } }
+    void other_test() noexcept { --count; if (!other_count && state) { notify(); } }
+    void other_flag() noexcept { --count; if (!count && alternate) { notify(); } }
+    void increment() noexcept { ++count; if (!count && state) { notify(); } }
+    void post() noexcept { count--; if (!count && state) { notify(); } }
+    void either() noexcept { --count; if (!count || state) { notify(); } }
+    void twice() noexcept { --count; if (!count && state) { notify(); notify(); } }
+    void otherwise() noexcept { --count; if (!count && state) { notify(); } else { notify(); } }
     bool wrong_result() noexcept {
         bool open = !state;
         if (open) { ++count; }
@@ -88,6 +103,7 @@ class ConversionTests(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(tmp.cleanup)
         root = Path(tmp.name)
+        cls.root = root
         (root / "src").mkdir()
         (root / "src/unit.cc").write_text(SOURCE)
         db = root / "compile_commands.json"
@@ -215,8 +231,7 @@ class ConversionTests(unittest.TestCase):
             with self.subTest(mutation=mutation), self.assertRaises(IRError):
                 validate_use(changed, record)
 
-    def test_observations_share_only_the_selected_paths(self):
-        from cpp_contracts.lifetime.algebra import Unsupported
+    def observations(self):
         enter = self.functions["Owner::enter"]
         getters = [self.functions["Owner::" + name] for name in ("size", "read", "wrong_size", "alternate_read")]
         contracts = dict(contracts=[dict(target_id=f["id"], profile_id=self.profile, pure=True,
@@ -226,10 +241,63 @@ class ConversionTests(unittest.TestCase):
         target = Emit(self.ir, self.profile, enter["id"], contracts)
         symbol = dict(op="symbol", name="self", type=dict(kind="record",
                       id=enter["parameters"][0]["type"]["referent"]["id"]))
-        for getter, address in zip(getters, (12, 36, None, None), strict=True):
-            self.assertEqual(getter["closure_status"], "extracted", getter["unsupported"])
-            node = dict(op="model-call", dependency=getter["id"], type=getter["result_type"],
+
+        def call(getter):
+            return dict(op="model-call", dependency=getter["id"], type=getter["result_type"],
                         self=symbol, arguments=[])
+
+        return model, target, [call(g) for g in getters]
+
+    def release(self, name, model, count, flag):
+        c = IRClang()
+        with c.parse(self.root / "src/unit.cc", ["-std=gnu++23"]) as tu:
+            self.assertEqual(tu.diagnostics(), [])
+            owner = c.children(c.getTranslationUnitCursor(tu.handle))[-1]
+            method, = [m for m in c.children(owner) if c.string(c.getCursorSpelling(m)) == name]
+            context = SourceContext(str(self.root), ("src",))
+            return lower_release_prefix(c, tu, context, method, model, count, flag)
+
+    def test_release_prefix(self):
+        model, _, (count, flag, _, _) = self.observations()
+        prefix, binding = self.release("release", model, count, flag)
+        target = self.functions["Owner::release"]
+        self.assertEqual(target["extraction_status"], "unsupported")
+        self.assertEqual(binding["target"], target["id"])
+        self.assertEqual(binding["callee"], "c:@S@Owner@F@notify#")
+        self.assertEqual(binding["prefix_sha256"], digest(prefix))
+        self.assertFalse(binding["source_acceptance"])
+        self.assertEqual(binding["cutoff"], 7)
+        # The conversion guard belongs only to the right operand of &&.
+        read = model.observe_getter(count)["guard"]
+        inspect = seq(model.observe_getter(flag)["guard"],
+                      code("branch", cell(36), code("finish", 7, lit(0), lit(0)), code("skip")))
+        self.assertEqual(prefix, seq(model.entry_program, read,
+            write(12, expr("subtract", 2**64, cell(12), lit(1))), read,
+            code("branch", expr("negate", expr("nonzero", cell(12))), inspect, code("skip")),
+            code("finish", 1, lit(0), lit(0))))
+
+    def test_release_rejects_other_fields_and_control_flow(self):
+        model, _, (count, flag, _, _) = self.observations()
+        for name in ("other_counter", "other_test", "other_flag", "increment", "post", "either", "twice", "otherwise"):
+            with self.subTest(name=name), self.assertRaises(IRError):
+                self.release(name, model, count, flag)
+        with self.assertRaisesRegex(IRError, "getter paths"):
+            self.release("release", model, flag, count)
+
+    def test_release_preserves_unresolved_effect_identity(self):
+        model, _, (count, flag, _, _) = self.observations()
+        first, original = self.release("release", model, count, flag)
+        second, changed = self.release("redirected", model, count, flag)
+        self.assertEqual(first, second)
+        for key in ("target", "callee", "unresolved_call", "body_sha256", "call_source"):
+            self.assertNotEqual(original[key], changed[key])
+
+    def test_observations_share_only_the_selected_paths(self):
+        from cpp_contracts.lifetime.algebra import Unsupported
+        model, target, calls = self.observations()
+        for node, address in zip(calls, (12, 36, None, None), strict=True):
+            getter = model.functions[node["dependency"]]
+            self.assertEqual(getter["closure_status"], "extracted", getter["unsupported"])
             if address is None:
                 for translator in (model, target):
                     with self.assertRaisesRegex(Unsupported, "receiver alias"):
