@@ -14,6 +14,30 @@ from .generate import generate, Unsupported
 
 
 SEMANTICS = "cpp-contracts.ast-scalar.v1"
+AST_FINGERPRINT_FORMAT = "cpp-contracts.ast-buffer-digests.v1"
+
+
+def _fingerprint_inputs(ir, contracts, ast):
+    """Bind each shared buffer list once, keeping inline evidence for generators.
+
+    The capture owns all lists and observations for the lifetime of these
+    identity lookups. Only canonical content digests enter the fingerprints.
+    """
+    buffers, projected, profiles = {}, {}, []
+    for profile in ast["profiles"]:
+        observations = []
+        for observation in profile["observations"]:
+            parsed = observation["parsed_buffers"]
+            key = id(parsed)
+            if key not in buffers:
+                buffers[key] = digest(parsed)
+            view = {**observation, "parsed_buffers": buffers[key]}
+            observations.append(view)
+            projected[id(observation)] = view
+        profiles.append({**profile, "observations": observations})
+    fingerprint = digest({"format": AST_FINGERPRINT_FORMAT, "ir": ir, "contracts": contracts,
+                          "ast": {**ast, "profiles": profiles}})
+    return fingerprint, projected
 
 
 def implementation_identity(*, semantics=SEMANTICS):
@@ -101,12 +125,13 @@ def _assess(source_root, compilation_database, profiles, toolchain_lock, output_
     lock = json.loads(Path(toolchain_lock).read_text())
     tool_identity, implementation = tools.identity(lock), implementation_identity(semantics=semantics)
     verification = verification_identity()
-    input_fingerprint = digest({"ir": ir, "contracts": contracts, "ast": ast})
+    input_fingerprint, projected = _fingerprint_inputs(ir, contracts, ast)
     for name, value in (("ir", ir), ("contracts", contracts), ("ast", ast)):
         (directory / ("input-" + name + ".json")).write_text(json.dumps(value, indent=2) + "\n")
     report = {"schema_version": 1, "kind": "preservation-development-assessment", "outcome": "unproved",
               "semantics": semantics, "implementation": implementation, "tools": tool_identity,
               "verification_implementation": verification,
+              "ast_fingerprint_format": AST_FINGERPRINT_FORMAT,
               "inputs_fingerprint": input_fingerprint, "profiles": [],
               "trusted_bridges": ["Clang parsing/type checking and actual AST capture", "restricted C++ AST-model adequacy",
                                   "verification-IR reification and declared verification semantics", "AnTT elaborator/kernels/native Nat",
@@ -132,9 +157,11 @@ def _assess(source_root, compilation_database, profiles, toolchain_lock, output_
             entry = entries[function["id"]]
             if any(entry[key] != function[key] for key in ("source_fingerprint", "dependency_fingerprint")):
                 raise VerificationError("AST and IR source identities differ")
+            observation_digest = digest({"format": AST_FINGERPRINT_FORMAT,
+                                         "observations": [projected[id(o)] for o in observations]})
             item = {"target_id": function["id"], "qualified_name": function["qualified_name"], "outcome": "unproved",
                     "binding": {"verification": provenance(ir, profile, function, contract, contracts, tool_identity),
-                                "preservation": implementation, "ast_observations": digest(observations)}, "relations": []}
+                                "preservation": implementation, "ast_observations": observation_digest}, "relations": []}
             result["functions"].append(item)
             if function["closure_status"] != "extracted":
                 item.update(outcome=function["closure_status"], reason="IR dependency closure is incomplete or unsupported")
@@ -158,7 +185,7 @@ def _assess(source_root, compilation_database, profiles, toolchain_lock, output_
     final_ast_receipts = []
     current_ast = capture(source_root, compilation_database, profiles, toolchain_lock,
                           builtin_targets=builtin_targets, builtin_receipts=final_ast_receipts, **options)
-    if (digest({"ir": current_ir, "contracts": current_contracts, "ast": current_ast}) != input_fingerprint
+    if (_fingerprint_inputs(current_ir, current_contracts, current_ast)[0] != input_fingerprint
             or tools.identity(lock) != tool_identity or implementation_identity(semantics=semantics) != implementation
             or verification_identity() != verification):
         raise VerificationError("source/contract/profile/model/implementation/checker changed during preservation checking")
@@ -224,6 +251,8 @@ def require_current_inputs(report, source_root, compilation_database, profiles, 
     """Reject stale provenance; this is not a semantic proof or receipt verifier."""
     from .state import SEMANTICS as STATE_SEMANTICS
     from .loop_generate import SEMANTICS as LOOP_SEMANTICS
+    if report.get("ast_fingerprint_format") != AST_FINGERPRINT_FORMAT:
+        raise VerificationError("unknown preservation AST fingerprint format")
     if report["semantics"] not in {SEMANTICS, STATE_SEMANTICS, LOOP_SEMANTICS}:
         raise VerificationError("unknown preservation semantics")
     if report["semantics"] == LOOP_SEMANTICS:
@@ -243,7 +272,7 @@ def require_current_inputs(report, source_root, compilation_database, profiles, 
     ast = capture(source_root, compilation_database, profiles, toolchain_lock,
                   builtin_targets=builtin_targets, builtin_receipts=[], **options)
     lock = json.loads(Path(toolchain_lock).read_text())
-    if (digest({"ir": ir, "contracts": contracts, "ast": ast}) != report["inputs_fingerprint"]
+    if (_fingerprint_inputs(ir, contracts, ast)[0] != report["inputs_fingerprint"]
             or implementation_identity(semantics=report["semantics"]) != report["implementation"] or tools.identity(lock) != report["tools"]
             or verification_identity() != report.get("verification_implementation")):
         raise VerificationError("preservation assessment inputs are stale")
