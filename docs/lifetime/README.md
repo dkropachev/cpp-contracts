@@ -635,11 +635,11 @@ boundaries. They do not run Clang, AnTT, MIR, an executable or a container. The
 `lifetime-borrowed` C++ fixture is prepared for a later pinned frontend/checker
 run and has not been extracted or proved by those host tests.
 
-Actual Seastar gate support is still incomplete. Its exact six original clauses
-and full machine count domain are unchanged; its concrete optional conversion,
-base/union/promise representation and ownership/shard interpretation must still
-be supported and checked. The maximum-count mathematical-accounting witness
-remains unchecked. This increment proves neither `try_enter` nor `close`/`leave`
+The initial Seastar experiment used six clauses and the full machine count
+domain. The [fork's revised contract](https://github.com/dkropachev/seastar/commit/45fef47245f7b5dd5039db441891d5647db46367)
+requires spare capacity only for open entry. The optional conversion,
+base/union/promise representation and ownership/shard interpretation still
+need general source correspondence. This increment proves neither `try_enter` nor `close`/`leave`
 and does not close any of the seven Seastar suite areas. Native return-unwind
 acceptance stays false as a separate original-C++ compiler boundary, not an
 additional prerequisite for a source-suite theorem. All new generated proof
@@ -696,7 +696,7 @@ model cells. The C++ caller never reads a destroyed field.
 
 The original gate's optional/base/union/access paths, actual
 constructor representation invariants, old/call-based getters, owner-shard
-resource and full-domain MAX accounting decision remain unproved. All six gate
+resource and capacity at each caller remain unproved. The revised gate
 clauses and seven actual Seastar suite areas remain required. Native/object/ABI
 assurance remains a separate extension; source-suite status is still UNPROVED.
 
@@ -814,10 +814,22 @@ alias expressions, intervening calls, temporaries and static storage.
 capture. It emits construction, getter and destruction programs as well as
 the composed lifetime program. The getter saves its result before cleanup.
 Other fields are destroyed in reverse declaration order after the destructor
-body. Every nonempty destructor body and each modeled field operation needs
+body. Each modeled field operation and each unhandled destructor body needs
 a `Summary` keyed by the digest of the declaration and role. Callers must
 review the source and toolchain dependencies of each assumption, including
 the possibility of escape, reentry or shard changes.
+
+With `guarded_cleanup=True`, the capture resolves the complete object's
+destructor and an empty, nonvirtual `void () const noexcept` helper. The
+destructor must check the same unsigned field that the caller read, using
+`do { if (!(!field && "message")) ... } while (0)`, then call the helper
+on the same receiver. The literal converts to a non-null pointer. The
+lowerer emits a requirement that the field is zero. A nonzero value stops
+the model with incomplete status 4 before the excluded branch. The rule
+provides no semantics for failure handling. It refuses a second summary
+for the destructor body. The exact automatic type fixes the destructor
+even when its declaration is virtual. Deletion through a base pointer
+and virtual calls in the destructor still require separate rules.
 
 The component uses one private receiver per synchronous invocation. Input 0
 identifies the executing shard. Logical cells 4 through 7 hold the phase

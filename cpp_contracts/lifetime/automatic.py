@@ -2,7 +2,7 @@
 
 A separate component from general borrowed entry. The restricted syntax
 identifies the allocation and the only use of the local. Subobject effects
-and nonempty destructor bodies require explicit, separately reviewed models.
+and unsupported destructor bodies require explicit, separately reviewed models.
 """
 
 from cpp_contracts.inventory import canonical_identity
@@ -12,7 +12,7 @@ from .borrowed_capture import BorrowedCapture
 from .member import _tree, capture_members, lower_member, require
 
 
-def capture_automatic_getter(clang, tu, context, caller):
+def capture_automatic_getter(clang, tu, context, caller, *, guarded_cleanup=False):
     """Capture T local; return local.get(); and its selected definitions."""
     c = clang
     cap = BorrowedCapture(c, tu, context)
@@ -95,11 +95,81 @@ def capture_automatic_getter(clang, tu, context, caller):
     require(len(destructors) == 1 and cap.signature(destructors[0]) == "void () noexcept"
             and c.isCursorDefinition(destructors[0]), "expected an explicit noexcept destructor")
     cleanup, = children(destructors[0], "CompoundStmt")
-    return dict(caller=cap._declaration(caller), caller_id=canonical_identity(c, caller, context)[0],
-                local=cap._declaration(local), constructor=cap._declaration(constructor),
-                call=cap._source(call), getter=cap.usr(method), field=field, fields=fields,
-                destructor=cap._declaration(destructors[0]), cleanup=_tree(cap, cleanup),
-                receiver=group)
+    scope = dict(caller=cap._declaration(caller), caller_id=canonical_identity(c, caller, context)[0],
+                 local=cap._declaration(local), constructor=cap._declaration(constructor),
+                 call=cap._source(call), getter=cap.usr(method), field=field, fields=fields,
+                 destructor=cap._declaration(destructors[0]), cleanup=_tree(cap, cleanup),
+                 receiver=group)
+    if guarded_cleanup:
+        # A complete automatic object has a statically known destructor. No
+        # delete expression, base-class receiver or indirect call is admitted.
+        _, call = children(cleanup, "DoStmt", "CallExpr")
+        helper = definition(call, "CXXMethod")
+        require(cap.usr(c.getCursorSemanticParent(helper)) == cap.usr(owner)
+                and cap.signature(helper) == "void () const noexcept",
+                "expected a direct const cleanup helper")
+        helpers = capture_members(c, tu, context, owner, [cap.usr(helper)])
+        require(helpers["layout"] == group["layout"], "different cleanup receiver")
+        scope["guarded_cleanup"] = dict(
+            destructor_id=canonical_identity(c, destructors[0], context)[0],
+            helper=cap.usr(helper), definition=helpers["methods"][cap.usr(helper)])
+    return scope
+
+
+def _guarded_cleanup(scope, address):
+    """Lower the successful path of a single zero check and an empty call.
+
+    The excluded branch may have arbitrary effects. Require that it is not
+    taken, without assigning any semantics to its body or its callees.
+    """
+    def operands(node, *kinds):
+        require(tuple(child["kind"] for child in node["children"]) == kinds,
+                "unsupported destructor operands in " + node["kind"])
+        return node["children"]
+
+    def only(node, kind):
+        return operands(node, kind)[0]
+
+    captured = scope["guarded_cleanup"]
+    layout = scope["receiver"]["layout"]
+    destructor = scope["destructor"]
+    require(destructor["parent_usr"] == layout["identity"]["usr"]
+            and layout["virtual_destructor"] in (None, destructor["usr"]),
+            "different complete-object destructor")
+    loop, call = operands(scope["cleanup"], "DoStmt", "CallExpr")
+    body, repeat = operands(loop, "CompoundStmt", "UnexposedExpr")
+    zero = only(repeat, "IntegerLiteral")
+    require(repeat["type"] == "bool" and zero["type"] == "int" and zero["value"] == 0,
+            "expected a single cleanup iteration")
+    branch = only(body, "IfStmt")
+    require(len(branch["children"]) == 2, "expected a guard without an else branch")
+    failure, _ = branch["children"]
+    require(failure["kind"] == "UnaryOperator" and failure["operator"] == "!"
+            and failure["type"] == "bool", "expected a negated cleanup guard")
+    condition = only(only(failure, "ParenExpr"), "BinaryOperator")
+    check, message = operands(condition, "UnaryOperator", "UnexposedExpr")
+    require(condition["operator"] == "&&" and condition["type"] == "bool"
+            and check["operator"] == "!" and check["type"] == "bool", "expected a zero guard")
+    boolean = only(check, "UnexposedExpr")
+    load = only(boolean, "UnexposedExpr")
+    field = only(load, "MemberRefExpr")
+    scalar = layout["fields"][scope["field"]]
+    require(boolean["type"] == "bool" and load["type"] == field["type"] == scalar["type"]
+            and field["usr"] == scope["field"] and not field["children"],
+            "guard must read the getter field on this object")
+    # Array-to-pointer conversion of a string literal gives a non-null pointer.
+    pointer = only(message, "UnexposedExpr")
+    literal = only(pointer, "StringLiteral")
+    require(message["type"] == "bool" and pointer["type"] == "const char *"
+            and literal["type"].startswith("const char[") and not literal["children"],
+            "expected a string literal guard message")
+    ref = only(call, "MemberRefExpr")
+    helper = captured["definition"]
+    require(ref["usr"] == call["usr"] == captured["helper"] and not ref["children"]
+            and call["callee_type"] == "void () const noexcept" and helper["result"] == "void"
+            and helper["body"]["kind"] == "CompoundStmt" and not helper["body"]["children"],
+            "expected an empty cleanup helper on this object")
+    return code("require", expr("negate", cell(address)))
 
 
 def lower_automatic_getter(scope, *, reviewed_digest, summaries=None):
@@ -133,7 +203,11 @@ def lower_automatic_getter(scope, *, reviewed_digest, summaries=None):
             begin.append(effect(item, "construct-field"))
     construct = seq(*begin, write(4, lit(2)))
     end = [write(4, lit(3))]
-    if scope["cleanup"]["children"]:
+    if "guarded_cleanup" in scope:
+        key = digest(dict(declaration=scope["destructor"], role="destructor-body"))
+        require(key not in (summaries or {}), "ambiguous destructor-body rule")
+        end.append(_guarded_cleanup(scope, address))
+    elif scope["cleanup"]["children"]:
         end.append(effect(scope["destructor"], "destructor-body"))
     for item in reversed(scope["fields"]):
         end.append(write(5, lit(0)) if item["usr"] == scope["field"] else effect(item, "destroy-field"))
