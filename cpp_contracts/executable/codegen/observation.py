@@ -277,12 +277,17 @@ def _checked(log, roots=ROOTS):
     return True
 
 
+def _fresh_cache(directory):
+    cache = directory / "cache"
+    cache.mkdir()
+    return cache
+
+
 def check_roots(directory, tools, roots):
     """Elaborate a fresh literal project and require both kernels for each named root."""
     if not roots or len(set(roots)) != len(roots):
         raise BackendError("expected distinct proof roots")
-    cache = directory / "cache"
-    cache.mkdir()
+    cache = _fresh_cache(directory)
     checks = {"elaboration": invoke([tools.antt, "check", "src"], directory, directory / "antt.log",
                                     timeout=tools.timeout, environment={"ANTT_CACHE_DIR": str(cache)})}
     if checks["elaboration"]["status"] == "checked":

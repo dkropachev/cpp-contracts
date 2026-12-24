@@ -234,6 +234,9 @@ reuse identical dependency actions from dev. The generated `//:checked`
 rule carries `no-cache`, and the test checks that flag on every Rattle
 action for the target in both action graphs. Each preset keeps its own
 output tree, AnTT checks, MIR capture, verdict and kernel transcripts.
+The seven negative cases share a separate AnTT cache that starts empty.
+Each case moves its rejected module and declarations into its own evidence
+directory before the next check. The shared dependencies are retained once.
 No cache comes from an earlier run. The test never executes the produced ELF. Machine-level
 preservation and a process theorem remain separate obligations.
 
