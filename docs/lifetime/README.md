@@ -742,3 +742,40 @@ toolchain. Use the generated program with the shared AnTT algebra to check
 component equations. This API always returns `unproved` and
 `source_acceptance=false`. It provides no proof of caller admissibility,
 callee implementations, dynamic destruction or independent MIR correspondence.
+
+### A getter on a fresh automatic receiver
+
+`automatic.capture_automatic_getter` starts at a live Clang definition of
+a nullary, nonthrowing free function with two statements. It declares a
+local complete object and returns an unsigned value from a direct const
+getter on that object. The capture follows the referenced constructor,
+local declaration, method and field. It retains the caller, layout, field
+declarations and destructor, including the typed cleanup body. The default
+constructor must have an empty body and no explicit initializers. The
+selected field must have an in-class nonnegative integer literal initializer.
+The getter may only read that field. Other record members require separate
+models for construction and destruction. The capture rejects extra statements,
+alias expressions, intervening calls, temporaries and static storage.
+
+`automatic.lower_automatic_getter` requires a reviewed digest of the full
+capture. It emits construction, getter and destruction programs as well as
+the composed lifetime program. The getter saves its result before cleanup.
+Other fields are destroyed in reverse declaration order after the destructor
+body. Every nonempty destructor body and each modeled field operation needs
+a `Summary` keyed by the digest of the declaration and role. Callers must
+review the source and toolchain dependencies of each assumption, including
+the possibility of escape, reentry or shard changes.
+
+The component uses one private receiver per synchronous invocation. Input 0
+identifies the executing shard. Logical cells 4 through 7 hold the phase
+(1 constructing, 2 complete, 3 destroying, 4 ended), the selected scalar's
+initialization flag, the shard at construction and the storage flag. The
+surrounding proof must check these cells at the getter and check the actual
+return and storage release after cleanup. The final store retains historical
+field values. No source read occurs after lifetime end. These cells are
+private to this fragment and cannot be shared with a method using scratch
+cell 4. Direct getters need no scratch.
+
+A checked equation about this particular caller remains conditional on its
+summaries and synchronous shard model. It supplies no general borrowed-entry
+verdict. The production admissibility gate remains in force.

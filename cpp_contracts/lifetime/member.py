@@ -19,6 +19,30 @@ def require(condition, message):
         raise IRError(message)
 
 
+def _tree(cap, node):
+    c = cap.c
+    kind = c.kind(node)
+    ref = c.getCursorReferenced(node)
+    if kind == "VarDecl":
+        require(c.Cursor_getStorageClass(node) == 1 and not c.getCursorTLSKind(node),
+                "expected a local variable with automatic storage")
+    row = dict(kind=kind, type=cap.signature(node), children=[_tree(cap, a) for a in c.children(node)])
+    if kind in {"BinaryOperator", "UnaryOperator"}:
+        row["operator"] = c.operator(node, kind.removesuffix("Operator"))
+        if kind == "UnaryOperator":
+            row["opcode"] = c.getCursorUnaryOperatorKind(node)
+    if kind in {"MemberRefExpr", "DeclRefExpr", "CallExpr", "VarDecl"}:
+        row["usr"] = cap.usr(ref)
+        require(row["usr"], "unresolved reference in member")
+        if kind == "CallExpr":
+            require(c.kind(ref) not in {"CXXMethod", "CXXConversion"} or not c.CXXMethod_isVirtual(ref),
+                    "virtual call needs a dynamic dispatch rule")
+            row["callee_type"] = cap.signature(ref)
+    if kind in {"StringLiteral", "IntegerLiteral"}:
+        row["value"] = c.string(c.getCursorSpelling(node)) if kind == "StringLiteral" else c.integer(node)
+    return row
+
+
 def capture_members(clang, tu, context, owner, targets):
     """Capture a complete class and selected parameterless definitions in one TU.
 
@@ -32,28 +56,6 @@ def capture_members(clang, tu, context, owner, targets):
     require(layout["size_bytes"] > 0 and layout["align_bytes"] > 0, "incomplete object layout")
     layout.update(fields={}, virtual_destructor=None)
     methods = {}
-
-    def tree(node):
-        kind = c.kind(node)
-        ref = c.getCursorReferenced(node)
-        if kind == "VarDecl":
-            require(c.Cursor_getStorageClass(node) == 1 and not c.getCursorTLSKind(node),
-                    "expected a local variable with automatic storage")
-        row = dict(kind=kind, type=cap.signature(node), children=[tree(a) for a in c.children(node)])
-        if kind in {"BinaryOperator", "UnaryOperator"}:
-            row["operator"] = c.operator(node, kind.removesuffix("Operator"))
-            if kind == "UnaryOperator":
-                row["opcode"] = c.getCursorUnaryOperatorKind(node)
-        if kind in {"MemberRefExpr", "DeclRefExpr", "CallExpr", "VarDecl"}:
-            row["usr"] = cap.usr(ref)
-            require(row["usr"], "unresolved reference in member")
-            if kind == "CallExpr":
-                require(c.kind(ref) not in {"CXXMethod", "CXXConversion"} or not c.CXXMethod_isVirtual(ref),
-                        "virtual call needs a dynamic dispatch rule")
-                row["callee_type"] = cap.signature(ref)
-        if kind in {"StringLiteral", "IntegerLiteral"}:
-            row["value"] = c.string(c.getCursorSpelling(node)) if kind == "StringLiteral" else c.integer(node)
-        return row
 
     for child in c.children(owner):
         kind = c.kind(child)
@@ -85,7 +87,7 @@ def capture_members(clang, tu, context, owner, targets):
         result = c.getCanonicalType(c.getCursorResultType(child))
         methods[cap.usr(child)] = dict(
             id=canonical_identity(c, child, context)[0], source=cap._source(child),
-            body=tree(bodies[0]), result=c.string(c.getTypeSpelling(result)))
+            body=_tree(cap, bodies[0]), result=c.string(c.getTypeSpelling(result)))
     require(methods.keys() == set(targets) and methods, "incomplete member selection")
     return dict(layout=layout, methods=methods)
 
