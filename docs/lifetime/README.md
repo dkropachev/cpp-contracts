@@ -707,6 +707,25 @@ layout and the selected counter declaration or the exact conversion
 path and helper bodies match. The ordinary borrowed entry and model
 correspondence obligations remain open.
 
+## Borrowed release prefix
+
+`projected_release.lower_release_prefix` takes a Clang definition, the
+companion increment's `Reify` instance and its two getter expressions.
+It checks the layout and recaptures the companion conversion in the
+release translation unit. It accepts a prefix decrement followed by
+`if (!count && state) { notify(); }` with the same unsigned field and
+conversion as the increment. The terminal statement must be a void call.
+The getter bindings supply the guard and logical address of each read.
+Only a zero result after the decrement evaluates the conversion.
+
+The returned program stops with status 7 before evaluating the terminal
+call, including its receiver and arguments. Its receipt identifies the
+definition, call site, selected callee and typed subtree. Before resuming
+at that point a client must independently bind the full call and establish
+its effects. An unsigned decrement at zero still wraps. The caller must
+supply a positive count for a non-wrapping release. This component leaves
+the method's ordinary extraction status and source obligations unchanged.
+
 ## Schema 6 borrowed entry development boundary
 
 Schema6 adds the lifetime-owned `borrowed-entry-boundary` NodeRule. Its typed
