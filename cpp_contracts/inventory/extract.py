@@ -872,6 +872,25 @@ def _raw_arguments(command):
     return arguments
 
 
+_SANITIZED_DEBUG = ("-g", "-fsanitize=address", "-fsanitize=undefined", "-fsanitize=vptr")
+_RELWITHDEBINFO = ("-O2", "-g", "-DNDEBUG")
+
+
+def _configured_mode(flags, mode_flags):
+    """Validate the declared mode without synthesizing flags for the driver."""
+    mode = tuple(mode_flags)
+    if len(mode) == 1 and re.fullmatch(r"-O[0-3]", mode[0]):
+        # Optimization-only manifests historically leave debug info and macros to CMake.
+        selected = tuple(f for f in flags if f.startswith(("-O", "-fsanitize")))
+    elif mode in (_SANITIZED_DEBUG, _RELWITHDEBINFO):
+        selected = tuple(f for f in flags if f == "-g" or f.startswith(("-O", "-fsanitize"))
+                         or re.match(r"-[DU]\s*NDEBUG\b", f))
+    else:
+        raise InventoryError("unsupported configured mode flags")
+    if selected != mode:
+        raise InventoryError("configured command disagrees with profile mode")
+
+
 def _configured_flags(arguments, filename, directory, profile, mode_flags, target, cpu, driver):
     """Replay a single CMake C++ configuration without applying smoke overrides."""
     compiler = Path(arguments[0])
@@ -883,10 +902,8 @@ def _configured_flags(arguments, filename, directory, profile, mode_flags, targe
     flags = arguments[1:-2]
     if len(flags) >= 2 and flags[-2] == "-o" and not flags[-1].startswith("-"):
         flags = flags[:-2]
-    if len(mode_flags) != 1 or not re.fullmatch(r"-O[0-3]", mode_flags[0]):
-        raise InventoryError("configured mode needs a single optimization level")
-    for prefix, expected in (("-std=", profile), ("--target=", target), ("-march=", cpu),
-                             ("-O", mode_flags[0][2:])):
+    _configured_mode(flags, mode_flags)
+    for prefix, expected in (("-std=", profile), ("--target=", target), ("-march=", cpu)):
         if [flag for flag in flags if flag.startswith(prefix)] != [prefix + expected]:
             raise InventoryError("configured command disagrees with profile for " + prefix)
     # Restrict this route to plain CMake flags. In particular, do not strip
@@ -900,8 +917,8 @@ def _configured_flags(arguments, filename, directory, profile, mode_flags, targe
             continue
         if re.fullmatch(r"-W[\w=#-]+", flag) or flag.startswith(("-std=", "--target=", "-march=", "-O")):
             continue
-        if flag not in {"-fstack-clash-protection", "-fno-semantic-interposition",
-                        "-fvisibility=hidden", "-gz", "-g"}:
+        if flag not in mode_flags and flag not in {
+                "-fstack-clash-protection", "-fno-semantic-interposition", "-fvisibility=hidden", "-gz", "-g"}:
             raise InventoryError("unsupported configured compiler argument: " + flag)
     return flags
 
