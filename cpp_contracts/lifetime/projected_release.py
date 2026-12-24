@@ -6,12 +6,10 @@ bindings. No statement at or after the unresolved call is executed here.
 
 from cpp_contracts.inventory.extract import digest
 
-from .algebra import cell, code, expr, lit, seq, write
-from .borrowed_capture import BorrowedCapture
-from .conversion_path import capture
+from .algebra import code, expr, lit, seq, write
 from .entry import static_store_bound
-from .member import _tree, capture_members, require
-from .projected_update import capture_update
+from .member import _tree, require
+from .projected_update import companion
 
 
 def _release(cap, method, field, conversion):
@@ -59,36 +57,10 @@ def lower_release_prefix(c, tu, context, method, model, counter_call, flag_call)
     counter_call and flag_call are pure getter expressions on that receiver.
     The client must check the returned call identity before composing effects.
     """
-    require(not tu.diagnostics(), "release translation unit has diagnostics")
-    parameters = model.root["parameters"]
-    require(len(parameters) == 1 and parameters[0]["type"]["kind"] == "reference",
-            "expected one borrowed receiver")
-    cap = BorrowedCapture(c, tu, context)
-    owner = c.getCursorSemanticParent(method)
-    record = parameters[0]["type"]["referent"]
-    view = record.get("borrowed_update")
-    require(view and cap.usr(owner) == record["usr"], "expected the same borrowed update receiver")
-    usr, companion = cap.usr(method), model.root["usr"]
-    observed = capture_members(c, tu, context, owner, {usr, companion})
-    require(observed["layout"] == view["layout"]
-            and observed["methods"][companion]["id"] == view["target"], "different release layout")
-    updates = [m for m in c.children(owner) if c.kind(m) == "CXXMethod" and cap.usr(m) == companion]
-    require(len(updates) == 1, "missing companion increment")
-    update = capture_update(cap, updates[0])
-    require(cap.usr(update.field) == view["field"]
-            and capture(c, tu, context, updates[0], update=update) == view["conversion"],
-            "different companion increment")
-    effect = _release(cap, method, view["field"], update.cast)
-    counter = model.observe_getter(counter_call)
-    flag = model.observe_getter(flag_call)
-    receiver = model.entry_bindings[parameters[0]["id"]]
-    descriptor, = record["fields"]
-    count = receiver.fields[descriptor["name"]]
-    terminal = receiver.projected[-1]
-    require(counter["receiver"] == flag["receiver"] == receiver.address
-            and counter["value"] == cell(count.address) and flag["value"] == cell(terminal.address),
-            "different release getter paths")
-
+    shared = companion(c, tu, context, method, model, counter_call, flag_call)
+    field = shared.count.field_path[-1]["field_usr"]
+    effect = _release(shared.cap, method, field, shared.cast)
+    counter, flag, count = shared.counter, shared.flag, shared.count
     modulus = 1 << count.type["bits"]
     decrement = write(count.address, expr("subtract", modulus, counter["value"], lit(1)))
     empty = expr("negate", expr("nonzero", counter["value"]))
@@ -96,11 +68,8 @@ def lower_release_prefix(c, tu, context, method, model, counter_call, flag_call)
     inspect = seq(flag["guard"], code("branch", flag["value"], stop, code("skip")))
     prefix = seq(model.entry_program, counter["guard"], decrement, counter["guard"],
                  code("branch", empty, inspect, code("skip")), code("finish", 1, lit(0), lit(0)))
-    target = observed["methods"][usr]
-    call = _tree(cap, effect)
-    return prefix, dict(target=target["id"], source=target["source"], body_sha256=digest(target["body"]),
-                        companion=view["target"], projection=view["fingerprint"],
-                        getters=[counter["target"], flag["target"]], prefix_sha256=digest(prefix),
-                        unresolved_call=digest(call), callee=call["usr"], call_source=cap._source(effect),
-                        frame=static_store_bound(prefix, terminal.address + 4),
+    call = _tree(shared.cap, effect)
+    return prefix, dict(**shared.binding, prefix_sha256=digest(prefix),
+                        unresolved_call=digest(call), callee=call["usr"], call_source=shared.cap._source(effect),
+                        frame=static_store_bound(prefix, shared.limit),
                         cutoff=7, source_acceptance=False, outcome="unproved")

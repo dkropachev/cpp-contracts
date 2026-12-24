@@ -13,6 +13,7 @@ from cpp_contracts.ir.clang import IRClang
 from cpp_contracts.ir.schema import IRError
 from cpp_contracts.lifetime import extract_lifetime
 from cpp_contracts.lifetime.algebra import Reify, cell, code, expr, lit, seq, write
+from cpp_contracts.lifetime.projected_close import lower_close_branches
 from cpp_contracts.lifetime.projected_getter import validate_use
 from cpp_contracts.lifetime.projected_release import lower_release_prefix
 from cpp_contracts.lifetime.rattle import Emit
@@ -20,6 +21,25 @@ from cpp_contracts.lifetime.schema import validate_type
 from cpp_contracts.lifetime.target import Parser, execute
 
 ENV = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", Path(__file__).parents[1] / "environment"))
+
+CLOSE = """
+    Handle close() noexcept {
+        do { if (!(!state && "closed")) [[unlikely]] { fail(); } } while (0);
+        state = fresh();
+        if (!count) { state->signal(); }
+        return state->take();
+    }
+"""
+VARIANTS = {
+    "repeat": ("while (0)", "while (1)"),
+    "other_assert": ("!state &&", "!alternate &&"),
+    "other_assign": ("state =", "alternate ="),
+    "other_count_test": ("!count", "!other_count"),
+    "other_signal": ("state->signal", "alternate->signal"),
+    "other_take": ("state->take", "alternate->take"),
+    "signal_twice": ("state->signal();", "state->signal(); state->signal();"),
+    "other_call": ("signal()", "notify()"),
+}
 
 SOURCE = """
 struct Flag { unsigned long value; bool live; };
@@ -31,7 +51,16 @@ struct Base {
     bool negated() const noexcept { return !payload.live; }
     virtual bool dispatch() const noexcept { return payload.live; }
 };
-struct State : Base { explicit operator bool() const noexcept { return this->active(); } };
+struct Handle { ~Handle(); };
+struct Value { void signal() noexcept; void notify() noexcept; Handle take() noexcept; };
+struct State : Base {
+    explicit operator bool() const noexcept { return this->active(); }
+    State& operator=(State&&) noexcept;
+    Value* operator->() noexcept;
+    ~State();
+};
+State fresh() noexcept;
+void fail() noexcept;
 struct Wrong : Base { explicit operator bool() const noexcept { return this->negated(); } };
 struct Virtual : Base { explicit operator bool() const noexcept { return this->dispatch(); } };
 struct Shared : virtual Base { explicit operator bool() const noexcept { return this->active(); } };
@@ -44,6 +73,8 @@ struct Owner {
     State alternate;
     bool alternate_read() const noexcept { return bool(alternate); }
     State state;
+""" + CLOSE + "".join(CLOSE.replace("close()", name + "()").replace(old, new)
+                      for name, (old, new) in VARIANTS.items()) + """
     bool enter() noexcept {
         bool open = !state;
         if (open) { ++count; }
@@ -248,18 +279,52 @@ class ConversionTests(unittest.TestCase):
 
         return model, target, [call(g) for g in getters]
 
-    def release(self, name, model, count, flag):
+    def lower(self, name, model, count, flag, *, rule=lower_release_prefix):
         c = IRClang()
         with c.parse(self.root / "src/unit.cc", ["-std=gnu++23"]) as tu:
             self.assertEqual(tu.diagnostics(), [])
             owner = c.children(c.getTranslationUnitCursor(tu.handle))[-1]
             method, = [m for m in c.children(owner) if c.string(c.getCursorSpelling(m)) == name]
             context = SourceContext(str(self.root), ("src",))
-            return lower_release_prefix(c, tu, context, method, model, count, flag)
+            return rule(c, tu, context, method, model, count, flag)
+
+    def test_close_stops_before_each_effect(self):
+        model, _, (count, flag, _, _) = self.observations()
+        programs, binding = self.lower("close", model, count, flag, rule=lower_close_branches)
+        self.assertEqual(self.functions["Owner::close"]["extraction_status"], "unsupported")
+        self.assertEqual(binding["target"], self.functions["Owner::close"]["id"])
+        self.assertEqual(binding["programs_sha256"], digest(programs))
+        self.assertFalse(binding["source_acceptance"])
+        effects = binding["effects"]
+        self.assertEqual([effects[k]["index"] for k in ("failure", "install", "notify", "result")], [0, 1, 2, 3])
+        self.assertEqual(effects["notify"]["callee"], "c:@S@Value@F@signal#")
+        self.assertEqual(effects["result"]["callee"], "c:@S@Value@F@take#")
+
+        def stop(i):
+            return code("finish", 7, lit(i), lit(0))
+
+        self.assertEqual(programs["before_install"], seq(model.entry_program, model.observe_getter(flag)["guard"],
+                         code("branch", cell(36), stop(0), stop(1))))
+        self.assertEqual(programs["after_install"], seq(model.entry_program, model.observe_getter(count)["guard"],
+                         code("branch", expr("negate", expr("nonzero", cell(12))), stop(2), stop(3))))
+
+    def test_close_rejects_changed_control_or_receiver(self):
+        model, _, (count, flag, _, _) = self.observations()
+        for name in VARIANTS.keys() - {"other_call"}:
+            with self.subTest(name=name), self.assertRaises(IRError):
+                self.lower(name, model, count, flag, rule=lower_close_branches)
+
+    def test_close_notification_cannot_reuse_effect_identity(self):
+        model, _, (count, flag, _, _) = self.observations()
+        before, original = self.lower("close", model, count, flag, rule=lower_close_branches)
+        after, changed = self.lower("other_call", model, count, flag, rule=lower_close_branches)
+        self.assertEqual(before, after)
+        for k in ("callee", "subtree_sha256"):
+            self.assertNotEqual(original["effects"]["notify"][k], changed["effects"]["notify"][k])
 
     def test_release_prefix(self):
         model, _, (count, flag, _, _) = self.observations()
-        prefix, binding = self.release("release", model, count, flag)
+        prefix, binding = self.lower("release", model, count, flag)
         target = self.functions["Owner::release"]
         self.assertEqual(target["extraction_status"], "unsupported")
         self.assertEqual(binding["target"], target["id"])
@@ -280,14 +345,14 @@ class ConversionTests(unittest.TestCase):
         model, _, (count, flag, _, _) = self.observations()
         for name in ("other_counter", "other_test", "other_flag", "increment", "post", "either", "twice", "otherwise"):
             with self.subTest(name=name), self.assertRaises(IRError):
-                self.release(name, model, count, flag)
+                self.lower(name, model, count, flag)
         with self.assertRaisesRegex(IRError, "getter paths"):
-            self.release("release", model, flag, count)
+            self.lower("release", model, flag, count)
 
     def test_release_preserves_unresolved_effect_identity(self):
         model, _, (count, flag, _, _) = self.observations()
-        first, original = self.release("release", model, count, flag)
-        second, changed = self.release("redirected", model, count, flag)
+        first, original = self.lower("release", model, count, flag)
+        second, changed = self.lower("redirected", model, count, flag)
         self.assertEqual(first, second)
         for key in ("target", "callee", "unresolved_call", "body_sha256", "call_source"):
             self.assertNotEqual(original[key], changed[key])
