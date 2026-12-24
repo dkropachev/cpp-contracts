@@ -1,5 +1,6 @@
 """Read the actual Bazel verdict action; a graph is not a proof receipt."""
 
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 from pathlib import Path
@@ -91,18 +92,34 @@ def verdict_action(graph, *, crate="checked"):
                             for item in action.get("environmentVariables", [])}}
 
 
+def _hash_batch(files):
+    return [sha256(file) for file in files]
+
+
+def _directory_hashes(files):
+    # Hash large proof directories in batches to avoid one future per file.
+    if len(files) < 128:
+        return _hash_batch(files)
+    batches = [files[i:i + 32] for i in range(0, len(files), 32)]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return [value for batch in pool.map(_hash_batch, batches) for value in batch]
+
+
 def input_snapshot(execution_root, action):
     root = Path(execution_root).resolve(strict=True)
     result = {}
     for name in action["inputs"]:
         resolved = (root / name).resolve(strict=True)
         # External-repository symlinks may leave execroot. Retain actual bytes.
-        files = sorted(p for p in resolved.rglob("*") if p.is_file()) if resolved.is_dir() else [resolved]
+        if not resolved.is_dir():
+            result[name] = {"resolved": str(resolved), "files": {"": sha256(resolved)}}
+            continue
+        files = sorted(p for p in resolved.rglob("*") if p.is_file())
         if not files:
             raise BackendError("empty verdict input artifact: " + name)
         result[name] = {"resolved": str(resolved), "files": {
-            str(file.relative_to(resolved)) if resolved.is_dir() else "": sha256(file)
-            for file in files}}
+            str(file.relative_to(resolved)): value
+            for file, value in zip(files, _directory_hashes(files), strict=True)}}
     return result
 
 
