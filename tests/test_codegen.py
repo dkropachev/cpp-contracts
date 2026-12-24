@@ -488,6 +488,29 @@ class CodegenActionsTests(unittest.TestCase):
             (external / "new.antt").write_text("new imported model")
             self.assertNotEqual(changed, input_snapshot(execution, action))
 
+    def test_large_directory_snapshot_keeps_order_and_reads_every_file_again(self):
+        import hashlib
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary).resolve()
+            cache = root / "logic"
+            cache.mkdir()
+            expected = {}
+            for i in range(137):  # Include a partial final batch.
+                name = f"{i:03}.oantt"
+                data = str(i).encode()
+                (cache / name).write_bytes(data)
+                expected[name] = hashlib.sha256(data).hexdigest()
+            action = {"inputs": ["logic"]}
+            files = input_snapshot(root, action)["logic"]["files"]
+            self.assertEqual(list(files.items()), list(expected.items()))
+            (cache / "136.oantt").write_bytes(b"new")
+            self.assertNotEqual(input_snapshot(root, action)["logic"]["files"], files)
+            with patch("cpp_contracts.executable.codegen.actions.sha256", side_effect=OSError("read failed")):
+                with self.assertRaisesRegex(OSError, "read failed"):
+                    input_snapshot(root, action)
+
     def test_byte_input_flag_and_compiler_mutations_invalidate_retained_metadata(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
