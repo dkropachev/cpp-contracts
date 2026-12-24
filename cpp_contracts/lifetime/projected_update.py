@@ -1,11 +1,14 @@
-"""One nonvirtual Boolean test guarding a discarded unsigned increment."""
+"""A borrowed conditional increment and the receiver shared by companion methods."""
 
 from typing import NamedTuple
 
 from cpp_contracts.inventory.clang import Cursor
+from cpp_contracts.inventory.extract import digest
 
-from .conversion_path import BOOL, OPERATION, validate_node
-from .member import require
+from .algebra import Binding, cell
+from .borrowed_capture import BorrowedCapture
+from .conversion_path import BOOL, OPERATION, capture, validate_node
+from .member import capture_members, require
 
 
 class ConditionalIncrement(NamedTuple):
@@ -127,3 +130,52 @@ def contains_getter(receiver, selected):
         return receiver["fields"] == selected["fields"]
     test, read = update["conversion"], getter["conversion"]
     return test["path"] == read["path"] and test["definitions"][1:] == read["definitions"][1:]
+
+
+class Companion(NamedTuple):
+    cap: BorrowedCapture
+    cast: Cursor
+    body: dict
+    count: Binding
+    counter: dict
+    flag: dict
+    limit: int
+    binding: dict
+
+
+def companion(c, tu, context, method, model, counter_call, flag_call):
+    """Recheck the companion increment and both observations in the selected TU."""
+    require(not tu.diagnostics(), "companion translation unit has diagnostics")
+    parameters = model.root["parameters"]
+    require(len(parameters) == 1 and parameters[0]["type"]["kind"] == "reference",
+            "expected one borrowed receiver")
+    cap = BorrowedCapture(c, tu, context)
+    owner = c.getCursorSemanticParent(method)
+    record = parameters[0]["type"]["referent"]
+    view = record.get("borrowed_update")
+    require(view and cap.usr(owner) == record["usr"], "expected the same borrowed update receiver")
+    usr, increment = cap.usr(method), model.root["usr"]
+    observed = capture_members(c, tu, context, owner, {usr, increment})
+    require(observed["layout"] == view["layout"]
+            and observed["methods"][increment]["id"] == view["target"], "different companion layout")
+    updates = [m for m in c.children(owner) if c.kind(m) == "CXXMethod" and cap.usr(m) == increment]
+    require(len(updates) == 1, "missing companion increment")
+    update = capture_update(cap, updates[0])
+    require(cap.usr(update.field) == view["field"]
+            and capture(c, tu, context, updates[0], update=update) == view["conversion"],
+            "different companion increment")
+    counter = model.observe_getter(counter_call)
+    flag = model.observe_getter(flag_call)
+    receiver = model.entry_bindings[parameters[0]["id"]]
+    descriptor, = record["fields"]
+    count = receiver.fields[descriptor["name"]]
+    terminal = receiver.projected[-1]
+    require(counter["receiver"] == flag["receiver"] == receiver.address
+            and counter["value"] == cell(count.address) and flag["value"] == cell(terminal.address),
+            "different companion getter paths")
+
+    target = observed["methods"][usr]
+    binding = dict(target=target["id"], source=target["source"], body_sha256=digest(target["body"]),
+                   companion=view["target"], projection=view["fingerprint"],
+                   getters=[counter["target"], flag["target"]])
+    return Companion(cap, update.cast, target["body"], count, counter, flag, terminal.address + 4, binding)

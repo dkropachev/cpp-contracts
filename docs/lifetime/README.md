@@ -726,6 +726,32 @@ its effects. An unsigned decrement at zero still wraps. The caller must
 supply a positive count for a non-wrapping release. This component leaves
 the method's ordinary extraction status and source obligations unchanged.
 
+## Borrowed close branches
+
+`projected_close.lower_close_branches` checks two reads on the same
+receiver as the companion increment and release. It recognizes a
+single-iteration assertion on a Boolean conversion with a literal message,
+an overloaded assignment on that member, a notification guarded by a zero
+count and a handle return through the same arrow operator. A different
+member, count field or control path fails extraction.
+
+Each fragment imports a separate receiver state. Both return status 7
+at a pending effect. Cell 1 identifies the operation at that point.
+
+| Fragment | Guard | Pending operation | Cell 1 |
+| --- | --- | --- | --- |
+| `before_install` | Member engaged | Assertion handler | 0 |
+| `before_install` | Member empty | Assignment, including evaluation of its operands | 1 |
+| `after_install` | Count zero | Notification through the installed member | 2 |
+| `after_install` | Count nonzero | Handle construction and return | 3 |
+
+The receipt binds each operation to the selected callee and the complete
+typed statement in the source definition. The caller must establish
+successful installation and the resulting state before using the second
+fragment. If the notification runs, its post-state must feed the return.
+No effect, result-object lifetime, or normal exit is inferred from these
+reads. The complete method retains its ordinary extraction status.
+
 ## Schema 6 borrowed entry development boundary
 
 Schema6 adds the lifetime-owned `borrowed-entry-boundary` NodeRule. Its typed
