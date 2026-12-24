@@ -47,6 +47,11 @@ def describe(parameters):
             else:
                 raise Unsupported('borrowed field needs a supported scalar/provenance entry rule')
     visit(root, [])
+    view = root.get("borrowed_getter", {})
+    if "conversion" in view:
+        from .conversion_path import objects as projected_objects
+        objects.extend(projected_objects(view))
+        fields.append(dict(path=objects[-1]["path"], type=objects[-1]["type"]))
     return {'schema_version': 1, 'parameter_id': parameter['id'], 'parameter_source': parameter['source'],
             'record_id': root['id'], 'record_usr': root['usr'], 'fields': fields, 'objects':objects,
             'lifetime': 'explicit root/subobject state, lifetime, initialization and storage inputs',
@@ -55,6 +60,10 @@ def describe(parameters):
 
 
 def field_binding(record, path):
+    if record.projected and path:
+        if len(path) > len(record.projected) or record.projected[len(path) - 1].field_path != tuple(path):
+            raise Unsupported("different borrowed conversion path")
+        return record.projected[len(path) - 1]
     for step in path:
         if record.fields is None or record.type.get('kind')!='record':
             raise Unsupported('borrowed field path crosses a scalar object')
@@ -138,6 +147,10 @@ def getter_expression(function, contract, receiver_type):
     def read(node):
         op = node['op']
         if op == 'literal':
+            return
+        if op == 'borrowed-conversion-read':
+            from .conversion_path import validate_node
+            validate_node(node, function=function)
             return
         if op == 'load' and node['place']['op'] == 'field':
             receiver(node['place']['receiver'])

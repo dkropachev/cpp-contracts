@@ -437,6 +437,12 @@ def validate(report, *, semantics=SEMANTICS, schema_version=SCHEMA_VERSION, node
     # Archived v4 and v5 reports predate source-bound entry descriptors.
     if schema_version not in {4, 5}:
         rules[entry_rule.operation] = entry_rule
+    from .conversion_path import OPERATION as CONVERSION, validate_node as validate_conversion
+    if CONVERSION in rules:
+        raise IRError("borrowed conversion rule cannot be overridden")
+    if schema_version == SCHEMA_VERSION:
+        rules[CONVERSION] = NodeRule(CONVERSION, frozenset({"variable", "projection"}), {},
+                                     frozenset({"expression"}), validate_conversion)
     from .native import validate_native_body
     native_rule=NodeRule('native-lifecycle-body',frozenset({'body','definition_id','definition_fingerprint'}),
         {'body':'statement'},frozenset({'statement'}),validate_native_body)

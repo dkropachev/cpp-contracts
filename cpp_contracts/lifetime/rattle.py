@@ -16,6 +16,7 @@ class Storage:
     parent_address: int | None = None
     root_address: int | None = None
     field_path: tuple = ()
+    projected: tuple = ()
 
 class Emit:
     def __init__(self, ir, profile_id, function_id, contracts, *, loop_bounds=None, loop_invariants=()):
@@ -65,7 +66,10 @@ class Emit:
 
     def import_borrowed(self,parameter):
         from .entry import field_binding
-        storage=self.reserve_record(parameter['type']['referent'],{'id':parameter['id'],'source':parameter['source']})
+        from .conversion_path import allocate
+        node = {'id':parameter['id'],'source':parameter['source']}
+        storage = self.reserve_record(parameter['type']['referent'], node)
+        allocate(storage, node, self.fresh)
         for origin in self.origins:
             if origin['root_address']==storage.address:
                 origin['entry_parameter']={'id':parameter['id'],'source':parameter['source']}
@@ -141,9 +145,12 @@ class Emit:
         if t['kind']=='bool' or (t['kind']=='integer' and not t['signed'] and t['bits']in{32,64}):return
         raise Unsupported('Rattle lifetime boundary needs unsigned32/64 or bool')
 
-    def fresh(self,t,node,fields=False,*,parent=None,field=None):
-        path=parent.field_path+({'record_type_id':parent.type['id'],'record_usr':parent.type['usr'],
-            'field_usr':field['usr'],'source':field['source']},)if parent else()
+    def fresh(self,t,node,fields=False,*,parent=None,field=None, projection_step=None):
+        path = ()
+        if parent:
+            step = projection_step or dict(record_type_id=parent.type['id'], record_usr=parent.type['usr'],
+                                           field_usr=field['usr'], source=field['source'])
+            path = parent.field_path + (step,)
         s=Storage(self.address,t,{} if fields else None,parent.address if parent else None,
                   parent.root_address if parent else self.address,path);self.address+=4
         self.origins.append({'address':s.address,'type':t,'node':node['id'] if node else None,
@@ -256,6 +263,15 @@ class Emit:
         return self.tags[key]
     def expression(self,n):
         op=n['op']
+        if op == "borrowed-conversion-read":
+            root = self.environment[n["variable"]]
+            for record in (root, *root.projected[:-1]):
+                addr = record.address
+                self.require(f"m{addr} == 2u64")
+                self.access(addr)
+            address = root.projected[-1].address
+            self.access(address)
+            return self.read(address)
         if op in{'materialize-record','record-argument','record-alias-call','builtin-record-alias'}:return str(self.record(n).address)+'u64'
         if op=='aggregate-initialize':
             r=self.record(n['receiver'],unstarted=True);self.require(f'm{r.address} == 1u64');return '0u64'
