@@ -429,7 +429,7 @@ class ProofSelectionTests(unittest.TestCase):
 
     def test_production_runner_forwards_only_finite_choice_and_preserves_caps_and_cleanup(self):
         cases = ((None, 4, '4'), ('cli-positive', 4, '4'), ('tool-freshness', 2.5, '2'),
-                 ('preservation-exceptional', 8, '4'))
+                 ('preservation-exceptional', 8, '4'), ('codegen', 4, '4'), ('codegen', 3.5, '3'))
         for selection, host_cpus, expected_cpus in cases:
             with self.subTest(selection=selection, host_cpus=host_cpus), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
@@ -471,8 +471,9 @@ class ProofSelectionTests(unittest.TestCase):
                 self.assertEqual(arguments[-4], 'mkdir -p "$HOME"; exec python3 scripts/ci.py proof --proof-selection "$2" --output-directory "$1"')
                 for option, value in (('--cpus', expected_cpus), ('--memory', '12g'), ('--memory-swap', '12g'), ('--pids-limit', '1024')):
                     self.assertEqual(arguments[arguments.index(option) + 1], value)
-                self.assertIn('CPP_CONTRACTS_TEST_BUILD_JOBS=1', arguments)
-                self.assertIn('CPP_CONTRACTS_TEST_BUILD_MEMORY_MB=12000', arguments)
+                jobs, memory = (2, 8192) if (selection, expected_cpus) == ('codegen', '4') else (1, 12000)
+                self.assertIn(f'CPP_CONTRACTS_TEST_BUILD_JOBS={jobs}', arguments)
+                self.assertIn(f'CPP_CONTRACTS_TEST_BUILD_MEMORY_MB={memory}', arguments)
                 client.wait.assert_called_once_with(timeout=5400)
                 recover.assert_called_once_with(control)
                 record = json.loads((control / 'command.json').read_text())
