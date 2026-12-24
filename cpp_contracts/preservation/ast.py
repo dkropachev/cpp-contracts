@@ -89,10 +89,14 @@ def _tree(clang, source, cursor, records=None):
     return node
 
 
-def _with_closure(observations, records):
+def _with_closure(observations, records, profile_id, target):
     definitions = {o["target_id"]: o for o in observations}
     if len(definitions) != len(observations):
         raise ValueError("duplicate actual callable definitions in an AST context")
+    # Select roots only after checking the whole context. Every definition
+    # remains available to calls, field initializers and implicit destructors.
+    if target is not None:
+        observations = [o for o in observations if (profile_id, o["target_id"]) == target]
     def walk(node):
         yield node
         for child in node["children"]:
@@ -129,6 +133,7 @@ def _with_closure(observations, records):
                     pending.append(node["callee"])
                 visit_type(node["type"])
         observation["definitions"], observation["records"] = selected, selected_records
+    return observations
 
 
 def capture(source_root, compilation_database, profiles, toolchain_lock, *, builtin_targets=(), builtin_receipts=None, **options):
@@ -137,10 +142,18 @@ def capture(source_root, compilation_database, profiles, toolchain_lock, *, buil
     Definitions observed under different contexts are retained separately. The
     semantic checker must check each; no first-observation selection is allowed.
     """
+    return _capture(None, source_root, compilation_database, profiles, toolchain_lock,
+                    builtin_targets=builtin_targets, builtin_receipts=builtin_receipts, **options)
+
+
+def _capture(target, /, source_root, compilation_database, profiles, toolchain_lock, *,
+             builtin_targets=(), builtin_receipts=None, **options):
     source_root = Path(source_root).resolve()
     if type(builtin_targets) is not tuple:
         raise ValueError("independent source builtin targets must be an explicit tuple")
     if builtin_targets:
+        # Raw receipts are bound to descriptors across all source observations.
+        target = None
         from cpp_contracts.lifetime.builtin import targets
         targets(builtin_targets)
         if type(builtin_receipts) is not list or builtin_receipts:
@@ -168,9 +181,9 @@ def capture(source_root, compilation_database, profiles, toolchain_lock, *, buil
             with clang.parse(source_root / evidence["file"], evidence["arguments"]) as tu:
                 if any(item["severity"] >= 3 for item in tu.diagnostics()):
                     raise ValueError("Clang rejected AST observation reparse")
-                buffers = [{"path": source.path(path), "base64": base64.b64encode(clang.file_contents(tu.handle, path)).decode("ascii")}
+                buffers = [{"path": source.path(path), "contents": clang.file_contents(tu.handle, path)}
                            for path in tu.includes()]
-                dependencies = sorted(({"path": item["path"], "sha256": hashlib.sha256(base64.b64decode(item["base64"])).hexdigest()}
+                dependencies = sorted(({"path": item["path"], "sha256": hashlib.sha256(item["contents"]).hexdigest()}
                                        for item in buffers), key=lambda item: item["path"])
                 if dependencies != evidence["dependencies"]:
                     raise ValueError("parsed buffers changed after inventory")
@@ -214,6 +227,12 @@ def capture(source_root, compilation_database, profiles, toolchain_lock, *, buil
                         context_observations[-1].update(native_builtin_targets=list(builtin_targets),
                             native_builtin_calls=[copy.deepcopy(call.descriptor) for call in native_calls
                                                   if call.descriptor["owner"]["source_id"] == identity])
-                _with_closure(context_observations, records)
-                result["observations"].extend(context_observations)
+                roots = _with_closure(context_observations, records, profile["id"], target)
+                if not roots:
+                    buffers.clear()
+                    continue
+                # Encode the same bytes we checked, once per retained context.
+                for item in buffers:
+                    item["base64"] = base64.b64encode(item.pop("contents")).decode("ascii")
+                result["observations"].extend(roots)
     return output

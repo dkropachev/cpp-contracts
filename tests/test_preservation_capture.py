@@ -1,4 +1,5 @@
 """Actual Clang capture regression: unrelated pseudo/dependent types need no layout."""
+import base64
 import json
 import os
 from pathlib import Path
@@ -7,7 +8,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from cpp_contracts.inventory import inventory
+from cpp_contracts.preservation import ast
 from cpp_contracts.preservation.generate import AstModel, Unsupported
 
 ENVIRONMENT = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", Path(__file__).parents[1] / "environment"))
@@ -77,3 +81,78 @@ print(json.dumps(capture(*sys.argv[1:],selected_profiles=['c++23-dev'])))
             # original unsigned input domain, without adding a precondition.
             for name in ("completed", "thrown"):
                 self.assertTrue(AstState(observations[name]).program)
+
+
+class TargetCaptureTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.inputs = (self.root, self.root / "compile_commands.json", ENVIRONMENT / "profiles.json",
+                       ENVIRONMENT / "toolchain.lock.json")
+
+    def database(self, *files):
+        self.inputs[1].write_text(json.dumps([{"directory": str(self.root), "file": name,
+            "arguments": ["clang++", "-c", name]} for name in files]))
+
+    def test_target_keeps_each_header_context_and_checks_unrelated_buffers(self):
+        (self.root / "shared.hpp").write_text("""
+            inline unsigned helper() { return 1u; }
+            struct Item { unsigned n = helper(); ~Item() {} };
+            inline unsigned selected() { Item item; return item.n; }
+        """)
+        for name in ("a.cc", "b.cc"):
+            (self.root / name).write_text('#include "shared.hpp"\n')
+        sibling = self.root / "other.cc"
+        sibling.write_text("unsigned other() { return 0u; }")
+        self.database("a.cc", "other.cc", "b.cc")
+        profiles = ["c++23-dev", "c++23-debug"]
+        full = ast.capture(*self.inputs, selected_profiles=profiles)
+        functions = {f["qualified_name"]: f["id"] for f in full["inventory"]["profiles"][0]["functions"]}
+        target = profiles[0], functions["selected"]
+        expected = [o for o in full["profiles"][0]["observations"] if o["target_id"] == target[1]]
+        self.assertTrue(full["profiles"][1]["observations"])
+        self.assertEqual(len(expected), 2)
+        for observation in expected:
+            self.assertIn(functions["helper"], observation["definitions"])
+            self.assertIn(functions["Item::~Item"], observation["definitions"])
+            self.assertTrue(observation["records"])
+            for buffer in observation["parsed_buffers"]:
+                self.assertEqual(base64.b64decode(buffer["base64"]), (self.root / buffer["path"]).read_bytes())
+        with patch.object(ast, "base64", wraps=base64) as codec:
+            report = ast._capture(target, *self.inputs, selected_profiles=profiles)
+        self.assertEqual(report["profiles"][0]["observations"], expected)
+        self.assertFalse(report["profiles"][1]["observations"])
+        self.assertEqual(codec.b64encode.call_count, sum(len(o["parsed_buffers"]) for o in expected))
+        codec.b64decode.assert_not_called()
+
+        sibling.write_text("unsigned other() { return 1u; }")
+        with patch.object(ast, "inventory", return_value=full["inventory"]), \
+                self.assertRaisesRegex(ValueError, "parsed buffers changed after inventory"):
+            ast._capture(target, *self.inputs, selected_profiles=profiles)
+
+    def test_duplicate_definitions_rejected_before_selecting_closure_roots(self):
+        tree = {"type": {}, "children": []}
+        selected, other = ({"target_id": name, "tree": tree} for name in ("selected", "other"))
+        target = "p", "selected"
+        with self.assertRaisesRegex(ValueError, "duplicate actual callable definitions"):
+            ast._with_closure([selected, other, other], {}, "p", target)
+        ast._with_closure([selected, other], {}, "p", target)
+        self.assertIn("definitions", selected)
+        self.assertNotIn("definitions", other)
+
+    def test_builtin_receipts_keep_descriptors_for_sibling_functions(self):
+        from cpp_contracts.preservation.builtin import retain_receipts
+        shutil.copyfile(Path(__file__).parent / "fixtures/lifetime-builtin/src/cases.cc", self.root / "cases.cc")
+        self.database("cases.cc")
+        profile = "c++23-dev"
+        functions = inventory(*self.inputs, selected_profiles=[profile])["profiles"][0]["functions"]
+        builtins = tuple(sorted({r["id"] for f in functions for r in f["references"] if r.get("external")}))
+        selected = next(f["id"] for f in functions if f["qualified_name"].endswith("::ordinary"))
+        receipts = []
+        report = ast._capture((profile, selected), *self.inputs, selected_profiles=[profile],
+                              builtin_targets=builtins, builtin_receipts=receipts)
+        self.assertTrue(receipts)
+        self.assertTrue(any(o["native_builtin_calls"] and o["target_id"] != selected
+                            for o in report["profiles"][0]["observations"]))
+        retain_receipts(self.root, "receipts.json.gz", [receipts], report)
