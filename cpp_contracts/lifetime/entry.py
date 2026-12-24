@@ -47,7 +47,7 @@ def describe(parameters):
             else:
                 raise Unsupported('borrowed field needs a supported scalar/provenance entry rule')
     visit(root, [])
-    view = root.get("borrowed_getter", {})
+    view = root.get("borrowed_getter", root.get("borrowed_update", {}))
     if "conversion" in view:
         from .conversion_path import objects as projected_objects
         objects.extend(projected_objects(view))
@@ -60,7 +60,7 @@ def describe(parameters):
 
 
 def field_binding(record, path):
-    if record.projected and path:
+    if record.projected and path and 'kind' in path[0]:
         if len(path) > len(record.projected) or record.projected[len(path) - 1].field_path != tuple(path):
             raise Unsupported("different borrowed conversion path")
         return record.projected[len(path) - 1]
@@ -122,9 +122,13 @@ def getter_expression(function, contract, receiver_type):
             or any(contract[k] != function[k] for k in ('source_fingerprint', 'dependency_fingerprint'))):
         raise Unsupported('getter needs its complete original source closure and exact pure declaration')
     parameters = function['parameters']
-    if (len(parameters) != 1 or parameters[0]['type']['kind'] != 'reference'
-            or parameters[0]['type']['referent'] != receiver_type):
+    if len(parameters) != 1 or parameters[0]['type']['kind'] != 'reference':
         raise Unsupported('getter needs its exact sole source receiver alias')
+    selected = parameters[0]['type']['referent']
+    if selected != receiver_type:
+        from .projected_update import contains_getter
+        if not contains_getter(receiver_type, selected):
+            raise Unsupported('getter needs its exact sole source receiver alias')
     body = function['body']
     while body['op'] in {'scope', 'full-expression', 'borrowed-entry-boundary'}:
         if body['op'] == 'scope':
@@ -138,7 +142,7 @@ def getter_expression(function, contract, receiver_type):
     result = body['value']
     def receiver(node):
         if node['op'] == 'record-reference':
-            if node['variable'] != parameters[0]['id'] or node['type'] != receiver_type:
+            if node['variable'] != parameters[0]['id'] or node['type'] != selected:
                 raise Unsupported('getter receiver differs from its canonical alias')
         elif node['op'] == 'subobject-reference':
             receiver(node['receiver'])

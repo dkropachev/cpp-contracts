@@ -689,6 +689,24 @@ the actual subobject lifetimes, base adjustments, access rights and
 caller ownership unresolved. A successful read of the imported logical
 state does not certify a C++ caller or the enclosing contract.
 
+## Borrowed conditional increment
+
+The nonconst rule admits a single automatic Boolean initialized by
+negating the conversion above. The same variable must control a sole
+prefix increment and supply the return value. The destination must be
+a separate, ordinary 64-bit `unsigned long` field. The extractor retains
+the original declaration, branch and discarded increment. It also
+records the conversion call site, subobject path and destination field
+in `borrowed_update`.
+
+Both translations preserve the unsigned update, including wrap at the
+maximum. Any mathematical postcondition that excludes wrap still needs
+a separate caller precondition. A false branch does not read the counter.
+An observation can use a getter on this receiver only when the complete
+layout and the selected counter declaration or the exact conversion
+path and helper bodies match. The ordinary borrowed entry and model
+correspondence obligations remain open.
+
 ## Schema 6 borrowed entry development boundary
 
 Schema6 adds the lifetime-owned `borrowed-entry-boundary` NodeRule. Its typed

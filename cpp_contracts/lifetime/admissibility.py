@@ -30,7 +30,8 @@ def analyze(function, layout, inputs):
             constraints.append({'input': index, 'relation': 'equal', 'value': 1})
     unresolved = []
     for parameter in function["parameters"]:
-        view = parameter["type"].get("referent", {}).get("borrowed_getter")
+        record = parameter["type"].get("referent", {})
+        view = record.get("borrowed_getter", record.get("borrowed_update"))
         if view:
             unresolved.append(dict(kind="complete-object-field-projection", parameter_id=parameter["id"],
                                    fingerprint=view["fingerprint"], status="unresolved"))
