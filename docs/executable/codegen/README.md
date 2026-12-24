@@ -228,7 +228,13 @@ The `codegen` job calls `assess` on the observable unsigned
 increment with argument 41. It requires fresh dev and whole-program O3
 verification, compares the source inputs and ordered MIR units, checks each
 noted ELF against its own verdict and checks the scalar AST relation with
-both kernels. The test never executes the produced ELF. Machine-level
+both kernels. The native regression creates an empty, private Bazel disk
+cache for the two builds and deletes it when the assessment exits. O3 can
+reuse identical dependency actions from dev. The generated `//:checked`
+rule carries `no-cache`, and the test checks that flag on every Rattle
+action for the target in both action graphs. Each preset keeps its own
+output tree, AnTT checks, MIR capture, verdict and kernel transcripts.
+No cache comes from an earlier run. The test never executes the produced ELF. Machine-level
 preservation and a process theorem remain separate obligations.
 
 ### Source result in the loaded instruction bytes
