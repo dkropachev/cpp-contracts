@@ -951,3 +951,19 @@ cell 4. Direct getters need no scratch.
 A checked equation about this particular caller remains conditional on its
 summaries and synchronous shard model. It supplies no general borrowed-entry
 verdict. The production admissibility gate remains in force.
+
+### Consecutive calls on one automatic receiver
+
+`automatic_trace.capture_automatic_trace` takes a live Clang caller and a
+selected local. It records default construction, a contiguous sequence of
+direct nullary member calls, their result declarations and the destructor
+of the complete object. Repeated calls have distinct sites and share the
+member definition. Every explicit reference to the local must be accounted
+for. The typed caller includes statements before and after the sequence so
+a consumer can check the surrounding code separately.
+
+`capture_thread_slot` follows a direct unsigned load through a helper that
+returns the address of one static thread-local variable. A consumer must
+check initialization and thread identity and rule out intervening writes.
+Both captures remain unproved. They do not establish that a callee keeps
+the receiver private, that control returns normally or that cleanup runs.
