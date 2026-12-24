@@ -132,7 +132,27 @@ class ObservableEntryProofTests(unittest.TestCase):
             self.assertEqual(relation["checks"]["both_kernels"]["status"], "checked")
         self.assertTrue(require_current_artifacts(report))
         from cpp_contracts.executable.codegen.elf import reify_elf
-        from cpp_contracts.executable.codegen.observation import check_observation, require_current_observation
+        from unittest.mock import patch
+        from cpp_contracts.executable.codegen import observation as proof
+
+        # Only the negative cases share dependencies. Keep each rejected module
+        # and its declaration records with its log, outside the next check.
+        dependencies = self.artifacts / "mutation-dependencies"
+        dependencies.mkdir()
+
+        def check_mutation(backend, executable, name, expected):
+            directory = self.artifacts / name
+            with patch.object(proof, "_fresh_cache", return_value=dependencies):
+                result = proof.check_observation(backend["project"], executable, EntryConfig((41,)), tools, directory)
+            check = result["checks"]["elaboration"]
+            self.assertEqual(check["exit_code"], 1)
+            self.assertIn(f"TypeMismatch: in `{expected}`", Path(check["log"]).read_text())
+            self.assertNotIn("both_kernels", result["checks"])
+            cache = directory / "cache"
+            (cache / "records").mkdir(parents=True)
+            for relative in ("artifact_entry.oantt", "records/artifact_entry.decls.oantt"):
+                (dependencies / relative).rename(cache / relative)
+
         dev, o3 = report["configurations"]
         for config, name, offset, declined in (
             (dev, "checked::main", 1, "decodes_load"),
@@ -144,7 +164,7 @@ class ObservableEntryProofTests(unittest.TestCase):
             backend = function["backend"]
             executable = Path(backend["artifacts"]["checked"]["file"])
             with self.assertRaisesRegex(BackendError, "relabelled"):
-                require_current_observation(dict(backend["observation"], pending=[]), backend, [41])
+                proof.require_current_observation(dict(backend["observation"], pending=[]), backend, [41])
             symbol, = [s for s in reify_elf(executable)["symbols"] if s["name"] == name]
             if offset < 0:
                 offset += symbol["size"]
@@ -152,16 +172,9 @@ class ObservableEntryProofTests(unittest.TestCase):
             changed[symbol["offset"] + offset] ^= 1
             path = self.artifacts / (declined + ".elf")
             path.write_bytes(changed)
-            result = check_observation(backend["project"], path, EntryConfig((41,)), tools, self.artifacts / declined)
-            check = result["checks"]["elaboration"]
-            self.assertEqual(check["exit_code"], 1)
-            self.assertIn(f"TypeMismatch: in `{declined}`", Path(check["log"]).read_text())
-            self.assertNotIn("both_kernels", result["checks"])
+            check_mutation(backend, path, declined, declined)
 
         # Change one model assumption or claim at a time, keeping all ELF and source bytes intact.
-        from unittest.mock import patch
-        from cpp_contracts.executable.codegen import observation as proof
-
         backend = dev["profiles"][0]["functions"][0]["backend"]
         altered = copy.deepcopy(backend["program"])
         altered["result"]["root_records"][0]["statement"] += " changed"
@@ -185,12 +198,7 @@ class ObservableEntryProofTests(unittest.TestCase):
                 self.assertEqual(stack.count(expected), 1)
                 damaged.write_text(stack.replace(expected, replacement))
                 with patch.object(proof, "STACK", damaged):
-                    result = check_observation(backend["project"], backend["artifacts"]["checked"]["file"],
-                                               EntryConfig((41,)), tools, self.artifacts / name)
-                check = result["checks"]["elaboration"]
-                self.assertEqual(check["exit_code"], 1)
-                self.assertIn("TypeMismatch: in `stack_result`", Path(check["log"]).read_text())
-                self.assertNotIn("both_kernels", result["checks"])
+                    check_mutation(backend, backend["artifacts"]["checked"]["file"], name, "stack_result")
 
     def test_entry_source_contract_is_checked_by_both_kernels(self):
         project, manifest = self.generate("valid-entry", (41,))
