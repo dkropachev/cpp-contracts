@@ -90,6 +90,41 @@ class ProgramContextTests(unittest.TestCase):
         with self.assertRaisesRegex(BackendError, "quotation module"):
             _statement(self.cache, self.mir)
 
+    def test_shared_program_requires_identical_files_command_and_validated_dev_run(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from cpp_contracts.executable.codegen import program
+
+        tools = SimpleNamespace(antt_core=self.root / "core", timeout=60)
+        tools.antt_core.touch()
+        core = {"file": str(tools.antt_core.resolve()), "sha256": sha256(tools.antt_core)}
+        command = program._command(core["file"], ["cache"])
+        dev = {"run": {"command": command, "cwd": "/dev-root", "exit_code": 0, "status": "checked"},
+               "inputs": input_snapshot(self.root, {"inputs": ["cache"]})}
+        dev["inputs"]["cache"]["resolved"] = "/dev-root/cache"
+        with (patch.object(program, "kernel_cache_closure", return_value={"kernel_inputs": ["cache"]}),
+              patch.object(program, "invoke", return_value=dict(dev["run"], cwd=str(self.root))) as invoke,
+              patch.object(program, "_read", return_value={}) as read):
+            def check(candidate):
+                return program.check_program({}, self.root, self.mir, tools, self.root, dev=candidate)
+
+            shared = check(dev)
+            invoke.assert_not_called()
+            read.assert_called_once_with(self.root, ["cache"], self.mir, dev["run"])
+            backend = {"execution_root": str(self.root), "program": shared}
+            program.require_current_program(backend, {}, core, self.mir, dev=dev)
+            for candidate in (None, dict(dev, run=dict(dev["run"], cwd="/another-root")),
+                              dict(dev, run=dict(dev["run"], command=command + ["extra"]))):
+                with self.assertRaisesRegex(BackendError, "shared Program"):
+                    program.require_current_program(backend, {}, core, self.mir, dev=candidate)
+            self.assertNotIn("reused_from", check(None))
+            self.assertNotIn("reused_from", check(dict(dev, run=dict(dev["run"], command=command + ["extra"]))))
+            (self.cache / "Quoted-heap.piece'64.oantt").write_text("changed")
+            self.assertNotIn("reused_from", check(dev))
+            self.assertEqual(invoke.call_count, 3)
+            with self.assertRaisesRegex(BackendError, "changed Program inputs"):
+                program.require_current_program(backend, {}, core, self.mir, dev=dev)
+
     def test_context_mutations_with_fresh_log_hashes_fail(self):
         from cpp_contracts.executable.codegen.program import _read, _statement
 

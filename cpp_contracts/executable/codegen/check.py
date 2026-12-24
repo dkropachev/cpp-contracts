@@ -35,7 +35,7 @@ def _execution_root_arguments(tools, project):
     return _bazel(tools, project) + ["info", "--repo_contents_cache=", "execution_root"]
 
 
-def _collect(project, tools, directory):
+def _collect(project, tools, directory, *, dev=None):
     directory.mkdir()
     before = snapshot(project)
     checks = {}
@@ -83,7 +83,7 @@ def _collect(project, tools, directory):
             raise BackendError("verdict output is not an ELF artifact")
     program = None
     if "verified_mir" in artifacts:
-        program = check_program(parsed_graph, root, artifacts["verified_mir"], tools, directory)
+        program = check_program(parsed_graph, root, artifacts["verified_mir"], tools, directory, dev=dev)
     if (sha256(graph) != graph_hash or snapshot(project) != before or input_snapshot(root, action) != inputs
             or sha256(executable) != compiler["sha256"]):
         raise BackendError("generated project, compiler or verdict inputs changed")
@@ -93,7 +93,8 @@ def _collect(project, tools, directory):
             "scope": "verdict/MIR/artifact capture; build-theorem composition remains unproved"}
 
 
-def assess(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, *, entry=None, **options):
+def assess(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, *,
+           entry=None, share_program_checks=False, **options):
     """Re-extract source through owners' checkers; accept no claimed report.
 
     Both presets use the concrete shared full-verification driver. AST-model
@@ -129,6 +130,7 @@ def assess(source_root, compilation_database, profiles, toolchain_lock, output_d
     lock = json.loads(Path(toolchain_lock).read_text())
     try:
         identities = []
+        dev_programs = {}
         for preset in ("dev", "o3"):
             selected_tools = replace(tools, backend=BackendConfig(preset=preset, whole_program=preset == "o3", fallback=False))
             identity = selected_tools.identity(lock, proof_scope="full")
@@ -153,7 +155,11 @@ def assess(source_root, compilation_database, profiles, toolchain_lock, output_d
                         continue
                     project = source_directory / function["binding"]["fingerprint"]
                     capture = directory / (preset + "-" + function["binding"]["fingerprint"])
-                    backend = item["backend"] = _collect(project, selected_tools, capture)
+                    key = (profile["id"], function["target_id"], identity["binaries"]["antt-core"]["sha256"])
+                    dev = dev_programs.get(key) if preset == "o3" else None
+                    backend = item["backend"] = _collect(project, selected_tools, capture, dev=dev)
+                    if share_program_checks and preset == "dev":
+                        dev_programs[key] = backend.get("program")
                     if "artifacts" in backend:
                         if backend["generated_inputs"] != function["generated_inputs"]:
                             raise BackendError("source-checked project changed before backend capture")
@@ -191,6 +197,7 @@ def require_current_artifacts(report):
         raise BackendError("not an incomplete development assessment")
     if implementation_identity() != report["implementation"]:
         raise BackendError("codegen implementation changed")
+    dev_programs = {}
     for configuration in report["configurations"]:
         for profile in configuration["profiles"]:
             for function in profile["functions"]:
@@ -224,8 +231,12 @@ def require_current_artifacts(report):
                     current = verdict_mir(mir["file"], backend["execution_root"], action)
                     if digest(mir) != digest({"file": mir["file"], **current}):
                         raise BackendError("retained MIR envelope differs from artifact")
-                    require_current_program(backend, action_graph(graph.read_text()),
-                                            configuration["tools"]["binaries"]["antt-core"], mir)
+                    core = configuration["tools"]["binaries"]["antt-core"]
+                    key = (profile["id"], function["target_id"], core["sha256"])
+                    dev = dev_programs.get(key) if preset == "o3" else None
+                    require_current_program(backend, action_graph(graph.read_text()), core, mir, dev=dev)
+                    if preset == "dev":
+                        dev_programs[key] = backend["program"]
                 elif backend.get("program") is not None:
                     raise BackendError("Program check without a MIR capture")
                 if "checked" in backend["artifacts"]:

@@ -75,26 +75,50 @@ def _read(root, caches, mir, run):
     return parsed
 
 
-def check_program(graph, root, mir, tools, directory):
+def _same_inputs(dev, command, inputs):
+    # The execution roots differ. Compare ordered cache arguments and every
+    # relative filename and file digest beneath them, including ignored files.
+    return (dev is not None and dev["run"]["command"] == command
+            and dev["inputs"].keys() == inputs.keys()
+            and all(dev["inputs"][name]["files"] == item["files"] for name, item in inputs.items()))
+
+
+def check_program(graph, root, mir, tools, directory, *, dev=None):
     caches = kernel_cache_closure(graph)["kernel_inputs"]
     inputs = input_snapshot(root, {"inputs": caches})
-    run = invoke(_command(tools.antt_core.resolve(), caches), root, directory / "program.log",
-                 timeout=tools.timeout)
-    (directory / "program-run.json").write_text(json.dumps(run, indent=2) + "\n")
+    command = _command(tools.antt_core.resolve(), caches)
+    shared = _same_inputs(dev, command, inputs)
+    if shared:
+        # Keep the real working directory and log. Read the statement against
+        # this preset's own MIR and quotation modules even on a match.
+        run = dev["run"]
+    else:
+        run = invoke(command, root, directory / "program.log", timeout=tools.timeout)
+        (directory / "program-run.json").write_text(json.dumps(run, indent=2) + "\n")
     parsed = _read(root, caches, mir, run)
     if inputs != input_snapshot(root, {"inputs": caches}):
         raise BackendError("Program inputs changed during kernel check")
-    return {"run": run, "inputs": inputs, "result": parsed}
+    program = {"run": run, "inputs": inputs, "result": parsed}
+    if shared:
+        program["reused_from"] = "dev"
+    return program
 
 
-def require_current_program(backend, graph, core, mir):
+def require_current_program(backend, graph, core, mir, *, dev=None):
     root = Path(backend["execution_root"])
     caches = kernel_cache_closure(graph)["kernel_inputs"]
     program = backend.get("program")
     if not program or program["inputs"] != input_snapshot(root, {"inputs": caches}):
         raise BackendError("missing or changed Program inputs")
     run = program["run"]
-    if (run["command"] != _command(core["file"], caches) or run["cwd"] != str(root)
+    command = _command(core["file"], caches)
+    if "reused_from" in program:
+        if (program["reused_from"] != "dev" or not _same_inputs(dev, command, program["inputs"])
+                or run != dev["run"]):
+            raise BackendError("changed shared Program evidence")
+    elif run["cwd"] != str(root):
+        raise BackendError("changed Program evidence")
+    if (run["command"] != command
             or sha256(core["file"]) != core["sha256"]
             or run["status"] != ("checked" if run["exit_code"] == 0 else "unproved")
             or program["result"] != _read(root, caches, mir, run)):

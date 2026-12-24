@@ -233,7 +233,7 @@ cache for the two builds and deletes it when the assessment exits. O3 can
 reuse identical dependency actions from dev. The generated `//:checked`
 rule carries `no-cache`, and the test checks that flag on every Rattle
 action for the target in both action graphs. Each preset keeps its own
-output tree, AnTT checks, MIR capture, verdict and kernel transcripts.
+output tree, source checks, MIR capture, verdict and literal kernel transcripts.
 The seven negative cases share a separate AnTT cache that starts empty.
 Each case moves its rejected module and declarations into its own evidence
 directory before the next check. The shared dependencies are retained once.
@@ -308,8 +308,18 @@ No generated or mutated ELF runs.
 For each preset, the assessment now runs both kernels on the ordered input
 directories of the actual Bazel verdict. The scalar fixture has 17 directories.
 The checker uses four workers with a shared 10 GiB process limit. It runs
-after the Bazel build finishes, once per preset.
-It requires the printed `Program.theorem` to match the complete expected
+after the Bazel build finishes, once per preset by default.
+
+The native regression enables `share_program_checks` for this assessment.
+O3 can use the dev run for the same profile and target only when the
+checker digest, full command (including cache order), relative filenames
+and all file digests match. Otherwise it runs both kernels again. A shared
+record names dev in `reused_from` and retains the original working directory
+and log. Each preset checks the transcript against its own MIR and quotation
+modules. Freshness validation requires the matching dev record and checks
+both input trees again. No run is imported from outside the assessment.
+
+The assessment requires the printed `Program.theorem` to match the complete expected
 `IsVerified` statement, including x86-64, type-depth limit, Linux system calls
 and loader, main ID, entry guarantee and all 14 quoted code references.
 The MIR comparison supplies the layer order. An independent lookup in the
