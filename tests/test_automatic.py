@@ -9,6 +9,7 @@ from cpp_contracts.ir.clang import IRClang
 from cpp_contracts.ir.schema import IRError
 from cpp_contracts.lifetime.algebra import cell, code, expr, lit, seq, write
 from cpp_contracts.lifetime.automatic import capture_automatic_getter, lower_automatic_getter
+from cpp_contracts.lifetime.automatic_trace import capture_automatic_trace, capture_thread_slot
 from cpp_contracts.lifetime.member import Summary
 
 
@@ -116,3 +117,69 @@ unsigned long caller() noexcept {{ {body} }}""")
         result = lower_automatic_getter(scope, reviewed_digest=digest(scope), summaries=rules)
         self.assertEqual([i["description"] for i in result["assumptions"]], list("01234"))
         self.assertEqual(result["status"], "unproved")
+
+
+class TraceTests(unittest.TestCase):
+    def capture(self, body="T t; auto a = t.get(); t.tick(); const auto b = t.get(); return a + b;",
+                method="void tick() noexcept { ++n; }", *, slot="static thread_local unsigned id;",
+                address="&id", read="*ptr()", tls=False):
+        c = IRClang()
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "probe.cc"
+            path.write_text(f"""unsigned other;
+inline unsigned* ptr() noexcept {{ {slot} return {address}; }}
+inline unsigned reader() noexcept {{ return {read}; }}
+struct T {{
+    unsigned n = 0;
+    T() noexcept {{}}
+    virtual ~T() {{}}
+    unsigned get() const noexcept {{ return n; }}
+    {method}
+}};
+unsigned caller() noexcept {{ {body} }}""")
+            with c.parse(path, ["-std=gnu++23"]) as tu:
+                self.assertEqual(tu.diagnostics(), [])
+                ctx = SourceContext(directory, (".",))
+                *_, reader, _, caller = c.children(c.getTranslationUnitCursor(tu.handle))
+                if tls:
+                    return capture_thread_slot(c, tu, ctx, reader)
+                block, = c.children(caller)
+                local, = c.children(c.children(block)[0])
+                return capture_automatic_trace(c, tu, ctx, caller, local)
+
+    def test_repeated_calls_preserve_sites_and_symbols(self):
+        scope = self.capture()
+        first, update, last = scope["calls"]
+        self.assertEqual(first["usr"], last["usr"])
+        self.assertEqual(first["symbol"], last["symbol"])
+        self.assertNotEqual(first["result"]["usr"], last["result"]["usr"])
+        self.assertIsNone(update["result"])
+        self.assertEqual(set(scope["receiver"]["methods"]), {first["usr"], update["usr"]})
+        self.assertEqual(scope["destructor"]["parent_usr"], scope["constructor"]["parent_usr"])
+        self.assertFalse(scope["source_acceptance"])
+
+    def test_reject_noncontiguous_or_indirect_uses(self):
+        for body in ("static T t; t.tick();", "thread_local T t; t.tick();",
+                     "T t; T& r = t; r.tick();", "T t; t.tick(); auto p = &t;",
+                     "T t; if (reader()) t.tick();", "T t; t.tick(); reader(); t.tick();",
+                     "T t; t.tick(); t.n = 1;", "T t; auto a = t.get() + 1;",
+                     "T t; T u; u.tick();", "T t; auto f = [&t] { t.tick(); }; f();",
+                     "T t; t.tick(); auto f = [&t] {};"):
+            with self.subTest(body=body), self.assertRaises(IRError):
+                self.capture(body + " return 0;")
+
+    def test_reject_other_dispatch_or_hidden_arguments(self):
+        for method in ("virtual void tick() noexcept {}", "static void tick() noexcept {}",
+                       "void tick(unsigned i = 1) noexcept {}", "void tick() {}"):
+            with self.subTest(method=method), self.assertRaises(IRError):
+                self.capture(method=method)
+
+    def test_static_thread_local_reader(self):
+        tls = self.capture(tls=True)
+        self.assertEqual(tls["slot"]["parent_usr"], tls["helper"]["usr"])
+        self.assertFalse(tls["source_acceptance"])
+        for variant in (dict(slot="static unsigned id;"), dict(address="&other"),
+                        dict(slot="static thread_local unsigned id = 1;"), dict(read="other"),
+                        dict(read="*ptr() + 1"), dict(read="ptr()[0]")):
+            with self.subTest(variant=variant), self.assertRaises(IRError):
+                self.capture(**variant, tls=True)
