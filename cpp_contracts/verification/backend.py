@@ -40,7 +40,7 @@ def backend_identity(config):
 def rattle_build_file(config):
     backend_identity(config)
     return ('load("@rattle//bazel:rules.bzl", "rattle_binary")\n'
-            'rattle_binary(name = "checked", deps = ["@rattle//library/std"], '
+            'rattle_binary(name = "checked", deps = ["@rattle//library/std"], tags = ["no-cache"], '
             'o3 = ' + str(config.preset == "o3") + ', whole_program = ' + str(config.whole_program)
             + ', fallback = ' + str(config.fallback) + ')\n')
 

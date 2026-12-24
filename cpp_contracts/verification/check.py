@@ -1,7 +1,8 @@
 """Invoke real proof tools and bind their verdicts to fresh source extraction."""
 
 from dataclasses import asdict, dataclass
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 import copy
 import hashlib
 import json
@@ -11,6 +12,7 @@ import re
 import signal
 import shutil
 import subprocess
+from tempfile import TemporaryDirectory
 
 import cpp_contracts.contracts as contracts_package
 from cpp_contracts.contracts import lint
@@ -31,6 +33,28 @@ from .resources import (BuildResources, DEFAULT_BUILD_RESOURCES, build_resource_
 
 class VerificationError(ValueError):
     pass
+
+
+_preset_cache = ContextVar("preset_cache", default=None)
+
+
+@contextmanager
+def _fresh_preset_cache(directory):
+    """Share Bazel dependencies only between sibling dev and O3 builds."""
+    root = Path(directory).resolve()
+    with TemporaryDirectory(prefix="bazel-deps-", dir=root.parent) as cache:
+        token = _preset_cache.set((root, cache))
+        try:
+            yield
+        finally:
+            _preset_cache.reset(token)
+
+
+def _preset_arguments(project, backend):
+    scope = _preset_cache.get()
+    if scope is None or project.parent != scope[0] / backend.preset:
+        return []
+    return ["--disk_cache=" + scope[1]]
 
 
 def file_hash(path):
@@ -207,7 +231,7 @@ class ProofTools:
             checks["ir_to_rattle_mir"] = invoke(
                 [self.bazel, "--batch", "--ignore_all_rc_files", "--output_user_root=" + str(project / "bazel-output"),
                  "build", "--repo_contents_cache=", "--define=checked=off",
-                 *build_resource_arguments(self.build_resources), "//:checked"],
+                 *_preset_arguments(project, self.backend), *build_resource_arguments(self.build_resources), "//:checked"],
                 project, project / "rattle.log", timeout=self.timeout)
         else:
             checks["ir_to_rattle_mir"] = {"status": "unproved", "reason": "source-contract assessment only; MIR was not checked"}
@@ -395,7 +419,7 @@ def _verify(source_root, compilation_database, profiles, toolchain_lock, output_
     """Extract actual current C++ and check generated obligations with real tools.
 
     No API accepts a handwritten Rattle program as evidence for original source.
-    Failure returns no previous successful evidence and no cache is consulted.
+    Failure returns no previous successful evidence. Each target is checked afresh.
     """
     if proof_scope not in {"full", "source-contracts"}:
         raise VerificationError("unknown verification proof scope")
