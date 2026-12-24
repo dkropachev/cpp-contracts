@@ -80,7 +80,8 @@ class ObservableEntryProofTests(unittest.TestCase):
             memory_mb=int(os.environ.get("CPP_CONTRACTS_TEST_BUILD_MEMORY_MB", "12000"))))
         presets = self.artifacts / "presets"
         with _fresh_preset_cache(presets):
-            report = assess(*self.inputs, presets, tools, entry=EntryConfig((41,)), **self.options)
+            report = assess(*self.inputs, presets, tools, entry=EntryConfig((41,)),
+                            share_program_checks=True, **self.options)
         self.assertEqual(report["outcome"], "unproved", report.get("reason"))
         self.assertEqual([c["preset"] for c in report["configurations"]], ["dev", "o3"])
         identities = []
@@ -124,6 +125,11 @@ class ObservableEntryProofTests(unittest.TestCase):
                                    [layer["unit_sha256"] for layer in mir["layer_match"]["ordered_layers"]]))
         self.assertEqual(len(identities), 2)
         self.assertEqual(*identities)
+        dev_program, o3_program = [c["profiles"][0]["functions"][0]["backend"]["program"]
+                                   for c in report["configurations"]]
+        self.assertNotIn("reused_from", dev_program)
+        self.assertEqual(o3_program["reused_from"], "dev")
+        self.assertEqual(o3_program["run"], dev_program["run"])
         preservation = json.loads(Path(report["source_preservation"]["file"]).read_text())
         source, = [f for p in preservation["profiles"] for f in p["functions"]]
         self.assertEqual(source["target_id"], self.function["id"])
