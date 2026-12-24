@@ -60,7 +60,7 @@ def _statement(cache, mir):
 
 
 def _command(core, caches):
-    return [str(core), "--kernel", "both", "-j", "2", "--process-memory", "10GiB",
+    return [str(core), "--kernel", "both", "-j", "4", "--process-memory", "10GiB",
             "--step-limit", "200000000", "--allow-native-ext", "nat,list,char,string",
             "--show", "Program.theorem", *caches]
 

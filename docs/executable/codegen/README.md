@@ -298,6 +298,8 @@ No generated or mutated ELF runs.
 
 For each preset, the assessment now runs both kernels on the ordered input
 directories of the actual Bazel verdict. The scalar fixture has 17 directories.
+The checker uses four workers with a shared 10 GiB process limit. It runs
+after the Bazel build finishes, once per preset.
 It requires the printed `Program.theorem` to match the complete expected
 `IsVerified` statement, including x86-64, type-depth limit, Linux system calls
 and loader, main ID, entry guarantee and all 14 quoted code references.
