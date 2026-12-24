@@ -29,11 +29,11 @@ SOURCE_FILES = ("test_inventory_instantiated.py", "test_inventory.py", "test_con
     "test_composition_literal.py", "test_composition_selected.py", "test_checked_interfaces.py",
     "test_provider_evidence.py", "test_application_inputs.py",
     "test_annotation_session.py", "test_annotation_session_safety.py",
-    "test_pilot_scope.py", "test_pilot_definition_map.py",
+    "test_pilot_scope.py", "test_pilot_definition_map.py", "test_getter_mir.py", "test_inline_getter.py",
     "test_cli.py", "test_cli_options.py", "test_cli_suites.py", "test_cli_durable.py", "test_suites.py",
     "test_borrowed_paths.py", "test_borrowed_updates.py", "test_member.py", "test_automatic.py", "test_lifetime_entry.py", "test_lifetime_admissibility.py",
     "test_reports.py", "test_proof_resources.py", "test_cli_process.py", "test_ci_runner.py", "test_cli_proof_auxiliary.py")
-FULL_PROOF_FILES = ("test_composition_native.py", "test_pilot.py", "test_verification.py", "test_verification_resources.py", "test_verification_selection.py",
+FULL_PROOF_FILES = ("test_getter_proof.py", "test_composition_native.py", "test_pilot.py", "test_verification.py", "test_verification_resources.py", "test_verification_selection.py",
     "test_verification_evidence.py", "test_cli_proof.py", "test_native_capture.py", "test_native_query.py",
     "test_native_roles.py", "test_selected_definitions.py", "test_lifetime.py", "test_lifetime_adapters.py",
     "test_lifetime_components.py", "test_lifetime_loops.py", "test_asynchronous.py", "test_async_components.py",
@@ -55,6 +55,7 @@ PROOF_SHARDS = {
         "test_lifetime_native.NativeLifetimeTests.test_actual_body_closure_cleanup_and_independent_emitter",
         "test_lifetime_native.NativeLifetimeTests.test_four_source_cleanup_paths_have_checked_nonvacuous_outcomes",
         "test_lifetime_native.NativeLifetimeTests.test_native_double_cleanup_has_checked_model_witness_and_wrong_outcome_rejects",
+        "test_getter_proof.GetterProofTests.test_getter_and_wrong_field",
     ),
     "closed-calls": (
         "test_composition_native.ClosedCallTests.test_selected_call_verdict_and_baseline_objects",
@@ -83,10 +84,11 @@ SUITES = {"source": SOURCE_FILES, "proof": ("test_cli_proof.py", "test_verificat
 SUPPORT = {"source": ("contract_fixture.py", "cli_process.py", "isolated_case.py", "test_cli_proof.py",
                "fixtures/coverage/api.cc", "fixtures/coverage/api.hh", "fixtures/contracts/api.cc", "fixtures/contracts/api.hh",
                "fixtures/lifetime-borrowed/src/cases.cc", "fixtures/reports/lifetime-v4.json.gz"),
-           "proof": ("cli_process.py", "test_composition_native.py", "test_codegen_native.py", "fixtures/codegen/observable.cc"), "full": ("cli_process.py",)}
+           "proof": ("cli_process.py", "test_composition_native.py", "test_codegen_native.py", "fixtures/codegen/observable.cc"), "full": ("cli_process.py", "test_getter_mir.py")}
 
 
-CLEANUP_INPUTS = ("test_lifetime_native.py", "test_lifetime_components.py",
+CLEANUP_INPUTS = ("test_getter_mir.py", "test_getter_proof.py",
+                  "test_lifetime_native.py", "test_lifetime_components.py",
                   "fixtures/lifetime-borrowed/src/cases.cc",
                   "fixtures/lifetime-native/src/cases.cc", "fixtures/lifetime-native/support.hh")
 PROOF_SELECTION_INPUTS = {

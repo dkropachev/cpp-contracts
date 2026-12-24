@@ -707,6 +707,59 @@ removed from the language domain. Entry/caller/getter root names in the sidecar
 are pending mandatory obligations; this increment does not emit fake theorem
 proofs for them. The base strategy therefore refuses borrowed certification.
 
+## Direct unsigned getter and generated Rattle MIR
+
+`getter_mir.capture_read` independently follows the single return expression
+of a const nonvirtual getter in a live Clang translation unit. The accepted
+field is an unqualified, nonmutable, 64-bit `unsigned long` directly on
+the receiver. `getter_mir.generate` joins the canonical method, source
+extent, owner, declared field and byte offset with a reviewed member
+projection. Use a second translation unit for the target capture and check
+both compilation contexts and dependency sets. The Rattle emitter uses the
+second field observation. The specification uses the program from
+`lower_member`.
+
+For an arbitrary logical store, `obligations.source_contract` requires the
+generated lifetime program to return the selected value normally, clear
+the exception tag and preserve all other cells. `obligations.source_frame`
+relates execution with the field initialized in an arbitrary store to
+execution with just the queried frame value and field value. It quantifies
+over every natural-number selector. The generated Rattle function takes
+three unsigned 64-bit parameters, the field value, the previous value at
+the selected cell and the cell index. Its postcondition compares its
+result to the same program run through the lifetime interpreter. Index 0
+selects status, 1 selects the return value and 3 selects the exception tag.
+For every other index the original field or frame value must survive.
+
+Use the returned manifest with `ProofTools.check(project, manifest=manifest)`
+and the pinned toolchain. The default full check includes the standalone
+obligations, the Rattle theorem, the verdict and the backend action graph.
+The source CI suite tests the capture and project layout. The bounded
+proof suite checks both standalone equations and a wrong-field mutation.
+The full Rattle build is a separate check. Its scope is the generated
+component on represented inputs. It assumes entry with a live, initialized
+field and valid access. It cannot certify a C++ caller, infer a sidecar
+contract, or establish correctness of an original native executable.
+
+## Reading through a const subobject getter
+
+`lower_member(..., getters=...)` accepts a map from a callee USR to an
+`InlineGetter`. Supply the records, source buffers and arguments for
+`observe_borrowed_getter` from the same live capture. The lowerer checks the
+reviewed path and each definition again when it reaches the call. It requires
+the call to use a direct field of the enclosing object, with matching source
+buffer, declaration, const receiver conversion, type and layout. It rejects
+an expression summary for the same call.
+
+The emitted load starts at cell 8 and adds each byte offset in receiver
+order, including nonvirtual base adjustments. The sum must fit a 64-bit word.
+The receipt records the body digests, terminal field and individual offsets.
+Each callee must directly return the selected scalar or the next const
+getter in the chain. The result remains conditional on a live and initialized
+subobject path, a valid scalar representation and permission to read it.
+This does not cover mutable access, union activation, constructor effects,
+virtual dispatch or other internal calls.
+
 ## Borrowed nonvirtual member components
 
 `cpp_contracts.lifetime.member.capture_members` reads a selected set of
