@@ -29,6 +29,11 @@ def analyze(function, layout, inputs):
         elif kind == 'entry-initialized' and any(o['kind'] == 'record' and o['path'] == item['path'] for o in layout['objects']):
             constraints.append({'input': index, 'relation': 'equal', 'value': 1})
     unresolved = []
+    for parameter in function["parameters"]:
+        view = parameter["type"].get("referent", {}).get("borrowed_getter")
+        if view:
+            unresolved.append(dict(kind="complete-object-field-projection", parameter_id=parameter["id"],
+                                   fingerprint=view["fingerprint"], status="unresolved"))
     if boundary is None:
         unresolved.append({'kind': 'source-boundary', 'source': function['owner'], 'status': 'unresolved'})
     for parameter in layout and [layout['parameter_id']] or []:
