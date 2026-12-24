@@ -645,6 +645,27 @@ acceptance stays false as a separate original-C++ compiler boundary, not an
 additional prerequisite for a source-suite theorem. All new generated proof
 statements and schema-5 correspondence remain unverified until actual checks.
 
+## Direct getter on a polymorphic receiver
+
+The lifetime extractor can import one field of a complete borrowed object
+with a virtual destructor. The field must be an ordinary nonmutable,
+unqualified 64-bit `unsigned long`. The nonvirtual `const noexcept` method
+must take no arguments and return that field directly. Both the member
+layout capture and the independent getter observation must agree on the
+receiver, method, field and address. The IR records the getter observation
+digest and full field layout in `borrowed_getter`. Only the selected
+field enters the lifetime store. Other fields and dispatch state remain
+opaque. The layout offsets are byte positions in the C++ object, separate
+from the logical addresses of lifetime cells.
+
+The validator restricts that view to the original direct load. It cannot
+serve as a subobject, local object or cleanup rule. The complete-object
+projection is an explicit unresolved entry obligation. A successful
+extraction leaves caller provenance, lifetime phase, initialization,
+aliasing and ownership to be established. Source certification still
+refuses this borrowed entry. Virtual dispatch, virtual deletion and
+construction of the receiver remain unsupported.
+
 ## Schema 6 borrowed entry development boundary
 
 Schema6 adds the lifetime-owned `borrowed-entry-boundary` NodeRule. Its typed

@@ -80,6 +80,10 @@ def validate_type(value, _records=()):
             raise IRError("only record references supported")
     elif value.get("kind") == "record":
         keys={"kind", "id", "usr", "cpp", "fields", "destructor"}
+        if "borrowed_getter" in value:
+            if _records or value.get("destructor") is None:
+                raise IRError("a projected getter cannot be a subobject or trivial record")
+            keys.add("borrowed_getter")
         if value.get('destructor') is None:keys.add('trivial_destruction')
         if set(value) != keys:
             raise IRError("invalid record descriptor")
@@ -120,6 +124,9 @@ def validate_type(value, _records=()):
             if value['destructor'] is None and field['type']['kind']=='record':
                 raise IRError('implicit trivial cleanup currently requires flat fields')
             _source(field["source"])
+        if "borrowed_getter" in value:
+            from .projected_getter import validate_record
+            validate_record(value)
     else:
         scalar_type(value)
 
@@ -450,6 +457,9 @@ def validate(report, *, semantics=SEMANTICS, schema_version=SCHEMA_VERSION, node
         functions={function['id']:function for function in [*profile['functions'],*profile.get('supporting_definitions',[]),*profile.get('native_supporting_definitions',[])]}
         def native_records(value):
             if isinstance(value,dict):
+                if value.get("kind") == "record" and "borrowed_getter" in value:
+                    from .projected_getter import validate_use
+                    validate_use(function, value)
                 if value.get('kind')=='record' and str(value.get('destructor')).startswith('native-lifecycle:'):
                     endpoint=functions.get(value['destructor'])
                     descriptor=endpoint.get('native_lifecycle_definition') if endpoint else None
