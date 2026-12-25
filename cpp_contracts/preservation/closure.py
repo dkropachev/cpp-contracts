@@ -3,7 +3,7 @@
 import copy
 
 from .generate import Unsupported, unsigned
-from .state import AstState, action, followed, number, read, save, source_type, term, may_fallthrough
+from .state import AstState, action, followed, number, read, save, source_type, term, may_fallthrough, pure_expression
 
 
 class AstClosure(AstState):
@@ -101,13 +101,7 @@ class AstClosure(AstState):
     def bind_record_parameter(self, parameter, binding):
         raise Unsupported("source record reference parameters need an independent record rule")
 
-    @staticmethod
-    def pure_argument(node):
-        if node["kind"] in {"CallExpr", "CXXNewExpr", "CXXDeleteExpr", "CXXThrowExpr", "CompoundAssignOperator"}:
-            return False
-        if node.get("operator") in {"=", "++", "--"}:
-            return False
-        return all(AstClosure.pure_argument(child) for child in node["children"])
+    pure_argument = staticmethod(pure_expression)
 
     def expression(self, node):
         if node["kind"] != "CallExpr":

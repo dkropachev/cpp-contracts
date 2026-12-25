@@ -100,16 +100,30 @@ def retain_receipts(directory, name, groups, ast):
 
 
 def validate_receipts(entry, ast):
-    if file_hash(entry["file"]) != entry["sha256"]:
+    if not isinstance(entry, dict) or not isinstance(entry.get("file"), str) or not isinstance(entry.get("sha256"), str):
+        raise VerificationError("independent source builtin raw receipt reference is invalid")
+    path = Path(entry["file"])
+    if path.is_symlink() or not path.is_file() or file_hash(path) != entry["sha256"]:
         raise VerificationError("independent source builtin raw receipts are stale")
     facts = {(fact["id"], fact["fingerprint"]): fact for profile in ast["profiles"]
              for observation in profile["observations"] for fact in observation.get("native_builtin_calls", ())}
-    with gzip.open(entry["file"], "rt") as stream:
+    with gzip.open(path, "rt") as stream:
         groups = json.load(stream)
+    if not isinstance(groups, list) or not groups or any(not isinstance(group, list) for group in groups):
+        raise VerificationError("independent source builtin raw receipt archive is malformed")
+    covered = set()
     for group in groups:
         for receipt in group:
+            if not isinstance(receipt, dict) or not isinstance(receipt.get("calls"), list) or not receipt["calls"]:
+                raise VerificationError("raw builtin receipt lacks call descriptors")
             for call in receipt["calls"]:
-                fact = facts.get((call["id"], call["fingerprint"]))
+                if not isinstance(call, dict) or "id" not in call or "fingerprint" not in call:
+                    raise VerificationError("raw builtin receipt call entry is malformed")
+                key = (call["id"], call["fingerprint"])
+                fact = facts.get(key)
                 if fact is None:
                     raise VerificationError("raw builtin receipt is not bound to an original source descriptor")
                 validate_builtin_capture_receipt(receipt, descriptor=fact)
+                covered.add(key)
+    if covered != set(facts):
+        raise VerificationError("raw builtin receipts do not cover every observed source descriptor")

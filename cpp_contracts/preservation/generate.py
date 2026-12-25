@@ -95,7 +95,10 @@ class AstModel:
         if kind == "UnaryOperator" and node["operator"] == "!" and len(children) == 1:
             return f"(logical_not {self.expression(children[0])})"
         if kind == "ConditionalOperator" and len(children) == 3:
-            return "(choice " + " ".join(self.expression(child) for child in children) + ")"
+            condition = self.expression(children[0])
+            consequent = self.convert(self.expression(children[1]), children[1]["type"], type_)
+            alternative = self.convert(self.expression(children[2]), children[2]["type"], type_)
+            return f"(choice {condition} {consequent} {alternative})"
         raise Unsupported("no pure total AST expression rule for " + kind)
 
     def statement(self, node):

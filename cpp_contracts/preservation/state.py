@@ -136,6 +136,15 @@ def may_fallthrough(node):
     return True
 
 
+def pure_expression(node):
+    """Conservative purity check for unsequenced C++ subexpressions."""
+    if node["kind"] in {"CallExpr", "CXXNewExpr", "CXXDeleteExpr", "CXXThrowExpr", "CompoundAssignOperator"}:
+        return False
+    if node.get("operator") in {"=", "++", "--"}:
+        return False
+    return all(pure_expression(child) for child in node["children"])
+
+
 class AstState:
     """Finite scalar-object source model. Addresses are independent of V."""
 
@@ -278,7 +287,10 @@ class AstState:
         if kind == "BinaryOperator" and len(children) == 2:
             operator = node["operator"]
             if operator == "=":
+                if source_type(children[0]["type"])["kind"] == "null":
+                    raise Unsupported("assignment target needs a scalar or pointer object type")
                 pre, value = self.expression(children[1])
+                value = self.convert(value, children[1]["type"], children[0]["type"])
                 temporary = self.fresh_address()
                 target_pre, pointer = self.place(children[0])
                 return followed(pre, save(temporary, value), target_pre, self.access(pointer, initialized=False),
@@ -290,6 +302,8 @@ class AstState:
                 condition = left if operator == "&&" else term("logical_inverse", left)
                 return followed(lp, action("choose_action", condition, followed(rp, save(temporary, term("to_boolean", right))),
                     save(temporary, number(0 if operator == "&&" else 1)))), read(temporary)
+            if not (pure_expression(children[0]) and pure_expression(children[1])):
+                raise Unsupported("effectful binary operands need all permitted evaluation orders")
             pre = followed(lp, rp)
             if operator in {"+", "-", "*"} and unsigned(type_):
                 if any(child["type"] != type_ for child in children):
@@ -349,6 +363,8 @@ class AstState:
         if kind == "DeclStmt":
             return followed(*(self.statement(child) for child in children))
         if kind == "VarDecl":
+            if node.get("storage_class", 0) not in {0, 1} or node.get("tls_kind", 0):
+                raise Unsupported("source scalar/pointer local storage must be automatic")
             if len(children) != 1:
                 raise Unsupported("initialized scalar/pointer local without attributes required")
             binding = self.object(node, "local")
@@ -374,8 +390,9 @@ class AstState:
                     raise Unsupported("exception handler AST shape needs another rule")
                 if len(parts) == 2:
                     variable = parts[0]
-                    if variable["kind"] != "VarDecl" or variable["children"]:
-                        raise Unsupported("only scalar catch by-value has AST state rules")
+                    if (variable["kind"] != "VarDecl" or variable["children"]
+                            or variable.get("storage_class", 0) not in {0, 1} or variable.get("tls_kind", 0)):
+                        raise Unsupported("only automatic scalar catch by-value has AST state rules")
                     binding = self.object(variable, "local")
                     self.bind(variable, binding)
                     selected = followed(self.reserve(binding, alive=1, initialized=1), save(binding["address"], read(1)),
@@ -551,6 +568,11 @@ from preservation.Lifetime use ''' + OPERATIONS + '\n\n'
     (directory / "src/ProofLemmas.antt").write_bytes(Path(lifetime.__file__).with_name("ProofLemmas.antt").read_bytes())
     (directory / "antt-project.json").write_text(json.dumps({"name": "preservation", "mounts": {
         "std": str(Path(antt_root).resolve() / "lib"), "native": str(Path(antt_root).resolve() / "lib/native")}, "native-extensions": ["nat"]}))
+    assumptions = ["standard-scalar-allocation-v1", "cxx-scalar-exception-unwinding-v1",
+                   "restricted-cpp-ast-state-model-v5"]
+    if getattr(source, "builtin_targets", ()):
+        from .builtin import ASSUMPTION
+        assumptions.append(ASSUMPTION)
     (directory / "inputs.json").write_text(json.dumps({"ast_observation": observation, "ir": ir, "source_contract": contract,
         "source_ast_program": source.program, "source_objects": source.objects, "source_choices": source.inputs, "source_calls": source.calls,
         "ir_program": target.program, "ir_origins": target.origins, "ir_records": target.record_layout(), "ir_choices": target.inputs,
@@ -558,7 +580,7 @@ from preservation.Lifetime use ''' + OPERATIONS + '\n\n'
         "source_builtin_calls": getattr(source, "builtin_calls", []), "builtin_relation": builtin_pairs,
         "ir_exception_types": target.exception_types, "relation": SEMANTICS,
         "trust": ["Clang/AST capture", "restricted stateful AST model adequacy", "IR reification and declared lifetime semantics", "AnTT/checkers/driver"],
-        "external_assumptions": ["standard-scalar-allocation-v1", "cxx-scalar-exception-unwinding-v1"],
+        "external_assumptions": assumptions,
         "coverage": {"canonical_target": function["id"], "scope": "this captured target and its finite actual source closure",
                      "record_objects": sum(obj["kind"] == "record" for obj in source.objects),
                      "nested_record_subobjects": sum(obj["kind"] == "record" and bool(obj["field_path"]) for obj in source.objects),
