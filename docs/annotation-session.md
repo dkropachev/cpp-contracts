@@ -70,3 +70,31 @@ parsing/preprocessing work, full artifact reads and metadata-copy memory. Its
 actual benefit must be measured on bounded fixtures before proposing a whole
 profile consumer run. Existing per-command/output and outer resource limits
 still apply; individual metadata or captures may exhaust the budget honestly.
+
+## Offline receipt encoding measurements
+
+The DEV session using adapter `69539f1` and a 16,384 descriptor limit reached
+the 15,000 second deadline with 520 complete capture pairs. Those include
+277 distinct source contexts, two macro queries and 241 ordered guards.
+The transaction remained incomplete. No coverage baseline was accepted.
+
+The adapter now encodes materialized arrays in groups of up to 128 rows.
+A size and shape check limits each batch before encoding. Large and unusual
+rows use the inventory encoder. The capture size check still runs before
+each write, and the adapter continues to verify receipt and context digests.
+The transaction manifest and the durable inventory keep their existing encoders.
+
+On the host, the new encoder reproduced all 4,327,915,020 uncompressed receipt
+bytes from the interrupted session. The 277 source context digests also matched
+the corresponding ordered inventory records. For receipt numbers 1, 100, 200,
+280, 379 and 479, measuring two digests and gzip encoding on Python 3.14 took
+4.27 seconds per receipt on average with the earlier implementation and
+0.93 seconds with the new one. The six compressed streams matched byte for byte.
+
+These timings exclude Clang, source validation, reading original commands and
+final session checks. The first 241 guard captures averaged 23.3 seconds each.
+With source recovery taking 9,359 seconds, the remaining budget permits at
+most 5.09 seconds per guard across 1,108 guards, even before final checks.
+Per-scan path resolution caching in preprocessing replay (`#69`) and single-pass
+translation-unit iteration in coverage snapshots are also integrated; keep the
+15,000 second cap, all four fresh guard rounds and existing file checks.
