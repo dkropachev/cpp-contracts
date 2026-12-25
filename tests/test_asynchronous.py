@@ -44,6 +44,7 @@ def extract(root, **options):
                          ENVIRONMENT / "toolchain.lock.json", include_prefixes=["src"], **options)
 
 
+@unittest.skipUnless(os.environ.get("LIBCLANG_LIBRARY"), "pinned libclang required")
 class AsyncTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

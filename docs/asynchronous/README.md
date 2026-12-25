@@ -134,6 +134,26 @@ Eventual completion would additionally require explicit scheduler fairness,
 message delivery, producer completion and cancellation-policy assumptions,
 and a checked progress obligation. These assumptions cannot repair a safety
 violation or become silent facts about an unproved internal implementation.
+`cpp_contracts.asynchronous.progress` models typed progress obligations and
+the four scheduling premise categories (`fairness`, `message_delivery`,
+`producer_completion`, `cancellation_policy`), and `validate_safety_progress_separation`
+rejects reports that infer eventual completion from safety alone, omit
+scheduling assumptions, leak scheduling premises into safety assumptions, or
+treat any internal dependency as an axiom.
+
+`cpp_contracts.asynchronous.shards` provides an explicit shared-nothing shard
+ownership, message-slot, and cross-shard transfer policy model (`ShardModel`)
+together with `enforce_shard_transfer_soundness`, which rejects reports that
+assign `proved` or `conditional` outcomes to shard-ownership or cross-shard
+transfer violations. `cpp_contracts.asynchronous.dependencies` audits
+transitive propagation of `incomplete` and `unsupported` dependencies (and
+captured unsupported coroutines) to callers and is enforced inside
+`inspect_entry`. `cpp_contracts.asynchronous.traces` builds and validates
+fingerprinted compiled-trace differential supplements (`CompiledTraceObservation`,
+`supplemental_trace_evidence`) and `enforce_supplement_cannot_certify` ensures
+trace agreement never certifies MIR correspondence or upgrades an unproved
+target. None of these modules substitutes for actual Seastar runtime closures,
+checked IR-to-Rattle MIR correspondence, or both-kernel progress proofs.
 
 The source boundary trusts the declared Clang/extraction/lifetime semantics and
 lists dependencies explicitly. Unsupported source operations and unavailable
