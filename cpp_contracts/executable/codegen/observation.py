@@ -223,10 +223,17 @@ main_address = {pc}
 
 
 def _models(root):
+    root = Path(root)
     files = {}
     for name in ("x86", "x86-user"):
         base = root / name / "antt"
-        for path in [base / "antt-project.json", *sorted(base.rglob("*.antt"))]:
+        project_file = base / "antt-project.json"
+        if not project_file.is_file():
+            raise BackendError("missing x86 model project file: " + str(project_file))
+        files[str(project_file.relative_to(root))] = sha256(project_file)
+        for path in sorted(base.rglob("*.antt")):
+            if not path.is_file():
+                raise BackendError("invalid x86 model source: " + str(path))
             files[str(path.relative_to(root))] = sha256(path)
     return digest(files)
 
@@ -264,16 +271,27 @@ def _inputs(directory):
 
 def _checked(log, roots=ROOTS):
     lines = log.splitlines()
-    if ([line for line in lines if line.startswith("kernel:")] != ["kernel: new", "kernel: proved"]
-            or not lines or lines[-1] != "passed"):
+    if (not lines or lines[0] != "kernel: new"
+            or [line for line in lines if line.startswith("kernel:")] != ["kernel: new", "kernel: proved"]
+            or lines[-1] != "passed"):
         return False
+    if any(line.startswith("antt-core:") for line in lines):
+        return False
+    if any(re.search(r"not checked: [1-9][0-9]* files? with statements alone", line) for line in lines):
+        return False
+    proved_index = lines.index("kernel: proved")
     census = re.compile(r"-- it rests on \d+ other items; items that took an answer from native code: \d+; axioms: none")
-    if sum("axioms:" in line for line in lines) != len(roots):
+    if (sum("axioms:" in line for line in lines) != len(roots)
+            or sum(line.startswith("-- it rests on") for line in lines) != len(roots)):
         return False
+    previous = proved_index
     for root in roots:
-        matches = [i for i, line in enumerate(lines) if line.startswith(f'"artifact_entry.{root}" : ')]
-        if len(matches) != 1 or matches[0] + 1 >= len(lines) or not census.fullmatch(lines[matches[0] + 1]):
+        prefix = f'"artifact_entry.{root}" : '
+        matches = [i for i, line in enumerate(lines) if line.startswith(prefix)]
+        if (len(matches) != 1 or matches[0] <= previous or not lines[matches[0]][len(prefix):].strip()
+                or matches[0] + 1 >= len(lines) or not census.fullmatch(lines[matches[0] + 1])):
             return False
+        previous = matches[0]
     return True
 
 
@@ -349,6 +367,23 @@ def require_current_observation(value, backend, arguments):
             or value["elf_sha256"] != backend["artifacts"]["checked"]["sha256"]
             or value["inputs"] != _inputs(directory)):
         raise BackendError("literal observation inputs differ from the selected executable and entry")
-    for check in value["checks"].values():
-        if sha256(check["log"]) != check["log_sha256"]:
+    expected_show = [arg for root in ROOTS for arg in ("--show", "artifact_entry." + root)]
+    for name, check in value["checks"].items():
+        if (not isinstance(check, dict) or "log" not in check or "log_sha256" not in check
+                or sha256(check["log"]) != check["log_sha256"]):
             raise BackendError("literal observation checker log changed")
+        if check.get("cwd") != str(directory):
+            raise BackendError("literal observation checker directory differs")
+        command = check.get("command")
+        if not isinstance(command, list) or len(command) < 2:
+            raise BackendError("literal observation checker command is malformed")
+        if name == "elaboration" and command[1:] != ["check", "src"]:
+            raise BackendError("literal observation elaboration command differs")
+        if name == "both_kernels" and command[1:] != [
+                "--kernel", "both", "--allow-native-ext", "nat", *expected_show, str(directory / "cache")]:
+            raise BackendError("literal observation kernel command differs")
+        if check.get("status") == "checked":
+            if type(check.get("exit_code")) is not int or check["exit_code"] != 0:
+                raise BackendError("literal observation check status contradicts exit code")
+            if name == "both_kernels" and not _checked(Path(check["log"]).read_text(), ROOTS):
+                raise BackendError("literal observation kernel log fails root or axiom checks")

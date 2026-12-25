@@ -32,7 +32,7 @@ def reify_elf(path):
         if type_ == 3:
             raise BackendError("ELF interpreter is unsupported")
         if type_ == 0x6474E551:
-            executable_stack = bool(permissions & 1)
+            executable_stack = executable_stack or bool(permissions & 1)
         if type_ != 1:
             continue
         if (not filesz or filesz > memsz or offset + filesz > len(data)
@@ -52,7 +52,7 @@ def reify_elf(path):
         _, type_, _, _, offset, size, link, _, _, stride = section
         if offset + size > len(data) and type_ != 8:
             raise BackendError("ELF section outside literal file")
-        if type_ in (4, 9) and size:
+        if type_ in (4, 9, 19) and size:
             relocations.append(dict(type=type_, offset=offset, size=size))
         if type_ != 2:
             continue
@@ -155,6 +155,10 @@ def scalar_body_goal(model, *, symbol="checked::main", result=42):
     if len(matches) != 1 or matches[0]["size"] != 6:
         raise BackendError("the restricted validator requires one six-byte function")
     body = matches[0]
+    if (type(body.get("offset")) is not int or body["offset"] < 0
+            or type(body.get("bytes")) is not list or len(body["bytes"]) != 6
+            or any(type(v) is not int or not 0 <= v < 256 for v in body["bytes"])):
+        raise BackendError("invalid restricted scalar body candidate bytes or offset")
     source = """from RattleGenerated.Prelude use ThisTarget
 mod Body {𝓁} ⦃this_target : ThisTarget⦄ where
 from Prim.Native.Nat use ℕ

@@ -8,10 +8,16 @@ obligations. No caller-provided status is an input to this checker.
 
 import json
 from pathlib import Path
+import re
 
 from cpp_contracts.verification.check import invoke
 
 from .actions import BackendError, sha256
+from .transcript import kernel_observations
+
+
+CERTIFICATE_ROOTS = ["artifact_gate.checked_compiles", "artifact_gate.checked_built"]
+_MOUNT_NAME = re.compile(r"(?:Rattle|X86)[A-Za-z0-9_.-]*")
 
 
 def _byte_definitions(name, data, chunk_size=256):
@@ -119,7 +125,7 @@ def prepare_compilation_certificate(mir, executable, expression, model_mounts, d
         raise BackendError("the actual typed compiler-model environment is required")
     mounts = {}
     for name, path in model_mounts.items():
-        if not isinstance(name, str) or not (name.startswith("Rattle") or name.startswith("X86")):
+        if not isinstance(name, str) or not _MOUNT_NAME.fullmatch(name):
             raise BackendError("compiler models cannot replace artifact or standard-library modules")
         root = Path(path).resolve(strict=True)
         if not root.is_dir() or not (root / "antt-project.json").is_file():
@@ -184,10 +190,26 @@ def check_compilation_certificate(mir, executable, expression, model_mounts, dir
     result["checks"]["elaboration"] = invoke([tools.antt, "check", "src"], Path(plan["gate"]),
         directory / "elaboration.log", timeout=tools.timeout, environment={"ANTT_CACHE_DIR": str(cache)})
     if result["checks"]["elaboration"]["status"] == "checked":
-        result["checks"]["both_kernels"] = invoke([tools.antt_core, "--kernel", "both", "-j", "2",
-            "--allow-native-ext", "nat,list,char,string", "--show", "artifact_gate.checked_compiles",
-            "--show", "artifact_gate.checked_built", cache], directory,
-            directory / "both-kernels.log", timeout=tools.timeout)
+        log = directory / "both-kernels.log"
+        kernel = invoke([tools.antt_core, "--kernel", "both", "-j", "2",
+            "--allow-native-ext", "nat,list,char,string", "--show", CERTIFICATE_ROOTS[0],
+            "--show", CERTIFICATE_ROOTS[1], cache], directory,
+            log, timeout=tools.timeout)
+        if kernel["exit_code"] in (0, 1):
+            try:
+                parsed = kernel_observations(log.read_bytes(), directories=[str(cache)],
+                                             roots=CERTIFICATE_ROOTS, whole_exit=kernel["exit_code"])
+            except BackendError as error:
+                if kernel["exit_code"] == 0:
+                    kernel.update(status="tool-error",
+                                  reason="missing kernel phase, statement or axiom-free census: " + str(error))
+                else:
+                    kernel["observations_error"] = str(error)
+            else:
+                if parsed["raw_log_sha256"] != kernel["log_sha256"]:
+                    raise BackendError("certificate kernel transcript changed")
+                kernel["observations"] = parsed
+        result["checks"]["both_kernels"] = kernel
     for name in ("inputs", "candidate", "gate"):
         if _files(directory / name) != plan["generated_inputs"][name]:
             raise BackendError("literal artifact goal or candidate changed during checking")
@@ -195,7 +217,54 @@ def check_compilation_certificate(mir, executable, expression, model_mounts, dir
         raise BackendError("mathematical compiler model changed during checking")
     if any(sha256(item["file"]) != item["sha256"] for item in plan["artifacts"].values()):
         raise BackendError("MIR or ELF bytes changed during checking")
+    if (sha256(directory / "input.mir") != plan["artifacts"]["mir"]["sha256"]
+            or sha256(directory / "output.elf") != plan["artifacts"]["elf"]["sha256"]):
+        raise BackendError("copied certificate MIR or ELF bytes changed during checking")
     if tools.identity(lock, proof_scope="source-contracts") != identity:
         raise BackendError("proof tools changed during certificate checking")
     (directory / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     return result
+
+
+def require_current_certificate(result):
+    """Re-verify retained certificate inputs, artifacts, tools and logs."""
+    if (not isinstance(result, dict)
+            or result.get("kind") != "literal-artifact-compilation-certificate"
+            or result.get("outcome") != "unproved"):
+        raise BackendError("not an incomplete compilation certificate result")
+    directory = Path(result["directory"])
+    for name in ("inputs", "candidate", "gate"):
+        if _files(directory / name) != result["generated_inputs"][name]:
+            raise BackendError("literal artifact goal or candidate changed")
+    if any(_files(path) != result["model_inputs"][name] for name, path in result["model_mounts"].items()):
+        raise BackendError("mathematical compiler model changed")
+    for key, copy_name in (("mir", "input.mir"), ("elf", "output.elf")):
+        item = result["artifacts"][key]
+        if sha256(item["file"]) != item["sha256"] or sha256(directory / copy_name) != item["sha256"]:
+            raise BackendError("retained certificate MIR or ELF bytes changed")
+    if "tools" in result:
+        for binary in result["tools"].get("binaries", {}).values():
+            if sha256(binary["file"]) != binary["sha256"]:
+                raise BackendError("certificate proof tool binary changed")
+    cache = directory / "fresh-certificate-cache"
+    checks = result.get("checks", {})
+    if checks.get("elaboration", {}).get("status") == "checked" and "both_kernels" not in checks:
+        raise BackendError("checked certificate elaboration requires both-kernel check")
+    expected_kernel_args = [
+        "--kernel", "both", "-j", "2", "--allow-native-ext", "nat,list,char,string",
+        "--show", CERTIFICATE_ROOTS[0], "--show", CERTIFICATE_ROOTS[1], str(cache),
+    ]
+    for name, check in checks.items():
+        if sha256(check["log"]) != check["log_sha256"]:
+            raise BackendError("retained certificate log changed")
+        if check.get("status") == "checked" and (type(check.get("exit_code")) is not int or check["exit_code"] != 0):
+            raise BackendError("certificate check status contradicts exit code")
+        if name == "both_kernels":
+            if check.get("cwd") != str(directory) or check.get("command", [])[1:] != expected_kernel_args:
+                raise BackendError("certificate kernel command differs")
+            if check.get("status") == "checked" or "observations" in check:
+                parsed = kernel_observations(Path(check["log"]).read_bytes(), directories=[str(cache)],
+                                             roots=CERTIFICATE_ROOTS, whole_exit=check["exit_code"])
+                if check.get("observations") != parsed:
+                    raise BackendError("retained certificate kernel observations differ from log")
+    return True

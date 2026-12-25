@@ -136,7 +136,7 @@ def theorem_layers(path):
     if rest[:18] != (10).to_bytes(8, "little") + versions + checksum(versions):
         raise BackendError("unexpected theorem versions")
     logic, separator, encoded = rest[18:].partition(b"\0")
-    if not separator or not logic or any(line.startswith(b"axiom: ") for line in logic.splitlines()):
+    if not separator or not logic or any(line.lstrip().startswith(b"axiom:") for line in logic.splitlines()):
         raise BackendError("missing logic or additional theorem axioms")
     if len(encoded) < 8 or checksum(encoded[:-8]) != encoded[-8:]:
         raise BackendError("theorem header checksum differs")
@@ -270,9 +270,14 @@ def match_theorem_layers(mir, theorem_paths, *, main_crate):
 def verdict_mir(mir, execution_root, action):
     """Use the exact theorem argument suffix of the retained Bazel action."""
     args = action["arguments"]
-    if args.count("--crate-name") != 1 or args.index("--crate-name") + 1 == len(args):
+    if (args.count("--crate-name") != 1 or any(arg.startswith("--crate-name=") for arg in args)
+            or args.index("--crate-name") + 1 == len(args)):
         raise BackendError("missing or ambiguous verdict crate name")
     crate = args[args.index("--crate-name") + 1]
+    if not isinstance(crate, str) or not crate or crate.startswith("-"):
+        raise BackendError("invalid verdict crate name")
+    if any(arg.endswith(".typing") for arg in args) or any(name.endswith(".typing") for name in action["inputs"]):
+        raise BackendError("verdict MIR expects complete theorem inputs, not typing inputs")
     names = [arg for arg in args if arg.endswith(".theorem")]
     if (not names or len(names) != len(set(names)) or names != args[-len(names):]
             or set(names) != {name for name in action["inputs"] if name.endswith(".theorem")}):
