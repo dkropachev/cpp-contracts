@@ -216,6 +216,28 @@ class HistoricalReportTests(unittest.TestCase):
                 self.assertEqual(report['artifacts']['resources.json'], resources)
                 self.assertIn('resource scope: container', render_text(report))
 
+    def test_annotation_coverage_renders_completeness_profiles_and_unproved_status(self):
+        coverage = {'schema_version': 1, 'kind': 'annotation-coverage', 'status': 'passed',
+                    'annotation_completeness': 'complete-in-inventoried-inputs',
+                    'counts': {'backlog': 0, 'complete': 4, 'required': 0},
+                    'whole_library_status': 'unexamined; only supplied translation units and their includes are inventoried',
+                    'proof_status': 'unproved',
+                    'profiles': [{'id': 'c++23-dev', 'status': 'inventoried', 'reason': None},
+                                 {'id': 'c++26-release', 'status': 'unexamined', 'reason': 'not selected'}]}
+        run = self.run_record()
+        run.add('coverage.json', coverage)
+        run.finish(0)
+        report = summarize(run.directory)
+        stage = next(row for row in report['stages'] if row['kind'] == 'annotation-coverage')
+        self.assertEqual(stage['annotation_completeness'], 'complete-in-inventoried-inputs')
+        self.assertEqual(stage['proof_status'], 'unproved')
+        self.assertEqual(stage['counts'], {'backlog': 0, 'complete': 4, 'required': 0})
+        text = render_text(report)
+        self.assertIn('annotation completeness: complete-in-inventoried-inputs; proof status: unproved', text)
+        self.assertIn('completion counts: backlog=0, complete=4, required=0', text)
+        self.assertIn('c++26-release: unexamined (not selected)', text)
+        self.assertEqual(report['current_proof_status'], 'unproved')
+
 
 if __name__ == "__main__":
     unittest.main()

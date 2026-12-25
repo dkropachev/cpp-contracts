@@ -15,6 +15,13 @@ class CoverageError(ValueError):
     pass
 
 
+_LIMITS = (
+    "passing policy is not whole-library annotation completeness",
+    "ready annotations are not proofs",
+    "unobserved files and unexamined configurations remain outside any completeness claim",
+)
+
+
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
@@ -98,8 +105,11 @@ def snapshot(report, checked):
     scope_profiles = []
     for profile in profiles:
         observed = {entry["owner"]["file"] for entry in profile["functions"]}
-        observed.update(d["path"] for tu in profile["translation_units"] for d in tu.get("dependencies", []))
-        observed.update(tu["file"] for tu in profile["translation_units"] if tu["status"] == "parsed")
+        for tu in profile["translation_units"]:
+            if tu["status"] == "parsed":
+                observed.add(tu["file"])
+            for dependency in tu.get("dependencies", ()):
+                observed.add(dependency["path"])
         scope_profiles.append({"id": profile["id"], "status": profile["status"], "reason": profile.get("reason"),
                                "input_fingerprint": profile.get("input_fingerprint"),
                                "function_count": len(profile["functions"]),
@@ -160,12 +170,18 @@ def _check(report, baseline, *, library, lint_results=None):
     if lint_results is not None:
         lint_results.append(checked)
     if checked["status"] != "passed":
+        reasons = {p["id"]: p.get("reason") for p in report["profiles"]}
+        failed_profiles = [{"id": p["id"], "status": p["status"],
+                            "reason": p.get("reason", reasons.get(p["id"])),
+                            "input_fingerprint": p.get("input_fingerprint")}
+                           for p in checked.get("profiles", report["profiles"])]
         return {"schema_version": 1, "kind": "annotation-coverage", "status": "failed",
                 "diagnostics": checked["diagnostics"], "lint": checked,
                 "scope": report["scope"], "profile_definitions": report["profile_definitions"],
-                "profiles": checked.get("profiles", report["profiles"]),
+                "profiles": failed_profiles,
                 "whole_library_status": report["scope"]["whole_library_status"],
-                "annotation_completeness": "unknown", "proof_status": "unproved", "functions": []}
+                "annotation_completeness": "unknown", "proof_status": "unproved", "functions": [],
+                "limits": list(_LIMITS)}
     current = snapshot(report, checked)
     previous = {(f["profile_id"], f["target_id"]): f for f in baseline["functions"]}
     diagnostics, functions = [], []
@@ -202,11 +218,13 @@ def _check(report, baseline, *, library, lint_results=None):
         if old["status"] == "inventoried" and (new is None or new["status"] != "inventoried"):
             diagnostics.append({"code": "profile-unexamined", "profile_id": old["id"],
                                 "message": "a previously inventoried profile is now unexamined"})
+    counts = {state: sum(f["completion"] == state for f in functions) for state in ("backlog", "complete", "required")}
+    completeness = ("incomplete" if counts["required"] else "backlog" if counts["backlog"]
+                    else "complete-in-inventoried-inputs")
     return {"schema_version": 1, "kind": "annotation-coverage", "status": "failed" if diagnostics else "passed",
             "diagnostics": diagnostics, **{k: v for k, v in current.items() if k != "functions"},
             "whole_library_status": current["scope"]["whole_library_status"],
-            "annotation_completeness": "complete-in-inventoried-inputs" if all(f["completion"] == "complete" for f in functions) else "backlog",
-            "counts": {state: sum(f["completion"] == state for f in functions) for state in ("backlog", "complete", "required")},
+            "annotation_completeness": completeness,
+            "counts": counts,
             "proof_status": "unproved", "functions": functions,
-            "limits": ["passing policy is not whole-library annotation completeness", "ready annotations are not proofs",
-                       "unobserved files and unexamined configurations remain outside any completeness claim"]}
+            "limits": list(_LIMITS)}

@@ -16,7 +16,7 @@ from cpp_contracts.contracts import lint, scaffold
 from cpp_contracts.contracts.sidecars import stub
 from contract_fixture import refresh_bindings
 from cpp_contracts.coverage import CoverageError, bootstrap, check, combine
-from cpp_contracts.coverage.policy import digest
+from cpp_contracts.coverage.policy import digest, snapshot, source_files
 from cpp_contracts.inventory import inventory
 
 ENVIRONMENT = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", Path(__file__).parents[1] / "environment"))
@@ -52,17 +52,38 @@ class CoverageTests(unittest.TestCase):
     def test_initial_backlog_classification_and_profiles(self):
         result = check(self.report, self.baseline)
         self.assertEqual(result["status"], "passed", result)
-        self.assertEqual(result["counts"]["backlog"], 4)
+        self.assertEqual(result["counts"], {"backlog": 4, "complete": 0, "required": 0})
         self.assertEqual({f["classification"] for f in result["functions"]}, {"definition", "defaulted", "deleted"})
-        self.assertEqual(sum(p["status"] == "unexamined" for p in result["profiles"]), 5)
+        by_class = {c: [f["name"] for f in result["functions"] if f["classification"] == c]
+                    for c in ("definition", "defaulted", "deleted")}
+        self.assertEqual(by_class["defaulted"], ["Counter::Counter"])
+        self.assertEqual(by_class["deleted"], ["Counter::Counter"])
+        self.assertCountEqual(by_class["definition"], ["Counter::get", "increment"])
+        declared = [f"{d}-{m}" for d in result["profile_definitions"]["dialects"]
+                    for m in result["profile_definitions"]["modes"]]
+        self.assertEqual([p["id"] for p in result["profiles"]], declared)
+        unexamined = [p for p in result["profiles"] if p["status"] == "unexamined"]
+        self.assertEqual(len(unexamined), 5)
+        self.assertTrue(all(p["reason"] == "not selected" for p in unexamined))
         self.assertIn("unexamined", result["whole_library_status"])
         self.assertEqual(result["annotation_completeness"], "backlog")
+        self.assertEqual(result["proof_status"], "unproved")
+        self.assertTrue(all(f["proof_status"] == "unproved" for f in result["functions"]))
 
     def test_missing_entry_and_changed_pending_fail(self):
         path = self.root / "api.cc.contracts.hpp"
         original = path.read_text()
         path.unlink()
-        self.assertEqual(check(self.report, self.baseline)["status"], "failed")
+        missing = check(self.report, self.baseline)
+        self.assertEqual(missing["status"], "failed")
+        self.assertIn("missing", {d["code"] for d in missing["diagnostics"]})
+        self.assertEqual(missing["annotation_completeness"], "unknown")
+        self.assertEqual(missing["proof_status"], "unproved")
+        self.assertIn("ready annotations are not proofs", missing["limits"])
+        self.assertEqual(len(missing["profiles"]), 6)
+        unexamined = [p for p in missing["profiles"] if p["status"] == "unexamined"]
+        self.assertEqual(len(unexamined), 5)
+        self.assertTrue(all(p["reason"] == "not selected" for p in unexamined))
         path.write_text(original)
         source = self.root / "api.cc"
         source.write_text(source.read_text().replace("value + 1", "value + 2"))
@@ -71,11 +92,17 @@ class CoverageTests(unittest.TestCase):
         self.refresh(current)
         result = check(current, self.baseline)
         self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["annotation_completeness"], "incomplete")
+        self.assertEqual(result["counts"], {"backlog": 0, "complete": 0, "required": 4})
         self.assertTrue(all(f["completion"] == "required" for f in result["functions"]))
         self.refresh(current, ready=True)
         result = check(current, self.baseline)
         self.assertEqual(result["status"], "passed", result)
-        self.assertTrue(all(f["review_status"] == "invalidated" and f["proof_status"] == "unproved" for f in result["functions"]))
+        self.assertEqual(result["proof_status"], "unproved")
+        self.assertIn("ready annotations are not proofs", result["limits"])
+        self.assertTrue(all(f["review_status"] == "invalidated" and f["proof_status"] == "unproved"
+                            and f["annotation_status"] == "ready" and f["completion"] == "complete"
+                            for f in result["functions"]))
         self.assertEqual(result["annotation_completeness"], "complete-in-inventoried-inputs")
 
     def test_new_pending_function_never_becomes_initial_backlog(self):
@@ -88,11 +115,14 @@ class CoverageTests(unittest.TestCase):
         result = check(current, self.baseline)
         added = next(f for f in result["functions"] if f["name"] == "added")
         self.assertEqual(added["completion"], "required")
+        self.assertEqual(result["annotation_completeness"], "incomplete")
         self.assertEqual(result["status"], "failed")
 
     def test_unobserved_new_header_is_visible(self):
         (self.root / "unobserved.hh").write_text("inline int forgotten() { return 0; }\n")
         result = check(self.inventory(), self.baseline)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("new-unobserved-source", {d["code"] for d in result["diagnostics"]})
         self.assertIn("unobserved.hh", result["profiles"][0]["unobserved_source_files"])
         self.assertIn("unexamined", result["whole_library_status"])
 
@@ -195,6 +225,101 @@ class CoverageTests(unittest.TestCase):
         corrupt["functions"].clear()
         with self.assertRaises(CoverageError):
             check(self.report, corrupt)
+
+    def test_partial_completion_keeps_unchanged_backlog_and_rejects_ready_regression(self):
+        path = self.root / "api.cc.contracts.hpp"
+        original = path.read_text()
+        ready_clause = "//@ status ready\n//@ requires true\n//@ ensures true\n//@ throws false\n//@ modifies nothing"
+        path.write_text(original.replace("//@ status pending", ready_clause))
+        partial = check(self.report, self.baseline)
+        self.assertEqual(partial["status"], "passed", partial)
+        self.assertEqual(partial["counts"], {"backlog": 3, "complete": 1, "required": 0})
+        self.assertEqual(partial["annotation_completeness"], "backlog")
+        self.assertEqual(partial["proof_status"], "unproved")
+        increment = next(f for f in partial["functions"] if f["name"] == "increment")
+        self.assertEqual(increment["completion"], "complete")
+        self.assertEqual(increment["review_status"], "invalidated")
+        self.assertEqual(increment["proof_status"], "unproved")
+        self.assertTrue(all(f["completion"] == "backlog" and f["review_status"] == "unchanged"
+                            for f in partial["functions"] if f["name"] != "increment"))
+
+        # Re-bootstrapping preserves existing ready annotations and rejects regressing them to pending.
+        ready_baseline, created = bootstrap(self.report, self.synchronization)
+        self.assertEqual(created, [])
+        baseline_increment = next(f for f in ready_baseline["functions"] if f["name"] == "increment")
+        self.assertEqual(baseline_increment["annotation_status"], "ready")
+        path.write_text(original)
+        regressed = check(self.report, ready_baseline)
+        self.assertEqual(regressed["status"], "failed")
+        self.assertEqual(regressed["annotation_completeness"], "incomplete")
+        self.assertIn("completion-required", {d["code"] for d in regressed["diagnostics"]})
+
+    def test_defaulted_deleted_declaration_only_and_inventory_exclusions(self):
+        header = self.root / "api.hh"
+        original_header = header.read_text()
+        header_sidecar = self.root / "api.hh.contracts.hpp"
+        original_sidecar = header_sidecar.read_text()
+        header.write_text(original_header + "int declared_only(int value);\n")
+        current = self.inventory()
+        header_sidecar.unlink()
+        scaffold(current)
+        self.refresh(current)
+        checked = lint(current)
+        self.assertEqual(checked["status"], "passed", checked)
+        snap = snapshot(current, checked)
+        declared = next(f for f in snap["functions"] if f["name"] == "declared_only")
+        self.assertEqual(declared["classification"], "declaration-only")
+
+        # Invalid/missing classification is refused explicitly.
+        malformed = copy.deepcopy(current)
+        malformed["profiles"][0]["functions"][0]["classification"] = "unknown"
+        with self.assertRaisesRegex(CoverageError, "explicit inventory classification"):
+            snapshot(malformed, checked)
+
+        # Removing the contract entry for a deleted constructor fails lint.
+        blocks = header_sidecar.read_text().split("\n\n")
+        deleted_id = next(f["id"] for f in current["profiles"][0]["functions"] if f["classification"] == "deleted")
+        header_sidecar.write_text("\n\n".join(b for b in blocks if deleted_id not in b))
+        missing_deleted = check(current, self.baseline)
+        self.assertEqual(missing_deleted["status"], "failed")
+        self.assertTrue(any(d["code"] == "missing" and d.get("target_id") == deleted_id
+                            for d in missing_deleted["diagnostics"]))
+
+        # Files in excluded inventory components never enter source_files or trigger new-unobserved-source.
+        header.write_text(original_header)
+        header_sidecar.write_text(original_sidecar)
+        self.refresh(self.report)
+        for excluded_path in ("tests/unit.cc", "apps/demo.cc", "third_party/ext.hh",
+                              "vendor/dep.hh", "generated/gen.cc", "build/tmp.cc"):
+            full = self.root / excluded_path
+            full.parent.mkdir(parents=True, exist_ok=True)
+            full.write_text("int excluded_fn() { return 0; }\n")
+        result = check(self.inventory(), self.baseline)
+        self.assertEqual(result["status"], "passed", result)
+        self.assertEqual(result["source_files"], ["api.cc", "api.hh"])
+        self.assertEqual(result["profiles"][0]["unobserved_source_files"], [])
+        self.assertNotIn("api.cc.contracts.hpp", result["source_files"])
+
+        # Configured exclude_prefixes follow the same inventory policy.
+        (self.root / "skipped/hidden.hh").parent.mkdir()
+        (self.root / "skipped/hidden.hh").write_text("inline int h() { return 0; }\n")
+        excluded_report = self.inventory(exclude_prefixes=("skipped",))
+        self.assertNotIn("skipped/hidden.hh", source_files(excluded_report))
+
+    def test_snapshot_iterates_translation_units_once(self):
+        checked = lint(self.report)
+        reads = []
+
+        class CountingList(list):
+            def __iter__(self):
+                reads.append(1)
+                return super().__iter__()
+
+        report = copy.deepcopy(self.report)
+        report["profiles"][0]["translation_units"] = CountingList(report["profiles"][0]["translation_units"])
+        snap = snapshot(report, checked)
+        self.assertEqual(len(reads), 1)
+        self.assertEqual(snap["profiles"][0]["unobserved_source_files"], [])
 
 
 if __name__ == "__main__":

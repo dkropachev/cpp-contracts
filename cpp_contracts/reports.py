@@ -154,6 +154,7 @@ def overview(report, ir=None):
         result["annotation_completeness"] = report.get("annotation_completeness")
         result["counts"] = report.get("counts")
         result["whole_library_status"] = report.get("whole_library_status")
+        result["proof_status"] = report.get("proof_status", "unproved")
     if "diagnostics" in report:
         result["diagnostics"] = objects(report["diagnostics"], "diagnostics")
     return result
@@ -224,6 +225,13 @@ def render_text(report):
                     lines.append("    premise: " + str(premise))
             else:
                 raise RunError("unknown progress record")
+        if stage["kind"] == "annotation-coverage":
+            lines.append("  annotation completeness: " + str(stage.get("annotation_completeness"))
+                         + "; proof status: " + str(stage.get("proof_status", "unproved")))
+            if stage.get("counts"):
+                lines.append("  completion counts: " + ", ".join(f"{key}={value}" for key, value in stage["counts"].items()))
+            if stage.get("whole_library_status"):
+                lines.append("  whole library: " + str(stage["whole_library_status"]))
         if stage["kind"] == "proof-resource-preflight":
             lines.append("  resource scope: " + stage["scope"])
             for failure in stage.get("failures", []):
