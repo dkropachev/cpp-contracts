@@ -319,6 +319,8 @@ def _validate_incremental_options(options, run, *, target_dir=None, cpp_mode=Fal
             raise RunError("incremental --evidence-store currently supports only --strategy scalar")
         if options.suite is not None:
             raise RunError("proof suites cannot be combined with --evidence-store")
+        if options.selected_definition:
+            raise RunError("--selected-definition cannot be combined with --evidence-store")
     if options.checked_target:
         raise RunError("--checked-target cannot be combined with --evidence-store")
     raw_store = Path(options.evidence_store)
@@ -432,7 +434,10 @@ def run_verify(options, run):
     run.add("ir.json", read_json(proof_directory / "input-ir.json"))
     run.add("verified-contracts.json", read_json(proof_directory / "input-contracts.json"))
     run.add("verification.json", result)
-    if any(p["status"] == "tool-error" or any(f["outcome"] == "tool-error" for f in p["functions"]) for p in result["profiles"]):
+    if result.get("status") == "tool-error" or any(
+        p["status"] == "tool-error" or any(f["outcome"] == "tool-error" for f in p["functions"])
+        for p in result["profiles"]
+    ):
         return 2
     if suite:
         return 0 if suite_result["status"] == "passed" else 1
@@ -589,17 +594,22 @@ def run_verify_rust(options, run):
             for p in preview["profiles"]
             for u in p["units"]
         }
+        extracted_profiles = {p["id"] for p in preview["profiles"] if p["status"] == "extracted"}
         pairs = []
         for item in options.checked_target:
             prof, sep, target = item.partition("=")
-            if not sep:
+            if not sep or not prof or not target:
                 raise RunError("checked targets require PROFILE=CANONICAL_ID_OR_QUALIFIED_NAME")
+            if prof not in extracted_profiles:
+                raise RunError(f"checked target profile {prof!r} is not extracted")
             if not re.fullmatch(r"rustc:[0-9a-f]{64}", target):
                 resolved = by_profile_name.get((prof, target))
                 if resolved is None:
                     raise RunError(f"unknown Rust checked target {target!r} in profile {prof!r}")
                 target = resolved
             pairs.append((prof, target))
+        if len(pairs) != len(set(pairs)):
+            raise RunError("checked targets must be distinct")
         checked_targets = tuple(pairs)
 
     tools = ProofTools(

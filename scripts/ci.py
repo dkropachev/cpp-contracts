@@ -44,7 +44,8 @@ FULL_PROOF_FILES = ("test_getter_proof.py", "test_composition_native.py", "test_
     "test_lifetime_builtin.py", "test_lifetime_correspondence.py", "test_lifetime_discard.py",
     "test_lifetime_evidence.py", "test_lifetime_mask_bridge.py", "test_lifetime_native.py",
     "test_lifetime_receiver.py", "test_lifetime_reference.py", "test_lifetime_results.py",
-    "test_lifetime_static.py", "test_lifetime_traits.py", "test_suites.py")
+    "test_lifetime_static.py", "test_lifetime_traits.py", "test_suites.py",
+    "test_shared_cpp_adapter_proof.py")
 # Six actual fresh MIR traversals including closed calls and observable dev and O3,
 # CLI positive, checked wrong contract and
 # source mutation while the exact owned Bazel build is held. This does not
@@ -84,6 +85,7 @@ PROOF_SELECTIONS = {"bounded": BOUNDED_PROOF_TESTS, **PROOF_SHARDS,
 SUITES = {"source": SOURCE_FILES, "proof": ("test_cli_proof.py", "test_verification.py", "test_pilot.py"), "full": FULL_PROOF_FILES}
 SUPPORT = {"source": ("contract_fixture.py", "cli_process.py", "isolated_case.py", "test_cli_proof.py",
                "fixtures/coverage/api.cc", "fixtures/coverage/api.hh", "fixtures/contracts/api.cc", "fixtures/contracts/api.hh",
+               "fixtures/verification/driver.cc", "fixtures/verification/src/cases.cc",
                "fixtures/lifetime-borrowed/src/cases.cc", "fixtures/reports/lifetime-v4.json.gz"),
            "proof": ("cli_process.py", "test_composition_native.py", "test_codegen_native.py", "fixtures/codegen/observable.cc"), "full": ("cli_process.py", "test_getter_mir.py")}
 

@@ -12,6 +12,11 @@ KINDS = {"source-inventory", "contract-scaffold", "contract-lint", "annotation-c
          "source-suite-plan", "source-proof-suite", "proof-resource-preflight", "durable-inventory-reference",
          "shared-verification-input", "shared-verification-report", "incremental-verification-index"}
 PROOF_KINDS = {"checked-verification", "source-contract-assessment", "source-proof-suite", "shared-verification-report"}
+INCOMPLETE_OMITTED_KINDS = PROOF_KINDS | {"incremental-verification-index"}
+
+
+def _is_hex64(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
 
 
 def objects(value, field):
@@ -20,7 +25,7 @@ def objects(value, field):
     return value
 
 
-def overview(report, ir=None):
+def overview(report, ir=None, shared_input=None):
     kind = report.get("kind")
     versions = {1, 2, 4, 5, 6} if kind == "verification-ir" else {1}
     if type(report.get("schema_version")) is not int or report["schema_version"] not in versions or kind not in KINDS:
@@ -107,7 +112,22 @@ def overview(report, ir=None):
         ]
         result["global_env_fingerprint"] = report.get("global_env_fingerprint")
         return result
-    if kind in {"contract-scaffold", "ci-baseline", "ci-test-execution"}:
+    if kind == "contract-scaffold":
+        result["created"] = report.get("created", [])
+        result["proof_status"] = report.get("proof_status", "unproved")
+        return result
+    if kind == "ci-baseline":
+        for key in ("revision", "path", "sha256"):
+            if key in report:
+                result[key] = report[key]
+        return result
+    if kind == "ci-test-execution":
+        for key in ("suite", "tests_selected", "tests_run", "proof_selection"):
+            if key in report:
+                result[key] = report[key]
+        for field in ("skipped", "failures", "errors", "expected_failures"):
+            if isinstance(report.get(field), list):
+                result[field + "_count"] = len(report[field])
         return result
     profiles = objects(report.get("profiles"), "profiles")
     if not profiles or len({p.get("id") for p in profiles if isinstance(p.get("id"), str)}) != len(profiles):
@@ -141,19 +161,49 @@ def overview(report, ir=None):
                     row["annotations"][annotation] += 1
                     detail = {key: function.get(key) for key in
                               ("target_id", "qualified_name", "source", "annotation_status", "outcome", "reason", "obligations")}
+                    if "cache_status" in function:
+                        detail["cache_status"] = function.get("cache_status")
+                    if "reused" in function:
+                        detail["reused"] = function.get("reused")
                     binding = function["binding"]
                     detail.update(source_revision=binding.get("source_revision"), source_dirty=binding.get("source_dirty"),
                                   external_assumptions=binding.get("external_assumptions", []),
                                   checks={key: value.get("status") for key, value in function.get("checks", {}).items()})
-                    candidates = [f for p in (ir or {}).get("profiles", []) if p.get("id") == profile["id"]
-                                  for f in p.get("functions", []) if f.get("id") == function["target_id"]]
-                    if len(candidates) == 1 and all(isinstance(binding.get(key), str)
-                        and re.fullmatch(r"[0-9a-f]{64}", binding[key]) and candidates[0].get(key) == binding[key]
-                        for key in ("source_fingerprint", "dependency_fingerprint", "ir_fingerprint")):
-                        detail.update(dependency_status=candidates[0].get("closure_status"),
-                                      dependencies=candidates[0].get("dependencies", []))
+                    if kind == "shared-verification-report":
+                        unit_candidates = [
+                            u for p in (shared_input or {}).get("profiles", []) if p.get("id") == profile["id"]
+                            for u in p.get("units", []) if u.get("target_id") == function["target_id"]
+                        ]
+                        binding_fresh = binding.get("freshness") if isinstance(binding.get("freshness"), dict) else {}
+                        unit_fresh = (
+                            unit_candidates[0].get("freshness")
+                            if len(unit_candidates) == 1 and isinstance(unit_candidates[0].get("freshness"), dict)
+                            else {}
+                        )
+                        if (
+                            len(unit_candidates) == 1
+                            and _is_hex64(binding.get("unit_fingerprint"))
+                            and unit_candidates[0].get("unit_fingerprint") == binding["unit_fingerprint"]
+                            and all(
+                                _is_hex64(binding_fresh.get(key)) and unit_fresh.get(key) == binding_fresh[key]
+                                for key in ("source_fingerprint", "dependency_fingerprint", "ir_fingerprint")
+                            )
+                        ):
+                            detail.update(
+                                dependency_status=unit_candidates[0].get("closure_status"),
+                                dependencies=unit_candidates[0].get("dependencies", []),
+                            )
+                        else:
+                            detail.update(dependency_status="not-recorded", dependencies=[])
                     else:
-                        detail.update(dependency_status="not-recorded", dependencies=[])
+                        candidates = [f for p in (ir or {}).get("profiles", []) if p.get("id") == profile["id"]
+                                      for f in p.get("functions", []) if f.get("id") == function["target_id"]]
+                        if len(candidates) == 1 and all(_is_hex64(binding.get(key)) and candidates[0].get(key) == binding[key]
+                            for key in ("source_fingerprint", "dependency_fingerprint", "ir_fingerprint")):
+                            detail.update(dependency_status=candidates[0].get("closure_status"),
+                                          dependencies=candidates[0].get("dependencies", []))
+                        else:
+                            detail.update(dependency_status="not-recorded", dependencies=[])
                     row["functions"].append(detail)
         result["profiles"].append(row)
     if kind == "contract-lint":
@@ -178,9 +228,12 @@ def overview(report, ir=None):
 def summarize(directory):
     manifest, artifacts = load_run(directory)
     omitted = [name for name, report in artifacts.items()
-               if manifest["state"] != "completed" and report.get("kind") in PROOF_KINDS]
+               if manifest["state"] != "completed" and report.get("kind") in INCOMPLETE_OMITTED_KINDS]
     artifacts = {name: report for name, report in artifacts.items() if name not in omitted}
-    stages = [{"artifact": name, **overview(report, artifacts.get("ir.json"))} for name, report in artifacts.items()]
+    stages = [
+        {"artifact": name, **overview(report, artifacts.get("ir.json"), artifacts.get("shared-input.json"))}
+        for name, report in artifacts.items()
+    ]
     return {"schema_version": 1, "kind": "contract-work-report", "run": manifest,
             "evidence_state": "recorded-not-revalidated" if manifest["state"] == "completed" else "incomplete-run",
             "current_source_status": "not-revalidated", "current_proof_status": "unproved",
@@ -198,10 +251,30 @@ def render_text(report):
              "Source: " + run["source_root"]]
     if run.get("diagnostic"):
         lines.append(run["diagnostic"])
+    if report.get("omitted_partial_proof_artifacts"):
+        lines.append("Omitted partial proof artifacts: " + ", ".join(report["omitted_partial_proof_artifacts"]))
     for stage in report["stages"]:
         lines.append(stage["kind"] + ": " + str(stage["status"] or "recorded"))
         if stage.get("source_revision"):
             lines.append("  revision: " + str(stage["source_revision"]) + ", dirty=" + str(stage.get("source_dirty")))
+        if stage["kind"] == "ci-baseline" and stage.get("revision"):
+            lines.append("  baseline: " + str(stage["revision"]) + ":" + str(stage.get("path"))
+                         + " (sha256=" + str(stage.get("sha256")) + ")")
+        if stage["kind"] == "annotation-coverage":
+            lines.append("  coverage: completeness=" + str(stage.get("annotation_completeness"))
+                         + ", whole_library=" + str(stage.get("whole_library_status"))
+                         + ", proof_status=" + str(stage.get("proof_status", "unproved")))
+            if isinstance(stage.get("counts"), dict):
+                lines.append("  coverage counts: " + ", ".join(f"{k}={v}" for k, v in stage["counts"].items()))
+        if stage["kind"] == "ci-test-execution":
+            suite_label = str(stage.get("suite"))
+            if stage.get("proof_selection"):
+                suite_label += " (" + str(stage["proof_selection"]) + ")"
+            lines.append(
+                f"  suite: {suite_label}, ran={stage.get('tests_run')}/{stage.get('tests_selected')}, "
+                f"skipped={stage.get('skipped_count', 0)}, failures={stage.get('failures_count', 0)}, "
+                f"errors={stage.get('errors_count', 0)}"
+            )
         if stage.get("proof_scope"):
             lines.append("  proof scope: " + stage["proof_scope"])
         if isinstance(stage.get("incremental"), dict):
@@ -220,6 +293,8 @@ def render_text(report):
                 lines.append("  " + key.replace("_", " ") + ": " + target)
         for component in stage.get("trusted_components", []):
             lines.append("  trusted: " + str(component))
+        for assumption in stage.get("external_assumptions", []):
+            lines.append("  external assumption: " + str(assumption))
         for case in stage.get("cases", []):
             declared = case["case"]
             lines.append("  suite case " + str(declared.get("name")) + ": " + case["status"]
@@ -284,8 +359,12 @@ def render_text(report):
             for function in profile.get("functions", []):
                 source = function.get("source") or {}
                 location = str(source.get("file", "<input>")) + ":" + str(source.get("line", 1))
-                lines.append("    " + location + ": " + str(function["qualified_name"]) + ": " + function["outcome"]
-                             + "; annotation=" + function["annotation_status"] + "; dependencies=" + str(function["dependency_status"]))
+                header = ("    " + location + ": " + str(function["qualified_name"]) + ": " + function["outcome"]
+                          + "; annotation=" + function["annotation_status"]
+                          + "; dependencies=" + str(function["dependency_status"]))
+                if function.get("cache_status"):
+                    header += "; cache=" + str(function["cache_status"])
+                lines.append(header)
                 lines.append("      revision: " + str(function["source_revision"]) + ", dirty=" + str(function["source_dirty"]))
                 if function.get("reason"):
                     lines.append("      reason: " + str(function["reason"]))

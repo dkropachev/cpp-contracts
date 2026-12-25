@@ -169,12 +169,30 @@ class IsolatedProcessObservationTests(unittest.TestCase):
 class SourceRegistrationTests(unittest.TestCase):
     def test_source_selection_covers_durable_native_and_annotation_features(self):
         required = {"test_inventory_instantiated.py", "test_durable_inventory.py", "test_native_macro_owners.py", "test_native_query_session.py",
-                    "test_annotation_encoding.py", "test_annotation_session.py", "test_annotation_session_safety.py"}
+                    "test_annotation_encoding.py", "test_annotation_session.py", "test_annotation_session_safety.py",
+                    "test_shared_interface.py", "test_shared_cpp_adapter.py", "test_incremental_verification.py",
+                    "test_cli.py", "test_cli_options.py", "test_cli_suites.py", "test_cli_durable.py",
+                    "test_reports.py", "test_ci_runner.py"}
         self.assertTrue(required <= set(ci.SOURCE_FILES))
         self.assertEqual(len(ci.SOURCE_FILES), len(set(ci.SOURCE_FILES)))
+        self.assertEqual(len(ci.FULL_PROOF_FILES), len(set(ci.FULL_PROOF_FILES)))
+        self.assertIn("test_shared_cpp_adapter_proof.py", ci.FULL_PROOF_FILES)
         self.assertTrue({"isolated_case.py", "fixtures/coverage/api.cc", "fixtures/coverage/api.hh",
-                         "fixtures/contracts/api.cc", "fixtures/contracts/api.hh"} <= set(ci.SUPPORT['source']))
+                         "fixtures/contracts/api.cc", "fixtures/contracts/api.hh",
+                         "fixtures/verification/driver.cc", "fixtures/verification/src/cases.cc"} <= set(ci.SUPPORT['source']))
         self.assertNotIn("test_annotation_session.py", ci.BOUNDED_PROOF_TESTS)
+        for suite_name in ci.SUITES:
+            if suite_name == "proof":
+                for selection in ci.PROOF_SELECTIONS:
+                    self.assertTrue(ci.registered_inputs("proof", proof_selection=selection))
+            else:
+                self.assertTrue(ci.registered_inputs(suite_name))
+        # Modules in SOURCE_FILES run in the Clang-only base image with zero skips allowed;
+        # they must not guard tests on Rust nightly or AnTT/Rattle proof tools.
+        for name in ("test_shared_cpp_adapter.py", "test_incremental_verification.py"):
+            source = (ci.ROOT / "tests" / name).read_text()
+            self.assertNotIn("HAVE_RUST_NIGHTLY", source, name)
+            self.assertNotIn("requires pinned AnTT", source, name)
 
     def test_registered_inputs_bind_helpers_and_refuse_a_missing_required_feature(self):
         with tempfile.TemporaryDirectory() as temporary, patch.object(ci, 'ROOT', Path(temporary)):

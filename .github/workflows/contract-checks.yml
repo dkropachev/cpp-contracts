@@ -7,6 +7,7 @@ on:
       - "cpp_contracts/rust_frontend/**"
       - "examples/downstream-rust/**"
       - "tests/test_rust_extractor.py"
+      - "tests/test_incremental_rust.py"
       - "docs/rust-*.md"
       - ".github/workflows/rust-checks.yml"
   push:
@@ -16,6 +17,7 @@ on:
       - "cpp_contracts/rust_frontend/**"
       - "examples/downstream-rust/**"
       - "tests/test_rust_extractor.py"
+      - "tests/test_incremental_rust.py"
       - "docs/rust-*.md"
       - ".github/workflows/rust-checks.yml"
   workflow_dispatch:
