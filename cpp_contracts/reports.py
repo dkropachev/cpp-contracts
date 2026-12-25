@@ -10,7 +10,7 @@ PROFILE_STATES = {"inventoried", "extracted", "checked", "unexamined", "unsuppor
 KINDS = {"source-inventory", "contract-scaffold", "contract-lint", "annotation-coverage",
          "checked-verification", "source-contract-assessment", "verification-ir", "ci-baseline", "ci-test-execution",
          "source-suite-plan", "source-proof-suite", "proof-resource-preflight", "durable-inventory-reference",
-         "shared-verification-input", "shared-verification-report"}
+         "shared-verification-input", "shared-verification-report", "incremental-verification-index"}
 PROOF_KINDS = {"checked-verification", "source-contract-assessment", "source-proof-suite", "shared-verification-report"}
 
 
@@ -48,7 +48,7 @@ def overview(report, ir=None):
     for key in ("schema_version", "semantics", "language", "guarantee_level", "source_to_model",
                 "source_revision", "source_dirty", "proof_scope", "external_assumptions",
                 "trusted_components", "progress", "backend", "checked_targets", "selected_definitions",
-                "native_lifecycle_owners", "source_evidence"):
+                "native_lifecycle_owners", "source_evidence", "incremental"):
         if key in report:
             result[key] = report[key]
     if "progress" in result and not isinstance(result["progress"], (str, dict)):
@@ -81,6 +81,17 @@ def overview(report, ir=None):
             raise RunError("proof suite safety does not establish progress")
         result.update(suite=report["suite"], cases=cases,
                       annotation_backlog=objects(report.get("annotation_backlog"), "suite annotation backlog"))
+    if kind == "incremental-verification-index":
+        profiles_map = report.get("profiles")
+        if not isinstance(profiles_map, dict):
+            raise RunError("incremental index requires a profiles mapping")
+        result["profiles"] = [
+            {"id": pid, "status": p.get("status", "extracted"), "function_count": len(p.get("units", {}))}
+            for pid, p in sorted(profiles_map.items())
+            if isinstance(p, dict)
+        ]
+        result["global_env_fingerprint"] = report.get("global_env_fingerprint")
+        return result
     if kind in {"contract-scaffold", "ci-baseline", "ci-test-execution"}:
         return result
     profiles = objects(report.get("profiles"), "profiles")
@@ -177,6 +188,15 @@ def render_text(report):
             lines.append("  revision: " + str(stage["source_revision"]) + ", dirty=" + str(stage.get("source_dirty")))
         if stage.get("proof_scope"):
             lines.append("  proof scope: " + stage["proof_scope"])
+        if isinstance(stage.get("incremental"), dict):
+            inc = stage["incremental"]
+            cache = inc.get("cache", {})
+            metrics = inc.get("metrics", {})
+            lines.append(
+                f"  incremental: workers={inc.get('max_workers')}, "
+                f"cache hits={cache.get('hits', 0)}, misses={cache.get('misses', 0)}, stored={cache.get('stored', 0)}, "
+                f"total={metrics.get('total_wall_seconds')}s, proof={metrics.get('proof_wall_seconds')}s"
+            )
         for profile, target in stage.get("checked_targets", []):
             lines.append("  selected proof target: " + profile + "=" + target)
         for key in ("selected_definitions", "native_lifecycle_owners"):

@@ -107,6 +107,12 @@ def verify_incremental(
     directory = Path(output_directory).resolve()
     if directory.exists():
         raise SharedVerificationError("output directory must be fresh")
+    raw_store = Path(evidence_store)
+    if raw_store.is_symlink():
+        raise SharedVerificationError("evidence_store must not be a symlink")
+    store_resolved = raw_store.resolve()
+    if store_resolved == directory or store_resolved.is_relative_to(directory) or directory.is_relative_to(store_resolved):
+        raise SharedVerificationError("evidence_store must be separate from output_directory")
     directory.mkdir(parents=True)
 
     t_total_start = time.monotonic()
@@ -125,13 +131,23 @@ def verify_incremental(
     prev_idx = None
     if isinstance(previous_index, (str, Path)):
         p = Path(previous_index)
-        if p.is_file():
+        if not p.is_symlink() and p.is_file():
             try:
-                prev_idx = json.loads(p.read_text())
+                loaded = json.loads(p.read_text())
+                if (
+                    isinstance(loaded, dict)
+                    and loaded.get("kind") == "incremental-verification-index"
+                    and loaded.get("schema_version") == 1
+                ):
+                    prev_idx = loaded
             except Exception:
                 prev_idx = None
     elif isinstance(previous_index, dict):
-        prev_idx = previous_index
+        if (
+            previous_index.get("kind") == "incremental-verification-index"
+            and previous_index.get("schema_version") == 1
+        ):
+            prev_idx = previous_index
 
     selection = select_affected_contracts(
         bundle,
@@ -145,6 +161,7 @@ def verify_incremental(
 
     cache_hits = 0
     cache_misses = 0
+    skipped_non_ready_or_unsupported = 0
     miss_reasons = {}
     reused_targets = []
     reproved_targets = []
@@ -232,15 +249,18 @@ def verify_incremental(
                 item.update(outcome="tool-error", reason="proof tool unavailable or invalid: " + tool_error)
                 continue
             if unit["contract"]["status"] != "ready":
+                skipped_non_ready_or_unsupported += 1
                 item["reason"] = "contract is pending"
                 continue
             if unit["extraction_status"] != "extracted":
+                skipped_non_ready_or_unsupported += 1
                 item.update(
                     outcome="unsupported",
                     reason=unit["unsupported_reason"] or "function body extraction is " + unit["extraction_status"],
                 )
                 continue
             if unit["closure_status"] != "extracted":
+                skipped_non_ready_or_unsupported += 1
                 item.update(outcome="unsupported", reason="dependency closure is " + unit["closure_status"])
                 continue
 
@@ -306,7 +326,13 @@ def verify_incremental(
             "ir_to_rattle_mir": str(project / "src/main.rt") if (project / "src/main.rt").is_file() else None,
         }
         (project / "result.json").write_text(json.dumps(item, indent=2) + "\n")
-        if item["outcome"] in {"proved", "conditional"}:
+        if proof_scope == "full" and item["outcome"] in {"proved", "conditional"}:
+            return (key_info, item)
+        if (
+            proof_scope == "source-contracts"
+            and item["outcome"] == "unproved"
+            and item["evidence_stages"]["source_contract"]["status"] == "checked"
+        ):
             return (key_info, item)
         return None
 
@@ -347,14 +373,47 @@ def verify_incremental(
 
     total_wall = time.monotonic() - t_total_start
     report["status"] = _shared_status(report, bundle, None, proof_scope)
+    total_units = sum(
+        len(p_sel["selected_targets"]) + len(p_sel["reusable_candidates"])
+        for p_sel in selection["profiles"].values()
+        if p_sel["status"] == "extracted"
+    )
+    selected_count = sum(
+        len(p_sel["selected_targets"])
+        for p_sel in selection["profiles"].values()
+        if p_sel["status"] == "extracted"
+    )
     report["incremental"] = {
         "max_workers": max_workers,
+        "selection_coverage": {
+            "total_units": total_units,
+            "selected_count": selected_count,
+            "reused_count": cache_hits,
+            "reproved_count": cache_misses,
+            "skipped_non_ready_or_unsupported": skipped_non_ready_or_unsupported,
+            "broadened_profiles": sorted(
+                pid for pid, p_sel in selection["profiles"].items() if p_sel["broadened_to_full"]
+            ),
+            "incomplete_graph_profiles": sorted(
+                pid
+                for pid, p_sel in selection["profiles"].items()
+                if p_sel["status"] == "extracted" and not p_sel["graph_complete"]
+            ),
+        },
         "selection": {
             pid: {
                 "status": p_sel["status"],
                 "broadened_to_full": p_sel["broadened_to_full"],
                 "broaden_reason": p_sel["broaden_reason"],
                 "graph_complete": p_sel["graph_complete"],
+                "coverage_status": (
+                    "unexamined"
+                    if p_sel["status"] != "extracted"
+                    else ("complete" if p_sel["graph_complete"] else "broadened-full" if p_sel["broadened_to_full"] else "incomplete")
+                ),
+                "total_units": len(p_sel["selected_targets"]) + len(p_sel["reusable_candidates"]),
+                "selected_count": len(p_sel["selected_targets"]),
+                "reusable_count": len(p_sel["reusable_candidates"]),
                 "directly_changed": p_sel["directly_changed"],
                 "affected_callers": p_sel["affected_callers"],
                 "selected_targets": p_sel["selected_targets"],

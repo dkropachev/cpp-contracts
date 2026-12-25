@@ -161,7 +161,7 @@ def adapt_cpp_contract(contract, *, strict=True):
         else:
             adapted_throws.append({"op": "exception-outcome", "raw": item})
 
-    return {
+    contract_payload = {
         "status": contract["status"],
         "requires": requires,
         "ensures": ensures,
@@ -169,8 +169,11 @@ def adapt_cpp_contract(contract, *, strict=True):
         "modifies": list(predicates.get("modifies", [])),
         "models": dict(contract.get("models", {})),
         "proof": contract.get("proof"),
+    }
+    return {
+        **contract_payload,
         "annotation_source": contract.get("annotation_source") or {"file": "<sidecar>", "line": 1, "column": 1},
-        "contract_fingerprint": contract["contract_fingerprint"],
+        "contract_fingerprint": canonical_digest({**contract_payload, "pure": bool(contract.get("pure", False))}),
     }
 
 
@@ -392,7 +395,18 @@ def adapt_cpp_function(function, contract, *, profile=None, ir=None, strict=True
         "freshness": {
             "source_fingerprint": function.get("source_fingerprint") or canonical_digest({"source": owner}),
             "dependency_fingerprint": function.get("dependency_fingerprint") or canonical_digest({"deps": []}),
-            "ir_fingerprint": function.get("ir_fingerprint") or canonical_digest({"body": body}),
+            "ir_fingerprint": canonical_digest({
+                "profile_id": profile_id,
+                "extraction_status": extraction_status,
+                "closure_status": closure_status,
+                "parameters": params,
+                "result_type": result_type,
+                "body": body if body is not None else function.get("body"),
+                "noexcept": bool(function.get("noexcept", False)),
+                "observable_outcomes": function.get("observable_outcomes", []),
+                "observing_contexts": function.get("observing_contexts", []),
+                "unsupported_reason": unsupported_reason,
+            }),
             "contract_fingerprint": adapted_contract["contract_fingerprint"],
             "profile_input_fingerprint": profile_fp,
             "compiler_fingerprint": compiler_fp,
