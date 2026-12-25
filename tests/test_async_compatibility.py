@@ -97,6 +97,28 @@ class AcceptedInterfaceTests(unittest.TestCase):
         with self.assertRaisesRegex(BackendUnsupported, "counterexample observation rule"):
             strategy.generate_counterexample(*([None] * 8))
 
+    def test_async_proof_factoring_enforces_environmental_bounds_and_clause_completeness(self):
+        from cpp_contracts.lifetime.algebra import Unsupported as AlgebraUnsupported
+        with self.assertRaisesRegex(AlgebraUnsupported, "one through eight"):
+            AsyncProofStrategy.factor("", {"inputs": [], "program": ("skip",)}, ("obligations.safety",))
+        too_many = {"inputs": [{"kind": "allocation-failure"} for _ in range(9)], "program": ("skip",)}
+        with self.assertRaisesRegex(AlgebraUnsupported, "one through eight"):
+            AsyncProofStrategy.factor("", too_many, ("obligations.safety",))
+        one_choice = {"inputs": [{"kind": "allocation-failure"}], "program": ("skip",)}
+        incomplete_clauses = (
+            "safety : (p0 : ℕ) → eqb ((source p0) 0) 1 ≡ true\n"
+            "safety zero = refl\n"
+        )
+        with self.assertRaisesRegex(ValueError, "incomplete original natural environmental clauses"):
+            AsyncProofStrategy.factor(incomplete_clauses, one_choice, ("obligations.safety",))
+        duplicate_clauses = (
+            "safety : (p0 : ℕ) → eqb ((source p0) 0) 1 ≡ true\n"
+            "safety zero = refl\n"
+            "safety zero = refl\n"
+        )
+        with self.assertRaisesRegex(ValueError, "duplicate environmental proof clause"):
+            AsyncProofStrategy.factor(duplicate_clauses, one_choice, ("obligations.safety",))
+
 
 if __name__ == "__main__":
     unittest.main()
