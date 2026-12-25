@@ -12,6 +12,7 @@ import re
 
 from .capture import CompositionError, _implementation
 from .evidence import MODEL_ROOTS, SOURCE_ROOTS, _inventory_current, _kernel_invocation, _kernel_run, _parse_kernel_log
+from .layout import Layout, require_declarations
 from .rto import Reader, Refusal, reify_object
 from .selected import SelectedAbi, _file, _read, _snapshot
 
@@ -146,8 +147,11 @@ def _packet(plan_path, run, roots, expected_inputs):
         _require(state["elaboration"]["exit_code"] == 0, "decoder elaboration did not pass")
     created, terminal = _read(run / "container-created.json"), _read(run / "container-terminal.json")
     _require(terminal["exit_code"] == 0, "terminal runtime inspection missing")
-    terminal = json.loads(terminal["stdout"])[0]
-    _require(created["Image"] == terminal["Image"] == IMAGE and terminal["State"]["Pid"] == 0
+    terminal_rows = json.loads(terminal["stdout"])
+    _require(isinstance(terminal_rows, list) and len(terminal_rows) == 1, "unexpected terminal runtime inspection")
+    terminal = terminal_rows[0]
+    _require(created["Id"] == terminal["Id"] and created["Image"] == terminal["Image"] == IMAGE
+             and terminal["State"]["Pid"] == 0 and not terminal["State"].get("Running", False)
              and terminal["State"]["ExitCode"] == state["whole_exit"] and not terminal["State"]["OOMKilled"],
              "retained runtime did not finish this check")
     for name in ("source-views", "protected", "warm", "aspects", "metadata", "additional-protected"):
@@ -164,31 +168,49 @@ def _packet(plan_path, run, roots, expected_inputs):
 def object_boundary_matrix(objects, known_internal_ids=()):
     """Account for every decoded definition/import/block and target, without trust promotion."""
     definitions, imports, targets, by_symbol = [], [], [], {}
+    unresolved_declarations = {}
+    layout = Layout()
     for ordinal, (role, model) in enumerate(objects.items()):
         for index, definition in enumerate(model["object"]["definitions"]):
             key = tuple(definition["declaration"]["symbol"])
             _require(key not in by_symbol, "duplicate actual object definition symbol")
+            layout.add(key, bytes(definition["declaration"]["name"]), definition["contents"])
             row = {"object": role, "object_index": ordinal, "definition_index": index, **definition}
             definitions.append(row)
             by_symbol[key] = row
+    layout.validate()
     for ordinal, (role, model) in enumerate(objects.items()):
+        object_definitions = [d for d in definitions if d["object"] == role]
+        declared = {tuple(d["declaration"]["symbol"]) for d in object_definitions}
+        seen_imports = set()
         for index, declaration in enumerate(model["object"]["imports"]):
-            provider = by_symbol.get(tuple(declaration["symbol"]))
+            key = tuple(declaration["symbol"])
+            _require(key not in seen_imports, "duplicate import symbol in object: " + role)
+            seen_imports.add(key)
+            declared.add(key)
+            provider = by_symbol.get(key)
             if provider:
                 _require(provider["declaration"] == declaration, "known internal import has a different complete declaration")
+            else:
+                prior = unresolved_declarations.setdefault(key, declaration)
+                _require(prior == declaration, "conflicting declarations for unresolved import")
             internal = declaration["symbol"][0] == "Function" and declaration["symbol"][1] in known_internal_ids
             imports.append({"object": role, "object_index": ordinal, "import_index": index,
                             "declaration": declaration, "provider": None if provider is None else
                             {key: provider[key] for key in ("object", "object_index", "definition_index")},
                             "treatment": "complete declaration matched; machine semantics conditional" if provider else
                             "missing internal native body; not trusted" if internal else "unresolved interface; not trusted"})
-        for definition in [d for d in definitions if d["object"] == role]:
+        object_targets = []
+        for definition in object_definitions:
             contents = definition["contents"]
             for kind in ("relocations", "pointers"):
                 for target in contents.get(kind, []):
+                    target_key = tuple(target["target"])
+                    object_targets.append(target_key)
                     targets.append({"object": role, "definition_index": definition["definition_index"],
-                                    "kind": kind, **target, "definition_present": tuple(target["target"]) in by_symbol,
+                                    "kind": kind, **target, "definition_present": target_key in by_symbol,
                                     "treatment": "upstream placement/allowed-target/reach check pending"})
+        require_declarations(role, object_targets, declared)
     return {"ordered_objects": list(objects), "definitions": definitions, "imports": imports, "targets": targets,
             "blocks": [{"object": role, "index": i, **block} for role, model in objects.items()
                        for i, block in enumerate(model["blocks"])],
@@ -390,8 +412,14 @@ def _historical_source(receipt_path, selected):
     source_root = Path(report["source_request"][0]).resolve(strict=True)
     source_files = {}
     for path in sorted(source_root.rglob("*")):
-        if path.is_file() and ".git" not in path.relative_to(source_root).parts:
-            _require(len(source_files) < 256 and path.stat().st_size <= 1048576,
+        if ".git" in path.relative_to(source_root).parts:
+            continue
+        if path.is_symlink() and not path.exists():
+            raise CompositionError("broken symlink in historical source root: " + str(path))
+        if path.is_file():
+            resolved = path.resolve(strict=True)
+            _require(resolved.is_relative_to(source_root), "historical source symlink escapes source root: " + str(path))
+            _require(len(source_files) < 256 and resolved.stat().st_size <= 1048576,
                      "historical scalar source snapshot exceeds bounded profile")
             source_files[str(path.relative_to(source_root))] = _file(path)
     relations = []
@@ -528,8 +556,8 @@ def prepare_interface_composition(*, directory, positive_run, kernel_audit, ratt
 
 def revalidate_interface_composition(report, **arguments):
     """Recompute all current host inputs; preserve historical source and whole failures."""
-    _require(report.get("kind") == "selected-native-interface-preparation" and report.get("schema_version") == 1,
-             "unknown interface composition report")
+    _require(isinstance(report, dict) and report.get("kind") == "selected-native-interface-preparation"
+             and report.get("schema_version") == 1, "unknown interface composition report")
     try:
         arguments = dict(arguments)
         arguments.setdefault("runtime_inputs", ())

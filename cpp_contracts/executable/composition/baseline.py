@@ -68,7 +68,13 @@ def inspect_baseline(directory, *, linked=None):
             raise Refusal("baseline dependency versions differ for " + crate)
         versions[crate] = own
         rows = record.pop("imports")
-        declared.update(tuple(row["symbol"]) for row in rows)
+        seen_imports = set()
+        for row in rows:
+            key = tuple(row["symbol"])
+            if key in seen_imports:
+                raise Refusal(f"duplicate baseline import {key} in {crate}")
+            seen_imports.add(key)
+        declared.update(seen_imports)
         require_declarations(crate, references, declared)
         targets.update(references)
         imports.extend((crate, index, item) for index, item in enumerate(rows))
@@ -90,7 +96,10 @@ def inspect_baseline(directory, *, linked=None):
     missing = [{"target": list(key), "references": targets[key]}
                for key in sorted(targets.keys() - definitions.keys()) if key[0] != "Marker"]
     for record in objects:
-        with (directory / (record["crate"] + ".rto")).open("rb") as stream:
+        check_path = directory / (record["crate"] + ".rto")
+        if check_path.is_symlink() or not check_path.is_file():
+            raise Refusal("baseline object replaced by symlink or removed during inspection")
+        with check_path.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != record["sha256"]:
                 raise Refusal("baseline object changed during inspection")
     extra = {} if linked is None else {"placement": compare_placement(selected, linked)}

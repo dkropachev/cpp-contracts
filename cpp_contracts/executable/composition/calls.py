@@ -31,7 +31,8 @@ def materialize_closed_calls(source_project, directory, *, wrong_leaf=False):
     """
     source_project = Path(source_project).resolve(strict=True)
     directory = Path(directory).absolute()
-    if directory.resolve().is_relative_to(source_project):
+    resolved_dir = directory.resolve()
+    if resolved_dir.is_relative_to(source_project) or source_project.is_relative_to(resolved_dir):
         raise CompositionError("call project must be outside the observed source project")
     result = json.loads((source_project / "result.json").read_bytes())
     manifest = json.loads((source_project / "manifest.json").read_bytes())
@@ -40,7 +41,10 @@ def materialize_closed_calls(source_project, directory, *, wrong_leaf=False):
     names = ["src/main.rt", "specs/Lib.antt", "specs/Scalar.antt", "proofs/Lib.antt", "MODULE.bazel"]
     captured = {}
     for name in names:
-        data = (source_project / name).read_bytes()
+        path = source_project / name
+        if path.is_symlink() or not path.is_file() or not path.resolve(strict=True).is_relative_to(source_project):
+            raise CompositionError("observed generated input is missing or indirect: " + name)
+        data = path.read_bytes()
         if result.get("generated_inputs", {}).get(name) != _hash(data):
             raise CompositionError("observed generated input differs from its source result: " + name)
         captured[name] = data
@@ -52,7 +56,7 @@ def materialize_closed_calls(source_project, directory, *, wrong_leaf=False):
     if entry.count("verified(41u32)") != 1 or "ensures { result ≡ specs.entry_status }" not in entry:
         raise CompositionError("call adapter needs the selected nonempty entry at input 41")
     leaf_spec = captured["specs/Lib.antt"].decode()
-    if "entry_status = (source 41) % 256" not in leaf_spec:
+    if "entry_status = (source 41) % 256" not in leaf_spec or "Rattle.checked.specs" not in leaf_spec:
         raise CompositionError("entry specification does not select the observed source call")
     if wrong_leaf:
         if leaf.count("wrapping_add(1u32)") != 1:

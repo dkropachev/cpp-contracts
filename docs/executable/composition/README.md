@@ -50,10 +50,19 @@ ignored/generated file. Actual Bazel action inputs, generated objects and
 theorem dependencies must discharge that separate obligation.
 
 `revalidate(report, ...)` requires the current inputs and configuration again.
-Changing an input, its order, its symlink target, model source, ABI setting,
-collector implementation or executable bytes makes the capture stale. Even a
-matching capture returns `unproved`, with no checked composition theorems.
-Historical input equality is not a source, compiler, ABI or loader theorem.
+Changing an input, its order, its symlink target, the logical or resolved Rattle
+checkout path, model source (including owned `model/*.antt` files), ABI setting
+(requiring exact integer `word_bits`), collector implementation or executable
+bytes makes the capture stale. Missing inputs invalidate cleanly with
+`current=False`. Revalidation preserves `outcome="unsupported"` and its full
+`unsupported` diagnostics whenever unsupported boundaries (such as foreign or
+unclassified link inputs, empty link inputs, C++ unwinding, foreign code, user
+assembly, dynamic loaders, or dynamic init/filter/rpath hooks) are present, and
+refuses tampered report fields (`outcome`, `unsupported`, `obligation_gaps`,
+`assumptions`, `elf_observations`, or `checked_composition_theorems`). Even a
+matching closed capture returns `unproved`, with no checked composition
+theorems. Historical input equality is not a source, compiler, ABI or loader
+theorem.
 
 Output directories must be fresh and outside the Rattle checkout. Input
 changes during capture raise an error. Failed attempts leave no report to
@@ -341,14 +350,17 @@ headers; it would not establish the native function's machine semantics.
 
 The boundary matrix retains **all 29 definitions, 11 imports and eight blocks**,
 including code, allocator wrappers, heap data, thunks, every relocation and
-pointer. It identifies the two matched internal declarations and all nine
-unresolved imports. The arithmetic helper has a checked source Program body but
-no native definition in this three-object list; it is reported as a missing
-native internal body. `Runtime Start` is also absent. This list is therefore
-not a closed native link, and the report constructs no `CanLink`, `IsLinked`,
-`Origin`, `IsCode` or `Compiles` witness. Allocation, overflow, runtime loading and
-Linux/system behavior retain explicit conditions. Ordinary C++ unwinding,
-foreign objects/ABI and user assembly remain unsupported.
+pointer. It also runs the host `Layout` bounds/overlap checks and local
+`MayUse` declaration checks across the decoded objects, rejects duplicate
+imports within an object or conflicting declarations for the same unresolved
+import across objects, and identifies the two matched internal declarations and
+all nine unresolved imports. The arithmetic helper has a checked source Program
+body but no native definition in this three-object list; it is reported as a
+missing native internal body. `Runtime Start` is also absent. This list is
+therefore not a closed native link, and the report constructs no `CanLink`,
+`IsLinked`, `Origin`, `IsCode` or `Compiles` witness. Allocation, overflow,
+runtime loading and Linux/system behavior retain explicit conditions. Ordinary
+C++ unwinding, foreign objects/ABI and user assembly remain unsupported.
 
 The original source component is retained under observing producer `8fb3426`.
 The reader checks its literal operands, typed source contract, original parsed
