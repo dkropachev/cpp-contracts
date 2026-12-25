@@ -244,6 +244,7 @@ class CrossLanguageVerificationTests(unittest.TestCase):
                 [
                     "cargo",
                     "build",
+                    "--locked",
                     "--manifest-path",
                     str(ROOT / "rust/cargo-contracts/Cargo.toml"),
                     "--target-dir",

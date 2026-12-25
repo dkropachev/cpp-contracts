@@ -29,7 +29,19 @@ class RustExtractorTests(unittest.TestCase):
         cls.driver_bin, cls.tc_info = ensure_driver_built(toolchain=PINNED_NIGHTLY)
 
     def test_workspace_builds_on_stable_and_extraction_needs_no_clang(self):
-        self.assertNotIn("cpp_contracts.inventory", sys.modules)
+        # Verify in a clean subprocess that importing rust_frontend never loads Clang/inventory.
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; import cpp_contracts.rust_frontend; "
+                "assert 'cpp_contracts.inventory' not in sys.modules, 'Clang inventory imported'",
+            ],
+            capture_output=True,
+            text=True,
+            cwd=ROOT,
+        )
+        self.assertEqual(probe.returncode, 0, msg=probe.stderr)
         with tempfile.TemporaryDirectory() as tmp:
             res = subprocess.run(
                 [

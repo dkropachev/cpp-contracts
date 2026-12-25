@@ -224,7 +224,13 @@ class SharedEmit:
         if op == "return":
             return "return " + self.expr(node["value"]) + ";"
         if op == "if":
-            return "if " + self.expr(node["condition"]) + " " + self.code(node["then"]) + " else " + self.code(node["else"])
+            then_code = self.code(node["then"])
+            else_code = self.code(node["else"])
+            if node["then"]["op"] != "scope":
+                then_code = "{\n" + then_code + "\n}"
+            if node["else"]["op"] != "scope":
+                else_code = "{\n" + else_code + "\n}"
+            return "if " + self.expr(node["condition"]) + " " + then_code + " else " + else_code
         raise SharedUnsupported("no executable statement rule for " + op)
 
 
