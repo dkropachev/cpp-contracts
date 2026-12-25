@@ -1,0 +1,7 @@
+[package]
+name = "cross_lang_rust"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+cpp-contracts-macros = { path = "../../../../rust/contracts-macros" }

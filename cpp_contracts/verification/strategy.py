@@ -126,8 +126,11 @@ class ScalarStrategy:
     @staticmethod
     def identity():
         directory = Path(__file__).parent
+        shared = directory.parent / "shared"
         files = {name: hashlib.sha256((directory / name).read_bytes()).hexdigest()
                  for name in ("generate.py", "Scalar.antt", "strategy.py")}
+        for name in ("schema.py", "scalar.py", "cpp_adapter.py"):
+            files["shared/" + name] = hashlib.sha256((shared / name).read_bytes()).hexdigest()
         value = {"generator": "cpp_contracts.verification.scalar", "semantics": SEMANTICS,
                  "schema_version": SCHEMA_VERSION, "files": files}
         return {**value, "fingerprint": digest(value)}

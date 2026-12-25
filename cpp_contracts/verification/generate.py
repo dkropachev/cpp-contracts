@@ -217,91 +217,29 @@ def contract_expression(node, names, result):
 
 
 def generate(function, contract, directory, rattle_root, antt_root):
-    """Write a fresh generated project. This function itself issues no verdict."""
+    """Write a fresh generated project via the shared scalar interface.
+
+    This function itself issues no verdict.
+    """
+    from cpp_contracts.shared.cpp_adapter import adapt_cpp_function
+    from cpp_contracts.shared.scalar import SharedUnsupported, generate_from_unit
     check_function(function, contract)
-    serialized = Serialize(function).code(function["body"])
-    executable = Emit(function).code(function["body"])
-    names = {p["name"]: "p" + str(i) for i, p in enumerate(function["parameters"])}
-    parameters = list(names.values())
-    arguments = " ".join(parameters)
-    binders = " ".join(f"({name} : ℕ)" for name in parameters)
-    environment = "0"
-    for i, name in reversed(list(enumerate(parameters))):
-        environment = f"cond (eqb index {i}) {name} ({environment})"
-    application = "source " + arguments
-    def boolean(kind, result):
-        return " && ".join(contract_expression(node, names, result) for node in contract["predicates"][kind]) or "true"
-    pre = boolean("requires", "0")
-    post = boolean("ensures", "result")
-    # Translate and check all predicates before writing any partial project.
-    ranges = [f"{name} < {2 ** p['type']['bits']}" for name, p in zip(parameters, function["parameters"])]
-    assumptions = " → ".join(ranges + [f"({pre}) ≡ true"])
-    hypotheses = " ".join("h" + str(i) for i in range(len(ranges) + 1))
-    imports = """from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌%◌, ◌<◌
-from native.Bool use eqb, leb, ltb
-from std.Bool use Bool, true, false, cond, not, beq, ◌&&◌, ◌||◌
-from std.Path use ◌≡◌
-"""
-    specs = imports + "from Scalar use Expr, literal, parameter, convert, nonzero, add, subtract, multiply, equal, less, less_equal, negate, both, either, select, Code, scope, returns, branch, run\n\n"
-    specs += f"abbrev pub program : Code\nprogram = {serialized}\n\nabbrev pub source : {'ℕ → ' * len(parameters)}ℕ\nsource {arguments} = run program (λ index. {environment})\n"
-    obligations = imports + "from cpp_contracts_checked use source\n\n"
-    quantification = binders + " → " if binders else ""
-    obligations += f"source_contract : {quantification}{assumptions} → (let result : ℕ = {application} in {post}) ≡ true\n"
-    obligations += f"source_contract {arguments} {hypotheses} = grind\n"
-    # Both checks are necessary: the standalone theorem proves the source IR
-    # contract; the Rattle MIR theorem proves semantic correspondence to it.
-    params_rt = ", ".join(name + ": " + rattle_type(p["type"]) for name, p in zip(parameters, function["parameters"]))
-    program = '#![targets("x86_64-linux")]\n\n#[total]\npub fn verified(' + params_rt + ") -> " + rattle_type(function["result_type"]) + "\n"
-    program += f"    ensures {{ result ≡ specs.{application} }}\n{executable}\n\n#[total]\nfn main() {{}}\n"
-    files = {
-        "src/main.rt": program, "specs/Lib.antt": specs,
-        "specs/Scalar.antt": Path(__file__).with_name("Scalar.antt").read_text(),
-        "proofs/Lib.antt": "pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic\n",
-        "BUILD.bazel": RATTLE_BUILD_FILE,
-        "MODULE.bazel": rattle_module_file(rattle_root),
-        "antt/antt-project.json": json.dumps({"name": "obligations", "mounts": {"std": str(Path(antt_root).resolve() / "lib"), "native": str(Path(antt_root).resolve() / "lib/native"), "cpp_contracts_checked": "../specification"}, "native-extensions": ["nat"]}),
-        "antt/src/Lib.antt": obligations,
-        "specification/antt-project.json": json.dumps({"name": "cpp_contracts_checked", "mounts": {"std": str(Path(antt_root).resolve() / "lib"), "native": str(Path(antt_root).resolve() / "lib/native")}, "native-extensions": ["nat"]}),
-        "specification/src/Lib.antt": "pub mod Scalar\n" + specs.replace("from Scalar use", "from cpp_contracts_checked.Scalar use"),
-        "specification/src/Scalar.antt": Path(__file__).with_name("Scalar.antt").read_text(),
-    }
-    # Rattle specs child modules must also appear in their parent's header.
-    files["specs/Lib.antt"] = "pub mod Scalar\n" + files["specs/Lib.antt"].replace("from Scalar use", "from Rattle.checked.specs.Scalar use")
-    directory = Path(directory)
-    if directory.exists():
-        raise ValueError("generated directory must be fresh")
-    for name, content in files.items():
-        path = directory / name
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content)
-    return sorted(files)
+    # Keep direct independent checks aligned with the shared scalar interface.
+    try:
+        unit = adapt_cpp_function(function, contract, strict=True)
+        return generate_from_unit(unit, directory, rattle_root, antt_root)
+    except SharedUnsupported as error:
+        raise Unsupported(str(error)) from error
 
 
 def generate_counterexample(function, contract, project, arguments, antt_root):
     """A concrete witness is a conjecture until both AnTT kernels check it."""
+    from cpp_contracts.shared.cpp_adapter import adapt_cpp_function
+    from cpp_contracts.shared.scalar import SharedUnsupported, generate_counterexample_from_unit
     if len(arguments) != len(function["parameters"]) or any(type(v) is not int or v < 0 or v >= 2 ** p["type"]["bits"] for v, p in zip(arguments, function["parameters"])):
         raise ValueError("counterexample arguments must inhabit the original unsigned parameter types")
-    names = {p["name"]: str(value) for p, value in zip(function["parameters"], arguments)}
-    def boolean(kind):
-        return " && ".join(contract_expression(node, names, "result") for node in contract["predicates"][kind]) or "true"
-    source = "source " + " ".join(map(str, arguments))
-    facts = [f"{value} < {2 ** parameter['type']['bits']}" for value, parameter in zip(arguments, function["parameters"])]
-    facts += [f"({boolean('requires')}) ≡ true", f"(let result : ℕ = {source} in {boolean('ensures')}) ≡ false"]
-    statement = "checked_counterexample : " + " × ".join("(" + fact + ")" for fact in facts) + "\n"
-    statement += "checked_counterexample = (" + ", ".join("grind" for _ in facts) + ")\n"
-    imports = """from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌%◌, ◌<◌
-from native.Bool use eqb, leb, ltb
-from std.Bool use true, false, cond, not, beq, ◌&&◌, ◌||◌
-from std.Path use ◌≡◌
-from cpp_contracts_checked use source
-
-"""
-    directory = Path(project) / "counterexample"
-    if directory.exists():
-        raise ValueError("counterexample project must be fresh")
-    (directory / "src").mkdir(parents=True)
-    (directory / "src/Lib.antt").write_text(imports + statement)
-    (directory / "antt-project.json").write_text(json.dumps({"name": "counterevidence", "mounts": {
-        "std": str(Path(antt_root).resolve() / "lib"), "native": str(Path(antt_root).resolve() / "lib/native"),
-        "cpp_contracts_checked": "../specification"}, "native-extensions": ["nat"]}))
-    return directory
+    try:
+        unit = adapt_cpp_function(function, contract, strict=False)
+        return generate_counterexample_from_unit(unit, project, arguments, antt_root)
+    except SharedUnsupported as error:
+        raise Unsupported(str(error)) from error

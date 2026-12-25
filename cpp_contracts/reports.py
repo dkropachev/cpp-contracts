@@ -9,8 +9,9 @@ OUTCOMES = ("proved", "conditional", "violated", "unproved", "unsupported", "too
 PROFILE_STATES = {"inventoried", "extracted", "checked", "unexamined", "unsupported", "tool-error"}
 KINDS = {"source-inventory", "contract-scaffold", "contract-lint", "annotation-coverage",
          "checked-verification", "source-contract-assessment", "verification-ir", "ci-baseline", "ci-test-execution",
-         "source-suite-plan", "source-proof-suite", "proof-resource-preflight", "durable-inventory-reference"}
-PROOF_KINDS = {"checked-verification", "source-contract-assessment", "source-proof-suite"}
+         "source-suite-plan", "source-proof-suite", "proof-resource-preflight", "durable-inventory-reference",
+         "shared-verification-input", "shared-verification-report"}
+PROOF_KINDS = {"checked-verification", "source-contract-assessment", "source-proof-suite", "shared-verification-report"}
 
 
 def objects(value, field):
@@ -44,7 +45,8 @@ def overview(report, ir=None):
                       manifest_fingerprint=report["manifest_fingerprint"],
                       logical_report_sha256=report["logical_report_sha256"], proof_status="unproved")
         return result
-    for key in ("schema_version", "semantics", "source_revision", "source_dirty", "proof_scope", "external_assumptions",
+    for key in ("schema_version", "semantics", "language", "guarantee_level", "source_to_model",
+                "source_revision", "source_dirty", "proof_scope", "external_assumptions",
                 "trusted_components", "progress", "backend", "checked_targets", "selected_definitions",
                 "native_lifecycle_owners", "source_evidence"):
         if key in report:
@@ -88,7 +90,10 @@ def overview(report, ir=None):
         if profile.get("status") not in PROFILE_STATES:
             raise RunError("unknown profile status")
         row = {"id": profile["id"], "status": profile["status"], "reason": profile.get("reason")}
-        if kind in {"source-inventory", "verification-ir", "checked-verification", "source-contract-assessment"}:
+        if kind == "shared-verification-input":
+            units = objects(profile.get("units"), "profile units")
+            row["function_count"] = len(units)
+        if kind in {"source-inventory", "verification-ir", "checked-verification", "source-contract-assessment", "shared-verification-report"}:
             functions = objects(profile.get("functions"), "profile functions")
             if kind == "verification-ir":
                 if any(not isinstance(f.get("id"), str) or not f["id"] for f in functions):

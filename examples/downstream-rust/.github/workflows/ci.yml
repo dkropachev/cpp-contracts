@@ -1,0 +1,64 @@
+# Copyable downstream Rust CI example (#48)
+# Keeps ordinary stable build/test jobs independent of proof tooling while
+# running a separate bounded contract verification lane on PRs.
+name: Downstream Rust CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    # Run the wider multi-profile suite nightly rather than blocking every PR.
+    - cron: "0 4 * * *"
+
+jobs:
+  build-and-test:
+    name: Stable build and unit tests (annotation crate only)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: cargo-stable-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+      - name: Build and test with stable Cargo only
+        run: cargo +stable test
+
+  bounded-contract-verification:
+    name: Bounded Rust contract verification (dev profile)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: target-contracts
+          key: cargo-contracts-nightly-2026-08-20-${{ hashFiles('**/Cargo.lock', '**/Cargo.toml') }}
+      - name: Install pinned nightly extractor components
+        run: |
+          rustup toolchain install nightly-2026-08-20 --profile minimal \
+            --component rustc-dev llvm-tools-preview rust-src
+      - name: Run bounded contract verification for explicit package and profile
+        env:
+          PROOF_IMAGE: ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e
+        run: |
+          # Unselected profiles (e.g. rust-release) stay explicit as unexamined in the report.
+          cargo contracts verify \
+            --manifest-path Cargo.toml \
+            --package downstream_rust_example \
+            --profile dev \
+            --declared-profile rust-dev \
+            --declared-profile rust-release \
+            --target-dir target-contracts \
+            --checked-target rust-dev=downstream_rust_example::min_u32 \
+            --checked-target rust-dev=downstream_rust_example::wrap_add_u32 \
+            --output-directory build/contracts-pr
+      - name: Retain immutable proof evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-contract-evidence-${{ github.run_id }}
+          path: build/contracts-pr
+          retention-days: 14

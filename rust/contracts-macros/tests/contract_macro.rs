@@ -1,0 +1,227 @@
+use cpp_contracts_macros::contract;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+#[contract(
+    requires(true),
+    ensures(result <= a && result <= b && (result == a || result == b))
+)]
+pub fn min_u32(a: u32, b: u32) -> u32 {
+    if a <= b {
+        a
+    } else {
+        b
+    }
+}
+
+#[contract(
+    requires(true),
+    ensures(result == a.wrapping_add(b))
+)]
+pub fn wrap_add_u32(a: u32, b: u32) -> u32 {
+    a.wrapping_add(b)
+}
+
+#[contract(
+    requires(x < 4294967295),
+    ensures(result == old(x) + 1)
+)]
+pub fn inc_u32(x: u32) -> u32 {
+    x.wrapping_add(1)
+}
+
+#[contract(ensures(result == if c { a } else { b }))]
+pub fn select_u32(c: bool, a: u32, b: u32) -> u32 {
+    if c {
+        a
+    } else {
+        b
+    }
+}
+
+#[contract(requires(a <= 100 && b <= 100), ensures(result == math(a) * math(b)))]
+pub fn mul_bounded(a: u32, b: u32) -> u32 {
+    a.wrapping_mul(b)
+}
+
+#[test]
+fn valid_contract_functions_compile_and_execute_without_runtime_overhead() {
+    assert_eq!(min_u32(3, 9), 3);
+    assert_eq!(min_u32(9, 3), 3);
+    assert_eq!(wrap_add_u32(u32::MAX, 1), 0);
+    assert_eq!(inc_u32(41), 42);
+    assert_eq!(select_u32(true, 10, 20), 10);
+    assert_eq!(mul_bounded(6, 7), 42);
+    // Note: no runtime check fires even if a caller violates `requires` at runtime
+    // (the macro emits inert metadata only, zero runtime assertions).
+    assert_eq!(inc_u32(u32::MAX), 0);
+}
+
+fn run_rustc_snippet(name: &str, code: &str) -> std::process::Output {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let target_dir = PathBuf::from(std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| {
+        manifest_dir.join("target").to_string_lossy().into_owned()
+    }));
+    // Find the compiled proc-macro dylib (.so) in deps
+    let deps_dir = target_dir.join("debug").join("deps");
+    let macro_lib = fs::read_dir(&deps_dir)
+        .expect("deps dir must exist")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| {
+            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            fname.starts_with("libcpp_contracts_macros") && fname.ends_with(".so")
+        })
+        .expect("proc-macro shared library must exist");
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "cpp-contracts-macro-test-{}-{name}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let src = tmp_dir.join("snippet.rs");
+    fs::write(&src, code).unwrap();
+    let out = tmp_dir.join("libsnippet.rlib");
+
+    let output = Command::new(std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into()))
+        .arg("--edition=2021")
+        .arg("--crate-type=lib")
+        .arg(&src)
+        .arg("-o")
+        .arg(&out)
+        .arg("--extern")
+        .arg(format!("cpp_contracts_macros={}", macro_lib.display()))
+        .output()
+        .expect("failed to invoke rustc");
+    let _ = fs::remove_dir_all(&tmp_dir);
+    output
+}
+
+#[test]
+fn rejects_malformed_clauses_duplicate_annotations_and_unsupported_positions() {
+    let cases = [
+        (
+            "empty_attr",
+            "use cpp_contracts_macros::contract;\n#[contract()]\npub fn f(x: u32) -> u32 { x }\n",
+            "empty #[contract(...)]",
+        ),
+        (
+            "unknown_clause",
+            "use cpp_contracts_macros::contract;\n#[contract(modifies(x))]\npub fn f(x: u32) -> u32 { x }\n",
+            "unknown contract clause",
+        ),
+        (
+            "duplicate_requires_clause",
+            "use cpp_contracts_macros::contract;\n#[contract(requires(x > 0), requires(x < 10))]\npub fn f(x: u32) -> u32 { x }\n",
+            "duplicate `requires(...)`",
+        ),
+        (
+            "duplicate_ensures_clause",
+            "use cpp_contracts_macros::contract;\n#[contract(ensures(result >= 0), ensures(result == x))]\npub fn f(x: u32) -> u32 { x }\n",
+            "duplicate `ensures(...)`",
+        ),
+        (
+            "duplicate_contract_attr",
+            "use cpp_contracts_macros::contract;\n#[contract(ensures(result == x))]\n#[contract(requires(true))]\npub fn f(x: u32) -> u32 { x }\n",
+            "duplicate #[contract] attribute",
+        ),
+        (
+            "result_in_requires",
+            "use cpp_contracts_macros::contract;\n#[contract(requires(result == x))]\npub fn f(x: u32) -> u32 { x }\n",
+            "`result` may only be referenced in `ensures(...)`",
+        ),
+        (
+            "old_in_requires",
+            "use cpp_contracts_macros::contract;\n#[contract(requires(old(x) > 0))]\npub fn f(x: u32) -> u32 { x }\n",
+            "`old(...)` is only allowed once inside `ensures(...)`",
+        ),
+        (
+            "nested_old",
+            "use cpp_contracts_macros::contract;\n#[contract(ensures(result == old(old(x))))]\npub fn f(x: u32) -> u32 { x }\n",
+            "`old(...)` is only allowed once inside `ensures(...)`",
+        ),
+        (
+            "on_struct",
+            "use cpp_contracts_macros::contract;\n#[contract(requires(true))]\npub struct S { pub x: u32 }\n",
+            "can only be applied to function definitions",
+        ),
+        (
+            "bodyless_fn",
+            "use cpp_contracts_macros::contract;\ntrait T { #[contract(requires(true))] fn f(x: u32) -> u32; }\n",
+            "requires a function definition with a body",
+        ),
+        (
+            "malformed_empty_clause",
+            "use cpp_contracts_macros::contract;\n#[contract(requires())]\npub fn f(x: u32) -> u32 { x }\n",
+            "empty `requires` clause",
+        ),
+    ];
+
+    for (name, code, expected_diag) in cases {
+        let output = run_rustc_snippet(name, code);
+        assert!(
+            !output.status.success(),
+            "case `{name}` unexpectedly compiled!\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(expected_diag),
+            "case `{name}` stderr did not contain `{expected_diag}`:\n{stderr}"
+        );
+    }
+}
+
+#[test]
+fn metadata_survives_expansion_attached_to_function() {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let target_dir = PathBuf::from(std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| {
+        manifest_dir.join("target").to_string_lossy().into_owned()
+    }));
+    let deps_dir = target_dir.join("debug").join("deps");
+    let macro_lib = fs::read_dir(&deps_dir)
+        .unwrap()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .find(|p| {
+            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            fname.starts_with("libcpp_contracts_macros") && fname.ends_with(".so")
+        })
+        .unwrap();
+
+    let tmp_dir = std::env::temp_dir().join(format!("cpp-contracts-expand-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).unwrap();
+    let src = tmp_dir.join("expand.rs");
+    fs::write(
+        &src,
+        "use cpp_contracts_macros::contract;\n#[contract(requires(true), ensures(result <= a && result <= b))]\npub fn min_u32(a: u32, b: u32) -> u32 { if a <= b { a } else { b } }\n",
+    )
+    .unwrap();
+
+    // Use `rustdoc` (available on stable!) or `rustc --emit=metadata` + rustdoc HTML/JSON check:
+    // Actually `rustdoc` renders the attached `#[doc = "cpp-contracts:v1:..."]` directly on `fn min_u32`!
+    let doc_out = tmp_dir.join("doc");
+    let output = Command::new("rustdoc")
+        .arg("--edition=2021")
+        .arg("--crate-name=expand")
+        .arg(&src)
+        .arg("-o")
+        .arg(&doc_out)
+        .arg("--extern")
+        .arg(format!("cpp_contracts_macros={}", macro_lib.display()))
+        .output()
+        .expect("failed to invoke rustdoc");
+    assert!(
+        output.status.success(),
+        "rustdoc failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let fn_doc = fs::read_to_string(doc_out.join("expand/fn.min_u32.html")).unwrap();
+    assert!(
+        fn_doc.contains("cpp-contracts:v1:"),
+        "expected namespaced metadata attached to fn.min_u32"
+    );
+    let _ = fs::remove_dir_all(&tmp_dir);
+}

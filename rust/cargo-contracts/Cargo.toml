@@ -1,0 +1,10 @@
+[package]
+name = "cargo-contracts"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Cargo subcommand for cpp-contracts Rust contract extraction and shared verification"
+
+[[bin]]
+name = "cargo-contracts"
+path = "src/main.rs"

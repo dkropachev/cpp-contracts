@@ -1,0 +1,64 @@
+# Copyable downstream C++ CI example (#48)
+# Uses the project's ordinary compilation database and adjacent .contracts.hpp
+# sidecars without adding proof tools to the normal build and test job.
+name: Downstream C++ CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    # Run wider multi-profile (c++23/c++26 x dev/debug/release) verification nightly.
+    - cron: "0 5 * * *"
+
+jobs:
+  build-and-test:
+    name: Ordinary C++ build and unit tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and run unit tests (no proof tools)
+        run: |
+          mkdir -p build
+          clang++ -std=c++23 -c src/math_ops.cc -o build/math_ops.o
+          clang++ -std=c++23 build/math_ops.o tests/test_math.cc -o build/test_math
+          ./build/test_math
+
+  bounded-contract-verification:
+    name: Bounded C++ contract verification (c++23-dev)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate compilation database
+        run: |
+          mkdir -p build
+          python3 -c 'import json, pathlib; root=str(pathlib.Path.cwd()); pathlib.Path("build/compile_commands.json").write_text(json.dumps([{"directory": root, "file": root + "/src/math_ops.cc", "arguments": ["clang++", "-std=c++23", "-c", "src/math_ops.cc", "-o", "build/math_ops.o"]}]))'
+      - name: Run bounded contract verification in pinned toolchain image
+        env:
+          PROOF_IMAGE: ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e
+        run: |
+          # Unselected profiles remain explicit as unexamined in the report.
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "$PWD:/source" -w /source \
+            -e LIBCLANG_LIBRARY=/usr/local/lib64/libclang.so \
+            "$PROOF_IMAGE" \
+            python3 -m cpp_contracts.cli verify \
+              --source-root /source \
+              --compilation-database /source/build/compile_commands.json \
+              --profiles /opt/cpp-contracts/profiles.json \
+              --toolchain-lock /opt/cpp-contracts/toolchain.lock.json \
+              --profile c++23-dev \
+              --include-prefix src \
+              --rattle-root /opt/rattle/rattle \
+              --antt /usr/local/bin/antt \
+              --antt-core /usr/local/bin/antt-core \
+              --bazel /usr/local/bin/bazel \
+              --output-directory /source/build/contracts-pr
+      - name: Retain immutable proof evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpp-contract-evidence-${{ github.run_id }}
+          path: build/contracts-pr
+          retention-days: 14

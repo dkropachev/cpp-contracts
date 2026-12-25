@@ -1,0 +1,72 @@
+name: Rust contract checks
+
+on:
+  pull_request:
+    paths:
+      - "rust/**"
+      - "cpp_contracts/rust_frontend/**"
+      - "cpp_contracts/shared/**"
+      - "cpp_contracts/verification/**"
+      - "cpp_contracts/incremental/**"
+      - "cpp_contracts/cli.py"
+      - "cpp_contracts/reports.py"
+      - "examples/downstream-rust/**"
+      - "tests/test_shared_interface.py"
+      - "tests/test_rust_extractor.py"
+      - "tests/test_cross_language_verification.py"
+      - "tests/test_incremental_verification.py"
+      - "pyproject.toml"
+      - "docs/compatibility.json"
+      - ".github/workflows/rust-checks.yml"
+  push:
+    branches: [main]
+    paths:
+      - "rust/**"
+      - "cpp_contracts/rust_frontend/**"
+      - "cpp_contracts/shared/**"
+      - "cpp_contracts/verification/**"
+      - "cpp_contracts/incremental/**"
+      - "cpp_contracts/cli.py"
+      - "cpp_contracts/reports.py"
+      - "examples/downstream-rust/**"
+      - "pyproject.toml"
+      - ".github/workflows/rust-checks.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rust-stable-macro-and-example:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Test stable annotation macro crate without Clang or proof tools
+        run: cargo +stable test --manifest-path rust/contracts-macros/Cargo.toml
+      - name: Test stable cargo-contracts CLI crate
+        run: cargo +stable build --manifest-path rust/cargo-contracts/Cargo.toml
+      - name: Test downstream Rust example on stable Cargo only
+        run: cargo +stable test --manifest-path examples/downstream-rust/Cargo.toml
+
+  rust-mir-extraction-and-shared-schema:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned nightly toolchain with rustc-dev
+        run: |
+          rustup toolchain install nightly-2026-08-20 --profile minimal \
+            --component rustc-dev llvm-tools-preview rust-src
+      - name: Build pinned rustc_driver helper
+        run: cargo +nightly-2026-08-20 build --manifest-path rust/driver/Cargo.toml
+      - name: Run shared schema, Rust MIR extraction, and incremental selection tests (no Clang)
+        run: |
+          python3 -m unittest \
+            tests/test_shared_interface.py \
+            tests/test_rust_extractor.py \
+            tests/test_incremental_verification.py -v

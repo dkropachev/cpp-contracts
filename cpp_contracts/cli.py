@@ -70,6 +70,37 @@ def parser():
                             help="explicit complete durable inventory directory; never loads its full JSON archive")
         sub.add_argument("--output-directory", type=Path, required=True)
         sub.add_argument("--libclang", dest="library")
+    sub = commands.add_parser("verify-rust")
+    sub.add_argument("--manifest-path", type=Path, required=True)
+    sub.add_argument("--package", required=True)
+    sub.add_argument("--profile", choices=("dev", "release"), default="dev")
+    sub.add_argument("--feature", dest="features", action="append", default=[])
+    sub.add_argument("--no-default-features", action="store_true")
+    sub.add_argument("--declared-profile", dest="declared_profiles", action="append", default=[])
+    sub.add_argument("--target-dir", type=Path)
+    sub.add_argument("--driver-binary", type=Path)
+    sub.add_argument("--toolchain", default="nightly-2026-08-20")
+    sub.add_argument("--toolchain-lock", type=Path, required=True)
+    sub.add_argument("--output-directory", type=Path, required=True)
+    for name in ("rattle-root", "antt", "antt-core", "bazel"):
+        sub.add_argument("--" + name, type=Path, required=True)
+    sub.add_argument("--timeout", type=int, default=1800)
+    sub.add_argument("--build-jobs", type=int, default=2)
+    sub.add_argument("--build-memory-mb", type=int, default=12000)
+    sub.add_argument("--counterexamples", type=Path)
+    sub.add_argument("--backend", choices=("dev", "o3"), default="dev")
+    sub.add_argument("--whole-program", action="store_true")
+    sub.add_argument("--allow-backend-fallback", action="store_true")
+    sub.add_argument("--source-components", action="store_true",
+                     help="check source contracts only; never returns proved or exit 0")
+    sub.add_argument("--checked-target", action="append", default=[], metavar="PROFILE=CANONICAL_ID_OR_NAME",
+                     help="check only these targets; other input rows remain unproved")
+    sub.add_argument("--evidence-store", type=Path,
+                     help="immutable checked-evidence directory separate from build artifacts (#49)")
+    sub.add_argument("--previous-index", type=Path,
+                     help="previous incremental index.json for conservative affected-contract selection (#49)")
+    sub.add_argument("--max-workers", type=int, default=2,
+                     help="bounded concurrent prover jobs for incremental verification (1..16)")
     sub = commands.add_parser("report")
     sub.add_argument("--run", type=Path, required=True)
     sub.add_argument("--format", choices=("text", "json"), default="text")
@@ -422,6 +453,106 @@ def verification_strategy(options):
         options.profiles, options.toolchain_lock, expected_outcomes=outcomes, **inventory_options(options))
 
 
+def run_verify_rust(options, run):
+    from .rust_frontend import extract_rust_shared_input
+    from .shared.verify import assess_shared_source, verify_shared_source
+    from .verification import BackendConfig, BuildResources, ProofTools
+
+    if options.timeout < 1:
+        raise RunError("checker timeout must be positive")
+    backend = BackendConfig(options.backend, options.whole_program, options.allow_backend_fallback)
+    resources = BuildResources(options.build_jobs, options.build_memory_mb)
+    run.manifest["verification_request"] = {
+        "language": "rust",
+        "package": options.package,
+        "profile": options.profile,
+        "features": list(options.features),
+        "proof_scope": "source-contracts" if options.source_components else "full",
+        "backend": {"preset": backend.preset, "whole_program": backend.whole_program, "fallback": backend.fallback},
+        "build_resources": {"jobs": resources.jobs, "memory_mb": resources.memory_mb},
+        "cache_policy": "fresh Rust MIR extraction and checker outputs; no successful-result reuse",
+    }
+    run.save()
+
+    def extract_fn():
+        return extract_rust_shared_input(
+            options.manifest_path,
+            package=options.package,
+            profile=options.profile,
+            features=tuple(options.features),
+            no_default_features=options.no_default_features,
+            declared_profiles=tuple(options.declared_profiles) or None,
+            toolchain=options.toolchain,
+            driver_binary=options.driver_binary,
+            target_dir=options.target_dir,
+            force_rebuild=True,
+        )
+
+    checked_targets = None
+    if options.checked_target:
+        preview = extract_fn()
+        by_profile_name = {
+            (p["id"], u["qualified_name"]): u["target_id"]
+            for p in preview["profiles"]
+            for u in p["units"]
+        }
+        pairs = []
+        for item in options.checked_target:
+            prof, sep, target = item.partition("=")
+            if not sep:
+                raise RunError("checked targets require PROFILE=CANONICAL_ID_OR_QUALIFIED_NAME")
+            if not re.fullmatch(r"rustc:[0-9a-f]{64}", target):
+                resolved = by_profile_name.get((prof, target))
+                if resolved is None:
+                    raise RunError(f"unknown Rust checked target {target!r} in profile {prof!r}")
+                target = resolved
+            pairs.append((prof, target))
+        checked_targets = tuple(pairs)
+
+    tools = ProofTools(
+        options.rattle_root.resolve(),
+        options.antt.resolve(),
+        options.antt_core.resolve(),
+        options.bazel.resolve(),
+        options.timeout,
+        backend,
+        resources,
+    )
+    counterexamples = read_json(options.counterexamples) if options.counterexamples else None
+    proof_directory = run.directory / "proofs"
+    if options.evidence_store is not None:
+        from .incremental import verify_incremental
+        result, _ = verify_incremental(
+            extract_fn,
+            options.toolchain_lock,
+            proof_directory,
+            tools,
+            evidence_store=options.evidence_store,
+            previous_index=options.previous_index,
+            max_workers=options.max_workers,
+            proof_scope="source-contracts" if options.source_components else "full",
+            counterexamples=counterexamples,
+        )
+    else:
+        check = assess_shared_source if options.source_components else verify_shared_source
+        result = check(
+            extract_fn,
+            options.toolchain_lock,
+            proof_directory,
+            tools,
+            counterexamples=counterexamples,
+            checked_targets=checked_targets,
+        )
+    run.add("shared-input.json", read_json(proof_directory / "shared-input.json"))
+    run.add("verification.json", result)
+    if result["status"] == "tool-error" or any(
+        p["status"] == "tool-error" or any(f["outcome"] == "tool-error" for f in p["functions"])
+        for p in result["profiles"]
+    ):
+        return 2
+    return 0 if result["status"] == "proved" else 1
+
+
 def main(argv=None):
     options = parser().parse_args(argv)
     run = None
@@ -444,6 +575,8 @@ def main(argv=None):
                 if original.get("schema_version") != 1 or original.get("kind") != "source-inventory":
                     raise RunError("requires a schema-1 source-inventory")
                 root = original["source_root"]
+        elif options.command == "verify-rust":
+            root = options.manifest_path.resolve().parent
         else:
             root = options.source_root
         run = Run(options.output_directory, root, options.command)
@@ -451,6 +584,8 @@ def main(argv=None):
             code = run_source(options, run)
         elif options.command == "verify":
             code = run_verify(options, run)
+        elif options.command == "verify-rust":
+            code = run_verify_rust(options, run)
         elif options.inventory_directory:
             code = run_durable_contracts(options, run)
         else:

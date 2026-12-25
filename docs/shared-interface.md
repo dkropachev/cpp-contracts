@@ -1,0 +1,87 @@
+# Shared Contract and Scalar Verification Interface
+
+This document specifies version `1` of the shared frontend-to-backend interface
+(`cpp-contracts.shared-scalar.v1`), introduced for issue #43 and epic #42.
+
+## Purpose and Boundaries
+
+Both the Clang-based C++ frontend and the Cargo/`rustc_driver` Rust frontend
+lower supported scalar functions into a common, versioned
+`shared-verification-input` bundle. Each function becomes a validated
+`VerificationUnit` carrying:
+
+- Compiler-selected canonical identity (`clang:<sha256>` or `rustc:<sha256>`),
+  qualified name, language, and profile ID.
+- Typed parameter and result descriptors (`u32`, `u64`, `bool` in the proved
+  subset; other types may be retained for explicit unsupported diagnostics).
+- Exact source spans (`begin`/`end` with `file`, `line`, `column`, `offset`).
+- Explicit dependency lists with `used_as_axiom: false` enforced by schema
+  validation. Internal unproved callees never become axioms.
+- Typed contract terms (`requires`, `ensures`, `old()` entry snapshots,
+  explicit `throws`/`panics` outcome contracts, and `modifies` footprints).
+- Explicit build profile configuration and seven freshness digests covering
+  source, dependencies, IR, contract, profile input, compiler, and frontend.
+- Language-specific `source_receipt` provenance (e.g., C++ canonical signature
+  and adjacent sidecar path; Rust crate name, `DefPath`, MIR stage, target
+  triple, Cargo profile, features, and macro version).
+
+## Mathematical vs. Machine Arithmetic and Overflow Visibility
+
+Contract expressions distinguish specification mathematics from machine
+arithmetic explicitly:
+
+- Mathematical arithmetic uses `domain: "mathematical"`, `type: {"kind": "mathematical-integer"}`,
+  and explicit `to-math` embeddings from machine integers.
+- Machine arithmetic in both source IR and contracts uses `domain: "machine"`
+  with an explicit `overflow` mode:
+  - `modulo-2^bits`: unsigned wrapping arithmetic (`outcomes: ["normal"]`,
+    `requires: []`). Supported by the shared scalar proof backend.
+  - `panic-on-overflow` / `trap` / `undefined`: non-wrapping arithmetic. The
+    schema requires an explicit abnormal outcome (`panic`, `overflow-trap`,
+    `ub`) or guard (`requires`). The wrapping scalar backend explicitly refuses
+    these nodes with `unsupported` rather than dropping overflow checks.
+
+Ambiguous arithmetic (omitted `domain`, omitted `overflow`, or `not-applicable`
+on arithmetic operators) is rejected by `validate_shared_input`.
+
+## Common Scalar Proof Subset
+
+The shared scalar generator (`cpp_contracts.shared.scalar`) accepts:
+
+- Unsigned 32-bit and 64-bit integer parameters and results.
+- Comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), boolean operations
+  (`&&`, `||`, `!`), conditional expressions, and terminal `scope`/`if`/`return`
+  control flow.
+- Explicit unsigned wrapping `+`, `-`, `*` (`overflow: "modulo-2^bits"`).
+- Unsigned conversions (`nonzero`, `congruent-modulo-destination-width`).
+- Contracts with `status: "ready"`, `outcomes: {"throws": [false], "panics": "forbidden"}`,
+  `modifies: [empty-footprint]`, and `models: {}`.
+
+Any construct outside this fragment (overflow-checked arithmetic, signed
+arithmetic, division/remainder, calls/dependencies, `unsafe`, loops, heap,
+ownership, async, external assumptions) fails closed as `unsupported`.
+
+## Shared Report Composition
+
+`shared-verification-report` composes three independent evidence stages per
+function:
+
+1. `source_to_model`: frontend extraction and compiler/source receipt.
+2. `source_contract`: AnTT elaboration and `antt-core --kernel both` theorem
+   check over `Scalar.antt`.
+3. `ir_to_rattle_mir`: Rattle MIR correspondence build and verified Bazel
+   action graph.
+
+Reports preserve `proved`, `conditional`, `violated`, `unproved`,
+`unsupported`, and `tool-error` outcomes separately from `pending`/`ready`
+annotation status, list `trusted_components` and `external_assumptions`, and
+state `guarantee_level: "source-level-only"`.
+
+## Version Compatibility
+
+`check_record_compatibility` validates `shared-verification-input` v1 and
+`shared-verification-report` v1 while recognizing existing C++ schema versions
+(`verification-ir` v1/2/4/5/6, `checked-verification` v1,
+`source-contract-assessment` v1, `source-inventory` v1, `contract-lint` v1,
+`annotation-coverage` v1) and returning clear diagnostics for unknown kinds or
+versions.

@@ -66,11 +66,16 @@ def file_hash(path):
 
 def implementation_identity():
     directory = Path(__file__).parent
+    shared = directory.parent / "shared"
     files = {}
-    for package, package_directory in (("verification", directory), ("contracts", Path(contracts_package.__file__).parent)):
+    for package, package_directory in (
+        ("verification", directory),
+        ("contracts", Path(contracts_package.__file__).parent),
+        ("shared", shared),
+    ):
         files.update({package + "/" + p.name: file_hash(p) for p in sorted(package_directory.iterdir()) if p.suffix in {".py", ".antt"}})
     documentation = directory.parents[1] / "docs/verification"
-    paths = [directory.parents[1] / "docs/contracts.md", *sorted(documentation.glob("*.md"))]
+    paths = [directory.parents[1] / "docs/contracts.md", directory.parents[1] / "docs/shared-interface.md", *sorted(documentation.glob("*.md"))]
     for path in paths:
         name = str(path.relative_to(directory.parents[1]))
         files[name] = file_hash(path) if path.is_file() else "not-packaged"
