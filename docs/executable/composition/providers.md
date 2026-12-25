@@ -49,8 +49,10 @@ The arguments are the original Program membership plan, the three-provider
 plan and the arithmetic helper plan, in that order. Review the plan digests
 and their module inventories independently of any saved result.
 
-The reader checks the common Program, requested exports, directory contents
-and whole-module identities. For each pair of consecutive directories in
+The reader checks the common Program, strict BOTH-kernel invocations without
+relaxed axiom or force flags, requested exports, non-empty module audits,
+directory contents (refusing missing directories or broken symlinks) and
+whole-module identities. For each pair of consecutive directories in
 each original search path, the first must precede the second in the combined
 path. A cycle prevents composition. In the retained example, simply appending
 previously unseen directories would change lookup precedence. The ordered

@@ -143,6 +143,8 @@ def reify_object(path):
 def _read_object(path, *, limit, visit):
     """Keep small literals for proof generation or visit one checked block at a time."""
     path = Path(path).resolve(strict=True)
+    if not path.is_file():
+        raise Refusal('RTO input is not a regular file')
     if path.stat().st_size > limit:
         raise Refusal(f'RTO bound{limit // 1024}KiB')
     with path.open('rb') as stream:
@@ -153,6 +155,8 @@ def _read_object(path, *, limit, visit):
     parts = line.split(b' ')
     if not sep or len(parts) != 3 or parts[0] != b'rattle' or (parts[2] != b'object'):
         raise Refusal('not object envelope')
+    if not parts[1] or not parts[1].isascii():
+        raise Refusal('invalid compiler source hash')
     r = Reader(rest, len(line) + 1)
     encoded_versions = r.packed(8)
 

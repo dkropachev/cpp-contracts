@@ -93,15 +93,22 @@ def _source_views_current(plan, run):
                          for key in ("logical", "canonical")), "captured producer source was stale: " + path)
     counts = {"logical_host_readable": 0, "canonical_host_readable": 0,
               "logical_image_only": 0, "canonical_image_only": 0}
+    image_root = Path("/opt/rattle")
     for logical, item in expected.items():
         for kind, path in (("logical", logical), ("canonical", item["resolved_path"])):
-            if Path(path).is_file():
+            candidate = Path(path)
+            if candidate.is_file():
                 actual = _file(path)
                 _require(actual["sha256"] == item["sha256"] and actual["size"] == item["bytes"]
                          and actual["resolved_path"] == item["resolved_path"], "producer source bytes/view changed: " + path)
                 counts[kind + "_host_readable"] += 1
             else:
-                _require(item["resolved_path"].startswith("/opt/rattle/"), "producer source disappeared: " + path)
+                resolved_item = Path(item["resolved_path"])
+                _require(not candidate.exists() and not candidate.is_symlink()
+                         and ".." not in candidate.parts and ".." not in resolved_item.parts
+                         and resolved_item.is_relative_to(image_root)
+                         and candidate.is_relative_to(image_root),
+                         "producer source disappeared: " + path)
                 counts[kind + "_image_only"] += 1
     return {"identity_manifest": _file(plan["source_identities"]["file"]), "captured_image_views": 9986,
             **counts, "scope": "host-readable bytes current; image-only views retain the original immutable7702 capture, not a new image observation"}
@@ -217,8 +224,11 @@ def _bridge_packet(plan_path, run, inputs):
     source_views = _source_views_current(plan, run)
     created, terminal = _read(run / "container-created.json"), _read(run / "container-terminal.json")
     _require(terminal["exit_code"] == 0, "interface terminal runtime inspection missing")
-    terminal = json.loads(terminal["stdout"])[0]
-    _require(created["Image"] == terminal["Image"] == IMAGE and terminal["State"]["Pid"] == 0
+    terminal_rows = json.loads(terminal["stdout"])
+    _require(isinstance(terminal_rows, list) and len(terminal_rows) == 1, "unexpected interface terminal inspection")
+    terminal = terminal_rows[0]
+    _require(created["Id"] == terminal["Id"] and created["Image"] == terminal["Image"] == IMAGE
+             and terminal["State"]["Pid"] == 0 and not terminal["State"].get("Running", False)
              and terminal["State"]["ExitCode"] == state["whole_exit"] and not terminal["State"]["OOMKilled"],
              "interface runtime did not finish this check")
     host = created["HostConfig"]
@@ -288,8 +298,8 @@ def assess_checked_interface_composition(*, directory, bridge_plan, bridge_run, 
 
 def revalidate_checked_interface_composition(report, *, bridge_plan, bridge_run, **arguments):
     """Revalidate literal inputs, all scoped proof terms and boundaries after JSON reload."""
-    _require(report.get("kind") == "selected-checked-native-interfaces" and report.get("schema_version") == 1,
-             "unknown checked-interface report")
+    _require(isinstance(report, dict) and report.get("kind") == "selected-checked-native-interfaces"
+             and report.get("schema_version") == 1, "unknown checked-interface report")
     try:
         arguments = _arguments(arguments)
         inputs = report["inputs"]

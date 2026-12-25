@@ -71,6 +71,7 @@ def _run(plan, plan_path, stage):
     command = state[stage]
     _require(command["command"] == plan[stage]["command"] and command["cwd"] == plan[stage]["cwd"]
              and state["tools"]["core_sha256"] == CORE_SHA256 and plan["resources"]["image"] == IMAGE
+             and type(state["whole_exit"]) is int
              and state["whole_exit"] == state["primary_process_exit"] == command["exit_code"]
              and not state["protection_failure"] and not state["post_checks_errors"]
              and not command["timed_out"] and not command["resident_limited"] and command["stop_reason"] is None,
@@ -80,7 +81,8 @@ def _run(plan, plan_path, stage):
     _require(inspection["exit_code"] == 0, "provider terminal inspection failed")
     terminal, = json.loads(inspection["stdout"])
     _require(created["Id"] == terminal["Id"] and created["Image"] == terminal["Image"] == IMAGE
-             and terminal["State"]["Pid"] == 0 and terminal["State"]["ExitCode"] == state["whole_exit"]
+             and terminal["State"]["Pid"] == 0 and not terminal["State"].get("Running", False)
+             and terminal["State"]["ExitCode"] == state["whole_exit"]
              and not terminal["State"]["OOMKilled"], "provider runtime differs")
     log = run / (stage + ".log")
     _require(command["log"] == str(log) and command["log_sha256"] == _file(log)["sha256"],

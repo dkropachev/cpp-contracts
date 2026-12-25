@@ -208,8 +208,9 @@ class ObjectAndGoalTests(unittest.TestCase):
 
     def test_duplicate_definition_and_dropped_relocation_cannot_hide(self):
         models = objects_fixture()
+        models['calls']['object']['definitions'][0]['contents']['bytes'] = [0xe8, 0, 0, 0, 0]
         models['calls']['object']['definitions'][0]['contents']['relocations'] = [
-            {'offset': 0, 'field': ['Near'], 'target': ['Runtime', 'Overflow']}]
+            {'offset': 1, 'field': ['Near'], 'target': ['Runtime', 'Overflow']}]
         matrix = object_boundary_matrix(models)
         self.assertEqual(matrix['targets'][0]['target'], ['Runtime', 'Overflow'])
         self.assertFalse(matrix['targets'][0]['definition_present'])

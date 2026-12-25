@@ -57,17 +57,33 @@ class Layout:
             raise Refusal(f"invalid {kind} definition for {symbol}")
         size = len(contents["bytes"]) if "bytes" in contents else contents["size"]
         align = 1 if kind == "Code" else contents["align"]
-        if align <= 0 or (1 << 63) % align:
+        if type(size) is not int or size < 0:
+            raise Refusal(f"invalid size for {symbol}")
+        if type(align) is not int or align <= 0 or (1 << 63) % align:
             raise Refusal(f"invalid alignment for {symbol}")
         pointers = contents.get("pointers", ())
+        offsets = []
         for pointer in pointers:
-            if pointer["offset"] + 8 > size or pointer["addend"] > MAX_IMAGE_BYTES:
+            offset, addend = pointer["offset"], pointer["addend"]
+            if (type(offset) is not int or type(addend) is not int
+                    or offset < 0 or offset + 8 > size or addend < 0 or addend > MAX_IMAGE_BYTES):
                 raise Refusal(f"pointer outside layout bounds for {symbol}")
+            offsets.append(offset)
+        offsets.sort()
+        if any(first + 8 > second for first, second in zip(offsets, offsets[1:])):
+            raise Refusal(f"overlapping pointers for {symbol}")
+        relocations = contents.get("relocations", ())
+        for relocation in relocations:
+            if "offset" in relocation:
+                offset = relocation["offset"]
+                width = 7 if relocation["field"][0] in ("Address", "AddressOrStub") else 4
+                if type(offset) is not int or offset < 0 or offset + width > size:
+                    raise Refusal(f"relocation outside code bounds for {symbol}")
         self.image_bytes += (size + align - 1 + 15) // 16 * 16 + 24 * len(pointers)
         self.max_alignment = max(self.max_alignment, align)
         if size:
             self.name_bytes += _name_size(symbol, kind, name)
-        if any(r["field"][0] in ("Near", "Address") for r in contents.get("relocations", ())):
+        if any(r["field"][0] in ("Near", "Address") for r in relocations):
             self.has_near = True
 
     def validate(self):

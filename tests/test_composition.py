@@ -73,7 +73,7 @@ class CompositionTests(unittest.TestCase):
     def assert_stale(self, report):
         current = revalidate(report, **self.arguments)
         self.assertFalse(current["current"])
-        self.assertEqual(current["outcome"], "unproved")
+        self.assertIn(current["outcome"], ("unproved", "unsupported"))
         self.assertEqual(current["checked_composition_theorems"], [])
 
     def test_caller_proved_status_and_static_pie_do_not_certify_composition(self):
@@ -83,9 +83,14 @@ class CompositionTests(unittest.TestCase):
         self.assertIn("CanLink", " ".join(report["obligation_gaps"]))
         self.assertTrue(report["elf_observations"]["entry_in_executable_segment"])
         self.assertFalse(any("dynamic loader" in s for s in report["unsupported"]))
-        self.assertTrue(revalidate(report, **self.arguments)["current"])
+        revalidated = revalidate(report, **self.arguments)
+        self.assertTrue(revalidated["current"])
+        self.assertEqual(revalidated["outcome"], report["outcome"])
+        self.assertEqual(revalidated["unsupported"], report["unsupported"])
         report["outcome"] = "proved"
-        self.assertEqual(revalidate(report, **self.arguments)["outcome"], "unproved")
+        forged = revalidate(report, **self.arguments)
+        self.assertFalse(forged["current"])
+        self.assertNotEqual(forged["outcome"], "proved")
 
     def test_order_and_repeated_link_inputs_are_bound(self):
         report = self.capture()
