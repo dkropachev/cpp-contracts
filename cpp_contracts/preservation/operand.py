@@ -19,8 +19,19 @@ SEMANTICS = "cpp-contracts.ast-scalar-operand.v1"
 
 
 def _files(directory):
-    return {str(p.relative_to(directory)): file_hash(p)
-            for p in sorted(Path(directory).rglob("*")) if p.is_file()}
+    raw = Path(directory)
+    if raw.is_symlink() or not raw.is_dir():
+        raise VerificationError("imported operand package is missing or indirect")
+    root = raw.resolve()
+    files = {}
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink():
+            raise VerificationError("imported operand package must not redirect through symlinks")
+        if path.is_file():
+            if not path.resolve().is_relative_to(root):
+                raise VerificationError("imported operand file escapes its package")
+            files[str(path.relative_to(root))] = file_hash(path)
+    return files
 
 
 def _configuration(operand_directory, operand_namespace, original_ir, original_binding, profile_id, target_id):
@@ -36,8 +47,13 @@ def _configuration(operand_directory, operand_namespace, original_ir, original_b
 
 def _literal_inputs(configuration):
     operand = Path(configuration["operand_directory"])
+    if operand.is_symlink() or not operand.is_dir():
+        raise VerificationError("literal operand directory is missing or indirect")
     paths = [operand / "Lib.antt", operand / "Scalar.antt",
              Path(configuration["original_ir"]), Path(configuration["original_binding"])]
+    for path in paths:
+        if path.is_symlink() or not path.is_file():
+            raise VerificationError("literal operand input is missing or indirect")
     return {str(path): file_hash(path) for path in paths}
 
 
@@ -54,10 +70,17 @@ def _join(source_ir, source_contracts, configuration):
         contract = next(c for c in source_contracts["contracts"] if c["profile_id"] == pid and c["target_id"] == fid)
     except StopIteration as error:
         raise VerificationError("operand target/profile is missing from the actual source context") from error
-    if (binding["target_id"] != fid or binding["profile_id"] != pid or function != old_function
-            or contract != binding["contract"] or source_ir["source_revision"] != binding["source_revision"]
+    if (profile.get("status") != "extracted" or old_profile.get("status") != "extracted"
+            or function.get("closure_status") != "extracted"
+            or binding["target_id"] != fid or binding["profile_id"] != pid or function != old_function
+            or contract != binding["contract"]
+            or contract["contract_fingerprint"] != binding.get("contract_fingerprint")
+            or source_contracts["types"] != binding.get("type_contracts")
+            or source_ir["source_revision"] != binding["source_revision"]
             or source_ir["source_dirty"] != binding["source_dirty"]
             or source_ir["toolchain"] != binding["toolchain"]
+            or source_ir["profile_definitions"] != binding.get("profile_definitions")
+            or source_ir["implementation"] != binding.get("extractor")
             or profile["input_fingerprint"] != binding["profile_input_fingerprint"]
             or profile["input_fingerprint"] != old_profile["input_fingerprint"]
             or any(function[k] != binding[k] for k in ("source_fingerprint", "dependency_fingerprint", "ir_fingerprint"))):
@@ -170,16 +193,34 @@ def require_current_scalar_operand_inputs(report, source_root, compilation_datab
                                           **source_options):
     """Freshness check, not a semantic proof or receipt certificate."""
     request = list(map(lambda p: str(Path(p).resolve()), (source_root, compilation_database, profiles, toolchain_lock)))
-    if (report["semantics"] != SEMANTICS or request != report["source_request"] or source_options != report["source_options"]
-            or implementation_identity(semantics=SEMANTICS) != report["implementation"]
-            or _literal_inputs(report["configuration"]) != report["literal_inputs"]):
+    if (report.get("outcome") not in {"unproved", "tool-error"}
+            or report.get("semantics") != SEMANTICS or request != report.get("source_request")
+            or source_options != report.get("source_options")
+            or implementation_identity(semantics=SEMANTICS) != report.get("implementation")
+            or _literal_inputs(report["configuration"]) != report.get("literal_inputs")
+            or json.loads(Path(report["configuration"]["original_binding"]).read_text()) != report.get("source_binding")):
         raise VerificationError("scalar operand inputs, request or implementation are stale")
     require_current_inputs(report["source_assessment"], source_root, compilation_database, profiles, toolchain_lock,
                            tools, **source_options)
+    config = report["configuration"]
+    try:
+        target = next(f for p in report["source_assessment"]["profiles"] if p["id"] == config["profile_id"]
+                      for f in p["functions"] if f["target_id"] == config["target_id"])
+    except StopIteration as error:
+        raise VerificationError("scalar operand target is missing from its source assessment") from error
+    expected_contexts = sorted(r["context"] for r in target["relations"])
+    if not expected_contexts or not isinstance(report.get("relations"), list) or not report["relations"]:
+        raise VerificationError("scalar operand report omits observing context relations")
     from .check import snapshot
+    actual_contexts = []
     for relation in report["relations"]:
         if (_files(Path(relation["imported_package"])) != relation["imported_inputs"]
                 or snapshot(relation["project"]) != relation["generated_inputs"]
-                or any(file_hash(c["log"]) != c["log_sha256"] for c in relation["checks"].values())):
+                or any(Path(c["log"]).is_symlink() or not Path(c["log"]).is_file() or file_hash(c["log"]) != c["log_sha256"]
+                       for c in relation["checks"].values())):
             raise VerificationError("scalar operand model, theorem or checker logs are stale")
+        metadata = json.loads((Path(relation["project"]) / "inputs.json").read_text())
+        actual_contexts.append(metadata["ast_observation"]["context"])
+    if sorted(actual_contexts) != expected_contexts:
+        raise VerificationError("scalar operand relations do not cover every observing context")
     return True

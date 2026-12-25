@@ -107,6 +107,8 @@ def generate_loop(observation, ir, profile, function, contract, contracts, direc
     path = project / "inputs.json"
     metadata = json.loads(path.read_text())
     metadata["coverage"]["source_loop_relation"] = SEMANTICS
+    if "restricted-cpp-ast-loop-model-v1" not in metadata["external_assumptions"]:
+        metadata["external_assumptions"].append("restricted-cpp-ast-loop-model-v1")
     metadata.update(relation=SEMANTICS, source_loops=source.loops, ir_loops=target.loops,
                     required_theorems=["preservation.ast_to_ir", *("preservation.LoopRelations." + name for name in names)])
     path.write_text(json.dumps(metadata, indent=2))

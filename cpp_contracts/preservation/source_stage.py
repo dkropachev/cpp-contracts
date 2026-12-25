@@ -27,9 +27,13 @@ class LiteralStateSourceStrategy(StateCorrespondenceStrategy):
                                  directory, rattle_root, antt_root)
         required = {"obligations.ir_to_mir_operand", "obligations.ir_to_mir_operand_tail",
                     "cpp_contracts_checked.source_form", "cpp_contracts_checked.source_zero_tail"}
-        if (not required <= set(manifest.source_contracts)
-                or not any(name.startswith("obligations.ast_to_mir_operand_context_")
-                           for name in manifest.source_contracts)):
+        ast_contexts = {name.removeprefix("obligations.ast_to_ir_context_")
+                        for name in manifest.source_contracts
+                        if name.startswith("obligations.ast_to_ir_context_")}
+        mir_contexts = {name.removeprefix("obligations.ast_to_mir_operand_context_")
+                        for name in manifest.source_contracts
+                        if name.startswith("obligations.ast_to_mir_operand_context_")}
+        if not required <= set(manifest.source_contracts) or not ast_contexts or ast_contexts != mir_contexts:
             raise BackendUnsupported("source stage must retain every literal-state and full-store obligation")
         require_current_literal_operand_inputs(directory)
         if set(manifest.files) != set(snapshot(directory, proof_scope="source-contracts")):

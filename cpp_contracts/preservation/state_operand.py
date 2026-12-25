@@ -67,22 +67,67 @@ def install(project, antt_root, *, cells):
         str(metadata.relative_to(root)),)
 
 
+def _check_direct_path(root, relative):
+    current = root
+    for part in Path(relative).parts:
+        current = current / part
+        if current.is_symlink():
+            raise VerificationError("literal MIR operand has indirect inputs")
+    if not current.resolve().is_relative_to(root):
+        raise VerificationError("literal MIR operand has indirect inputs")
+    return current
+
+
 def require_current_literal_operand_inputs(project):
     """Check retained generated inputs only, never certify a semantic relation."""
-    root = Path(project).resolve()
-    metadata = json.loads((root / "specification/inputs/literal-mir-operand.json").read_text())
-    if (metadata["namespace"] != NAMESPACE or metadata["operand"] != NAMESPACE + ".source"
-            or metadata["source_operand"] != "cpp_contracts_checked.source"):
-        raise VerificationError("literal MIR operand namespace or source identity changed")
+    raw = Path(project)
+    if raw.is_symlink():
+        raise VerificationError("literal MIR operand has indirect inputs")
+    root = raw.resolve()
+    metadata_path = _check_direct_path(root, "specification/inputs/literal-mir-operand.json")
+    metadata = json.loads(metadata_path.read_text())
+    if (metadata.get("namespace") != NAMESPACE or metadata.get("operand") != NAMESPACE + ".source"
+            or metadata.get("source_operand") != "cpp_contracts_checked.source"
+            or metadata.get("definition_transform") != "none; original bytes under original namespace"
+            or type(metadata.get("cells")) is not int or not 4 <= metadata["cells"] < 2**64):
+        raise VerificationError("literal MIR operand namespace, transform, layout or source identity changed")
+    layout_path = root / "specification/inputs/executable-layout.json"
+    if layout_path.exists() or layout_path.is_symlink():
+        _check_direct_path(root, "specification/inputs/executable-layout.json")
+        if json.loads(layout_path.read_text()).get("cells") != metadata["cells"]:
+            raise VerificationError("literal MIR operand store layout differs from executable layout")
     for prefix, name in (("specs", "original_modules"),
                          ("specification/inputs/literal-mir/Rattle", "package_inputs")):
-        directory = root / prefix
+        directory = _check_direct_path(root, prefix)
         files = [path for path in directory.rglob("*") if path.is_file() or path.is_symlink()]
-        if directory.is_symlink() or any(path.is_symlink() or not path.resolve().is_relative_to(root) for path in files):
+        if not directory.is_dir() or any(path.is_symlink() or not path.resolve().is_relative_to(root) for path in files):
             raise VerificationError("literal MIR operand has indirect inputs")
         if {str(path.relative_to(root)): file_hash(path) for path in files} != metadata[name]:
             raise VerificationError("literal MIR operand inputs changed")
-    mount = json.loads((root / "antt/antt-project.json").read_text())["mounts"].get("Rattle")
+    original, imported, package_inputs = metadata["original_modules"], metadata["imported_modules"], metadata["package_inputs"]
+    if not {"specs/Lib.antt", "specs/Lifetime.antt"} <= set(original):
+        raise VerificationError("literal MIR operand is missing required specification modules")
+    expected_imported = {
+        "specification/inputs/literal-mir/Rattle/src/checked/specs/" + key.removeprefix("specs/"): value
+        for key, value in original.items()
+    }
+    if imported != expected_imported or any(package_inputs.get(k) != v for k, v in expected_imported.items()):
+        raise VerificationError("literal MIR imported modules differ from original specification bytes")
+    wrappers = {
+        "specification/inputs/literal-mir/Rattle/src/Lib.antt": "pub mod checked\n",
+        "specification/inputs/literal-mir/Rattle/src/checked/Lib.antt": "pub mod specs\n",
+    }
+    expected_package_keys = {*expected_imported, *wrappers, "specification/inputs/literal-mir/Rattle/antt-project.json"}
+    if set(package_inputs) != expected_package_keys:
+        raise VerificationError("literal MIR operand package contains unexpected or missing files")
+    for relative, expected_text in wrappers.items():
+        if (root / relative).read_text() != expected_text:
+            raise VerificationError("literal MIR operand wrapper module changed")
+    package_config = json.loads((root / "specification/inputs/literal-mir/Rattle/antt-project.json").read_text())
+    if package_config.get("name") != "Rattle" or package_config.get("native-extensions") != ["nat"]:
+        raise VerificationError("literal MIR operand package configuration changed")
+    config_path = _check_direct_path(root, "antt/antt-project.json")
+    mount = json.loads(config_path.read_text())["mounts"].get("Rattle")
     if mount != "../specification/inputs/literal-mir/Rattle":
         raise VerificationError("literal MIR operand proof mount changed")
     return True

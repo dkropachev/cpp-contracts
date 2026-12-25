@@ -69,6 +69,53 @@ class LiteralStateOperandTests(unittest.TestCase):
         path.unlink(); path.symlink_to(self.root / "specs/Lib.antt")
         with self.assertRaises(Unsupported): install(self.root, "/tool/antt", cells=64)
 
+    def test_tampered_metadata_wrapper_or_layout_is_refused(self):
+        install(self.root, "/tool/antt", cells=64)
+        meta_path = self.root / "specification/inputs/literal-mir-operand.json"
+        original_meta = meta_path.read_text()
+        layout = self.root / "specification/inputs/executable-layout.json"
+        layout.write_text(json.dumps({"cells": 64}))
+        self.assertTrue(require_current_literal_operand_inputs(self.root))
+        layout.write_text(json.dumps({"cells": 63}))
+        with self.assertRaisesRegex(VerificationError, "executable layout"):
+            require_current_literal_operand_inputs(self.root)
+        layout.unlink()
+
+        # Rewriting both the imported copy and metadata cannot smuggle altered
+        # bytes or modified wrapper definitions past freshness validation.
+        copied_lib = self.root / "specification/inputs/literal-mir/Rattle/src/checked/specs/Lib.antt"
+        original_copied = copied_lib.read_bytes()
+        copied_lib.write_bytes(original_copied + b"-- rewritten\n")
+        meta = json.loads(original_meta)
+        from cpp_contracts.verification.check import file_hash
+        key = "specification/inputs/literal-mir/Rattle/src/checked/specs/Lib.antt"
+        meta["package_inputs"][key] = file_hash(copied_lib)
+        meta["imported_modules"][key] = file_hash(copied_lib)
+        meta_path.write_text(json.dumps(meta))
+        with self.assertRaisesRegex(VerificationError, "differ from original"):
+            require_current_literal_operand_inputs(self.root)
+        copied_lib.write_bytes(original_copied)
+        meta_path.write_text(original_meta)
+
+        wrapper = self.root / "specification/inputs/literal-mir/Rattle/src/Lib.antt"
+        original_wrapper = wrapper.read_text()
+        wrapper.write_text("pub mod checked\n-- extra definition\n")
+        meta = json.loads(original_meta)
+        meta["package_inputs"]["specification/inputs/literal-mir/Rattle/src/Lib.antt"] = file_hash(wrapper)
+        meta_path.write_text(json.dumps(meta))
+        with self.assertRaisesRegex(VerificationError, "wrapper module changed"):
+            require_current_literal_operand_inputs(self.root)
+        wrapper.write_text(original_wrapper)
+        meta_path.write_text(original_meta)
+
+        # Indirect metadata via symlink is rejected.
+        outside = self.root / "outside-meta.json"
+        outside.write_text(original_meta)
+        meta_path.unlink()
+        meta_path.symlink_to(outside)
+        with self.assertRaisesRegex(VerificationError, "indirect"):
+            require_current_literal_operand_inputs(self.root)
+
     def test_universal_selector_and_tail_keep_all_environmental_nats(self):
         inputs = [{"kind": "source-parameter", "type": {"bits": 32}},
                   {"kind": "exception-storage-failure", "type": {"kind": "bool"}}]
