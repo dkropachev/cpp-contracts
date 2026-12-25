@@ -477,14 +477,20 @@ def verification_suite(options):
     from .suites import Case, Suite
     value = read_json(options.suite)
     required = {"name", "required_areas", "cases"}
-    if not required <= value.keys() or value.keys() - (required | {"progress_premises"}):
-        raise RunError("suite plan requires name, required_areas, cases and optional progress_premises")
+    optional = {"progress_premises", "require_negative_per_area"}
+    if not required <= value.keys() or value.keys() - (required | optional):
+        raise RunError(
+            "suite plan requires name, required_areas, cases and optional progress_premises/require_negative_per_area"
+        )
     def strings(values):
         if type(values) is not list or any(type(v) is not str or not v for v in values):
             raise RunError("suite collections must be arrays of nonempty strings")
         return tuple(values)
     if type(value["cases"]) is not list:
         raise RunError("suite cases must be an array")
+    require_neg_per_area = value.get("require_negative_per_area", False)
+    if type(require_neg_per_area) is not bool:
+        raise RunError("require_negative_per_area must be a boolean")
     cases = []
     for row in value["cases"]:
         fields = {"name", "target_id", "profile_id", "areas"}
@@ -497,7 +503,8 @@ def verification_suite(options):
         cases.append(Case(row["name"], row["target_id"], row["profile_id"], strings(row["areas"]),
                           row.get("expected_outcome", "proved"), strings(row.get("external_assumptions", []))))
     suite = Suite(value["name"], strings(value["required_areas"]), tuple(cases),
-                  strings(value.get("progress_premises", [])))
+                  strings(value.get("progress_premises", [])),
+                  require_negative_per_area=require_neg_per_area)
     suite.validate()
     return suite
 

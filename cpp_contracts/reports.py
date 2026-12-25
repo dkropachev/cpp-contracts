@@ -77,10 +77,25 @@ def overview(report, ir=None):
                             or not isinstance(c.get("case"), dict) for c in cases):
             raise RunError("suite cases require explicit passed/incomplete states")
         progress = report.get("progress")
-        if not isinstance(progress, dict) or progress.get("status") != "unproved":
+        if (not isinstance(progress, dict) or progress.get("status") != "unproved"
+                or progress.get("discharged_by_safety_suite") is True):
             raise RunError("proof suite safety does not establish progress")
         result.update(suite=report["suite"], cases=cases,
                       annotation_backlog=objects(report.get("annotation_backlog"), "suite annotation backlog"))
+        if "incomplete_dependencies" in report:
+            result["incomplete_dependencies"] = objects(
+                report["incomplete_dependencies"], "suite incomplete dependencies"
+            )
+        for key in ("area_coverage", "core_seastar_coverage", "backlog_summary", "dependency_summary",
+                    "differential_traces"):
+            if key in report:
+                if not isinstance(report[key], dict):
+                    raise RunError(f"malformed suite {key}")
+                result[key] = report[key]
+        traces = result.get("differential_traces")
+        if traces is not None and (traces.get("certifies_correspondence") is not False
+                                   or traces.get("proof_status") != "unproved"):
+            raise RunError("differential traces cannot certify correspondence or proof status")
     if kind == "incremental-verification-index":
         profiles_map = report.get("profiles")
         if not isinstance(profiles_map, dict):
@@ -214,6 +229,23 @@ def render_text(report):
                 lines.append("    reason: " + str(case["reason"]))
         if "annotation_backlog" in stage:
             lines.append("  annotation backlog: " + str(len(stage["annotation_backlog"])))
+        if isinstance(stage.get("incomplete_dependencies"), list):
+            lines.append("  incomplete/unsupported dependencies: " + str(len(stage["incomplete_dependencies"])))
+        if isinstance(stage.get("core_seastar_coverage"), dict):
+            core = stage["core_seastar_coverage"]
+            covered = len(core.get("covered_areas", []))
+            required = len(core.get("required_areas", []))
+            lines.append(
+                f"  core Seastar coverage: {covered}/{required} areas (complete={core.get('complete')})"
+            )
+        if isinstance(stage.get("differential_traces"), dict):
+            traces = stage["differential_traces"]
+            if traces.get("status") != "not-provided":
+                lines.append(
+                    f"  differential traces (non-certifying, {traces.get('proof_status')}): "
+                    f"{traces.get('status')}, observations={traces.get('observation_count', 0)}, "
+                    f"mismatches={traces.get('mismatch_count', 0)}"
+                )
         if stage.get("progress"):
             progress = stage["progress"]
             if isinstance(progress, str):

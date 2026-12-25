@@ -18,26 +18,45 @@ and implementation changes are also checked before its report is written.
 The [API and report contract](api.md) specifies its arguments, selection and
 evidence semantics, retained artifacts and CLI integration boundary.
 
-A `Suite` declares required semantic areas and canonical target/profile `Case`
-records. Each area needs a positive case. A negative case requires the verifier's
-`violated` outcome, checked concrete counterevidence, and checked independent MIR
-correspondence. A timeout, unsupported target, absent tool, failed proof, or
-unexamined profile cannot pass a negative case. Conditional positives must name
-exactly their allowed external assumptions. A negative case may declare the
-external assumptions on which its checked violation depends; its binding must
-match that list exactly. This does not make the violation unconditional or
-remove the counterevidence and MIR requirements. Proved positives cannot declare
-such assumptions. Incomplete internal bodies and internal callee axioms cannot pass. Case labels organize reviewed obligations;
-labels do not establish that a theorem covers an area. Review must inspect the
-actual typed clauses, theorem, state relation and dependency closure.
+A `Suite` declares required semantic areas and canonical `clang:<64-hex>`
+target/profile `Case` records. Each area needs a positive case, and suites can
+enforce per-area negative fixtures (`require_negative_per_area=True`);
+`validate_core_seastar_suite` enforces all seven `CORE_SEASTAR_AREAS`
+(`gate-closure-accounting`, `semaphore-accounting`, `cancellation`,
+`future-completion`, `cleanup`, `coroutine-lifetimes`, `shard-ownership`) with
+both positive and negative regression fixtures. A negative case requires the
+verifier's `violated` outcome, source or kernel refusal (never contradictory
+all-checked source/kernel receipts), checked concrete counterevidence with
+explicit arguments plus AnTT elaboration and both-kernel receipts, checked
+independent MIR correspondence, and a checked backend verdict action graph. A
+timeout, unsupported target, absent tool, tool error, dirty working tree,
+missing source obligation location, failed proof, or unexamined profile cannot
+pass a case. Conditional positives must name exactly their allowed external
+assumptions. A negative case may declare the external assumptions on which its
+checked violation depends; its binding must match that list exactly. This does
+not make the violation unconditional or remove the counterevidence and MIR
+requirements. Proved positives cannot declare such assumptions. Incomplete
+internal bodies, missing/unsupported transitive dependencies, and internal
+callee axioms cannot pass. Case labels organize reviewed obligations; labels do
+not establish that a theorem covers an area. Review must inspect the actual
+typed clauses, theorem, state relation and dependency closure.
 
-The report retains canonical source locations, dependency status, source
-obligations, assumptions, trust, all profile statuses and pending annotation
-backlog. Suite `passed` means its declared positive/negative cases match fresh
-checked verifier results. It does not mean whole-library verification. Progress
-always remains separate and unproved in this safety runner, with any proposed
-scheduling/fairness/environment premises listed explicitly. No eventual future
-completion, termination or cancellation delivery follows from a safety proof.
+The report retains canonical source locations, clean revision and full
+per-case provenance bindings, transitive dependency audits, suite-wide
+`incomplete_dependencies` and `dependency_summary`, source obligations,
+assumptions, trust, all profile statuses, `area_coverage`,
+`core_seastar_coverage`, pending `annotation_backlog` with `backlog_summary`,
+and strictly non-certifying `differential_traces` summaries.
+`validate_suite_provenance` and `invalidated_cases` verify retained report
+provenance and pinpoint invalidated cases whenever source, contracts,
+dependencies, IR/models, strategy, profile, toolchain, proof tools, or suite
+implementation change. Suite `passed` means its declared positive/negative cases
+match fresh checked verifier results. It does not mean whole-library
+verification. Progress always remains separate (`discharged_by_safety_suite:
+false`) and unproved in this safety runner, with explicit progress obligations
+and any proposed scheduling/fairness/environment premises listed explicitly. No
+eventual future completion, termination or cancellation delivery follows from a
+safety proof.
 
 The policy regression tests deliberately use synthetic input records to test
 rejection of incomplete evidence. They are not proof results or backend
