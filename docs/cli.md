@@ -307,17 +307,21 @@ underlying artifacts. Missing matching IR dependency evidence is labelled
 
 Add `--suite PATH` to `verify` to use the installed `Case`, `Suite` and
 `run_suite` API. The JSON plan contains `name`, `required_areas`, `cases` and
-optional `progress_premises`. Each case contains `name`, canonical `target_id`,
-selected `profile_id`, `areas`, optional `expected_outcome` (`proved`,
-`conditional` or `violated`) and optional `external_assumptions`. JSON arrays
-become the API's immutable tuples. Unknown fields, imported reports and
-`--source-components` are rejected before extraction.
+optional `progress_premises` and `require_negative_per_area`. Each case contains
+`name`, canonical `target_id`, selected `profile_id`, `areas`, optional
+`expected_outcome` (`proved`, `conditional` or `violated`) and optional
+`external_assumptions`. JSON arrays become the API's immutable tuples. Unknown
+fields, imported reports and `--source-components` are rejected before
+extraction.
 
 The suite needs a positive case for every declared area and at least one
-negative case. Conditional cases require explicit assumptions. Negatives require
-checked counterevidence and MIR correspondence; timeout, unsupported or unproved
-results cannot satisfy a negative case. Area labels do not prove that cases
-implement the intended semantics. The actual source, contracts and checked
+negative case (or a negative case per area when `require_negative_per_area` is
+true). Conditional cases require explicit assumptions. Negatives require source
+or kernel refusal, checked concrete counterevidence (with arguments, AnTT
+elaboration, and both-kernel receipts), MIR correspondence, and a checked
+backend verdict action graph; timeout, tool-error, dirty-tree, unsupported or
+unproved results cannot satisfy a negative case. Area labels do not prove that
+cases implement the intended semantics. The actual source, contracts and checked
 obligations must establish those claims.
 
 The command calls `run_suite` once. The suite calls the shared full verifier once
