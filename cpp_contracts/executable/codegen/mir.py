@@ -182,7 +182,10 @@ def mir_envelope(path):
     crates.extend({"functions": [], "declarations": []} for _ in range(count - len(crates)))
     runs = []
     length = 0
-    for _ in range(reader.compact()):
+    run_count = reader.compact()
+    if run_count > (len(reader.data) - reader.at) // 16:
+        raise BackendError("MIR hint run count exceeds envelope bytes")
+    for _ in range(run_count):
         size = reader.word(8)
         offset = reader.at
         literal = reader.take(size)
@@ -257,6 +260,8 @@ def _reify(path, function_id, max_span, references):
     if function.word(1) != 0:
         raise BackendError("restricted MIR header requires Start entry")
     body_count, body_bytes = function.raw()
+    if body_count == 0 and body_bytes:
+        raise BackendError("empty MIR body count has non-empty bytes")
     if function.at != len(function.data):
         raise BackendError("selected function span has trailing bytes")
     # Native codegen::without_body preserves exactly this signature prefix,
@@ -297,8 +302,14 @@ def _mir_function_goal(candidate, module_name, *, scalar_bridge=True):
     """Literal formats shared by the caller and callee goals."""
     for field in ("named_bytes", "item_bytes", "name_bytes", "envelope_main_bytes",
                   "interface_bytes", "body_bytes"):
-        if len(candidate[field]) > 65536:
-            raise BackendError("literal interface inputs are limited to64KiB per span")
+        raw = candidate.get(field)
+        if (type(raw) is not list or len(raw) > 65536
+                or any(type(v) is not int or not 0 <= v < 256 for v in raw)):
+            raise BackendError("literal interface inputs must be bounded byte lists (at most 64KiB per span)")
+    for field, limit in (("id", 2**64), ("body_count", 2**32), ("generic_parameter_count", 2**32)):
+        value = candidate.get(field, 0 if field == "generic_parameter_count" else None)
+        if type(value) is not int or not 0 <= value < limit:
+            raise BackendError("invalid candidate integer field: " + field)
     def items(values):
         return "[ " + ", ".join(values) + " ]" if values else "[]"
     text = """from RattleGenerated.Prelude use ThisTarget

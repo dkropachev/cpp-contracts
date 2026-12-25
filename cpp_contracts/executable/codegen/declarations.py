@@ -42,6 +42,8 @@ def compare_mir_declaration(path, *, function_id, declaration):
     references independently in each header. Keep every additional MIR term
     visible, including recipe requests outside the object interface.
     """
+    if type(function_id) is not int or not 0 <= function_id < 2**64:
+        raise BackendError("object function identifier must be unsigned64")
     if not isinstance(declaration, dict) or set(declaration) != {"symbol", "name", "interface"}:
         raise BackendError("incomplete object declaration")
     symbol = declaration["symbol"]

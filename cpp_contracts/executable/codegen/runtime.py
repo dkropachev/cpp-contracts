@@ -25,19 +25,25 @@ def _module_roots(module, interface, expected, fields):
             _require(name not in public and symbols[index]["name"] == name
                      and symbols[index]["private"] is False, "ambiguous runtime export")
             public[name] = index
+    _require(isinstance(expected, dict) and set(expected.values()) <= {"def", "sealed", "record"},
+             "invalid expected runtime declaration kind")
     _require(set(public) == set(expected) and expected.get("module.@generated") == "def",
              "runtime export set differs")
-    _require(set(fields) == {name for name, kind in expected.items() if kind == "record"},
+    _require(isinstance(fields, dict)
+             and set(fields) == {name for name, kind in expected.items() if kind == "record"},
              "runtime record set differs")
     projections = {}
     for record, names in fields.items():
-        _require(len(names) == len(set(names)), "repeated expected runtime field")
+        _require(isinstance(names, list) and len(names) == len(set(names))
+                 and all(isinstance(n, str) and n and "." not in n for n in names),
+                 "repeated or invalid expected runtime field")
         for ordinal, name in enumerate(names):
             projections[record + "." + name] = (public[record], ordinal, name)
     roots = []
     for item in symbols:
         name, kind, kernel = item["name"], item["kind"], item["kernel"]
-        _require(item["axiom"] is False and len(kernel) == 1, "admitted or unbound runtime global")
+        _require(type(item["private"]) is bool and item["axiom"] is False and len(kernel) == 1,
+                 "admitted or unbound runtime global")
         binding, = kernel
         _require(kernel[binding] == module + "." + name, "different runtime binding")
         if name in projections:
@@ -63,6 +69,8 @@ def _module_roots(module, interface, expected, fields):
 def runtime_roots(interfaces, expected):
     """Return all public sealed names in producer order, including repeated local names."""
     try:
+        _require(isinstance(interfaces, list) and isinstance(expected, dict),
+                 "runtime interfaces and expectations must be list and dict")
         roots, seen = [], set()
         for view in interfaces:
             module = view["module"]

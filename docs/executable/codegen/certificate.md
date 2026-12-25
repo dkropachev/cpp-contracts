@@ -14,10 +14,14 @@ AnTT driver elaborates a fresh project and checks its cache with both kernels.
 Every actual exit is retained; the result remains an incomplete assessment.
 
 The checker snapshots its goals, candidate, model sources, tools, and original
-MIR/ELF before checking, and rejects mutations afterward. Model mounts cannot
-replace standard-library or artifact modules. Capturing a mathematical model
-does not establish its provenance or correspondence to the compiler. A caller
-cannot supply a saved verdict in place of a proof expression.
+and copied MIR/ELF before checking, parses the both-kernel transcript via
+`kernel_observations` (retaining global `ac`/`lem` rejection or raw kernel
+errors without promoting the outcome), and rejects mutations afterward.
+`require_current_certificate` re-checks those snapshots, tool binaries,
+artifacts, commands and kernel transcripts. Model mounts cannot replace
+standard-library or artifact modules. Capturing a mathematical model does not
+establish its provenance or correspondence to the compiler. A caller cannot
+supply a saved verdict in place of a proof expression.
 
 There is currently no artifact-specific `Compiles` witness. An actual isolated
 model-only build in the accepted image now supplies the generated codegen,
