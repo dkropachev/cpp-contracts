@@ -2,8 +2,22 @@ name: Contract tooling checks
 
 on:
   pull_request:
+    paths-ignore:
+      - "rust/**"
+      - "cpp_contracts/rust_frontend/**"
+      - "examples/downstream-rust/**"
+      - "tests/test_rust_extractor.py"
+      - "docs/rust-*.md"
+      - ".github/workflows/rust-checks.yml"
   push:
     branches: [main]
+    paths-ignore:
+      - "rust/**"
+      - "cpp_contracts/rust_frontend/**"
+      - "examples/downstream-rust/**"
+      - "tests/test_rust_extractor.py"
+      - "docs/rust-*.md"
+      - ".github/workflows/rust-checks.yml"
   workflow_dispatch:
     inputs:
       proof_selection:

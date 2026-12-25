@@ -64,3 +64,13 @@ ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec
 ```
 
 Ordinary downstream build and test jobs NEVER depend on this image or proof toolchain.
+
+## Downstream CI Integration and Measured Budgets
+
+See [`docs/downstream-ci.md`](downstream-ci.md) for copyable downstream C++ and
+Cargo CI patterns, measured cold and warm build/extraction/proof costs, warm
+cache separation from immutable evidence stores, and when to run wider
+multi-profile suites:
+
+- C++ downstream example: [`examples/downstream-cpp/`](../examples/downstream-cpp/README.md)
+- Rust downstream example: [`examples/downstream-rust/`](../examples/downstream-rust/README.md)

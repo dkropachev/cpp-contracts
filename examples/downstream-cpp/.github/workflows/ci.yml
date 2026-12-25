@@ -7,22 +7,31 @@ on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:
   schedule:
-    # Run wider multi-profile (c++23/c++26 x dev/debug/release) verification nightly.
+    # Run the wider multi-profile (c++23/c++26 x dev/debug/release) suite nightly
+    # instead of blocking every pull request.
     - cron: "0 5 * * *"
+
+permissions:
+  contents: read
 
 jobs:
   build-and-test:
-    name: Ordinary C++ build and unit tests
+    name: Ordinary C++ build and unit tests (no proof tools)
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - name: Compile and run unit tests (no proof tools)
-        run: |
-          mkdir -p build
-          clang++ -std=c++23 -c src/math_ops.cc -o build/math_ops.o
-          clang++ -std=c++23 build/math_ops.o tests/test_math.cc -o build/test_math
-          ./build/test_math
+      - name: Restore warm C++ build cache
+        uses: actions/cache@v4
+        with:
+          path: build
+          key: cpp-build-${{ runner.os }}-${{ hashFiles('src/**', 'tests/**') }}
+          restore-keys: |
+            cpp-build-${{ runner.os }}-
+      - name: Compile and run unit tests (no proof tools, no Rust)
+        run: ./scripts/build_and_test.sh
 
   bounded-contract-verification:
     name: Bounded C++ contract verification (c++23-dev)
@@ -30,35 +39,98 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-      - name: Generate compilation database
+      - name: Restore warm proof evidence and compilation cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            .cache/cpp-contracts-evidence
+            build/compile_commands.json
+          key: cpp-contracts-c++23-dev-${{ hashFiles('src/**', 'contracts/profiles.json') }}
+          restore-keys: |
+            cpp-contracts-c++23-dev-
+      - name: Generate container-scoped compilation database
         run: |
           mkdir -p build
-          python3 -c 'import json, pathlib; root=str(pathlib.Path.cwd()); pathlib.Path("build/compile_commands.json").write_text(json.dumps([{"directory": root, "file": root + "/src/math_ops.cc", "arguments": ["clang++", "-std=c++23", "-c", "src/math_ops.cc", "-o", "build/math_ops.o"]}]))'
+          python3 -c 'import json, pathlib; pathlib.Path("build/compile_commands.json").write_text(json.dumps([{"directory": "/source", "file": "/source/src/math_ops.cc", "arguments": ["clang++", "-std=c++23", "-c", "src/math_ops.cc", "-o", "build/math_ops.o"]}], indent=2) + "\n")'
       - name: Run bounded contract verification in pinned toolchain image
         env:
           PROOF_IMAGE: ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e
+          CPP_CONTRACTS_VERSION: v0.1.0
         run: |
-          # Unselected profiles remain explicit as unexamined in the report.
+          # Explicit profile selection: c++23-dev only on PRs.
+          # Unselected profiles (c++23-debug, c++23-release, c++26-*) stay explicit as unexamined.
           docker run --rm --user "$(id -u):$(id -g)" \
             -v "$PWD:/source" -w /source \
             -e LIBCLANG_LIBRARY=/usr/local/lib64/libclang.so \
             "$PROOF_IMAGE" \
-            python3 -m cpp_contracts.cli verify \
-              --source-root /source \
-              --compilation-database /source/build/compile_commands.json \
-              --profiles /opt/cpp-contracts/profiles.json \
-              --toolchain-lock /opt/cpp-contracts/toolchain.lock.json \
-              --profile c++23-dev \
-              --include-prefix src \
-              --rattle-root /opt/rattle/rattle \
-              --antt /usr/local/bin/antt \
-              --antt-core /usr/local/bin/antt-core \
-              --bazel /usr/local/bin/bazel \
-              --output-directory /source/build/contracts-pr
+            bash -euo pipefail -c '
+              python3 -m pip install --no-cache-dir --target /tmp/cpp-contracts-pkg \
+                "git+https://github.com/dkropachev/cpp-contracts.git@${CPP_CONTRACTS_VERSION}"
+              PYTHONPATH=/tmp/cpp-contracts-pkg python3 -m cpp_contracts.cli verify \
+                --source-root /source \
+                --compilation-database /source/build/compile_commands.json \
+                --profiles /source/contracts/profiles.json \
+                --toolchain-lock /opt/cpp-contracts/toolchain.lock.json \
+                --profile c++23-dev \
+                --include-prefix src \
+                --rattle-root /opt/rattle/rattle \
+                --antt /usr/local/bin/antt \
+                --antt-core /usr/local/bin/antt-core \
+                --bazel /usr/local/bin/bazel \
+                --output-directory /source/build/contracts-pr
+            '
       - name: Retain immutable proof evidence
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: cpp-contract-evidence-${{ github.run_id }}
+          name: cpp-contract-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: build/contracts-pr
           retention-days: 14
+
+  wider-nightly-verification:
+    name: Wider multi-profile C++ verification (nightly / release)
+    if: ${{ github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - name: Generate container-scoped compilation database
+        run: |
+          mkdir -p build
+          python3 -c 'import json, pathlib; pathlib.Path("build/compile_commands.json").write_text(json.dumps([{"directory": "/source", "file": "/source/src/math_ops.cc", "arguments": ["clang++", "-std=c++23", "-c", "src/math_ops.cc", "-o", "build/math_ops.o"]}], indent=2) + "\n")'
+      - name: Run wider multi-profile verification in pinned toolchain image
+        env:
+          PROOF_IMAGE: ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e
+          CPP_CONTRACTS_VERSION: v0.1.0
+        run: |
+          # Nightly / release lane expands across dialects and optimization modes.
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "$PWD:/source" -w /source \
+            -e LIBCLANG_LIBRARY=/usr/local/lib64/libclang.so \
+            "$PROOF_IMAGE" \
+            bash -euo pipefail -c '
+              python3 -m pip install --no-cache-dir --target /tmp/cpp-contracts-pkg \
+                "git+https://github.com/dkropachev/cpp-contracts.git@${CPP_CONTRACTS_VERSION}"
+              PYTHONPATH=/tmp/cpp-contracts-pkg python3 -m cpp_contracts.cli verify \
+                --source-root /source \
+                --compilation-database /source/build/compile_commands.json \
+                --profiles /source/contracts/profiles.json \
+                --toolchain-lock /opt/cpp-contracts/toolchain.lock.json \
+                --profile c++23-dev \
+                --profile c++23-debug \
+                --profile c++23-release \
+                --profile c++26-dev \
+                --include-prefix src \
+                --rattle-root /opt/rattle/rattle \
+                --antt /usr/local/bin/antt \
+                --antt-core /usr/local/bin/antt-core \
+                --bazel /usr/local/bin/bazel \
+                --output-directory /source/build/contracts-nightly
+            '
+      - name: Retain immutable nightly proof evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpp-contract-evidence-nightly-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/contracts-nightly
+          retention-days: 30
