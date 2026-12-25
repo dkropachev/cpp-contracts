@@ -8,32 +8,42 @@ it does not satisfy that acceptance criterion.
 `cpp_contracts.executable.pilot.assess_components` invokes the existing fresh
 source-contract and independent AST-model preservation APIs. Select actual
 canonical Clang identities with immutable `Target(profile_id, target_id, role)`
-values. The APIs reparse the original C++ under its real compilation context,
-generate obligations, and invoke actual AnTT and both kernels. Their source,
-contract, IR, dependency, profile and implementation bindings must agree.
+values (`target_id` must match `clang:<64-lowercase-hex>`). The APIs reparse
+the original C++ under its real compilation context, generate obligations, and
+invoke actual AnTT and both kernels. Their source, contract, IR, dependency,
+profile, strategy, AnTT tool, and implementation bindings must agree.
 Historical JSON and claimed proof statuses are not accepted as input.
 
 The fresh output must be inside the source repository's build directory. It
 contains both complete component reports, encoded models/theorems, checker logs
 and a `pilot.json` join. The shared run manifest finishes with exit code 1 and
 the executable outcome remains `unproved`, even when both component obligations
-check. Component tool errors retain exit code 2. Interrupted, stale or failed
-invocations cannot reuse earlier outputs.
+check. Component or top-level preservation tool errors retain exit code 2.
+Interrupted, stale or failed invocations cannot reuse earlier outputs. Each
+report records `source_revision`, `source_dirty`, `obligation_locations`,
+`unexamined_profiles`, explicit `unsupported_boundaries`,
+`conditional_boundaries`, `limitations`, and structured `progress`
+(`outcome: "unproved"`, `discharged_by_safety: false`).
 Pass the same explicit `targets` to `require_current_components`. It rebuilds
-the join from both retained reports, rechecks each selected source binding
-and compares the retained files and current inputs. This is a freshness
-check. Authentication of historical proof results remains outside its scope.
+the join from both retained reports, checks retained `input-ir.json` and
+`input-contracts.json` against `inputs_fingerprint`, rechecks each selected
+source binding, verifies no symlinks redirect evidence or `proof-cache`, and
+compares the retained files and current inputs. This is a freshness check.
+Authentication of historical proof results remains outside its scope.
 
 `assess_source_scope` prepares an obligation map through the public lifetime
 extraction and typed-contract APIs. It retains the complete fresh IR and typed
 contracts, selected canonical targets, actual source references, supporting
-definitions and source-located unsupported obligations. Supporting definitions
-remain outside annotation scope. An empty lowered dependency list does not
-establish closure when source lowering stopped. Missing source references stay
+definitions, `assumed_dependencies` (any `used_as_axiom` edge),
+`unsupported_definitions`, `closure_complete`, and source-located
+`obligation_locations`. Supporting definitions remain outside annotation scope.
+An empty lowered dependency list does not establish closure when source lowering
+stopped (`closure_complete` remains `false`). Missing source references stay
 explicit. The output has no checked theorems or executable, and its completed
 run returns 1. Pass the same explicit `targets` to `require_current_source_scope`.
 It reparses the inputs and compares the retained IR, typed contracts and
-complete map, including target roles, assumptions and pending obligations. The shared source APIs use Clang/native AST
+complete map, including target roles, boundaries, assumptions, structured
+progress, and pending obligations. The shared source APIs use Clang/native AST
 tooling. Neither pilot API checks a theorem, builds Rattle MIR/backend artifacts
 or executes the pilot, and an extracted body is not a proof.
 
@@ -44,18 +54,35 @@ The producer/Run exited 1 with an unproved map; the controller separately
 failed cleanup parsing with exit 2, preserved alongside an independent absence
 receipt. No source-to-executable edge was proved.
 
-`check_composition_inputs` consumes the public #17 `revalidate_composed` API,
-which also invokes #15's public source-operand freshness check. The selected
-canonical target and profile must match the actual retained source relation.
-It reports currentness of scoped scalar source/call/ABI model components only,
-with an always-unproved executable outcome. It does not manufacture missing
-literal `Compiles`/`IsBuiltFrom`, object/link, entry or process witnesses. The
-scalar fixture's source relation cannot fill the stateful gate's source edge.
-Saved composition inputs also bind the installed implementation and model path.
+`check_composition_inputs`, `check_literal_composition_inputs`, and
+`check_interface_composition_inputs` consume the public #17 revalidators
+(`revalidate_composed`, `revalidate_literal_composition`, and
+`revalidate_interface_composition`), enforcing exact canonical `Target`
+matching across all internal source bindings, refusing promoted non-`unproved`
+outcomes, surfacing explicit `role_limitation` (so a scalar fixture cannot
+supply the stateful gate pilot), and preserving structured progress and
+unsupported/conditional boundaries. They do not manufacture missing literal
+`Compiles`/`IsBuiltFrom`, object/link, entry or process witnesses. Saved
+composition inputs also bind the installed implementation and model path.
 After a normal dependency installation, compose a fresh report through the
 public API from retained evidence; do not rewrite historical paths or identity
 fields. The source component must still pass its public freshness check under
 its actual dependency installation.
+
+`compose_evidence_chain`, `validate_evidence_chain`, and
+`invalidated_chain_reasons` join and cross-check all retained pilot stages
+(`pilot-component-assessment`, #16 `codegen-development-assessment` via
+`require_current_artifacts`, #16 `literal-artifact-compilation-certificate` via
+`require_current_certificate`, #17 composition reports and live revalidators,
+and live ELF executable bytes on disk) into one fingerprinted provenance
+envelope. Every cross-stage source, contract, type-contract, dependency, IR,
+profile, toolchain, AnTT binary/library, backend preset/flag, compiler/Rattle/
+external model, ABI, ordered link-input, and ELF byte digest is verified. Any
+mutation (including a 1-byte flip in an unexecuted ELF tail, a symlinked
+binary, a dirty tree under `require_clean_revision=True`, or a rehashed claim
+promoting `outcome` or discharging `progress`) is rejected. The chain outcome
+is strictly unpromotable (`unproved`, `unsupported`, or `tool-error`) while
+required executable preservation witnesses remain pending.
 
 The current API does not generate an executable, a whole-program verdict or a
 process contract. Required next integrations are the full IR/MIR relation,
@@ -85,6 +112,7 @@ ordinary, supporting and native lifecycle definitions. A lowered call can
 identify an implicit destructor even when its name never appears in the
 calling expression. Each absent lowered target stays in
 `unresolved_dependencies` with its caller and original classification.
-`unselected_references` retains missing source references separately. Duplicate
-definition identities prevent mapping. An empty list of missing edges cannot
-establish completeness when lowering itself is unsupported.
+`unselected_references` retains missing source references separately.
+`assumed_dependencies` records any dependency marked `used_as_axiom`.
+Duplicate definition identities prevent mapping. An empty list of missing edges
+cannot establish completeness when lowering itself is unsupported.
