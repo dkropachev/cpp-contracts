@@ -82,7 +82,12 @@ def _extract_tool_identity(tools, lock, proof_scope):
 
 
 def _stage_summary(unit, checks, proof_scope):
-    s2m_status = "checked" if unit["extraction_status"] == "extracted" else unit["extraction_status"]
+    if unit["extraction_status"] != "extracted":
+        s2m_status = unit["extraction_status"]
+    elif unit["closure_status"] != "extracted":
+        s2m_status = unit["closure_status"]
+    else:
+        s2m_status = "checked"
     sc = checks.get("source_contract")
     sc_kernel = checks.get("source_contract_kernel")
     if sc is None:
@@ -109,17 +114,22 @@ def _stage_summary(unit, checks, proof_scope):
         "source_to_model": {
             "status": s2m_status,
             "language": unit["language"],
+            "closure_status": unit["closure_status"],
             "receipt": unit["source_receipt"],
         },
         "source_contract": {
             "status": sc_status,
             "elaboration": sc["status"] if sc else None,
             "kernels": sc_kernel["status"] if sc_kernel else None,
+            "contract_fingerprint": unit["contract"]["contract_fingerprint"],
+            "kernel_log_sha256": sc_kernel.get("log_sha256") if sc_kernel else None,
         },
         "ir_to_rattle_mir": {
             "status": mir_status,
             "mir_check": mir["status"] if mir else None,
             "action_graph": graph["status"] if graph else None,
+            "retained_artifacts": mir.get("retained_artifacts") if mir else None,
+            "selected_verdict": graph.get("selected_verdict") if graph else None,
         },
     }
 

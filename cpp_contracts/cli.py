@@ -44,7 +44,7 @@ def parser():
             sub.add_argument("--backend", choices=("dev", "o3"), default="dev")
             sub.add_argument("--whole-program", action="store_true")
             sub.add_argument("--allow-backend-fallback", action="store_true")
-            sub.add_argument("--strategy", choices=("scalar", "lifetime", "async", "state-preservation"), default="scalar")
+            sub.add_argument("--strategy", choices=("scalar", "shared", "lifetime", "async", "state-preservation"), default="scalar")
             sub.add_argument("--source-components", action="store_true",
                              help="check source components only; never returns proved or exit 0")
             sub.add_argument("--expected-outcomes", type=Path,
@@ -315,8 +315,8 @@ def _validate_incremental_options(options, run, *, target_dir=None, cpp_mode=Fal
     if options.evidence_store is None:
         return
     if cpp_mode:
-        if options.strategy != "scalar":
-            raise RunError("incremental --evidence-store currently supports only --strategy scalar")
+        if options.strategy not in {"scalar", "shared"}:
+            raise RunError("incremental --evidence-store currently supports only --strategy scalar or shared")
         if options.suite is not None:
             raise RunError("proof suites cannot be combined with --evidence-store")
         if options.selected_definition:
@@ -349,6 +349,8 @@ def run_verify(options, run):
     strategy = verification_strategy(options)
     _validate_incremental_options(options, run, cpp_mode=True)
     evidence = getattr(strategy, "source_evidence", None)
+    if options.strategy == "shared" and (suite is not None or selection["selected_definitions"] is not None):
+        raise RunError("shared scalar strategy does not accept suites or selected definitions")
     incremental_request = (
         {
             "evidence_store": str(options.evidence_store.resolve()),
@@ -360,6 +362,7 @@ def run_verify(options, run):
         else {"cache_policy": "fresh extraction and checker outputs; no successful-result reuse"}
     )
     run.manifest["verification_request"] = {"strategy": options.strategy,
+        **({"language": "cpp"} if options.strategy == "shared" else {}),
         "proof_scope": "source-contracts" if options.source_components else "full",
         "backend": {"preset": backend.preset, "whole_program": backend.whole_program, "fallback": backend.fallback},
         "build_resources": {"jobs": resources.jobs, "memory_mb": resources.memory_mb},
@@ -419,6 +422,29 @@ def run_verify(options, run):
 
     check_options = {**inventory_options(options), **selection, "strategy": strategy, "source_evidence": evidence,
                      "counterexamples": counterexamples}
+    if options.strategy == "shared":
+        from .shared.cpp_adapter import extract_cpp_shared_input
+        from .shared.verify import assess_shared_source, verify_shared_source
+        check = assess_shared_source if options.source_components else verify_shared_source
+        proof_directory = run.directory / "proofs"
+        inv_opts = inventory_options(options)
+        result = check(
+            lambda: extract_cpp_shared_input(*inputs, **inv_opts),
+            options.toolchain_lock,
+            proof_directory,
+            tools,
+            counterexamples=counterexamples,
+            checked_targets=selection["checked_targets"],
+        )
+        run.add("shared-input.json", read_json(proof_directory / "shared-input.json"))
+        run.add("verification.json", result)
+        if result["status"] == "tool-error" or any(
+            p["status"] == "tool-error" or any(f["outcome"] == "tool-error" for f in p["functions"])
+            for p in result["profiles"]
+        ):
+            return 2
+        selected = [p for p in result["profiles"] if p["id"] in options.selected_profiles]
+        return 0 if result["status"] == "proved" and selected and all(p["status"] == "checked" for p in selected) else 1
     if suite:
         from .suites import run_suite
         suite_result = run_suite(suite, *inputs, run.directory / "suite", tools, **check_options)
@@ -517,9 +543,9 @@ def verification_suite(options):
 def verification_strategy(options):
     """Only installed, named integrations; input cannot import executable plugins."""
     outcomes = read_json(options.expected_outcomes) if options.expected_outcomes else None
-    if options.strategy == "scalar":
+    if options.strategy in {"scalar", "shared"}:
         if outcomes is not None or options.async_factor_target:
-            raise RunError("scalar strategy accepts neither expected outcomes nor async factor targets")
+            raise RunError(f"{options.strategy} strategy accepts neither expected outcomes nor async factor targets")
         return None
     if options.strategy != "async" and options.async_factor_target:
         raise RunError("async factor targets require the async strategy")

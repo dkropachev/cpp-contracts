@@ -169,6 +169,8 @@ def overview(report, ir=None, shared_input=None):
                     detail.update(source_revision=binding.get("source_revision"), source_dirty=binding.get("source_dirty"),
                                   external_assumptions=binding.get("external_assumptions", []),
                                   checks={key: value.get("status") for key, value in function.get("checks", {}).items()})
+                    if "evidence_stages" in function:
+                        detail["evidence_stages"] = function["evidence_stages"]
                     if kind == "shared-verification-report":
                         unit_candidates = [
                             u for p in (shared_input or {}).get("profiles", []) if p.get("id") == profile["id"]
@@ -255,6 +257,10 @@ def render_text(report):
         lines.append("Omitted partial proof artifacts: " + ", ".join(report["omitted_partial_proof_artifacts"]))
     for stage in report["stages"]:
         lines.append(stage["kind"] + ": " + str(stage["status"] or "recorded"))
+        if stage.get("language"):
+            lines.append("  language: " + str(stage["language"]))
+        if stage.get("guarantee_level"):
+            lines.append("  guarantee level: " + str(stage["guarantee_level"]))
         if stage.get("source_revision"):
             lines.append("  revision: " + str(stage["source_revision"]) + ", dirty=" + str(stage.get("source_dirty")))
         if stage["kind"] == "ci-baseline" and stage.get("revision"):
@@ -372,6 +378,9 @@ def render_text(report):
                     lines.append("      assumption: " + str(assumption))
                 for name, state in function["checks"].items():
                     lines.append("      " + name + ": " + str(state))
+                for stage_name, stage_info in (function.get("evidence_stages") or {}).items():
+                    if isinstance(stage_info, dict) and "status" in stage_info:
+                        lines.append("      stage " + stage_name + ": " + str(stage_info["status"]))
                 for name, path in (function.get("obligations") or {}).items():
                     if path:
                         lines.append("      obligation " + name + ": " + str(path))
