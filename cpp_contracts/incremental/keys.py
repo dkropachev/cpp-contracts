@@ -50,10 +50,11 @@ def build_dependency_graph(bundle):
     }
 
 
-def _dependency_evidence_for_unit(unit, key_map, *, units_by_id=None, compositions=None, allow_modular_summary_reuse=False):
+def _dependency_evidence_for_unit(unit, dep_key_map, *, units_by_id=None, compositions=None, allow_modular_summary_reuse=False, cycle_edges=None):
     items = []
     units_by_id = units_by_id or {}
     compositions = compositions or {}
+    cycle_edges = cycle_edges or set()
     for dep in sorted(unit.get("dependencies", []), key=lambda d: (d["target_id"], d["qualified_name"])):
         dep_tid = dep["target_id"]
         comp = compositions.get((unit["target_id"], dep_tid))
@@ -63,6 +64,8 @@ def _dependency_evidence_for_unit(unit, key_map, *, units_by_id=None, compositio
             and callee_u is not None
             and isinstance(comp, dict)
             and comp.get("checked_call_composition") is True
+            and comp.get("caller_target_id") == unit["target_id"]
+            and comp.get("callee_target_id") == dep_tid
             and comp.get("composition_theorem_sha256")
             and comp.get("new_callee_outcome") == "proved"
         ):
@@ -77,14 +80,17 @@ def _dependency_evidence_for_unit(unit, key_map, *, units_by_id=None, compositio
                 "composition_theorem_sha256": comp["composition_theorem_sha256"],
             })
         else:
-            items.append({
+            entry = {
                 "target_id": dep_tid,
                 "qualified_name": dep["qualified_name"],
                 "kind": dep["kind"],
                 "status": dep["status"],
                 "mode": "full-dependency",
-                "dependency_key": key_map.get(dep_tid),
-            })
+                "dependency_key": dep_key_map.get(dep_tid),
+            }
+            if (unit["target_id"], dep_tid) in cycle_edges:
+                entry["cycle_back_edge"] = True
+            items.append(entry)
     return items
 
 
@@ -213,7 +219,12 @@ def select_affected_contracts(
     """
     current_graph = build_dependency_graph(current_bundle)
     env_fp = _global_env_fingerprint(current_bundle, tool_identity, verifier_identity, proof_scope)
-    prev_env_fp = previous_index.get("global_env_fingerprint") if isinstance(previous_index, dict) else None
+    if not isinstance(previous_index, dict) or (
+        previous_index.get("kind") != "incremental-verification-index"
+        or previous_index.get("schema_version") != 1
+    ):
+        previous_index = None
+    prev_env_fp = previous_index.get("global_env_fingerprint") if previous_index is not None else None
     global_invalidated = previous_index is None or prev_env_fp != env_fp
 
     selections = {}
@@ -240,7 +251,8 @@ def select_affected_contracts(
         p_graph = current_graph["profiles"][pid]
         prev_graph = ((previous_index or {}).get("dependency_graph", {}).get("profiles", {})).get(pid, {})
 
-        # Compute per-unit base keys first, then bind dependency evidence keys.
+        # Compute per-unit base keys first, then recursively bind transitive
+        # dependency evidence keys (falling back to base_key on cycle back-edges).
         units_by_id = {u["target_id"]: u for u in profile["units"]}
         compositions = checked_compositions or {}
         base_keys = {}
@@ -255,13 +267,32 @@ def select_affected_contracts(
             )["key"]
 
         proof_input_keys = {}
-        for unit in profile["units"]:
+        visiting = set()
+
+        def _compute_full_key(tid):
+            if tid in proof_input_keys:
+                return proof_input_keys[tid]
+            unit = units_by_id[tid]
+            visiting.add(tid)
+            dep_key_map = {}
+            cycle_edges = set()
+            for dep in sorted(unit.get("dependencies", []), key=lambda d: (d["target_id"], d["qualified_name"])):
+                dep_tid = dep["target_id"]
+                if dep_tid in units_by_id:
+                    if dep_tid in visiting:
+                        dep_key_map[dep_tid] = base_keys[dep_tid]
+                        cycle_edges.add((tid, dep_tid))
+                    else:
+                        dep_key_map[dep_tid] = _compute_full_key(dep_tid)["key"]
+                else:
+                    dep_key_map[dep_tid] = None
             dep_ev = _dependency_evidence_for_unit(
                 unit,
-                base_keys,
+                dep_key_map,
                 units_by_id=units_by_id,
                 compositions=compositions,
                 allow_modular_summary_reuse=allow_modular_summary_reuse,
+                cycle_edges=cycle_edges,
             )
             info = compute_proof_input_key(
                 current_bundle,
@@ -272,8 +303,13 @@ def select_affected_contracts(
                 proof_scope=proof_scope,
                 dependency_evidence=dep_ev,
             )
-            info["base_key"] = base_keys[unit["target_id"]]
-            proof_input_keys[unit["target_id"]] = info
+            info["base_key"] = base_keys[tid]
+            visiting.remove(tid)
+            proof_input_keys[tid] = info
+            return info
+
+        for unit in profile["units"]:
+            _compute_full_key(unit["target_id"])
 
         all_ids = [u["target_id"] for u in profile["units"]]
         broaden_reason = None

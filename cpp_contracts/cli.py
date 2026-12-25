@@ -62,6 +62,12 @@ def parser():
                              help="lifetime strategy JSON map from canonical loop IDs to bounds 0..8")
             sub.add_argument("--suite", type=Path,
                              help="declarative Suite plan; runs the installed full-verification suite API")
+            sub.add_argument("--evidence-store", type=Path,
+                             help="immutable checked-evidence directory separate from build artifacts (#49)")
+            sub.add_argument("--previous-index", type=Path,
+                             help="previous incremental index.json for conservative affected-contract selection (#49)")
+            sub.add_argument("--max-workers", type=int, default=2,
+                             help="bounded concurrent prover jobs for incremental verification (1..16)")
     for command in ("scaffold", "lint"):
         sub = commands.add_parser(command)
         inputs = sub.add_mutually_exclusive_group(required=True)
@@ -301,6 +307,33 @@ def contract_inventory_exit(original, run):
     return None
 
 
+def _validate_incremental_options(options, run, *, target_dir=None, cpp_mode=False):
+    if options.previous_index is not None and options.evidence_store is None:
+        raise RunError("--previous-index requires --evidence-store")
+    if type(options.max_workers) is not int or not (1 <= options.max_workers <= 16):
+        raise RunError("--max-workers must be an integer between 1 and 16")
+    if options.evidence_store is None:
+        return
+    if cpp_mode:
+        if options.strategy != "scalar":
+            raise RunError("incremental --evidence-store currently supports only --strategy scalar")
+        if options.suite is not None:
+            raise RunError("proof suites cannot be combined with --evidence-store")
+    if options.checked_target:
+        raise RunError("--checked-target cannot be combined with --evidence-store")
+    raw_store = Path(options.evidence_store)
+    if raw_store.is_symlink():
+        raise RunError("--evidence-store must not be a symlink")
+    store_resolved = raw_store.resolve()
+    run_dir = run.directory.resolve()
+    if store_resolved == run_dir or store_resolved.is_relative_to(run_dir) or run_dir.is_relative_to(store_resolved):
+        raise RunError("--evidence-store must be separate from output-directory")
+    if target_dir is not None:
+        td = Path(target_dir).resolve()
+        if store_resolved == td or store_resolved.is_relative_to(td) or td.is_relative_to(store_resolved):
+            raise RunError("--evidence-store must be separate from build target-dir")
+
+
 def run_verify(options, run):
     from .contracts import lint
     from .inventory import inventory
@@ -312,14 +345,25 @@ def run_verify(options, run):
     selection = verification_selection(options)
     suite = verification_suite(options)
     strategy = verification_strategy(options)
+    _validate_incremental_options(options, run, cpp_mode=True)
     evidence = getattr(strategy, "source_evidence", None)
+    incremental_request = (
+        {
+            "evidence_store": str(options.evidence_store.resolve()),
+            "previous_index": str(options.previous_index.resolve()) if options.previous_index else None,
+            "max_workers": options.max_workers,
+            "cache_policy": "immutable checked-evidence reuse bound to versioned proof_input_key; fresh extraction",
+        }
+        if options.evidence_store is not None
+        else {"cache_policy": "fresh extraction and checker outputs; no successful-result reuse"}
+    )
     run.manifest["verification_request"] = {"strategy": options.strategy,
         "proof_scope": "source-contracts" if options.source_components else "full",
         "backend": {"preset": backend.preset, "whole_program": backend.whole_program, "fallback": backend.fallback},
         "build_resources": {"jobs": resources.jobs, "memory_mb": resources.memory_mb},
         **selection, "builtin_targets": list(options.builtin_target),
         "suite": suite.name if suite else None,
-        "cache_policy": "fresh extraction and checker outputs; no successful-result reuse"}
+        **incremental_request}
     run.save()
     # Retain ordinary source/annotation rejection before entering a backend
     # whose exceptions also cover genuine proof-tool failures. The backend
@@ -340,8 +384,39 @@ def run_verify(options, run):
     # Verification always extracts current original source and requires a new
     # evidence directory. An arbitrary pre-generated program cannot enter here.
     inputs = (options.source_root, options.compilation_database, options.profiles, options.toolchain_lock)
+    counterexamples = read_json(options.counterexamples) if options.counterexamples else None
+    if options.evidence_store is not None:
+        from .incremental import verify_incremental
+        from .shared.cpp_adapter import extract_cpp_shared_input
+
+        def extract_fn():
+            return extract_cpp_shared_input(*inputs, **inventory_options(options))
+
+        proof_directory = run.directory / "proofs"
+        result, index_data = verify_incremental(
+            extract_fn,
+            options.toolchain_lock,
+            proof_directory,
+            tools,
+            evidence_store=options.evidence_store,
+            previous_index=options.previous_index,
+            max_workers=options.max_workers,
+            proof_scope="source-contracts" if options.source_components else "full",
+            counterexamples=counterexamples,
+        )
+        run.add("shared-input.json", read_json(proof_directory / "shared-input.json"))
+        run.add("index.json", index_data)
+        run.add("verification.json", result)
+        if result["status"] == "tool-error" or any(
+            p["status"] == "tool-error" or any(f["outcome"] == "tool-error" for f in p["functions"])
+            for p in result["profiles"]
+        ):
+            return 2
+        selected = [p for p in result["profiles"] if p["id"] in options.selected_profiles]
+        return 0 if result["status"] == "proved" and selected and all(p["status"] == "checked" for p in selected) else 1
+
     check_options = {**inventory_options(options), **selection, "strategy": strategy, "source_evidence": evidence,
-                     "counterexamples": read_json(options.counterexamples) if options.counterexamples else None}
+                     "counterexamples": counterexamples}
     if suite:
         from .suites import run_suite
         suite_result = run_suite(suite, *inputs, run.directory / "suite", tools, **check_options)
@@ -460,8 +535,19 @@ def run_verify_rust(options, run):
 
     if options.timeout < 1:
         raise RunError("checker timeout must be positive")
+    _validate_incremental_options(options, run, target_dir=options.target_dir, cpp_mode=False)
     backend = BackendConfig(options.backend, options.whole_program, options.allow_backend_fallback)
     resources = BuildResources(options.build_jobs, options.build_memory_mb)
+    incremental_request = (
+        {
+            "evidence_store": str(options.evidence_store.resolve()),
+            "previous_index": str(options.previous_index.resolve()) if options.previous_index else None,
+            "max_workers": options.max_workers,
+            "cache_policy": "immutable checked-evidence reuse bound to versioned proof_input_key; fresh Rust MIR extraction",
+        }
+        if options.evidence_store is not None
+        else {"cache_policy": "fresh Rust MIR extraction and checker outputs; no successful-result reuse"}
+    )
     run.manifest["verification_request"] = {
         "language": "rust",
         "package": options.package,
@@ -470,7 +556,7 @@ def run_verify_rust(options, run):
         "proof_scope": "source-contracts" if options.source_components else "full",
         "backend": {"preset": backend.preset, "whole_program": backend.whole_program, "fallback": backend.fallback},
         "build_resources": {"jobs": resources.jobs, "memory_mb": resources.memory_mb},
-        "cache_policy": "fresh Rust MIR extraction and checker outputs; no successful-result reuse",
+        **incremental_request,
     }
     run.save()
 
@@ -522,7 +608,7 @@ def run_verify_rust(options, run):
     proof_directory = run.directory / "proofs"
     if options.evidence_store is not None:
         from .incremental import verify_incremental
-        result, _ = verify_incremental(
+        result, index_data = verify_incremental(
             extract_fn,
             options.toolchain_lock,
             proof_directory,
@@ -533,6 +619,7 @@ def run_verify_rust(options, run):
             proof_scope="source-contracts" if options.source_components else "full",
             counterexamples=counterexamples,
         )
+        run.add("index.json", index_data)
     else:
         check = assess_shared_source if options.source_components else verify_shared_source
         result = check(
