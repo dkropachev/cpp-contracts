@@ -15,6 +15,7 @@ on:
       - "tests/test_rust_extractor.py"
       - "tests/test_cross_language_verification.py"
       - "tests/test_incremental_verification.py"
+      - "tests/test_incremental_rust.py"
       - "tests/test_packaging_and_examples.py"
       - "pyproject.toml"
       - "docs/compatibility.json"
@@ -37,6 +38,7 @@ on:
       - "tests/test_rust_extractor.py"
       - "tests/test_cross_language_verification.py"
       - "tests/test_incremental_verification.py"
+      - "tests/test_incremental_rust.py"
       - "tests/test_packaging_and_examples.py"
       - "pyproject.toml"
       - "docs/compatibility.json"
@@ -84,6 +86,7 @@ jobs:
           python3 -m unittest \
             tests/test_shared_interface.py \
             tests/test_incremental_verification.py \
+            tests/test_incremental_rust.py \
             tests/test_packaging_and_examples.py -v
 
   rust-bounded-proof:

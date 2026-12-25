@@ -178,7 +178,10 @@ functions, narrowed visibility and previously examined profiles that disappear.
 Unchanged pending entries remain explicit backlog. Completing annotations does
 not prove them. Current source, contract, dependency, model/proof bytes, profile
 definitions and toolchain identities participate in the coverage fingerprints.
-There is no successful-result cache in the unified CLI.
+The annotation completion gate (`check`) and default `verify` mode never reuse a
+previous run's success; opt-in incremental verification (`--evidence-store`)
+reuses only immutable checked evidence bound to a versioned `proof_input_key`
+as described below.
 
 Use `--configuration` pairs when the historical baseline covers distinct actual
 profile databases. Retain all previously examined profiles; a single-profile
@@ -226,14 +229,14 @@ The backend configuration participates in the generated manifest and proof-tool
 identity. There are no arbitrary compiler flags or dynamic plugin imports.
 
 `--build-jobs` and `--build-memory-mb` select the installed immutable
-`BuildResources` scheduling configuration (defaults2/12000). The allowed ranges
-are1..256 jobs and128..1048576 MiB. Nondefault scheduling is bound in tool identity
+`BuildResources` scheduling configuration (defaults 2/12000). The allowed ranges
+are 1..256 jobs and 128..1048576 MiB. Nondefault scheduling is bound in tool identity
 and checker receipts. These options do not change theorem policy or the pinned
-Rattle rule's12 proof threads.
+Rattle rule's 12 proof threads.
 
 `--source-components` explicitly selects the shared source-component assessment
-instead of the full MIR gate. It always returns a non-proved outcome and exit1
-unless an input/tool error requires exit2. Checked source/kernel/safety/ownership
+instead of the full MIR gate. It always returns a non-proved outcome and exit 1
+unless an input/tool error requires exit 2. Checked source/kernel/safety/ownership
 or AST component receipts are retained without becoming full proofs. The report
 keeps the available per-function outcomes and all actual check statuses.
 `--expected-outcomes PATH` supplies an installed non-scalar strategy's explicit
@@ -263,8 +266,79 @@ are rejected for the other strategy names until those integrations support them.
 
 Each verification run retains actual IR, typed contracts, provenance bindings,
 checker logs, generated obligations and fresh checker outputs. A source-contract
-AnTT theorem alone is insufficient for a source-linked proved outcome. No old
-proof directory or successful report is reused.
+AnTT theorem alone is insufficient for a source-linked proved outcome. Without
+`--evidence-store`, no old proof directory or successful report is reused.
+
+### Incremental verification and checked evidence reuse
+
+Both `verify` (with `--strategy scalar`) and `verify-rust` accept opt-in
+incremental verification flags:
+
+```sh
+python3 -m cpp_contracts verify \
+  --source-root /work/project \
+  --compilation-database /work/project/build/compile_commands.json \
+  --profiles environment/profiles.json --toolchain-lock environment/toolchain.lock.json \
+  --profile c++23-dev --include-prefix src \
+  --rattle-root /opt/rattle/rattle \
+  --antt /usr/local/bin/antt --antt-core /usr/local/bin/antt-core \
+  --bazel /usr/local/bin/bazel \
+  --evidence-store /work/cache/contracts-evidence \
+  --previous-index /work/project/build/contracts/verify-001/index.json \
+  --max-workers 2 \
+  --output-directory /work/project/build/contracts/verify-002
+```
+
+- `--evidence-store PATH` selects a separate immutable checked-evidence directory.
+  It must not be a symlink and must not overlap `--output-directory` or a Rust
+  `--target-dir`. In C++ `verify`, it currently requires `--strategy scalar` and
+  cannot be combined with `--suite`, `--checked-target` or `--selected-definition`.
+- `--previous-index PATH` supplies a prior run's `index.json` (`incremental-verification-index`)
+  for conservative affected-contract selection across callers and callees. It
+  requires `--evidence-store`. Corrupt or missing index files fall back
+  conservatively to full scope.
+- `--max-workers N` bounds concurrent prover jobs (`1..16`, default `2`).
+
+Every incremental run still performs fresh source/IR extraction and revalidates
+source, contract, dependency, profile, compiler, verifier and proof-tool
+identities before and after checking. Each evidence entry is strictly keyed by
+its versioned `proof_input_key` and integrity digest; any change in source,
+contract, dependency, semantic model, profile, compiler or proof tool causes a
+cache miss and fresh re-verification. Tampered, corrupt, symlinked, wrong-scope
+or non-passing records are rejected, and failed or interrupted runs never
+persist or surface stale cached success. Each incremental run retains
+`shared-input.json`, `index.json` and `verification.json` (`shared-verification-report`).
+
+### Rust contract verification (`verify-rust`)
+
+`verify-rust` verifies a Rust crate's `#[contract(...)]` annotations through the
+pinned nightly `rustc_driver` and shared Rattle/AnTT scalar backend without
+requiring Clang or C++ inventory:
+
+```sh
+python3 -m cpp_contracts verify-rust \
+  --manifest-path /work/crate/Cargo.toml \
+  --package my_crate \
+  --profile dev \
+  --declared-profile rust-dev --declared-profile rust-release \
+  --target-dir /work/crate/build/rust-target \
+  --driver-binary /work/cpp-contracts/rust/driver/target/debug/cpp-contracts-rustc-driver \
+  --toolchain-lock environment/toolchain.lock.json \
+  --rattle-root /opt/rattle/rattle \
+  --antt /usr/local/bin/antt --antt-core /usr/local/bin/antt-core \
+  --bazel /usr/local/bin/bazel \
+  --output-directory /work/crate/build/contracts/rust-verify-001
+```
+
+Repeat `--feature` (or pass `--no-default-features`) to select crate features,
+`--declared-profile` to keep unselected profiles explicitly `unexamined` in the
+report, and `--checked-target PROFILE=CANONICAL_ID_OR_QUALIFIED_NAME` to bound
+proof work within an extracted profile (cannot be combined with `--evidence-store`).
+`--toolchain` defaults to `nightly-2026-08-20`. Backend, scheduling,
+`--source-components`, `--counterexamples` and incremental options
+(`--evidence-store`, `--previous-index`, `--max-workers`) follow the same exit
+codes and freshness rules as `verify`. See [packaging](packaging.md) and
+[downstream CI](downstream-ci.md) for the `cargo-contracts` wrapper and CI lanes.
 
 ```sh
 python3 -m cpp_contracts report \
@@ -278,16 +352,21 @@ python3 -m cpp_contracts report \
 source status `not-revalidated` and current proof status `unproved`. It never
 reruns extraction or a kernel, authenticates an untrusted report producer, or
 certifies current source. Use a new checking invocation for current results.
-An unfinished, interrupted or tool-error run remains incomplete; changed/missing
-registered artifacts fail report loading.
+An unfinished, interrupted or tool-error run remains incomplete and omits any
+retained partial proof or incremental-index artifacts (`checked-verification`,
+`source-contract-assessment`, `source-proof-suite`, `shared-verification-report`,
+`incremental-verification-index`) from display; changed/missing registered
+artifacts fail report loading.
 Running manifests cannot carry an exit code. Interrupted and tool-error
 manifests must retain exits 130 and 2 respectively; inconsistent state/code
 records are malformed input and return exit 2.
 The reader supports historical scalar/record IR versions 1/2 and the installed
-record-lifetime v4 dialect. Version 4 is checked by its installed structural
-validator, including the exact semantics identity. Historical versions 1/2 have
-metadata and identity checks, not complete validation of every legacy node rule.
-Unknown versions, missing function identities and malformed v4 IR return exit 2.
+record-lifetime v4/v5/v6 dialects, as well as `shared-verification-input`,
+`shared-verification-report` and `incremental-verification-index`. Versions
+4/5/6 are checked by their installed structural validator, including the exact
+semantics identity. Historical versions 1/2 have metadata and identity checks,
+not complete validation of every legacy node rule. Unknown versions, missing
+function identities and malformed v4/v5/v6 IR return exit 2.
 These checks do not establish source correspondence or authenticate the historical
 producer.
 
@@ -296,10 +375,12 @@ meaning. Source revisions/dirty state, exact profiles and toolchain, typed
 contracts, source-located diagnostics/obligations, internal dependency states,
 trusted components and external assumptions remain in the original artifact
 fields. Text output shows separate annotation/proof counts and explicit profile statuses,
+coverage/baseline summaries, incremental cache/metrics counts when present,
 then each target's source/revision, outcome, assumptions, dependency closure,
 check statuses and generated obligation paths. The JSON preserves the complete
-underlying artifacts. Missing matching IR dependency evidence is labelled
-`not-recorded`; display does not manufacture a closure claim. Digests establish identities, not semantic proofs.
+underlying artifacts. Missing matching IR or shared-input dependency evidence is
+labelled `not-recorded`; display does not manufacture a closure claim. Digests
+establish identities, not semantic proofs.
 
 ## Bounded PR regressions and manual full verification
 
@@ -333,8 +414,11 @@ with its declared premises. Exit 1 means incomplete suite cases; genuine tool
 errors return 2. Interrupted runs omit partial suite proof results from display.
 The suite API integration is not evidence that the Seastar core suite has passed.
 
-The tooling workflow runs strict source regressions in the pinned base image and
-required proof regressions in a separately configured accepted proof image.
+The C++ tooling workflow (`.github/workflows/contract-checks.yml`) runs strict
+source regressions in the pinned base image and required proof regressions in a
+separately configured accepted proof image, while `.github/workflows/rust-checks.yml`
+runs the separate Rust stable/nightly/bounded-proof lane without Clang (shared
+changes trigger both; see [downstream CI](downstream-ci.md)).
 Pushing a new commit to a pull request cancels its previous automatic tooling
 run. Explicit reruns, pushes to main and manual proof runs remain independent.
 `scripts/ci.py` fails when a required test skips, is an expected failure, fails or errors; missing proof

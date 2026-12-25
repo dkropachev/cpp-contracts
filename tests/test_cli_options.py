@@ -163,6 +163,70 @@ class VerificationOptionsTests(unittest.TestCase):
                 self.assertEqual(artifacts['lint.json'], failed)
                 self.assertEqual(artifacts['coverage.json']['diagnostics'], failed['diagnostics'])
 
+    def test_selected_definition_is_rejected_with_evidence_store(self):
+        store = self.root / 'evidence-store'
+        with patch('cpp_contracts.inventory.inventory') as inventory, contextlib.redirect_stderr(io.StringIO()):
+            code = main([*self.base, '--evidence-store', str(store), '--selected-definition', self.target])
+        self.assertEqual(code, 2)
+        inventory.assert_not_called()
+        manifest, artifacts = load_run(self.root / 'build/result')
+        self.assertEqual(manifest['state'], 'tool-error')
+        self.assertIn('--selected-definition', manifest['diagnostic'])
+        self.assertEqual(artifacts, {})
+
+    def test_non_incremental_top_level_tool_error_returns_exit_2(self):
+        options = self.options()
+        output = self.root / 'build/top-tool-error'
+        run = Run(output, self.root, 'verify')
+        inventory = {'kind': 'source-inventory', 'schema_version': 1,
+                     'profiles': [{'id': 'c++23-dev', 'status': 'inventoried', 'functions': []}]}
+        tool_error_report = {'kind': 'checked-verification', 'schema_version': 1, 'status': 'tool-error',
+                             'profiles': [{'id': 'c++23-dev', 'status': 'checked', 'functions': []}]}
+
+        def fake_verify(*arguments, **_kwargs):
+            directory = arguments[4]
+            directory.mkdir()
+            (directory / 'input-ir.json').write_text('{}')
+            (directory / 'input-contracts.json').write_text('{}')
+            return tool_error_report
+
+        with patch('cpp_contracts.inventory.inventory', return_value=inventory), \
+                patch('cpp_contracts.contracts.lint', return_value={'status': 'passed'}), \
+                patch('cpp_contracts.verification.verify', side_effect=fake_verify):
+            self.assertEqual(run_verify(options, run), 2)
+
+    def test_verify_rust_checked_target_rejects_bad_profile_unknown_target_and_duplicates(self):
+        manifest_path = self.root / 'Cargo.toml'
+        manifest_path.write_text('[package]\nname = "demo"\nversion = "0.1.0"\n')
+        tid = 'rustc:' + 'a' * 64
+        preview = {
+            'profiles': [
+                {'id': 'rust-dev', 'status': 'extracted', 'units': [{'qualified_name': 'demo::f', 'target_id': tid}]},
+                {'id': 'rust-release', 'status': 'unexamined', 'units': []},
+            ]
+        }
+        rust_base = [
+            'verify-rust', '--manifest-path', str(manifest_path), '--package', 'demo',
+            '--toolchain-lock', str(self.root / 'lock.json'),
+            '--rattle-root', str(self.root / 'rattle'), '--antt', str(self.root / 'antt'),
+            '--antt-core', str(self.root / 'core'), '--bazel', str(self.root / 'bazel'),
+        ]
+        bad_cases = [
+            ('no-sep', ['--checked-target', 'rust-dev']),
+            ('empty-target', ['--checked-target', 'rust-dev=']),
+            ('unextracted-profile', ['--checked-target', 'rust-release=' + tid]),
+            ('unknown-name', ['--checked-target', 'rust-dev=demo::missing']),
+            ('duplicate-id', ['--checked-target', 'rust-dev=' + tid, '--checked-target', 'rust-dev=demo::f']),
+        ]
+        for label, extra in bad_cases:
+            with self.subTest(case=label), \
+                    patch('cpp_contracts.rust_frontend.extract_rust_shared_input', return_value=preview), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                out = self.root / 'build' / ('rust-' + label)
+                self.assertEqual(main([*rust_base, '--output-directory', str(out), *extra]), 2)
+                manifest, _ = load_run(out)
+                self.assertEqual(manifest['state'], 'tool-error')
+
 
 if __name__ == '__main__':
     unittest.main()
