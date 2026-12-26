@@ -15,6 +15,7 @@ on:
       - "tests/test_shared_interface.py"
       - "tests/test_rust_extractor.py"
       - "tests/test_rust_coverage.py"
+      - "tests/test_rust_dispatch.py"
       - "tests/test_rust_integers.py"
       - "tests/test_rust_data.py"
       - "cpp_contracts/asynchronous/Temporal.antt"
@@ -59,6 +60,7 @@ on:
       - "tests/test_shared_interface.py"
       - "tests/test_rust_extractor.py"
       - "tests/test_rust_coverage.py"
+      - "tests/test_rust_dispatch.py"
       - "tests/test_rust_integers.py"
       - "tests/test_rust_data.py"
       - "cpp_contracts/asynchronous/Temporal.antt"
@@ -128,7 +130,7 @@ jobs:
       - name: Build pinned rustc_driver helper
         run: cargo +nightly-2026-08-20 build --manifest-path rust/driver/Cargo.toml
       - name: Run Rust MIR extraction test in clean interpreter (no Clang or C++ inventory import)
-        run: python3 -m unittest tests/test_rust_extractor.py tests/test_rust_coverage.py tests/test_rust_integers.py tests/test_rust_data.py tests/test_rust_atomics.py tests/test_rust_suspension.py tests/test_rust_refinement.py tests/test_rust_synchronization.py tests/test_rust_ownership.py tests/test_rust_cursor.py tests/test_rust_composition.py tests/test_rust_suites.py -v
+        run: python3 -m unittest tests/test_rust_extractor.py tests/test_rust_coverage.py tests/test_rust_dispatch.py tests/test_rust_integers.py tests/test_rust_data.py tests/test_rust_atomics.py tests/test_rust_suspension.py tests/test_rust_refinement.py tests/test_rust_synchronization.py tests/test_rust_ownership.py tests/test_rust_cursor.py tests/test_rust_composition.py tests/test_rust_suites.py -v
       - name: Run shared schema, incremental, and packaging tests (no Clang)
         run: |
           python3 -m unittest \
@@ -190,7 +192,7 @@ jobs:
             -e PATH="/host-cargo/bin:/usr/local/bin:/usr/bin:/bin" \
             -e PYTHONDONTWRITEBYTECODE=1 \
             "$PROOF_IMAGE" \
-            sh -ec 'test -x /usr/local/bin/antt && test -x /usr/local/bin/antt-core && python3 -m unittest tests.test_rust_source_proofs tests.test_temporal_models tests.test_rust_transfer tests.test_rust_frame tests.test_rust_concurrent tests.test_rust_waker -v'
+            sh -ec 'test -x /usr/local/bin/antt && test -x /usr/local/bin/antt-core && python3 -m unittest tests.test_rust_source_proofs tests.test_rust_dispatch tests.test_temporal_models tests.test_rust_transfer tests.test_rust_frame tests.test_rust_concurrent tests.test_rust_waker -v'
       - name: Run bounded Rust proof path without Clang or C++ extraction
         env:
           PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}

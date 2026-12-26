@@ -47,6 +47,8 @@ def rust_frontend_identity(driver_path=None):
     here = Path(__file__).parent
     files = {
         "rust_frontend/coverage.py": _file_sha256(here / "coverage.py"),
+        "rust_frontend/dispatch.py": _file_sha256(here / "dispatch.py"),
+        "driver/src/dispatch.rs": _file_sha256(REPO_ROOT / "rust/driver/src/dispatch.rs"),
         "driver/src/coverage.rs": _file_sha256(REPO_ROOT / "rust/driver/src/coverage.rs"),
         "rust_frontend/suspension.py": _file_sha256(here / "suspension.py"),
         "rust_frontend/progress.py": _file_sha256(here / "progress.py"),
