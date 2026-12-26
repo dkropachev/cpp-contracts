@@ -1,0 +1,41 @@
+-- The ownership list records initialized owners, newest first. Each pair
+-- carries the initialized byte count and the unique allocation site.
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌
+from exits.Scalar use Expr, eval, truth
+from exits.Collections use Links, nil, link, alive
+from exits.Boundary use publish, success
+
+abbrev room : Links → ℕ → ℕ → Bool
+room nil n cap = false
+room (link k m xs) n cap = cond (eqb n m) (ltb k cap) (room xs n cap)
+
+abbrev written : Links → ℕ → Links
+written nil n = nil
+written (link k m xs) n =
+  cond (eqb n m) (link (publish k (success 1)) m xs) (link k m (written xs n))
+
+pub data Program : Type 0 where
+  decide : Expr → Program → Program → Program
+  acquire : ℕ → ℕ → Program → Program
+  store release : ℕ → Expr → Program → Program
+  finish : ℕ → Expr → Program
+  abort invalid : Program
+
+-- Only process abort dispenses with cleanup. A compiler panic in the
+-- unwind configuration must follow its actual cleanup path to resume.
+abbrev pub accepts : Program → Links → (ℕ → ℕ) → (ℕ → ℕ → Bool) → Bool
+accepts (decide test left right) s env post =
+  cond (truth (eval test env)) (accepts left s env post) (accepts right s env post)
+accepts (acquire n k next) s env post =
+  not (alive s n) && accepts next (link k n s) env post
+accepts (store n cap next) s env post =
+  room s n (eval cap env) && accepts next (written s n) env post
+accepts (release n cap next) nil env post = false
+accepts (release n cap next) (link k m xs) env post =
+  eqb n m && leb k (eval cap env) && accepts next xs env post
+accepts (finish tag value) nil env post = post tag (eval value env)
+accepts (finish tag value) (link k n xs) env post = false
+accepts abort s env post = post 3 0
+accepts invalid s env post = false
