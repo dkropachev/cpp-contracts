@@ -48,8 +48,14 @@ Clang or any C++ tooling.
   corresponding minimum-value guard. Shifts use the low bits of the count in the value model.
   In checked builds, the MIR assertion independently requires a count below
   the value width before evaluating that expression.
+- Integer `match` arms become equality branches using the signedness of the
+  MIR discriminant. Shared integer references and non-generic structs with
+  named integer fields can be read directly. The source receipt records the
+  original argument index and type, borrow mode, field order and scalar
+  bindings. Assignment to an owned field updates only that symbolic path.
+  The backend checks the resulting scalar expression for every entry state.
 - Explicitly reported `unsupported`: `unsafe fn`, `unsafe { ... }` blocks,
-  `async fn`, generics, non-scalar/reference/struct types, loops (CFG cycles),
+  `async fn`, generics, mutable references, destructors, nested records, loops (CFG cycles),
   and function calls (recording callees in `dependencies` with
   `used_as_axiom: false`).
 

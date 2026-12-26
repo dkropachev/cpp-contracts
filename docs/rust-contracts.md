@@ -32,6 +32,10 @@ pub fn min_u32(a: u32, b: u32) -> u32 {
 
 - Return value: `result` (valid only inside `ensures(...)` outside `old(...)`).
 - Entry snapshot: `old(<expr>)` (valid once inside `ensures(...)`).
+  A shared reference to an integer binds its referent as an input. Named
+  integer fields such as `pair.left` bind the initial field value. This is
+  also the value of `old(pair.left)` if the body updates an owned copy.
+  Shared reads cannot observe writes through other parameters in this subset.
 - Explicit arithmetic domain conversions:
   - `math(<expr>)`: mathematical integer arithmetic.
   - `machine(<expr>)`: source machine integer arithmetic.

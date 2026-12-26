@@ -343,7 +343,7 @@ impl<'a> ExprParser<'a> {
             }
         };
 
-        // Postfix wrapping method calls: `.wrapping_add(rhs)`, `.wrapping_sub(rhs)`, `.wrapping_mul(rhs)`
+        // Named scalar fields and explicit wrapping methods.
         while let Some(Tok { kind: TokKind::Dot, span: dot_span }) = self.peek() {
             let dot_sp = *dot_span;
             self.pos += 1;
@@ -352,6 +352,11 @@ impl<'a> ExprParser<'a> {
             };
             let method_name = method.clone();
             let method_sp = *m_span;
+            if !matches!(self.toks.get(self.pos + 1), Some(Tok { kind: TokKind::LParen(_), .. })) {
+                self.pos += 1;
+                expr = format!("{expr}.{method_name}");
+                continue;
+            }
             if !matches!(method_name.as_str(), "wrapping_add" | "wrapping_sub" | "wrapping_mul") {
                 return Err(Error::new(
                     method_sp,

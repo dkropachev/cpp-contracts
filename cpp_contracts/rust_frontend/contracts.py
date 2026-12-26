@@ -330,6 +330,9 @@ class _RustExprParser:
             else:
                 if val == "result" and (self.phase != "ensures" or self.in_old):
                     raise RustContractError("`result` exists only in ensures outside old()")
+                if self.peek() == ("OP", ".") and self.tokens[self.pos + 1][0] == "IDENT" and self.tokens[self.pos + 2] != ("OP", "("):
+                    self.take("OP", ".")
+                    val += "." + self.take("IDENT")[1]
                 if val not in self.symbols:
                     raise RustContractError(f"unknown symbol {val!r} in Rust contract clause")
                 node = {"op": "symbol", "type": self.symbols[val], "name": val}

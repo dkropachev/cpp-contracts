@@ -211,9 +211,18 @@ fn ty_to_json<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Json {
     }
 }
 
+fn signed_value(tcx: TyCtxt<'_>, kind: IntTy, bits: u128) -> i128 {
+    let width = kind.bit_width().unwrap_or(tcx.data_layout.pointer_size().bits());
+    let shift = 128 - width;
+    ((bits << shift) as i128) >> shift
+}
+
 #[derive(Debug, Clone)]
 enum SymVal {
     Expr(Json),
+    // A non-escaping parameter. Only integer fields and shared reads are
+    // permitted. Replacing a field updates the path-local symbolic store.
+    Projected { shared: bool, record: bool, values: Vec<Json> },
     CheckedTuple {
         op: &'static str,
         left: Json,
@@ -248,6 +257,21 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
     }
 
     fn eval_place(&mut self, place: &Place<'tcx>, env: &HashMap<Local, SymVal>, span: Span) -> Result<Json, String> {
+        if let Some(SymVal::Projected { shared, record, values }) = env.get(&place.local) {
+            use mir::ProjectionElem::{Deref, Field};
+            let index = match (*shared, *record, place.projection.as_ref()) {
+                (true, false, [Deref]) => 0,
+                (true, true, [Deref, Field(field, _)]) | (false, true, [Field(field, _)]) => field.index(),
+                _ => return Err("projected input may only be read as a scalar".into()),
+            };
+            let mut value = values.get(index).ok_or("unknown input field")?.clone();
+            if let Json::Obj(node) = &mut value {
+                if matches!(node.get("op"), Some(Json::Str(op)) if op == "parameter") {
+                    node.insert("source".into(), span_to_json(self.tcx, span));
+                }
+            }
+            return Ok(value);
+        }
         if !place.projection.is_empty() {
             if place.projection.len() == 1 {
                 if let mir::ProjectionElem::Field(field_idx, _) = place.projection[0] {
@@ -281,6 +305,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
         if let Some(sym) = env.get(&place.local) {
             match sym {
                 SymVal::Expr(e) => return Ok(e.clone()),
+                SymVal::Projected { .. } => unreachable!(),
                 SymVal::CheckedTuple { .. } => return Err("unexpected direct read of checked-overflow tuple".into()),
             }
         }
@@ -316,9 +341,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 ("value", Json::Bool(bits != 0)),
             ])),
             (TyKind::Int(kind), Some(bits)) => {
-                let width = kind.bit_width().unwrap_or(self.tcx.data_layout.pointer_size().bits());
-                let shift = 128 - width;
-                let value = ((bits << shift) as i128) >> shift;
+                let value = signed_value(self.tcx, *kind, bits);
                 Ok(Json::obj(vec![
                     ("id", Json::Str(self.fresh_id())),
                     ("op", Json::Str("literal".into())),
@@ -566,11 +589,27 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 | StatementKind::ConstEvalCounter => {}
                 StatementKind::Assign(assign) => {
                     let (place, rvalue) = assign.as_ref();
+                    if let [mir::ProjectionElem::Field(field, ty)] = place.projection.as_ref() {
+                        let SymVal::Expr(value) = self.eval_rvalue(rvalue, *ty, &local_env, stmt.source_info.span)? else {
+                            return Err("field update must store an integer".into());
+                        };
+                        let Some(SymVal::Projected { shared: false, record: true, values }) = local_env.get_mut(&place.local) else {
+                            return Err("field update requires an owned scalar record".into());
+                        };
+                        *values.get_mut(field.index()).ok_or("unknown field in assignment")? = value;
+                        continue;
+                    }
                     if !place.projection.is_empty() {
                         visiting.remove(&bb);
                         return Err("assignment to projected place (field/deref/index) is outside the scalar fragment".into());
                     }
                     let target_ty = self.body.local_decls[place.local].ty;
+                    // Rust assigns () to a temporary at the end of a branch
+                    // used as a statement. It cannot carry scalar state.
+                    if target_ty.is_unit() && place.local != mir::RETURN_PLACE
+                        && matches!(rvalue, Rvalue::Use(Operand::Constant(_), _)) {
+                        continue;
+                    }
                     let val = match self.eval_rvalue(rvalue, target_ty, &local_env, stmt.source_info.span) {
                         Ok(v) => v,
                         Err(e) => {
@@ -603,7 +642,50 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             }
             TerminatorKind::SwitchInt { discr, targets } => {
                 let discr_ty = discr.ty(self.body, self.tcx);
-                if !matches!(discr_ty.kind(), TyKind::Bool) {
+                if matches!(discr_ty.kind(), TyKind::Uint(_) | TyKind::Int(_)) {
+                    let span = term.source_info.span;
+                    let value = self.eval_operand(discr, &local_env, span)?;
+                    let mut cases = self.lower_block(targets.otherwise(), &local_env, visiting)?;
+                    let bool_ty = ty_to_json(self.tcx, self.tcx.types.bool);
+                    for (bits, target) in targets.iter() {
+                        let literal = match discr_ty.kind() {
+                            TyKind::Int(kind) => Json::Int(signed_value(self.tcx, *kind, bits)),
+                            _ => Json::Uint(bits),
+                        };
+                        let condition = Json::obj(vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("binary".into())),
+                            ("source", span_to_json(self.tcx, span)),
+                            ("type", bool_ty.clone()),
+                            ("operator", Json::Str("==".into())),
+                            ("left", value.clone()),
+                            ("right", Json::obj(vec![
+                                ("id", Json::Str(self.fresh_id())),
+                                ("op", Json::Str("literal".into())),
+                                ("type", ty_to_json(self.tcx, discr_ty)),
+                                ("source", span_to_json(self.tcx, span)),
+                                ("value", literal),
+                            ])),
+                            ("domain", Json::obj(vec![
+                                ("arithmetic", Json::Str("non-arithmetic".into())),
+                                ("type", bool_ty.clone()),
+                                ("overflow", Json::Str("not-applicable".into())),
+                            ])),
+                            ("requires", Json::Arr(vec![])),
+                            ("outcomes", Json::Arr(vec![Json::Str("normal".into())])),
+                        ]);
+                        cases = Json::obj(vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("if".into())),
+                            ("source", span_to_json(self.tcx, span)),
+                            ("type", ty_to_json(self.tcx, self.body.return_ty())),
+                            ("condition", condition),
+                            ("then", self.lower_block(target, &local_env, visiting)?),
+                            ("else", cases),
+                        ]);
+                    }
+                    Ok(cases)
+                } else if !matches!(discr_ty.kind(), TyKind::Bool) {
                     Err(format!("non-boolean switchInt on `{discr_ty}` is outside the scalar subset"))
                 } else {
                     let cond = self.eval_operand(discr, &local_env, term.source_info.span)?;
@@ -868,6 +950,33 @@ fn has_cfg_cycle(body: &Body<'_>) -> bool {
     dfs(BasicBlock::from_usize(0), body, &mut visited, &mut on_stack)
 }
 
+// A parameter can be flattened only when all observable state is captured
+// by its integer fields. No arbitrary reference, union or destructor is erased.
+fn projected_inputs<'tcx>(
+    tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, name: &str,
+) -> Option<(bool, bool, Vec<(String, Ty<'tcx>)>)> {
+    let (shared, inner) = match ty.kind() {
+        TyKind::Ref(_, pointee, mutability) if !mutability.is_mut() => (true, *pointee),
+        _ => (false, ty),
+    };
+    match inner.kind() {
+        TyKind::Int(_) | TyKind::Uint(_) if shared => Some((true, false, vec![(name.into(), inner)])),
+        TyKind::Adt(def, args) if def.is_struct() && !def.has_dtor(tcx) && args.is_empty() => {
+            let mut fields = Vec::new();
+            for field in &def.non_enum_variant().fields {
+                let field_ty = field.ty(tcx, args).skip_norm_wip();
+                if !matches!(field_ty.kind(), TyKind::Int(_) | TyKind::Uint(_))
+                    || field.name.as_str().starts_with(|c: char| c.is_ascii_digit()) {
+                    return None;
+                }
+                fields.push((format!("{name}.{}", field.name), field_ty));
+            }
+            (!fields.is_empty()).then_some((shared, true, fields))
+        }
+        _ => None,
+    }
+}
+
 fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option<Json> {
     let def_id = local_def_id.to_def_id();
     let def_kind = tcx.def_kind(def_id);
@@ -892,12 +1001,54 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
 
     let mut params_json = Vec::new();
     let mut param_map = HashMap::new();
+    let mut entry = HashMap::new();
+    let mut projections = Vec::new();
     for (idx, (ty, ident_opt)) in sig.inputs().iter().zip(arg_idents.iter()).enumerate() {
         let name = ident_opt.map(|id| id.name.to_string()).unwrap_or_default();
+        let local = Local::from_usize(idx + 1);
+        let pspan = ident_opt.map(|id| id.span).unwrap_or(span);
+        if !is_generic && !name.is_empty() {
+            if let Some((shared, record, fields)) = projected_inputs(tcx, *ty, &name) {
+                let mut values = Vec::new();
+                let mut bindings = Vec::new();
+                for (index, (field, field_ty)) in fields.into_iter().enumerate() {
+                    let pid = format!("p{idx}_{index}");
+                    let field_type = ty_to_json(tcx, field_ty);
+                    bindings.push(Json::obj(vec![
+                        ("parameter", Json::Str(pid.clone())),
+                        ("name", Json::Str(field.clone())),
+                        ("index", Json::Uint(index as u128)),
+                        ("type", field_type.clone()),
+                    ]));
+                    params_json.push(Json::obj(vec![
+                        ("id", Json::Str(pid.clone())),
+                        ("name", Json::Str(field)),
+                        ("type", field_type.clone()),
+                        ("source", span_to_json(tcx, pspan)),
+                    ]));
+                    values.push(Json::obj(vec![
+                        ("id", Json::Str(String::new())),
+                        ("op", Json::Str("parameter".into())),
+                        ("source", span_to_json(tcx, pspan)),
+                        ("type", field_type),
+                        ("parameter", Json::Str(pid)),
+                        ("requires", Json::Arr(vec![Json::Str("object-alive".into()), Json::Str("initialized".into())])),
+                    ]));
+                }
+                projections.push(Json::obj(vec![
+                    ("argument", Json::Uint(idx as u128)),
+                    ("source_type", Json::Str(ty.to_string())),
+                    ("shared", Json::Bool(shared)),
+                    ("record", Json::Bool(record)),
+                    ("bindings", Json::Arr(bindings)),
+                ]));
+                entry.insert(local, SymVal::Projected { shared, record, values });
+                continue;
+            }
+        }
         let pid = format!("p{idx}");
         let ty_j = ty_to_json(tcx, *ty);
-        let pspan = ident_opt.map(|id| id.span).unwrap_or(span);
-        param_map.insert(Local::from_usize(idx + 1), (pid.clone(), ty_j.clone()));
+        param_map.insert(local, (pid.clone(), ty_j.clone()));
         params_json.push(Json::obj(vec![
             ("id", Json::Str(pid)),
             ("name", Json::Str(name)),
@@ -940,7 +1091,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
                 deps: Vec::new(),
             };
             let mut visiting = HashSet::new();
-            match lowerer.lower_block(BasicBlock::from_usize(0), &HashMap::new(), &mut visiting) {
+            match lowerer.lower_block(BasicBlock::from_usize(0), &entry, &mut visiting) {
                 Ok(stmt) => {
                     body_json = Json::obj(vec![
                         ("id", Json::Str("m0".into())),
@@ -974,6 +1125,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         ("source", span_to_json(tcx, span)),
         ("contract_docs", Json::Arr(contracts.into_iter().map(Json::Str).collect())),
         ("parameters", Json::Arr(params_json)),
+        ("projections", Json::Arr(projections)),
         ("result_type", ret_ty_json),
         ("extraction_status", Json::Str(extraction_status.into())),
         (

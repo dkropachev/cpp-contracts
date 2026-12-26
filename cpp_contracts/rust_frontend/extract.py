@@ -473,6 +473,7 @@ def extract_rust_shared_input(
                 "crate_name": fn["crate_name"],
                 "def_path": fn["def_path"],
                 "def_hash": fn["def_hash"],
+                "parameter_projections": fn["projections"],
                 "mir_stage": raw["mir_stage"],
                 "target_triple": raw["target_triple"],
                 "pointer_width": raw["pointer_width"],
