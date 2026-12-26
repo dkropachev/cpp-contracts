@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "release_channel": "pre-release",
+  "core": {
+    "package": "cpp-contracts",
+    "version": "0.1.0",
+    "shared_interface_schema_version": 1,
+    "shared_semantics": "cpp-contracts.shared-scalar.v1",
+    "python": ">=3.12 (pinned image: 3.14.8)"
+  },
+  "cpp_adapter": {
+    "version": "1.0.0",
+    "clang_version": "22.1.8",
+    "sidecar_suffix": ".contracts.hpp",
+    "requires_rust": false
+  },
+  "rust_adapter": {
+    "annotation_crate": {
+      "package": "cpp-contracts-macros",
+      "version": "0.1.0",
+      "msrv": "1.75+ (stable)",
+      "metadata_schema_version": 1,
+      "runtime_dependencies": 0
+    },
+    "driver": {
+      "package": "cpp-contracts-rustc-driver",
+      "version": "0.1.0",
+      "pinned_nightly": "nightly-2026-08-20",
+      "required_components": ["rustc-dev", "llvm-tools-preview", "rust-src"],
+      "mir_stage": "mir_drops_elaborated_and_const_checked",
+      "requires_clang": false
+    },
+    "cargo_command": {
+      "package": "cargo-contracts",
+      "version": "0.1.0",
+      "msrv": "1.75+ (stable)"
+    }
+  },
+  "proof_tools": {
+    "rattle_revision": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+    "antt_revision": "3237c1496bb7566637d2bacf51c67d8c984d4e56",
+    "bazel_version": "9.3.1",
+    "proof_image": "ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e"
+  }
+}

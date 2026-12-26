@@ -56,14 +56,19 @@ O3 and the artifact-specific backend refinement remain unproved.
 
 After a successful shared full check, the collector reads its actual Bazel
 `RattleVerdict` action and transitive inputs. Sliced, trial, foreign-image,
-axiom-bearing and unproved actions are rejected. It replays the action with
-only its output changed and `--mir` added, retaining the actual verified MIR.
-Another replay changes only the output and adds `--notes`, retaining a separate
-executable and compiler fallback diagnostics for that invocation. Diagnostics
+baseline, fallback, axiom-bearing and unproved actions (including `=`-attached
+forms) and duplicate graph IDs or conflicting producer paths are rejected. It
+replays the action with only its output changed and `--mir` added, retaining
+the actual verified MIR. Another replay changes only the output and adds
+`--notes`, retaining a separate executable and a bounded `backend_notes`
+summary of compiler fallback diagnostics for that invocation. Diagnostics
 absent from the original build are not attributed to it.
 It retains `checked`, `checked.verdict`, `checked.theorem`, compiler identity,
-arguments/environment, selected action inputs and logs. ELF bytes are captured
-without executing them.
+arguments/environment, selected action inputs (following nested directory
+symlinks while rejecting cycles, dangling symlinks and non-regular files) and
+logs. The collector verifies `checked.verdict` matches `checked`,
+`checked.theorem` matches the MIR verdict layer match, and the verdict compiler
+matches the pinned Rattle binary. ELF bytes are captured without executing them.
 
 `checked.theorem` is the crate theorem. Its presence is not an independently
 checked instantiation of `IsBuiltFrom` or `IsCompiledFrom` for these bytes.
@@ -77,15 +82,20 @@ model-level component does not establish the whole C++/MIR bridge.
 
 Reports use `kind: codegen-development-assessment` and overall `outcome` of
 `unproved` or `tool-error`. Each configuration separately retains source
-verification outcomes and assumptions. Unsupported source, incomplete internal
+verification outcomes, source/IR/contract digests, tool identities and
+assumptions, alongside top-level `backend_assumptions`, `trusted_components`
+and `required_pending`. Unsupported source, incomplete internal
 dependencies, absent tools and failed proof checks cannot become executable
 success. No source termination or eventual async completion is inferred.
 
-`require_current_artifacts` checks retained generated/backend inputs, compiler,
-output bytes and logs. It neither authenticates caller JSON nor certifies its
-semantic claims. New source assessment requires a fresh run. Parser and
-byte-mutation tests use synthetic metadata and inert files; they establish no
-optimization proof or successful Rattle invocation.
+`require_current_artifacts` checks retained generated/backend inputs, compiler
+and tool binaries, preset policy, `backend_notes`, cross-artifact digests
+(`checked` vs `checked.verdict`, `checked.theorem` vs MIR layers, replay
+commands/cwds), cross-boundary `input-ir.json`/`input-contracts.json` digests,
+observation logs/commands, output bytes and logs. It neither authenticates
+caller JSON nor certifies its semantic claims. New source assessment requires a
+fresh run. Parser and byte-mutation tests use synthetic metadata and inert
+files; they establish no optimization proof or successful Rattle invocation.
 
 `kernel_cache_closure(graph, target="//:checked")` derives every proof-cache
 output from the transitive producer DAG of the selected actual verdict. It
@@ -148,8 +158,10 @@ only duplicate modules can report zero newly checked modules.
 
 The pinned checker can reject `Prim.Axiom.ac` and `Prim.Axiom.lem` globally
 even when every requested statement has an empty axiom census. The reader
-retains exit 1 and records that rejection. Other failure diagnostics require
-separate investigation. The outcome remains `unproved` even with a zero exit.
+retains exit 1 and records that rejection, refusing any non-blank lines between
+the final root census and the terminal `passed` or global-rejection line. Other
+failure diagnostics require separate investigation. The outcome remains
+`unproved` even with a zero exit.
 Compare the verbatim statements with the expected types and verify the actual
 command, inputs, process and output hashes separately before using the evidence.
 

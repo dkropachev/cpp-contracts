@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "os": "linux",
+  "architecture": "x86_64",
+  "target": "x86_64-unknown-linux-gnu",
+  "cpu": "x86-64-v3",
+  "dialects": ["c++23", "c++26"],
+  "modes": {
+    "dev": ["-O2", "-UNDEBUG"],
+    "debug": ["-O0", "-g", "-UNDEBUG"],
+    "release": ["-O3", "-DNDEBUG"]
+  },
+  "scope": "Downstream C++ example profiles. PR CI checks c++23-dev only; remaining profiles stay unexamined until nightly/release runs.",
+  "capabilities": {
+    "cxx_frontend": "Clang AST extraction",
+    "cxx26": "Dialect flag and smoke fixture examined; complete C++26 conformance is not claimed",
+    "rattle_input": "Generated Rattle programs; direct C++ input unsupported",
+    "source_linked_cxx_verification": "unexamined",
+    "executable_cxx_assurance": "unexamined"
+  },
+  "seastar_header_flags": []
+}

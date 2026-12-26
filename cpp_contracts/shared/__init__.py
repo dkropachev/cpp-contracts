@@ -1,0 +1,61 @@
+"""Versioned shared contract and scalar verification interface for C++ and Rust."""
+
+from .schema import (
+    ABNORMAL_OUTCOMES,
+    INPUT_KIND,
+    LANGUAGES,
+    OUTCOMES,
+    OVERFLOW_MODES,
+    REPORT_KIND,
+    SCHEMA_VERSION,
+    SEMANTICS,
+    SUPPORTED_PROOF_OVERFLOW,
+    SharedSchemaError,
+    check_record_compatibility,
+    unit_fingerprint,
+    validate_shared_input,
+    validate_shared_report,
+    validate_unit,
+)
+from .scalar import (
+    SharedEmit,
+    SharedSerialize,
+    SharedUnsupported,
+    check_unit_supported,
+    generate_counterexample_from_unit,
+    generate_from_unit,
+    shared_contract_expression,
+    shared_scalar_identity,
+)
+from .verify import (
+    SharedVerificationError,
+    assess_shared_source,
+    verify_shared_source,
+)
+
+__all__ = [
+    "ABNORMAL_OUTCOMES",
+    "LANGUAGES",
+    "OUTCOMES",
+    "OVERFLOW_MODES",
+    "SCHEMA_VERSION",
+    "SEMANTICS",
+    "SUPPORTED_PROOF_OVERFLOW",
+    "SharedEmit",
+    "SharedSchemaError",
+    "SharedSerialize",
+    "SharedUnsupported",
+    "SharedVerificationError",
+    "assess_shared_source",
+    "check_record_compatibility",
+    "check_unit_supported",
+    "generate_counterexample_from_unit",
+    "generate_from_unit",
+    "shared_contract_expression",
+    "shared_scalar_identity",
+    "unit_fingerprint",
+    "validate_shared_input",
+    "validate_shared_report",
+    "validate_unit",
+    "verify_shared_source",
+]

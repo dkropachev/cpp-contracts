@@ -16,25 +16,38 @@ def _quoted(cache, layer):
         library += f'-lower{layer["lower"]}'
     definitions = []
     # The last piece of a large quotation can own its public code definition.
-    for path in cache.glob("Quoted-*.oantt"):
+    for path in sorted(cache.glob("Quoted-*.oantt")):
         if not re.fullmatch(re.escape(library) + r"(?:\.piece'[0-9]+)?", path.stem):
             continue
-        with path.open("rb") as stream:
+        try:
+            lines = path.read_bytes().splitlines()
             for label, expected in (("module", path.stem), ("library", library)):
-                line = next((line for line in stream if line.startswith(f"--@ {label} ".encode())), b"")
-                if line.decode().strip() != f"--@ {label} {expected}":
+                prefix = f"--@ {label} ".encode()
+                matches = [line for line in lines if line.startswith(prefix)]
+                if len(matches) != 1 or matches[0].decode().strip() != f"--@ {label} {expected}":
                     raise BackendError("unexpected quotation module or library")
-            interface = json.loads(next((line[14:] for line in stream if line.startswith(b"--@ interface ")), b""))
-        for export in interface["exports"]:
-            if export["spelling"] != "code" or export["pub"] is not True:
+            interfaces = [line[14:] for line in lines if line.startswith(b"--@ interface ")]
+            if len(interfaces) != 1:
+                raise BackendError("missing or duplicate quotation interface")
+            interface = json.loads(interfaces[0])
+            if (not isinstance(interface, dict) or not isinstance(interface.get("exports"), list)
+                    or not isinstance(interface.get("globals"), list)):
+                raise BackendError("invalid quotation interface")
+            exports = interface["exports"]
+            globals_ = interface["globals"]
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            raise BackendError("invalid quotation interface") from error
+        for export in exports:
+            if not isinstance(export, dict) or export.get("spelling") != "code" or export.get("pub") is not True:
                 continue
-            index = export["global"]
-            if type(index) is not int or not 0 <= index < len(interface["globals"]):
+            index = export.get("global")
+            if type(index) is not int or not 0 <= index < len(globals_):
                 raise BackendError("invalid quotation export")
-            item = interface["globals"][index]
+            item = globals_[index]
             name = path.stem + ".code"
-            if (item["kernel"] != {"def": name} or item["name"] != "code" or item["kind"] != "def"
-                    or item["axiom"] is not False or item["private"] is not False):
+            if (not isinstance(item, dict) or item.get("kernel") != {"def": name}
+                    or item.get("name") != "code" or item.get("kind") != "def"
+                    or item.get("axiom") is not False or item.get("private") is not False):
                 raise BackendError("invalid quoted code definition")
             definitions.append(name)
     if len(definitions) != 1:
@@ -44,8 +57,17 @@ def _quoted(cache, layer):
 
 def _statement(cache, mir):
     layers = mir["layer_match"]["ordered_layers"]
-    if not layers or layers[0]["lower"] is not None or mir["main"] != mir["layer_match"]["main"]:
+    if (not layers or layers[0]["lower"] is not None
+            or type(mir.get("main")) is not int or mir["main"] < 0
+            or type(mir.get("max_type_depth")) is not int or mir["max_type_depth"] < 0
+            or mir["main"] != mir["layer_match"]["main"]):
         raise BackendError("inconsistent Program main")
+    seen_layers = set()
+    for layer in layers:
+        key = (layer["crate"], layer["lower"])
+        if key in seen_layers:
+            raise BackendError("duplicate quoted Program layer")
+        seen_layers.add(key)
     crate = layers[0]["crate"]
     code = '("RattleGenerated.Terms.nil" {0} "RattleGuarantees.Crates.CrateCode")'
     for layer in reversed(layers):
@@ -108,9 +130,14 @@ def require_current_program(backend, graph, core, mir, *, dev=None):
     root = Path(backend["execution_root"])
     caches = kernel_cache_closure(graph)["kernel_inputs"]
     program = backend.get("program")
-    if not program or program["inputs"] != input_snapshot(root, {"inputs": caches}):
+    if (not isinstance(program, dict) or "inputs" not in program
+            or program["inputs"] != input_snapshot(root, {"inputs": caches})):
         raise BackendError("missing or changed Program inputs")
-    run = program["run"]
+    run = program.get("run")
+    if (not isinstance(run, dict) or not isinstance(core, dict)
+            or not {"command", "cwd", "status", "exit_code"} <= set(run)
+            or not {"file", "sha256"} <= set(core)):
+        raise BackendError("changed Program evidence")
     command = _command(core["file"], caches)
     if "reused_from" in program:
         if (program["reused_from"] != "dev" or not _same_inputs(dev, command, program["inputs"])
@@ -120,6 +147,7 @@ def require_current_program(backend, graph, core, mir, *, dev=None):
         raise BackendError("changed Program evidence")
     if (run["command"] != command
             or sha256(core["file"]) != core["sha256"]
+            or type(run["exit_code"]) is not int
             or run["status"] != ("checked" if run["exit_code"] == 0 else "unproved")
-            or program["result"] != _read(root, caches, mir, run)):
+            or program.get("result") != _read(root, caches, mir, run)):
         raise BackendError("changed Program evidence")

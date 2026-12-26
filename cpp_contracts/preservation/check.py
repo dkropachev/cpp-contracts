@@ -48,10 +48,37 @@ def implementation_identity(*, semantics=SEMANTICS):
     return {"semantics": semantics, "files": files, "fingerprint": digest({"semantics": semantics, "files": files})}
 
 
+def _expected_assumptions(semantics, builtin_targets=()):
+    from .state import SEMANTICS as STATE_SEMANTICS
+    from .loop_generate import SEMANTICS as LOOP_SEMANTICS
+    if semantics == SEMANTICS:
+        return []
+    if semantics == STATE_SEMANTICS:
+        from cpp_contracts.lifetime.builtin import ASSUMPTION
+        return ["standard-scalar-allocation-v1", "cxx-scalar-exception-unwinding-v1",
+                "restricted-cpp-ast-state-model-v5", *((ASSUMPTION,) if builtin_targets else ())]
+    if semantics == LOOP_SEMANTICS:
+        return ["standard-scalar-allocation-v1", "cxx-scalar-exception-unwinding-v1",
+                "restricted-cpp-ast-state-model-v5", "restricted-cpp-ast-loop-model-v1"]
+    raise VerificationError("unknown preservation semantics")
+
+
 def snapshot(project):
-    project = Path(project)
-    paths = [project / "antt-project.json", project / "inputs.json", *sorted((project / "src").rglob("*.antt"))]
-    return {str(path.relative_to(project)): file_hash(path) for path in paths}
+    raw = Path(project)
+    if raw.is_symlink():
+        raise VerificationError("preservation project must not redirect through a symlink")
+    project = raw.resolve()
+    src = project / "src"
+    if src.is_symlink() or not src.is_dir():
+        raise VerificationError("preservation project src directory is missing or indirect")
+    paths = [project / "antt-project.json", project / "inputs.json",
+             *sorted(p for p in src.rglob("*") if p.is_file() or p.is_symlink())]
+    result = {}
+    for path in paths:
+        if path.is_symlink() or not path.is_file() or not path.resolve().is_relative_to(project):
+            raise VerificationError("preservation project input is missing or indirect")
+        result[str(path.relative_to(project))] = file_hash(path)
+    return result
 
 
 @dataclass(frozen=True)
@@ -210,7 +237,7 @@ def assess(source_root, compilation_database, profiles, toolchain_lock, output_d
 def assess_stateful(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, *, builtin_targets=(), **options):
     """Fresh actual-source state/heap/exception relation; globally unproved."""
     from cpp_contracts.lifetime import extension
-    from cpp_contracts.lifetime.builtin import targets, ASSUMPTION
+    from cpp_contracts.lifetime.builtin import targets
     from .state import generate_state, SEMANTICS as STATE_SEMANTICS
     selected = targets(builtin_targets)
     receipts = []
@@ -219,8 +246,7 @@ def assess_stateful(source_root, compilation_database, profiles, toolchain_lock,
                    extension=extension(builtin_targets=selected, builtin_receipts=receipts),
                    builtin_targets=selected, builtin_ir_receipts=receipts,
                    configuration={"builtin_targets": list(selected)} if selected else None,
-                   external_assumptions=("standard-scalar-allocation-v1", "cxx-scalar-exception-unwinding-v1",
-                                         *((ASSUMPTION,) if selected else ())), **options)
+                   external_assumptions=tuple(_expected_assumptions(STATE_SEMANTICS, selected)), **options)
 
 
 def assess_loops(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, *, loop_bounds, source_bound=2, **options):
@@ -244,17 +270,21 @@ def assess_loops(source_root, compilation_database, profiles, toolchain_lock, ou
     return _assess(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools,
         relation_generator=generator, semantics=LOOP_SEMANTICS, extension=extension(),
         configuration={"loop_bounds": bounds, "source_bound": source_bound},
-        external_assumptions=("standard-scalar-allocation-v1", "cxx-scalar-exception-unwinding-v1", "restricted-cpp-ast-loop-model-v1"), **options)
+        external_assumptions=tuple(_expected_assumptions(LOOP_SEMANTICS)), **options)
 
 
 def require_current_inputs(report, source_root, compilation_database, profiles, toolchain_lock, tools, **options):
     """Reject stale provenance; this is not a semantic proof or receipt verifier."""
     from .state import SEMANTICS as STATE_SEMANTICS
     from .loop_generate import SEMANTICS as LOOP_SEMANTICS
+    if report.get("kind") != "preservation-development-assessment" or report.get("outcome") not in {"unproved", "tool-error"}:
+        raise VerificationError("invalid preservation assessment kind or outcome")
     if report.get("ast_fingerprint_format") != AST_FINGERPRINT_FORMAT:
         raise VerificationError("unknown preservation AST fingerprint format")
     if report["semantics"] not in {SEMANTICS, STATE_SEMANTICS, LOOP_SEMANTICS}:
         raise VerificationError("unknown preservation semantics")
+    if report["semantics"] == SEMANTICS and report.get("configuration") is not None:
+        raise VerificationError("scalar preservation configuration must be absent")
     if report["semantics"] == LOOP_SEMANTICS:
         requested = {"loop_bounds": options.pop("loop_bounds", None), "source_bound": options.pop("source_bound", None)}
         if requested != report.get("configuration"):
@@ -265,26 +295,64 @@ def require_current_inputs(report, source_root, compilation_database, profiles, 
     if builtin_targets or report["semantics"] == STATE_SEMANTICS and report.get("configuration") is not None:
         if report["semantics"] != STATE_SEMANTICS or report.get("configuration") != {"builtin_targets": list(builtin_targets)}:
             raise VerificationError("independent source builtin configuration differs")
+    if report.get("external_assumptions") != _expected_assumptions(report["semantics"], builtin_targets):
+        raise VerificationError("preservation external assumptions are stale or missing")
     if report["semantics"] in {STATE_SEMANTICS, LOOP_SEMANTICS}:
         from cpp_contracts.lifetime import extension
         options = {**options, "extension": extension(builtin_targets=builtin_targets, builtin_receipts=[])}
-    ir, contracts, _ = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
+    ir, contracts, joined = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
     ast = capture(source_root, compilation_database, profiles, toolchain_lock,
                   builtin_targets=builtin_targets, builtin_receipts=[], **options)
     lock = json.loads(Path(toolchain_lock).read_text())
-    if (_fingerprint_inputs(ir, contracts, ast)[0] != report["inputs_fingerprint"]
+    fingerprint, projected = _fingerprint_inputs(ir, contracts, ast)
+    if (fingerprint != report["inputs_fingerprint"]
             or implementation_identity(semantics=report["semantics"]) != report["implementation"] or tools.identity(lock) != report["tools"]
             or verification_identity() != report.get("verification_implementation")):
         raise VerificationError("preservation assessment inputs are stale")
     if builtin_targets:
+        if "native_builtin_evidence" not in report:
+            raise VerificationError("missing independent source builtin raw receipt evidence")
         from .builtin import validate_receipts
         validate_receipts(report["native_builtin_evidence"], ast)
-    for profile in report["profiles"]:
-        for function in profile["functions"]:
-            for relation in function["relations"]:
+    elif report.get("native_builtin_evidence") is not None:
+        raise VerificationError("unexpected builtin raw receipt evidence without builtin targets")
+    if not isinstance(report.get("profiles"), list) or len(report["profiles"]) != len(ir["profiles"]):
+        raise VerificationError("preservation report profiles differ from fresh extraction")
+    for retained_profile, profile in zip(report["profiles"], ir["profiles"]):
+        if retained_profile.get("id") != profile["id"] or retained_profile.get("status") != profile["status"]:
+            raise VerificationError("preservation report profile status differs from fresh extraction")
+        if profile["status"] != "extracted":
+            if retained_profile.get("functions"):
+                raise VerificationError("non-extracted preservation profile contains functions")
+            continue
+        actual = next(p for p in ast["profiles"] if p["id"] == profile["id"])
+        if not isinstance(retained_profile.get("functions"), list) or len(retained_profile["functions"]) != len(profile["functions"]):
+            raise VerificationError("preservation report functions differ from fresh extraction")
+        for item, function in zip(retained_profile["functions"], profile["functions"]):
+            contract = joined[profile["id"], function["id"]]
+            observations = [o for o in actual["observations"] if o["target_id"] == function["id"]]
+            expected_ast = digest({"format": AST_FINGERPRINT_FORMAT,
+                                   "observations": [projected[id(o)] for o in observations]})
+            expected_ver = provenance(ir, profile, function, contract, contracts, report["tools"])
+            if (item.get("target_id") != function["id"]
+                    or item.get("binding") != {"verification": expected_ver,
+                                               "preservation": report["implementation"],
+                                               "ast_observations": expected_ast}):
+                raise VerificationError("preservation function binding is stale")
+            if function["closure_status"] != "extracted":
+                if item.get("outcome") != function["closure_status"] or item.get("relations"):
+                    raise VerificationError("incomplete or unsupported closure outcome differs from fresh extraction")
+                continue
+            if item.get("outcome") not in {"unproved", "tool-error", "unsupported"}:
+                raise VerificationError("invalid preservation function outcome")
+            if item["outcome"] in {"unproved", "tool-error"}:
+                if sorted(r.get("context") for r in item["relations"]) != sorted(function["observing_contexts"]):
+                    raise VerificationError("preservation function relations omit observing contexts")
+            for relation in item["relations"]:
                 if snapshot(relation["project"]) != relation["generated_inputs"]:
                     raise VerificationError("generated preservation model or theorem inputs are stale")
                 for check in relation["checks"].values():
-                    if file_hash(check["log"]) != check["log_sha256"]:
+                    log = Path(check["log"])
+                    if log.is_symlink() or not log.is_file() or file_hash(log) != check["log_sha256"]:
                         raise VerificationError("retained checker log changed")
     return True

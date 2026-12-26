@@ -30,6 +30,7 @@ LINK_OBLIGATIONS = {
     "IsLinkOf.loads": "WhenLoaded literal bytes (HasProgram (as_linked actual objects)), including every layout/relocation/marker/entry condition",
     "IsLinked.for_any": "matching limits/main/origins plus Covers, HasAllCode and OwnsData imply IsBuiltFrom for these bytes",
 }
+_LITERAL_SCOPE = "source-derived typed literal main goals only; runtime/link/backend/source-MIR joins remain conditional"
 
 
 def _binding(selected, model, expected_result):
@@ -119,9 +120,10 @@ def prepare_literal_composition(*, positive_run, kernel_audit, rattle_root, dire
     model, sources, binding, implementation = _candidate(before, expected_result)
     directory = Path(directory).absolute()
     protected = [Path(rattle_root).resolve(), Path(positive_run).resolve(),
-                 Path(before["generated_inputs"]["src/main.rt"]["path"]).parent.parent,
-                 Path(before["source_generated_inputs"]["src/main.rt"]["path"]).parent.parent]
-    if any(directory.resolve().is_relative_to(path) for path in protected):
+                 Path(before["generated_inputs"]["src/main.rt"]["resolved_path"]).parent.parent,
+                 Path(before["source_generated_inputs"]["src/main.rt"]["resolved_path"]).parent.parent]
+    resolved_dir = directory.resolve()
+    if any(resolved_dir.is_relative_to(path) or path.is_relative_to(resolved_dir) for path in protected):
         raise CompositionError("literal goals must be outside their producer/source workspaces")
     directory.mkdir(parents=True, exist_ok=False)
     for name, source in sources.items():
@@ -134,7 +136,7 @@ def prepare_literal_composition(*, positive_run, kernel_audit, rattle_root, dire
               "source_operand": {name: before["generated_inputs"]["leaf/specs/" + name]
                                  for name in ("Lib.antt", "Scalar.antt")},
               "obligation_gaps": dict(LINK_OBLIGATIONS),
-              "scope": "source-derived typed literal main goals only; runtime/link/backend/source-MIR joins remain conditional",
+              "scope": _LITERAL_SCOPE,
               "required_context": "complete real model producer closure plus unchanged Rattle.leaf.specs sources; own module namespace Rattle.artifact_elf.specs",
               "proof_jobs_run": False}
     if _snapshot(**arguments) != before or _candidate(before, expected_result) != (model, sources, binding, implementation):
@@ -146,23 +148,28 @@ def prepare_literal_composition(*, positive_run, kernel_audit, rattle_root, dire
 def revalidate_literal_composition(report, *, positive_run, kernel_audit, rattle_root,
                                    expected_result, abi=SelectedAbi(), external_models=None):
     """Require current literal/source/model/generator bytes; never certify them."""
-    if report.get("kind") != "selected-literal-composition-goals" or report.get("schema_version") != 1:
+    if not isinstance(report, dict) or report.get("kind") != "selected-literal-composition-goals" or report.get("schema_version") != 1:
         raise CompositionError("unknown selected literal composition")
     try:
-        selected = _snapshot(positive_run, kernel_audit, rattle_root, abi,
-                             {} if external_models is None else external_models)
-        model, sources, binding, implementation = _candidate(selected, expected_result)
-        current = (report["inputs"] == selected and report["binding"] == binding
-                   and report["untrusted_elf_candidate"] == model
-                   and report["codegen_implementation"] == implementation
-                   and report["obligation_gaps"] == LINK_OBLIGATIONS
-                   and report["source_operand"] == {
-                       name: selected["generated_inputs"]["leaf/specs/" + name]
-                       for name in ("Lib.antt", "Scalar.antt")}
-                   and set(report["generated_sources"]) == set(sources)
-                   and all(_file(item["path"]) == item and Path(item["path"]).read_text() == sources[name]
-                           for name, item in report["generated_sources"].items()))
-    except (CompositionError, OSError, ValueError, KeyError, ImportError, RuntimeError):
+        if (report.get("outcome") != "unproved" or report.get("checked_roots") != []
+                or report.get("proof_jobs_run") is not False or report.get("scope") != _LITERAL_SCOPE
+                or report.get("obligation_gaps") != LINK_OBLIGATIONS):
+            current = False
+        else:
+            selected = _snapshot(positive_run, kernel_audit, rattle_root, abi,
+                                 {} if external_models is None else external_models)
+            model, sources, binding, implementation = _candidate(selected, expected_result)
+            current = (report["inputs"] == selected and report["binding"] == binding
+                       and report["untrusted_elf_candidate"] == model
+                       and report["codegen_implementation"] == implementation
+                       and report["obligation_gaps"] == LINK_OBLIGATIONS
+                       and report["source_operand"] == {
+                           name: selected["generated_inputs"]["leaf/specs/" + name]
+                           for name in ("Lib.antt", "Scalar.antt")}
+                       and set(report["generated_sources"]) == set(sources)
+                       and all(_file(item["path"]) == item and Path(item["path"]).read_text() == sources[name]
+                               for name, item in report["generated_sources"].items()))
+    except (CompositionError, OSError, ValueError, KeyError, ImportError, RuntimeError, TypeError):
         current = False
     return {"current": current, "outcome": "unproved", "checked_roots": [],
             "reason": "literal goal inputs current" if current else "source/ELF/MIR/runtime/ABI/model/generator inputs changed"}

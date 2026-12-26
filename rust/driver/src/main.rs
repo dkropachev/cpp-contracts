@@ -1,0 +1,1011 @@
+#![feature(rustc_private)]
+
+extern crate rustc_driver;
+extern crate rustc_hir;
+extern crate rustc_interface;
+extern crate rustc_middle;
+extern crate rustc_session;
+extern crate rustc_span;
+
+use rustc_driver::{Callbacks, Compilation};
+use rustc_hir::intravisit::{self, Visitor};
+use rustc_hir::Safety;
+use rustc_interface::interface;
+use rustc_middle::mir::{
+    self, AssertKind, BasicBlock, BinOp, Body, Local, Operand, Place, Rvalue, StatementKind,
+    TerminatorKind, UnOp,
+};
+use rustc_middle::ty::{self, IntTy, Ty, TyCtxt, TyKind, UintTy};
+use rustc_span::{def_id::LocalDefId, Span};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::{self, Command};
+
+const DRIVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MIR_STAGE: &str = "mir_drops_elaborated_and_const_checked";
+
+// Minimal zero-dependency JSON builder
+#[derive(Debug, Clone)]
+enum Json {
+    Null,
+    Bool(bool),
+    Int(i128),
+    Str(String),
+    Arr(Vec<Json>),
+    Obj(BTreeMap<String, Json>),
+}
+
+impl Json {
+    fn obj(entries: Vec<(&str, Json)>) -> Json {
+        let mut map = BTreeMap::new();
+        for (k, v) in entries {
+            map.insert(k.to_string(), v);
+        }
+        Json::Obj(map)
+    }
+
+    fn to_string(&self) -> String {
+        let mut out = String::new();
+        self.write_to(&mut out);
+        out
+    }
+
+    fn write_to(&self, out: &mut String) {
+        match self {
+            Json::Null => out.push_str("null"),
+            Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Json::Int(n) => out.push_str(&n.to_string()),
+            Json::Str(s) => {
+                out.push('"');
+                for ch in s.chars() {
+                    match ch {
+                        '"' => out.push_str("\\\""),
+                        '\\' => out.push_str("\\\\"),
+                        '\n' => out.push_str("\\n"),
+                        '\r' => out.push_str("\\r"),
+                        '\t' => out.push_str("\\t"),
+                        c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+                        c => out.push(c),
+                    }
+                }
+                out.push('"');
+            }
+            Json::Arr(items) => {
+                out.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.write_to(out);
+                }
+                out.push(']');
+            }
+            Json::Obj(map) => {
+                out.push('{');
+                for (i, (k, v)) in map.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    Json::Str(k.clone()).write_to(out);
+                    out.push(':');
+                    v.write_to(out);
+                }
+                out.push('}');
+            }
+        }
+    }
+}
+
+fn span_to_json(tcx: TyCtxt<'_>, span: Span) -> Json {
+    let sm = tcx.sess.source_map();
+    let lo = sm.lookup_char_pos(span.lo());
+    let hi = sm.lookup_char_pos(span.hi());
+    let file_lo = lo.file.name.prefer_remapped_unconditionally().to_string();
+    let file_hi = hi.file.name.prefer_remapped_unconditionally().to_string();
+    let base = lo.file.start_pos.0;
+    let off_lo = span.lo().0.saturating_sub(base) as i128;
+    let off_hi = span.hi().0.saturating_sub(base) as i128;
+    Json::obj(vec![
+        (
+            "begin",
+            Json::obj(vec![
+                ("file", Json::Str(file_lo)),
+                ("line", Json::Int(lo.line as i128)),
+                ("column", Json::Int((lo.col.0 + 1) as i128)),
+                ("offset", Json::Int(off_lo)),
+            ]),
+        ),
+        (
+            "end",
+            Json::obj(vec![
+                ("file", Json::Str(file_hi)),
+                ("line", Json::Int(hi.line as i128)),
+                ("column", Json::Int((hi.col.0 + 1) as i128)),
+                ("offset", Json::Int(off_hi)),
+            ]),
+        ),
+    ])
+}
+
+fn ty_to_json<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Json {
+    match ty.kind() {
+        TyKind::Bool => Json::obj(vec![
+            ("kind", Json::Str("bool".into())),
+            ("bits", Json::Int(1)),
+            ("signed", Json::Bool(false)),
+        ]),
+        TyKind::Uint(u) => {
+            let (bits, name) = match u {
+                UintTy::U8 => (8, "u8"),
+                UintTy::U16 => (16, "u16"),
+                UintTy::U32 => (32, "u32"),
+                UintTy::U64 => (64, "u64"),
+                UintTy::U128 => (128, "u128"),
+                UintTy::Usize => (tcx.data_layout.pointer_size().bits() as i128, "usize"),
+            };
+            Json::obj(vec![
+                ("kind", Json::Str("integer".into())),
+                ("bits", Json::Int(bits)),
+                ("signed", Json::Bool(false)),
+                ("source_type", Json::Str(name.into())),
+            ])
+        }
+        TyKind::Int(i) => {
+            let (bits, name) = match i {
+                IntTy::I8 => (8, "i8"),
+                IntTy::I16 => (16, "i16"),
+                IntTy::I32 => (32, "i32"),
+                IntTy::I64 => (64, "i64"),
+                IntTy::I128 => (128, "i128"),
+                IntTy::Isize => (tcx.data_layout.pointer_size().bits() as i128, "isize"),
+            };
+            Json::obj(vec![
+                ("kind", Json::Str("integer".into())),
+                ("bits", Json::Int(bits)),
+                ("signed", Json::Bool(true)),
+                ("source_type", Json::Str(name.into())),
+            ])
+        }
+        TyKind::Tuple(elems) if elems.is_empty() => Json::obj(vec![
+            ("kind", Json::Str("unit".into())),
+            ("source_type", Json::Str("()".into())),
+        ]),
+        TyKind::Ref(..) => Json::obj(vec![
+            ("kind", Json::Str("reference".into())),
+            ("source_type", Json::Str(ty.to_string())),
+        ]),
+        TyKind::RawPtr(..) => Json::obj(vec![
+            ("kind", Json::Str("pointer".into())),
+            ("source_type", Json::Str(ty.to_string())),
+        ]),
+        TyKind::Adt(..) => Json::obj(vec![
+            ("kind", Json::Str("record".into())),
+            ("source_type", Json::Str(ty.to_string())),
+        ]),
+        _ => Json::obj(vec![
+            ("kind", Json::Str("opaque".into())),
+            ("source_type", Json::Str(ty.to_string())),
+        ]),
+    }
+}
+
+#[derive(Debug, Clone)]
+enum SymVal {
+    Expr(Json),
+    CheckedTuple {
+        op: &'static str,
+        left: Json,
+        right: Json,
+        ty: Json,
+        span: Span,
+    },
+}
+
+struct MirLowerer<'a, 'tcx> {
+    tcx: TyCtxt<'tcx>,
+    body: &'a Body<'tcx>,
+    overflow_checks: bool,
+    param_map: HashMap<Local, (String, Json)>,
+    next_id: usize,
+    deps: Vec<Json>,
+}
+
+impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
+    fn fresh_id(&mut self) -> String {
+        let id = format!("m{}", self.next_id);
+        self.next_id += 1;
+        id
+    }
+
+    fn eval_operand(&mut self, op: &Operand<'tcx>, env: &HashMap<Local, SymVal>, span: Span) -> Result<Json, String> {
+        match op {
+            Operand::Copy(place) | Operand::Move(place) => self.eval_place(place, env, span),
+            Operand::Constant(box_const) => self.eval_const(&box_const.const_, box_const.span),
+            Operand::RuntimeChecks(_) => Err("runtime checks operand is outside the scalar subset".into()),
+        }
+    }
+
+    fn eval_place(&mut self, place: &Place<'tcx>, env: &HashMap<Local, SymVal>, span: Span) -> Result<Json, String> {
+        if !place.projection.is_empty() {
+            if place.projection.len() == 1 {
+                if let mir::ProjectionElem::Field(field_idx, _) = place.projection[0] {
+                    if let Some(SymVal::CheckedTuple { op, left, right, ty, span: tspan }) = env.get(&place.local) {
+                        if field_idx.index() == 0 {
+                            return Ok(Json::obj(vec![
+                                ("id", Json::Str(self.fresh_id())),
+                                ("op", Json::Str("binary".into())),
+                                ("source", span_to_json(self.tcx, *tspan)),
+                                ("type", ty.clone()),
+                                ("operator", Json::Str((*op).into())),
+                                ("left", left.clone()),
+                                ("right", right.clone()),
+                                (
+                                    "domain",
+                                    Json::obj(vec![
+                                        ("arithmetic", Json::Str("machine".into())),
+                                        ("type", ty.clone()),
+                                        ("overflow", Json::Str("panic-on-overflow".into())),
+                                    ]),
+                                ),
+                                ("requires", Json::Arr(vec![Json::Str("no-unsigned-overflow".into())])),
+                                ("outcomes", Json::Arr(vec![Json::Str("normal".into()), Json::Str("panic".into())])),
+                            ]));
+                        }
+                    }
+                }
+            }
+            return Err(format!("unsupported place projection in MIR at {:?}", span));
+        }
+        if let Some(sym) = env.get(&place.local) {
+            match sym {
+                SymVal::Expr(e) => return Ok(e.clone()),
+                SymVal::CheckedTuple { .. } => return Err("unexpected direct read of checked-overflow tuple".into()),
+            }
+        }
+        if let Some((param_id, param_ty)) = self.param_map.get(&place.local).cloned() {
+            let id = self.fresh_id();
+            return Ok(Json::obj(vec![
+                ("id", Json::Str(id)),
+                ("op", Json::Str("parameter".into())),
+                ("source", span_to_json(self.tcx, span)),
+                ("type", param_ty),
+                ("parameter", Json::Str(param_id)),
+                (
+                    "requires",
+                    Json::Arr(vec![
+                        Json::Str("object-alive".into()),
+                        Json::Str("initialized".into()),
+                    ]),
+                ),
+            ]));
+        }
+        Err(format!("read of uninitialized or unsupported local {:?}", place.local))
+    }
+
+    fn eval_const(&mut self, c: &mir::Const<'tcx>, span: Span) -> Result<Json, String> {
+        let ty = c.ty();
+        let val = c.try_eval_bits(self.tcx, ty::TypingEnv::fully_monomorphized());
+        match (ty.kind(), val) {
+            (TyKind::Bool, Some(bits)) => Ok(Json::obj(vec![
+                ("id", Json::Str(self.fresh_id())),
+                ("op", Json::Str("literal".into())),
+                ("source", span_to_json(self.tcx, span)),
+                ("type", ty_to_json(self.tcx, ty)),
+                ("value", Json::Bool(bits != 0)),
+            ])),
+            (TyKind::Uint(_), Some(bits)) => Ok(Json::obj(vec![
+                ("id", Json::Str(self.fresh_id())),
+                ("op", Json::Str("literal".into())),
+                ("source", span_to_json(self.tcx, span)),
+                ("type", ty_to_json(self.tcx, ty)),
+                ("value", Json::Int(bits as i128)),
+            ])),
+            _ => Err(format!("unsupported constant `{c}` of type `{ty}`")),
+        }
+    }
+
+    fn eval_rvalue(&mut self, rvalue: &Rvalue<'tcx>, target_ty: Ty<'tcx>, env: &HashMap<Local, SymVal>, span: Span) -> Result<SymVal, String> {
+        match rvalue {
+            Rvalue::Use(op, _) => Ok(SymVal::Expr(self.eval_operand(op, env, span)?)),
+            Rvalue::UnaryOp(UnOp::Not, op) => {
+                let operand = self.eval_operand(op, env, span)?;
+                let ty_j = ty_to_json(self.tcx, target_ty);
+                if matches!(target_ty.kind(), TyKind::Bool) {
+                    Ok(SymVal::Expr(Json::obj(vec![
+                        ("id", Json::Str(self.fresh_id())),
+                        ("op", Json::Str("unary".into())),
+                        ("source", span_to_json(self.tcx, span)),
+                        ("type", ty_j.clone()),
+                        ("operator", Json::Str("!".into())),
+                        ("operand", operand),
+                        (
+                            "domain",
+                            Json::obj(vec![
+                                ("arithmetic", Json::Str("non-arithmetic".into())),
+                                ("type", ty_j),
+                                ("overflow", Json::Str("not-applicable".into())),
+                            ]),
+                        ),
+                        ("requires", Json::Arr(vec![])),
+                        ("outcomes", Json::Arr(vec![Json::Str("normal".into())])),
+                    ])))
+                } else {
+                    Err(format!("bitwise not on non-bool type `{target_ty}` is unsupported"))
+                }
+            }
+            Rvalue::UnaryOp(unop, _) => Err(format!("unary operator `{unop:?}` is outside the unsigned scalar subset")),
+            Rvalue::BinaryOp(binop, operands) => {
+                let (lhs_op, rhs_op) = operands.as_ref();
+                let lhs = self.eval_operand(lhs_op, env, span)?;
+                let rhs = self.eval_operand(rhs_op, env, span)?;
+                match binop {
+                    BinOp::AddWithOverflow | BinOp::SubWithOverflow | BinOp::MulWithOverflow => {
+                        let op_str = match binop {
+                            BinOp::AddWithOverflow => "+",
+                            BinOp::SubWithOverflow => "-",
+                            BinOp::MulWithOverflow => "*",
+                            _ => unreachable!(),
+                        };
+                        let elem_ty = match target_ty.kind() {
+                            TyKind::Tuple(elems) if !elems.is_empty() => ty_to_json(self.tcx, elems[0]),
+                            _ => return Err("unexpected type for *WithOverflow".into()),
+                        };
+                        Ok(SymVal::CheckedTuple {
+                            op: op_str,
+                            left: lhs,
+                            right: rhs,
+                            ty: elem_ty,
+                            span,
+                        })
+                    }
+                    BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::AddUnchecked | BinOp::SubUnchecked | BinOp::MulUnchecked => {
+                        let op_str = match binop {
+                            BinOp::Add | BinOp::AddUnchecked => "+",
+                            BinOp::Sub | BinOp::SubUnchecked => "-",
+                            BinOp::Mul | BinOp::MulUnchecked => "*",
+                            _ => unreachable!(),
+                        };
+                        let ty_j = ty_to_json(self.tcx, target_ty);
+                        let unchecked = matches!(binop, BinOp::AddUnchecked | BinOp::SubUnchecked | BinOp::MulUnchecked);
+                        let is_unsigned = matches!(target_ty.kind(), TyKind::Uint(_));
+                        let (overflow, requires, outcomes) = if unchecked || !is_unsigned {
+                            (
+                                "undefined",
+                                vec![Json::Str("no-arithmetic-overflow".into())],
+                                vec![Json::Str("normal".into()), Json::Str("ub".into())],
+                            )
+                        } else if self.overflow_checks {
+                            // Defensive: if a plain BinOp::Add appears under overflow-checks=on without AddWithOverflow,
+                            // wait: in rustc `wrapping_add` or `Add` with overflow-checks=off emits plain BinOp::Add.
+                            ("modulo-2^bits", vec![], vec![Json::Str("normal".into())])
+                        } else {
+                            ("modulo-2^bits", vec![], vec![Json::Str("normal".into())])
+                        };
+                        Ok(SymVal::Expr(Json::obj(vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("binary".into())),
+                            ("source", span_to_json(self.tcx, span)),
+                            ("type", ty_j.clone()),
+                            ("operator", Json::Str(op_str.into())),
+                            ("left", lhs),
+                            ("right", rhs),
+                            (
+                                "domain",
+                                Json::obj(vec![
+                                    ("arithmetic", Json::Str("machine".into())),
+                                    ("type", ty_j),
+                                    ("overflow", Json::Str(overflow.into())),
+                                ]),
+                            ),
+                            ("requires", Json::Arr(requires)),
+                            ("outcomes", Json::Arr(outcomes)),
+                        ])))
+                    }
+                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        let op_str = match binop {
+                            BinOp::Eq => "==",
+                            BinOp::Ne => "!=",
+                            BinOp::Lt => "<",
+                            BinOp::Le => "<=",
+                            BinOp::Gt => ">",
+                            BinOp::Ge => ">=",
+                            _ => unreachable!(),
+                        };
+                        let ty_j = ty_to_json(self.tcx, target_ty);
+                        Ok(SymVal::Expr(Json::obj(vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("binary".into())),
+                            ("source", span_to_json(self.tcx, span)),
+                            ("type", ty_j.clone()),
+                            ("operator", Json::Str(op_str.into())),
+                            ("left", lhs),
+                            ("right", rhs),
+                            (
+                                "domain",
+                                Json::obj(vec![
+                                    ("arithmetic", Json::Str("non-arithmetic".into())),
+                                    ("type", ty_j),
+                                    ("overflow", Json::Str("not-applicable".into())),
+                                ]),
+                            ),
+                            ("requires", Json::Arr(vec![])),
+                            ("outcomes", Json::Arr(vec![Json::Str("normal".into())])),
+                        ])))
+                    }
+                    other => Err(format!("binary operator `{other:?}` is outside the scalar subset")),
+                }
+            }
+            Rvalue::Cast(mir::CastKind::IntToInt, op, dest_ty) => {
+                let src_ty = op.ty(self.body, self.tcx);
+                if matches!(src_ty.kind(), TyKind::Uint(_)) && matches!(dest_ty.kind(), TyKind::Uint(_)) {
+                    let inner = self.eval_operand(op, env, span)?;
+                    Ok(SymVal::Expr(Json::obj(vec![
+                        ("id", Json::Str(self.fresh_id())),
+                        ("op", Json::Str("convert".into())),
+                        ("source", span_to_json(self.tcx, span)),
+                        ("type", ty_to_json(self.tcx, *dest_ty)),
+                        ("value", inner),
+                        ("rule", Json::Str("congruent-modulo-destination-width".into())),
+                        ("requires", Json::Arr(vec![])),
+                        ("outcomes", Json::Arr(vec![Json::Str("normal".into())])),
+                    ])))
+                } else {
+                    Err(format!("integer cast `{src_ty} as {dest_ty}` is outside unsigned scalar conversions"))
+                }
+            }
+            other => Err(format!("unsupported MIR rvalue `{other:?}`")),
+        }
+    }
+
+    fn lower_block(
+        &mut self,
+        bb: BasicBlock,
+        env: &HashMap<Local, SymVal>,
+        visiting: &mut HashSet<BasicBlock>,
+    ) -> Result<Json, String> {
+        if !visiting.insert(bb) {
+            return Err("cyclic control flow / loop is outside the scalar fragment".into());
+        }
+        let mut local_env = env.clone();
+        let data = &self.body.basic_blocks[bb];
+        for stmt in &data.statements {
+            match &stmt.kind {
+                StatementKind::StorageLive(_)
+                | StatementKind::StorageDead(_)
+                | StatementKind::Nop
+                | StatementKind::FakeRead(..)
+                | StatementKind::PlaceMention(_)
+                | StatementKind::AscribeUserType(..)
+                | StatementKind::Coverage(_)
+                | StatementKind::ConstEvalCounter => {}
+                StatementKind::Assign(assign) => {
+                    let (place, rvalue) = assign.as_ref();
+                    if !place.projection.is_empty() {
+                        visiting.remove(&bb);
+                        return Err("assignment to projected place (field/deref/index) is outside the scalar fragment".into());
+                    }
+                    let target_ty = self.body.local_decls[place.local].ty;
+                    let val = match self.eval_rvalue(rvalue, target_ty, &local_env, stmt.source_info.span) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            visiting.remove(&bb);
+                            return Err(e);
+                        }
+                    };
+                    local_env.insert(place.local, val);
+                }
+                other => {
+                    visiting.remove(&bb);
+                    return Err(format!("unsupported MIR statement `{other:?}`"));
+                }
+            }
+        }
+
+        let term = data.terminator();
+        let result = match &term.kind {
+            TerminatorKind::Goto { target } => self.lower_block(*target, &local_env, visiting),
+            TerminatorKind::Return => {
+                let ret_place = Place::from(Local::from_usize(0));
+                let ret_val = self.eval_place(&ret_place, &local_env, term.source_info.span)?;
+                Ok(Json::obj(vec![
+                    ("id", Json::Str(self.fresh_id())),
+                    ("op", Json::Str("return".into())),
+                    ("source", span_to_json(self.tcx, term.source_info.span)),
+                    ("type", ty_to_json(self.tcx, self.body.return_ty())),
+                    ("value", ret_val),
+                ]))
+            }
+            TerminatorKind::SwitchInt { discr, targets } => {
+                let discr_ty = discr.ty(self.body, self.tcx);
+                if !matches!(discr_ty.kind(), TyKind::Bool) {
+                    Err(format!("non-boolean switchInt on `{discr_ty}` is outside the scalar subset"))
+                } else {
+                    let cond = self.eval_operand(discr, &local_env, term.source_info.span)?;
+                    let mut false_bb = None;
+                    let mut true_bb = None;
+                    for (val, target) in targets.iter() {
+                        if val == 0 {
+                            false_bb = Some(target);
+                        } else if val == 1 {
+                            true_bb = Some(target);
+                        }
+                    }
+                    let otherwise = targets.otherwise();
+                    let then_bb = true_bb.unwrap_or(otherwise);
+                    let else_bb = false_bb.unwrap_or(otherwise);
+                    let then_stmt = self.lower_block(then_bb, &local_env, visiting)?;
+                    let else_stmt = self.lower_block(else_bb, &local_env, visiting)?;
+                    Ok(Json::obj(vec![
+                        ("id", Json::Str(self.fresh_id())),
+                        ("op", Json::Str("if".into())),
+                        ("source", span_to_json(self.tcx, term.source_info.span)),
+                        ("type", ty_to_json(self.tcx, self.body.return_ty())),
+                        ("condition", cond),
+                        ("then", then_stmt),
+                        ("else", else_stmt),
+                    ]))
+                }
+            }
+            TerminatorKind::Assert { cond: _, expected: _, msg, target, .. } => {
+                // Overflow assert in checked profile: preserve the CheckedTuple so the
+                // resulting binary node explicitly records overflow="panic-on-overflow"
+                // and outcomes=["normal", "panic"]!
+                match &**msg {
+                    AssertKind::Overflow(..) => self.lower_block(*target, &local_env, visiting),
+                    other => Err(format!("abnormal runtime assert `{other:?}` is outside the scalar subset")),
+                }
+            }
+            TerminatorKind::Call { func, args, destination, target, .. } => {
+                let func_ty = func.ty(self.body, self.tcx);
+                if let TyKind::FnDef(callee_def_id, _substs) = func_ty.kind() {
+                    let callee_path = self.tcx.def_path_str(*callee_def_id);
+                    let krate = self.tcx.crate_name(callee_def_id.krate).to_string();
+                    let wrapping_op = if krate == "core" {
+                        if callee_path.ends_with("::wrapping_add") {
+                            Some("+")
+                        } else if callee_path.ends_with("::wrapping_sub") {
+                            Some("-")
+                        } else if callee_path.ends_with("::wrapping_mul") {
+                            Some("*")
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    if let (Some(op_str), Some(next_bb)) = (wrapping_op, *target) {
+                        if args.len() != 2 || !destination.projection.is_empty() {
+                            Err(format!("unexpected wrapping call shape for `{callee_path}`"))
+                        } else {
+                            let dest_ty = self.body.local_decls[destination.local].ty;
+                            if !matches!(dest_ty.kind(), TyKind::Uint(_)) {
+                                Err(format!("wrapping call on non-unsigned type `{dest_ty}` is unsupported"))
+                            } else {
+                                let lhs = self.eval_operand(&args[0].node, &local_env, term.source_info.span)?;
+                                let rhs = self.eval_operand(&args[1].node, &local_env, term.source_info.span)?;
+                                let ty_j = ty_to_json(self.tcx, dest_ty);
+                                let expr = Json::obj(vec![
+                                    ("id", Json::Str(self.fresh_id())),
+                                    ("op", Json::Str("binary".into())),
+                                    ("source", span_to_json(self.tcx, term.source_info.span)),
+                                    ("type", ty_j.clone()),
+                                    ("operator", Json::Str(op_str.into())),
+                                    ("left", lhs),
+                                    ("right", rhs),
+                                    (
+                                        "domain",
+                                        Json::obj(vec![
+                                            ("arithmetic", Json::Str("machine".into())),
+                                            ("type", ty_j),
+                                            ("overflow", Json::Str("modulo-2^bits".into())),
+                                        ]),
+                                    ),
+                                    ("requires", Json::Arr(vec![])),
+                                    ("outcomes", Json::Arr(vec![Json::Str("normal".into())])),
+                                ]);
+                                local_env.insert(destination.local, SymVal::Expr(expr));
+                                self.lower_block(next_bb, &local_env, visiting)
+                            }
+                        }
+                    } else {
+                        let dep_kind = if callee_def_id.is_local() { "internal" } else { "external" };
+                        let def_hash = format!("{}", self.tcx.def_path_hash(*callee_def_id).0);
+                        self.deps.push(Json::obj(vec![
+                            ("callee_path", Json::Str(callee_path.clone())),
+                            ("crate_name", Json::Str(krate)),
+                            ("def_hash", Json::Str(def_hash)),
+                            ("kind", Json::Str(dep_kind.into())),
+                        ]));
+                        Err(format!("function call `{callee_path}` is outside the scalar fragment"))
+                    }
+                } else {
+                    Err("indirect function call is outside the scalar fragment".into())
+                }
+            }
+            TerminatorKind::Drop { target, .. } => {
+                // Scalar types have no nontrivial Drop; check if drop is actually needed.
+                self.lower_block(*target, &local_env, visiting)
+            }
+            other => Err(format!("unsupported MIR terminator `{other:?}`")),
+        };
+
+        visiting.remove(&bb);
+        result
+    }
+}
+
+fn collect_all_callees<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Vec<Json> {
+    let mut seen = HashSet::new();
+    let mut deps = Vec::new();
+    for bb_data in body.basic_blocks.iter() {
+        if let TerminatorKind::Call { func, .. } = &bb_data.terminator().kind {
+            let func_ty = func.ty(body, tcx);
+            if let TyKind::FnDef(callee_def_id, _) = func_ty.kind() {
+                let callee_path = tcx.def_path_str(*callee_def_id);
+                let krate = tcx.crate_name(callee_def_id.krate).to_string();
+                if krate == "core"
+                    && (callee_path.ends_with("::wrapping_add")
+                        || callee_path.ends_with("::wrapping_sub")
+                        || callee_path.ends_with("::wrapping_mul"))
+                {
+                    continue;
+                }
+                let def_hash = format!("{}", tcx.def_path_hash(*callee_def_id).0);
+                if seen.insert(def_hash.clone()) {
+                    let dep_kind = if callee_def_id.is_local() { "internal" } else { "external" };
+                    deps.push(Json::obj(vec![
+                        ("callee_path", Json::Str(callee_path)),
+                        ("crate_name", Json::Str(krate)),
+                        ("def_hash", Json::Str(def_hash)),
+                        ("kind", Json::Str(dep_kind.into())),
+                    ]));
+                }
+            }
+        }
+    }
+    deps
+}
+
+struct UnsafeBlockFinder {
+    found_unsafe: bool,
+}
+
+impl<'tcx> Visitor<'tcx> for UnsafeBlockFinder {
+    fn visit_block(&mut self, block: &'tcx rustc_hir::Block<'tcx>) {
+        if matches!(block.rules, rustc_hir::BlockCheckMode::UnsafeBlock(_)) {
+            self.found_unsafe = true;
+            return;
+        }
+        intravisit::walk_block(self, block);
+    }
+}
+
+fn body_contains_unsafe(tcx: TyCtxt<'_>, local_def_id: LocalDefId) -> bool {
+    let body = tcx.hir_body_owned_by(local_def_id);
+    let mut finder = UnsafeBlockFinder { found_unsafe: false };
+    finder.visit_body(body);
+    finder.found_unsafe
+}
+
+#[allow(deprecated)]
+fn extract_doc_contracts(tcx: TyCtxt<'_>, local_def_id: LocalDefId) -> Vec<String> {
+    let mut out = Vec::new();
+    for attr in tcx.get_all_attrs(local_def_id) {
+        if let Some(doc_sym) = attr.doc_str() {
+            let s = doc_sym.as_str();
+            if s.starts_with("cpp-contracts:") {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn has_cfg_cycle(body: &Body<'_>) -> bool {
+    let mut visited = HashSet::new();
+    let mut on_stack = HashSet::new();
+    fn dfs(
+        bb: BasicBlock,
+        body: &Body<'_>,
+        visited: &mut HashSet<BasicBlock>,
+        on_stack: &mut HashSet<BasicBlock>,
+    ) -> bool {
+        if on_stack.contains(&bb) {
+            return true;
+        }
+        if !visited.insert(bb) {
+            return false;
+        }
+        on_stack.insert(bb);
+        for succ in body.basic_blocks[bb].terminator().successors() {
+            if dfs(succ, body, visited, on_stack) {
+                return true;
+            }
+        }
+        on_stack.remove(&bb);
+        false
+    }
+    dfs(BasicBlock::from_usize(0), body, &mut visited, &mut on_stack)
+}
+
+fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option<Json> {
+    let def_id = local_def_id.to_def_id();
+    let def_kind = tcx.def_kind(def_id);
+    if !matches!(def_kind, rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn) {
+        return None;
+    }
+
+    let crate_name = tcx.crate_name(def_id.krate).to_string();
+    let def_path = tcx.def_path_str(def_id);
+    let qualified_name = format!("{crate_name}::{def_path}");
+    let def_hash = format!("{}", tcx.def_path_hash(def_id).0);
+    let span = tcx.def_span(def_id);
+    let contracts = extract_doc_contracts(tcx, local_def_id);
+
+    let generics = tcx.generics_of(def_id);
+    let is_generic = generics.count() > 0;
+    let is_async = tcx.asyncness(def_id).is_async();
+
+    let sig = tcx.fn_sig(def_id).instantiate_identity().skip_binder();
+    let is_unsafe = sig.safety() == Safety::Unsafe;
+    let arg_idents = tcx.fn_arg_idents(def_id);
+
+    let mut params_json = Vec::new();
+    let mut param_map = HashMap::new();
+    for (idx, (ty, ident_opt)) in sig.inputs().iter().zip(arg_idents.iter()).enumerate() {
+        let name = ident_opt.map(|id| id.name.to_string()).unwrap_or_default();
+        let pid = format!("p{idx}");
+        let ty_j = ty_to_json(tcx, *ty);
+        let pspan = ident_opt.map(|id| id.span).unwrap_or(span);
+        param_map.insert(Local::from_usize(idx + 1), (pid.clone(), ty_j.clone()));
+        params_json.push(Json::obj(vec![
+            ("id", Json::Str(pid)),
+            ("name", Json::Str(name)),
+            ("type", ty_j),
+            ("source", span_to_json(tcx, pspan)),
+        ]));
+    }
+    let ret_ty_json = ty_to_json(tcx, sig.output());
+
+    let mut extraction_status = "extracted";
+    let mut unsupported_reason: Option<String> = None;
+    let mut body_json = Json::Null;
+    let mut deps_json = Vec::new();
+
+    if is_async {
+        extraction_status = "unsupported";
+        unsupported_reason = Some("async functions are outside the scalar fragment".into());
+    } else if is_unsafe {
+        extraction_status = "unsupported";
+        unsupported_reason = Some("unsafe functions are outside the scalar fragment".into());
+    } else if is_generic {
+        extraction_status = "unsupported";
+        unsupported_reason = Some("generic functions are outside the monomorphic scalar fragment".into());
+    } else {
+        let body = tcx.mir_drops_elaborated_and_const_checked(local_def_id).borrow();
+        deps_json = collect_all_callees(tcx, &body);
+        if body_contains_unsafe(tcx, local_def_id) {
+            extraction_status = "unsupported";
+            unsupported_reason = Some("unsafe block inside function body is outside the scalar fragment".into());
+        } else if has_cfg_cycle(&body) {
+            extraction_status = "unsupported";
+            unsupported_reason = Some("cyclic control flow / loop is outside the scalar fragment".into());
+        } else {
+            let mut lowerer = MirLowerer {
+                tcx,
+                body: &body,
+                overflow_checks: tcx.sess.overflow_checks(),
+                param_map,
+                next_id: 1,
+                deps: Vec::new(),
+            };
+            let mut visiting = HashSet::new();
+            match lowerer.lower_block(BasicBlock::from_usize(0), &HashMap::new(), &mut visiting) {
+                Ok(stmt) => {
+                    body_json = Json::obj(vec![
+                        ("id", Json::Str("m0".into())),
+                        ("op", Json::Str("scope".into())),
+                        ("source", span_to_json(tcx, span)),
+                        ("type", ret_ty_json.clone()),
+                        (
+                            "cleanup",
+                            Json::obj(vec![
+                                ("order", Json::Str("reverse-completed-declarations".into())),
+                                ("transition", Json::Str("end-scalar-lifetime".into())),
+                            ]),
+                        ),
+                        ("statements", Json::Arr(vec![stmt])),
+                    ]);
+                }
+                Err(reason) => {
+                    extraction_status = "unsupported";
+                    unsupported_reason = Some(reason);
+                }
+            }
+        }
+    }
+
+    Some(Json::obj(vec![
+        ("crate_name", Json::Str(crate_name)),
+        ("def_path", Json::Str(def_path)),
+        ("qualified_name", Json::Str(qualified_name)),
+        ("def_hash", Json::Str(def_hash)),
+        ("source", span_to_json(tcx, span)),
+        ("contract_docs", Json::Arr(contracts.into_iter().map(Json::Str).collect())),
+        ("parameters", Json::Arr(params_json)),
+        ("result_type", ret_ty_json),
+        ("extraction_status", Json::Str(extraction_status.into())),
+        (
+            "unsupported_reason",
+            match unsupported_reason {
+                Some(r) => Json::Str(r),
+                None => Json::Null,
+            },
+        ),
+        ("body", body_json),
+        ("dependencies", Json::Arr(deps_json)),
+        ("is_unsafe", Json::Bool(is_unsafe)),
+        ("is_async", Json::Bool(is_async)),
+        ("is_generic", Json::Bool(is_generic)),
+    ]))
+}
+
+struct ExtractCallbacks {
+    out_path: PathBuf,
+    nonce: String,
+    rustc_args: Vec<String>,
+}
+
+impl Callbacks for ExtractCallbacks {
+    fn after_analysis<'tcx>(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
+        let crate_name = tcx.crate_name(rustc_span::def_id::LOCAL_CRATE).to_string();
+        let target_triple = tcx.sess.opts.target_triple.tuple().to_string();
+        let opt_level = format!("{:?}", tcx.sess.opts.optimize);
+        let overflow_checks = tcx.sess.overflow_checks();
+        let debug_assertions = tcx.sess.opts.debug_assertions;
+
+        let mut features = Vec::new();
+        let mut i = 0;
+        while i < self.rustc_args.len() {
+            if self.rustc_args[i] == "--cfg" {
+                if let Some(cfg_val) = self.rustc_args.get(i + 1) {
+                    if let Some(rest) = cfg_val.strip_prefix("feature=\"") {
+                        if let Some(feat) = rest.strip_suffix('"') {
+                            features.push(feat.to_string());
+                        }
+                    }
+                }
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        features.sort();
+        features.dedup();
+
+        let mut source_files = Vec::new();
+        for sf in tcx.sess.source_map().files().iter() {
+            if let rustc_span::FileName::Real(real) = &sf.name {
+                if let Some(local_path) = real.local_path() {
+                    source_files.push(local_path.to_string_lossy().into_owned());
+                }
+            }
+        }
+        source_files.sort();
+        source_files.dedup();
+
+        let mut functions = Vec::new();
+        for local_def_id in tcx.hir_body_owners() {
+            if let Some(fn_json) = extract_function(tcx, local_def_id) {
+                functions.push(fn_json);
+            }
+        }
+
+        let payload = Json::obj(vec![
+            ("schema_version", Json::Int(1)),
+            ("kind", Json::Str("rust-mir-extraction".into())),
+            ("driver_version", Json::Str(DRIVER_VERSION.into())),
+            ("mir_stage", Json::Str(MIR_STAGE.into())),
+            ("nonce", Json::Str(self.nonce.clone())),
+            ("crate_name", Json::Str(crate_name)),
+            ("target_triple", Json::Str(target_triple)),
+            ("opt_level", Json::Str(opt_level)),
+            ("overflow_checks", Json::Bool(overflow_checks)),
+            ("debug_assertions", Json::Bool(debug_assertions)),
+            ("features", Json::Arr(features.into_iter().map(Json::Str).collect())),
+            ("source_files", Json::Arr(source_files.into_iter().map(Json::Str).collect())),
+            ("rustc_args", Json::Arr(self.rustc_args.iter().cloned().map(Json::Str).collect())),
+            ("functions", Json::Arr(functions)),
+        ]);
+
+        if let Some(parent) = self.out_path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let tmp = self.out_path.with_extension("json.tmp");
+        if let Err(err) = fs::write(&tmp, payload.to_string() + "\n") {
+            eprintln!("cpp-contracts-rustc-driver: failed to write extraction output: {err}");
+            process::exit(2);
+        }
+        if let Err(err) = fs::rename(&tmp, &self.out_path) {
+            eprintln!("cpp-contracts-rustc-driver: failed to finalize extraction output: {err}");
+            process::exit(2);
+        }
+
+        Compilation::Continue
+    }
+}
+
+fn find_arg_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            return args.get(i + 1).map(|s| s.as_str());
+        }
+        if let Some(rest) = args[i].strip_prefix(&format!("{flag}=")) {
+            return Some(rest);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn is_probe_invocation(args: &[String]) -> bool {
+    args.iter().any(|a| a == "-vV" || a == "--version" || a.starts_with("--print"))
+}
+
+fn pass_through(rustc: &str, args: &[String]) -> ! {
+    let status = Command::new(rustc)
+        .args(args)
+        .status()
+        .unwrap_or_else(|e| {
+            eprintln!("cpp-contracts-rustc-driver: failed to invoke {rustc}: {e}");
+            process::exit(2);
+        });
+    process::exit(status.code().unwrap_or(1));
+}
+
+fn main() {
+    let raw_args: Vec<String> = env::args().collect();
+    if raw_args.len() < 2 {
+        eprintln!("usage: cpp-contracts-rustc-driver <rustc> [rustc-args...]");
+        process::exit(2);
+    }
+
+    let actual_rustc = &raw_args[1];
+    let rustc_args = &raw_args[2..];
+
+    let out_env = env::var("CPP_CONTRACTS_RUST_EXTRACT_OUT").ok();
+    let target_crate = env::var("CPP_CONTRACTS_RUST_TARGET_CRATE").ok();
+    let is_primary = env::var("CARGO_PRIMARY_PACKAGE").ok().as_deref() == Some("1");
+    let nonce = env::var("CPP_CONTRACTS_RUST_EXTRACT_NONCE").unwrap_or_default();
+
+    if out_env.is_none() || is_probe_invocation(rustc_args) || !is_primary {
+        pass_through(actual_rustc, rustc_args);
+    }
+
+    // Skip build scripts and proc-macro crates.
+    let crate_type = find_arg_value(rustc_args, "--crate-type").unwrap_or("");
+    let crate_name = find_arg_value(rustc_args, "--crate-name").unwrap_or("");
+    if crate_type == "proc-macro" || crate_name == "build_script_build" {
+        pass_through(actual_rustc, rustc_args);
+    }
+    if let Some(ref wanted) = target_crate {
+        if crate_name != wanted.as_str() {
+            pass_through(actual_rustc, rustc_args);
+        }
+    }
+
+    // Build arguments for rustc_driver (argv[0] = actual_rustc, followed by rustc_args).
+    let mut driver_args = Vec::with_capacity(rustc_args.len() + 1);
+    driver_args.push(actual_rustc.clone());
+    driver_args.extend(rustc_args.iter().cloned());
+
+    let mut callbacks = ExtractCallbacks {
+        out_path: PathBuf::from(out_env.unwrap()),
+        nonce,
+        rustc_args: rustc_args.to_vec(),
+    };
+    rustc_driver::run_compiler(&driver_args, &mut callbacks);
+}

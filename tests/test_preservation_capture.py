@@ -82,6 +82,36 @@ print(json.dumps(capture(*sys.argv[1:],selected_profiles=['c++23-dev'])))
             for name in ("completed", "thrown"):
                 self.assertTrue(AstState(observations[name]).program)
 
+    def test_independent_state_model_rejects_actual_non_automatic_locals_and_unsequenced_effects(self):
+        from cpp_contracts.preservation.state import AstState
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "storage.cc").write_text("""
+                unsigned static_local(unsigned x) { static unsigned s = 1u; return s + x; }
+                unsigned tls_local(unsigned x) { thread_local unsigned t = 1u; return t + x; }
+                unsigned unsequenced_sum(unsigned x) { return (x = 1u) + x; }
+                unsigned sequenced_logic(unsigned x) { bool ok = (x = 1u) && x; return ok ? x : 0u; }
+            """)
+            database = root / "compile_commands.json"
+            database.write_text(json.dumps([{"directory": str(root), "file": "storage.cc",
+                                             "arguments": ["clang++", "-c", "storage.cc"]}]))
+            script = """import json,sys
+from cpp_contracts.preservation.ast import capture
+print(json.dumps(capture(*sys.argv[1:],selected_profiles=['c++23-dev'])))
+"""
+            process = subprocess.run([sys.executable, "-X", "faulthandler", "-c", script, str(root), str(database),
+                str(ENVIRONMENT / "profiles.json"), str(ENVIRONMENT / "toolchain.lock.json")], capture_output=True, text=True, timeout=60)
+            self.assertEqual(process.returncode, 0, process.stderr)
+            report = json.loads(process.stdout)
+            names = {f["id"]: f["qualified_name"] for f in report["inventory"]["profiles"][0]["functions"]}
+            observations = {names[o["target_id"]]: o for o in report["profiles"][0]["observations"]}
+            for name in ("static_local", "tls_local"):
+                with self.subTest(name=name), self.assertRaisesRegex(Unsupported, "automatic"):
+                    AstState(observations[name])
+            with self.assertRaisesRegex(Unsupported, "evaluation orders"):
+                AstState(observations["unsequenced_sum"])
+            self.assertTrue(AstState(observations["sequenced_logic"]).program)
+
 
 class TargetCaptureTests(unittest.TestCase):
     def setUp(self):

@@ -26,8 +26,11 @@ consumer checks the complete BOTH invocation, ordered 59-directory input set,
 all retained dependency views, original native producer and exact goal bytes.
 Captured source ledgers must match all 9,986 original logical/canonical views.
 Host-readable source bytes are checked again. Image-only source views retain
-their original immutable-image binding; the consumer does not launch an image
-or present those bytes as newly read on the host.
+their original immutable-image binding under `/opt/rattle` (without path
+traversal, broken symlinks, or deleted host paths masquerading as image-only);
+the consumer does not launch an image or present those bytes as newly read on
+the host. Retained container inspection records must match the exact created
+container ID, image, exited state, and whole exit code.
 It checks all eight actual printed types, including their binders, complete
 operands, scalar signatures and adjacent transitive axiom censuses. A saved
 status field or theorem name cannot supply this evidence. The report retains

@@ -1,0 +1,11 @@
+[package]
+name = "member_a"
+version = "0.1.0"
+edition = "2021"
+
+[features]
+default = []
+alt_impl = []
+
+[dependencies]
+cpp-contracts-macros = { path = "../../../../rust/contracts-macros" }

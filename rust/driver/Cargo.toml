@@ -1,0 +1,13 @@
+[package]
+name = "cpp-contracts-rustc-driver"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "Pinned rustc_driver compiler wrapper extracting inline contracts and scalar MIR for cpp-contracts"
+
+[package.metadata.rust-analyzer]
+rustc_private = true
+
+[[bin]]
+name = "cpp-contracts-rustc-driver"
+path = "src/main.rs"

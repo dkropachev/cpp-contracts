@@ -28,10 +28,11 @@ SOURCE_FILES = ("test_inventory_instantiated.py", "test_inventory.py", "test_con
     "test_composition.py", "test_composition_evidence.py", "test_composition_interfaces.py",
     "test_composition_literal.py", "test_composition_selected.py", "test_checked_interfaces.py",
     "test_provider_evidence.py", "test_application_inputs.py",
-    "test_annotation_session.py", "test_annotation_session_safety.py",
+    "test_annotation_encoding.py", "test_annotation_session.py", "test_annotation_session_safety.py",
     "test_pilot_scope.py", "test_pilot_definition_map.py", "test_getter_mir.py", "test_inline_getter.py", "test_projected_getter.py", "test_conversion_path.py",
     "test_cli.py", "test_cli_options.py", "test_cli_suites.py", "test_cli_durable.py", "test_suites.py",
     "test_borrowed_paths.py", "test_borrowed_updates.py", "test_member.py", "test_automatic.py", "test_local_memory.py", "test_base_order.py", "test_lifetime_entry.py", "test_lifetime_admissibility.py",
+    "test_shared_interface.py", "test_shared_cpp_adapter.py", "test_incremental_verification.py",
     "test_reports.py", "test_proof_resources.py", "test_cli_process.py", "test_ci_runner.py", "test_cli_proof_auxiliary.py")
 FULL_PROOF_FILES = ("test_getter_proof.py", "test_composition_native.py", "test_pilot.py", "test_verification.py", "test_verification_resources.py", "test_verification_selection.py",
     "test_verification_evidence.py", "test_cli_proof.py", "test_native_capture.py", "test_native_query.py",
@@ -43,7 +44,8 @@ FULL_PROOF_FILES = ("test_getter_proof.py", "test_composition_native.py", "test_
     "test_lifetime_builtin.py", "test_lifetime_correspondence.py", "test_lifetime_discard.py",
     "test_lifetime_evidence.py", "test_lifetime_mask_bridge.py", "test_lifetime_native.py",
     "test_lifetime_receiver.py", "test_lifetime_reference.py", "test_lifetime_results.py",
-    "test_lifetime_static.py", "test_lifetime_traits.py", "test_suites.py")
+    "test_lifetime_static.py", "test_lifetime_traits.py", "test_suites.py",
+    "test_shared_cpp_adapter_proof.py")
 # Six actual fresh MIR traversals including closed calls and observable dev and O3,
 # CLI positive, checked wrong contract and
 # source mutation while the exact owned Bazel build is held. This does not
@@ -83,6 +85,7 @@ PROOF_SELECTIONS = {"bounded": BOUNDED_PROOF_TESTS, **PROOF_SHARDS,
 SUITES = {"source": SOURCE_FILES, "proof": ("test_cli_proof.py", "test_verification.py", "test_pilot.py"), "full": FULL_PROOF_FILES}
 SUPPORT = {"source": ("contract_fixture.py", "cli_process.py", "isolated_case.py", "test_cli_proof.py",
                "fixtures/coverage/api.cc", "fixtures/coverage/api.hh", "fixtures/contracts/api.cc", "fixtures/contracts/api.hh",
+               "fixtures/verification/driver.cc", "fixtures/verification/src/cases.cc",
                "fixtures/lifetime-borrowed/src/cases.cc", "fixtures/reports/lifetime-v4.json.gz"),
            "proof": ("cli_process.py", "test_composition_native.py", "test_codegen_native.py", "fixtures/codegen/observable.cc"), "full": ("cli_process.py", "test_getter_mir.py")}
 

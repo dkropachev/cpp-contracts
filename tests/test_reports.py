@@ -216,6 +216,139 @@ class HistoricalReportTests(unittest.TestCase):
                 self.assertEqual(report['artifacts']['resources.json'], resources)
                 self.assertIn('resource scope: container', render_text(report))
 
+    def test_annotation_coverage_renders_completeness_profiles_and_unproved_status(self):
+        coverage = {'schema_version': 1, 'kind': 'annotation-coverage', 'status': 'passed',
+                    'annotation_completeness': 'complete-in-inventoried-inputs',
+                    'counts': {'backlog': 0, 'complete': 4, 'required': 0},
+                    'whole_library_status': 'unexamined; only supplied translation units and their includes are inventoried',
+                    'proof_status': 'unproved',
+                    'profiles': [{'id': 'c++23-dev', 'status': 'inventoried', 'reason': None},
+                                 {'id': 'c++26-release', 'status': 'unexamined', 'reason': 'not selected'}]}
+        run = self.run_record()
+        run.add('coverage.json', coverage)
+        run.finish(0)
+        report = summarize(run.directory)
+        stage = next(row for row in report['stages'] if row['kind'] == 'annotation-coverage')
+        self.assertEqual(stage['annotation_completeness'], 'complete-in-inventoried-inputs')
+        self.assertEqual(stage['proof_status'], 'unproved')
+        self.assertEqual(stage['counts'], {'backlog': 0, 'complete': 4, 'required': 0})
+        text = render_text(report)
+        self.assertIn('complete-in-inventoried-inputs', text)
+        self.assertIn('unproved', text)
+        self.assertIn('backlog=0, complete=4, required=0', text)
+        self.assertIn('c++26-release: unexamined (not selected)', text)
+        self.assertEqual(report['current_proof_status'], 'unproved')
+
+    def test_interrupted_incremental_run_omits_shared_report_and_index_artifacts(self):
+        run = self.run_record()
+        run.add('verification.json', {'schema_version': 1, 'kind': 'shared-verification-report',
+                                      'status': 'proved', 'profiles': []})
+        run.add('index.json', {'schema_version': 1, 'kind': 'incremental-verification-index',
+                               'profiles': {'c++23-dev': {'status': 'extracted', 'units': {}}}})
+        run.fail('interrupted after writing incremental artifacts', interrupted=True)
+        code, stdout, stderr = self.report(run)
+        self.assertEqual(code, 130, stderr)
+        report = json.loads(stdout)
+        self.assertEqual(set(report['omitted_partial_proof_artifacts']), {'verification.json', 'index.json'})
+        self.assertNotIn('verification.json', report['artifacts'])
+        self.assertNotIn('index.json', report['artifacts'])
+        text = render_text(report)
+        self.assertIn('Omitted partial proof artifacts:', text)
+        self.assertIn('verification.json', text)
+        self.assertIn('index.json', text)
+
+    def test_shared_verification_joins_shared_input_dependencies_only_on_matching_fingerprints(self):
+        fresh = {'source_fingerprint': 'a' * 64, 'dependency_fingerprint': 'b' * 64, 'ir_fingerprint': 'c' * 64}
+        unit_fp = 'd' * 64
+        shared_input = {
+            'schema_version': 1,
+            'kind': 'shared-verification-input',
+            'profiles': [{
+                'id': 'c++23-dev',
+                'status': 'extracted',
+                'units': [{
+                    'target_id': 'clang:' + '1' * 64,
+                    'closure_status': 'extracted',
+                    'dependencies': [{'target_id': 'clang:' + '2' * 64, 'kind': 'internal'}],
+                    'unit_fingerprint': unit_fp,
+                    'freshness': fresh,
+                }],
+            }],
+        }
+        for binding, joined in (
+            ({'source_revision': 'r1', 'source_dirty': False, 'unit_fingerprint': unit_fp, 'freshness': fresh}, True),
+            ({'source_revision': 'r1', 'source_dirty': False, 'unit_fingerprint': 'e' * 64, 'freshness': fresh}, False),
+            ({'source_revision': 'r1', 'source_dirty': False, 'unit_fingerprint': unit_fp,
+              'freshness': {**fresh, 'ir_fingerprint': 'f' * 64}}, False),
+            ({'source_revision': 'r1', 'source_dirty': False}, False),
+        ):
+            with self.subTest(joined=joined, binding=binding):
+                proof = {
+                    'schema_version': 1,
+                    'kind': 'shared-verification-report',
+                    'status': 'conditional',
+                    'proof_scope': 'full',
+                    'external_assumptions': ['allocator-bounded'],
+                    'profiles': [
+                        {'id': 'c++23-dev', 'status': 'checked', 'functions': [{
+                            'target_id': 'clang:' + '1' * 64,
+                            'qualified_name': 'demo::fn',
+                            'source': {'file': 'src/demo.cc', 'line': 12},
+                            'annotation_status': 'ready',
+                            'outcome': 'conditional',
+                            'cache_status': 'hit',
+                            'reused': True,
+                            'binding': {**binding, 'external_assumptions': ['allocator-bounded']},
+                            'checks': {'source_contract': {'status': 'checked'}},
+                            'obligations': {'source_contract': 'proofs/Lib.antt'},
+                        }]},
+                        {'id': 'c++26-release', 'status': 'unexamined', 'reason': 'not selected', 'functions': []},
+                    ],
+                }
+                stage = overview(proof, shared_input=shared_input)
+                fn = stage['profiles'][0]['functions'][0]
+                self.assertEqual(fn['dependency_status'], 'extracted' if joined else 'not-recorded')
+                self.assertEqual(len(fn['dependencies']), 1 if joined else 0)
+                self.assertEqual(fn['cache_status'], 'hit')
+                self.assertTrue(fn['reused'])
+                if joined:
+                    run = self.run_record()
+                    run.add('shared-input.json', shared_input)
+                    run.add('verification.json', proof)
+                    run.finish(1)
+                    text = render_text(summarize(run.directory))
+                    self.assertIn('external assumption: allocator-bounded', text)
+                    self.assertIn('src/demo.cc:12: demo::fn: conditional; annotation=ready; dependencies=extracted; cache=hit', text)
+                    self.assertIn('c++26-release: unexamined', text)
+
+    def test_coverage_baseline_and_ci_test_stages_render_structured_details(self):
+        run = self.run_record()
+        run.add('baseline.json', {'schema_version': 1, 'kind': 'ci-baseline', 'revision': 'a' * 40,
+                                  'path': 'contracts/baseline.json', 'sha256': 'b' * 64})
+        run.add('coverage.json', {
+            'schema_version': 1, 'kind': 'annotation-coverage', 'status': 'passed',
+            'annotation_completeness': 'backlog', 'whole_library_status': 'scoped',
+            'counts': {'backlog': 4, 'complete': 1, 'required': 0}, 'proof_status': 'unproved',
+            'profiles': [
+                {'id': 'c++23-dev', 'status': 'inventoried'},
+                {'id': 'c++26-release', 'status': 'unexamined', 'reason': 'not selected'},
+            ],
+            'diagnostics': [],
+        })
+        run.add('tests.json', {
+            'schema_version': 1, 'kind': 'ci-test-execution', 'status': 'passed', 'suite': 'proof',
+            'proof_selection': 'cli-positive', 'tests_selected': 6, 'tests_run': 6,
+            'skipped': [], 'failures': [], 'errors': [], 'expected_failures': [],
+        })
+        run.finish(0)
+        summary = summarize(run.directory)
+        text = render_text(summary)
+        self.assertIn('baseline: ' + 'a' * 40 + ':contracts/baseline.json (sha256=' + 'b' * 64 + ')', text)
+        self.assertIn('coverage: completeness=backlog, whole_library=scoped, proof_status=unproved', text)
+        self.assertIn('coverage counts: backlog=4, complete=1, required=0', text)
+        self.assertIn('suite: proof (cli-positive), ran=6/6, skipped=0, failures=0, errors=0', text)
+        self.assertEqual(summary['current_proof_status'], 'unproved')
+
 
 if __name__ == "__main__":
     unittest.main()

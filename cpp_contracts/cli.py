@@ -44,7 +44,7 @@ def parser():
             sub.add_argument("--backend", choices=("dev", "o3"), default="dev")
             sub.add_argument("--whole-program", action="store_true")
             sub.add_argument("--allow-backend-fallback", action="store_true")
-            sub.add_argument("--strategy", choices=("scalar", "lifetime", "async", "state-preservation"), default="scalar")
+            sub.add_argument("--strategy", choices=("scalar", "shared", "lifetime", "async", "state-preservation"), default="scalar")
             sub.add_argument("--source-components", action="store_true",
                              help="check source components only; never returns proved or exit 0")
             sub.add_argument("--expected-outcomes", type=Path,
@@ -62,6 +62,12 @@ def parser():
                              help="lifetime strategy JSON map from canonical loop IDs to bounds 0..8")
             sub.add_argument("--suite", type=Path,
                              help="declarative Suite plan; runs the installed full-verification suite API")
+            sub.add_argument("--evidence-store", type=Path,
+                             help="immutable checked-evidence directory separate from build artifacts (#49)")
+            sub.add_argument("--previous-index", type=Path,
+                             help="previous incremental index.json for conservative affected-contract selection (#49)")
+            sub.add_argument("--max-workers", type=int, default=2,
+                             help="bounded concurrent prover jobs for incremental verification (1..16)")
     for command in ("scaffold", "lint"):
         sub = commands.add_parser(command)
         inputs = sub.add_mutually_exclusive_group(required=True)
@@ -70,6 +76,37 @@ def parser():
                             help="explicit complete durable inventory directory; never loads its full JSON archive")
         sub.add_argument("--output-directory", type=Path, required=True)
         sub.add_argument("--libclang", dest="library")
+    sub = commands.add_parser("verify-rust")
+    sub.add_argument("--manifest-path", type=Path, required=True)
+    sub.add_argument("--package", required=True)
+    sub.add_argument("--profile", choices=("dev", "release"), default="dev")
+    sub.add_argument("--feature", dest="features", action="append", default=[])
+    sub.add_argument("--no-default-features", action="store_true")
+    sub.add_argument("--declared-profile", dest="declared_profiles", action="append", default=[])
+    sub.add_argument("--target-dir", type=Path)
+    sub.add_argument("--driver-binary", type=Path)
+    sub.add_argument("--toolchain", default="nightly-2026-08-20")
+    sub.add_argument("--toolchain-lock", type=Path, required=True)
+    sub.add_argument("--output-directory", type=Path, required=True)
+    for name in ("rattle-root", "antt", "antt-core", "bazel"):
+        sub.add_argument("--" + name, type=Path, required=True)
+    sub.add_argument("--timeout", type=int, default=1800)
+    sub.add_argument("--build-jobs", type=int, default=2)
+    sub.add_argument("--build-memory-mb", type=int, default=12000)
+    sub.add_argument("--counterexamples", type=Path)
+    sub.add_argument("--backend", choices=("dev", "o3"), default="dev")
+    sub.add_argument("--whole-program", action="store_true")
+    sub.add_argument("--allow-backend-fallback", action="store_true")
+    sub.add_argument("--source-components", action="store_true",
+                     help="check source contracts only; never returns proved or exit 0")
+    sub.add_argument("--checked-target", action="append", default=[], metavar="PROFILE=CANONICAL_ID_OR_NAME",
+                     help="check only these targets; other input rows remain unproved")
+    sub.add_argument("--evidence-store", type=Path,
+                     help="immutable checked-evidence directory separate from build artifacts (#49)")
+    sub.add_argument("--previous-index", type=Path,
+                     help="previous incremental index.json for conservative affected-contract selection (#49)")
+    sub.add_argument("--max-workers", type=int, default=2,
+                     help="bounded concurrent prover jobs for incremental verification (1..16)")
     sub = commands.add_parser("report")
     sub.add_argument("--run", type=Path, required=True)
     sub.add_argument("--format", choices=("text", "json"), default="text")
@@ -270,6 +307,35 @@ def contract_inventory_exit(original, run):
     return None
 
 
+def _validate_incremental_options(options, run, *, target_dir=None, cpp_mode=False):
+    if options.previous_index is not None and options.evidence_store is None:
+        raise RunError("--previous-index requires --evidence-store")
+    if type(options.max_workers) is not int or not (1 <= options.max_workers <= 16):
+        raise RunError("--max-workers must be an integer between 1 and 16")
+    if options.evidence_store is None:
+        return
+    if cpp_mode:
+        if options.strategy not in {"scalar", "shared"}:
+            raise RunError("incremental --evidence-store currently supports only --strategy scalar or shared")
+        if options.suite is not None:
+            raise RunError("proof suites cannot be combined with --evidence-store")
+        if options.selected_definition:
+            raise RunError("--selected-definition cannot be combined with --evidence-store")
+    if options.checked_target:
+        raise RunError("--checked-target cannot be combined with --evidence-store")
+    raw_store = Path(options.evidence_store)
+    if raw_store.is_symlink():
+        raise RunError("--evidence-store must not be a symlink")
+    store_resolved = raw_store.resolve()
+    run_dir = run.directory.resolve()
+    if store_resolved == run_dir or store_resolved.is_relative_to(run_dir) or run_dir.is_relative_to(store_resolved):
+        raise RunError("--evidence-store must be separate from output-directory")
+    if target_dir is not None:
+        td = Path(target_dir).resolve()
+        if store_resolved == td or store_resolved.is_relative_to(td) or td.is_relative_to(store_resolved):
+            raise RunError("--evidence-store must be separate from build target-dir")
+
+
 def run_verify(options, run):
     from .contracts import lint
     from .inventory import inventory
@@ -281,14 +347,28 @@ def run_verify(options, run):
     selection = verification_selection(options)
     suite = verification_suite(options)
     strategy = verification_strategy(options)
+    _validate_incremental_options(options, run, cpp_mode=True)
     evidence = getattr(strategy, "source_evidence", None)
+    if options.strategy == "shared" and (suite is not None or selection["selected_definitions"] is not None):
+        raise RunError("shared scalar strategy does not accept suites or selected definitions")
+    incremental_request = (
+        {
+            "evidence_store": str(options.evidence_store.resolve()),
+            "previous_index": str(options.previous_index.resolve()) if options.previous_index else None,
+            "max_workers": options.max_workers,
+            "cache_policy": "immutable checked-evidence reuse bound to versioned proof_input_key; fresh extraction",
+        }
+        if options.evidence_store is not None
+        else {"cache_policy": "fresh extraction and checker outputs; no successful-result reuse"}
+    )
     run.manifest["verification_request"] = {"strategy": options.strategy,
+        **({"language": "cpp"} if options.strategy == "shared" else {}),
         "proof_scope": "source-contracts" if options.source_components else "full",
         "backend": {"preset": backend.preset, "whole_program": backend.whole_program, "fallback": backend.fallback},
         "build_resources": {"jobs": resources.jobs, "memory_mb": resources.memory_mb},
         **selection, "builtin_targets": list(options.builtin_target),
         "suite": suite.name if suite else None,
-        "cache_policy": "fresh extraction and checker outputs; no successful-result reuse"}
+        **incremental_request}
     run.save()
     # Retain ordinary source/annotation rejection before entering a backend
     # whose exceptions also cover genuine proof-tool failures. The backend
@@ -309,8 +389,62 @@ def run_verify(options, run):
     # Verification always extracts current original source and requires a new
     # evidence directory. An arbitrary pre-generated program cannot enter here.
     inputs = (options.source_root, options.compilation_database, options.profiles, options.toolchain_lock)
+    counterexamples = read_json(options.counterexamples) if options.counterexamples else None
+    if options.evidence_store is not None:
+        from .incremental import verify_incremental
+        from .shared.cpp_adapter import extract_cpp_shared_input
+
+        def extract_fn():
+            return extract_cpp_shared_input(*inputs, **inventory_options(options))
+
+        proof_directory = run.directory / "proofs"
+        result, index_data = verify_incremental(
+            extract_fn,
+            options.toolchain_lock,
+            proof_directory,
+            tools,
+            evidence_store=options.evidence_store,
+            previous_index=options.previous_index,
+            max_workers=options.max_workers,
+            proof_scope="source-contracts" if options.source_components else "full",
+            counterexamples=counterexamples,
+        )
+        run.add("shared-input.json", read_json(proof_directory / "shared-input.json"))
+        run.add("index.json", index_data)
+        run.add("verification.json", result)
+        if result["status"] == "tool-error" or any(
+            p["status"] == "tool-error" or any(f["outcome"] == "tool-error" for f in p["functions"])
+            for p in result["profiles"]
+        ):
+            return 2
+        selected = [p for p in result["profiles"] if p["id"] in options.selected_profiles]
+        return 0 if result["status"] == "proved" and selected and all(p["status"] == "checked" for p in selected) else 1
+
     check_options = {**inventory_options(options), **selection, "strategy": strategy, "source_evidence": evidence,
-                     "counterexamples": read_json(options.counterexamples) if options.counterexamples else None}
+                     "counterexamples": counterexamples}
+    if options.strategy == "shared":
+        from .shared.cpp_adapter import extract_cpp_shared_input
+        from .shared.verify import assess_shared_source, verify_shared_source
+        check = assess_shared_source if options.source_components else verify_shared_source
+        proof_directory = run.directory / "proofs"
+        inv_opts = inventory_options(options)
+        result = check(
+            lambda: extract_cpp_shared_input(*inputs, **inv_opts),
+            options.toolchain_lock,
+            proof_directory,
+            tools,
+            counterexamples=counterexamples,
+            checked_targets=selection["checked_targets"],
+        )
+        run.add("shared-input.json", read_json(proof_directory / "shared-input.json"))
+        run.add("verification.json", result)
+        if result["status"] == "tool-error" or any(
+            p["status"] == "tool-error" or any(f["outcome"] == "tool-error" for f in p["functions"])
+            for p in result["profiles"]
+        ):
+            return 2
+        selected = [p for p in result["profiles"] if p["id"] in options.selected_profiles]
+        return 0 if result["status"] == "proved" and selected and all(p["status"] == "checked" for p in selected) else 1
     if suite:
         from .suites import run_suite
         suite_result = run_suite(suite, *inputs, run.directory / "suite", tools, **check_options)
@@ -326,7 +460,10 @@ def run_verify(options, run):
     run.add("ir.json", read_json(proof_directory / "input-ir.json"))
     run.add("verified-contracts.json", read_json(proof_directory / "input-contracts.json"))
     run.add("verification.json", result)
-    if any(p["status"] == "tool-error" or any(f["outcome"] == "tool-error" for f in p["functions"]) for p in result["profiles"]):
+    if result.get("status") == "tool-error" or any(
+        p["status"] == "tool-error" or any(f["outcome"] == "tool-error" for f in p["functions"])
+        for p in result["profiles"]
+    ):
         return 2
     if suite:
         return 0 if suite_result["status"] == "passed" else 1
@@ -371,14 +508,20 @@ def verification_suite(options):
     from .suites import Case, Suite
     value = read_json(options.suite)
     required = {"name", "required_areas", "cases"}
-    if not required <= value.keys() or value.keys() - (required | {"progress_premises"}):
-        raise RunError("suite plan requires name, required_areas, cases and optional progress_premises")
+    optional = {"progress_premises", "require_negative_per_area"}
+    if not required <= value.keys() or value.keys() - (required | optional):
+        raise RunError(
+            "suite plan requires name, required_areas, cases and optional progress_premises/require_negative_per_area"
+        )
     def strings(values):
         if type(values) is not list or any(type(v) is not str or not v for v in values):
             raise RunError("suite collections must be arrays of nonempty strings")
         return tuple(values)
     if type(value["cases"]) is not list:
         raise RunError("suite cases must be an array")
+    require_neg_per_area = value.get("require_negative_per_area", False)
+    if type(require_neg_per_area) is not bool:
+        raise RunError("require_negative_per_area must be a boolean")
     cases = []
     for row in value["cases"]:
         fields = {"name", "target_id", "profile_id", "areas"}
@@ -391,7 +534,8 @@ def verification_suite(options):
         cases.append(Case(row["name"], row["target_id"], row["profile_id"], strings(row["areas"]),
                           row.get("expected_outcome", "proved"), strings(row.get("external_assumptions", []))))
     suite = Suite(value["name"], strings(value["required_areas"]), tuple(cases),
-                  strings(value.get("progress_premises", [])))
+                  strings(value.get("progress_premises", [])),
+                  require_negative_per_area=require_neg_per_area)
     suite.validate()
     return suite
 
@@ -399,9 +543,9 @@ def verification_suite(options):
 def verification_strategy(options):
     """Only installed, named integrations; input cannot import executable plugins."""
     outcomes = read_json(options.expected_outcomes) if options.expected_outcomes else None
-    if options.strategy == "scalar":
+    if options.strategy in {"scalar", "shared"}:
         if outcomes is not None or options.async_factor_target:
-            raise RunError("scalar strategy accepts neither expected outcomes nor async factor targets")
+            raise RunError(f"{options.strategy} strategy accepts neither expected outcomes nor async factor targets")
         return None
     if options.strategy != "async" and options.async_factor_target:
         raise RunError("async factor targets require the async strategy")
@@ -420,6 +564,123 @@ def verification_strategy(options):
     from .preservation.strategy import StateCorrespondenceStrategy
     return StateCorrespondenceStrategy(options.source_root, options.compilation_database,
         options.profiles, options.toolchain_lock, expected_outcomes=outcomes, **inventory_options(options))
+
+
+def run_verify_rust(options, run):
+    from .rust_frontend import extract_rust_shared_input
+    from .shared.verify import assess_shared_source, verify_shared_source
+    from .verification import BackendConfig, BuildResources, ProofTools
+
+    if options.timeout < 1:
+        raise RunError("checker timeout must be positive")
+    _validate_incremental_options(options, run, target_dir=options.target_dir, cpp_mode=False)
+    backend = BackendConfig(options.backend, options.whole_program, options.allow_backend_fallback)
+    resources = BuildResources(options.build_jobs, options.build_memory_mb)
+    incremental_request = (
+        {
+            "evidence_store": str(options.evidence_store.resolve()),
+            "previous_index": str(options.previous_index.resolve()) if options.previous_index else None,
+            "max_workers": options.max_workers,
+            "cache_policy": "immutable checked-evidence reuse bound to versioned proof_input_key; fresh Rust MIR extraction",
+        }
+        if options.evidence_store is not None
+        else {"cache_policy": "fresh Rust MIR extraction and checker outputs; no successful-result reuse"}
+    )
+    run.manifest["verification_request"] = {
+        "language": "rust",
+        "package": options.package,
+        "profile": options.profile,
+        "features": list(options.features),
+        "proof_scope": "source-contracts" if options.source_components else "full",
+        "backend": {"preset": backend.preset, "whole_program": backend.whole_program, "fallback": backend.fallback},
+        "build_resources": {"jobs": resources.jobs, "memory_mb": resources.memory_mb},
+        **incremental_request,
+    }
+    run.save()
+
+    def extract_fn():
+        return extract_rust_shared_input(
+            options.manifest_path,
+            package=options.package,
+            profile=options.profile,
+            features=tuple(options.features),
+            no_default_features=options.no_default_features,
+            declared_profiles=tuple(options.declared_profiles) or None,
+            toolchain=options.toolchain,
+            driver_binary=options.driver_binary,
+            target_dir=options.target_dir,
+            force_rebuild=True,
+        )
+
+    checked_targets = None
+    if options.checked_target:
+        preview = extract_fn()
+        by_profile_name = {
+            (p["id"], u["qualified_name"]): u["target_id"]
+            for p in preview["profiles"]
+            for u in p["units"]
+        }
+        extracted_profiles = {p["id"] for p in preview["profiles"] if p["status"] == "extracted"}
+        pairs = []
+        for item in options.checked_target:
+            prof, sep, target = item.partition("=")
+            if not sep or not prof or not target:
+                raise RunError("checked targets require PROFILE=CANONICAL_ID_OR_QUALIFIED_NAME")
+            if prof not in extracted_profiles:
+                raise RunError(f"checked target profile {prof!r} is not extracted")
+            if not re.fullmatch(r"rustc:[0-9a-f]{64}", target):
+                resolved = by_profile_name.get((prof, target))
+                if resolved is None:
+                    raise RunError(f"unknown Rust checked target {target!r} in profile {prof!r}")
+                target = resolved
+            pairs.append((prof, target))
+        if len(pairs) != len(set(pairs)):
+            raise RunError("checked targets must be distinct")
+        checked_targets = tuple(pairs)
+
+    tools = ProofTools(
+        options.rattle_root.resolve(),
+        options.antt.resolve(),
+        options.antt_core.resolve(),
+        options.bazel.resolve(),
+        options.timeout,
+        backend,
+        resources,
+    )
+    counterexamples = read_json(options.counterexamples) if options.counterexamples else None
+    proof_directory = run.directory / "proofs"
+    if options.evidence_store is not None:
+        from .incremental import verify_incremental
+        result, index_data = verify_incremental(
+            extract_fn,
+            options.toolchain_lock,
+            proof_directory,
+            tools,
+            evidence_store=options.evidence_store,
+            previous_index=options.previous_index,
+            max_workers=options.max_workers,
+            proof_scope="source-contracts" if options.source_components else "full",
+            counterexamples=counterexamples,
+        )
+        run.add("index.json", index_data)
+    else:
+        check = assess_shared_source if options.source_components else verify_shared_source
+        result = check(
+            extract_fn,
+            options.toolchain_lock,
+            proof_directory,
+            tools,
+            counterexamples=counterexamples,
+            checked_targets=checked_targets,
+        )
+    run.add("shared-input.json", read_json(proof_directory / "shared-input.json"))
+    run.add("verification.json", result)
+    if result["status"] == "tool-error" or any(
+        p["status"] == "tool-error" or any(f["outcome"] == "tool-error" for f in p["functions"])
+        for p in result["profiles"]
+    ):
+        return 2
+    return 0 if result["status"] == "proved" else 1
 
 
 def main(argv=None):
@@ -444,6 +705,8 @@ def main(argv=None):
                 if original.get("schema_version") != 1 or original.get("kind") != "source-inventory":
                     raise RunError("requires a schema-1 source-inventory")
                 root = original["source_root"]
+        elif options.command == "verify-rust":
+            root = options.manifest_path.resolve().parent
         else:
             root = options.source_root
         run = Run(options.output_directory, root, options.command)
@@ -451,6 +714,8 @@ def main(argv=None):
             code = run_source(options, run)
         elif options.command == "verify":
             code = run_verify(options, run)
+        elif options.command == "verify-rust":
+            code = run_verify_rust(options, run)
         elif options.inventory_directory:
             code = run_durable_contracts(options, run)
         else:

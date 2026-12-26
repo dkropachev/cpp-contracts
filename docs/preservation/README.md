@@ -65,12 +65,13 @@ contract/type/model inputs, source/dependency/profile/toolchain identities,
 AST observations, IR, and semantic/implementation identities. Hashes bind these
 inputs; the theorem is the semantic check. `require_current_inputs` rejects
 source, contract, dependency, compiler/flags/profile, model, implementation,
-checker, generated-theorem or log changes. It checks freshness only and is not
-an independent proof verifier. The installed verification package and contract
-implementation identity is checked as well as the preservation package and
-generated model copies, both during assessment and on a later freshness check.
-Artifacts must remain immutable; publication and
-the digest/checking implementation remain trusted.
+checker, generated-theorem, external-assumption, profile/function-binding,
+observing-context, symlink or log changes, as well as invalid/promoted report
+outcomes. It checks freshness only and is not an independent proof verifier.
+The installed verification package and contract implementation identity is
+checked as well as the preservation package and generated model copies, both
+during assessment and on a later freshness check. Artifacts must remain
+immutable; publication and the digest/checking implementation remain trusted.
 
 Standalone reports set `ast_fingerprint_format` to
 `cpp-contracts.ast-buffer-digests.v1`. For each fresh capture, the assessment
@@ -122,8 +123,9 @@ identity; this transport never changes the independent AST source semantics.
 
 `LiteralStateSourceStrategy` in `preservation.source_stage` is the explicit
 installed source-stage variant. Its `generate_source_contracts` invokes full
-generation, keeps the actual literal modules and full-store obligations, and
-requires the manifest to enumerate all generated and imported project inputs.
+generation, keeps the actual literal modules and full-store obligations
+(including matching literal MIR obligations for every observing AST context),
+and requires the manifest to enumerate all generated and imported project inputs.
 Pass it to the shared `assess_source_contracts` with the exact same installed
 evidence collector. The shared driver owns source-scope checking and final whole
 input freshness; the global report remains `unproved` and no MIR command runs.
@@ -172,14 +174,16 @@ never reads IR, invokes the IR Lowerer, or uses `Reify` to infer source behavior
 Its own `AstState.antt` defines stateful evaluation independently. The IR side
 alone uses the existing lifetime reifier and semantics.
 
-The admitted additional fragment covers initialized unsigned/bool/pointer
+The admitted additional fragment covers initialized automatic unsigned/bool/pointer
 locals, assignment, scalar parameter/local reads, scalar allocation with an
 explicit initializer, dereference, scalar delete, terminal/general if-else,
 throwing unsigned scalar payloads, scalar by-value/catch-all handlers, and
 noexcept termination, ordinary finite internal calls, explicit records and recursive record subobjects,
 constructors, move constructors, methods, destructors, default member
 initializers and reverse completed-object cleanup on normal and exceptional
-paths. Each call body comes from its original canonical source definition.
+paths. Non-automatic (`static`, `thread_local`, `extern`, `register`) locals
+and unsequenced effectful binary operands are explicitly refused rather than
+assuming automatic storage or a single evaluation order. Each call body comes from its original canonical source definition.
 The explicit helper rule introduced in v4 executes free helpers returning their
 sole same-record reference parameter. Original helper effects and throws run
 before the caller's move construction or member access. The source declaration,
@@ -214,7 +218,7 @@ live TU, independently of the IR Lowerer, and binds original owner/callee,
 numeric builtin 998, canonical record types, argument/call spans and observing
 context. Stable descriptors remain in the source observations; complete native
 JSON/query receipts are retained separately in compressed evidence and checked
-for integrity and descriptor binding. Raw pointer IDs never become stable
+for integrity, direct file storage and bidirectional descriptor coverage. Raw pointer IDs never become stable
 semantic identities.
 
 `AstBuiltinRecords` evaluates the actual argument recursively, including real

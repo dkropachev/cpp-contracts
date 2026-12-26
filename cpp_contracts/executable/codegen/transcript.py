@@ -73,6 +73,7 @@ def kernel_observations(raw, *, directories, roots, whole_exit):
     end, checked = _phases(lines, directories)
     requested = set(roots)
     declarations, records, diagnostics = {}, [], []
+    last_census_index = -1
     for index in range(end + 1, len(lines)):
         line = lines[index]
         _require(not line.startswith(("kernel:", "checked:")) and not re.match(r'^"[^"]+": ', line),
@@ -99,13 +100,20 @@ def kernel_observations(raw, *, directories, roots, whole_exit):
             statement = _STATEMENT.fullmatch(lines[index - 1])
             _require(census and statement and len(records) < len(roots)
                      and statement[1] == roots[len(records)], "unexpected or reordered theorem census")
+            last_census_index = index
             records.append({"name": statement[1], "raw_statement_line": index,
                             "statement": lines[index - 1], "census": line,
                             "dependencies": int(census[1]), "native_dependencies": int(census[2])})
     _require(len(records) == len(roots), "missing requested theorem census")
     _require(diagnostics == ([_GLOBAL] if whole_exit else []), "kernel diagnostics contradict exit")
-    _require(lines[-1] == (_GLOBAL if whole_exit else records[-1]["census"]),
-             "unexpected terminal kernel output")
+    trailing = lines[last_census_index + 1:]
+    if whole_exit:
+        _require(lines[-1] == _GLOBAL and all(line == "" for line in trailing[:-1]),
+                 "unexpected terminal kernel output")
+    else:
+        _require((not trailing and lines[-1] == records[-1]["census"])
+                 or (lines[-1] == "passed" and all(line == "" for line in trailing[:-1])),
+                 "unexpected terminal kernel output")
     return {"outcome": "unproved", "kernel_exit": whole_exit, "global_rejection": bool(whole_exit),
             "raw_log_sha256": hashlib.sha256(raw).hexdigest(), "checked_items": checked,
             "input_directories": list(directories), "root_records": records}

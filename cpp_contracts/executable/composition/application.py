@@ -3,7 +3,8 @@
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
-from .capture import CompositionError
+from .capture import CompositionError, _implementation
+from .evidence import _kernel_invocation
 from .interfaces import CORE_SHA256, IMAGE, _expect_file, _require
 from .selected import _file, _read
 
@@ -23,7 +24,8 @@ def _merge_orders(orders):
 
 def _merge_views(audit, inventory, views, modules):
     _require(audit["all_views_retained"] is True and not audit["conflicts"]
-             and not audit["missing_imports"] and not audit["part_views"], "incomplete kernel view audit")
+             and not audit["missing_imports"] and not audit["part_views"]
+             and audit["whole_modules"], "incomplete kernel view audit")
     files = {str(Path(root) / name): item for root, files in inventory.items() for name, item in files.items()}
     seen = set()
     for module, rows in audit["whole_modules"].items():
@@ -70,8 +72,7 @@ def application_inputs(program, providers, helper):
         if count == 41:
             _require(command[-1] == _expect_file(plan["candidate_corefile"])["path"], "Program source differs")
             command = command[:-1]
-        shown = [command[i + 1] for i, arg in enumerate(command[:-1]) if arg == "--show"]
-        _require(shown == roots, "different component exports")
+        _require(_kernel_invocation(command, roots, "nat,char,string"), "unexpected application kernel invocation")
         files = _read(_expect_file(plan["kernel_cache_inventory"])["path"])
         _require(len(order) == count and set(files) == set(order) and command[-count:] == order,
                  "application producer order differs")
@@ -82,10 +83,16 @@ def application_inputs(program, providers, helper):
     merged = _merge_orders(orders)
     for directory in merged:
         base = Path(directory)
-        current = {str(p.relative_to(base)): p for p in base.rglob("*") if p.is_file()}
+        _require(base.is_dir(), "missing application directory: " + directory)
+        current = {}
+        for p in base.rglob("*"):
+            if p.is_symlink() and not p.exists():
+                raise CompositionError("broken symlink in application directory: " + str(p))
+            if p.is_file():
+                current[str(p.relative_to(base))] = p
         _require(current.keys() == inventory[directory].keys(), "changed application directory: " + directory)
         for name, path in current.items():
             _expect_file({**inventory[directory][name], "file": str(path)})
-    return {"kind": "application-inputs", "outcome": "unproved", "reviewed_plans": pins,
-            "ordered_inputs": merged, "files": sum(map(len, inventory.values())),
+    return {"kind": "application-inputs", "outcome": "unproved", "implementation": _implementation(),
+            "reviewed_plans": pins, "ordered_inputs": merged, "files": sum(map(len, inventory.values())),
             "reader_views": len(views), "modules": len(modules)}

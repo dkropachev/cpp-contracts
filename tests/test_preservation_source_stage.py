@@ -48,12 +48,24 @@ class LiteralStateSourceStageTests(unittest.TestCase):
 
     def test_missing_literal_or_full_store_obligation_is_refused(self):
         for name in ("obligations.ir_to_mir_operand", "obligations.ir_to_mir_operand_tail",
-                     "obligations.ast_to_mir_operand_context_0", "cpp_contracts_checked.source_form",
-                     "cpp_contracts_checked.source_zero_tail"):
+                     "obligations.ast_to_ir_context_0", "obligations.ast_to_mir_operand_context_0",
+                     "cpp_contracts_checked.source_form", "cpp_contracts_checked.source_zero_tail"):
             manifest = replace(self.manifest, source_contracts=tuple(item for item in self.manifest.source_contracts if item != name))
             with self.subTest(name=name), patch.object(StateCorrespondenceStrategy, "generate", return_value=manifest):
                 with self.assertRaisesRegex(Unsupported, "every literal-state and full-store"):
                     self.strategy.generate_source_contracts(*self.args)
+
+    def test_multi_context_literal_obligation_parity_is_required(self):
+        unmatched = replace(self.manifest, source_contracts=(*self.manifest.source_contracts,
+                                                             "obligations.ast_to_ir_context_1"))
+        with patch.object(StateCorrespondenceStrategy, "generate", return_value=unmatched):
+            with self.assertRaisesRegex(Unsupported, "every literal-state and full-store"):
+                self.strategy.generate_source_contracts(*self.args)
+        matched = replace(self.manifest, source_contracts=(*self.manifest.source_contracts,
+                                                           "obligations.ast_to_ir_context_1",
+                                                           "obligations.ast_to_mir_operand_context_1"))
+        with patch.object(StateCorrespondenceStrategy, "generate", return_value=matched):
+            self.assertIs(self.strategy.generate_source_contracts(*self.args), matched)
 
     def test_dropped_import_dependency_or_extra_read_input_is_refused(self):
         imported = next(name for name in self.manifest.files if name.endswith("src/checked/specs/Lifetime.antt"))

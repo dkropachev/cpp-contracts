@@ -11,7 +11,10 @@ from pathlib import Path
 import re
 
 from .capture import CompositionError
-from .selected import MODEL_THEOREMS, _file, _read, prepare_selected_composition, revalidate_selected
+from .selected import (
+    MODEL_THEOREMS, SELECTED_CONDITIONAL_EDGES, _file, _read,
+    prepare_selected_composition, revalidate_selected,
+)
 
 CALL_ROOTS = tuple("Rattle-" + crate + "-" + suffix for crate, function in
                    (("calls", "main"), ("bridge", "forward"), ("leaf", "verified"))
@@ -23,10 +26,28 @@ MODEL_ROOTS = tuple("Rattle-artifact_compilation_models-specs." + name for name 
 SOURCE_ROOTS = ("preservation.ast_to_ir", "preservation.ast_to_operand", "preservation.ir_to_operand")
 _GLOBAL_GUARD = ('antt-core: these have no proof, and --allow-axioms (names with no quotes, '
                  'a comma between two) does not name them: "Prim.Axiom.ac", "Prim.Axiom.lem"')
+_COMPOSED_SCOPE = "checked scalar AST-model to literal leaf source; selected Rattle call/link roots and scalar ABI model facts"
+_COMPOSED_CONDITIONAL_EDGES = SELECTED_CONDITIONAL_EDGES[:-1] + [
+    "literal actual17 MIR/ELF Compiles (including read_file equality and is_compiled), then IsBuiltFrom; exact decoded limits/main/crates/hints/configuration must join the selected Program.theorem"
+]
+
+
+def _backend_conditions(inputs):
+    return {
+        "CanLink": "full upstream predicate for actual exported ordered Objects; no inhabitant supplied",
+        "IsLinked": "actual Objects and layout/relocations resolve to the exact emitted ELF; no inhabitant supplied",
+        "IsCompiledFrom": "actual configured machine program refines the selected MIR program/main under the pinned runtime; no inhabitant supplied",
+        "Compiles": {"mir": inputs["artifacts"]["calls.mir"],
+                     "elf": inputs["artifacts"]["calls"],
+                     "requires": "literal read_file equality, is_mir/is_usual/config and is_compiled; exact limits/main/crates/hints join Program.theorem"},
+        "IsBuiltFrom": "derive only from a checked literal Compiles witness for that exact program and ELF; none supplied",
+    }
 
 
 def _parse_kernel_log(text, roots, *, exit_code, cache_count):
     """Extract scoped terms, refusing limited tasks, axioms and other failures."""
+    if type(exit_code) is not int or type(cache_count) is not int or cache_count <= 0:
+        raise CompositionError("invalid kernel exit code or cache count")
     lines = text.splitlines()
     phases = [(line.split()[-1], i) for i, line in enumerate(lines) if line.startswith("kernel: ")]
     if [name for name, _ in phases] != ["new", "proved"]:
@@ -34,8 +55,12 @@ def _parse_kernel_log(text, roots, *, exit_code, cache_count):
     for ordinal, (_, start) in enumerate(phases):
         end = phases[ordinal + 1][1] if ordinal + 1 < len(phases) else next(
             (i for i in range(start + 1, len(lines)) if lines[i].startswith("checked: ")), len(lines))
-        if (sum(bool(re.search(r"\bmodules? checked;", line)) for line in lines[start:end]) != cache_count
-                or any(line.startswith("not checked: ") for line in lines[start:end])):
+        phase_lines = lines[start:end]
+        if (sum(bool(re.search(r"\bmodules? checked;", line)) for line in phase_lines) != cache_count
+                or any(line.lstrip().startswith("not checked: ")
+                       or "limited" in line.lower()
+                       or ", but for the proofs named below" in line
+                       for line in phase_lines)):
             raise CompositionError("incomplete or resource-limited kernel phase")
     diagnostics = [line for line in lines if line.startswith("antt-core: ")]
     if not ((exit_code == 0 and not diagnostics and lines[-1] == "passed")
@@ -60,10 +85,17 @@ def _parse_kernel_log(text, roots, *, exit_code, cache_count):
 
 
 def _kernel_invocation(argv, roots, extensions, executable="/usr/local/bin/antt-core"):
-    return (argv[:3] == [executable, "--kernel", "both"] and argv.count("--kernel") == 1
-            and not any(word.startswith(("--allow-axioms", "--force", "--unproved", "--kernel=")) for word in argv)
-            and argv.count("--allow-native-ext") == 1
-            and argv[argv.index("--allow-native-ext") + 1] == extensions
+    if not isinstance(argv, list) or not all(isinstance(word, str) for word in argv):
+        return False
+    if (argv[:3] != [executable, "--kernel", "both"] or argv.count("--kernel") != 1
+            or any(word.startswith(("--allow-axioms", "--force", "--unproved", "--kernel=",
+                                    "--allow-native-ext=", "--show=", "--logic-axiom", "--trust"))
+                   for word in argv)
+            or argv.count("--allow-native-ext") != 1
+            or argv[-1] == "--show"):
+        return False
+    ext_index = argv.index("--allow-native-ext")
+    return (ext_index + 1 < len(argv) and argv[ext_index + 1] == extensions
             and [argv[i + 1] for i, word in enumerate(argv[:-1]) if word == "--show"] == list(roots))
 
 
@@ -71,8 +103,15 @@ def _inventory_current(path):
     inventory = _read(path)
     for directory, expected in inventory.items():
         folder = Path(directory)
-        actual = {str(p.relative_to(folder)): {"sha256": _file(p)["sha256"], "bytes": p.stat().st_size}
-                  for p in sorted(folder.rglob("*")) if p.is_file()}
+        if not folder.is_dir():
+            raise CompositionError("checked kernel dependency directory missing: " + directory)
+        actual = {}
+        for p in sorted(folder.rglob("*")):
+            if p.is_symlink() and not p.exists():
+                raise CompositionError("broken symlink in kernel dependency directory: " + str(p))
+            if p.is_file():
+                info = _file(p)
+                actual[str(p.relative_to(folder))] = {"sha256": info["sha256"], "bytes": info["size"]}
         if actual != expected:
             raise CompositionError("checked kernel dependency bytes changed: " + directory)
     return inventory
@@ -93,7 +132,7 @@ def _kernel_run(directory, roots, inventory_name):
     after = _inventory_current(after_path)
     cache_arguments = argv[max(i for i, value in enumerate(argv) if value == "--show") + 2:]
     if (before != after or len(cache_arguments) != len(after) or set(cache_arguments) != set(after)
-            or not state.get("unchanged", state.get("source_bytes_unchanged"))):
+            or state.get("unchanged", state.get("source_bytes_unchanged")) is not True):
         raise CompositionError("checked kernel input inventory differs from invocation")
     parsed = _parse_kernel_log(Path(log["path"]).read_text(), roots,
                                exit_code=check["exit_code"], cache_count=len(after))
@@ -187,18 +226,9 @@ def compose_selected_evidence(*, call_kernel_run, model_kernel_run, source_opera
     components = _components(report, call_kernel_run=call_kernel_run, model_kernel_run=model_kernel_run,
                              source_operand_report=source_operand_report, source_tools=source_tools)
     report.update(components=components, checked_model_theorems=list(MODEL_THEOREMS),
-                  scoped_composition="checked scalar AST-model to literal leaf source; selected Rattle call/link roots and scalar ABI model facts",
-                  conditional_edges=report["conditional_edges"][:-1])
-    report["conditional_edges"].append(
-        "literal actual17 MIR/ELF Compiles (including read_file equality and is_compiled), then IsBuiltFrom; exact decoded limits/main/crates/hints/configuration must join the selected Program.theorem")
-    report["backend_conditions"] = {
-        "CanLink": "full upstream predicate for actual exported ordered Objects; no inhabitant supplied",
-        "IsLinked": "actual Objects and layout/relocations resolve to the exact emitted ELF; no inhabitant supplied",
-        "IsCompiledFrom": "actual configured machine program refines the selected MIR program/main under the pinned runtime; no inhabitant supplied",
-        "Compiles": {"mir": report["inputs"]["artifacts"]["calls.mir"],
-                     "elf": report["inputs"]["artifacts"]["calls"],
-                     "requires": "literal read_file equality, is_mir/is_usual/config and is_compiled; exact limits/main/crates/hints join Program.theorem"},
-        "IsBuiltFrom": "derive only from a checked literal Compiles witness for that exact program and ELF; none supplied"}
+                  scoped_composition=_COMPOSED_SCOPE,
+                  conditional_edges=list(_COMPOSED_CONDITIONAL_EDGES),
+                  backend_conditions=_backend_conditions(report["inputs"]))
     report["outcome"] = "unproved"
     if not revalidate_selected(report, **{key: value for key, value in arguments.items() if key != "directory"})["current"]:
         raise CompositionError("selected composition inputs changed while joining components")
@@ -208,12 +238,19 @@ def compose_selected_evidence(*, call_kernel_run, model_kernel_run, source_opera
 
 def revalidate_composed(report, *, call_kernel_run, model_kernel_run, source_operand_report, source_tools, **arguments):
     """Check source/runtime/link/ABI/model/component freshness without promotion."""
-    current = revalidate_selected(report, **arguments)["current"]
+    if not isinstance(report, dict) or report.get("kind") != "selected-conditional-ABI-composition" or report.get("schema_version") != 1:
+        raise CompositionError("unknown selected composition")
+    metadata_ok = ("components" in report
+                   and report.get("checked_model_theorems") == list(MODEL_THEOREMS)
+                   and report.get("scoped_composition") == _COMPOSED_SCOPE
+                   and report.get("conditional_edges") == _COMPOSED_CONDITIONAL_EDGES)
+    current = metadata_ok and revalidate_selected(report, **arguments)["current"]
     if current:
         try:
-            current = _components(report, call_kernel_run=call_kernel_run, model_kernel_run=model_kernel_run,
-                                  source_operand_report=source_operand_report, source_tools=source_tools) == report.get("components")
-        except (CompositionError, OSError, ValueError, KeyError, StopIteration, RuntimeError, ImportError):
+            current = (report.get("backend_conditions") == _backend_conditions(report["inputs"])
+                       and _components(report, call_kernel_run=call_kernel_run, model_kernel_run=model_kernel_run,
+                                       source_operand_report=source_operand_report, source_tools=source_tools) == report.get("components"))
+        except (CompositionError, OSError, ValueError, KeyError, StopIteration, RuntimeError, ImportError, TypeError):
             current = False
     return {"current": current, "outcome": "unproved", "applicability": "conditional",
             "reason": "scoped components and conditional inputs current" if current else "composition inputs changed"}

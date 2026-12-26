@@ -20,7 +20,7 @@ from cpp_contracts.contracts import sidecars, source as source_module
 from cpp_contracts.coverage import policy
 from cpp_contracts.inventory import SourceContext, driver_identity
 from cpp_contracts.inventory import native_roles
-from cpp_contracts.inventory.durable import _regular, implementation_identity, open_inventory, stream_digest
+from cpp_contracts.inventory.durable import _regular, canonical_chunks, implementation_identity, open_inventory, stream_digest
 from cpp_contracts.inventory.extract import digest as command_digest
 
 
@@ -87,6 +87,74 @@ def _query(*args, **kwargs):
     return result
 
 
+def _fits_batch(rows):
+    """Limit the native JSON encoder to small, plain JSON trees.
+
+    Charge one unit per node and per string character before encoding. Large
+    integers, nested arrays, custom values and unusual shapes stay on the
+    inventory encoder, including its strict object key checks.
+    """
+    remaining = 65536
+    pending = list(rows)
+    while pending:
+        item = pending.pop()
+        remaining -= 1
+        if type(item) is dict:
+            if len(item) > 16:
+                return False
+            for key, child in item.items():
+                if type(key) is not str:
+                    return False
+                remaining -= len(key) + 1
+                pending.append(child)
+        elif type(item) is str:
+            remaining -= len(item)
+        elif type(item) is int:
+            if item.bit_length() > 64:
+                return False
+        elif item is not None and type(item) not in (bool, float):
+            return False
+        if remaining < 0:
+            return False
+    return True
+
+
+def _receipt_chunks(value):
+    """Preserve canonical byte order while batching materialized receipt arrays."""
+    if type(value) is dict and all(type(key) is str for key in value):
+        yield b"{"
+        for index, key in enumerate(sorted(value)):
+            if index:
+                yield b","
+            yield json.dumps(key).encode()
+            yield b":"
+            yield from _receipt_chunks(value[key])
+        yield b"}"
+    elif type(value) is list:
+        yield b"["
+        for start in range(0, len(value), 128):
+            if start:
+                yield b","
+            rows = value[start:start + 128]
+            if _fits_batch(rows):
+                yield json.dumps(rows, sort_keys=True, separators=(",", ":"), allow_nan=False)[1:-1].encode()
+            else:
+                for index, row in enumerate(rows):
+                    if index:
+                        yield b","
+                    yield from canonical_chunks(row)
+        yield b"]"
+    else:
+        yield from canonical_chunks(value)
+
+
+def _receipt_digest(value):
+    result = hashlib.sha256()
+    for chunk in _receipt_chunks(value):
+        result.update(chunk)
+    return result.hexdigest()
+
+
 def _context(receipt):
     if not isinstance(receipt, dict) or type(receipt.get("schema_version")) is not int or receipt["schema_version"] != 1:
         raise AnnotationSessionError("unknown source guard receipt schema")
@@ -97,7 +165,7 @@ def _context(receipt):
     accepted = (required, required | {"macro_owner_evidence"}) if extra else (required,)
     if set(receipt) not in accepted or not _CONTEXT <= set(receipt):
         raise AnnotationSessionError("unknown source guard receipt fields")
-    if receipt["fingerprint"] != stream_digest({k: v for k, v in receipt.items() if k != "fingerprint"}):
+    if receipt["fingerprint"] != _receipt_digest({k: v for k, v in receipt.items() if k != "fingerprint"}):
         raise AnnotationSessionError("source guard receipt seal differs")
     return {key: receipt[key] for key in sorted(_CONTEXT)}
 
@@ -255,7 +323,7 @@ class AnnotationSession:
         # documents remain in the artifact and retained capture files.
         if not isinstance(receipt, dict) or receipt.get("kind") != "native-associated-roles":
             raise AnnotationSessionError("source recovery requires native-associated-roles evidence")
-        self._contexts.append(stream_digest(_context(receipt)))
+        self._contexts.append(_receipt_digest(_context(receipt)))
         self._hold(source, receipt)
 
     def _capture(self, clang, tu, source):
@@ -285,7 +353,7 @@ class AnnotationSession:
             source = self._source(command)
             with clang.parse(Path(self._report["source_root"]) / command["file"], command["arguments"]) as tu:
                 actual = self._capture(clang, tu, source)
-                if stream_digest(_context(actual["receipt"])) != expected:
+                if _receipt_digest(_context(actual["receipt"])) != expected:
                     raise AnnotationSessionError("current native source context differs from recovered types")
                 self._hold(source, actual["receipt"])
             del command, actual
@@ -327,8 +395,7 @@ class AnnotationSession:
                     stream.write(result["raw_output"])
                 else:
                     total = 0
-                    for chunk in json.JSONEncoder(sort_keys=True, separators=(",", ":")).iterencode(result["receipt"]):
-                        encoded = chunk.encode()
+                    for encoded in _receipt_chunks(result["receipt"]):
                         total += len(encoded)
                         if total > 128 * 1024 * 1024:
                             raise AnnotationSessionError("session receipt exceeds retained artifact bound")

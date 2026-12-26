@@ -8,7 +8,25 @@ from cpp_contracts.inventory.extract import digest
 from cpp_contracts.ir.schema import IRError
 
 from .capture import coroutine_body, snapshot
+from .dependencies import classify_closure_propagation
 from .frames import frame_plan
+from .progress import (
+    ProgressSpecification,
+    SchedulingPremise,
+    progress_report,
+    validate_safety_progress_separation,
+)
+from .shards import (
+    ShardAccessViolation,
+    ShardModel,
+    enforce_shard_transfer_soundness,
+)
+from .traces import (
+    CompiledTraceObservation,
+    enforce_supplement_cannot_certify,
+    supplemental_trace_evidence,
+    validate_trace_supplement,
+)
 
 
 def implementation_identity():
@@ -146,32 +164,46 @@ def validate(analysis):
     return analysis
 
 
-def inspect_entry(analysis, profile_id, function_id, *, progress_assumptions=()):
+def inspect_entry(analysis, profile_id, function_id, *, progress_assumptions=(), progress_spec=None):
     """Report distinct outstanding safety/progress work for a canonical entry.
 
-    User-declared scheduling assumptions are reported, never discharged or used
-    to upgrade safety. An unavailable source closure keeps its actual status.
+    User-declared scheduling assumptions and structured progress specifications
+    are reported, never discharged or used to upgrade safety. Incomplete and
+    unsupported transitive dependencies propagate strictly to the caller.
     """
     validate(analysis)
-    if isinstance(progress_assumptions, str):
-        raise IRError("progress assumptions must be explicit nonempty statements")
-    assumptions = list(progress_assumptions)
-    if any(not isinstance(value, str) or not value.strip() for value in assumptions):
-        raise IRError("progress assumptions must be explicit nonempty statements")
     profile = next((item for item in analysis["ir"]["profiles"] if item["id"] == profile_id), None)
     if profile is None or profile["status"] != "extracted":
         raise IRError("profile was not extracted")
     function = next((item for item in profile["functions"] if item["id"] == function_id), None)
     if function is None:
         raise IRError("unknown canonical function identity")
-    status = "unproved" if function["closure_status"] == "extracted" else function["closure_status"]
-    return {"kind": "async-entry-development", "function": function_id, "profile": profile_id,
-            "source_revision": analysis["ir"]["source_revision"], "ir_fingerprint": function["ir_fingerprint"],
-            "source_artifact": analysis["fingerprint"],
-            "safety": {"status": status, "obligations": function["obligations"],
-                       "external_assumptions": function["assumptions"], "dependencies": function["dependencies"]},
-            "progress": {"status": status, "obligation": "eventual-completion",
-                         "scheduling_assumptions": assumptions, "checked": False}}
+    propagation = classify_closure_propagation(
+        profile, function_id, coroutine_evidence=analysis["coroutine_evidence"]
+    )
+    effective_closure = propagation["effective_closure_status"]
+    status = "unproved" if effective_closure == "extracted" else effective_closure
+    report = {
+        "kind": "async-entry-development",
+        "function": function_id,
+        "profile": profile_id,
+        "source_revision": analysis["ir"]["source_revision"],
+        "ir_fingerprint": function["ir_fingerprint"],
+        "source_artifact": analysis["fingerprint"],
+        "safety": {
+            "status": status,
+            "obligations": function["obligations"],
+            "external_assumptions": function["assumptions"],
+            "dependencies": function["dependencies"],
+        },
+        "dependency_propagation": propagation,
+        "progress": progress_report(
+            status,
+            progress_spec=progress_spec,
+            scheduling_assumptions=progress_assumptions,
+        ),
+    }
+    return validate_safety_progress_separation(report)
 
 
 def execute(analysis, profile_id, function_id, arguments, **options):
@@ -183,9 +215,29 @@ def execute(analysis, profile_id, function_id, arguments, **options):
     result = execute_with_machine(analysis["ir"], profile_id, function_id, arguments,
         validator=lifetime_validate,
         implementation=lambda: current_implementation(selected_definitions=selection), **options)
-    result["progress"] = {"status": "unproved", "checked": False, "scheduling_assumptions": []}
+    result["progress"] = progress_report("unproved", scheduling_assumptions=())
     result["source_artifact"] = analysis["fingerprint"]
+    validate_safety_progress_separation(result)
     return result
 
 
-__all__ = ["extract_async", "inspect_entry", "execute", "validate", "extension", "current_implementation"]
+__all__ = [
+    "CompiledTraceObservation",
+    "ProgressSpecification",
+    "SchedulingPremise",
+    "ShardAccessViolation",
+    "ShardModel",
+    "classify_closure_propagation",
+    "current_implementation",
+    "enforce_shard_transfer_soundness",
+    "enforce_supplement_cannot_certify",
+    "execute",
+    "extension",
+    "extract_async",
+    "inspect_entry",
+    "progress_report",
+    "supplemental_trace_evidence",
+    "validate",
+    "validate_safety_progress_separation",
+    "validate_trace_supplement",
+]

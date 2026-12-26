@@ -1,3 +1,7 @@
 __pycache__/
 *.pyc
 build/
+rust/*/target/
+examples/*/target/
+tests/fixtures/*/target/
+*.egg-info/

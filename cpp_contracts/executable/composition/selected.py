@@ -40,17 +40,43 @@ class SelectedAbi:
     endianness: str = "little"
     stack_pointer_mod_16: int = 8
 
+    def __post_init__(self):
+        if any(type(getattr(self, field)) is not str
+               for field in ("route", "target", "processor", "convention", "endianness")):
+            raise CompositionError("selected ABI string fields must be strings")
+        if type(self.word_bits) is not int or type(self.stack_pointer_mod_16) is not int:
+            raise CompositionError("selected ABI integer fields must be exact integers")
+
 
 MODEL_THEOREMS = (
     "leaf_signature", "bridge_signature", "main_signature",
     "parameter_register", "return_register", "parameter_slot",
     "no_stack_arguments", "preserved_registers", "u32_size", "main_result_size", "complete_imports",
 )
+SELECTED_CONDITIONAL_EDGES = [
+    "Rattle source/MIR frontend identifies the actual selected u32/u8 declarations and direct call edges",
+    "exact selected backend preserves the upstream internal ABI/layout and supplies actual object data",
+    "CanLink for those actual exported objects, including unique definitions, Start, exact imports and all targets",
+    "IsBuiltFrom for the actual ordered quoted crates/main/limits/runtime configuration and executable bytes",
+    "issue15 relation for the identical source/profile/encoded V context",
+]
+SELECTED_BOUNDARIES = {
+    "internal-callees": "checked selected Rattle bodies remain required; no callee axiom",
+    "allocation": "conditional on the pinned runtime's memory-refusal/overflow model",
+    "system-calls": "conditional on the explicit Linux input/loader/host model",
+    "cpp-unwinding": "unsupported", "foreign-code": "unsupported", "user-assembly": "unsupported",
+}
+_FORBIDDEN_VERDICT_FLAGS = (
+    "--image", "--axiom", "--logic-axiom", "--allow-axioms",
+    "--unproved", "--unproved-module", "--fallback",
+)
 
 
 def _file(path):
     path = Path(path).absolute()
     resolved = path.resolve(strict=True)
+    if not resolved.is_file():
+        raise CompositionError("input is not a regular file: " + str(path))
     digest = hashlib.sha256()
     with resolved.open("rb") as stream:
         for block in iter(lambda: stream.read(1048576), b""):
@@ -78,7 +104,8 @@ def selected_signatures(project):
         text = (project / name).read_text()
         headers = re.findall(r"\b(?:pub\s+)?fn\s+(\w+)\s*\(([^)]*)\)\s*->\s*(\w+)", text)
         expected = (function, "" if role == "main" else "p0: u32", "u8" if role == "main" else "u32")
-        if headers != [expected] or re.search(r"\b(?:extern|unsafe)\b", text):
+        if (headers != [expected] or len(re.findall(r"\bfn\b", text)) != 1
+                or re.search(r"\b(?:extern|unsafe|asm|no_mangle|export_name|link_section)\b", text)):
             raise CompositionError("selected function header/closure changed: " + name)
         result[role] = Signature(() if role == "main" else (Scalar(32),),
                                  Scalar(8 if role == "main" else 32))
@@ -131,7 +158,8 @@ def _snapshot(positive_run, kernel_audit, rattle_root, abi, external_models):
         raise CompositionError("actual selected verdict action differs")
     action = selected[0]
     arguments = action["arguments"]
-    if any(flag in arguments for flag in ("--image", "--axiom", "--unproved", "--unproved-module")):
+    if any(word == flag or word.startswith(flag + "=")
+           for word in arguments for flag in _FORBIDDEN_VERDICT_FLAGS):
         raise CompositionError("selected program permits an unchecked internal boundary")
     execution = Path(receipt["execution_root"])
     # Preserve argument positions, order and repetitions. These are actual
@@ -186,22 +214,20 @@ def prepare_selected_composition(*, positive_run, kernel_audit, rattle_root, dir
                      rattle_root=rattle_root, abi=abi, external_models=external_models)
     before = _snapshot(**arguments)
     directory = Path(directory).absolute()
+    protected = [Path(rattle_root).resolve(), Path(positive_run).resolve(),
+                 Path(before["generated_inputs"]["src/main.rt"]["resolved_path"]).parent.parent]
+    protected.extend(Path(item["resolved_path"]).parent for item in before["source_generated_inputs"].values())
+    resolved_dir = directory.resolve()
+    if any(resolved_dir.is_relative_to(path) or path.is_relative_to(resolved_dir) for path in protected):
+        raise CompositionError("selected composition output overlaps input workspace")
     directory.mkdir(parents=True, exist_ok=False)
     model = Path(before["owned_model"]["path"]).read_bytes()
     (directory / "Lib.antt").write_bytes(model)
     report = {"kind": "selected-conditional-ABI-composition", "schema_version": 1,
               "outcome": "unproved", "applicability": "conditional", "inputs": before,
               "model_obligations": list(MODEL_THEOREMS), "checked_model_theorems": [],
-              "conditional_edges": [
-                  "Rattle source/MIR frontend identifies the actual selected u32/u8 declarations and direct call edges",
-                  "exact selected backend preserves the upstream internal ABI/layout and supplies actual object data",
-                  "CanLink for those actual exported objects, including unique definitions, Start, exact imports and all targets",
-                  "IsBuiltFrom for the actual ordered quoted crates/main/limits/runtime configuration and executable bytes",
-                  "issue15 relation for the identical source/profile/encoded V context"],
-              "boundaries": {"internal-callees": "checked selected Rattle bodies remain required; no callee axiom",
-                             "allocation": "conditional on the pinned runtime's memory-refusal/overflow model",
-                             "system-calls": "conditional on the explicit Linux input/loader/host model",
-                             "cpp-unwinding": "unsupported", "foreign-code": "unsupported", "user-assembly": "unsupported"},
+              "conditional_edges": list(SELECTED_CONDITIONAL_EDGES),
+              "boundaries": dict(SELECTED_BOUNDARIES),
               "native_observation": "not a semantic premise", "progress": "no time/progress bound",
               "check_plan": {"proof_timeout_seconds": 120, "cpus": 2, "memory_gib": 4,
                              "outer_timeout_seconds": 600, "state": "requires actual upstream model import context; no compiler build"}}
@@ -214,13 +240,26 @@ def prepare_selected_composition(*, positive_run, kernel_audit, rattle_root, dir
 def revalidate_selected(report, *, positive_run, kernel_audit, rattle_root,
                         abi=SelectedAbi(), external_models=None):
     """Invalidate a composed candidate on any current input/model/ABI change."""
-    if report.get("kind") != "selected-conditional-ABI-composition" or report.get("schema_version") != 1:
+    if not isinstance(report, dict) or report.get("kind") != "selected-conditional-ABI-composition" or report.get("schema_version") != 1:
         raise CompositionError("unknown selected composition")
     try:
-        current = _snapshot(positive_run, kernel_audit, rattle_root, abi,
-                            {} if external_models is None else external_models)
-        matches = current == report.get("inputs")
-    except (CompositionError, OSError, ValueError, KeyError):
+        metadata_ok = (report.get("outcome") == "unproved"
+                       and report.get("applicability") == "conditional"
+                       and report.get("boundaries") == SELECTED_BOUNDARIES
+                       and report.get("model_obligations") == list(MODEL_THEOREMS)
+                       and report.get("native_observation") == "not a semantic premise"
+                       and report.get("progress") == "no time/progress bound")
+        if "components" not in report:
+            metadata_ok = (metadata_ok
+                           and report.get("checked_model_theorems") == []
+                           and report.get("conditional_edges") == SELECTED_CONDITIONAL_EDGES)
+        if not metadata_ok:
+            matches = False
+        else:
+            current = _snapshot(positive_run, kernel_audit, rattle_root, abi,
+                                {} if external_models is None else external_models)
+            matches = current == report.get("inputs")
+    except (CompositionError, OSError, ValueError, KeyError, TypeError):
         matches = False
     return {"current": matches, "outcome": "unproved", "checked_model_theorems": [],
             "reason": "conditional inputs current" if matches else "source/runtime/link/ABI/model inputs changed"}

@@ -140,7 +140,15 @@ def _goal(project, data, placement):
 
 def check_baseline_trace(project, objects, binary, tools, directory):
     """Replay this baseline against the original generated source model at 41."""
+    project = Path(project)
+    binary = Path(binary)
+    if binary.is_symlink() or not binary.is_file():
+        raise Refusal("baseline binary must be a regular non-symlink file")
     directory = Path(directory).resolve()
+    models = tools.rattle_root.parent / "x86-model"
+    protected = [project.resolve(strict=True), Path(objects).resolve(strict=True), models.resolve(strict=True)]
+    if any(directory.is_relative_to(path) or path.is_relative_to(directory) for path in protected):
+        raise Refusal("baseline trace directory overlaps input workspace")
     before = snapshot(project)
     result = (project / "result.json").read_bytes()
     if json.loads(result)["generated_inputs"] != before:
@@ -149,12 +157,12 @@ def check_baseline_trace(project, objects, binary, tools, directory):
     baseline = inspect_baseline(objects, linked=data)
     goal = _goal(project, data, baseline["placement"])
     directory.mkdir()
-    models = tools.rattle_root.parent / "x86-model"
     identity = _models(models)
     _project(directory, project, models, tools.antt_root / "lib", goal)
     inputs = _inputs(directory)
     checks = check_roots(directory, tools, ROOTS)
-    if (before != snapshot(project) or identity != _models(models) or inputs != _inputs(directory)
+    if (binary.is_symlink() or not binary.is_file()
+            or before != snapshot(project) or identity != _models(models) or inputs != _inputs(directory)
             or (project / "result.json").read_bytes() != result or goal != _goal(project, data, baseline["placement"])
             or baseline != inspect_baseline(objects, linked=binary.read_bytes())):
         raise Refusal("baseline trace inputs changed")

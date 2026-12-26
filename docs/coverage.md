@@ -94,12 +94,13 @@ source revision/dirty state, scope, source files, profiles and function entries.
 an authorization mechanism. Protect the baseline with normal code review.
 
 Coverage reports have kind `annotation-coverage`, `status`, diagnostics,
-`whole_library_status`, `annotation_completeness`, `proof_status` and functions
-with canonical ID/profile, source, explicit classification, annotation status,
-completion (`backlog`, `complete` or `required`), review status and current
-review/proof input fingerprints. They do not accept stored proof success or
-reuse a past successful result. Backend evidence must match these fingerprints
-and independently discharge its obligations.
+`whole_library_status`, `annotation_completeness` (`backlog`, `incomplete`,
+`complete-in-inventoried-inputs`, or `unknown` on lint failure), `proof_status`
+and functions with canonical ID/profile, source, explicit classification,
+annotation status, completion (`backlog`, `complete` or `required`), review
+status and current review/proof input fingerprints. They do not accept stored
+proof success or reuse a past successful result. Backend evidence must match
+these fingerprints and independently discharge its obligations.
 
 Run `python3 -m unittest discover -s tests -p test_coverage.py -v` in the pinned
 environment. Fixtures perform actual inventory, scaffold and lint, then mutate

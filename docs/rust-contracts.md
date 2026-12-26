@@ -1,0 +1,77 @@
+# Rust Inline Contracts (`cpp-contracts-macros`)
+
+`rust/contracts-macros` is a standalone, zero-dependency procedural macro crate
+that builds on stable Cargo with zero runtime overhead and no dependency on the
+verification toolchain.
+
+## Attribute Syntax
+
+Attach one `#[contract(...)]` attribute directly above a Rust function definition:
+
+```rust
+use cpp_contracts_macros::contract;
+
+#[contract(
+    requires(true),
+    ensures(result <= a && result <= b && (result == a || result == b))
+)]
+pub fn min_u32(a: u32, b: u32) -> u32 {
+    if a <= b { a } else { b }
+}
+```
+
+### Supported Clauses
+
+- `requires(<expr>)`: optional precondition (at most one per attribute; combine
+  multiple preconditions with `&&`). Defaults to `true` when omitted.
+- `ensures(<expr>)`: optional postcondition (at most one per attribute; combine
+  multiple postconditions with `&&`). At least one of `requires` or `ensures`
+  must be present.
+
+### Supported Expression Grammar
+
+- Return value: `result` (valid only inside `ensures(...)` outside `old(...)`).
+- Entry snapshot: `old(<expr>)` (valid once inside `ensures(...)`).
+- Explicit arithmetic domain conversions:
+  - `math(<expr>)`: mathematical integer arithmetic.
+  - `machine(<expr>)`: source machine integer arithmetic.
+  - Explicit wrapping method calls: `a.wrapping_add(b)`, `a.wrapping_sub(b)`,
+    `a.wrapping_mul(b)`.
+- Literals: unsigned integer literals (`0`, `42`, `0xff`, optional suffix) and
+  booleans (`true`, `false`).
+- Unary operators: `!`, `-`, `+`.
+- Binary operators: `*`, `/`, `%`, `+`, `-`, `==`, `!=`, `<`, `<=`, `>`, `>=`,
+  `&&`, `||`, `==>` (implication).
+- Conditionals: `if <cond> { <then> } else { <else> }`.
+
+### Unsupported Positions and Diagnostics
+
+The macro fails at compile time with span-located `compile_error!` diagnostics for:
+
+- Malformed or empty clauses, unknown clause names, or unsupported syntax.
+- Duplicate `requires(...)` or `ensures(...)` clauses in one attribute.
+- Duplicate `#[contract(...)]` attributes on the same function.
+- `result` or `old(...)` inside `requires(...)`, or nested `old(old(...))`.
+- Non-function items (`struct`, `enum`, `trait`, `impl`, `mod`, `const`, `static`)
+  and bodyless `fn` declarations ending in `;`.
+
+## Inert HIR Metadata Encoding
+
+The macro leaves the function signature and body completely unchanged and
+attaches a versioned inert attribute:
+
+```rust
+#[doc = "cpp-contracts:v1:<base64(canonical-json)>"]
+```
+
+The decoded JSON object has fields:
+
+- `schema_version`: `1`
+- `macro_version`: crate version string (e.g. `"0.1.0"`)
+- `requires`: array of normalized precondition expression strings
+- `ensures`: array of normalized postcondition expression strings
+
+The Rust verification frontend (`rust/driver`) reads this attribute directly
+from `rustc` HIR/TyCtxt on the compiler-selected `DefId`, checks the schema
+version explicitly (rejecting missing or unsupported versions), and type-checks
+every clause against the compiler-resolved function signature.
