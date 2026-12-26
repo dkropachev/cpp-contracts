@@ -257,6 +257,47 @@ class HistoricalReportTests(unittest.TestCase):
         self.assertIn('verification.json', text)
         self.assertIn('index.json', text)
 
+    def test_interrupted_run_omits_replay_bundle_and_overview_rejects_tampered_replay_bundle(self):
+        from cpp_contracts.reports import overview
+        from cpp_contracts.runs import RunError, fingerprint
+
+        rb_body = {
+            'schema_version': 1,
+            'kind': 'verification-replay-bundle',
+            'strategy': 'async',
+            'language': 'cpp',
+            'proof_scope': 'full',
+            'report_status': 'conditional',
+            'source_mappings': {'profiles': {'c++23-dev': {'status': 'checked', 'targets': {}}}},
+            'coverage': {'total_targets': 0, 'complete': False},
+            'progress': {'status': 'unproved', 'discharged_by_safety': False, 'premises': ['fair-scheduler']},
+        }
+        rb = {**rb_body, 'bundle_sha256': fingerprint(rb_body)}
+        ov = overview(rb)
+        self.assertEqual(ov['kind'], 'verification-replay-bundle')
+        self.assertEqual(ov['strategy'], 'async')
+
+        # Tampered digest rejected
+        tampered = {**rb, 'report_status': 'proved'}
+        with self.assertRaisesRegex(RunError, 'integrity digest mismatch'):
+            overview(tampered)
+
+        # Illegally claiming discharged_by_safety=True rejected
+        bad_prog_body = {**rb_body, 'progress': {'status': 'proved', 'discharged_by_safety': True, 'premises': []}}
+        bad_prog = {**bad_prog_body, 'bundle_sha256': fingerprint(bad_prog_body)}
+        with self.assertRaisesRegex(RunError, 'discharge progress'):
+            overview(bad_prog)
+
+        # Interrupted run omits replay-bundle.json
+        run = self.run_record()
+        run.add('replay-bundle.json', rb)
+        run.fail('interrupted after writing replay bundle', interrupted=True)
+        code, stdout, stderr = self.report(run)
+        self.assertEqual(code, 130, stderr)
+        report = json.loads(stdout)
+        self.assertIn('replay-bundle.json', report['omitted_partial_proof_artifacts'])
+        self.assertNotIn('replay-bundle.json', report['artifacts'])
+
     def test_shared_verification_joins_shared_input_dependencies_only_on_matching_fingerprints(self):
         fresh = {'source_fingerprint': 'a' * 64, 'dependency_fingerprint': 'b' * 64, 'ir_fingerprint': 'c' * 64}
         unit_fp = 'd' * 64

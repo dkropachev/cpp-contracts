@@ -17,13 +17,21 @@ from unittest.mock import patch
 from cpp_contracts import cli
 from cpp_contracts.incremental import (
     EvidenceStoreError,
+    REPLAY_BUNDLE_KIND,
+    ReplayError,
     build_dependency_graph,
+    build_replay_bundle,
     can_reuse_caller_across_callee_body_change,
+    compare_clean_and_incremental,
     compute_proof_input_key,
+    load_replay_bundle,
     lookup_checked_evidence,
+    normalize_strategy_inputs,
     select_affected_contracts,
     store_checked_evidence,
     verify_incremental,
+    verify_replay_bundle,
+    verify_strategy_incremental,
 )
 from cpp_contracts.reports import render_text, summarize
 from cpp_contracts.runs import Run, load_run
@@ -782,7 +790,7 @@ class IncrementalSelectionAndReuseTests(unittest.TestCase):
                 (*cpp_base, "--output-directory", str(root / "build/bad1"), "--previous-index", str(root / "idx.json")),
                 (*cpp_base, "--output-directory", str(root / "build/bad2"), "--evidence-store", str(store), "--max-workers", "0"),
                 (*cpp_base, "--output-directory", str(root / "build/bad3"), "--evidence-store", str(store), "--max-workers", "99"),
-                (*cpp_base, "--output-directory", str(root / "build/bad4"), "--evidence-store", str(store), "--strategy", "lifetime"),
+                (*cpp_base, "--output-directory", str(root / "build/bad4"), "--evidence-store", str(store), "--strategy", "lifetime", "--selected-definition", target),
                 (*cpp_base, "--output-directory", str(root / "build/bad5"), "--evidence-store", str(store), "--checked-target", f"c++23-dev={target}"),
                 (*cpp_base, "--output-directory", str(root / "build/bad6"), "--evidence-store", str(root / "build/bad6/store")),
                 (*rust_base, "--output-directory", str(root / "build/rbad1"), "--previous-index", str(root / "idx.json")),
@@ -954,6 +962,954 @@ class IncrementalSelectionAndReuseTests(unittest.TestCase):
             self.assertFalse(by_name["inc_u32"]["reused"])
             self.assertEqual(by_name["inc_u32"]["evidence_stages"]["source_contract"]["status"], "checked")
             self.assertIn("cache hits=2, misses=1", render_text(summarize(run2)))
+
+
+def _make_stub_strategy(strategy_name, *, obligations=("obligations.source_contract",), extra_config=None):
+    """Build a protocol-valid strategy stub for testing multi-strategy incremental & replay paths."""
+    from cpp_contracts.verification.backend import DEFAULT_BACKEND, rattle_build_file, rattle_module_file
+    from cpp_contracts.verification.strategy import GeneratedProject, verification_input_fingerprint
+
+    assumptions_map = {
+        "scalar": (),
+        "lifetime": ("standard-scalar-allocation-v1", "cxx-scalar-exception-unwinding-v1"),
+        "async": ("standard-scalar-allocation-v1", "cxx-scalar-exception-unwinding-v1"),
+        "state-preservation": (
+            "standard-scalar-allocation-v1",
+            "cxx-scalar-exception-unwinding-v1",
+            "restricted-cpp-ast-state-model-v5",
+        ),
+    }
+
+    class _StrategyStub:
+        protocol_version = 1
+        semantics = (
+            "cpp-contracts.scalar-cpp23.v1"
+            if strategy_name == "scalar"
+            else "cpp-contracts.record-lifetime-cpp23.v2"
+        )
+        schema_version = 1 if strategy_name == "scalar" else 2
+        extension = None
+        external_assumptions = assumptions_map[strategy_name]
+
+        def __init__(self):
+            self.config = dict(extra_config or {})
+
+        def identity(self):
+            data = {
+                "strategy_name": strategy_name,
+                "semantics": self.semantics,
+                "obligations": list(obligations),
+                "config": self.config,
+            }
+            return {**data, "fingerprint": canonical_digest(data)}
+
+        def generate(self, ir, profile_id, function_id, contract, contracts, directory, rattle_root, antt_root):
+            proj = Path(directory)
+            for rel in (
+                "antt/antt-project.json",
+                "antt/src/Lib.antt",
+                "src/main.rt",
+                "specs/Lib.antt",
+                "proofs/Lib.antt",
+            ):
+                p = proj / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(f"-- {strategy_name} {function_id} {rel}\n")
+            (proj / "BUILD.bazel").write_text(rattle_build_file(DEFAULT_BACKEND))
+            (proj / "MODULE.bazel").write_text(rattle_module_file(rattle_root))
+            files = (
+                "BUILD.bazel",
+                "MODULE.bazel",
+                "antt/antt-project.json",
+                "antt/src/Lib.antt",
+                "proofs/Lib.antt",
+                "specs/Lib.antt",
+                "src/main.rt",
+            )
+            return GeneratedProject(
+                1,
+                self.semantics,
+                verification_input_fingerprint(ir, profile_id, function_id, contract, contracts),
+                files,
+                tuple(obligations),
+            )
+
+        def generate_source_contracts(self, ir, profile_id, function_id, contract, contracts, directory, rattle_root, antt_root):
+            proj = Path(directory)
+            for rel in ("antt/antt-project.json", "antt/src/Lib.antt"):
+                p = proj / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_text(f"-- {strategy_name} {function_id} {rel}\n")
+            return GeneratedProject(
+                1,
+                self.semantics,
+                verification_input_fingerprint(ir, profile_id, function_id, contract, contracts),
+                ("antt/antt-project.json", "antt/src/Lib.antt"),
+                tuple(obligations),
+            )
+
+    return _StrategyStub()
+
+
+def _make_cpp_strategy_ir(strategy_name, *, profile_id="c++23-dev", profile_config=None):
+    semantics = (
+        "cpp-contracts.scalar-cpp23.v1"
+        if strategy_name == "scalar"
+        else "cpp-contracts.record-lifetime-cpp23.v2"
+    )
+    schema_version = 1 if strategy_name == "scalar" else 2
+    tid_helper = "clang:" + hex64(f"{strategy_name}:helper")
+    tid_caller = "clang:" + hex64(f"{strategy_name}:caller")
+    tid_indep = "clang:" + hex64(f"{strategy_name}:indep")
+
+    def _fn(tid, name, deps=None, *, line=10):
+        return {
+            "id": tid,
+            "qualified_name": f"demo::{name}",
+            "canonical_signature": f"unsigned demo::{name}(unsigned)",
+            "owner": {"file": f"src/{name}.cc", "line": line, "column": 1, "offset": line * 10},
+            "extraction_status": "extracted",
+            "closure_status": "extracted",
+            "parameters": [{"id": "p0", "name": "x", "type": {"kind": "integer", "bits": 32, "signed": False}}],
+            "result_type": {"kind": "integer", "bits": 32, "signed": False},
+            "dependencies": deps if deps is not None else [],
+            "assumptions": [],
+            "source_fingerprint": hex64(f"{strategy_name}:{name}:src"),
+            "dependency_fingerprint": hex64(f"{strategy_name}:{name}:dep"),
+            "ir_fingerprint": hex64(f"{strategy_name}:{name}:ir"),
+            "observing_contexts": [f"{profile_id}:default"],
+            "macro_expansions": {"DEMO_FLAG": "1"},
+            "template_expansions": {"T": "uint32_t"},
+        }
+
+    fn_helper = _fn(tid_helper, "helper", line=10)
+    fn_caller = _fn(
+        tid_caller,
+        "caller",
+        deps=[{
+            "target_id": tid_helper,
+            "qualified_name": "demo::helper",
+            "kind": "internal",
+            "status": "extracted",
+            "used_as_axiom": False,
+        }],
+        line=20,
+    )
+    fn_indep = _fn(tid_indep, "indep", line=30)
+
+    ir = {
+        "schema_version": schema_version,
+        "kind": "verification-ir",
+        "semantics": semantics,
+        "source_root": "/work/demo",
+        "source_revision": "a" * 40,
+        "source_dirty": False,
+        "toolchain": {"clang": "22.1.8"},
+        "profile_definitions": {profile_id: {"std": "c++23"}},
+        "implementation": {"component": "cpp_contracts.ir", "fingerprint": hex64(f"ir-impl:{strategy_name}")},
+        "trusted_components": ["pinned Clang AST extraction"],
+        "profiles": [{
+            "id": profile_id,
+            "status": "extracted",
+            "reason": None,
+            "input_fingerprint": hex64(f"prof-in:{profile_id}"),
+            "configuration": dict(profile_config or {"std": "c++23", "opt": "-O0", "macros": {"DEMO_FLAG": "1"}}),
+            "functions": [fn_helper, fn_caller, fn_indep],
+        }],
+    }
+    contracts_list = []
+    joined = {}
+    for fn in (fn_helper, fn_caller, fn_indep):
+        ctr = {
+            "profile_id": profile_id,
+            "target_id": fn["id"],
+            "status": "ready",
+            "source_fingerprint": fn["source_fingerprint"],
+            "dependency_fingerprint": fn["dependency_fingerprint"],
+            "contract_fingerprint": hex64(f"{strategy_name}:{fn['qualified_name']}:contract"),
+            "models": {"version": 1},
+            "predicates": {"requires": [], "ensures": [], "throws": [], "modifies": []},
+        }
+        contracts_list.append(ctr)
+        joined[(profile_id, fn["id"])] = ctr
+    contracts = {
+        "schema_version": 1,
+        "kind": "contract-lint",
+        "status": "passed",
+        "types": {},
+        "profiles": [{"id": profile_id, "status": "inventoried"}],
+        "contracts": contracts_list,
+    }
+    return ir, contracts, joined, (tid_helper, tid_caller, tid_indep)
+
+
+def _stub_strategy_check_result(manifest=None, proof_scope="full", *, passing=True, fail_kernel=None):
+    base = _stub_check_result(proof_scope=proof_scope, passing=passing)
+    obligations = manifest.source_contracts if manifest is not None else ("obligations.source_contract",)
+    for idx, obl in enumerate(obligations):
+        if idx == 0:
+            if fail_kernel == obl or fail_kernel == "source_contract_kernel":
+                base["checks"]["source_contract_kernel"] = {"status": "unproved", "log_sha256": "c" * 64}
+                base["outcome"] = "unproved"
+        else:
+            cname = "kernel:" + obl
+            ok = passing and fail_kernel not in {obl, cname}
+            base["checks"][cname] = {"status": "checked" if ok else "unproved", "log_sha256": "d" * 64}
+            if not ok:
+                base["outcome"] = "unproved"
+    if fail_kernel == "tool-error":
+        base["checks"]["source_contract_kernel"] = {"status": "tool-error", "log_sha256": "e" * 64}
+        base["outcome"] = "tool-error"
+    return base
+
+
+class MultiStrategyReplayAndEquivalenceTests(unittest.TestCase):
+    """Positive and negative controls for #186 across all strategies, widening, replay, and telemetry."""
+
+    def setUp(self):
+        self.tool_id = {"repository_revision": "r1", "binaries": {"antt": "h1", "rattle": "h2"}}
+        self.verifier_id = {"fingerprint": hex64("verifier-v1")}
+        self.lock = ENVIRONMENT / "toolchain.lock.json"
+
+    def test_clean_vs_incremental_equivalence_across_all_five_strategies(self):
+        """Clean vs incremental runs agree across scalar, shared, lifetime, async, and state-preservation
+        after no-op edit, isolated single-target edit, and shared helper edit."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tools = _make_stub_tools(tmp_path)
+
+            # 1. Shared strategy (shared-verification-input path)
+            bundle, u_min, u_add, u_caller, u_top = _make_multi_unit_bundle("cpp")
+            shared_store = tmp_path / "store-shared"
+
+            def fake_gen(unit, project, rattle_root, antt_root, *, callee_proofs=None):
+                proj = Path(project)
+                (proj / "antt/src").mkdir(parents=True, exist_ok=True)
+                (proj / "src").mkdir(parents=True, exist_ok=True)
+                (proj / "antt/src/Lib.antt").write_text("-- stub\n")
+                (proj / "src/main.rt").write_text("// stub\n")
+
+            with patch.object(ProofTools, "identity", return_value=self.tool_id), \
+                    patch.object(ProofTools, "check", side_effect=lambda p, proof_scope="full": _stub_check_result(proof_scope)), \
+                    patch("cpp_contracts.incremental.runner.generate_from_unit", side_effect=fake_gen):
+                # Cold run
+                cold_rep, cold_idx = verify_incremental(
+                    lambda: bundle, self.lock, tmp_path / "shared-cold", tools,
+                    evidence_store=shared_store, max_workers=2, proof_scope="full", strategy="shared",
+                )
+                self.assertEqual(cold_rep["incremental"]["run_mode"], "cold")
+                self.assertEqual(cold_rep["incremental"]["strategy"], "shared")
+                self.assertEqual(cold_rep["incremental"]["metrics"]["selected_obligations"], 8)
+                self.assertEqual(cold_rep["incremental"]["metrics"]["evidence_hits"], 0)
+                self.assertEqual(cold_rep["incremental"]["metrics"]["evidence_misses"], 4)
+
+                # No-op warm run
+                warm_rep, warm_idx = verify_incremental(
+                    lambda: bundle, self.lock, tmp_path / "shared-warm", tools,
+                    evidence_store=shared_store, previous_index=cold_idx, max_workers=2, proof_scope="full", strategy="shared",
+                )
+                self.assertEqual(warm_rep["incremental"]["run_mode"], "warm")
+                self.assertEqual(warm_rep["incremental"]["cache"]["hits"], 4)
+                self.assertEqual(warm_rep["incremental"]["cache"]["misses"], 0)
+                eq_noop = compare_clean_and_incremental(tmp_path / "shared-cold", tmp_path / "shared-warm")
+                self.assertTrue(eq_noop["equivalent"], eq_noop)
+
+                # Isolated single-target edit (u_add)
+                b_iso = copy.deepcopy(bundle)
+                b_iso["profiles"][0]["units"][1]["freshness"]["ir_fingerprint"] = hex64("iso-add-v2")
+                b_iso["profiles"][0]["units"][1]["unit_fingerprint"] = unit_fingerprint(b_iso["profiles"][0]["units"][1])
+                iso_clean, _ = verify_incremental(
+                    lambda: b_iso, self.lock, tmp_path / "shared-iso-clean", tools,
+                    evidence_store=tmp_path / "store-shared-iso-clean", max_workers=2, proof_scope="full", strategy="shared",
+                )
+                iso_inc, _ = verify_incremental(
+                    lambda: b_iso, self.lock, tmp_path / "shared-iso-inc", tools,
+                    evidence_store=shared_store, previous_index=warm_idx, max_workers=2, proof_scope="full", strategy="shared",
+                )
+                self.assertEqual(iso_inc["incremental"]["run_mode"], "incremental")
+                self.assertEqual(iso_inc["incremental"]["cache"]["hits"], 3)
+                self.assertEqual(iso_inc["incremental"]["cache"]["misses"], 1)
+                self.assertTrue(compare_clean_and_incremental(tmp_path / "shared-iso-clean", tmp_path / "shared-iso-inc")["equivalent"])
+
+                # Shared helper edit (u_min -> invalidates u_min, u_caller, u_top; u_add hits)
+                b_helper = copy.deepcopy(bundle)
+                b_helper["profiles"][0]["units"][0]["freshness"]["ir_fingerprint"] = hex64("helper-min-v2")
+                b_helper["profiles"][0]["units"][0]["unit_fingerprint"] = unit_fingerprint(b_helper["profiles"][0]["units"][0])
+                hlp_clean, _ = verify_incremental(
+                    lambda: b_helper, self.lock, tmp_path / "shared-hlp-clean", tools,
+                    evidence_store=tmp_path / "store-shared-hlp-clean", max_workers=2, proof_scope="full", strategy="shared",
+                )
+                hlp_inc, _ = verify_incremental(
+                    lambda: b_helper, self.lock, tmp_path / "shared-hlp-inc", tools,
+                    evidence_store=shared_store, previous_index=warm_idx, max_workers=2, proof_scope="full", strategy="shared",
+                )
+                self.assertEqual(hlp_inc["incremental"]["cache"]["hits"], 1)
+                self.assertEqual(hlp_inc["incremental"]["cache"]["misses"], 3)
+                self.assertTrue(compare_clean_and_incremental(tmp_path / "shared-hlp-clean", tmp_path / "shared-hlp-inc")["equivalent"])
+
+            # 2. All C++ IR strategies: scalar, lifetime, async, state-preservation
+            strategy_specs = [
+                ("scalar", ("obligations.source_contract",), None),
+                ("lifetime", ("obligations.source_contract", "obligations.cleanup_sound"), None),
+                ("async", ("obligations.source_contract", "obligations.async_frame_safe"), ["fair-scheduler", "eventual-wakeup"]),
+                ("state-preservation", ("obligations.source_contract", "obligations.ast_correspondence"), None),
+            ]
+            for sname, obls, premises in strategy_specs:
+                with self.subTest(strategy=sname):
+                    strat = _make_stub_strategy(sname, obligations=obls)
+                    ir, contracts, joined, (tid_h, tid_c, tid_i) = _make_cpp_strategy_ir(sname)
+                    store = tmp_path / f"store-{sname}"
+
+                    def _check_fn(project, *, manifest=None, proof_scope="full"):
+                        return _stub_strategy_check_result(manifest=manifest, proof_scope=proof_scope, passing=True)
+
+                    with patch.object(ProofTools, "identity", return_value=self.tool_id), \
+                            patch.object(ProofTools, "check", side_effect=_check_fn):
+                        # Cold run
+                        cold_dir = tmp_path / f"{sname}-cold"
+                        cold_rep, cold_idx = verify_strategy_incremental(
+                            tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                            cold_dir, tools,
+                            strategy_name=sname, strategy=strat, evidence_store=store,
+                            max_workers=2, proof_scope="full", progress_premises=premises,
+                            extract_fn=lambda: (ir, contracts, joined),
+                        )
+                        self.assertEqual(cold_rep["incremental"]["strategy"], sname)
+                        self.assertEqual(cold_rep["incremental"]["run_mode"], "cold")
+                        self.assertEqual(cold_rep["incremental"]["cache"]["hits"], 0)
+                        self.assertEqual(cold_rep["incremental"]["cache"]["misses"], 3)
+                        self.assertEqual(cold_rep["incremental"]["cache"]["stored"], 3)
+                        self.assertIs(cold_rep["progress"]["discharged_by_safety"], False)
+                        expected_status = "proved" if sname == "scalar" else "conditional"
+                        self.assertEqual(cold_rep["status"], expected_status)
+
+                        # No-op warm run
+                        warm_dir = tmp_path / f"{sname}-warm"
+                        warm_rep, warm_idx = verify_strategy_incremental(
+                            tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                            warm_dir, tools,
+                            strategy_name=sname, strategy=strat, evidence_store=store,
+                            previous_index=cold_idx, max_workers=2, proof_scope="full",
+                            progress_premises=premises,
+                            extract_fn=lambda: (ir, contracts, joined),
+                        )
+                        self.assertEqual(warm_rep["incremental"]["run_mode"], "warm")
+                        self.assertEqual(warm_rep["incremental"]["cache"]["hits"], 3)
+                        self.assertEqual(warm_rep["incremental"]["cache"]["misses"], 0)
+                        self.assertTrue(compare_clean_and_incremental(cold_dir, warm_dir)["equivalent"])
+
+                        # Independent replay verifies source correspondence AND model/proof validity
+                        replay_res = verify_replay_bundle(
+                            load_replay_bundle(warm_dir),
+                            fresh_inputs={"ir": ir, "contracts": contracts},
+                            evidence_store=store,
+                            expected_strategy=sname,
+                            expected_proof_scope="full",
+                            expected_progress_premises=premises,
+                        )
+                        self.assertEqual(replay_res["status"], "passed", replay_res)
+                        self.assertEqual(replay_res["source_correspondence"]["status"], "checked")
+                        self.assertEqual(replay_res["model_proof_validity"]["status"], "checked")
+                        self.assertEqual(replay_res["model_proof_validity"]["store_verified"], 3)
+                        self.assertIs(replay_res["progress"]["discharged_by_safety"], False)
+
+                        # Isolated single-target edit (indep only -> helper & caller hit cache!)
+                        ir_iso = copy.deepcopy(ir)
+                        ir_iso["profiles"][0]["functions"][2]["ir_fingerprint"] = hex64(f"{sname}:indep:v2")
+                        iso_clean_dir = tmp_path / f"{sname}-iso-clean"
+                        iso_inc_dir = tmp_path / f"{sname}-iso-inc"
+                        verify_strategy_incremental(
+                            tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                            iso_clean_dir, tools,
+                            strategy_name=sname, strategy=strat, evidence_store=tmp_path / f"store-{sname}-iso-clean",
+                            max_workers=2, proof_scope="full", progress_premises=premises,
+                            extract_fn=lambda: (ir_iso, contracts, joined),
+                        )
+                        iso_inc_rep, _ = verify_strategy_incremental(
+                            tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                            iso_inc_dir, tools,
+                            strategy_name=sname, strategy=strat, evidence_store=store,
+                            previous_index=warm_idx, max_workers=2, proof_scope="full",
+                            progress_premises=premises,
+                            extract_fn=lambda: (ir_iso, contracts, joined),
+                        )
+                        self.assertEqual(iso_inc_rep["incremental"]["run_mode"], "incremental")
+                        self.assertEqual(iso_inc_rep["incremental"]["cache"]["hits"], 2)
+                        self.assertEqual(iso_inc_rep["incremental"]["cache"]["misses"], 1)
+                        self.assertEqual(iso_inc_rep["incremental"]["cache"]["reproved_targets"], [["c++23-dev", tid_i]])
+                        self.assertTrue(compare_clean_and_incremental(iso_clean_dir, iso_inc_dir)["equivalent"])
+
+                        # Shared helper edit (helper -> helper & caller re-verified; indep hits cache!)
+                        ir_hlp = copy.deepcopy(ir)
+                        ir_hlp["profiles"][0]["functions"][0]["ir_fingerprint"] = hex64(f"{sname}:helper:v2")
+                        hlp_clean_dir = tmp_path / f"{sname}-hlp-clean"
+                        hlp_inc_dir = tmp_path / f"{sname}-hlp-inc"
+                        verify_strategy_incremental(
+                            tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                            hlp_clean_dir, tools,
+                            strategy_name=sname, strategy=strat, evidence_store=tmp_path / f"store-{sname}-hlp-clean",
+                            max_workers=2, proof_scope="full", progress_premises=premises,
+                            extract_fn=lambda: (ir_hlp, contracts, joined),
+                        )
+                        hlp_inc_rep, _ = verify_strategy_incremental(
+                            tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                            hlp_inc_dir, tools,
+                            strategy_name=sname, strategy=strat, evidence_store=store,
+                            previous_index=warm_idx, max_workers=2, proof_scope="full",
+                            progress_premises=premises,
+                            extract_fn=lambda: (ir_hlp, contracts, joined),
+                        )
+                        self.assertEqual(hlp_inc_rep["incremental"]["cache"]["hits"], 1)
+                        self.assertEqual(hlp_inc_rep["incremental"]["cache"]["misses"], 2)
+                        self.assertEqual(
+                            set(t[1] for t in hlp_inc_rep["incremental"]["cache"]["reproved_targets"]),
+                            {tid_h, tid_c},
+                        )
+                        self.assertTrue(compare_clean_and_incremental(hlp_clean_dir, hlp_inc_dir)["equivalent"])
+
+    def test_negative_control_altered_fairness_progress_premise_on_async_obligation(self):
+        """Altering a fairness/progress premise on an async obligation invalidates target and callers,
+        misses store, fails replay premise verification, and fails clean-vs-incremental equivalence."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tools = _make_stub_tools(tmp_path)
+            strat = _make_stub_strategy("async", obligations=("obligations.source_contract", "obligations.async_safe"))
+            ir, contracts, joined, (tid_h, tid_c, tid_i) = _make_cpp_strategy_ir("async")
+            store = tmp_path / "store-async"
+
+            premises_v1 = {"__global__": ["fair-scheduler"], tid_h: ["wakeup-delivered"]}
+            premises_v2 = {"__global__": ["fair-scheduler"], tid_h: ["wakeup-delivered-bounded"]}
+
+            with patch.object(ProofTools, "identity", return_value=self.tool_id), \
+                    patch.object(
+                        ProofTools, "check",
+                        side_effect=lambda p, manifest=None, proof_scope="full": _stub_strategy_check_result(manifest, proof_scope),
+                    ):
+                run1 = tmp_path / "async-v1"
+                rep1, idx1 = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    run1, tools, strategy_name="async", strategy=strat, evidence_store=store,
+                    proof_scope="full", progress_premises=premises_v1,
+                    extract_fn=lambda: (ir, contracts, joined),
+                )
+                self.assertIs(rep1["progress"]["discharged_by_safety"], False)
+
+                # Alter per-target fairness premise on helper -> invalidates helper AND caller; indep hits cache!
+                run2 = tmp_path / "async-v2"
+                rep2, _ = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    run2, tools, strategy_name="async", strategy=strat, evidence_store=store,
+                    previous_index=idx1, proof_scope="full", progress_premises=premises_v2,
+                    extract_fn=lambda: (ir, contracts, joined),
+                )
+                self.assertEqual(rep2["incremental"]["cache"]["hits"], 1)
+                self.assertEqual(rep2["incremental"]["cache"]["misses"], 2)
+                self.assertEqual(
+                    set(t[1] for t in rep2["incremental"]["cache"]["reproved_targets"]),
+                    {tid_h, tid_c},
+                )
+
+                # Alter global fairness premise -> broadens full profile with explicit widened reason!
+                run3 = tmp_path / "async-v3"
+                rep3, _ = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    run3, tools, strategy_name="async", strategy=strat, evidence_store=store,
+                    previous_index=idx1, proof_scope="full",
+                    progress_premises={"__global__": ["strict-fifo-scheduler"], tid_h: ["wakeup-delivered"]},
+                    extract_fn=lambda: (ir, contracts, joined),
+                )
+                self.assertEqual(rep3["incremental"]["cache"]["hits"], 0)
+                self.assertEqual(rep3["incremental"]["cache"]["misses"], 3)
+                self.assertIn(
+                    "fairness-or-progress-premise-changed",
+                    rep3["incremental"]["selection_coverage"]["all_widened_reasons"],
+                )
+
+            # Replay check rejects bundle when expected progress premises differ
+            rb1 = load_replay_bundle(run1)
+            replay_wrong = verify_replay_bundle(rb1, expected_progress_premises=premises_v2)
+            self.assertEqual(replay_wrong["status"], "failed")
+            self.assertEqual(replay_wrong["source_correspondence"]["status"], "failed")
+
+            # Clean-vs-incremental equivalence rejects mismatched premises
+            eq = compare_clean_and_incremental(run1, run2)
+            self.assertFalse(eq["equivalent"])
+            self.assertFalse(eq["premises_match"])
+
+            # Illegally claiming discharged_by_safety=True is rejected by replay verifier
+            forged = copy.deepcopy(rb1)
+            forged["progress"]["discharged_by_safety"] = True
+            del forged["bundle_sha256"]
+            forged["bundle_sha256"] = canonical_digest(forged)
+            res_forged = verify_replay_bundle(forged)
+            self.assertEqual(res_forged["status"], "failed")
+            self.assertEqual(res_forged["source_correspondence"]["status"], "failed")
+
+    def test_negative_control_cross_profile_cross_config_and_cross_strategy_receipt_swaps(self):
+        """Swapping receipts across profiles, configurations, or strategies fails closed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tools = _make_stub_tools(tmp_path)
+            store = tmp_path / "store"
+            strat_life = _make_stub_strategy("lifetime")
+            ir_dev, c_dev, j_dev, (tid_h, _, _) = _make_cpp_strategy_ir(
+                "lifetime", profile_id="c++23-dev", profile_config={"std": "c++23", "opt": "-O0"}
+            )
+            ir_rel, c_rel, j_rel, _ = _make_cpp_strategy_ir(
+                "lifetime", profile_id="c++23-release", profile_config={"std": "c++23", "opt": "-O3"}
+            )
+
+            with patch.object(ProofTools, "identity", return_value=self.tool_id), \
+                    patch.object(
+                        ProofTools, "check",
+                        side_effect=lambda p, manifest=None, proof_scope="full": _stub_strategy_check_result(manifest, proof_scope),
+                    ):
+                run_dev = tmp_path / "run-dev"
+                rep_dev, idx_dev = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    run_dev, tools, strategy_name="lifetime", strategy=strat_life, evidence_store=store,
+                    proof_scope="full", extract_fn=lambda: (ir_dev, c_dev, j_dev),
+                )
+
+            dev_key = idx_dev["profiles"]["c++23-dev"]["units"][tid_h]
+            key_info = {"key": dev_key["proof_input_key"], "theorem_digest": dev_key["theorem_digest"]}
+
+            # 1. Cross-profile lookup fails closed
+            hit, reason = lookup_checked_evidence(
+                store, key_info, required_proof_scope="full", required_strategy="lifetime",
+                required_profile_id="c++23-release",
+            )
+            self.assertIsNone(hit)
+            self.assertIn("cross-profile", reason)
+
+            # 2. Cross-configuration lookup fails closed
+            hit, reason = lookup_checked_evidence(
+                store, key_info, required_proof_scope="full", required_strategy="lifetime",
+                required_profile_id="c++23-dev", required_profile_config_fp=hex64("different-config"),
+            )
+            self.assertIsNone(hit)
+            self.assertIn("cross-configuration", reason)
+
+            # 3. Cross-strategy lookup fails closed (lifetime receipt cannot satisfy async or scalar)
+            for other_strat in ("scalar", "shared", "async", "state-preservation"):
+                hit, reason = lookup_checked_evidence(
+                    store, key_info, required_proof_scope="full", required_strategy=other_strat,
+                )
+                self.assertIsNone(hit)
+                self.assertIn("cross-strategy", reason)
+
+            # 4. Replay checker rejects cross-configuration / cross-strategy bundle
+            rb_dev = load_replay_bundle(run_dev)
+            bad_cfg = verify_replay_bundle(rb_dev, expected_profile_configs={"c++23-dev": {"std": "c++26", "opt": "-O3"}})
+            self.assertEqual(bad_cfg["status"], "failed")
+            self.assertEqual(bad_cfg["source_correspondence"]["status"], "failed")
+
+            bad_strat = verify_replay_bundle(rb_dev, expected_strategy="async")
+            self.assertEqual(bad_strat["status"], "failed")
+            self.assertEqual(bad_strat["source_correspondence"]["status"], "failed")
+
+            # 5. Running release profile against dev index widens cleanly (0 hits)
+            with patch.object(ProofTools, "identity", return_value=self.tool_id), \
+                    patch.object(
+                        ProofTools, "check",
+                        side_effect=lambda p, manifest=None, proof_scope="full": _stub_strategy_check_result(manifest, proof_scope),
+                    ):
+                rep_rel, _ = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    tmp_path / "run-rel", tools, strategy_name="lifetime", strategy=strat_life,
+                    evidence_store=store, previous_index=idx_dev, proof_scope="full",
+                    extract_fn=lambda: (ir_rel, c_rel, j_rel),
+                )
+            self.assertEqual(rep_rel["incremental"]["cache"]["hits"], 0)
+            self.assertEqual(rep_rel["incremental"]["cache"]["misses"], 3)
+
+    def test_negative_control_incomplete_dependency_closure_triggers_conservative_widening(self):
+        """Unknown callees, dangling internal callees, missing dependency edges, and corrupt previous
+        dependency graphs MUST trigger conservative widening (never silent cache hits)."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tools = _make_stub_tools(tmp_path)
+            strat = _make_stub_strategy("lifetime")
+            ir, contracts, joined, _ = _make_cpp_strategy_ir("lifetime")
+            store = tmp_path / "store-widen"
+
+            with patch.object(ProofTools, "identity", return_value=self.tool_id), \
+                    patch.object(
+                        ProofTools, "check",
+                        side_effect=lambda p, manifest=None, proof_scope="full": _stub_strategy_check_result(manifest, proof_scope),
+                    ):
+                _, warm_idx = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    tmp_path / "cold", tools, strategy_name="lifetime", strategy=strat,
+                    evidence_store=store, proof_scope="full",
+                    extract_fn=lambda: (ir, contracts, joined),
+                )
+
+                # Case A: Dangling internal callee (not in known_targets)
+                ir_dangling = copy.deepcopy(ir)
+                ir_dangling["profiles"][0]["functions"][1]["dependencies"].append({
+                    "target_id": "clang:" + hex64("missing-callee"),
+                    "qualified_name": "demo::unknown_internal",
+                    "kind": "internal",
+                    "status": "extracted",
+                    "used_as_axiom": False,
+                })
+                rep_a, _ = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    tmp_path / "widen-dangling", tools, strategy_name="lifetime", strategy=strat,
+                    evidence_store=store, previous_index=warm_idx, proof_scope="full",
+                    extract_fn=lambda: (ir_dangling, contracts, joined),
+                )
+                self.assertEqual(rep_a["incremental"]["cache"]["hits"], 0)
+                self.assertTrue(rep_a["incremental"]["selection"]["c++23-dev"]["broadened_to_full"])
+                self.assertIn("unknown-callee", rep_a["incremental"]["selection_coverage"]["all_widened_reasons"])
+
+                # Case B: Missing dependency edge (dependency_closure_complete=False on one function)
+                ir_missing = copy.deepcopy(ir)
+                ir_missing["profiles"][0]["functions"][1]["dependency_closure_complete"] = False
+                rep_b, _ = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    tmp_path / "widen-missing-edge", tools, strategy_name="lifetime", strategy=strat,
+                    evidence_store=store, previous_index=warm_idx, proof_scope="full",
+                    extract_fn=lambda: (ir_missing, contracts, joined),
+                )
+                self.assertEqual(rep_b["incremental"]["cache"]["hits"], 0)
+                self.assertTrue(rep_b["incremental"]["selection"]["c++23-dev"]["broadened_to_full"])
+                self.assertIn("incomplete-dependency-closure", rep_b["incremental"]["selection_coverage"]["all_widened_reasons"])
+
+                # Case C: Omitted reverse edge in previous_index -> widens conservatively (0 hits!)
+                corrupt_idx = copy.deepcopy(warm_idx)
+                corrupt_idx["dependency_graph"]["profiles"]["c++23-dev"]["reverse"] = {}
+                rep_c, _ = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    tmp_path / "widen-corrupt-prev", tools, strategy_name="lifetime", strategy=strat,
+                    evidence_store=store, previous_index=corrupt_idx, proof_scope="full",
+                    extract_fn=lambda: (ir, contracts, joined),
+                )
+                self.assertEqual(rep_c["incremental"]["cache"]["hits"], 0)
+                self.assertTrue(rep_c["incremental"]["selection"]["c++23-dev"]["broadened_to_full"])
+                self.assertIn("missing-dependency-edges", rep_c["incremental"]["selection_coverage"]["all_widened_reasons"])
+
+            # Replay checker marks incomplete dependency closure as non-passing!
+            rb_a = load_replay_bundle(tmp_path / "widen-dangling")
+            res_a = verify_replay_bundle(rb_a)
+            self.assertNotEqual(res_a["status"], "passed")
+            self.assertIn("c++23-dev", res_a["source_correspondence"]["incomplete_closures"])
+
+    def test_negative_control_macro_template_expansion_and_model_changes_invalidate(self):
+        """Modified macro/template expansion or model input invalidates affected targets and callers."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tools = _make_stub_tools(tmp_path)
+            strat_v1 = _make_stub_strategy("state-preservation", extra_config={"loop_bound": 2})
+            strat_v2 = _make_stub_strategy("state-preservation", extra_config={"loop_bound": 4})
+            ir, contracts, joined, (tid_h, tid_c, tid_i) = _make_cpp_strategy_ir("state-preservation")
+            store = tmp_path / "store-macro"
+
+            with patch.object(ProofTools, "identity", return_value=self.tool_id), \
+                    patch.object(
+                        ProofTools, "check",
+                        side_effect=lambda p, manifest=None, proof_scope="full": _stub_strategy_check_result(manifest, proof_scope),
+                    ):
+                _, idx1 = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    tmp_path / "base", tools, strategy_name="state-preservation", strategy=strat_v1,
+                    evidence_store=store, proof_scope="full",
+                    extract_fn=lambda: (ir, contracts, joined),
+                )
+
+                # 1. Unit-level macro/template expansion change on helper -> invalidates helper AND caller!
+                ir_macro = copy.deepcopy(ir)
+                ir_macro["profiles"][0]["functions"][0]["macro_expansions"] = {"DEMO_FLAG": "2"}
+                rep_m, _ = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    tmp_path / "macro-change", tools, strategy_name="state-preservation", strategy=strat_v1,
+                    evidence_store=store, previous_index=idx1, proof_scope="full",
+                    extract_fn=lambda: (ir_macro, contracts, joined),
+                )
+                self.assertEqual(rep_m["incremental"]["cache"]["hits"], 1)
+                self.assertEqual(rep_m["incremental"]["cache"]["misses"], 2)
+                self.assertEqual(
+                    set(t[1] for t in rep_m["incremental"]["cache"]["reproved_targets"]),
+                    {tid_h, tid_c},
+                )
+
+                # 2. Unit-level template expansion change on indep -> invalidates indep only
+                ir_tmpl = copy.deepcopy(ir)
+                ir_tmpl["profiles"][0]["functions"][2]["template_expansions"] = {"T": "uint64_t"}
+                rep_t, _ = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    tmp_path / "tmpl-change", tools, strategy_name="state-preservation", strategy=strat_v1,
+                    evidence_store=store, previous_index=idx1, proof_scope="full",
+                    extract_fn=lambda: (ir_tmpl, contracts, joined),
+                )
+                self.assertEqual(rep_t["incremental"]["cache"]["hits"], 2)
+                self.assertEqual(rep_t["incremental"]["cache"]["misses"], 1)
+                self.assertEqual(rep_t["incremental"]["cache"]["reproved_targets"], [["c++23-dev", tid_i]])
+
+                # 3. Contract model input change on helper -> invalidates helper AND caller
+                c_mod = copy.deepcopy(contracts)
+                j_mod = copy.deepcopy(joined)
+                c_mod["contracts"][0]["models"] = {"version": 2}
+                j_mod[("c++23-dev", tid_h)]["models"] = {"version": 2}
+                rep_cm, _ = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    tmp_path / "contract-model-change", tools, strategy_name="state-preservation", strategy=strat_v1,
+                    evidence_store=store, previous_index=idx1, proof_scope="full",
+                    extract_fn=lambda: (ir, c_mod, j_mod),
+                )
+                self.assertEqual(rep_cm["incremental"]["cache"]["hits"], 1)
+                self.assertEqual(rep_cm["incremental"]["cache"]["misses"], 2)
+
+                # 4. Strategy model/config change (loop_bound 2 -> 4) -> broadens full profile (0 hits)
+                rep_sm, _ = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    tmp_path / "strategy-model-change", tools, strategy_name="state-preservation", strategy=strat_v2,
+                    evidence_store=store, previous_index=idx1, proof_scope="full",
+                    extract_fn=lambda: (ir, contracts, joined),
+                )
+                self.assertEqual(rep_sm["incremental"]["cache"]["hits"], 0)
+                self.assertEqual(rep_sm["incremental"]["cache"]["misses"], 3)
+                self.assertTrue(rep_sm["incremental"]["selection"]["c++23-dev"]["broadened_to_full"])
+
+    def test_negative_control_simulated_kernel_failure_cannot_reuse_prior_cached_success(self):
+        """A simulated kernel failure (primary or extra obligation) cannot reuse prior cached success
+        and is never stored as passing evidence."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tools = _make_stub_tools(tmp_path)
+            strat = _make_stub_strategy("lifetime", obligations=("obligations.source_contract", "obligations.cleanup_sound"))
+            ir, contracts, joined, (tid_h, tid_c, tid_i) = _make_cpp_strategy_ir("lifetime")
+            store = tmp_path / "store-kfail"
+
+            # Cold passing run populates store
+            with patch.object(ProofTools, "identity", return_value=self.tool_id), \
+                    patch.object(
+                        ProofTools, "check",
+                        side_effect=lambda p, manifest=None, proof_scope="full": _stub_strategy_check_result(manifest, proof_scope),
+                    ):
+                rep1, idx1 = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    tmp_path / "pass-1", tools, strategy_name="lifetime", strategy=strat,
+                    evidence_store=store, proof_scope="full",
+                    extract_fn=lambda: (ir, contracts, joined),
+                )
+                self.assertEqual(rep1["status"], "conditional")
+                self.assertEqual(rep1["incremental"]["cache"]["stored"], 3)
+
+            # Mutate helper -> simulate failure on the SECOND kernel obligation (cleanup_sound)!
+            ir_mut = copy.deepcopy(ir)
+            ir_mut["profiles"][0]["functions"][0]["ir_fingerprint"] = hex64("helper-broken")
+            with patch.object(ProofTools, "identity", return_value=self.tool_id), \
+                    patch.object(
+                        ProofTools, "check",
+                        side_effect=lambda p, manifest=None, proof_scope="full": _stub_strategy_check_result(
+                            manifest, proof_scope, fail_kernel="obligations.cleanup_sound"
+                        ),
+                    ):
+                rep_fail, idx_fail = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    tmp_path / "fail-2", tools, strategy_name="lifetime", strategy=strat,
+                    evidence_store=store, previous_index=idx1, proof_scope="full",
+                    extract_fn=lambda: (ir_mut, contracts, joined),
+                )
+
+            self.assertEqual(rep_fail["status"], "incomplete")
+            self.assertEqual(rep_fail["incremental"]["cache"]["stored"], 0)
+            by_tid = {f["target_id"]: f for f in rep_fail["profiles"][0]["functions"]}
+            self.assertEqual(by_tid[tid_h]["outcome"], "unproved")
+            self.assertFalse(by_tid[tid_h]["reused"])
+            self.assertEqual(by_tid[tid_c]["outcome"], "unproved")
+            self.assertFalse(by_tid[tid_c]["reused"])
+            # Unrelated target still reuses its valid evidence
+            self.assertEqual(by_tid[tid_i]["outcome"], "conditional")
+            self.assertTrue(by_tid[tid_i]["reused"])
+
+            # Next run with same broken input MUST NOT treat previously failed targets as reusable!
+            with patch.object(ProofTools, "identity", return_value=self.tool_id), \
+                    patch.object(
+                        ProofTools, "check",
+                        side_effect=lambda p, manifest=None, proof_scope="full": _stub_strategy_check_result(
+                            manifest, proof_scope, fail_kernel="tool-error"
+                        ),
+                    ):
+                rep_fail2, _ = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    tmp_path / "fail-3", tools, strategy_name="lifetime", strategy=strat,
+                    evidence_store=store, previous_index=idx_fail, proof_scope="full",
+                    extract_fn=lambda: (ir_mut, contracts, joined),
+                )
+            self.assertEqual(rep_fail2["status"], "tool-error")
+            self.assertEqual(rep_fail2["incremental"]["cache"]["hits"], 1)  # only tid_i
+            self.assertEqual(rep_fail2["incremental"]["cache"]["misses"], 2)
+
+    def test_independent_replay_separates_source_correspondence_from_model_validity_and_cli_replay(self):
+        """Source correspondence and model/proof validity fail independently; tampered/missing store
+        and CLI replay subcommand enforce exact exit codes."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tools = _make_stub_tools(tmp_path)
+            bundle, _, _, _, _ = _make_multi_unit_bundle("cpp")
+            store = tmp_path / "store"
+
+            def fake_gen(unit, project, rattle_root, antt_root, *, callee_proofs=None):
+                proj = Path(project)
+                (proj / "antt/src").mkdir(parents=True, exist_ok=True)
+                (proj / "src").mkdir(parents=True, exist_ok=True)
+                (proj / "antt/src/Lib.antt").write_text("-- stub\n")
+                (proj / "src/main.rt").write_text("// stub\n")
+
+            with patch.object(ProofTools, "identity", return_value=self.tool_id), \
+                    patch.object(ProofTools, "check", side_effect=lambda p, proof_scope="full": _stub_check_result(proof_scope)), \
+                    patch("cpp_contracts.incremental.runner.generate_from_unit", side_effect=fake_gen):
+                cold_dir = tmp_path / "cold"
+                warm_dir = tmp_path / "warm"
+                _, idx = verify_incremental(
+                    lambda: bundle, self.lock, cold_dir, tools,
+                    evidence_store=store, proof_scope="full", strategy="shared",
+                )
+                verify_incremental(
+                    lambda: bundle, self.lock, warm_dir, tools,
+                    evidence_store=store, previous_index=idx, proof_scope="full", strategy="shared",
+                )
+
+            rb_warm = load_replay_bundle(warm_dir)
+
+            # 1. Source drift -> source_correspondence FAILS while model_proof_validity stays CHECKED!
+            drifted = copy.deepcopy(bundle)
+            drifted["profiles"][0]["units"][0]["freshness"]["source_fingerprint"] = hex64("drifted-source")
+            drifted["profiles"][0]["units"][0]["unit_fingerprint"] = unit_fingerprint(drifted["profiles"][0]["units"][0])
+            res_drift = verify_replay_bundle(rb_warm, fresh_inputs=drifted, evidence_store=store)
+            self.assertEqual(res_drift["status"], "failed")
+            self.assertEqual(res_drift["source_correspondence"]["status"], "failed")
+            self.assertEqual(res_drift["model_proof_validity"]["status"], "checked")
+
+            # 2. Tampered store record -> source_correspondence stays CHECKED while model_proof_validity FAILS!
+            store_files = sorted((store / "v1").glob("*.json"))
+            self.assertEqual(len(store_files), 4)
+            original_bytes = store_files[0].read_text()
+            tampered_rec = json.loads(original_bytes)
+            tampered_rec["outcome"] = "conditional"
+            store_files[0].write_text(json.dumps(tampered_rec))
+            res_tamper_store = verify_replay_bundle(rb_warm, fresh_inputs=bundle, evidence_store=store)
+            self.assertEqual(res_tamper_store["status"], "failed")
+            self.assertEqual(res_tamper_store["source_correspondence"]["status"], "checked")
+            self.assertEqual(res_tamper_store["model_proof_validity"]["status"], "failed")
+
+            # 3. Missing store entry -> model_proof_validity FAILS closed!
+            store_files[0].unlink()
+            res_missing_store = verify_replay_bundle(rb_warm, fresh_inputs=bundle, evidence_store=store)
+            self.assertEqual(res_missing_store["status"], "failed")
+            self.assertEqual(res_missing_store["model_proof_validity"]["status"], "failed")
+            store_files[0].write_text(original_bytes)
+
+            # 4. CLI `replay` subcommand: passing full proved run with equivalence -> exit 0!
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                code = cli.main([
+                    "replay",
+                    "--bundle", str(warm_dir),
+                    "--compare-bundle", str(cold_dir),
+                    "--evidence-store", str(store),
+                    "--fresh-input", str(cold_dir / "shared-input.json"),
+                    "--expected-strategy", "shared",
+                    "--expected-proof-scope", "full",
+                    "--format", "json",
+                ])
+            self.assertEqual(code, 0)
+            payload = json.loads(out.getvalue())
+            self.assertEqual(payload["status"], "passed")
+            self.assertTrue(payload["equivalence"]["equivalent"])
+
+            # 5. CLI `replay` subcommand: tampered replay-bundle.json -> exit 2!
+            bad_bundle_path = tmp_path / "tampered-bundle.json"
+            bad_rb = copy.deepcopy(rb_warm)
+            bad_rb["report_status"] = "incomplete"  # without updating bundle_sha256
+            bad_bundle_path.write_text(json.dumps(bad_rb))
+            with contextlib.redirect_stdout(io.StringIO()):
+                code_tamper = cli.main(["replay", "--bundle", str(bad_bundle_path), "--format", "text"])
+            self.assertEqual(code_tamper, 2)
+
+            # 6. Incomplete coverage claiming report_status="proved" -> model_proof_validity FAILS!
+            overclaimed = copy.deepcopy(rb_warm)
+            overclaimed["coverage"]["unexamined_profiles"] = ["c++26-release"]
+            overclaimed["report_status"] = "proved"
+            del overclaimed["bundle_sha256"]
+            overclaimed["bundle_sha256"] = canonical_digest(overclaimed)
+            res_over = verify_replay_bundle(overclaimed)
+            self.assertEqual(res_over["status"], "failed")
+            self.assertEqual(res_over["model_proof_validity"]["status"], "failed")
+
+    def test_cli_verify_dispatches_lifetime_async_and_state_preservation_with_evidence_store(self):
+        """CLI `verify --evidence-store` dispatches lifetime, async, and state-preservation strategies
+        and retains index.json, replay-bundle.json, verification.json, and structured telemetry."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            (root / "build").mkdir(parents=True)
+            fake_inv = {
+                "kind": "source-inventory",
+                "schema_version": 1,
+                "profiles": [{"id": "c++23-dev", "status": "inventoried", "functions": []}],
+            }
+            fake_lint = {
+                "kind": "contract-lint",
+                "schema_version": 1,
+                "status": "passed",
+                "profiles": [{"id": "c++23-dev", "status": "inventoried"}],
+                "contracts": [],
+            }
+            for sname in ("lifetime", "async", "state-preservation"):
+                with self.subTest(strategy=sname):
+                    strat = _make_stub_strategy(sname)
+                    ir, contracts, joined, _ = _make_cpp_strategy_ir(sname)
+                    store = Path(tmp) / f"cli-store-{sname}"
+                    run1 = root / f"build/{sname}-1"
+                    run2 = root / f"build/{sname}-2"
+                    base = [
+                        "verify",
+                        "--source-root", str(root),
+                        "--compilation-database", str(root / "db.json"),
+                        "--profiles", str(ENVIRONMENT / "profiles.json"),
+                        "--toolchain-lock", str(self.lock),
+                        "--profile", "c++23-dev",
+                        "--rattle-root", str(root / "rattle"),
+                        "--antt", str(root / "antt"),
+                        "--antt-core", str(root / "core"),
+                        "--bazel", str(root / "bazel"),
+                        "--strategy", sname,
+                        "--evidence-store", str(store),
+                        "--max-workers", "2",
+                    ]
+                    if sname == "async":
+                        base.extend(["--progress-premise", "fair-scheduler"])
+                    with patch("cpp_contracts.inventory.inventory", return_value=fake_inv), \
+                            patch("cpp_contracts.contracts.lint", return_value=fake_lint), \
+                            patch("cpp_contracts.cli.verification_strategy", return_value=strat), \
+                            patch("cpp_contracts.verification.check.source_inputs", return_value=(ir, contracts, joined)), \
+                            patch("cpp_contracts.ir.current_implementation", return_value=ir["implementation"]), \
+                            patch.object(ProofTools, "identity", return_value=self.tool_id), \
+                            patch.object(
+                                ProofTools, "check",
+                                side_effect=lambda p, manifest=None, proof_scope="full": _stub_strategy_check_result(manifest, proof_scope),
+                            ), \
+                            contextlib.redirect_stdout(io.StringIO()):
+                        # Conditional strategy exits 1 (not unconditional proved) without tool-error
+                        code1 = cli.main([*base, "--output-directory", str(run1)])
+                        self.assertEqual(code1, 1)
+                        code2 = cli.main([*base, "--previous-index", str(run1 / "index.json"), "--output-directory", str(run2)])
+                        self.assertEqual(code2, 1)
+
+                    _, art2 = load_run(run2)
+                    self.assertEqual(art2["verification.json"]["incremental"]["strategy"], sname)
+                    self.assertEqual(art2["verification.json"]["incremental"]["run_mode"], "warm")
+                    self.assertEqual(art2["verification.json"]["incremental"]["cache"]["hits"], 3)
+                    self.assertEqual(art2["verification.json"]["incremental"]["cache"]["misses"], 0)
+                    self.assertEqual(art2["replay-bundle.json"]["kind"], REPLAY_BUNDLE_KIND)
+                    self.assertEqual(art2["replay-bundle.json"]["strategy"], sname)
+                    self.assertTrue(compare_clean_and_incremental(run1, run2)["equivalent"])
+                    text = render_text(summarize(run2))
+                    self.assertIn(f"strategy={sname}", text)
+                    self.assertIn("cache hits=3, misses=0", text)
 
 
 if __name__ == "__main__":

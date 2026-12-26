@@ -45,6 +45,7 @@ def shared_verifier_identity():
         **{name: _file_hash(here.parent / name) for name in (
             "verification/check.py", "verification/backend.py", "verification/resources.py",
             "incremental/runner.py", "incremental/store.py", "incremental/keys.py",
+            "incremental/replay.py",
         )},
     }
     return {

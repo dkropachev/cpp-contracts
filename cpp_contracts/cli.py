@@ -63,11 +63,13 @@ def parser():
             sub.add_argument("--suite", type=Path,
                              help="declarative Suite plan; runs the installed full-verification suite API")
             sub.add_argument("--evidence-store", type=Path,
-                             help="immutable checked-evidence directory separate from build artifacts (#49)")
+                             help="immutable checked-evidence directory separate from build artifacts (#49, #186)")
             sub.add_argument("--previous-index", type=Path,
-                             help="previous incremental index.json for conservative affected-contract selection (#49)")
+                             help="previous incremental index.json for conservative affected-contract selection (#49, #186)")
             sub.add_argument("--max-workers", type=int, default=2,
                              help="bounded concurrent prover jobs for incremental verification (1..16)")
+            sub.add_argument("--progress-premise", action="append", default=[],
+                             help="explicit fairness/progress premise (or TARGET_ID=premise); bound in keys and replay bundles without discharging progress")
     for command in ("scaffold", "lint"):
         sub = commands.add_parser(command)
         inputs = sub.add_mutually_exclusive_group(required=True)
@@ -112,11 +114,13 @@ def parser():
     sub.add_argument("--checked-target", action="append", default=[], metavar="PROFILE=CANONICAL_ID_OR_NAME",
                      help="check only these targets; other input rows remain unproved")
     sub.add_argument("--evidence-store", type=Path,
-                     help="immutable checked-evidence directory separate from build artifacts (#49)")
+                     help="immutable checked-evidence directory separate from build artifacts (#49, #186)")
     sub.add_argument("--previous-index", type=Path,
-                     help="previous incremental index.json for conservative affected-contract selection (#49)")
+                     help="previous incremental index.json for conservative affected-contract selection (#49, #186)")
     sub.add_argument("--max-workers", type=int, default=2,
                      help="bounded concurrent prover jobs for incremental verification (1..16)")
+    sub.add_argument("--progress-premise", action="append", default=[],
+                     help="explicit fairness/progress premise (or TARGET_ID=premise); bound in keys and replay bundles without discharging progress")
     sub = commands.add_parser("report")
     sub.add_argument("--run", type=Path, required=True)
     sub.add_argument("--format", choices=("text", "json"), default="text")
@@ -124,6 +128,21 @@ def parser():
                      help="fail closed with exit 2 if the run is running, interrupted, or errored")
     sub.add_argument("--require-success", action="store_true",
                      help="fail closed with exit 2 unless the run completed with exit code 0")
+    sub = commands.add_parser("replay")
+    sub.add_argument("--bundle", type=Path, required=True,
+                     help="replay-bundle.json file or verification run directory")
+    sub.add_argument("--compare-bundle", type=Path,
+                     help="reference clean run directory or replay-bundle.json for clean-vs-incremental equivalence checking")
+    sub.add_argument("--evidence-store", type=Path,
+                     help="immutable checked-evidence directory to cross-verify reused receipts")
+    sub.add_argument("--fresh-input", type=Path,
+                     help="fresh shared-input.json or input-ir.json to check source correspondence against")
+    sub.add_argument("--fresh-contracts", type=Path,
+                     help="fresh input-contracts.json paired with --fresh-input IR")
+    sub.add_argument("--expected-strategy", choices=("scalar", "shared", "lifetime", "async", "state-preservation"))
+    sub.add_argument("--expected-proof-scope", choices=("full", "source-contracts"))
+    sub.add_argument("--progress-premise", action="append", default=[])
+    sub.add_argument("--format", choices=("text", "json"), default="text")
     return result
 
 
@@ -329,8 +348,8 @@ def _validate_incremental_options(options, run, *, target_dir=None, cpp_mode=Fal
     if options.evidence_store is None:
         return
     if cpp_mode:
-        if options.strategy not in {"scalar", "shared"}:
-            raise RunError("incremental --evidence-store currently supports only --strategy scalar or shared")
+        if options.strategy not in {"scalar", "shared", "lifetime", "async", "state-preservation"}:
+            raise RunError("unsupported incremental verification strategy: " + str(options.strategy))
         if options.suite is not None:
             raise RunError("proof suites cannot be combined with --evidence-store")
         if options.selected_definition:
@@ -405,26 +424,53 @@ def run_verify(options, run):
     inputs = (options.source_root, options.compilation_database, options.profiles, options.toolchain_lock)
     counterexamples = read_json(options.counterexamples) if options.counterexamples else None
     if options.evidence_store is not None:
-        from .incremental import verify_incremental
-        from .shared.cpp_adapter import extract_cpp_shared_input
-
-        def extract_fn():
-            return extract_cpp_shared_input(*inputs, **inventory_options(options))
-
         proof_directory = run.directory / "proofs"
-        result, index_data = verify_incremental(
-            extract_fn,
-            options.toolchain_lock,
-            proof_directory,
-            tools,
-            evidence_store=options.evidence_store,
-            previous_index=options.previous_index,
-            max_workers=options.max_workers,
-            proof_scope="source-contracts" if options.source_components else "full",
-            counterexamples=counterexamples,
-        )
-        run.add("shared-input.json", read_json(proof_directory / "shared-input.json"))
+        proof_scope = "source-contracts" if options.source_components else "full"
+        progress_premises = options.progress_premise or None
+        if options.strategy in {"scalar", "shared"}:
+            from .incremental import verify_incremental
+            from .shared.cpp_adapter import extract_cpp_shared_input
+
+            def extract_fn():
+                return extract_cpp_shared_input(*inputs, **inventory_options(options))
+
+            result, index_data = verify_incremental(
+                extract_fn,
+                options.toolchain_lock,
+                proof_directory,
+                tools,
+                evidence_store=options.evidence_store,
+                previous_index=options.previous_index,
+                max_workers=options.max_workers,
+                proof_scope=proof_scope,
+                counterexamples=counterexamples,
+                strategy=options.strategy,
+                progress_premises=progress_premises,
+            )
+            run.add("shared-input.json", read_json(proof_directory / "shared-input.json"))
+        else:
+            from .incremental import verify_strategy_incremental
+
+            result, index_data = verify_strategy_incremental(
+                *inputs,
+                proof_directory,
+                tools,
+                strategy_name=options.strategy,
+                strategy=strategy,
+                evidence_store=options.evidence_store,
+                previous_index=options.previous_index,
+                max_workers=options.max_workers,
+                proof_scope=proof_scope,
+                counterexamples=counterexamples,
+                source_evidence=evidence,
+                native_lifecycle_owners=selection["native_lifecycle_owners"],
+                progress_premises=progress_premises,
+                **inventory_options(options),
+            )
+            run.add("ir.json", read_json(proof_directory / "input-ir.json"))
+            run.add("verified-contracts.json", read_json(proof_directory / "input-contracts.json"))
         run.add("index.json", index_data)
+        run.add("replay-bundle.json", read_json(proof_directory / "replay-bundle.json"))
         run.add("verification.json", result)
         if result["status"] == "tool-error" or any(
             p["status"] == "tool-error" or any(f["outcome"] == "tool-error" for f in p["functions"])
@@ -696,8 +742,11 @@ def run_verify_rust(options, run):
             max_workers=options.max_workers,
             proof_scope="source-contracts" if options.source_components else "full",
             counterexamples=counterexamples,
+            strategy="shared",
+            progress_premises=options.progress_premise or None,
         )
         run.add("index.json", index_data)
+        run.add("replay-bundle.json", read_json(proof_directory / "replay-bundle.json"))
     else:
         check = assess_shared_source if options.source_components else verify_shared_source
         result = check(
@@ -718,6 +767,52 @@ def run_verify_rust(options, run):
     return 0 if result["status"] == "proved" else 1
 
 
+def run_replay(options):
+    from .incremental.replay import (
+        compare_clean_and_incremental,
+        load_replay_bundle,
+        render_replay_text,
+        verify_replay_bundle,
+    )
+
+    bundle = load_replay_bundle(options.bundle)
+    fresh_inputs = None
+    if options.fresh_input is not None:
+        raw_fresh = read_json(options.fresh_input)
+        if options.fresh_contracts is not None:
+            fresh_inputs = {"ir": raw_fresh, "contracts": read_json(options.fresh_contracts)}
+        else:
+            fresh_inputs = raw_fresh
+    elif options.fresh_contracts is not None:
+        raise RunError("--fresh-contracts requires --fresh-input")
+
+    result = verify_replay_bundle(
+        bundle,
+        fresh_inputs=fresh_inputs,
+        evidence_store=options.evidence_store,
+        expected_strategy=options.expected_strategy,
+        expected_proof_scope=options.expected_proof_scope,
+        expected_progress_premises=options.progress_premise or None,
+    )
+    if options.compare_bundle is not None:
+        clean_bundle = load_replay_bundle(options.compare_bundle)
+        eq = compare_clean_and_incremental(clean_bundle, bundle)
+        result["equivalence"] = eq
+
+    output = json.dumps(result, indent=2, sort_keys=True) if options.format == "json" else render_replay_text(result)
+    print(output, end="\n" if options.format == "json" else "")
+
+    if (
+        result["integrity"]["status"] == "failed"
+        or result["source_correspondence"]["status"] == "failed"
+        or result["model_proof_validity"]["status"] == "failed"
+    ):
+        return 2
+    if options.compare_bundle is not None and not result["equivalence"]["equivalent"]:
+        return 1
+    return 0 if result["status"] == "passed" else 1
+
+
 def main(argv=None):
     options = parser().parse_args(argv)
     run = None
@@ -728,6 +823,8 @@ def main(argv=None):
                                require_success=options.require_success)
             print(json.dumps(result, indent=2, sort_keys=True) if options.format == "json" else render_text(result), end="\n" if options.format == "json" else "")
             return result["run"].get("exit_code", 2)
+        if options.command == "replay":
+            return run_replay(options)
         original = None
         if getattr(options, "durable", False) and options.configuration:
             raise RunError("durable mode requires one compilation database; configuration combination remains JSON-only")
