@@ -95,6 +95,47 @@ class NativeQuerySessionTests(unittest.TestCase):
         self.assertEqual(sum(label == "preprocessing" for label, _ in checks), 5)
         print("QUERY SESSION PREPARATION TIMINGS", timings, "PER-QUERY CHECKS", checks)
 
+    def test_discovery_only_preprocesses_but_closed_replay_checks_the_full_tu(self):
+        header = self.root / "included.hh"
+        header.write_text('#pragma once\n[[deprecated("old")]] int old_api();\n')
+        (self.root / "available.hh").write_text("// probe only\n")
+        (self.root / "alias.hh").symlink_to("available.hh")
+        self.path.write_text(
+            '#include "included.hh"\n'
+            '#if __has_include("alias.hh") && !__has_include("absent.hh")\n'
+            'int selected() { return old_api(); }\n'
+            '#endif\n')
+        phases = {}
+        run = native_roles.replay._run
+
+        def observe(command, **options):
+            result = run(command, **options)
+            if "-MF" in command:
+                deps = Path(command[command.index("-MF") + 1]).read_bytes()
+                phases[options["phase"]] = command, deps
+            return result
+
+        with self.clang.parse(self.path, ["-std=c++23", "-Wall"]) as tu:
+            with native_roles._QuerySession(self.clang, tu, self.source) as session, \
+                    patch.object(native_roles.replay, "_run", observe):
+                receipt = self.query(tu, session)["receipt"]
+        discovery, paths = phases["native role dependency discovery"]
+        closed, verified = phases["native role closed dependency replay"]
+        self.assertIn("-M", discovery)
+        self.assertNotIn("-fsyntax-only", discovery)
+        self.assertIn("-fsyntax-only", closed)
+        self.assertIn("-MD", closed)
+        self.assertEqual(paths, verified)
+        self.assertEqual([item["path"] for item in receipt["driver_only_dependencies"]], ["available.hh"])
+        self.assertTrue(any("deprecated" in line for line in receipt["compilation_diagnostics"]))
+
+    def test_dependency_only_discovery_cannot_mask_a_warning_promoted_to_error(self):
+        self.path.write_text('#warning bad input\nint selected() { return 1; }\n')
+        with self.clang.parse(self.path, ["-std=c++23", "-Werror"]) as tu:
+            with native_roles._QuerySession(self.clang, tu, self.source) as session:
+                with self.assertRaisesRegex(native_roles.NativeReplayError, "bad input"):
+                    self.query(tu, session)
+
     def reparse(self, tu, contents=None):
         # Direct official CAPI test only: production exposes no reparse API and
         # its existing epoch token describes wrapper lifetime, not AST revision.

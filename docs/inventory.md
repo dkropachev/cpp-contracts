@@ -129,10 +129,13 @@ Native driver dependency emission also records successful availability probes,
 such as `__has_include`, that libclang did not parse. These are labelled
 `driver_only_dependencies`, separately from the TU's parsed `dependencies`. Their
 paths and bytes are frozen and hashed, and enter observing functions' dependency
-fingerprints. Discovery freezes original parsed bytes while collecting this
-additional native closure. Acceptance uses a new VFS with `fallthrough: false`,
-requires identical original/replayed parsed buffers and preprocessing, and requires
-the native driver closure to equal exactly the frozen parsed and driver-only files.
+fingerprints. Discovery freezes original parsed bytes and runs Clang with
+`-M` to collect dependency paths, including system headers. This preprocessing
+pass suppresses warnings. The original parse, frozen replay and native query
+still check diagnostics. Acceptance uses a new VFS with `fallthrough: false`,
+requires identical original/replayed parsed buffers and preprocessing, and
+runs the full `-fsyntax-only -MD` driver pass. Its dependency closure must
+match the frozen parsed and driver-only files exactly.
 Directory aliases create only individual frozen-file entries; they never
 redirect a virtual directory into the live filesystem.
 
