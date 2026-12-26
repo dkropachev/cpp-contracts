@@ -41,13 +41,23 @@ def _record_path(store_dir, proof_input_key):
     return version_dir / (match.group(1) + ".json")
 
 
-def _validate_storable_result(fn_result, proof_scope):
+def _validate_storable_result(fn_result, proof_scope, *, assumptions=None):
     if proof_scope not in VALID_PROOF_SCOPES:
         raise EvidenceStoreError(f"unknown proof_scope: {proof_scope!r}")
     progress = fn_result.get("progress")
     if isinstance(progress, dict) and progress.get("discharged_by_safety") is True:
         raise EvidenceStoreError("safety verification cannot claim progress discharged_by_safety=True")
     outcome = fn_result.get("outcome")
+    effective_assumptions = assumptions
+    if effective_assumptions is None:
+        if "assumptions" in fn_result and isinstance(fn_result["assumptions"], (list, tuple)):
+            effective_assumptions = fn_result["assumptions"]
+        elif isinstance(fn_result.get("binding"), dict):
+            effective_assumptions = fn_result["binding"].get("external_assumptions", [])
+        else:
+            effective_assumptions = []
+    if proof_scope == "full" and outcome == "proved" and list(effective_assumptions or ()):
+        raise EvidenceStoreError("cannot store unconditional 'proved' outcome when external assumptions are non-empty")
     stages = fn_result.get("evidence_stages") or {}
     if stages.get("source_contract", {}).get("status") != "checked":
         raise EvidenceStoreError("cannot store evidence without a checked source_contract receipt")
@@ -129,8 +139,6 @@ def store_checked_evidence(
     replay_bundle=None,
 ):
     """Persist an immutable checked proof record only when the required checks passed cleanly."""
-    _validate_storable_result(fn_result, proof_scope)
-
     resolved_strategy = strategy or key_info.get("strategy") or "shared"
     if resolved_strategy not in VALID_STRATEGIES:
         raise EvidenceStoreError(f"unknown strategy: {resolved_strategy!r}")
@@ -149,6 +157,7 @@ def store_checked_evidence(
     resolved_assumptions = sorted(
         set(assumptions if assumptions is not None else key_info.get("assumptions", binding.get("external_assumptions", [])))
     )
+    _validate_storable_result(fn_result, proof_scope, assumptions=resolved_assumptions)
     resolved_premises = sorted(
         set(progress_premises if progress_premises is not None else key_info.get("progress_premises", []))
     )
@@ -221,14 +230,16 @@ def lookup_checked_evidence(
     required_strategy=None,
     required_profile_id=None,
     required_profile_config_fp=None,
+    required_target_id=None,
+    required_qualified_name=None,
     required_assumptions=None,
     required_progress_premises=None,
 ):
     """Validate and return immutable checked evidence or (None, miss_reason).
 
     Fails closed on any missing, symlinked, corrupt, tampered, stale,
-    wrong-scope, wrong-strategy, cross-profile/configuration, altered-premise,
-    wrong-theorem, or non-passing record.
+    wrong-scope, wrong-strategy, cross-profile/configuration, cross-target,
+    altered-premise, wrong-theorem, or non-passing record.
     """
     if required_proof_scope not in VALID_PROOF_SCOPES:
         return None, f"unknown required_proof_scope: {required_proof_scope!r}"
@@ -272,6 +283,13 @@ def lookup_checked_evidence(
         return None, f"cross-profile receipt mismatch: stored {record.get('profile_id')!r}, need {required_profile_id!r}"
     if required_profile_config_fp is not None and record.get("profile_configuration_fingerprint") != required_profile_config_fp:
         return None, "cross-configuration receipt mismatch: profile configuration digest differs"
+    if required_target_id is not None and record.get("target_id") != required_target_id:
+        return None, f"cross-target receipt mismatch: stored {record.get('target_id')!r}, need {required_target_id!r}"
+    if required_qualified_name is not None and record.get("qualified_name") != required_qualified_name:
+        return None, (
+            f"cross-target qualified_name mismatch: stored {record.get('qualified_name')!r}, "
+            f"need {required_qualified_name!r}"
+        )
     if required_assumptions is not None and sorted(record.get("assumptions", [])) != sorted(set(required_assumptions)):
         return None, "stored external assumptions differ from required unit assumptions"
     if required_progress_premises is not None and sorted(record.get("progress_premises", [])) != sorted(set(required_progress_premises)):

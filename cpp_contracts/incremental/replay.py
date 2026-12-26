@@ -15,7 +15,9 @@ from cpp_contracts.shared.schema import canonical_digest
 
 from .keys import (
     VALID_STRATEGIES,
+    _extract_model_evidence,
     build_dependency_graph,
+    compute_theorem_digest,
     extract_unit_progress_premises,
     normalize_progress_premises,
     normalize_strategy_inputs,
@@ -88,6 +90,14 @@ def _extract_kernel_logs(fn_item):
     }
 
 
+def _kernel_logs_match_store(klog, stored_record):
+    expected = _extract_kernel_logs(stored_record)
+    for section in ("source_contract", "source_contract_kernel", "extra_kernels", "ir_to_rattle_mir", "backend_action_graph"):
+        if klog.get(section) != expected.get(section):
+            return False, section
+    return True, None
+
+
 def build_target_replay_record(
     *,
     profile_id,
@@ -150,6 +160,12 @@ def build_replay_bundle(
         for p in report["progress"].get("premises", ()):
             if isinstance(p, str) and p.strip():
                 global_premises = sorted(set(global_premises) | {p.strip()})
+        if isinstance(report["progress"].get("per_target_premises"), dict):
+            for tid_k, p_list in report["progress"]["per_target_premises"].items():
+                if isinstance(p_list, (list, tuple)):
+                    per_target_premises[tid_k] = sorted(
+                        set(per_target_premises.get(tid_k, ())) | {str(x).strip() for x in p_list if str(x).strip()}
+                    )
 
     units_by_pt = {}
     profiles_input_by_id = {}
@@ -229,6 +245,8 @@ def build_replay_bundle(
             contract_fp = freshness.get("contract_fingerprint") or binding.get("contract_fingerprint")
             ir_fp = freshness.get("ir_fingerprint") or binding.get("ir_fingerprint")
             dep_fp = freshness.get("dependency_fingerprint") or binding.get("dependency_fingerprint")
+            comp_fp = freshness.get("compiler_fingerprint")
+            fe_fp = freshness.get("frontend_fingerprint")
             source_receipt = unit.get("source_receipt") or binding.get("source_receipt") or {}
 
             target_mappings[tid] = {
@@ -239,6 +257,8 @@ def build_replay_bundle(
                 "contract_fingerprint": contract_fp,
                 "ir_fingerprint": ir_fp,
                 "dependency_fingerprint": dep_fp,
+                "compiler_fingerprint": comp_fp,
+                "frontend_fingerprint": fe_fp,
                 "source_receipt": source_receipt,
                 "macro_template_fingerprint": key_info.get("macro_template_fingerprint"),
                 "model_fingerprint": key_info.get("model_fingerprint"),
@@ -348,6 +368,18 @@ def build_replay_bundle(
     return bundle
 
 
+def _validate_bundle_integrity(bundle):
+    if type(bundle) is not dict:
+        raise ReplayError("replay bundle must be a JSON object")
+    if bundle.get("schema_version") != REPLAY_SCHEMA_VERSION or bundle.get("kind") != REPLAY_BUNDLE_KIND:
+        raise ReplayError("unsupported replay bundle kind or schema_version")
+    expected_sha = bundle.get("bundle_sha256")
+    body = {k: v for k, v in bundle.items() if k != "bundle_sha256"}
+    if not _is_hex64(expected_sha) or canonical_digest(body) != expected_sha:
+        raise ReplayError("replay bundle integrity digest mismatch (tampered)")
+    return bundle
+
+
 def load_replay_bundle(path):
     """Load a verification-replay-bundle from a file path or verification run directory."""
     raw = Path(path)
@@ -442,9 +474,9 @@ def verify_replay_bundle(
 ):
     """Independently check a replay bundle with separate source-correspondence and model/proof-validity phases.
 
-    Fails closed on tampered digests, missing/corrupt store records, cross-configuration
-    or cross-strategy swaps, altered fairness/progress premises, source drift, or
-    overclaimed verdicts on incomplete coverage.
+    Fails closed on tampered digests, missing/corrupt store records, cross-configuration,
+    cross-strategy, or cross-target swaps, altered fairness/progress premises, source or
+    toolchain drift, missing kernel obligations, or overclaimed verdicts on incomplete coverage.
     """
     integrity_errors = []
     if type(bundle) is not dict:
@@ -505,6 +537,11 @@ def verify_replay_bundle(
         corr_mismatches.append("missing source_mappings.profiles")
         source_profiles = {}
 
+    verdicts = bundle.get("verdicts") if isinstance(bundle.get("verdicts"), dict) else {}
+    proof_inputs = (bundle.get("proof_inputs") or {}).get("targets", {})
+    kernel_logs = bundle.get("kernel_logs") if isinstance(bundle.get("kernel_logs"), dict) else {}
+    coverage = bundle.get("coverage") if isinstance(bundle.get("coverage"), dict) else {}
+
     if expected_profile_configs is not None:
         for pid, expected_cfg in expected_profile_configs.items():
             p_map = source_profiles.get(pid)
@@ -523,19 +560,58 @@ def verify_replay_bundle(
                 f"global fairness/progress premises mismatch: bundle has {bundle_global!r}, expected {exp_global!r}"
             )
         bundle_pt = (progress or {}).get("per_target_premises", {})
-        for tid, exp_list in exp_per_target.items():
-            matched_keys = [k for k in bundle_pt if k.endswith("=" + tid)]
-            if not matched_keys:
+        seen_tids = set()
+        for pt_key, v in sorted(verdicts.items()):
+            tid = v.get("target_id")
+            seen_tids.add(tid)
+            expected_for_target = sorted(set(exp_global) | set(exp_per_target.get(tid, ())))
+            if sorted(set(bundle_pt.get(pt_key, ()))) != expected_for_target:
+                corr_mismatches.append(f"fairness/progress premises mismatch for {pt_key}")
+            if sorted(set(v.get("progress_premises", ()))) != expected_for_target:
+                corr_mismatches.append(f"verdict fairness/progress premises mismatch for {pt_key}")
+        for tid in sorted(exp_per_target):
+            if tid not in seen_tids:
                 corr_mismatches.append(f"expected progress premises for target {tid!r} missing from replay bundle")
-            for mk in matched_keys:
-                if sorted(set(bundle_pt.get(mk, ()))) != sorted(set(exp_global) | set(exp_list)):
-                    corr_mismatches.append(f"fairness/progress premises mismatch for {mk}")
 
     dep_errors, incomplete_closures = _check_dependency_graph_consistency(bundle.get("dependency_edges"))
     corr_mismatches.extend(dep_errors)
 
+    # Reconcile coverage against source_mappings and verdicts (regardless of fresh_inputs)
+    actual_declared = set(source_profiles.keys())
+    actual_examined = {
+        pid for pid, p in source_profiles.items() if isinstance(p, dict) and p.get("status") in {"checked", "extracted"}
+    }
+    actual_unexamined = actual_declared - actual_examined
+    expected_pt_keys = {
+        f"{pid}={tid}"
+        for pid, p in source_profiles.items()
+        if isinstance(p, dict)
+        for tid in (p.get("targets") or {})
+    }
+    if set(coverage.get("declared_profiles", ())) != actual_declared:
+        corr_mismatches.append("coverage.declared_profiles does not match source_mappings.profiles")
+    if set(coverage.get("examined_profiles", ())) != actual_examined:
+        corr_mismatches.append("coverage.examined_profiles does not match source_mappings profile statuses")
+    if set(coverage.get("unexamined_profiles", ())) != actual_unexamined:
+        corr_mismatches.append("coverage.unexamined_profiles does not match source_mappings profile statuses")
+    if set(verdicts.keys()) != expected_pt_keys:
+        corr_mismatches.append(
+            f"verdict target set does not match source_mappings: "
+            f"missing={sorted(expected_pt_keys - set(verdicts))}, extra={sorted(set(verdicts) - expected_pt_keys)}"
+        )
+    actual_total = len(verdicts)
+    actual_ready = sum(1 for v in verdicts.values() if isinstance(v, dict) and v.get("annotation_status") == "ready")
+    actual_pending = actual_total - actual_ready
+    if coverage.get("total_targets") != actual_total:
+        corr_mismatches.append(f"coverage.total_targets ({coverage.get('total_targets')}) != verdicts ({actual_total})")
+    if coverage.get("ready_targets") != actual_ready:
+        corr_mismatches.append(f"coverage.ready_targets ({coverage.get('ready_targets')}) != verdicts ({actual_ready})")
+    if coverage.get("pending_targets") != actual_pending:
+        corr_mismatches.append(f"coverage.pending_targets ({coverage.get('pending_targets')}) != verdicts ({actual_pending})")
+
     resolved_fresh = None
-    bundle_strat_id = (bundle.get("build_identity") or {}).get("strategy_identity")
+    bundle_build = bundle.get("build_identity") if isinstance(bundle.get("build_identity"), dict) else {}
+    bundle_strat_id = bundle_build.get("strategy_identity")
     if fresh_extract_fn is not None:
         resolved_fresh = _normalize_fresh_inputs(
             fresh_extract_fn(), strategy=strategy, strategy_identity=bundle_strat_id
@@ -546,7 +622,13 @@ def verify_replay_bundle(
         )
 
     checked_source_targets = 0
+    fresh_expected_theorems = {}
     if resolved_fresh is not None:
+        if resolved_fresh.get("toolchain") != bundle_build.get("toolchain"):
+            corr_mismatches.append("toolchain identity drifted from fresh source")
+        if resolved_fresh.get("frontend") != bundle_build.get("frontend"):
+            corr_mismatches.append("frontend/compiler identity drifted from fresh source")
+
         fresh_graph = build_dependency_graph(resolved_fresh)
         fresh_profiles = {p["id"]: p for p in resolved_fresh["profiles"]}
         if set(fresh_profiles) != set(source_profiles):
@@ -568,21 +650,43 @@ def verify_replay_bundle(
                 corr_mismatches.append(f"profile {pid}: target set drifted from fresh source")
             for tid, unit in sorted(fresh_units.items()):
                 checked_source_targets += 1
+                pt_key = f"{pid}={tid}"
                 b_t = b_targets.get(tid)
                 if b_t is None:
                     continue
                 freshness = unit.get("freshness", {})
-                for field in ("source_fingerprint", "contract_fingerprint", "ir_fingerprint", "dependency_fingerprint"):
+                for field in (
+                    "source_fingerprint",
+                    "contract_fingerprint",
+                    "ir_fingerprint",
+                    "dependency_fingerprint",
+                ):
                     if b_t.get(field) != freshness.get(field):
-                        corr_mismatches.append(f"{pid}={tid}: {field} drifted from fresh source")
+                        corr_mismatches.append(f"{pt_key}: {field} drifted from fresh source")
+                for field in ("compiler_fingerprint", "frontend_fingerprint"):
+                    if b_t.get(field) is not None and b_t.get(field) != freshness.get(field):
+                        corr_mismatches.append(f"{pt_key}: {field} drifted from fresh source")
                 if b_t.get("source_receipt") != unit.get("source_receipt"):
-                    corr_mismatches.append(f"{pid}={tid}: source_receipt drifted from fresh source")
-                verdict_row = (bundle.get("verdicts") or {}).get(f"{pid}={tid}", {})
+                    corr_mismatches.append(f"{pt_key}: source_receipt drifted from fresh source")
+                verdict_row = verdicts.get(pt_key, {})
                 if sorted(verdict_row.get("assumptions", [])) != sorted(set(unit.get("assumptions", []))):
-                    corr_mismatches.append(f"{pid}={tid}: assumptions drifted from fresh source")
+                    corr_mismatches.append(f"{pt_key}: assumptions drifted from fresh source")
                 fresh_premises = extract_unit_progress_premises(unit)
                 if fresh_premises and not set(fresh_premises) <= set(verdict_row.get("progress_premises", [])):
-                    corr_mismatches.append(f"{pid}={tid}: fairness/progress premises drifted from fresh source")
+                    corr_mismatches.append(f"{pt_key}: fairness/progress premises drifted from fresh source")
+                _, model_fp = _extract_model_evidence(unit, strategy_identity=bundle_strat_id)
+                fresh_expected_theorems[pt_key] = compute_theorem_digest(
+                    target_id=tid,
+                    profile_id=pid,
+                    strategy=strategy,
+                    ir_fingerprint=freshness["ir_fingerprint"],
+                    contract_fingerprint=freshness["contract_fingerprint"],
+                    semantics=resolved_fresh["semantics"],
+                    proof_scope=proof_scope,
+                    assumptions=sorted(set(unit.get("assumptions", []))),
+                    progress_premises=sorted(set(verdict_row.get("progress_premises", []))),
+                    model_fingerprint=model_fp,
+                )
             f_pg = fresh_graph["profiles"].get(pid, {})
             b_pg = (bundle.get("dependency_edges") or {}).get("profiles", {}).get(pid, {})
             if f_pg.get("forward") != b_pg.get("forward"):
@@ -595,21 +699,19 @@ def verify_replay_bundle(
                     if not _is_hex64(b_t.get(field)):
                         corr_mismatches.append(f"{pid}={tid}: missing or invalid {field}")
 
-    coverage = bundle.get("coverage") if isinstance(bundle.get("coverage"), dict) else {}
-    unexamined_profiles = list(coverage.get("unexamined_profiles", ()))
-    pending_targets = int(coverage.get("pending_targets", 0))
+    effective_unexamined = sorted(actual_unexamined | set(coverage.get("unexamined_profiles", ())))
+    effective_pending = max(actual_pending, int(coverage.get("pending_targets", 0)))
     if corr_mismatches:
         corr_status = "failed"
-    elif incomplete_closures or unexamined_profiles or pending_targets > 0:
+    elif incomplete_closures or effective_unexamined or effective_pending > 0:
         corr_status = "incomplete"
     else:
         corr_status = "checked"
 
     # --- Phase 2: Model & proof validity (strictly independent of source correspondence) ---
     proof_errors = []
-    verdicts = bundle.get("verdicts") if isinstance(bundle.get("verdicts"), dict) else {}
-    proof_inputs = (bundle.get("proof_inputs") or {}).get("targets", {})
-    kernel_logs = bundle.get("kernel_logs") if isinstance(bundle.get("kernel_logs"), dict) else {}
+    if set(verdicts.keys()) != expected_pt_keys:
+        proof_errors.append("verdicts set does not match source_mappings target set")
     checked_proof_targets = 0
     store_verified = 0
     any_non_passing = False
@@ -633,6 +735,15 @@ def verify_replay_bundle(
         fn_assumptions = sorted(set(v.get("assumptions", [])))
         fn_premises = sorted(set(v.get("progress_premises", [])))
 
+        if pinput.get("proof_input_key") != v.get("proof_input_key"):
+            proof_errors.append(f"{pt_key}: proof_inputs.proof_input_key differs from verdict.proof_input_key")
+        if pinput.get("theorem_digest") != v.get("theorem_digest"):
+            proof_errors.append(f"{pt_key}: proof_inputs.theorem_digest differs from verdict.theorem_digest")
+        if pt_key in fresh_expected_theorems:
+            expected_td = fresh_expected_theorems[pt_key]
+            if v.get("theorem_digest") != expected_td or pinput.get("theorem_digest") != expected_td:
+                proof_errors.append(f"{pt_key}: theorem_digest does not match recomputed digest from fresh inputs")
+
         if outcome in {"proved", "conditional"}:
             if proof_scope != "full":
                 proof_errors.append(f"{pt_key}: non-full proof_scope {proof_scope!r} cannot claim {outcome!r}")
@@ -643,9 +754,19 @@ def verify_replay_bundle(
             sck = klog.get("source_contract_kernel") or {}
             if sck.get("status") != "checked" or not _is_hex64(sck.get("log_sha256")):
                 proof_errors.append(f"{pt_key}: missing checked source_contract_kernel receipt/digest")
-            for kname, kdata in sorted((klog.get("extra_kernels") or {}).items()):
+            extra_k = klog.get("extra_kernels") if isinstance(klog.get("extra_kernels"), dict) else {}
+            for kname, kdata in sorted(extra_k.items()):
                 if not isinstance(kdata, dict) or kdata.get("status") != "checked" or not _is_hex64(kdata.get("log_sha256")):
                     proof_errors.append(f"{pt_key}: missing checked extra kernel receipt {kname!r}")
+            manifest = pinput.get("manifest")
+            if isinstance(manifest, dict):
+                for idx, obl in enumerate(manifest.get("source_contracts") or ()):
+                    if idx == 0:
+                        continue
+                    cname = "kernel:" + obl
+                    cdata = extra_k.get(cname)
+                    if not isinstance(cdata, dict) or cdata.get("status") != "checked" or not _is_hex64(cdata.get("log_sha256")):
+                        proof_errors.append(f"{pt_key}: missing checked extra_kernels receipt for manifest obligation {obl!r}")
             mir = klog.get("ir_to_rattle_mir") or {}
             bag = klog.get("backend_action_graph") or {}
             retained = mir.get("retained_artifacts")
@@ -689,6 +810,8 @@ def verify_replay_bundle(
                     required_strategy=strategy,
                     required_profile_id=pid,
                     required_profile_config_fp=p_cfg_fp,
+                    required_target_id=v.get("target_id"),
+                    required_qualified_name=v.get("qualified_name"),
                     required_assumptions=fn_assumptions,
                     required_progress_premises=fn_premises,
                 )
@@ -696,9 +819,16 @@ def verify_replay_bundle(
                     proof_errors.append(f"{pt_key}: evidence store verification failed: {miss_reason}")
                 else:
                     store_verified += 1
+                    if hit.get("target_id") != v.get("target_id") or hit.get("qualified_name") != v.get("qualified_name"):
+                        proof_errors.append(f"{pt_key}: evidence store target identity differs from verdict")
                     if hit.get("outcome") != outcome:
                         proof_errors.append(
                             f"{pt_key}: evidence store outcome {hit.get('outcome')!r} differs from bundle outcome {outcome!r}"
+                        )
+                    logs_ok, diff_section = _kernel_logs_match_store(klog, hit)
+                    if not logs_ok:
+                        proof_errors.append(
+                            f"{pt_key}: kernel_logs.{diff_section} differs from checked evidence store record"
                         )
 
         # Optional active independent replay checker callback
@@ -720,13 +850,21 @@ def verify_replay_bundle(
                     f"{pt_key}: active replay outcome {replayed.get('outcome')!r} differs from recorded {outcome!r}"
                 )
 
-    # Incomplete coverage MUST block a whole-driver success verdict
+    # Incomplete coverage MUST block a whole-driver passing verdict (proved OR conditional)
     report_status = bundle.get("report_status")
     coverage_incomplete = bool(
-        unexamined_profiles or pending_targets > 0 or incomplete_closures or any_non_passing or checked_proof_targets == 0
+        effective_unexamined
+        or effective_pending > 0
+        or incomplete_closures
+        or any_non_passing
+        or checked_proof_targets == 0
     )
-    if coverage_incomplete and report_status == "proved":
-        proof_errors.append("incomplete coverage or non-passing target illegally claimed whole-driver status 'proved'")
+    if coverage_incomplete and report_status in {"proved", "conditional"}:
+        proof_errors.append(
+            f"incomplete coverage or non-passing target illegally claimed whole-driver status {report_status!r}"
+        )
+    if coverage_incomplete and coverage.get("complete") is True:
+        proof_errors.append("coverage.complete cannot be True when coverage is incomplete or targets failed")
     if proof_scope != "full" and report_status in {"proved", "conditional"}:
         proof_errors.append(f"non-full proof_scope {proof_scope!r} cannot claim report_status {report_status!r}")
 
@@ -783,10 +921,10 @@ def verify_replay_bundle(
 
 def _coerce_bundle(item):
     if isinstance(item, (str, Path)):
-        return load_replay_bundle(item)
+        return _validate_bundle_integrity(load_replay_bundle(item))
     if isinstance(item, dict):
         if item.get("kind") == REPLAY_BUNDLE_KIND:
-            return item
+            return _validate_bundle_integrity(item)
         if item.get("kind") in {"shared-verification-report", "checked-verification", "source-contract-assessment"}:
             strategy = (item.get("incremental") or {}).get("strategy") or (
                 "shared" if item.get("kind") == "shared-verification-report" else "scalar"
@@ -798,9 +936,9 @@ def _coerce_bundle(item):
 def compare_clean_and_incremental(clean_item, incremental_item):
     """Verify exact equivalence between a clean run and an incremental run.
 
-    Checks coverage, report status, per-claim verdicts, annotation states,
-    theorem digests, proof input keys, assumptions, fairness/progress premises,
-    and counterexamples.
+    Checks bundle integrity, coverage, report status, per-claim verdicts,
+    annotation states, theorem digests, proof input keys, assumptions,
+    fairness/progress premises, and counterexamples.
     """
     clean = _coerce_bundle(clean_item)
     inc = _coerce_bundle(incremental_item)
@@ -816,7 +954,9 @@ def compare_clean_and_incremental(clean_item, incremental_item):
             discrepancies.append(f"{field} differs: clean={clean.get(field)!r}, incremental={inc.get(field)!r}")
             verdicts_match = False
 
-    if clean.get("inputs_fingerprint") and inc.get("inputs_fingerprint") and clean["inputs_fingerprint"] != inc["inputs_fingerprint"]:
+    if (clean.get("inputs_fingerprint") is not None or inc.get("inputs_fingerprint") is not None) and (
+        clean.get("inputs_fingerprint") != inc.get("inputs_fingerprint")
+    ):
         discrepancies.append("inputs_fingerprint differs between clean and incremental runs")
         coverage_match = False
 
@@ -857,10 +997,14 @@ def compare_clean_and_incremental(clean_item, incremental_item):
                 f"{pt_key}: annotation_status differs: clean={cv.get('annotation_status')!r}, incremental={iv.get('annotation_status')!r}"
             )
             coverage_match = False
-        if cv.get("theorem_digest") and iv.get("theorem_digest") and cv["theorem_digest"] != iv["theorem_digest"]:
+        if (cv.get("theorem_digest") is not None or iv.get("theorem_digest") is not None) and (
+            cv.get("theorem_digest") != iv.get("theorem_digest")
+        ):
             discrepancies.append(f"{pt_key}: theorem_digest differs between clean and incremental runs")
             verdicts_match = False
-        if cv.get("proof_input_key") and iv.get("proof_input_key") and cv["proof_input_key"] != iv["proof_input_key"]:
+        if (cv.get("proof_input_key") is not None or iv.get("proof_input_key") is not None) and (
+            cv.get("proof_input_key") != iv.get("proof_input_key")
+        ):
             discrepancies.append(f"{pt_key}: proof_input_key differs between clean and incremental runs")
             verdicts_match = False
         if sorted(cv.get("assumptions", ())) != sorted(iv.get("assumptions", ())):

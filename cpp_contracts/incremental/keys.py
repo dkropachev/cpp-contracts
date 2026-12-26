@@ -173,6 +173,7 @@ def normalize_strategy_inputs(
         })
         configuration = {
             "profile_id": pid,
+            "input_fingerprint": profile_fp,
             "definitions": ir.get("profile_definitions", {}),
             "supporting_fingerprint": supporting_fp,
         }
@@ -181,6 +182,12 @@ def normalize_strategy_inputs(
             for key in ("macros", "defines", "features", "flags", "templates"):
                 if key in profile["configuration"]:
                     configuration[key] = profile["configuration"][key]
+
+        names_by_id = {}
+        for group_key in ("functions", "supporting_definitions", "native_supporting_definitions"):
+            for entry in profile.get(group_key, ()):
+                if isinstance(entry, dict) and entry.get("id"):
+                    names_by_id[entry["id"]] = entry.get("qualified_name") or entry["id"]
 
         units = []
         for fn in profile.get("functions", []):
@@ -194,9 +201,11 @@ def normalize_strategy_inputs(
                     if kind not in {"internal", "external", "intrinsic", "unresolved"}:
                         kind = "external" if dep.get("external") else "internal"
                     status = dep.get("status", "extracted" if fn.get("closure_status") == "extracted" else "incomplete")
+                    dep_tid = dep.get("target_id") or dep.get("target") or dep.get("id") or dep.get("qualified_name") or ""
+                    dep_qname = dep.get("qualified_name") or dep.get("name") or names_by_id.get(dep_tid) or dep_tid
                     norm_deps.append({
-                        "target_id": dep.get("target_id") or dep.get("id") or dep.get("qualified_name") or "",
-                        "qualified_name": dep.get("qualified_name") or dep.get("name") or dep.get("target_id") or "",
+                        "target_id": dep_tid,
+                        "qualified_name": dep_qname,
                         "kind": kind,
                         "status": status,
                         "used_as_axiom": bool(dep.get("used_as_axiom", False)),
@@ -283,12 +292,14 @@ def normalize_strategy_inputs(
             "status": profile["status"],
             "reason": profile.get("reason"),
             "input_fingerprint": profile_fp,
+            "bind_profile_input_fingerprint": True,
             "configuration": configuration,
             "units": units,
         })
 
     return {
         "schema_version": ir.get("schema_version", 1),
+        "kind": "normalized-strategy-input",
         "semantics": ir.get("semantics", ""),
         "language": "cpp",
         "strategy": strategy_name,
@@ -335,7 +346,7 @@ def build_dependency_graph(bundle):
 
             dep_ids = set()
             for dep in raw_deps:
-                callee_id = dep.get("target_id") or ""
+                callee_id = dep.get("target_id") or dep.get("target") or dep.get("id") or ""
                 dep_kind = dep.get("kind", "unresolved")
                 dep_status = dep.get("status", "incomplete")
                 edges.append({
@@ -347,7 +358,7 @@ def build_dependency_graph(bundle):
                 if callee_id:
                     dep_ids.add(callee_id)
                     reverse[callee_id].add(tid)
-                if not callee_id or dep_kind == "unresolved" or dep_status in {"incomplete", "unsupported"}:
+                if not callee_id or dep_kind == "unresolved" or dep_status in {"incomplete", "unsupported", "missing"}:
                     incomplete_units.append(tid)
                     unknown_callees.append({
                         "caller": tid,
@@ -416,6 +427,8 @@ def _dependency_evidence_for_unit(
     compositions=None,
     allow_modular_summary_reuse=False,
     cycle_edges=None,
+    global_premises=(),
+    per_target_premises=None,
 ):
     items = []
     units_by_id = units_by_id or {}
@@ -443,7 +456,11 @@ def _dependency_evidence_for_unit(
                 "mode": "checked-summary",
                 "callee_contract_fingerprint": callee_u["freshness"]["contract_fingerprint"],
                 "callee_assumptions": sorted(callee_u["assumptions"]),
-                "callee_progress_premises": extract_unit_progress_premises(callee_u),
+                "callee_progress_premises": extract_unit_progress_premises(
+                    callee_u,
+                    global_premises=global_premises,
+                    per_target_premises=per_target_premises,
+                ),
                 "composition_theorem_sha256": comp["composition_theorem_sha256"],
             })
         else:
@@ -459,6 +476,34 @@ def _dependency_evidence_for_unit(
                 entry["cycle_back_edge"] = True
             items.append(entry)
     return items
+
+
+def compute_theorem_digest(
+    *,
+    target_id,
+    profile_id,
+    strategy,
+    ir_fingerprint,
+    contract_fingerprint,
+    semantics,
+    proof_scope,
+    assumptions,
+    progress_premises,
+    model_fingerprint,
+):
+    """Canonical digest identifying the exact theorem, assumptions, premises, and model."""
+    return canonical_digest({
+        "target_id": target_id,
+        "profile_id": profile_id,
+        "strategy": strategy,
+        "ir_fingerprint": ir_fingerprint,
+        "contract_fingerprint": contract_fingerprint,
+        "semantics": semantics,
+        "proof_scope": proof_scope,
+        "assumptions": sorted(set(assumptions)),
+        "progress_premises": sorted(set(progress_premises)),
+        "model_fingerprint": model_fingerprint,
+    })
 
 
 def compute_proof_input_key(
@@ -497,6 +542,10 @@ def compute_proof_input_key(
     model_ev, model_fp = _extract_model_evidence(unit, strategy_identity=strategy_identity)
     assumptions = sorted(set(unit.get("assumptions", [])))
 
+    bind_input_fp = bool(
+        profile.get("bind_profile_input_fingerprint")
+        or (bundle.get("kind") != "shared-verification-input" and profile.get("input_fingerprint") is not None)
+    )
     payload = {
         "key_version": PROOF_INPUT_KEY_VERSION,
         "proof_scope": proof_scope,
@@ -507,6 +556,7 @@ def compute_proof_input_key(
         "semantics": bundle["semantics"],
         "profile_id": profile["id"],
         "profile_configuration": profile["configuration"],
+        **({"profile_input_fingerprint": profile.get("input_fingerprint")} if bind_input_fp else {}),
         "target_id": unit["target_id"],
         "qualified_name": unit["qualified_name"],
         "extraction_status": unit["extraction_status"],
@@ -540,18 +590,18 @@ def compute_proof_input_key(
         "model_fingerprint": model_fp,
         "progress_premises": unit_premises,
         "assumptions": assumptions,
-        "theorem_digest": canonical_digest({
-            "target_id": unit["target_id"],
-            "profile_id": profile["id"],
-            "strategy": resolved_strategy,
-            "ir_fingerprint": unit["freshness"]["ir_fingerprint"],
-            "contract_fingerprint": unit["freshness"]["contract_fingerprint"],
-            "semantics": bundle["semantics"],
-            "proof_scope": proof_scope,
-            "assumptions": assumptions,
-            "progress_premises": unit_premises,
-            "model_fingerprint": model_fp,
-        }),
+        "theorem_digest": compute_theorem_digest(
+            target_id=unit["target_id"],
+            profile_id=profile["id"],
+            strategy=resolved_strategy,
+            ir_fingerprint=unit["freshness"]["ir_fingerprint"],
+            contract_fingerprint=unit["freshness"]["contract_fingerprint"],
+            semantics=bundle["semantics"],
+            proof_scope=proof_scope,
+            assumptions=assumptions,
+            progress_premises=unit_premises,
+            model_fingerprint=model_fp,
+        ),
     }
 
 
@@ -735,6 +785,12 @@ def select_affected_contracts(
         prev_profile = prev_profiles.get(pid)
         prev_config_fp = prev_profile.get("configuration_fingerprint") if isinstance(prev_profile, dict) else None
         curr_config_fp = canonical_digest(profile["configuration"])
+        bind_input_fp = bool(
+            profile.get("bind_profile_input_fingerprint")
+            or (current_bundle.get("kind") != "shared-verification-input" and profile.get("input_fingerprint") is not None)
+        )
+        prev_input_fp = prev_profile.get("input_fingerprint") if isinstance(prev_profile, dict) else None
+        curr_input_fp = profile.get("input_fingerprint")
         p_graph = current_graph["profiles"][pid]
         prev_graph = ((previous_index or {}).get("dependency_graph", {}).get("profiles", {})).get(pid, {})
 
@@ -781,6 +837,8 @@ def select_affected_contracts(
                 compositions=compositions,
                 allow_modular_summary_reuse=allow_modular_summary_reuse,
                 cycle_edges=cycle_edges,
+                global_premises=global_premises,
+                per_target_premises=per_target_premises,
             )
             info = compute_proof_input_key(
                 current_bundle,
@@ -816,8 +874,14 @@ def select_affected_contracts(
             if previous_index.get("progress_premises", []) != global_premises:
                 widened_reasons.append("fairness-or-progress-premise-changed")
             widened_reasons.append("global-environment-or-toolchain-changed")
-        elif prev_profile is None or prev_config_fp != curr_config_fp:
+        elif (
+            prev_profile is None
+            or prev_config_fp != curr_config_fp
+            or (bind_input_fp and prev_input_fp != curr_input_fp)
+        ):
             broaden_reason = "profile configuration, macro/feature settings, or profile input changed"
+            if bind_input_fp and prev_profile is not None and prev_input_fp != curr_input_fp:
+                widened_reasons.append("profile-input-fingerprint-changed")
             widened_reasons.append("profile-configuration-or-feature-change")
 
         if not p_graph["graph_complete"]:

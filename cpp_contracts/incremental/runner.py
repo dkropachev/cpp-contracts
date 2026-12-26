@@ -42,6 +42,24 @@ from .replay import build_replay_bundle, build_target_replay_record
 from .store import lookup_checked_evidence, store_checked_evidence
 
 
+def _canonical_source_evidence(stage_ref):
+    """Extract path-independent identity and content digests from a source_evidence stage reference."""
+    if stage_ref is None:
+        return None
+    result = {
+        "stage": stage_ref.get("stage"),
+        "identity": stage_ref.get("identity"),
+        "ir_fingerprint": stage_ref.get("ir_fingerprint"),
+        "snapshot_sha256": (stage_ref.get("snapshot") or {}).get("sha256"),
+    }
+    if stage_ref.get("extractor_evidence"):
+        result["extractor_evidence"] = {
+            kind: ref.get("sha256")
+            for kind, ref in sorted(stage_ref["extractor_evidence"].items())
+        }
+    return result
+
+
 def _peak_rss_kib():
     self_rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     child_rss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
@@ -410,7 +428,8 @@ def verify_incremental(
         {
             "status": "unproved",
             "discharged_by_safety": False,
-            "premises": list(selection.get("progress_premises", [])),
+            "premises": list(global_premises),
+            **({"per_target_premises": dict(per_target_premises)} if per_target_premises else {}),
         }
         if (global_premises or per_target_premises)
         else "no bounded-safety, termination or eventual-completion claims are inferred"
@@ -544,6 +563,8 @@ def verify_incremental(
                     required_strategy=strategy,
                     required_profile_id=pid,
                     required_profile_config_fp=profile_cfg_fps[pid],
+                    required_target_id=tid,
+                    required_qualified_name=unit["qualified_name"],
                     required_assumptions=binding["external_assumptions"],
                     required_progress_premises=key_info["progress_premises"],
                 )
@@ -817,7 +838,15 @@ def verify_strategy_incremental(
         raise VerificationError("evidence_store must be separate from output_directory")
 
     backend_before = implementation_identity()
-    verifier_before = shared_verifier_identity()
+    shared_verifier_before = shared_verifier_identity()
+    verifier_before = {
+        "shared": shared_verifier_before,
+        "verification": backend_before,
+        "fingerprint": canonical_digest({
+            "shared": shared_verifier_before["fingerprint"],
+            "verification": backend_before["fingerprint"],
+        }),
+    }
     strategy = ScalarStrategy() if strategy is None else strategy
     strategy_before = strategy_identity(strategy)
     native_lifecycle_owners = () if native_lifecycle_owners is None else copy.deepcopy(native_lifecycle_owners)
@@ -882,13 +911,14 @@ def verify_strategy_incremental(
         (directory / "input-ir.json").write_text(json.dumps(ir, indent=2) + "\n")
         (directory / "input-contracts.json").write_text(json.dumps(contracts, indent=2) + "\n")
 
+        canonical_evidence = _canonical_source_evidence(initial_evidence)
         norm_bundle = normalize_strategy_inputs(
             ir,
             contracts,
             joined,
             strategy_name=strategy_name,
             strategy_identity=strategy_before,
-            source_evidence=initial_evidence,
+            source_evidence=canonical_evidence,
             progress_premises={"__global__": global_premises, **per_target_premises},
         )
         prev_idx = _load_previous_index(previous_index)
@@ -917,15 +947,15 @@ def verify_strategy_incremental(
                 for assumption in function.get("assumptions", [])
             }
         )
-        all_premises = sorted(
-            set(global_premises)
-            | {
-                p
-                for profile in norm_bundle["profiles"]
-                for unit in profile["units"]
-                for p in unit.get("progress_premises", [])
-            }
-        )
+        per_target_premises_report = {}
+        for profile in norm_bundle["profiles"]:
+            for unit in profile["units"]:
+                tid = unit["target_id"]
+                unit_only = sorted(set(unit.get("progress_premises", [])) - set(global_premises))
+                if unit_only:
+                    per_target_premises_report[tid] = sorted(
+                        set(per_target_premises_report.get(tid, ())) | set(unit_only)
+                    )
 
         report = {
             "schema_version": 1,
@@ -945,7 +975,8 @@ def verify_strategy_incremental(
             "progress": {
                 "status": "unproved",
                 "discharged_by_safety": False,
-                "premises": all_premises,
+                "premises": list(global_premises),
+                **({"per_target_premises": per_target_premises_report} if per_target_premises_report else {}),
             },
             "inputs_fingerprint": inputs_fingerprint,
             "strategy": strategy_before,
@@ -1069,6 +1100,8 @@ def verify_strategy_incremental(
                         required_strategy=strategy_name,
                         required_profile_id=pid,
                         required_profile_config_fp=profile_cfg_fps[pid],
+                        required_target_id=tid,
+                        required_qualified_name=function["qualified_name"],
                         required_assumptions=binding["external_assumptions"],
                         required_progress_premises=key_info["progress_premises"],
                     )
@@ -1227,7 +1260,7 @@ def verify_strategy_incremental(
                 or current_tool_identity != tool_identity
                 or implementation_identity() != backend_before
                 or strategy_identity(strategy) != strategy_before
-                or shared_verifier_identity() != verifier_before
+                or shared_verifier_identity() != shared_verifier_before
             ):
                 raise VerificationError(
                     "source, contract, dependency, profile, model, or proof tool changed during incremental verification"

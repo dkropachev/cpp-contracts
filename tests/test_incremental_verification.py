@@ -1911,6 +1911,524 @@ class MultiStrategyReplayAndEquivalenceTests(unittest.TestCase):
                     self.assertIn(f"strategy={sname}", text)
                     self.assertIn("cache hits=3, misses=0", text)
 
+    def test_real_cpp_ir_without_configuration_dict_binds_input_fingerprint(self):
+        """Real C++ IR (no profile['configuration'] dict) binds profile['input_fingerprint'] into keys
+        and broadens conservatively when input_fingerprint changes."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tools = _make_stub_tools(tmp_path)
+            strat = _make_stub_strategy("lifetime")
+            ir, contracts, joined, (tid_h, tid_c, tid_i) = _make_cpp_strategy_ir("lifetime")
+            # Match exact cpp_contracts/ir/extract.py:595 shape: NO 'configuration' key on profile!
+            del ir["profiles"][0]["configuration"]
+            store = tmp_path / "store-real-ir"
+
+            with patch.object(ProofTools, "identity", return_value=self.tool_id), \
+                    patch.object(
+                        ProofTools, "check",
+                        side_effect=lambda p, manifest=None, proof_scope="full": _stub_strategy_check_result(manifest, proof_scope),
+                    ):
+                _, idx1 = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    tmp_path / "cold", tools, strategy_name="lifetime", strategy=strat,
+                    evidence_store=store, proof_scope="full",
+                    extract_fn=lambda: (ir, contracts, joined),
+                )
+                rep_warm, _ = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    tmp_path / "warm", tools, strategy_name="lifetime", strategy=strat,
+                    evidence_store=store, previous_index=idx1, proof_scope="full",
+                    extract_fn=lambda: (ir, contracts, joined),
+                )
+                self.assertEqual(rep_warm["incremental"]["cache"]["hits"], 3)
+
+                # Mutate ONLY profile['input_fingerprint'] -> MUST invalidate all keys & broaden!
+                ir_mut = copy.deepcopy(ir)
+                ir_mut["profiles"][0]["input_fingerprint"] = hex64("new-compile-flags-input-fp")
+                rep_mut, idx_mut = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    tmp_path / "mut-fp", tools, strategy_name="lifetime", strategy=strat,
+                    evidence_store=store, previous_index=idx1, proof_scope="full",
+                    extract_fn=lambda: (ir_mut, contracts, joined),
+                )
+
+            self.assertEqual(rep_mut["incremental"]["cache"]["hits"], 0)
+            self.assertEqual(rep_mut["incremental"]["cache"]["misses"], 3)
+            self.assertTrue(rep_mut["incremental"]["selection"]["c++23-dev"]["broadened_to_full"])
+            self.assertIn(
+                "profile-input-fingerprint-changed",
+                rep_mut["incremental"]["selection_coverage"]["all_widened_reasons"],
+            )
+            for tid in (tid_h, tid_c, tid_i):
+                self.assertNotEqual(
+                    idx1["profiles"]["c++23-dev"]["units"][tid]["proof_input_key"],
+                    idx_mut["profiles"]["c++23-dev"]["units"][tid]["proof_input_key"],
+                )
+
+    def test_negative_control_cross_target_receipt_and_log_substitution(self):
+        """Substituting target B's receipt, theorem digest, or kernel logs into target A fails closed."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tools = _make_stub_tools(tmp_path)
+            strat = _make_stub_strategy("lifetime", obligations=("obligations.source_contract", "obligations.cleanup_sound"))
+            ir, contracts, joined, (tid_h, _, tid_i) = _make_cpp_strategy_ir("lifetime")
+            store = tmp_path / "store-xtarget"
+
+            # Give each target distinct kernel log hashes so cross-target log swaps are distinguishable
+            def distinct_check(project, *, manifest=None, proof_scope="full"):
+                binding = json.loads((Path(project) / "binding.json").read_text())
+                res = _stub_strategy_check_result(manifest=manifest, proof_scope=proof_scope, passing=True)
+                tag = "1" if binding["target_id"] == tid_h else "2"
+                res["checks"]["source_contract_kernel"]["log_sha256"] = tag * 64
+                res["checks"]["kernel:obligations.cleanup_sound"]["log_sha256"] = ("3" if tag == "1" else "4") * 64
+                return res
+
+            with patch.object(ProofTools, "identity", return_value=self.tool_id), \
+                    patch.object(ProofTools, "check", side_effect=distinct_check):
+                run_dir = tmp_path / "run-1"
+                _, idx = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    run_dir, tools, strategy_name="lifetime", strategy=strat,
+                    evidence_store=store, proof_scope="full",
+                    extract_fn=lambda: (ir, contracts, joined),
+                )
+
+            key_i = idx["profiles"]["c++23-dev"]["units"][tid_i]
+            # 1. Direct store lookup rejects target B's receipt when target A is required
+            hit, reason = lookup_checked_evidence(
+                store,
+                {"key": key_i["proof_input_key"], "theorem_digest": key_i["theorem_digest"]},
+                required_proof_scope="full",
+                required_strategy="lifetime",
+                required_target_id=tid_h,
+            )
+            self.assertIsNone(hit)
+            self.assertIn("cross-target", reason)
+
+            rb = load_replay_bundle(run_dir)
+            pt_h = f"c++23-dev={tid_h}"
+            pt_i = f"c++23-dev={tid_i}"
+
+            # 2. Substitute target B's proof_input_key, theorem_digest, and kernel_logs into target A
+            swapped = copy.deepcopy(rb)
+            swapped["proof_inputs"]["targets"][pt_h]["proof_input_key"] = rb["proof_inputs"]["targets"][pt_i]["proof_input_key"]
+            swapped["proof_inputs"]["targets"][pt_h]["theorem_digest"] = rb["proof_inputs"]["targets"][pt_i]["theorem_digest"]
+            swapped["verdicts"][pt_h]["proof_input_key"] = rb["verdicts"][pt_i]["proof_input_key"]
+            swapped["verdicts"][pt_h]["theorem_digest"] = rb["verdicts"][pt_i]["theorem_digest"]
+            swapped["kernel_logs"][pt_h] = copy.deepcopy(rb["kernel_logs"][pt_i])
+            del swapped["bundle_sha256"]
+            swapped["bundle_sha256"] = canonical_digest(swapped)
+
+            # Caught by store check (required_target_id)
+            res_store = verify_replay_bundle(swapped, evidence_store=store)
+            self.assertEqual(res_store["status"], "failed")
+            self.assertEqual(res_store["model_proof_validity"]["status"], "failed")
+            # Caught by fresh_inputs theorem_digest recomputation even WITHOUT store
+            res_fresh = verify_replay_bundle(swapped, fresh_inputs={"ir": ir, "contracts": contracts})
+            self.assertEqual(res_fresh["status"], "failed")
+            self.assertEqual(res_fresh["model_proof_validity"]["status"], "failed")
+
+            # 3. Keep target A's key/digest, substitute ONLY target B's kernel_logs -> caught by store checks match!
+            log_swap = copy.deepcopy(rb)
+            log_swap["kernel_logs"][pt_h] = copy.deepcopy(rb["kernel_logs"][pt_i])
+            del log_swap["bundle_sha256"]
+            log_swap["bundle_sha256"] = canonical_digest(log_swap)
+            res_log = verify_replay_bundle(log_swap, evidence_store=store)
+            self.assertEqual(res_log["status"], "failed")
+            self.assertEqual(res_log["model_proof_validity"]["status"], "failed")
+
+            # 4. Mismatched proof_inputs vs verdicts key fails closed
+            mismatch = copy.deepcopy(rb)
+            mismatch["verdicts"][pt_h]["proof_input_key"] = rb["verdicts"][pt_i]["proof_input_key"]
+            del mismatch["bundle_sha256"]
+            mismatch["bundle_sha256"] = canonical_digest(mismatch)
+            res_mm = verify_replay_bundle(mismatch)
+            self.assertEqual(res_mm["status"], "failed")
+            self.assertEqual(res_mm["model_proof_validity"]["status"], "failed")
+
+    def test_real_cpp_ir_dependency_schema_target_key_and_missing_status(self):
+        """Exact cpp_contracts/ir/extract.py dependency schema ('target' + 'unproved'/'missing')
+        propagates caller invalidation and widens conservatively on missing targets."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tools = _make_stub_tools(tmp_path)
+            strat = _make_stub_strategy("lifetime")
+            ir, contracts, joined, (tid_h, tid_c, tid_i) = _make_cpp_strategy_ir("lifetime")
+            # Exact cpp_contracts/ir/extract.py:388 dependency schema: 'target' key, no 'qualified_name', status='unproved'
+            ir["profiles"][0]["functions"][1]["dependencies"] = [{
+                "target": tid_h,
+                "kind": "internal",
+                "status": "unproved",
+                "used_as_axiom": False,
+            }]
+            store = tmp_path / "store-real-deps"
+
+            with patch.object(ProofTools, "identity", return_value=self.tool_id), \
+                    patch.object(
+                        ProofTools, "check",
+                        side_effect=lambda p, manifest=None, proof_scope="full": _stub_strategy_check_result(manifest, proof_scope),
+                    ):
+                _, idx1 = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    tmp_path / "cold", tools, strategy_name="lifetime", strategy=strat,
+                    evidence_store=store, proof_scope="full",
+                    extract_fn=lambda: (ir, contracts, joined),
+                )
+                # Confirm reverse edge tid_h -> tid_c and resolved qualified_name
+                p_graph = idx1["dependency_graph"]["profiles"]["c++23-dev"]
+                self.assertTrue(p_graph["graph_complete"])
+                self.assertEqual(p_graph["reverse"].get(tid_h), [tid_c])
+                self.assertEqual(p_graph["forward"][tid_c][0]["qualified_name"], "demo::helper")
+
+                # Edit helper -> invalidates helper AND caller; indep hits cache!
+                ir_edit = copy.deepcopy(ir)
+                ir_edit["profiles"][0]["functions"][0]["ir_fingerprint"] = hex64("real-dep-helper-v2")
+                rep_edit, _ = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    tmp_path / "edit-helper", tools, strategy_name="lifetime", strategy=strat,
+                    evidence_store=store, previous_index=idx1, proof_scope="full",
+                    extract_fn=lambda: (ir_edit, contracts, joined),
+                )
+                self.assertEqual(rep_edit["incremental"]["cache"]["hits"], 1)
+                self.assertEqual(
+                    set(t[1] for t in rep_edit["incremental"]["cache"]["reproved_targets"]),
+                    {tid_h, tid_c},
+                )
+
+                # Dependency with status='missing' (exact ir/extract.py schema) triggers conservative widening!
+                ir_miss = copy.deepcopy(ir)
+                ir_miss["profiles"][0]["functions"][1]["dependencies"].append({
+                    "target": "clang:" + hex64("missing-fn"),
+                    "kind": "internal",
+                    "status": "missing",
+                    "used_as_axiom": False,
+                })
+                rep_miss, _ = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    tmp_path / "missing-dep", tools, strategy_name="lifetime", strategy=strat,
+                    evidence_store=store, previous_index=idx1, proof_scope="full",
+                    extract_fn=lambda: (ir_miss, contracts, joined),
+                )
+                self.assertEqual(rep_miss["incremental"]["cache"]["hits"], 0)
+                self.assertTrue(rep_miss["incremental"]["selection"]["c++23-dev"]["broadened_to_full"])
+                self.assertIn("unknown-callee", rep_miss["incremental"]["selection_coverage"]["all_widened_reasons"])
+
+    def test_global_and_per_target_progress_premises_stay_strictly_separated_on_replay(self):
+        """Per-target progress premises never leak into global premises or unrelated targets, and
+        round-trip cleanly through verify_replay_bundle with fresh_inputs and evidence_store."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tools = _make_stub_tools(tmp_path)
+            strat = _make_stub_strategy("async", obligations=("obligations.source_contract", "obligations.async_safe"))
+            ir, contracts, joined, (tid_h, tid_c, tid_i) = _make_cpp_strategy_ir("async")
+            store = tmp_path / "store-premises-sep"
+            mixed_premises = {"__global__": ["fair-scheduler"], tid_h: ["wakeup-delivered"]}
+
+            with patch.object(ProofTools, "identity", return_value=self.tool_id), \
+                    patch.object(
+                        ProofTools, "check",
+                        side_effect=lambda p, manifest=None, proof_scope="full": _stub_strategy_check_result(manifest, proof_scope),
+                    ):
+                run1 = tmp_path / "async-mixed"
+                rep1, _ = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    run1, tools, strategy_name="async", strategy=strat, evidence_store=store,
+                    proof_scope="full", progress_premises=mixed_premises,
+                    extract_fn=lambda: (ir, contracts, joined),
+                )
+
+            self.assertEqual(rep1["progress"]["premises"], ["fair-scheduler"])
+            self.assertEqual(rep1["progress"]["per_target_premises"], {tid_h: ["wakeup-delivered"]})
+            rb = load_replay_bundle(run1)
+            self.assertEqual(rb["progress"]["premises"], ["fair-scheduler"])
+            self.assertEqual(rb["progress"]["per_target_premises"][f"c++23-dev={tid_h}"], ["fair-scheduler", "wakeup-delivered"])
+            self.assertEqual(rb["progress"]["per_target_premises"][f"c++23-dev={tid_c}"], ["fair-scheduler"])
+            self.assertEqual(rb["progress"]["per_target_premises"][f"c++23-dev={tid_i}"], ["fair-scheduler"])
+
+            res = verify_replay_bundle(
+                rb,
+                fresh_inputs={"ir": ir, "contracts": contracts},
+                evidence_store=store,
+                expected_strategy="async",
+                expected_proof_scope="full",
+                expected_progress_premises=mixed_premises,
+            )
+            self.assertEqual(res["status"], "passed", res)
+            self.assertEqual(res["source_correspondence"]["status"], "checked")
+            self.assertEqual(res["model_proof_validity"]["status"], "checked")
+            self.assertEqual(res["model_proof_validity"]["store_verified"], 3)
+
+    def test_negative_controls_replay_bundle_fail_closed_gaps(self):
+        """All 5 replay/equivalence fail-closed checks: manifest extra_kernels, coverage reconciliation,
+        incomplete conditional block, toolchain/frontend drift, and compare_clean_and_incremental integrity."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tools = _make_stub_tools(tmp_path)
+            strat = _make_stub_strategy("lifetime", obligations=("obligations.source_contract", "obligations.cleanup_sound"))
+            ir, contracts, joined, (tid_h, _, _) = _make_cpp_strategy_ir("lifetime")
+            store = tmp_path / "store-gaps"
+
+            with patch.object(ProofTools, "identity", return_value=self.tool_id), \
+                    patch.object(
+                        ProofTools, "check",
+                        side_effect=lambda p, manifest=None, proof_scope="full": _stub_strategy_check_result(manifest, proof_scope),
+                    ):
+                run1 = tmp_path / "run-1"
+                verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    run1, tools, strategy_name="lifetime", strategy=strat, evidence_store=store,
+                    proof_scope="full", extract_fn=lambda: (ir, contracts, joined),
+                )
+
+            rb = load_replay_bundle(run1)
+            pt_h = f"c++23-dev={tid_h}"
+
+            # 5a: Deleting extra_kernels for a manifest obligation fails model_proof_validity
+            b_5a = copy.deepcopy(rb)
+            b_5a["kernel_logs"][pt_h]["extra_kernels"] = {}
+            del b_5a["bundle_sha256"]
+            b_5a["bundle_sha256"] = canonical_digest(b_5a)
+            res_5a = verify_replay_bundle(b_5a)
+            self.assertEqual(res_5a["status"], "failed")
+            self.assertEqual(res_5a["model_proof_validity"]["status"], "failed")
+
+            # 5b(i): Dropping a verdict from verdicts fails reconciliation even WITHOUT fresh_inputs
+            b_5b1 = copy.deepcopy(rb)
+            del b_5b1["verdicts"][pt_h]
+            b_5b1["coverage"]["total_targets"] = 2
+            b_5b1["coverage"]["ready_targets"] = 2
+            del b_5b1["bundle_sha256"]
+            b_5b1["bundle_sha256"] = canonical_digest(b_5b1)
+            res_5b1 = verify_replay_bundle(b_5b1)
+            self.assertEqual(res_5b1["status"], "failed")
+            self.assertEqual(res_5b1["source_correspondence"]["status"], "failed")
+            self.assertEqual(res_5b1["model_proof_validity"]["status"], "failed")
+
+            # 5b(ii): Unexamined profile in source_mappings hidden behind coverage.unexamined_profiles=[] fails
+            b_5b2 = copy.deepcopy(rb)
+            b_5b2["source_mappings"]["profiles"]["c++26-release"] = {
+                "id": "c++26-release", "status": "unexamined", "input_fingerprint": None,
+                "configuration": {}, "configuration_fingerprint": canonical_digest({}), "targets": {},
+            }
+            del b_5b2["bundle_sha256"]
+            b_5b2["bundle_sha256"] = canonical_digest(b_5b2)
+            res_5b2 = verify_replay_bundle(b_5b2)
+            self.assertEqual(res_5b2["status"], "failed")
+            self.assertEqual(res_5b2["source_correspondence"]["status"], "failed")
+
+            # 5c: Incomplete coverage claiming report_status='conditional' fails model_proof_validity
+            b_5c = copy.deepcopy(rb)
+            b_5c["coverage"]["unexamined_profiles"] = ["c++26-release"]
+            b_5c["coverage"]["declared_profiles"] = ["c++23-dev", "c++26-release"]
+            b_5c["source_mappings"]["profiles"]["c++26-release"] = {
+                "id": "c++26-release", "status": "unexamined", "input_fingerprint": None,
+                "configuration": {}, "configuration_fingerprint": canonical_digest({}), "targets": {},
+            }
+            b_5c["report_status"] = "conditional"
+            del b_5c["bundle_sha256"]
+            b_5c["bundle_sha256"] = canonical_digest(b_5c)
+            res_5c = verify_replay_bundle(b_5c)
+            self.assertEqual(res_5c["status"], "failed")
+            self.assertEqual(res_5c["model_proof_validity"]["status"], "failed")
+
+            # 5d: Toolchain or frontend drift in fresh_inputs fails source_correspondence independently
+            ir_tc = copy.deepcopy(ir)
+            ir_tc["toolchain"] = {"clang": "99.0.0"}
+            res_5d_tc = verify_replay_bundle(rb, fresh_inputs={"ir": ir_tc, "contracts": contracts})
+            self.assertEqual(res_5d_tc["status"], "failed")
+            self.assertEqual(res_5d_tc["source_correspondence"]["status"], "failed")
+            self.assertEqual(res_5d_tc["model_proof_validity"]["status"], "checked")
+
+            ir_fe = copy.deepcopy(ir)
+            ir_fe["implementation"]["fingerprint"] = hex64("new-ir-extractor")
+            res_5d_fe = verify_replay_bundle(rb, fresh_inputs={"ir": ir_fe, "contracts": contracts})
+            self.assertEqual(res_5d_fe["status"], "failed")
+            self.assertEqual(res_5d_fe["source_correspondence"]["status"], "failed")
+            self.assertEqual(res_5d_fe["model_proof_validity"]["status"], "checked")
+
+            # 5e(i): compare_clean_and_incremental rejects tampered --compare-bundle with ReplayError
+            tampered_clean = copy.deepcopy(rb)
+            tampered_clean["report_status"] = "proved"  # digest not updated!
+            with self.assertRaisesRegex(ReplayError, "integrity digest mismatch"):
+                compare_clean_and_incremental(tampered_clean, rb)
+
+            # 5e(ii): One-sided missing digest (theorem_digest / proof_input_key / inputs_fingerprint) is a mismatch
+            for field in ("theorem_digest", "proof_input_key"):
+                b_miss = copy.deepcopy(rb)
+                b_miss["verdicts"][pt_h][field] = None
+                del b_miss["bundle_sha256"]
+                b_miss["bundle_sha256"] = canonical_digest(b_miss)
+                eq = compare_clean_and_incremental(rb, b_miss)
+                self.assertFalse(eq["equivalent"])
+                self.assertFalse(eq["verdicts_match"])
+            b_miss_in = copy.deepcopy(rb)
+            b_miss_in["inputs_fingerprint"] = None
+            del b_miss_in["bundle_sha256"]
+            b_miss_in["bundle_sha256"] = canonical_digest(b_miss_in)
+            eq_in = compare_clean_and_incremental(rb, b_miss_in)
+            self.assertFalse(eq_in["equivalent"])
+            self.assertFalse(eq_in["coverage_match"])
+
+    def test_negative_control_verification_implementation_identity_change_invalidates(self):
+        """Changing verification implementation_identity() (e.g., contracts/ or verification/generate.py)
+        invalidates C++ strategy cached evidence and broadens conservatively."""
+        from cpp_contracts.verification.check import implementation_identity
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tools = _make_stub_tools(tmp_path)
+            strat = _make_stub_strategy("lifetime")
+            ir, contracts, joined, (tid_h, _, _) = _make_cpp_strategy_ir("lifetime")
+            store = tmp_path / "store-impl-id"
+            orig_impl = implementation_identity()
+            mut_impl = {**orig_impl, "fingerprint": hex64("mutated-verification-impl")}
+
+            with patch.object(ProofTools, "identity", return_value=self.tool_id), \
+                    patch.object(
+                        ProofTools, "check",
+                        side_effect=lambda p, manifest=None, proof_scope="full": _stub_strategy_check_result(manifest, proof_scope),
+                    ):
+                _, idx1 = verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    tmp_path / "run-1", tools, strategy_name="lifetime", strategy=strat,
+                    evidence_store=store, proof_scope="full",
+                    extract_fn=lambda: (ir, contracts, joined),
+                )
+                with patch("cpp_contracts.verification.check.implementation_identity", return_value=mut_impl):
+                    rep2, idx2 = verify_strategy_incremental(
+                        tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                        tmp_path / "run-2", tools, strategy_name="lifetime", strategy=strat,
+                        evidence_store=store, previous_index=idx1, proof_scope="full",
+                        extract_fn=lambda: (ir, contracts, joined),
+                    )
+
+            self.assertEqual(rep2["incremental"]["cache"]["hits"], 0)
+            self.assertEqual(rep2["incremental"]["cache"]["misses"], 3)
+            self.assertTrue(rep2["incremental"]["selection"]["c++23-dev"]["broadened_to_full"])
+            self.assertNotEqual(
+                idx1["profiles"]["c++23-dev"]["units"][tid_h]["proof_input_key"],
+                idx2["profiles"]["c++23-dev"]["units"][tid_h]["proof_input_key"],
+            )
+
+    def test_defensive_source_evidence_path_independence_checked_summary_premises_and_store_assumption_grade(self):
+        """(7a) source_evidence reuses warm cache across distinct output directories;
+        (7b) checked-summary mode binds callee progress premises;
+        (7c) store_checked_evidence directly rejects outcome='proved' with non-empty assumptions."""
+        from cpp_contracts.incremental.runner import _canonical_source_evidence
+        from cpp_contracts.shared.verify import _stage_summary
+
+        # 7a: Path-independent source_evidence reuse across two distinct output directories
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tools = _make_stub_tools(tmp_path)
+            strat = _make_stub_strategy("lifetime")
+            ir, contracts, joined, _ = _make_cpp_strategy_ir("lifetime")
+            store = tmp_path / "store-src-ev"
+
+            def fake_stage_ref(directory, *, snap_hash="a" * 64):
+                return {
+                    "stage": "initial",
+                    "identity": {"fingerprint": hex64("collector-v1")},
+                    "ir_fingerprint": hex64("ir-fp"),
+                    "receipt": {"file": str(Path(directory) / "receipt.json"), "sha256": hex64(f"rcpt:{directory}")},
+                    "snapshot": {"file": str(Path(directory) / "snapshot.json"), "sha256": snap_hash},
+                    "extractor_evidence": {
+                        "native-lifecycle": {"file": str(Path(directory) / "extractor.json"), "sha256": "b" * 64}
+                    },
+                }
+
+            ref1 = fake_stage_ref(tmp_path / "out-dir-1")
+            ref2 = fake_stage_ref(tmp_path / "out-dir-2")
+            ref3_changed = fake_stage_ref(tmp_path / "out-dir-3", snap_hash="f" * 64)
+            self.assertEqual(_canonical_source_evidence(ref1), _canonical_source_evidence(ref2))
+            self.assertNotEqual(_canonical_source_evidence(ref1), _canonical_source_evidence(ref3_changed))
+
+            # Verify warm hit across two distinct output_directory paths when source_evidence is active
+            with patch.object(ProofTools, "identity", return_value=self.tool_id), \
+                    patch.object(
+                        ProofTools, "check",
+                        side_effect=lambda p, manifest=None, proof_scope="full": _stub_strategy_check_result(manifest, proof_scope),
+                    ), \
+                    patch("cpp_contracts.verification.check.source_inputs", return_value=(ir, contracts, joined)), \
+                    patch("cpp_contracts.ir.current_implementation", return_value=ir["implementation"]), \
+                    patch("cpp_contracts.verification.evidence.validate_history", return_value=None), \
+                    patch("cpp_contracts.verification.evidence.retain_run_index", return_value=None):
+                with patch("cpp_contracts.verification.evidence.stage_reference", side_effect=[ref1, ref1]):
+                    _, idx1 = verify_strategy_incremental(
+                        tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                        tmp_path / "ev-run-1", tools, strategy_name="lifetime", strategy=strat,
+                        evidence_store=store, proof_scope="full", source_evidence=object(),
+                    )
+                with patch("cpp_contracts.verification.evidence.stage_reference", side_effect=[ref2, ref2]):
+                    rep2, _ = verify_strategy_incremental(
+                        tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                        tmp_path / "ev-run-2", tools, strategy_name="lifetime", strategy=strat,
+                        evidence_store=store, previous_index=idx1, proof_scope="full", source_evidence=object(),
+                    )
+                self.assertEqual(rep2["incremental"]["cache"]["hits"], 3)
+                with patch("cpp_contracts.verification.evidence.stage_reference", side_effect=[ref3_changed, ref3_changed]):
+                    rep3, _ = verify_strategy_incremental(
+                        tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                        tmp_path / "ev-run-3", tools, strategy_name="lifetime", strategy=strat,
+                        evidence_store=store, previous_index=idx1, proof_scope="full", source_evidence=object(),
+                    )
+                self.assertEqual(rep3["incremental"]["cache"]["hits"], 0)
+
+        # 7b: checked-summary dependency evidence forwards callee progress premises
+        bundle, u_min, _, u_caller, _ = _make_multi_unit_bundle("cpp")
+        pid = bundle["profiles"][0]["id"]
+        compositions = {
+            (u_caller["target_id"], u_min["target_id"]): {
+                "checked_call_composition": True,
+                "caller_target_id": u_caller["target_id"],
+                "callee_target_id": u_min["target_id"],
+                "composition_theorem_sha256": hex64("comp-thm"),
+                "new_callee_outcome": "proved",
+            }
+        }
+        sel_p1 = select_affected_contracts(
+            bundle, None, tool_identity=self.tool_id, verifier_identity=self.verifier_id,
+            progress_premises={"__global__": ["fair"], u_min["target_id"]: ["wake-v1"]},
+            allow_modular_summary_reuse=True, checked_compositions=compositions,
+        )
+        sel_p2 = select_affected_contracts(
+            bundle, None, tool_identity=self.tool_id, verifier_identity=self.verifier_id,
+            progress_premises={"__global__": ["fair"], u_min["target_id"]: ["wake-v2"]},
+            allow_modular_summary_reuse=True, checked_compositions=compositions,
+        )
+        self.assertNotEqual(
+            sel_p1["profiles"][pid]["proof_input_keys"][u_caller["target_id"]]["key"],
+            sel_p2["profiles"][pid]["proof_input_keys"][u_caller["target_id"]]["key"],
+        )
+
+        # 7c: store_checked_evidence directly rejects outcome='proved' when assumptions are non-empty
+        with tempfile.TemporaryDirectory() as tmp:
+            store = Path(tmp) / "store-grade"
+            u_with_a = copy.deepcopy(u_min)
+            u_with_a["assumptions"] = ["external-allocator-v1"]
+            u_with_a["unit_fingerprint"] = unit_fingerprint(u_with_a)
+            b_a = make_bundle(u_with_a)
+            key_a = compute_proof_input_key(
+                b_a, b_a["profiles"][0], u_with_a,
+                tool_identity=self.tool_id, verifier_identity=self.verifier_id, proof_scope="full",
+            )
+            checks = _stub_check_result("full")["checks"]
+            bad_proved = {
+                "target_id": u_with_a["target_id"],
+                "qualified_name": u_with_a["qualified_name"],
+                "language": "cpp",
+                "annotation_status": "ready",
+                "outcome": "proved",  # ILLEGAL with non-empty assumptions!
+                "checks": checks,
+                "evidence_stages": _stage_summary(u_with_a, checks, "full"),
+                "obligations": {"source_contract": "a", "ir_to_rattle_mir": "b"},
+                "binding": {"fingerprint": hex64("b"), "external_assumptions": ["external-allocator-v1"]},
+            }
+            with self.assertRaisesRegex(EvidenceStoreError, "unconditional 'proved'"):
+                store_checked_evidence(
+                    store, key_a, bad_proved, proof_scope="full", assumptions=["external-allocator-v1"]
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
