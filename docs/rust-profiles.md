@@ -45,8 +45,9 @@ produces the [coverage graph](rust-coverage.md). The verifier requires
 `x86_64-unknown-linux-gnu`, 64-bit pointers and unwinding. Dev uses no
 optimization and enables debug assertions and overflow checks. Release
 requires level 3 and disables both checks. Cargo may also build an
-unoptimized host proc macro. That invocation cannot replace the optimized
-library.
+unoptimized host proc macro. Its definitions stay in the inventory. Only
+the primary units supply proof roots, so a helper present in both copies
+selects the optimized one. A host-only helper leaves a release gap.
 
 Clean runs disable Cargo incremental compilation. With `incremental=True`,
 the verifier first populates a fresh target with `CARGO_INCREMENTAL=1`,
@@ -79,8 +80,10 @@ Supply a fresh verifier result as `replay`. A retained summary on its own
 has no authority. Validation compares manifest and obligation digests,
 generated files, checker commands and exact kernel theorem names. It checks
 each retained log against its own receipt, since run paths and elapsed times
-can differ. Compare like modes. Incremental rustc arguments, unit IDs and
-artifact hashes differ from a clean build.
+can differ. A malformed kernel transcript records a tool error for its
+profile and leaves the other profile's result visible. Compare like modes.
+Incremental rustc arguments, unit IDs and artifact hashes differ from a
+clean build.
 
 ## Four-package exercise
 

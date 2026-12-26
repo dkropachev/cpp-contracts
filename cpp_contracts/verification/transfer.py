@@ -77,10 +77,19 @@ def check_certificate(report, root, tools, theorem, source, *, project, modules)
             raise VerificationError(f"{kernel} kernel failed")
         if receipt["status"] != "checked":
             raise trace.TransferFailure("kernels", f"{kernel} kernel did not check the certificate")
-        output = log.read_text()
-        if (f'"{name}" : "{project}.Certificate"' not in output.splitlines()
-                or "axioms: none" not in output or not output.rstrip().endswith("passed")):
-            raise VerificationError(f"missing or substituted {kernel} receipt")
+        check_kernel_log(log, kernel, name, project)
+
+
+def check_kernel_log(log, kernel, theorem, project):
+    """Require the pinned kernel's transcript for the exact certificate."""
+    try:
+        lines = log.read_text().splitlines()
+    except UnicodeDecodeError as exc:
+        raise VerificationError(f"invalid {kernel} receipt") from exc
+    if (len(lines) < 4 or lines[0] != "kernel: " + kernel
+            or lines[-3] != f'"{theorem}" : "{project}.Certificate"'
+            or not lines[-2].endswith("axioms: none") or lines[-1] != "passed"):
+        raise VerificationError(f"missing or substituted {kernel} receipt")
 
 
 def check_certificate_freshness(report, root):

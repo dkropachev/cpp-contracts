@@ -22,7 +22,7 @@ def _check_configuration(profile, packages, incremental):
         debug = inv["opt_level"] == "No"
         # Cargo can also compile an unoptimized host copy of a release proc macro.
         if debug == dev:
-            primary.add(crate)
+            primary.add(unit)
         elif dev or "proc-macro" not in packages[crate]["kind"]:
             raise ValueError(f"unexpected optimization level for {unit}")
         if (inv["target_triple"] != "x86_64-unknown-linux-gnu" or inv["pointer_width"] != 64
@@ -33,8 +33,9 @@ def _check_configuration(profile, packages, incremental):
                 or ["panic", "unwind"] not in inv["cfg"]
                 or any(arg.startswith("incremental=") for arg in inv["rustc_args"]) != incremental):
             raise ValueError(f"unexpected compiler configuration for {unit}")
-    if primary != packages.keys():
+    if {profile["invocations"][unit]["crate_name"] for unit in primary} != packages.keys():
         raise ValueError("missing primary compiler invocation")
+    return primary
 
 
 def _capture(manifest, packages, contracts, profile, incremental, root, summary, shared):
@@ -51,7 +52,7 @@ def _capture(manifest, packages, contracts, profile, incremental, root, summary,
         (root / "manifest.json").write_text(json.dumps(inventory, sort_keys=True) + "\n")
         summary.update(manifest=fingerprint, counts=build["counts"],
                        reachable_boundaries=build["reachable_boundaries"])
-    _check_configuration(build, inventory["packages"], incremental)
+    primary = _check_configuration(build, inventory["packages"], incremental)
     # A cfg-gated module might be unique to one profile. Every shared file
     # and workspace input must agree across all four observations.
     inputs = {k: v for k, v in inventory.items() if k != "profile"}
@@ -64,7 +65,7 @@ def _capture(manifest, packages, contracts, profile, incremental, root, summary,
 
     definitions = defaultdict(list)
     for key, row in build["definitions"].items():
-        if row["name"] in contracts:
+        if row["unit"] in primary and row["name"] in contracts:
             definitions[row["name"]].append((key, row))
     claims, gaps = {}, {}
     for name, law in sorted(contracts.items()):
@@ -105,11 +106,16 @@ def verify_profiles(manifest_path, toolchain_lock, output, tools, *, packages, c
             return _capture(manifest_path, packages, contracts, profile, incremental, folder, summary, shared)
 
         proof = exits._verify(derive, toolchain_lock, folder, tools, None, refute)
+        if proof["passed"]:
+            try:
+                summary["evidence"] = _evidence(folder, proof)
+            except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
+                proof.update(status="tool-error", passed=False, reason=f"profile evidence: {exc}")
+                proof.pop("claims", None)
+                (folder / "report.json").write_text(json.dumps(proof, indent=2) + "\n")
         status = "unproved" if proof["passed"] and summary["gaps"] else proof["status"]
         summary.update(status=status, source_correspondence=proof["source_correspondence"],
                        claims=proof.get("claims", {}), theorem=proof.get("theorem"))
-        if proof["passed"]:
-            summary["evidence"] = _evidence(folder, proof)
         if "reason" in proof:
             summary["reason"] = proof["reason"]
     passed = all(p["status"] == "checked" for p in profiles.values())
@@ -135,11 +141,9 @@ def _evidence(folder, proof):
             raise ValueError(f"missing or stale {name} receipt")
         if name != "antt":
             theorem = proof["theorem"] + "_" + name
-            lines = log.read_text().splitlines()
-            if (receipt["theorem"] != theorem or lines[0] != "kernel: " + name
-                    or f'"{theorem}" : "exits.Certificate"' not in lines
-                    or "axioms: none" not in lines[-2] or lines[-1] != "passed"):
+            if receipt["theorem"] != theorem:
                 raise ValueError(f"wrong {name} kernel theorem")
+            transfer.check_kernel_log(log, name, theorem, "exits")
     stable = {k: v for k, v in proof.items() if k not in ("kernels", "elaboration")}
     stable["commands"] = {k: [arg.replace(str(folder), "<proof>") for arg in r["command"]]
                           for k, r in receipts.items()}

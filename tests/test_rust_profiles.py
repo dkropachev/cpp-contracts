@@ -1,8 +1,13 @@
 """Independent dev and release obligations from Cargo's actual library builds."""
 
 import json
+import subprocess
 import unittest
+from unittest.mock import patch
 
+from cpp_contracts.rust_frontend.extract import PINNED_NIGHTLY
+from cpp_contracts.verification import exits
+from cpp_contracts.verification.check import file_hash
 from cpp_contracts.verification.profiles import verify_profiles, validate_profiles
 from tests.test_rust_exits import Fixture, LOCK, SAFE, TOOLS
 
@@ -84,6 +89,82 @@ class ProfileProofs(Profiles):
                 if previous is not None:
                     self.assertEqual(previous, programs)
                 previous = programs
+
+    def test_release_selects_only_primary_proc_macro_helpers(self):
+        with self.manifest.open("a") as stream:
+            stream.write("""
+[workspace]
+members = ["derive"]
+resolver = "2"
+[dependencies]
+derive = { path = "derive" }
+""")
+        derive = self.root / "derive"
+        (derive / "src").mkdir(parents=True)
+        (derive / "Cargo.toml").write_text("""
+[package]
+name = "derive"
+version = "0.1.0"
+edition = "2021"
+[lib]
+proc-macro = true
+""")
+        (derive / "build.rs").write_text("""
+fn main() {
+    println!("cargo::rustc-check-cfg=cfg(unoptimized)");
+    if std::env::var("OPT_LEVEL").unwrap() == "0" {
+        println!("cargo::rustc-cfg=unoptimized");
+    }
+}
+""")
+        (derive / "src/lib.rs").write_text("""
+#[cfg(unoptimized)]
+fn host_only(x: u8) -> u8 { x }
+fn duplicate(x: u8) -> u8 { x }
+""")
+        subprocess.run(["cargo", "+" + PINNED_NIGHTLY, "generate-lockfile", "--offline"],
+                       cwd=self.root, check=True)
+        output = self.root / "proc-macro"
+        pair = verify_profiles(self.manifest, LOCK, output, TOOLS, packages=["exits", "derive"],
+                               contracts={"derive::host_only": GUARD, "derive::duplicate": GUARD})
+        self.assertFalse(pair["passed"])
+        dev, release = pair["profiles"].values()
+        self.assertEqual(dev["status"], "checked", dev)
+        self.assertEqual(release["status"], "unproved", release)
+        self.assertEqual(release["gaps"], {"derive::host_only": "absent"})
+        self.assertEqual(set(release["claims"]), {"derive::duplicate"})
+        build = json.loads((output / "release/manifest.json").read_text())["profile"]
+        spec = json.loads((output / "release/spec.json").read_text())
+        copies = [r for r in build["definitions"].values() if r["name"] == "derive::duplicate"]
+        self.assertEqual(len(copies), 2)
+        selected = spec["claims"]["derive::duplicate"]["unit"]
+        self.assertEqual(build["invocations"][selected]["opt_level"], "Aggressive")
+        host, = [r for r in build["definitions"].values() if r["name"] == "derive::host_only"]
+        self.assertEqual(build["invocations"][host["unit"]]["opt_level"], "No")
+        self.assertTrue(host["exits"])
+
+    def test_bad_post_replay_transcript_preserves_other_profile(self):
+        verify = exits._verify
+
+        def damage(derive, lock, folder, *args):
+            proof = verify(derive, lock, folder, *args)
+            if folder.name == "dev":
+                log = folder / "new.log"
+                log.write_text("unexpected output\n")
+                proof["kernels"]["new"]["log_sha256"] = file_hash(log)
+            return proof
+
+        with patch.object(exits, "_verify", damage):
+            result = self.pair("bad-log")
+        self.assertFalse(result["passed"])
+        dev, release = result["profiles"].values()
+        self.assertEqual(dev["status"], "tool-error")
+        self.assertFalse(dev["claims"])
+        self.assertIn("new receipt", dev["reason"])
+        report = json.loads((self.root / "bad-log/dev/report.json").read_text())
+        self.assertFalse(report["passed"])
+        self.assertEqual(report["status"], "tool-error")
+        self.assertEqual(release["status"], "checked", release)
 
     def test_missing_helper_does_not_hide_other_proofs(self):
         result = self.pair("partial", {**LAWS, "exits::helper": GUARD})
