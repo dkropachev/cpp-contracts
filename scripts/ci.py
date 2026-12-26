@@ -23,6 +23,7 @@ from proof_resources import inspect_resources
 
 SOURCE_FILES = ("test_inventory_instantiated.py", "test_inventory.py", "test_contracts.py", "test_coverage.py", "test_ir.py",
     "test_codegen.py", "test_codegen_envelope.py", "test_codegen_declarations.py",
+    "test_constructive_logic.py",
     "test_runtime_exports.py", "test_codegen_transcript.py", "test_codegen_theorem.py",
     "test_durable_inventory.py", "test_native_macro_owners.py", "test_native_query_session.py",
     "test_composition.py", "test_composition_evidence.py", "test_composition_interfaces.py",
@@ -39,7 +40,7 @@ SOURCE_FILES = ("test_inventory_instantiated.py", "test_inventory.py", "test_con
     "test_preservation_guards.py", "test_codegen_guards.py", "test_composition_guards.py", "test_pilot_guards.py",
     "test_async_progress.py", "test_async_shards.py", "test_async_dependencies.py", "test_async_traces.py",
     "test_reports.py", "test_proof_resources.py", "test_cli_process.py", "test_ci_runner.py", "test_cli_proof_auxiliary.py")
-FULL_PROOF_FILES = ("test_getter_proof.py", "test_composition_native.py", "test_pilot.py", "test_verification.py", "test_verification_resources.py", "test_verification_selection.py",
+FULL_PROOF_FILES = ("test_getter_proof.py", "test_composition_native.py", "test_constructive_logic_native.py", "test_pilot.py", "test_verification.py", "test_verification_resources.py", "test_verification_selection.py",
     "test_verification_evidence.py", "test_cli_proof.py", "test_native_capture.py", "test_native_query.py",
     "test_native_roles.py", "test_selected_definitions.py", "test_lifetime.py", "test_lifetime_adapters.py",
     "test_lifetime_components.py", "test_lifetime_loops.py", "test_asynchronous.py", "test_async_components.py",

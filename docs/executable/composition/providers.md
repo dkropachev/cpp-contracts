@@ -14,12 +14,19 @@ link tables. Each conclusion supplies `HoldsFunction` for its definition list.
 Occurrences in the dependency listing cannot supply a statement's axiom
 report. Both kernel phases must cover every input in order.
 
-The retained run printed 101 immediate axiom reports with no axioms.
-The whole checker exited 1 on the final global check for `Prim.Axiom.ac` and
-`Prim.Axiom.lem`. The reader preserves that exit and diagnostic. The selected
-statements remain conditional on the original capture, publication, trusted
-kernels and enabled native extensions. Host replay checks the captured image
-views and locally readable inputs. It does not launch a new proof job.
+The retained historical capture printed 101 immediate axiom reports with no
+axioms. In that earlier unisolated run, the whole checker exited 1 on the final
+global check for `Prim.Axiom.ac` and `Prim.Axiom.lem` because
+`checked_linux_logic` included unused classical lemmas from `seplogic`
+(`Ra/IProd.antt`, `Ra/Constructions/Opt.antt`, `Ra/Share/Defs/PosShare.antt`).
+The read-only consumer preserves that historical exit and diagnostic without
+hiding it. For fresh dual-kernel runs,
+`cpp_contracts.executable.constructive_logic.prepare_constructive_caches`
+isolates the constructive `seplogic` subset (zero `--allow-axioms`, full global
+axiom guard enabled) so both kernels exit 0 (`passed`). The selected statements
+remain conditional on the original capture, publication, trusted kernels and
+enabled native extensions. Host replay checks the captured image views and
+locally readable inputs. It does not launch a new proof job.
 
 After a JSON round trip, call `revalidate_providers(report, plan_path,
 reviewed_sha256=pin)` with the same independent review record. A current

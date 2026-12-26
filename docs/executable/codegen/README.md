@@ -338,11 +338,18 @@ The MIR comparison supplies the layer order. An independent lookup in the
 verdict cache identifies the single public code definition of each library.
 A numbered piece may own that definition.
 
-The report retains the checker command, log digest, whole exit, input hashes
-and selected statement. Freshness checks repeat the comparisons. Both phases
-must cover all directories, and the selected statement must have an empty
-axiom list. The known whole-command rejection for `Prim.Axiom.ac` and
-`Prim.Axiom.lem` stays visible as `global_rejection`. Other failures abort
-the assessment. The program result remains `unproved` in either case.
-The comparison checks names and context. It leaves literal code equality,
-the compiler witness and the link to the observed ELF open.
+The report retains the checker command, constructive isolation manifest, log
+digest, whole exit, input hashes and selected statement. Freshness checks
+repeat every comparison and re-verify `constructive_isolation` against the
+pinned upstream `seplogic` sources and original Bazel caches. Both phases must
+cover all directories, and the selected statement must have an empty axiom
+list. Because `check_program` isolates the constructive subset of the three
+upstream `seplogic` modules (`Ra/IProd.antt`, `Ra/Constructions/Opt.antt`,
+`Ra/Share/Defs/PosShare.antt`) via
+`cpp_contracts.executable.constructive_logic.prepare_constructive_caches`
+without passing `--allow-axioms` or weakening the global axiom guard, fresh
+`Program.theorem` checks require BOTH kernels to exit `0` (`passed`) with
+`global_rejection: false`. Any non-zero exit or global axiom rejection aborts
+the assessment. The program result remains `unproved` because `Program.theorem`
+alone checks names and context, leaving literal code equality, the compiler
+witness and the link to the observed ELF open.
