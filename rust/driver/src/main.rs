@@ -1,6 +1,7 @@
 #![feature(rustc_private)]
 
 mod atomic;
+mod suspension;
 
 extern crate rustc_driver;
 extern crate rustc_hir;
@@ -1573,6 +1574,10 @@ struct ExtractCallbacks {
 }
 
 impl Callbacks for ExtractCallbacks {
+    fn config(&mut self, config: &mut interface::Config) {
+        suspension::install(config);
+    }
+
     fn after_analysis<'tcx>(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
         let crate_name = tcx.crate_name(rustc_span::def_id::LOCAL_CRATE).to_string();
         let target_triple = tcx.sess.opts.target_triple.tuple().to_string();
@@ -1610,9 +1615,13 @@ impl Callbacks for ExtractCallbacks {
         source_files.sort();
         source_files.dedup();
 
+        let mut coroutines = suspension::collect(tcx);
         let mut functions = Vec::new();
         for local_def_id in tcx.hir_body_owners() {
-            if let Some(fn_json) = extract_function(tcx, local_def_id) {
+            if let Some(mut fn_json) = extract_function(tcx, local_def_id) {
+                if let Json::Obj(fields) = &mut fn_json {
+                    fields.insert("coroutines".into(), Json::Arr(coroutines.remove(&local_def_id).unwrap_or_default()));
+                }
                 functions.push(fn_json);
             }
         }

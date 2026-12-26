@@ -120,9 +120,22 @@ invocation. The target directory can be reused across runs.
 bodies, including unannotated definitions. The report keeps the Cargo command,
 actual rustc arguments, revision, feature selection, source spans, canonical
 IDs and direct MIR call edges. These edges exclude recognized scalar intrinsics
-and do not establish transitive closure. For async functions the constructor
-does not include the future's poll body. Closures, bodyless declarations and
-definitions removed by cfg are outside this inventory.
+and do not establish transitive closure. Bodyless declarations, separate
+closure rows and definitions removed by cfg are outside this inventory.
+
+Each enclosing function's `coroutines` receipt includes separate compiler
+identities for its coroutine and any nested async blocks. A rustc query
+callback records the promoted MIR graph before state transformation and
+the poll and drop graphs after drop elaboration. The receipt links each
+yield to a saved-field variant and the dispatch blocks generated for that
+variant. A missing edge, dispatch case, field or source match leaves the
+link unsupported. The graph records resume and cancellation successors
+and identifies trait poll calls through the compiler language item.
+
+`dispatch.status = linked` describes this structural check. It does not
+prove the effects of a poll, registration or delivery of a wake, cleanup
+of a live field or eventual completion. Async bodies remain unsupported
+in the scalar verifier.
 
 The body counts partition the selected definitions into supported and
 unsupported. Support requires both the AnTT and executable Rattle scalar

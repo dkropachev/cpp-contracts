@@ -24,6 +24,7 @@ from cpp_contracts.shared.schema import (
 )
 
 from .composition import expand_local_calls
+from .suspension import link_states
 from .contracts import RustContractError, decode_contract_metadata, typecheck_rust_contract
 
 RUST_FRONTEND_VERSION = "1.0.0"
@@ -44,10 +45,12 @@ def _file_sha256(path):
 def rust_frontend_identity(driver_path=None):
     here = Path(__file__).parent
     files = {
+        "rust_frontend/suspension.py": _file_sha256(here / "suspension.py"),
         "rust_frontend/composition.py": _file_sha256(here / "composition.py"),
         "rust_frontend/contracts.py": _file_sha256(here / "contracts.py"),
         "rust_frontend/extract.py": _file_sha256(here / "extract.py"),
         "driver/src/atomic.rs": _file_sha256(REPO_ROOT / "rust/driver/src/atomic.rs"),
+        "driver/src/suspension.rs": _file_sha256(REPO_ROOT / "rust/driver/src/suspension.rs"),
         "driver/src/main.rs": _file_sha256(REPO_ROOT / "rust/driver/src/main.rs"),
         "driver/Cargo.toml": _file_sha256(DRIVER_MANIFEST),
         "driver/rust-toolchain.toml": _file_sha256(REPO_ROOT / "rust/driver/rust-toolchain.toml"),
@@ -508,6 +511,7 @@ def extract_rust_shared_input(
                 "parameter_projections": fn["projections"],
                 "mutable_parameters": fn["mutable_parameters"],
                 "atomic_event": fn["atomic_event"],
+                "coroutines": [{**frame, "dispatch": link_states(frame)} for frame in fn["coroutines"]],
                 "unrolled_backedges": fn["unrolled_backedges"],
                 "rustc_args_sha256": args_hash,
                 "mir_stage": raw["mir_stage"],
