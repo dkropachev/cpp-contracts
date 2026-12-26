@@ -1,15 +1,21 @@
 -- Scalar correspondence semantics for cpp-contracts verification IR v1.
 -- Values are target unsigned integers or boolean bits (0 and 1).
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌%◌
+from Prim.Native.Nat use ℕ, bit_and, bit_or, bit_xor, ◌+◌, ◌-◌, ◌*◌, ◌%◌, ◌/◌, ◌^◌
 from native.Bool use eqb, leb, ltb
-from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.Bool use Bool, true, cond, not, ◌&&◌, ◌||◌
 
 pub data Expr : Type 0 where
   literal : ℕ → Expr
   parameter : ℕ → Expr
+  extend : ℕ → ℕ → Expr → Expr
   convert : ℕ → Expr → Expr
   nonzero : Expr → Expr
   add subtract multiply : ℕ → Expr → Expr → Expr
+  shift_left shift_right arithmetic_right : ℕ → Expr → Expr → Expr
+  divide modulo : Expr → Expr → Expr
+  mask union_bits xor_bits : Expr → Expr → Expr
+  signed_add_ok signed_sub_ok signed_mul_ok signed_div signed_rem : ℕ → Expr → Expr → Expr
+  fits_add fits_mul : ℕ → Expr → Expr → Expr
   equal less less_equal : Expr → Expr → Expr
   negate : Expr → Expr
   both either : Expr → Expr → Expr
@@ -21,17 +27,64 @@ truth n = not (eqb n 0)
 abbrev pub bit : Bool → ℕ
 bit b = cond b 1 0
 
--- The modulus is 2^width, serialized from the original Clang target type.
+-- Signed values use the target bit pattern. The negative range begins at
+-- half the modulus, including the one asymmetric minimum value.
+abbrev pub magnitude : ℕ → ℕ → ℕ
+magnitude m x = cond (ltb x (m / 2)) x (m - x)
+
+abbrev pub same_sign : ℕ → ℕ → ℕ → Bool
+same_sign m x y = eqb (bit (ltb x (m / 2))) (bit (ltb y (m / 2)))
+
+abbrev pub encode_sign : ℕ → Bool → ℕ → ℕ
+encode_sign m positive n = cond positive n ((m - n) % m)
+
+-- The modulus is 2^width, serialized from the compiler target type.
 -- Subtraction adds one modulus before truncated natural subtraction; both
 -- operands have the same target type and lie below that modulus.
 abbrev pub eval : Expr → (ℕ → ℕ) → ℕ
 eval (literal n) environment = n
 eval (parameter index) environment = environment index
+eval (extend src dest value) environment = cond (ltb (eval value environment) (src / 2)) (eval value environment) (eval value environment + (dest - src))
 eval (convert modulus value) environment = eval value environment % modulus
 eval (nonzero value) environment = bit (truth (eval value environment))
 eval (add modulus left right) environment = (eval left environment + eval right environment) % modulus
 eval (subtract modulus left right) environment = (eval left environment + modulus - eval right environment) % modulus
 eval (multiply modulus left right) environment = (eval left environment * eval right environment) % modulus
+eval (shift_left width left right) environment = (eval left environment * 2 ^ (eval right environment % width)) % (2 ^ width)
+eval (shift_right width left right) environment = eval left environment / (2 ^ (eval right environment % width))
+eval (arithmetic_right width left right) environment =
+  let x = eval left environment in
+  let scale = 2 ^ (eval right environment % width) in
+  let mask_value = 2 ^ width - 1 in
+  cond (ltb x (2 ^ (width - 1))) (x / scale) (bit_xor mask_value ((bit_xor mask_value x) / scale))
+eval (divide left right) environment = eval left environment / eval right environment
+eval (modulo left right) environment = eval left environment % eval right environment
+eval (mask left right) environment = bit_and (eval left environment) (eval right environment)
+eval (union_bits left right) environment = bit_or (eval left environment) (eval right environment)
+eval (xor_bits left right) environment = bit_xor (eval left environment) (eval right environment)
+eval (signed_add_ok m left right) environment =
+  let x = eval left environment in
+  let y = eval right environment in
+  bit (not (same_sign m x y) || same_sign m x ((x + y) % m))
+eval (signed_sub_ok m left right) environment =
+  let x = eval left environment in
+  let y = eval right environment in
+  bit (same_sign m x y || same_sign m x ((x + m - y) % m))
+eval (signed_mul_ok m left right) environment =
+  let x = eval left environment in
+  let y = eval right environment in
+  let bound = cond (same_sign m x y) (m / 2 - 1) (m / 2) in
+  bit (leb (magnitude m x * magnitude m y) bound)
+eval (signed_div m left right) environment =
+  let x = eval left environment in
+  let y = eval right environment in
+  encode_sign m (same_sign m x y) (magnitude m x / magnitude m y)
+eval (signed_rem m left right) environment =
+  let x = eval left environment in
+  let y = eval right environment in
+  encode_sign m (ltb x (m / 2)) (magnitude m x % magnitude m y)
+eval (fits_add modulus left right) environment = bit (ltb (eval left environment + eval right environment) modulus)
+eval (fits_mul modulus left right) environment = bit (ltb (eval left environment * eval right environment) modulus)
 eval (equal left right) environment = bit (eqb (eval left environment) (eval right environment))
 eval (less left right) environment = bit (ltb (eval left environment) (eval right environment))
 eval (less_equal left right) environment = bit (leb (eval left environment) (eval right environment))
@@ -44,6 +97,7 @@ pub data Code : Type 0 where
   scope : Code → Code
   returns : Expr → Code
   branch : Expr → Code → Code → Code
+  guard : Expr → Code → Code
 
 -- No address escapes, stores, allocations, calls, exceptions or loops occur
 -- in this subset. Scope cleanup ends only the inaccessible scalar parameters.
@@ -51,3 +105,12 @@ abbrev pub run : Code → (ℕ → ℕ) → ℕ
 run (scope body) environment = run body environment
 run (returns value) environment = eval value environment
 run (branch condition consequent alternative) environment = cond (truth (eval condition environment)) (run consequent environment) (run alternative environment)
+-- The total result on a failing path is irrelevant. The source obligation
+-- independently requires successful completion under the precondition.
+run (guard condition body) environment = cond (truth (eval condition environment)) (run body environment) 0
+
+abbrev pub succeeds : Code → (ℕ → ℕ) → Bool
+succeeds (scope body) environment = succeeds body environment
+succeeds (returns value) environment = true
+succeeds (branch condition consequent alternative) environment = cond (truth (eval condition environment)) (succeeds consequent environment) (succeeds alternative environment)
+succeeds (guard condition body) environment = truth (eval condition environment) && succeeds body environment

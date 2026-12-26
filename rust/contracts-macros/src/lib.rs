@@ -51,6 +51,7 @@ impl Error {
 enum TokKind {
     Ident(String),
     IntLit(String),
+    Index(usize),
     BoolLit(bool),
     Op(String),
     Dot,
@@ -110,10 +111,11 @@ fn tokenize(stream: TokenStream) -> Result<Vec<Tok>, Error> {
                         out.extend(inner);
                     }
                     Delimiter::Bracket => {
-                        return Err(Error::new(
-                            g.span(),
-                            "bracket indexing `[...]` is not supported in the scalar contract grammar",
-                        ));
+                        let [Tok { kind: TokKind::IntLit(value), .. }] = inner.as_slice() else {
+                            return Err(Error::new(g.span(), "contract index must be a decimal constant"));
+                        };
+                        let index = value.parse().map_err(|_| Error::new(g.span(), "invalid array index"))?;
+                        out.push(Tok { kind: TokKind::Index(index), span: g.span() });
                     }
                 }
                 i += 1;
@@ -148,6 +150,8 @@ fn tokenize(stream: TokenStream) -> Result<Vec<Tok>, Error> {
                         let two = match pair {
                             ['=', '='] => Some("=="),
                             ['!', '='] => Some("!="),
+                            ['<', '<'] => Some("<<"),
+                            ['>', '>'] => Some(">>"),
                             ['<', '='] => Some("<="),
                             ['>', '='] => Some(">="),
                             ['&', '&'] => Some("&&"),
@@ -161,7 +165,7 @@ fn tokenize(stream: TokenStream) -> Result<Vec<Tok>, Error> {
                         }
                     }
                 }
-                if matches!(ch, '+' | '-' | '*' | '/' | '%' | '<' | '>' | '!') {
+                if matches!(ch, '+' | '-' | '*' | '/' | '%' | '<' | '>' | '!' | '&' | '^' | '|') {
                     out.push(Tok { kind: TokKind::Op(ch.to_string()), span: sp });
                     i += 1;
                     continue;
@@ -177,15 +181,11 @@ fn tokenize(stream: TokenStream) -> Result<Vec<Tok>, Error> {
 }
 
 fn is_valid_int_literal(raw: &str) -> bool {
-    let trimmed = raw
-        .strip_suffix("u32")
-        .or_else(|| raw.strip_suffix("u64"))
-        .or_else(|| raw.strip_suffix("usize"))
-        .or_else(|| raw.strip_suffix("u16"))
-        .or_else(|| raw.strip_suffix("u8"))
-        .or_else(|| raw.strip_suffix("i32"))
-        .or_else(|| raw.strip_suffix("i64"))
-        .unwrap_or(raw);
+    let suffixes = [
+        "u8", "u16", "u32", "u64", "u128", "usize",
+        "i8", "i16", "i32", "i64", "i128", "isize",
+    ];
+    let trimmed = suffixes.iter().find_map(|s| raw.strip_suffix(s)).unwrap_or(raw);
     if trimmed.is_empty() {
         return false;
     }
@@ -247,8 +247,12 @@ impl<'a> ExprParser<'a> {
             "&&" => Some((3, false)),
             "==" | "!=" => Some((4, false)),
             "<" | "<=" | ">" | ">=" => Some((5, false)),
-            "+" | "-" => Some((6, false)),
-            "*" | "/" | "%" => Some((7, false)),
+            "|" => Some((6, false)),
+            "^" => Some((7, false)),
+            "&" => Some((8, false)),
+            "<<" | ">>" => Some((9, false)),
+            "+" | "-" => Some((10, false)),
+            "*" | "/" | "%" => Some((11, false)),
             _ => None,
         }
     }
@@ -341,7 +345,11 @@ impl<'a> ExprParser<'a> {
             }
         };
 
-        // Postfix wrapping method calls: `.wrapping_add(rhs)`, `.wrapping_sub(rhs)`, `.wrapping_mul(rhs)`
+        if let Some(Tok { kind: TokKind::Index(index), .. }) = self.peek() {
+            expr = format!("{expr}[{index}]");
+            self.pos += 1;
+        }
+        // Named scalar fields and explicit wrapping methods.
         while let Some(Tok { kind: TokKind::Dot, span: dot_span }) = self.peek() {
             let dot_sp = *dot_span;
             self.pos += 1;
@@ -350,11 +358,24 @@ impl<'a> ExprParser<'a> {
             };
             let method_name = method.clone();
             let method_sp = *m_span;
+            if !matches!(self.toks.get(self.pos + 1), Some(Tok { kind: TokKind::LParen(_), .. })) {
+                self.pos += 1;
+                expr = format!("{expr}.{method_name}");
+                continue;
+            }
+            if method_name == "cast_unsigned" {
+                if !matches!(self.toks.get(self.pos + 1), Some(Tok { kind: TokKind::LParen(args), .. }) if args.is_empty()) {
+                    return Err(Error::new(method_sp, "cast_unsigned takes no arguments"));
+                }
+                self.pos += 2;
+                expr = format!("{expr}.cast_unsigned()");
+                continue;
+            }
             if !matches!(method_name.as_str(), "wrapping_add" | "wrapping_sub" | "wrapping_mul") {
                 return Err(Error::new(
                     method_sp,
                     format!(
-                        "unsupported method `.{method_name}(...)` in contract expression (supported: wrapping_add, wrapping_sub, wrapping_mul)"
+                        "unsupported method `.{method_name}(...)` in contract expression (supported: cast_unsigned, wrapping_add, wrapping_sub, wrapping_mul)"
                     ),
                 ));
             }
@@ -448,6 +469,8 @@ impl<'a> ExprParser<'a> {
 struct ParsedClauses {
     requires: Vec<String>,
     ensures: Vec<String>,
+    modifies: Vec<String>,
+    ordering: Option<String>,
 }
 
 fn parse_clauses(attr: TokenStream) -> Result<ParsedClauses, Error> {
@@ -460,6 +483,8 @@ fn parse_clauses(attr: TokenStream) -> Result<ParsedClauses, Error> {
     }
     let mut requires = Vec::new();
     let mut ensures = Vec::new();
+    let mut modifies = Vec::new();
+    let mut ordering = None;
     let mut seen_requires = false;
     let mut seen_ensures = false;
     let mut i = 0;
@@ -494,6 +519,28 @@ fn parse_clauses(attr: TokenStream) -> Result<ParsedClauses, Error> {
         i += 1;
 
         match clause_name.as_str() {
+            "ordering" => {
+                let tokens = tokenize(group.stream())?;
+                let [Tok { kind: TokKind::Ident(name), .. }] = tokens.as_slice() else {
+                    return Err(Error::new(group.span(), "ordering requires one atomic ordering"));
+                };
+                if !matches!(name.as_str(), "Relaxed" | "Acquire" | "Release" | "AcqRel" | "SeqCst") {
+                    return Err(Error::new(group.span(), "unknown atomic ordering"));
+                }
+                if ordering.replace(name.clone()).is_some() {
+                    return Err(Error::new(group.span(), "duplicate ordering clause"));
+                }
+            }
+            "modifies" => {
+                let tokens = tokenize(group.stream())?;
+                let [Tok { kind: TokKind::Ident(name), .. }] = tokens.as_slice() else {
+                    return Err(Error::new(group.span(), "modifies requires one parameter name"));
+                };
+                if modifies.contains(name) {
+                    return Err(Error::new(group.span(), "duplicate modifies parameter"));
+                }
+                modifies.push(name.clone());
+            }
             "requires" => {
                 if seen_requires {
                     return Err(Error::new(
@@ -521,7 +568,7 @@ fn parse_clauses(attr: TokenStream) -> Result<ParsedClauses, Error> {
             other => {
                 return Err(Error::new(
                     clause_span,
-                    format!("unknown contract clause `{other}` (expected `requires` or `ensures`)"),
+                    format!("unknown contract clause `{other}` (expected `requires`, `modifies`, `ordering` or `ensures`)"),
                 ));
             }
         }
@@ -548,7 +595,7 @@ fn parse_clauses(attr: TokenStream) -> Result<ParsedClauses, Error> {
         ));
     }
 
-    Ok(ParsedClauses { requires, ensures })
+    Ok(ParsedClauses { requires, ensures, modifies, ordering })
 }
 
 fn is_contract_attr(group: &Group) -> bool {
@@ -713,8 +760,12 @@ fn encode_metadata(clauses: &ParsedClauses) -> String {
         .map(|s| json_escape(s))
         .collect::<Vec<_>>()
         .join(",");
+    let mods = clauses.modifies.iter().map(|s| json_escape(s)).collect::<Vec<_>>().join(",");
+    let ordering = clauses.ordering.as_ref()
+        .map(|s| format!(r#""ordering":{},"#, json_escape(s)))
+        .unwrap_or_default();
     let payload = format!(
-        "{{\"ensures\":[{enss}],\"macro_version\":{},\"requires\":[{reqs}],\"schema_version\":1}}",
+        "{{\"ensures\":[{enss}],\"macro_version\":{},\"modifies\":[{mods}],{ordering}\"requires\":[{reqs}],\"schema_version\":1}}",
         json_escape(MACRO_VERSION)
     );
     format!("{METADATA_PREFIX}{}", encode_base64(payload.as_bytes()))

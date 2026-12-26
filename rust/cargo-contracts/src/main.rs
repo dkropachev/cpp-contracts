@@ -12,6 +12,7 @@ fn usage() {
         "cargo-contracts {VERSION} — Rust contract extraction and shared verification\n\
          \n\
          USAGE:\n\
+         \tcargo contracts inventory [OPTIONS]\n\
          \tcargo contracts verify [OPTIONS]\n\
          \tcargo contracts report --run <DIR> [--format text|json]\n\
          \tcargo contracts --version\n\
@@ -62,10 +63,11 @@ fn main() {
 
     let sub = args[0].as_str();
     let cli_sub = match sub {
+        "inventory" => "inventory-rust",
         "verify" => "verify-rust",
         "report" => "report",
         other => {
-            eprintln!("cargo-contracts: unknown subcommand `{other}` (expected `verify` or `report`)");
+            eprintln!("cargo-contracts: unknown subcommand `{other}` (expected `inventory`, `verify` or `report`)");
             process::exit(2);
         }
     };

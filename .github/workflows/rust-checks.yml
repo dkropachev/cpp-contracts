@@ -6,6 +6,7 @@ on:
       - "rust/**"
       - "cpp_contracts/rust_frontend/**"
       - "cpp_contracts/shared/**"
+      - "cpp_contracts/suites/**"
       - "cpp_contracts/verification/**"
       - "cpp_contracts/incremental/**"
       - "cpp_contracts/cli.py"
@@ -13,6 +14,18 @@ on:
       - "examples/downstream-rust/**"
       - "tests/test_shared_interface.py"
       - "tests/test_rust_extractor.py"
+      - "tests/test_rust_integers.py"
+      - "tests/test_rust_data.py"
+      - "cpp_contracts/asynchronous/Temporal.antt"
+      - "tests/test_temporal_models.py"
+      - "tests/test_rust_ownership.py"
+      - "tests/test_rust_cursor.py"
+      - "tests/test_rust_suspension.py"
+      - "tests/test_rust_synchronization.py"
+      - "tests/test_rust_atomics.py"
+      - "tests/test_rust_composition.py"
+      - "tests/test_rust_source_proofs.py"
+      - "tests/test_rust_suites.py"
       - "tests/test_cross_language_verification.py"
       - "tests/test_incremental_verification.py"
       - "tests/test_incremental_rust.py"
@@ -29,6 +42,7 @@ on:
       - "rust/**"
       - "cpp_contracts/rust_frontend/**"
       - "cpp_contracts/shared/**"
+      - "cpp_contracts/suites/**"
       - "cpp_contracts/verification/**"
       - "cpp_contracts/incremental/**"
       - "cpp_contracts/cli.py"
@@ -36,6 +50,18 @@ on:
       - "examples/downstream-rust/**"
       - "tests/test_shared_interface.py"
       - "tests/test_rust_extractor.py"
+      - "tests/test_rust_integers.py"
+      - "tests/test_rust_data.py"
+      - "cpp_contracts/asynchronous/Temporal.antt"
+      - "tests/test_temporal_models.py"
+      - "tests/test_rust_ownership.py"
+      - "tests/test_rust_cursor.py"
+      - "tests/test_rust_suspension.py"
+      - "tests/test_rust_synchronization.py"
+      - "tests/test_rust_atomics.py"
+      - "tests/test_rust_composition.py"
+      - "tests/test_rust_source_proofs.py"
+      - "tests/test_rust_suites.py"
       - "tests/test_cross_language_verification.py"
       - "tests/test_incremental_verification.py"
       - "tests/test_incremental_rust.py"
@@ -80,7 +106,7 @@ jobs:
       - name: Build pinned rustc_driver helper
         run: cargo +nightly-2026-08-20 build --manifest-path rust/driver/Cargo.toml
       - name: Run Rust MIR extraction test in clean interpreter (no Clang or C++ inventory import)
-        run: python3 -m unittest tests/test_rust_extractor.py -v
+        run: python3 -m unittest tests/test_rust_extractor.py tests/test_rust_integers.py tests/test_rust_data.py tests/test_rust_atomics.py tests/test_rust_suspension.py tests/test_rust_synchronization.py tests/test_rust_ownership.py tests/test_rust_cursor.py tests/test_rust_composition.py tests/test_rust_suites.py -v
       - name: Run shared schema, incremental, and packaging tests (no Clang)
         run: |
           python3 -m unittest \
@@ -126,6 +152,22 @@ jobs:
             echo "The pulled image config differs from the accepted local image."
             exit 1
           fi
+      - name: Check Rust arithmetic, state and bounds fixtures in both kernels
+        env:
+          PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}
+        run: |
+          timeout --kill-after=30s 300s docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/workspace:ro" -w /workspace \
+            -v "$HOME/.rustup:/host-rustup:ro" \
+            -v "$HOME/.cargo:/host-cargo:ro" \
+            -e RUSTUP_HOME=/host-rustup \
+            -e CARGO_HOME=/host-cargo \
+            -e CARGO_NET_OFFLINE=true \
+            -e PATH="/host-cargo/bin:/usr/local/bin:/usr/bin:/bin" \
+            -e PYTHONDONTWRITEBYTECODE=1 \
+            "$PROOF_IMAGE" \
+            sh -ec 'test -x /usr/local/bin/antt && test -x /usr/local/bin/antt-core && python3 -m unittest tests.test_rust_source_proofs tests.test_temporal_models -v'
       - name: Run bounded Rust proof path without Clang or C++ extraction
         env:
           PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}

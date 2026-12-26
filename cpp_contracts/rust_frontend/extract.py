@@ -23,6 +23,9 @@ from cpp_contracts.shared.schema import (
     validate_shared_input,
 )
 
+from .composition import expand_local_calls
+from .cursor import lower_cursor
+from .suspension import link_states
 from .contracts import RustContractError, decode_contract_metadata, typecheck_rust_contract
 
 RUST_FRONTEND_VERSION = "1.0.0"
@@ -43,8 +46,25 @@ def _file_sha256(path):
 def rust_frontend_identity(driver_path=None):
     here = Path(__file__).parent
     files = {
+        "rust_frontend/suspension.py": _file_sha256(here / "suspension.py"),
+        "rust_frontend/progress.py": _file_sha256(here / "progress.py"),
+        "rust_frontend/inventory.py": _file_sha256(here / "inventory.py"),
+        "verification/finite.py": _file_sha256(here.parent / "verification/finite.py"),
+        "rust_frontend/composition.py": _file_sha256(here / "composition.py"),
         "rust_frontend/contracts.py": _file_sha256(here / "contracts.py"),
         "rust_frontend/extract.py": _file_sha256(here / "extract.py"),
+        "driver/src/sync.rs": _file_sha256(REPO_ROOT / "rust/driver/src/sync.rs"),
+        "driver/src/take.rs": _file_sha256(REPO_ROOT / "rust/driver/src/take.rs"),
+        "driver/src/reader.rs": _file_sha256(REPO_ROOT / "rust/driver/src/reader.rs"),
+        "driver/src/effects.rs": _file_sha256(REPO_ROOT / "rust/driver/src/effects.rs"),
+        "rust_frontend/effects.py": _file_sha256(here / "effects.py"),
+        "rust_frontend/synchronization.py": _file_sha256(here / "synchronization.py"),
+        "driver/src/ownership.rs": _file_sha256(REPO_ROOT / "rust/driver/src/ownership.rs"),
+        "driver/src/counted.rs": _file_sha256(REPO_ROOT / "rust/driver/src/counted.rs"),
+        "driver/src/cursor.rs": _file_sha256(REPO_ROOT / "rust/driver/src/cursor.rs"),
+        "rust_frontend/cursor.py": _file_sha256(here / "cursor.py"),
+        "driver/src/atomic.rs": _file_sha256(REPO_ROOT / "rust/driver/src/atomic.rs"),
+        "driver/src/suspension.rs": _file_sha256(REPO_ROOT / "rust/driver/src/suspension.rs"),
         "driver/src/main.rs": _file_sha256(REPO_ROOT / "rust/driver/src/main.rs"),
         "driver/Cargo.toml": _file_sha256(DRIVER_MANIFEST),
         "driver/rust-toolchain.toml": _file_sha256(REPO_ROOT / "rust/driver/rust-toolchain.toml"),
@@ -181,6 +201,8 @@ def _git_state(root):
     if rev.returncode != 0:
         return None, None
     dirty = subprocess.run([*git, "status", "--porcelain"], capture_output=True, text=True)
+    if dirty.returncode != 0:
+        raise RustExtractionError("cannot determine source tree status: " + dirty.stderr.strip())
     return rev.stdout.strip(), bool(dirty.stdout.strip())
 
 
@@ -189,6 +211,27 @@ def _resolve_source_path(raw_path, workspace_root):
     if p.is_absolute():
         return p
     return (Path(workspace_root) / p).resolve()
+
+
+def _compiler_inputs(args, target_dir, workspace_root):
+    """Bind effective rustc options and the artifacts Rust actually imported."""
+    normalized = []
+    artifacts = {}
+    for i, arg in enumerate(args):
+        normalized.append(arg.replace(str(target_dir), "<cargo-target>"))
+        if arg.startswith("--extern="):
+            binding = arg.removeprefix("--extern=")
+        elif i and args[i - 1] == "--extern":
+            binding = arg
+        else:
+            continue
+        name, separator, path = binding.partition("=")
+        if separator:
+            artifact = _resolve_source_path(path, workspace_root)
+            if not artifact.is_file():
+                raise RustExtractionError(f"missing compiler-selected dependency {name!r}")
+            artifacts[f"extern:{i}:{name}"] = _file_sha256(artifact)
+    return canonical_digest(normalized), artifacts
 
 
 def extract_rust_shared_input(
@@ -250,10 +293,15 @@ def extract_rust_shared_input(
     with tempfile.TemporaryDirectory(prefix="cpp-contracts-rust-extract-") as tmp:
         tmp_path = Path(tmp)
         effective_target_dir = Path(target_dir).resolve() if target_dir else (tmp_path / "target")
+        # Cargo only authorizes package cleanup in directories it created.
+        # Never tag or clean an existing user directory. Give Cargo its own
+        # child so a repeated extraction can reuse dependencies safely.
+        if effective_target_dir.is_dir() and not (effective_target_dir / "CACHEDIR.TAG").is_file():
+            effective_target_dir /= "cpp-contracts-target"
         extract_out = tmp_path / "extraction.json"
         nonce = secrets.token_hex(16)
 
-        if force_rebuild and effective_target_dir.exists():
+        if force_rebuild and effective_target_dir.is_dir() and any(effective_target_dir.iterdir()):
             # Clean ONLY the selected package so dependencies remain warm while
             # guaranteeing Cargo invokes our RUSTC_WRAPPER for the target crate.
             clean_cmd = [
@@ -269,7 +317,9 @@ def extract_rust_shared_input(
             ]
             if profile == "release":
                 clean_cmd.append("--release")
-            subprocess.run(clean_cmd, capture_output=True, text=True, env=run_env)
+            clean = subprocess.run(clean_cmd, capture_output=True, text=True, env=run_env)
+            if clean.returncode:
+                raise RustExtractionError(f"could not refresh Cargo package {package!r}: {clean.stderr.strip()}")
 
         cargo_cmd = [
             "cargo",
@@ -312,6 +362,7 @@ def extract_rust_shared_input(
         raw = json.loads(extract_out.read_text())
         if raw.get("nonce") != nonce:
             raise RustExtractionError("stale compiler extraction output (nonce mismatch)")
+        args_hash, extern_digests = _compiler_inputs(raw["rustc_args"], effective_target_dir, workspace_root)
 
     frontend_id = rust_frontend_identity(driver_bin)
     source_file_digests = {}
@@ -324,7 +375,7 @@ def extract_rust_shared_input(
                 rel = str(resolved)
             source_file_digests[rel] = _file_sha256(resolved)
 
-    dep_digests = {"Cargo.toml": _file_sha256(manifest)}
+    dep_digests = {"Cargo.toml": _file_sha256(manifest), **extern_digests}
     pkg_manifest = Path(pkg_obj["manifest_path"]).resolve()
     if pkg_manifest != manifest and pkg_manifest.is_file():
         dep_digests[pkg_manifest.relative_to(workspace_root).as_posix()] = _file_sha256(pkg_manifest)
@@ -342,10 +393,12 @@ def extract_rust_shared_input(
 
     profile_id = f"rust-{profile}" + ("-" + "+".join(sorted(features)) if features else "")
     profile_config = {
+        "rustc_args_sha256": args_hash,
         "package": package,
         "crate_name": raw["crate_name"],
         "profile_name": profile,
         "target_triple": raw["target_triple"],
+        "pointer_width": raw["pointer_width"],
         "opt_level": raw["opt_level"],
         "overflow_checks": raw["overflow_checks"],
         "debug_assertions": raw["debug_assertions"],
@@ -360,8 +413,10 @@ def extract_rust_shared_input(
     })
     compiler_fp = canonical_digest({
         "rustc": tc_info["raw_version"],
+        "rustc_args_sha256": args_hash,
         "driver_sha256": _file_sha256(driver_bin),
         "target_triple": raw["target_triple"],
+        "pointer_width": raw["pointer_width"],
         "opt_level": raw["opt_level"],
         "overflow_checks": raw["overflow_checks"],
         "features": raw["features"],
@@ -370,6 +425,8 @@ def extract_rust_shared_input(
     units = []
     macro_versions = set()
     for fn in raw.get("functions", []):
+        if fn["cursor_split"]:
+            lower_cursor(fn)
         decoded = decode_contract_metadata(fn.get("contract_docs", []))
         if decoded is None:
             if not include_uncontracted:
@@ -394,7 +451,9 @@ def extract_rust_shared_input(
             macro_version = decoded["macro_version"]
             macro_versions.add(macro_version)
             metadata_sha = decoded["metadata_sha256"]
-            contract = typecheck_rust_contract(decoded, fn["parameters"], fn["result_type"], fn["source"])
+            contract = typecheck_rust_contract(decoded, fn["parameters"], fn["result_type"], fn["source"],
+                                               pointer_width=raw["pointer_width"], atomic_event=fn["atomic_event"],
+                                               cursor_split=fn["cursor_split"], projections=fn["projections"])
 
         target_id = "rustc:" + canonical_digest({
             "crate_name": fn["crate_name"],
@@ -426,15 +485,11 @@ def extract_rust_shared_input(
             unsupported_reason = "calls/dependencies require checked callee correspondence"
 
         src_file_key = fn["source"]["begin"]["file"]
-        resolved_src = _resolve_source_path(src_file_key, workspace_root)
-        if resolved_src.is_file():
-            raw_bytes = resolved_src.read_bytes()
-            b_off = int(fn["source"]["begin"]["offset"])
-            e_off = int(fn["source"]["end"]["offset"])
-            span_bytes = raw_bytes[b_off:e_off] if 0 <= b_off <= e_off <= len(raw_bytes) else raw_bytes
-            src_fp = hashlib.sha256(span_bytes).hexdigest()
-        else:
-            src_fp = canonical_digest(source_file_digests)
+        # Use the compiler source map (including its normalization of CRLF),
+        # never offsets into an unrelated or remapped file on disk.
+        text = fn["source_text"]
+        src_fp = (hashlib.sha256(text.encode()).hexdigest()
+                  if text is not None else canonical_digest(source_file_digests))
 
         unit = {
             "target_id": target_id,
@@ -453,7 +508,7 @@ def extract_rust_shared_input(
             "contract": contract,
             "freshness": {
                 "source_fingerprint": src_fp,
-                "dependency_fingerprint": canonical_digest({"dep_files": dep_digests, "callees": deps}),
+                "dependency_fingerprint": canonical_digest({"dep_files": dep_digests, "callees": deps, "cleanups": fn["cleanups"]}),
                 "ir_fingerprint": canonical_digest({
                     "extraction_status": ext_status,
                     "body": body,
@@ -470,8 +525,24 @@ def extract_rust_shared_input(
                 "crate_name": fn["crate_name"],
                 "def_path": fn["def_path"],
                 "def_hash": fn["def_hash"],
+                "parameter_projections": fn["projections"],
+                "result_variants": fn["result_variants"],
+                "synchronization": fn["synchronization"],
+                "constructor": fn["constructor"],
+                "guarded_take": fn["guarded_take"],
+                "reader_paths": fn["reader_paths"],
+                "effects": fn["effects"],
+                "mutable_parameters": fn["mutable_parameters"],
+                "atomic_event": fn["atomic_event"],
+                "cursor_split": fn["cursor_split"],
+                "cleanups": fn["cleanups"],
+                "coroutines": [{**frame, "dispatch": link_states(frame)} for frame in fn["coroutines"]],
+                "induction": fn["induction"],
+                "unrolled_backedges": fn["unrolled_backedges"],
+                "rustc_args_sha256": args_hash,
                 "mir_stage": raw["mir_stage"],
                 "target_triple": raw["target_triple"],
+                "pointer_width": raw["pointer_width"],
                 "profile_name": profile,
                 "opt_level": raw["opt_level"],
                 "overflow_checks": raw["overflow_checks"],
@@ -484,6 +555,7 @@ def extract_rust_shared_input(
         unit["unit_fingerprint"] = unit_fingerprint(unit)
         units.append(unit)
 
+    expand_local_calls(units)
     units.sort(key=lambda u: (u["qualified_name"], u["target_id"]))
     profiles_out = [{
         "id": profile_id,
@@ -540,4 +612,19 @@ def extract_rust_shared_input(
         ],
         "profiles": profiles_out,
     }
+    if any(u["source_receipt"]["cursor_split"] for u in units):
+        bundle["trusted_components"].append(
+            "Rust slice len and split_at semantics, typed shared prefix and exclusive cursor update"
+        )
+    if any(u["source_receipt"]["atomic_event"] for u in units):
+        bundle["trusted_components"].append(
+            "Rust core atomic word semantics at one linearization point, without cross-thread ordering guarantees"
+        )
+    if include_uncontracted:
+        bundle["metadata"] = {
+            "selection": "all-function-bodies",
+            "definition_count": len(raw["functions"]),
+            "cargo_command": cargo_cmd,
+            "rustc_args": raw["rustc_args"],
+        }
     return validate_shared_input(bundle)

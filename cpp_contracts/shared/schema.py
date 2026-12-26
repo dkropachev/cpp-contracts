@@ -41,7 +41,9 @@ TARGET_ID_PATTERNS = {
 ARITHMETIC_OPERATORS = frozenset({"+", "-", "*", "/", "%"})
 COMPARISON_OPERATORS = frozenset({"==", "!=", "<", "<=", ">", ">="})
 LOGICAL_OPERATORS = frozenset({"&&", "||"})
-BINARY_OPERATORS = ARITHMETIC_OPERATORS | COMPARISON_OPERATORS | LOGICAL_OPERATORS
+SHIFT_OPERATORS = frozenset({"<<", ">>"})
+BITWISE_OPERATORS = frozenset({"&", "|", "^"})
+BINARY_OPERATORS = SHIFT_OPERATORS | ARITHMETIC_OPERATORS | BITWISE_OPERATORS | COMPARISON_OPERATORS | LOGICAL_OPERATORS
 UNARY_OPERATORS = frozenset({"!", "-", "+", "~"})
 CONVERT_RULES = frozenset({
     "nonzero",
@@ -50,8 +52,8 @@ CONVERT_RULES = frozenset({
     "saturating-cast",
 })
 
-BODY_STATEMENTS = frozenset({"scope", "if", "return"})
-BODY_EXPRESSIONS = frozenset({"literal", "parameter", "convert", "binary", "unary", "conditional"})
+BODY_STATEMENTS = frozenset({"scope", "if", "return", "assert"})
+BODY_EXPRESSIONS = frozenset({"fits", "literal", "parameter", "convert", "binary", "unary", "conditional"})
 
 LEGACY_COMPATIBLE_RECORDS = {
     "verification-ir": {1, 2, 4, 5, 6},
@@ -139,6 +141,20 @@ def validate_machine_type(value, *, allow_math=False, label="type"):
     raise SharedSchemaError(f"{label} has unknown type kind {kind!r}")
 
 
+def _validate_bitwise(node, label):
+    ty = node["type"]
+    if (ty["kind"] != "integer"
+            or any(node[side]["type"] != ty for side in ("left", "right"))):
+        raise SharedSchemaError(f"{label} bitwise operands require the same machine type")
+
+
+def _validate_shift(node, label):
+    if (node["type"]["kind"] != "integer"
+            or node["left"]["type"] != node["type"]
+            or node["right"]["type"]["kind"] != "integer"):
+        raise SharedSchemaError(f"{label} shift needs an integer value and integer count")
+
+
 def _validate_domain(domain, *, operator, result_type, requires, outcomes, label):
     if type(domain) is not dict or set(domain) != {"arithmetic", "type", "overflow"}:
         raise SharedSchemaError(f"{label}.domain must specify arithmetic, type, and overflow explicitly")
@@ -146,6 +162,16 @@ def _validate_domain(domain, *, operator, result_type, requires, outcomes, label
     overflow = domain["overflow"]
     if arithmetic not in {"machine", "non-arithmetic"}:
         raise SharedSchemaError(f"{label}.domain.arithmetic must be 'machine' or 'non-arithmetic'")
+    if operator in SHIFT_OPERATORS:
+        if (arithmetic != "machine" or overflow != "masked-shift" or domain["type"] != result_type
+                or requires or outcomes != ["normal"]):
+            raise SharedSchemaError(f"{label} invalid shift semantics")
+        return
+    if operator in {"/", "%"} and overflow == "not-applicable":
+        if (arithmetic != "machine" or domain["type"] != result_type or result_type.get("kind") != "integer"
+                or requires != ["nonzero-divisor"] or outcomes != ["normal"]):
+            raise SharedSchemaError(f"{label} invalid guarded division semantics")
+        return
     if overflow not in OVERFLOW_MODES:
         raise SharedSchemaError(f"{label}.domain.overflow has unrecognized mode {overflow!r}")
     validate_machine_type(domain["type"], allow_math=False, label=f"{label}.domain.type")
@@ -159,8 +185,6 @@ def _validate_domain(domain, *, operator, result_type, requires, outcomes, label
         if domain["type"]["bits"] != result_type["bits"] or domain["type"]["signed"] != result_type["signed"]:
             raise SharedSchemaError(f"{label} arithmetic domain type must match result type")
         if overflow == "modulo-2^bits":
-            if domain["type"]["signed"]:
-                raise SharedSchemaError(f"{label} modulo-2^bits overflow is only valid for unsigned machine integers")
             if operator in {"+", "-", "*"} and outcomes != ["normal"]:
                 raise SharedSchemaError(f"{label} explicit wrapping {operator!r} must have normal-only outcomes")
         else:
@@ -170,6 +194,10 @@ def _validate_domain(domain, *, operator, result_type, requires, outcomes, label
                 raise SharedSchemaError(
                     f"{label} non-wrapping arithmetic ({overflow}) must declare an abnormal outcome or guard"
                 )
+    elif operator in BITWISE_OPERATORS:
+        if (arithmetic != "machine" or overflow != "not-applicable" or domain["type"] != result_type
+                or requires or outcomes != ["normal"]):
+            raise SharedSchemaError(f"{label} bitwise operator has invalid domain or outcomes")
     elif operator in COMPARISON_OPERATORS | LOGICAL_OPERATORS:
         if arithmetic != "non-arithmetic" or overflow != "not-applicable":
             raise SharedSchemaError(f"{label} non-arithmetic operator {operator!r} must use non-arithmetic/not-applicable")
@@ -215,9 +243,23 @@ def _validate_body_node(node, seen, param_ids, role="statement", label="body"):
             for idx, stmt in enumerate(statements):
                 _validate_body_node(stmt, seen, param_ids, role="statement", label=f"{label}.statements[{idx}]")
             return
+        if op == "assert":
+            if set(node) != {"id", "op", "source", "type", "condition", "failure", "then"} or node["failure"] != "panic":
+                raise SharedSchemaError(f"{label} invalid assertion")
+            _validate_body_node(node["condition"], seen, param_ids, role="expression", label=f"{label}.condition")
+            if node["condition"]["type"]["kind"] != "bool":
+                raise SharedSchemaError(f"{label} assertion requires a boolean condition")
+            _validate_body_node(node["then"], seen, param_ids, role="statement", label=f"{label}.then")
+            return
         if op == "return":
-            if set(node) != {"id", "op", "source", "type", "value"}:
+            fields = {"id", "op", "source", "type", "value"}
+            if set(node) not in (fields, fields | {"state"}):
                 raise SharedSchemaError(f"{label} return has invalid fields")
+            state = node.get("state", {})
+            if type(state) is not dict or not state.keys() <= param_ids:
+                raise SharedSchemaError(f"{label} invalid returned state")
+            for pid, value in state.items():
+                _validate_body_node(value, seen, param_ids, role="expression", label=f"{label}.state.{pid}")
             if node["value"] is None:
                 raise SharedSchemaError(f"{label} return requires a value in the scalar subset")
             _validate_body_node(node["value"], seen, param_ids, role="expression", label=f"{label}.value")
@@ -235,6 +277,19 @@ def _validate_body_node(node, seen, param_ids, role="statement", label="body"):
     if role == "expression":
         if op not in BODY_EXPRESSIONS:
             raise SharedSchemaError(f"{label} has unsupported expression op {op!r}")
+        if op == "fits":
+            if set(node) != {"id", "op", "source", "type", "machine", "operator", "left", "right"}:
+                raise SharedSchemaError(f"{label} invalid overflow test")
+            validate_machine_type(node["machine"], label=f"{label}.machine")
+            ty = node["machine"]
+            if (node["operator"] not in {"+", "-", "*"} or node["type"]["kind"] != "bool"
+                    or ty["kind"] != "integer"):
+                raise SharedSchemaError(f"{label} invalid integer overflow test")
+            for side in ("left", "right"):
+                _validate_body_node(node[side], seen, param_ids, role="expression", label=f"{label}.{side}")
+                if node[side]["type"] != ty:
+                    raise SharedSchemaError(f"{label} expected matching integer operands")
+            return
         if op == "literal":
             if set(node) != {"id", "op", "source", "type", "value"}:
                 raise SharedSchemaError(f"{label} literal has invalid fields")
@@ -283,6 +338,13 @@ def _validate_body_node(node, seen, param_ids, role="statement", label="body"):
             )
             _validate_body_node(node["left"], seen, param_ids, role="expression", label=f"{label}.left")
             _validate_body_node(node["right"], seen, param_ids, role="expression", label=f"{label}.right")
+            if operator in BITWISE_OPERATORS:
+                _validate_bitwise(node, label)
+            if operator in SHIFT_OPERATORS:
+                _validate_shift(node, label)
+            if operator in {"/", "%"} and requires == ["nonzero-divisor"]:
+                if node["type"]["kind"] != "integer" or any(node[k]["type"] != node["type"] for k in ("left", "right")):
+                    raise SharedSchemaError(f"{label} division needs matching integer operands")
             return
         if op == "unary":
             if set(node) != {"id", "op", "source", "type", "operator", "operand", "domain", "requires", "outcomes"}:
@@ -341,6 +403,13 @@ def validate_contract_expression(node, param_names, *, phase="ensures", in_old=F
         elif name not in param_names:
             raise SharedSchemaError(f"{label} references unknown parameter symbol {name!r}")
         return
+    if op == "cast-unsigned":
+        validate_contract_expression(node.get("value"), param_names, phase=phase, in_old=in_old, label=f"{label}.value")
+        src, dest = node["value"]["type"], node["type"]
+        if (src["kind"] != "integer" or dest["kind"] != "integer" or not src["signed"]
+                or dest["signed"] or src["bits"] != dest["bits"]):
+            raise SharedSchemaError(f"{label} cast_unsigned must preserve a signed integer's width")
+        return
     if op == "to-math":
         if node["type"]["kind"] != "mathematical-integer":
             raise SharedSchemaError(f"{label} to-math must have mathematical-integer type")
@@ -360,6 +429,20 @@ def validate_contract_expression(node, param_names, *, phase="ensures", in_old=F
         validate_contract_expression(node.get("condition"), param_names, phase=phase, in_old=in_old, label=f"{label}.condition")
         validate_contract_expression(node.get("then"), param_names, phase=phase, in_old=in_old, label=f"{label}.then")
         validate_contract_expression(node.get("otherwise"), param_names, phase=phase, in_old=in_old, label=f"{label}.otherwise")
+        return
+    if op in SHIFT_OPERATORS:
+        if node.get("domain") != "machine" or node.get("overflow") != "masked-shift":
+            raise SharedSchemaError(f"{label} invalid shift contract")
+        for side in ("left", "right"):
+            validate_contract_expression(node.get(side), param_names, phase=phase, in_old=in_old, label=f"{label}.{side}")
+        _validate_shift(node, label)
+        return
+    if op in BITWISE_OPERATORS:
+        if node.get("domain") != "machine" or node.get("overflow") != "not-applicable":
+            raise SharedSchemaError(f"{label} bitwise contract must specify machine semantics")
+        for side in ("left", "right"):
+            validate_contract_expression(node.get(side), param_names, phase=phase, in_old=in_old, label=f"{label}.{side}")
+        _validate_bitwise(node, label)
         return
     if op in ARITHMETIC_OPERATORS:
         domain = node.get("domain")
@@ -454,6 +537,190 @@ def unit_fingerprint(unit):
     """Deterministic fingerprint for a verification unit excluding unit_fingerprint itself."""
     payload = {k: v for k, v in unit.items() if k != "unit_fingerprint"}
     return canonical_digest(payload)
+
+
+def _validate_return_state(node, expected, label):
+    if node["op"] == "return":
+        state = node.get("state", {})
+        if {pid: expr["type"] for pid, expr in state.items()} != expected:
+            raise SharedSchemaError(f"{label} final state must match all exclusive inputs")
+    elif node["op"] == "scope":
+        for stmt in node["statements"]:
+            _validate_return_state(stmt, expected, label)
+    else:
+        _validate_return_state(node["then"], expected, label)
+        if node["op"] == "if":
+            _validate_return_state(node["else"], expected, label)
+
+
+def _validate_projections(receipt, params, label):
+    projections = receipt.get("parameter_projections", [])
+    if not isinstance(projections, list):
+        raise SharedSchemaError(f"{label} projection receipt must be a list")
+    parameters = {p["id"]: p for p in params}
+    seen = set()
+    for projection in projections:
+        if not isinstance(projection, dict) or set(projection) != {
+            "argument", "source_type", "shared", "exclusive", "record", "bindings", "variants", "slice_offsets",
+        }:
+            raise SharedSchemaError(f"{label} invalid parameter projection")
+        index = projection["argument"]
+        if type(index) is not int or index < 0 or index in seen:
+            raise SharedSchemaError(f"{label} invalid original argument index")
+        seen.add(index)
+        _require_nonempty_str(projection["source_type"], f"{label} projection type")
+        _require_bool(projection["shared"], f"{label} projection borrow")
+        _require_bool(projection["exclusive"], f"{label} exclusive projection")
+        if projection["exclusive"] and (projection["shared"] or not projection["record"]):
+            raise SharedSchemaError(f"{label} only a scalar record supports exclusive field bindings")
+        _require_bool(projection["record"], f"{label} projection record")
+        bindings = projection["bindings"]
+        if type(bindings) is not list or not bindings:
+            raise SharedSchemaError(f"{label} projection requires scalar bindings")
+        for i, binding in enumerate(bindings):
+            pid = f"p{index}_{i}"
+            param = parameters.get(pid)
+            if not isinstance(binding, dict):
+                raise SharedSchemaError(f"{label} field binding must be a mapping")
+            nonzero = binding.get("nonzero")
+            _require_bool(nonzero, f"{label} NonZero field")
+            if nonzero and (not projection["shared"] or not projection["record"] or not param
+                            or param["type"]["kind"] != "integer" or param["type"]["signed"]):
+                raise SharedSchemaError(f"{label} expected shared unsigned NonZero field")
+            if not param or binding != {"parameter": pid, "name": param["name"], "index": i,
+                                       "type": param["type"], "nonzero": nonzero}:
+                raise SharedSchemaError(f"{label} field binding differs from parameter")
+        if any((b["parameter"] in receipt.get("mutable_parameters", [])) != projection["exclusive"]
+               for b in bindings):
+            raise SharedSchemaError(f"{label} exclusive projection must return every field")
+        offsets = projection["slice_offsets"]
+        if offsets is not None:
+            length = bindings[0]
+            if (not projection["shared"] or projection["record"] or projection["variants"]
+                    or length["type"].get("source_type") != "usize" or not length["name"].endswith(".len")
+                    or not isinstance(offsets, list) or len(bindings) != len(offsets) + 1
+                    or any(type(i) is not int or i < 0 for i in offsets) or sorted(set(offsets)) != offsets):
+                raise SharedSchemaError(f"{label} invalid slice observations")
+            for offset, binding in zip(offsets, bindings[1:]):
+                if (binding["type"].get("source_type") != "u8"
+                        or binding["name"] != f"{length['name'][:-4]}[{offset}]"):
+                    raise SharedSchemaError(f"{label} invalid byte binding")
+        variants = projection["variants"]
+        if not isinstance(variants, list):
+            raise SharedSchemaError(f"{label} invalid variant list")
+        if not variants:
+            continue
+        tag = bindings[0]
+        ty = tag["type"]
+        if (projection["record"] or not tag["name"].endswith(".tag")
+                or ty["kind"] != "integer" or len(variants) > 1 << (ty["bits"] - int(ty["signed"]))):
+            raise SharedSchemaError(f"{label} invalid enum discriminant")
+        next_payload = 1
+        for i, variant in enumerate(variants):
+            if (not isinstance(variant, dict) or set(variant) != {"tag", "name", "payload_index"}
+                    or type(variant["tag"]) is not int or variant["tag"] != i):
+                raise SharedSchemaError(f"{label} invalid enum variant tag")
+            _require_nonempty_str(variant["name"], f"{label} variant name")
+            payload = variant["payload_index"]
+            if payload is not None:
+                if (projection["shared"] or type(payload) is not int or payload != next_payload or payload >= len(bindings)
+                        or bindings[payload]["name"] != tag["name"][:-3] + variant["name"]):
+                    raise SharedSchemaError(f"{label} invalid enum payload")
+                next_payload += 1
+        if next_payload != len(bindings):
+            raise SharedSchemaError(f"{label} unmatched enum payload")
+
+
+ATOMIC_ORDERS = ("Relaxed", "Acquire", "Release", "AcqRel", "SeqCst")
+
+
+def _validate_cursor(unit, receipt, label):
+    split = receipt["cursor_split"]
+    params = unit["parameters"]
+    if (unit["language"] != "rust" or unit["dependencies"] or unit["result_type"]["kind"] != "bool"
+            or len(params) != 2 or params[0]["type"] != params[1]["type"]
+            or params[0]["type"].get("source_type") != "usize"
+            or params[0]["type"]["bits"] != receipt.get("pointer_width")
+            or not params[1]["name"].endswith(".len") or receipt.get("mutable_parameters") != [params[1]["id"]]
+            or type(split) is not dict or set(split) != {"comparison", "source", "then", "else"}
+            or split["comparison"] not in ("<", "<=")):
+        raise SharedSchemaError(f"{label} inconsistent slice cursor")
+    validate_span(split["source"], f"{label}.cursor_split.source")
+    for key in ("then", "else"):
+        path = split[key]
+        if (type(path) is not dict or set(path) != {"prefix", "split", "consumed", "source"}
+                or any(type(path[k]) is not bool for k in ("prefix", "consumed", "split"))
+                or ((path["prefix"] or path["consumed"]) and not path["split"])):
+            raise SharedSchemaError(f"{label} invalid prefix or suffix origin")
+        validate_span(path["source"], f"{label}.cursor_split.{key}.source")
+
+
+def _validate_atomic_event(unit, event, label):
+    if type(event) is not dict or set(event) != {"operation", "parameter", "ordering", "source", "def_hash"}:
+        raise SharedSchemaError(f"{label} invalid atomic receipt")
+    _require_nonempty_str(event["def_hash"], f"{label}.atomic_event.def_hash")
+    validate_span(event["source"], f"{label}.atomic_event.source")
+    load = event["operation"] == "load"
+    params = unit["parameters"]
+    if (unit["language"] != "rust" or unit["dependencies"]
+            or event["operation"] not in ("load", "fetch_or", "fetch_and", "fetch_xor")
+            or event["ordering"] not in ATOMIC_ORDERS
+            or (load and event["ordering"] in ("Release", "AcqRel"))
+            or len(params) != (1 if load else 2) or event["parameter"] != params[0]["id"]
+            or unit["source_receipt"]["mutable_parameters"] != ([] if load else [event["parameter"]])
+            or unit["result_type"]["kind"] != "integer" or unit["result_type"]["signed"]
+            or any(p["type"] != unit["result_type"] for p in params)):
+        raise SharedSchemaError(f"{label} inconsistent atomic operation")
+    body = unit["body"]
+    if not body or body["op"] != "scope" or len(body["statements"]) != 1:
+        raise SharedSchemaError(f"{label} atomic operation requires a single return")
+    ret = body["statements"][0]
+
+    def reads(expr, index):
+        return (expr.get("op") == "parameter" and expr["parameter"] == params[index]["id"]
+                and expr["type"] == params[index]["type"])
+
+    if ret["op"] != "return" or not reads(ret["value"], 0):
+        raise SharedSchemaError(f"{label} atomic return must be the observed value")
+    if not load:
+        state = ret.get("state", {}).get(event["parameter"], {})
+        op = {"fetch_or": "|", "fetch_and": "&", "fetch_xor": "^"}[event["operation"]]
+        if (state.get("op") != "binary" or state["operator"] != op
+                or not reads(state["left"], 0) or not reads(state["right"], 1)):
+            raise SharedSchemaError(f"{label} atomic update differs from the observed operation")
+
+
+def _validate_expanded_calls(receipt, deps, label):
+    # An extracted call graph alone has no expansion proof. Such a graph
+    # can drive affected-unit selection but cannot authorize code emission.
+    if "expanded_calls" not in receipt and not any("dependency_fingerprint" in dep for dep in deps):
+        return
+    calls = receipt.get("expanded_calls", [])
+    if type(calls) is not list:
+        raise SharedSchemaError(f"{label} invalid Rust call receipts")
+    expected = {}
+    for dep in deps:
+        if dep["status"] == "extracted":
+            _require_hex64(dep.get("dependency_fingerprint"), f"{label}.dependency_fingerprint")
+            if dep["kind"] != "internal" or dep["target_id"] in expected:
+                raise SharedSchemaError(f"{label} invalid expanded dependency")
+            expected[dep["target_id"]] = dep["dependency_fingerprint"]
+    seen = {}
+    for call in calls:
+        if type(call) is not dict or set(call) != {
+            "target_id", "unit_fingerprint", "contract_fingerprint", "arguments", "source"
+        }:
+            raise SharedSchemaError(f"{label} invalid expanded call")
+        target = call["target_id"]
+        _require_nonempty_str(target, f"{label}.expanded_calls.target_id")
+        for key in ("unit_fingerprint", "contract_fingerprint", "arguments"):
+            _require_hex64(call[key], f"{label}.expanded_calls.{key}")
+        validate_span(call["source"], f"{label}.expanded_calls.source")
+        if (expected.get(target) != call["unit_fingerprint"]
+                or seen.setdefault(target, call["contract_fingerprint"]) != call["contract_fingerprint"]):
+            raise SharedSchemaError(f"{label} inconsistent expanded call")
+    if seen.keys() != expected.keys() or (calls and len(expected) != len(deps)):
+        raise SharedSchemaError(f"{label} incomplete expanded call receipts")
 
 
 def validate_unit(unit, *, expected_language=None, expected_profile=None, label="unit"):
@@ -561,9 +828,21 @@ def validate_unit(unit, *, expected_language=None, expected_profile=None, label=
         if not receipt.get("canonical_signature") or not receipt.get("sidecar_file"):
             raise SharedSchemaError(f"{label}.source_receipt for cpp requires canonical_signature and sidecar_file")
     elif language == "rust":
+        _validate_projections(receipt, params, label)
+        _validate_expanded_calls(receipt, deps, label)
         for key in ("crate_name", "def_path", "mir_stage", "target_triple", "profile_name", "macro_version"):
             _require_nonempty_str(receipt.get(key), f"{label}.source_receipt.{key}")
 
+    mutable = receipt.get("mutable_parameters", [])
+    if (type(mutable) is not list or any(type(pid) is not str or pid not in param_ids for pid in mutable)
+            or len(set(mutable)) != len(mutable) or (mutable and language != "rust")):
+        raise SharedSchemaError(f"{label} invalid exclusive input receipt")
+    if receipt.get("cursor_split") is not None:
+        _validate_cursor(unit, receipt, label)
+    if receipt.get("atomic_event") is not None:
+        _validate_atomic_event(unit, receipt["atomic_event"], label)
+    if unit["extraction_status"] == "extracted":
+        _validate_return_state(unit["body"], {p["id"]: p["type"] for p in params if p["id"] in mutable}, label)
     expected_fp = unit_fingerprint(unit)
     if unit["unit_fingerprint"] != expected_fp:
         raise SharedSchemaError(f"{label}.unit_fingerprint does not match canonical unit digest")

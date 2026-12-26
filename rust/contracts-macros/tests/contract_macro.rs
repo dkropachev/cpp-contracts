@@ -45,8 +45,14 @@ pub fn mul_bounded(a: u32, b: u32) -> u32 {
     a.wrapping_mul(b)
 }
 
+#[contract(ensures(result == x.cast_unsigned().wrapping_add(1u64)))]
+pub fn next_pattern(x: i64) -> u64 {
+    (x as u64).wrapping_add(1)
+}
+
 #[test]
 fn valid_contract_functions_compile_and_execute_without_runtime_overhead() {
+    assert_eq!(next_pattern(-1), 0);
     assert_eq!(min_u32(3, 9), 3);
     assert_eq!(min_u32(9, 3), 3);
     assert_eq!(wrap_add_u32(u32::MAX, 1), 0);
@@ -127,8 +133,18 @@ fn rejects_malformed_clauses_duplicate_annotations_and_unsupported_positions() {
             "empty #[contract(...)]",
         ),
         (
+            "invalid_order",
+            "use cpp_contracts_macros::contract;\n#[contract(ordering(Weak), ensures(result == x))]\npub fn f(x: u32) -> u32 { x }\n",
+            "unknown atomic ordering",
+        ),
+        (
+            "duplicate_order",
+            "use cpp_contracts_macros::contract;\n#[contract(ordering(Acquire), ordering(Relaxed), ensures(result == x))]\npub fn f(x: u32) -> u32 { x }\n",
+            "duplicate ordering clause",
+        ),
+        (
             "unknown_clause",
-            "use cpp_contracts_macros::contract;\n#[contract(modifies(x))]\npub fn f(x: u32) -> u32 { x }\n",
+            "use cpp_contracts_macros::contract;\n#[contract(unknown(x))]\npub fn f(x: u32) -> u32 { x }\n",
             "unknown contract clause",
         ),
         (

@@ -28,21 +28,77 @@ pub fn min_u32(a: u32, b: u32) -> u32 {
   multiple postconditions with `&&`). At least one of `requires` or `ensures`
   must be present.
 
+- `modifies(x)` declares the caller-visible scalar behind `x: &mut T`.
+  Repeat the clause once per exclusive integer or boolean input. In a postcondition
+  `x` denotes its final value, and `old(x)` denotes its entry value.
+
+```rust
+#[contract(
+    modifies(x),
+    ensures(result == old(x) && x == old(x).wrapping_add(1))
+)]
+pub fn advance(x: &mut u32) -> u32 {
+    let before = *x;
+    *x = before.wrapping_add(1);
+    before
+}
+```
+
 ### Supported Expression Grammar
 
 - Return value: `result` (valid only inside `ensures(...)` outside `old(...)`).
 - Entry snapshot: `old(<expr>)` (valid once inside `ensures(...)`).
+  A shared reference to an integer binds its referent as an input. Named
+  integer fields such as `pair.left` bind the initial field value. This is
+  also the value of `old(pair.left)` if the body updates an owned copy.
+  Shared reads cannot observe writes through other parameters in this subset.
 - Explicit arithmetic domain conversions:
   - `math(<expr>)`: mathematical integer arithmetic.
   - `machine(<expr>)`: source machine integer arithmetic.
   - Explicit wrapping method calls: `a.wrapping_add(b)`, `a.wrapping_sub(b)`,
     `a.wrapping_mul(b)`.
-- Literals: unsigned integer literals (`0`, `42`, `0xff`, optional suffix) and
-  booleans (`true`, `false`).
+- Decimal and hexadecimal integer literals accept Rust integer suffixes
+  through 128 bits. The extractor range-checks typed literals using the
+  compiler target for `usize` and `isize`. The grammar also accepts booleans.
 - Unary operators: `!`, `-`, `+`.
-- Binary operators: `*`, `/`, `%`, `+`, `-`, `==`, `!=`, `<`, `<=`, `>`, `>=`,
+- Binary operators: `*`, `/`, `%`, `+`, `-`, `<<`, `>>`, `&`, `^`, `|`, `==`, `!=`, `<`, `<=`, `>`, `>=`,
   `&&`, `||`, `==>` (implication).
 - Conditionals: `if <cond> { <then> } else { <else> }`.
+
+Refer to fixed array inputs with a constant decimal index such as
+`bytes[0]`. Dynamic indices in the Rust implementation require a bounds
+proof, for example `requires(i < 2)` for a two-element array.
+
+Use `bytes.len` to refer to the length of a shared byte slice. Fixed byte
+observations such as `bytes[1]` can appear in postconditions when the
+compiler has exposed that constant offset. Guard reads using the length,
+for example `requires(bytes.len >= 2)`.
+
+For supported enum inputs, `v.tag` denotes the logical discriminant.
+Shared inputs can use dense wire codes declared out of numeric order.
+For directly constructed fieldless results with unsigned representation,
+`result` is the unsigned discriminant.
+A variant with an integer payload binds it by variant name. For example,
+`ensures(result == if v.tag == 0 { 0 } else { v.Some })` specifies an
+`Option<u16>` unwrapped with a zero default. The receipt lists each tag and
+payload binding. A witness must include a valid tag and the payload slots
+in the recorded order. Only the active payload is read by the source body.
+
+Use `x.cast_unsigned()` for the unsigned interpretation of a signed
+machine value at the same width. An unsigned `NonZero` field in a shared
+record denotes its nonzero integer value. The scalar input range and
+counterexamples both exclude zero for this field. The extractor checks
+the core type and its inherent `get` method.
+
+Ordinary mathematical expressions use exact integer addition, subtraction
+and multiplication. Signed division truncates toward zero. Explicit
+`wrapping_add`, `wrapping_sub` and `wrapping_mul` preserve the low bits,
+including for signed operands.
+
+Machine shifts reduce the count modulo the width of the left operand. Use
+a precondition such as `requires(n < 64)` to exclude a shift panic for a
+64-bit value. The backend checks divisors in evaluated postcondition terms
+for zero. Division in a precondition requires a positive literal divisor.
 
 ### Unsupported Positions and Diagnostics
 
@@ -70,8 +126,67 @@ The decoded JSON object has fields:
 - `macro_version`: crate version string (e.g. `"0.1.0"`)
 - `requires`: array of normalized precondition expression strings
 - `ensures`: array of normalized postcondition expression strings
+- `modifies` lists exclusive input names when present
 
 The Rust verification frontend (`rust/driver`) reads this attribute directly
 from `rustc` HIR/TyCtxt on the compiler-selected `DefId`, checks the schema
 version explicitly (rejecting missing or unsupported versions), and type-checks
 every clause against the compiler-resolved function signature.
+
+## Single atomic events
+
+Use an explicit ordering for a direct call to an unsigned atomic word.
+
+```rust
+#[contract(
+    ordering(Acquire), modifies(word),
+    ensures(result == old(word) && word == (old(word) | mask))
+)]
+fn claim(word: &AtomicU64, mask: u64) -> u64 {
+    word.fetch_or(mask, Ordering::Acquire)
+}
+```
+
+Here `old(word)` denotes the value observed by the operation at its
+linearization point. The postcondition describes the value written by this
+event. Another thread may already have changed it when the function returns.
+A load has an observation only and takes no `modifies` clause.
+
+The order must match the compiler-resolved constant exactly. The source
+obligation checks the equality of the declared and extracted order alongside
+the scalar result and any update. This check alone establishes no
+happens-before relationship between threads. The atomic operation semantics
+are trusted at the Rust library boundary. Rattle checks the scalar transition
+over arbitrary old values. It does not execute a concurrent memory model.
+
+## Borrowed prefix results
+
+A reader taking `(count: usize, buf: &mut &'a [u8])` and returning
+`Result<&'a [u8], E>` can specify success and cursor length.
+
+```rust
+#[contract(
+    modifies(buf),
+    ensures(result == (count <= old(buf.len))
+        && buf.len == if result { old(buf.len) - count } else { old(buf.len) })
+)]
+```
+
+In this fragment `result` is the success flag. The compiler adapter requires
+the returned success value to be the prefix produced by `split_at(count)`.
+It admits only the matching suffix for a write through the exclusive cursor.
+The entry length ranges from zero through the target's `isize::MAX`. The count
+ranges over all `usize` values. A separate guard checks every executed split.
+Error payload fields and the contents of individual bytes are outside this
+logical signature.
+
+## Exclusive record updates
+
+For a flat record of integers and booleans with no destructor,
+`modifies(self)` or `modifies(record)` expands to all the fields of the
+exclusive input. Direct writes through that reference affect the named field
+on the current path. A return supplies every field, including those left
+unchanged. Each final field has a separate Rattle correspondence obligation.
+For a method returning `()` the contract refers only to parameters and
+state. Its generated scalar return is the constant zero and there is no
+contract symbol named `result`.

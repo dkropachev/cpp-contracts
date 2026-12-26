@@ -272,13 +272,15 @@ class CrossLanguageVerificationTests(unittest.TestCase):
                     ("rust-dev", units["bad_wrap_add_u32"]["target_id"]),
                     ("rust-dev", units["checked_add_u32"]["target_id"]),
                 ],
-                counterexamples={units["bad_wrap_add_u32"]["target_id"]: [1, 2]},
+                counterexamples={units["bad_wrap_add_u32"]["target_id"]: [1, 2],
+                                 units["checked_add_u32"]["target_id"]: [2**32 - 1, 1]},
             )
             fns = {f["target_id"]: f for f in neg_report["profiles"][0]["functions"]}
             self.assertEqual(fns[units["bad_min_u32"]["target_id"]]["outcome"], "unproved")
             self.assertEqual(fns[units["bad_wrap_add_u32"]["target_id"]]["outcome"], "violated")
             self.assertEqual(fns[units["bad_wrap_add_u32"]["target_id"]]["counterevidence"]["status"], "checked")
-            self.assertEqual(fns[units["checked_add_u32"]["target_id"]]["outcome"], "unsupported")
+            self.assertEqual(fns[units["checked_add_u32"]["target_id"]]["outcome"], "violated")
+            self.assertEqual(fns[units["checked_add_u32"]["target_id"]]["counterevidence"]["status"], "checked")
 
             # --- Incomplete dependency closure propagates to unsupported + incomplete source_to_model ---
             incomplete_bundle = copy.deepcopy(bundle)

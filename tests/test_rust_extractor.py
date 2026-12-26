@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from cpp_contracts.rust_frontend import (
     PINNED_NIGHTLY,
@@ -16,6 +17,7 @@ from cpp_contracts.rust_frontend import (
     ensure_driver_built,
     extract_rust_shared_input,
 )
+from cpp_contracts.rust_frontend.inventory import inventory_rust
 from cpp_contracts.shared.scalar import SharedUnsupported, check_unit_supported, generate_from_unit
 from cpp_contracts.shared.schema import validate_shared_input
 
@@ -27,6 +29,52 @@ class RustExtractorTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.driver_bin, cls.tc_info = ensure_driver_built(toolchain=PINNED_NIGHTLY)
+
+    def test_body_configuration_and_compiled_dependency_bindings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "dep/src").mkdir(parents=True)
+            (root / "Cargo.toml").write_text(
+                '[package]\nname="consumer"\nversion="0.1.0"\nedition="2021"\n'
+                '[dependencies]\ndep={path="dep"}\n'
+            )
+            (root / "dep/Cargo.toml").write_text(
+                '[package]\nname="dep"\nversion="0.1.0"\nedition="2021"\n'
+            )
+            (root / "dep/src/lib.rs").write_text("pub mod values;")
+            values = root / "dep/src/values.rs"
+            values.write_text("pub const N: u32 = 1;")
+            source = root / "src/lib.rs"
+            source.write_text("pub fn f(x:u32)->u32 { /* one */ x }\npub fn g(x:u32)->u32 { x }\n")
+            target = root / "target"
+            target.mkdir()
+
+            from cpp_contracts.incremental.keys import compute_proof_input_key
+
+            def extract():
+                bundle = extract_rust_shared_input(root / "Cargo.toml", package="consumer",
+                    driver_binary=self.driver_bin, target_dir=target, include_uncontracted=True)
+                profile = bundle["profiles"][0]
+                return {u["qualified_name"]: {**u, "proof_key": compute_proof_input_key(
+                    bundle, profile, u, tool_identity={}, verifier_identity={})["key"]}
+                    for u in profile["units"]}
+
+            first = extract()
+            source.write_text(source.read_text().replace("one", "two"))
+            changed = extract()
+            f1, f2 = first["consumer::f"]["freshness"], changed["consumer::f"]["freshness"]
+            self.assertEqual(f1["ir_fingerprint"], f2["ir_fingerprint"])
+            self.assertNotEqual(f1["source_fingerprint"], f2["source_fingerprint"])
+            self.assertNotEqual(first["consumer::f"]["proof_key"], changed["consumer::f"]["proof_key"])
+            self.assertEqual(first["consumer::g"]["proof_key"], changed["consumer::g"]["proof_key"])
+            values.write_text("pub const N: u32 = 345;")
+            dep = extract()["consumer::f"]
+            self.assertNotEqual(dep["freshness"]["dependency_fingerprint"], f2["dependency_fingerprint"])
+            with patch.dict(os.environ, {"RUSTFLAGS": "--cfg alternate_receipt"}):
+                configured = extract()["consumer::f"]
+            self.assertNotEqual(dep["source_receipt"]["rustc_args_sha256"],
+                                configured["source_receipt"]["rustc_args_sha256"])
 
     def test_workspace_builds_on_stable_and_extraction_needs_no_clang(self):
         # Verify in a clean subprocess that importing rust_frontend never loads Clang/inventory.
@@ -93,23 +141,23 @@ class RustExtractorTests(unittest.TestCase):
                 self.assertIn("src/main.rt", files)
                 self.assertIn("antt/src/Lib.antt", files)
 
-            # Wrapping add uses modulo-2^bits; plain checked add preserves panic-on-overflow and is refused!
+            # Wrapping add uses modulo-2^bits; checked add proves a separate assertion before the wrapped result.
             wrap_expr = units["member_a::wrap_add_u32"]["body"]["statements"][0]["value"]
             self.assertEqual(wrap_expr["domain"]["overflow"], "modulo-2^bits")
             self.assertEqual(wrap_expr["outcomes"], ["normal"])
             self.assertEqual(wrap_expr["requires"], [])
 
-            checked_expr = units["member_a::checked_add_u32"]["body"]["statements"][0]["value"]
-            self.assertEqual(checked_expr["domain"]["overflow"], "panic-on-overflow")
-            self.assertIn("panic", checked_expr["outcomes"])
-            self.assertIn("no-unsigned-overflow", checked_expr["requires"])
-            with self.assertRaisesRegex(SharedUnsupported, "overflow-checked"):
-                generate_from_unit(
-                    units["member_a::checked_add_u32"],
-                    Path(tmp) / "gen-checked",
-                    Path("/opt/rattle/rattle"),
-                    Path("/opt/rattle/antt"),
-                )
+            checked = units["member_a::checked_add_u32"]
+            assertion = checked["body"]["statements"][0]
+            self.assertEqual(assertion["op"], "assert")
+            self.assertEqual(assertion["failure"], "panic")
+            self.assertEqual(assertion["condition"]["op"], "fits")
+            self.assertEqual(assertion["condition"]["operator"], "+")
+            self.assertEqual(assertion["then"]["value"]["domain"]["overflow"], "modulo-2^bits")
+            project = Path(tmp) / "gen-checked"
+            generate_from_unit(checked, project, Path("/opt/rattle/rattle"), Path("/opt/rattle/antt"))
+            self.assertIn("(guard (fits_add", (project / "specs/Lib.antt").read_text())
+            self.assertIn("(safe p0 p1) &&", (project / "antt/src/Lib.antt").read_text())
 
             # Unsupported constructs fail closed explicitly
             self.assertEqual(units["member_a::unsafe_id"]["extraction_status"], "unsupported")
@@ -165,6 +213,38 @@ class RustExtractorTests(unittest.TestCase):
             )
             b_names = [u["qualified_name"] for u in b_bundle["profiles"][0]["units"]]
             self.assertEqual(b_names, ["member_b::double_u32"])
+
+    def test_inventory_separates_body_support_from_annotation_and_profile_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            selection = dict(package="member_a", profile="dev", target_dir=Path(tmp) / "target",
+                             driver_binary=self.driver_bin, declared_profiles=["rust-release"])
+            manifest = FIXTURE_WORKSPACE / "Cargo.toml"
+            inventory = inventory_rust(manifest, **selection)
+            self.assertEqual(inventory, inventory_rust(manifest, **selection))
+            selected, other = inventory["profiles"]
+            self.assertEqual(other["status"], "unexamined")
+            self.assertIsNone(other["counts"])
+            rows = {row["qualified_name"]: row for row in selected["definitions"]}
+            self.assertEqual(selected["counts"], {
+                "definitions": 11, "supported": 7, "unsupported": 4, "pending": 1, "ready": 10,
+            })
+            self.assertEqual(len(rows), inventory["invocation"]["definition_count"])
+            self.assertIn("--crate-name", inventory["invocation"]["rustc_args"])
+            self.assertEqual(rows["member_a::helper"]["annotation"], "pending")
+            self.assertEqual(rows["member_a::helper"]["body_support"], "supported")
+            self.assertEqual(rows["member_a::checked_add_u32"]["body_support"], "supported")
+            self.assertIsNone(rows["member_a::checked_add_u32"]["reason"])
+            self.assertEqual(rows["member_a::calls_helper"]["dependencies"][0]["target_id"],
+                             rows["member_a::helper"]["target_id"])
+            self.assertNotEqual(rows["member_a::alpha::pick"]["target_id"],
+                                rows["member_a::beta::pick"]["target_id"])
+            with self.assertRaisesRegex(RustExtractionError, "warm Cargo cache"):
+                inventory_rust(manifest, force_rebuild=False, **selection)
+            alt = inventory_rust(manifest, **selection, features=["alt_impl"], no_default_features=True)
+            variant = next(r for r in alt["profiles"][0]["definitions"]
+                           if r["qualified_name"] == "member_a::feature_selected")
+            self.assertEqual(variant["source_receipt"]["features"], ["alt_impl"])
+            self.assertNotEqual(variant["source"], rows["member_a::feature_selected"]["source"])
 
     def test_metadata_version_and_driver_toolchain_mismatch_diagnostics(self):
         with self.assertRaisesRegex(RustContractError, "unsupported Rust contract metadata version"):

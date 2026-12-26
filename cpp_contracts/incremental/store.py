@@ -45,11 +45,32 @@ def _validate_storable_result(fn_result, proof_scope):
     stages = fn_result.get("evidence_stages") or {}
     if stages.get("source_contract", {}).get("status") != "checked":
         raise EvidenceStoreError("cannot store evidence without a checked source_contract receipt")
+    checks = fn_result.get("checks") or {}
+    source = stages.get("source_to_model") or {}
+    kernel = checks.get("source_contract_kernel") or {}
+    if (source.get("status") != "checked" or not source.get("receipt")
+            or checks.get("source_contract", {}).get("status") != "checked"
+            or kernel.get("status") != "checked"
+            or not re.fullmatch("[0-9a-f]{64}", kernel.get("log_sha256") or "")
+            or kernel["log_sha256"] != stages["source_contract"].get("kernel_log_sha256")):
+        raise EvidenceStoreError("missing source binding or checked kernel receipt")
     if proof_scope == "full":
         if outcome not in {"proved", "conditional"}:
             raise EvidenceStoreError(f"cannot store non-passing outcome {outcome!r} as reusable checked evidence")
         if stages.get("ir_to_rattle_mir", {}).get("status") != "checked":
             raise EvidenceStoreError("cannot store full-scope evidence without a checked ir_to_rattle_mir receipt")
+        mir = stages["ir_to_rattle_mir"]
+        retained = mir.get("retained_artifacts")
+        action = checks.get("backend_action_graph", {})
+        proof = checks.get("ir_to_rattle_mir", {})
+        if (proof.get("status") != "checked" or action.get("status") != "checked"
+                or not mir.get("selected_verdict") or mir["selected_verdict"] != action.get("selected_verdict")
+                or not isinstance(retained, dict) or retained != proof.get("retained_artifacts")
+                or set(retained) != {"checked-artifacts/checked" + ext for ext in ("", ".verdict", ".theorem")}
+                or any(not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
+                       for digest in retained.values())
+                or retained["checked-artifacts/checked"] != retained["checked-artifacts/checked.verdict"]):
+            raise EvidenceStoreError("missing checked verdict or retained MIR artifacts")
     else:
         # Source-contract-only evidence is strictly scoped to proof_scope="source-contracts"
         # and retains outcome="unproved" so it can never produce a proved verdict or satisfy full scope.
@@ -153,16 +174,11 @@ def lookup_checked_evidence(store_dir, key_info, *, required_proof_scope):
     if record.get("proof_scope") != required_proof_scope:
         return None, f"proof_scope mismatch: stored {record.get('proof_scope')!r}, need {required_proof_scope!r}"
 
-    stages = record.get("evidence_stages") or {}
-    if stages.get("source_contract", {}).get("status") != "checked":
-        return None, "stored evidence lacks checked source_contract receipt"
-    if required_proof_scope == "full":
-        if record.get("outcome") not in {"proved", "conditional"}:
-            return None, f"stored outcome {record.get('outcome')!r} is not reusable"
-        if stages.get("ir_to_rattle_mir", {}).get("status") != "checked":
-            return None, "stored evidence lacks checked ir_to_rattle_mir receipt"
-    else:
-        if record.get("outcome") != "unproved":
-            return None, f"stored outcome {record.get('outcome')!r} is invalid for source-contracts scope"
+    try:
+        _validate_storable_result(record, required_proof_scope)
+        if any(not record.get(k) for k in ("target_id", "qualified_name", "language", "obligations")):
+            return None, "missing stored target or obligations"
+    except (EvidenceStoreError, AttributeError, TypeError, KeyError) as error:
+        return None, f"incomplete stored evidence: {error}"
 
     return {**record, "evidence_path": str(path)}, None

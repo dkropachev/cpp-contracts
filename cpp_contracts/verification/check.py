@@ -39,11 +39,11 @@ _dependency_cache = ContextVar("dependency_cache", default=None)
 
 
 @contextmanager
-def _fresh_dependency_cache(directory, *, by_preset=False):
+def _fresh_dependency_cache(directory, *, by_preset=False, suite=False):
     """Share Bazel dependencies only between projects in this verification."""
     root = Path(directory).resolve()
     with TemporaryDirectory(prefix="bazel-deps-", dir=root.parent) as cache:
-        token = _dependency_cache.set((root, cache, by_preset))
+        token = _dependency_cache.set((root, cache, by_preset, suite))
         try:
             yield
         finally:
@@ -54,12 +54,44 @@ def _dependency_arguments(project, backend):
     scope = _dependency_cache.get()
     if scope is None:
         return []
-    root, cache, by_preset = scope
+    root, cache, by_preset, suite = scope
     if project.parent != (root / backend.preset if by_preset else root):
         return []
     # The separate kernel check reads intermediate proof directories that
     # Bazel's default top-level download policy can leave unmaterialized.
-    return ["--disk_cache=" + cache, "--remote_download_outputs=all"]
+    args = ["--disk_cache=" + cache, "--remote_download_outputs=all"]
+    if suite:
+        return ["--repository_cache=" + str(Path(cache) / "downloads")]
+    return args
+
+
+def _bazel_project(project, inputs):
+    """Keep each case in a distinct package of a fresh, private suite workspace."""
+    scope = _dependency_cache.get()
+    if scope is None or not scope[3] or project.parent != scope[0]:
+        return project, project / "bazel-output", ""
+    if not re.fullmatch(r"[a-f0-9]{64}", project.name):
+        raise VerificationError("suite package must use the proof binding fingerprint")
+    scratch = Path(scope[1])
+    workspace = scratch / "workspace"
+    workspace.mkdir(exist_ok=True)
+    module = workspace / "MODULE.bazel"
+    if not module.exists():
+        shutil.copyfile(project / module.name, module)
+    destination = workspace / project.name
+    destination.mkdir()
+    for relative in inputs:
+        target = destination / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(project / relative, target)
+    _check_bazel_inputs(workspace, project.name, inputs)
+    return workspace, scratch / "output", project.name
+
+
+def _check_bazel_inputs(workspace, package, inputs):
+    if package and (file_hash(workspace / "MODULE.bazel") != inputs["MODULE.bazel"]
+                    or snapshot(workspace / package) != inputs):
+        raise VerificationError("Bazel suite inputs differ from the generated proof project")
 
 
 def file_hash(path):
@@ -239,19 +271,24 @@ class ProofTools:
         # successful standalone source contract cannot replace this MIR proof.
         if proof_scope == "full":
             cache_args = _dependency_arguments(project, self.backend)
+            workspace, output_root, package = _bazel_project(project, before)
+            label = f"//{package}:checked"
+            bazel = [self.bazel, "--batch", "--ignore_all_rc_files", "--output_user_root=" + str(output_root)]
             checks["ir_to_rattle_mir"] = invoke(
-                [self.bazel, "--batch", "--ignore_all_rc_files", "--output_user_root=" + str(project / "bazel-output"),
+                [*bazel,
                  "build", "--repo_contents_cache=", "--define=checked=off",
-                 *cache_args, *build_resource_arguments(self.build_resources), "//:checked"],
-                project, project / "rattle.log", timeout=self.timeout)
+                 *cache_args, *build_resource_arguments(self.build_resources), label],
+                workspace, project / "rattle.log", timeout=self.timeout)
         else:
             checks["ir_to_rattle_mir"] = {"status": "unproved", "reason": "source-contract assessment only; MIR was not checked"}
         if before != snapshot(project, proof_scope=proof_scope):
             raise VerificationError("generated inputs changed during proof checking")
-        output = project / "bazel-bin/checked"
-        theorem = project / "bazel-bin/checked.theorem"
         if checks["ir_to_rattle_mir"]["status"] == "checked":
-            verdict = project / "bazel-bin/checked.verdict"
+            _check_bazel_inputs(workspace, package, before)
+            binaries = workspace / "bazel-bin" / package
+            output = binaries / "checked"
+            theorem = binaries / "checked.theorem"
+            verdict = binaries / "checked.verdict"
             if any(not p.is_file() or not p.stat().st_size for p in (output, theorem, verdict)):
                 raise VerificationError("successful Rattle invocation produced no executable/theorem/verdict")
             if file_hash(output) != file_hash(verdict):
@@ -259,21 +296,22 @@ class ProofTools:
             graph = project / "rattle-actions.json"
             stderr = project / "rattle-actions.stderr.log"
             capture = invoke(
-                [self.bazel, "--batch", "--ignore_all_rc_files", "--output_user_root=" + str(project / "bazel-output"),
+                [*bazel,
                  "aquery", "--repo_contents_cache=", "--define=checked=off", "--output=jsonproto", "--include_artifacts=true",
-                 "--include_commandline=true", "--include_param_files=true", "deps(//:checked)"],
-                project, graph, timeout=self.timeout, stderr_log=stderr)
+                 "--include_commandline=true", "--include_param_files=true", f"deps({label})"],
+                workspace, graph, timeout=self.timeout, stderr_log=stderr)
             capture.update(stderr_log=str(stderr), stderr_log_sha256=file_hash(stderr))
             checks["backend_action_graph"] = capture
             if capture["status"] == "checked":
                 try:
                     capture["selected_verdict"] = validate_verdict_action_graph(
-                        graph, self.backend, require_no_cache=bool(cache_args))
+                        graph, self.backend, package=package, require_no_cache=bool(cache_args))
                 except ValueError as error:
                     capture.update(status="tool-error", reason=str(error))
+            _check_bazel_inputs(workspace, package, before)
             if before != snapshot(project, proof_scope=proof_scope):
                 raise VerificationError("generated inputs changed during backend capture")
-            checks["ir_to_rattle_mir"]["artifacts"] = {str(p.relative_to(project)): file_hash(p) for p in (output, theorem, verdict)}
+            checks["ir_to_rattle_mir"]["artifacts"] = {str(p.relative_to(workspace)): file_hash(p) for p in (output, theorem, verdict)}
             # Bazel convenience links contain absolute container paths. Retain
             # regular files so a later host-side audit can inspect the actual
             # artifacts after the proof container has gone away.
@@ -283,7 +321,7 @@ class ProofTools:
             for path in (output, theorem, verdict):
                 destination = retained / path.name
                 shutil.copyfile(path, destination)
-                expected = checks["ir_to_rattle_mir"]["artifacts"][str(path.relative_to(project))]
+                expected = checks["ir_to_rattle_mir"]["artifacts"][str(path.relative_to(workspace))]
                 if file_hash(destination) != expected or file_hash(path) != expected:
                     raise VerificationError("checked artifact changed during retention")
                 receipts[str(destination.relative_to(project))] = expected

@@ -138,3 +138,46 @@ the source assessor and emits an always-unproved component summary. Its four
 ready callers, four pending callback annotations, twelve retained bodies and
 unexamined profiles remain component scope; synthetic consumer tests are not
 suite evidence.
+
+## Cargo safety suites
+
+Run `cargo contracts inventory` on the package and feature selection of
+interest. Use the `target_id` and profile ID for each compiler-selected
+definition. The Rust runner uses the same immutable `Case` and `Suite`
+types as C++ and validates them with `suite.validate(language="rust")`.
+C++ suites still reject Rust IDs and vice versa.
+
+For a clean Cargo workspace, pass `--suite plan.json --counterexamples
+witnesses.json` to `cargo contracts verify` with the normal verifier
+arguments. Use one package and profile per invocation. Supply the same suite
+plan fields as the C++ command, with `rustc:` IDs and Cargo profiles such
+as `rust-dev`. The witness file maps each negative target ID to its concrete
+argument array. Include exactly one entry per negative case. Each area needs
+a positive case. Set `require_negative_per_area` to true for production
+suites. The suite owns selection and requires fresh full verification.
+Do not combine this flag with source-component mode or an evidence store.
+
+The Python entry point is `cpp_contracts.suites.rust.run_rust_suite`.
+Pass a suite, workspace manifest, toolchain lock, fresh output directory
+under the workspace's `build/`, concrete `ProofTools`, a `counterexamples`
+mapping and the Cargo extraction options. Its `report.json` retains each
+case's expectation, actual outcome, binding, proof stages and counterevidence.
+The adjacent `inventory.json` retains the selected definition inventory,
+including pending and unsupported definitions outside the cases. Generated
+AnTT and Rattle inputs and logs are under `verification/`. Proof projects
+share a temporary Bazel cache only within this invocation.
+
+A passing suite can contain expected checked violations. It establishes the
+declared safety cases only. The shared verification report preserves the
+violations, and unexamined profiles and progress obligations remain open.
+
+### Rust suite workspaces
+
+For each fresh Rust suite the verifier constructs a temporary Bazel workspace
+and puts each generated project in a package named by its full proof binding
+fingerprint. Only dependencies in the same invocation can share build
+outputs. Input snapshots cover the original project and the workspace copy.
+The action graph must select exactly the verdict and output path for that
+package. The executable, theorem and verdict are copied out and hashed
+before the workspace is removed. Standalone checks still select the root
+package. A source-only check never supplies a full suite verdict.

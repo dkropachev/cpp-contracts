@@ -19,8 +19,9 @@ KINDS = {
     "checked-verification", "source-contract-assessment", "verification-ir", "ci-baseline", "ci-test-execution",
     "source-suite-plan", "source-proof-suite", "proof-resource-preflight", "durable-inventory-reference",
     "shared-verification-input", "shared-verification-report", "incremental-verification-index",
+    "rust-function-inventory", "rust-proof-suite",
 } | WAVE1_ASSESSMENT_KINDS
-PROOF_KINDS = {"checked-verification", "source-contract-assessment", "source-proof-suite", "shared-verification-report"}
+PROOF_KINDS = {"rust-proof-suite", "checked-verification", "source-contract-assessment", "source-proof-suite", "shared-verification-report"}
 INCOMPLETE_OMITTED_KINDS = PROOF_KINDS | {"incremental-verification-index"} | WAVE1_ASSESSMENT_KINDS
 
 _OUTCOME_RANK = {
@@ -251,6 +252,18 @@ def overview(report, ir=None, shared_input=None):
     if isinstance(result.get("progress"), dict):
         if result["progress"].get("discharged_by_safety_suite") is True or result["progress"].get("discharged_by_safety") is True:
             raise RunError("safety verification cannot discharge progress")
+    if kind == "rust-proof-suite":
+        cases = objects(report.get("cases"), "Rust suite cases")
+        if (not cases or type(report.get("passed")) is not bool
+                or any(type(c.get("passed")) is not bool or c.get("outcome") not in OUTCOMES
+                       or (c["passed"] and c["outcome"] != c.get("expected_outcome")) for c in cases)
+                or report["passed"] != all(c["passed"] for c in cases)):
+            raise RunError("inconsistent Rust suite verdicts")
+        result.update(language="rust", status="passed" if report["passed"] else "incomplete",
+                      cases=[{"case": c, "status": "passed" if c["passed"] else "incomplete",
+                              "verification": {"outcome": c["outcome"]}, "reason": c.get("reason")}
+                             for c in cases])
+        result["progress"] = {**report["progress"], "status": "unproved"}
     if kind == "source-suite-plan":
         if not isinstance(report.get("suite"), dict):
             raise RunError("suite plan requires its declarative suite")
@@ -335,6 +348,21 @@ def overview(report, ir=None, shared_input=None):
         if profile.get("status") not in PROFILE_STATES:
             raise RunError("unknown profile status")
         row = {"id": profile["id"], "status": profile["status"], "reason": profile.get("reason")}
+        if kind in {"rust-function-inventory", "rust-proof-suite"}:
+            result["language"] = "rust"
+            counts = profile.get("counts")
+            if profile["status"] == "extracted":
+                fields = ("definitions", "supported", "unsupported", "pending", "ready")
+                if (not isinstance(counts, dict)
+                        or any(type(counts.get(k)) is not int or counts[k] < 0 for k in fields)
+                        or counts["supported"] + counts["unsupported"] != counts["definitions"]
+                        or counts["pending"] + counts["ready"] != counts["definitions"]):
+                    raise RunError("inconsistent Rust inventory counts")
+                row["function_count"] = counts["definitions"]
+                row["body_support"] = {k: counts[k] for k in ("supported", "unsupported")}
+                row["annotations"] = {k: counts[k] for k in ("pending", "ready")}
+            elif counts is not None:
+                raise RunError("only extracted Rust profiles can supply counts")
         if kind == "shared-verification-input":
             units = objects(profile.get("units"), "profile units")
             row["function_count"] = len(units)
@@ -903,6 +931,8 @@ def render_text(report):
             text = "  " + profile["id"] + ": " + profile["status"]
             if "function_count" in profile:
                 text += ", " + str(profile["function_count"]) + " functions"
+            if "body_support" in profile:
+                text += ", bodies " + ", ".join(f"{k}={v}" for k, v in profile["body_support"].items())
             if "annotations" in profile:
                 text += ", annotations " + ", ".join(f"{key}={value}" for key, value in profile["annotations"].items())
             if "proof_outcomes" in profile:

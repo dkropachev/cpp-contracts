@@ -152,8 +152,11 @@ def _stub_check_result(proof_scope="full", *, passing=True):
         "outcome": outcome,
         "checks": {
             "source_contract": {"status": sc_status},
-            "source_contract_kernel": {"status": sc_status},
-            "ir_to_rattle_mir": {"status": mir_status},
+            "source_contract_kernel": {"status": sc_status, "log_sha256": "a" * 64},
+            "ir_to_rattle_mir": {"status": mir_status, "retained_artifacts": {
+                "checked-artifacts/checked" + ext: "b" * 64 for ext in ("", ".verdict", ".theorem")
+            }},
+            "backend_action_graph": {"status": mir_status, "selected_verdict": {"target": "//:checked"}},
         },
         "generated_inputs": {},
     }
@@ -464,16 +467,23 @@ class IncrementalSelectionAndReuseTests(unittest.TestCase):
                 "language": "rust",
                 "annotation_status": "ready",
                 "outcome": "proved",
-                "checks": {"source_contract": {"status": "checked"}, "ir_to_rattle_mir": {"status": "checked"}},
-                "evidence_stages": {
-                    "source_to_model": {"status": "checked"},
-                    "source_contract": {"status": "checked"},
-                    "ir_to_rattle_mir": {"status": "checked"},
-                },
                 "obligations": {"source_contract": "a", "ir_to_rattle_mir": "b"},
                 "binding": {"fingerprint": hex64("b")},
             }
+            from cpp_contracts.shared.verify import _stage_summary
+            good_res["checks"] = _stub_check_result()["checks"]
+            good_res["evidence_stages"] = _stage_summary(u_min, good_res["checks"], "full")
             saved = store_checked_evidence(store, key_full, good_res, proof_scope="full")
+            original = saved.read_text()
+            for stage, key in (("ir_to_rattle_mir", "selected_verdict"), ("ir_to_rattle_mir", "retained_artifacts"),
+                               ("source_contract", "kernel_log_sha256"), ("source_to_model", "receipt")):
+                incomplete = json.loads(original)
+                del incomplete["evidence_stages"][stage][key]
+                del incomplete["record_sha256"]
+                incomplete["record_sha256"] = canonical_digest(incomplete)
+                saved.write_text(json.dumps(incomplete))
+                self.assertIsNone(lookup_checked_evidence(store, key_full, required_proof_scope="full")[0])
+            saved.write_text(original)
             hit, reason = lookup_checked_evidence(store, key_full, required_proof_scope="full")
             self.assertIsNotNone(hit)
             self.assertIsNone(reason)
@@ -486,15 +496,11 @@ class IncrementalSelectionAndReuseTests(unittest.TestCase):
                 "language": "rust",
                 "annotation_status": "ready",
                 "outcome": "unproved",
-                "checks": {"source_contract": {"status": "checked"}, "ir_to_rattle_mir": {"status": "unproved"}},
-                "evidence_stages": {
-                    "source_to_model": {"status": "checked"},
-                    "source_contract": {"status": "checked"},
-                    "ir_to_rattle_mir": {"status": "unproved"},
-                },
                 "obligations": {"source_contract": "a", "ir_to_rattle_mir": None},
                 "binding": {"fingerprint": hex64("sc")},
             }
+            sc_res["checks"] = _stub_check_result("source-contracts")["checks"]
+            sc_res["evidence_stages"] = _stage_summary(u_min, sc_res["checks"], "source-contracts")
             store_checked_evidence(store, key_sc, sc_res, proof_scope="source-contracts")
             hit_sc, reason_sc = lookup_checked_evidence(store, key_sc, required_proof_scope="source-contracts")
             self.assertIsNotNone(hit_sc)
@@ -659,7 +665,7 @@ class IncrementalSelectionAndReuseTests(unittest.TestCase):
                 )
             self.assertFalse(fresh_store.exists())
 
-            def fake_generate(unit, project, rattle_root, antt_root):
+            def fake_generate(unit, project, rattle_root, antt_root, *, callee_proofs=None):
                 proj = Path(project)
                 (proj / "antt/src").mkdir(parents=True, exist_ok=True)
                 (proj / "src").mkdir(parents=True, exist_ok=True)
