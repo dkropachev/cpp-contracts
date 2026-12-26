@@ -46,7 +46,7 @@ sidecar linting, and IR extraction — no Rust toolchain is required.
 Install the pinned nightly toolchain and components for MIR extraction:
 
 ```sh
-rustup toolchain install nightly-2026-08-20 --component rustc-dev llvm-tools-preview rust-src
+rustup toolchain install nightly-2026-08-20 --component rustc-dev --component llvm-tools-preview --component rust-src
 cargo +nightly-2026-08-20 install --path rust/driver
 cargo +stable install --path rust/cargo-contracts
 ```

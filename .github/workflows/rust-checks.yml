@@ -76,7 +76,7 @@ jobs:
       - name: Install pinned nightly toolchain with rustc-dev (no Clang)
         run: |
           rustup toolchain install nightly-2026-08-20 --profile minimal \
-            --component rustc-dev llvm-tools-preview rust-src
+            --component rustc-dev --component llvm-tools-preview --component rust-src
       - name: Build pinned rustc_driver helper
         run: cargo +nightly-2026-08-20 build --manifest-path rust/driver/Cargo.toml
       - name: Run Rust MIR extraction test in clean interpreter (no Clang or C++ inventory import)
@@ -99,7 +99,7 @@ jobs:
       - name: Install pinned nightly toolchain with rustc-dev (no Clang)
         run: |
           rustup toolchain install nightly-2026-08-20 --profile minimal \
-            --component rustc-dev llvm-tools-preview rust-src
+            --component rustc-dev --component llvm-tools-preview --component rust-src
       - name: Build Rust driver and cargo-contracts CLI
         run: |
           cargo +nightly-2026-08-20 build --manifest-path rust/driver/Cargo.toml

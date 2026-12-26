@@ -53,7 +53,7 @@ jobs:
       - name: Install pinned nightly extractor components (no Clang)
         run: |
           rustup toolchain install nightly-2026-08-20 --profile minimal \
-            --component rustc-dev llvm-tools-preview rust-src
+            --component rustc-dev --component llvm-tools-preview --component rust-src
       - name: Install cpp-contracts-rustc-driver and cargo-contracts
         env:
           CPP_CONTRACTS_VERSION: v0.1.0
@@ -115,7 +115,7 @@ jobs:
       - name: Install pinned nightly extractor components
         run: |
           rustup toolchain install nightly-2026-08-20 --profile minimal \
-            --component rustc-dev llvm-tools-preview rust-src
+            --component rustc-dev --component llvm-tools-preview --component rust-src
       - name: Install cpp-contracts-rustc-driver and cargo-contracts
         env:
           CPP_CONTRACTS_VERSION: v0.1.0

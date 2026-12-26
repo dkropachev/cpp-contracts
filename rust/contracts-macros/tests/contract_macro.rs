@@ -58,21 +58,41 @@ fn valid_contract_functions_compile_and_execute_without_runtime_overhead() {
     assert_eq!(inc_u32(u32::MAX), 0);
 }
 
-fn run_rustc_snippet(name: &str, code: &str) -> std::process::Output {
+fn find_macro_lib() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let target_dir = PathBuf::from(std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| {
         manifest_dir.join("target").to_string_lossy().into_owned()
     }));
-    // Find the compiled proc-macro dylib (.so) in deps
-    let deps_dir = target_dir.join("debug").join("deps");
-    let macro_lib = fs::read_dir(&deps_dir)
-        .expect("deps dir must exist")
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .find(|p| {
-            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            fname.starts_with("libcpp_contracts_macros") && fname.ends_with(".so")
-        })
-        .expect("proc-macro shared library must exist");
+    let debug_dir = target_dir.join("debug");
+    fn search(dir: &std::path::Path) -> Option<PathBuf> {
+        let entries = fs::read_dir(dir).ok()?;
+        let mut subdirs = Vec::new();
+        for entry in entries.filter_map(|e| e.ok()) {
+            let path = entry.path();
+            if path.is_dir() {
+                subdirs.push(path);
+            } else if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+                if fname.starts_with("libcpp_contracts_macros")
+                    && (fname.ends_with(".so") || fname.ends_with(".dylib"))
+                {
+                    return Some(path);
+                }
+            }
+        }
+        for sub in subdirs {
+            if let Some(found) = search(&sub) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    search(&debug_dir).unwrap_or_else(|| {
+        panic!("proc-macro shared library not found under {}", debug_dir.display())
+    })
+}
+
+fn run_rustc_snippet(name: &str, code: &str) -> std::process::Output {
+    let macro_lib = find_macro_lib();
 
     let tmp_dir = std::env::temp_dir().join(format!(
         "cpp-contracts-macro-test-{}-{name}",
@@ -176,19 +196,7 @@ fn rejects_malformed_clauses_duplicate_annotations_and_unsupported_positions() {
 
 #[test]
 fn metadata_survives_expansion_attached_to_function() {
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let target_dir = PathBuf::from(std::env::var("CARGO_TARGET_DIR").unwrap_or_else(|_| {
-        manifest_dir.join("target").to_string_lossy().into_owned()
-    }));
-    let deps_dir = target_dir.join("debug").join("deps");
-    let macro_lib = fs::read_dir(&deps_dir)
-        .unwrap()
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .find(|p| {
-            let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            fname.starts_with("libcpp_contracts_macros") && fname.ends_with(".so")
-        })
-        .unwrap();
+    let macro_lib = find_macro_lib();
 
     let tmp_dir = std::env::temp_dir().join(format!("cpp-contracts-expand-{}", std::process::id()));
     let _ = fs::remove_dir_all(&tmp_dir);
