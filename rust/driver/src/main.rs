@@ -154,6 +154,19 @@ fn span_to_json(tcx: TyCtxt<'_>, span: Span) -> Json {
     ])
 }
 
+// A fieldless, non-dropping enum with unsigned repr is observed by its
+// logical discriminant. Keep the mapping alongside the typed MIR receipt.
+fn enum_output<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<ty::AdtDef<'tcx>> {
+    let TyKind::Adt(def, args) = ty.kind() else { return None; };
+    (def.is_enum() && args.is_empty() && !def.has_dtor(tcx)
+        && def.variants().iter().all(|v| v.fields.is_empty())
+        && matches!(ty.discriminant_ty(tcx).kind(), TyKind::Uint(_))).then_some(*def)
+}
+
+fn output_type<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Json {
+    ty_to_json(tcx, if enum_output(tcx, ty).is_some() { ty.discriminant_ty(tcx) } else { ty })
+}
+
 fn ty_to_json<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Json {
     match ty.kind() {
         TyKind::Bool => Json::obj(vec![
@@ -830,6 +843,24 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         return Err("assignment to projected place (field/deref/index) is outside the scalar fragment".into());
                     }
                     let target_ty = self.body.local_decls[place.local].ty;
+                    if place.local == mir::RETURN_PLACE {
+                        if let Some(def) = enum_output(self.tcx, target_ty) {
+                            let Rvalue::Aggregate(kind, _) = rvalue else {
+                                return Err("enum result requires a direct constructor".into());
+                            };
+                            let mir::AggregateKind::Adt(_, variant, ..) = **kind else {
+                                return Err("expected an enum constructor".into());
+                            };
+                            local_env.insert(place.local, SymVal::Expr(Json::obj(vec![
+                                ("id", Json::Str(self.fresh_id())),
+                                ("op", Json::Str("literal".into())),
+                                ("source", span_to_json(self.tcx, stmt.source_info.span)),
+                                ("type", output_type(self.tcx, target_ty)),
+                                ("value", Json::Uint(def.discriminant_for_variant(self.tcx, variant).val)),
+                            ])));
+                            continue;
+                        }
+                    }
                     if *place == Place::from(mir::RETURN_PLACE) && target_ty.is_unit()
                         && matches!(rvalue, Rvalue::Use(Operand::Constant(_), _)) {
                         local_env.insert(place.local, SymVal::Expr(Json::obj(vec![
@@ -887,7 +918,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     ("id", Json::Str(self.fresh_id())),
                     ("op", Json::Str("return".into())),
                     ("source", span_to_json(self.tcx, term.source_info.span)),
-                    ("type", ty_to_json(self.tcx, self.body.return_ty())),
+                    ("type", output_type(self.tcx, self.body.return_ty())),
                     ("value", ret_val),
                 ];
                 let mut state = BTreeMap::new();
@@ -977,7 +1008,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             ("id", Json::Str(self.fresh_id())),
                             ("op", Json::Str("if".into())),
                             ("source", span_to_json(self.tcx, span)),
-                            ("type", ty_to_json(self.tcx, self.body.return_ty())),
+                            ("type", output_type(self.tcx, self.body.return_ty())),
                             ("condition", condition),
                             ("then", arm(self, bits, target)?),
                             ("else", cases),
@@ -1011,7 +1042,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         ("id", Json::Str(self.fresh_id())),
                         ("op", Json::Str("if".into())),
                         ("source", span_to_json(self.tcx, term.source_info.span)),
-                        ("type", ty_to_json(self.tcx, self.body.return_ty())),
+                        ("type", output_type(self.tcx, self.body.return_ty())),
                         ("condition", cond),
                         ("then", then_stmt),
                         ("else", else_stmt),
@@ -1075,7 +1106,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     ("id", Json::Str(self.fresh_id())),
                     ("op", Json::Str("assert".into())),
                     ("source", span_to_json(self.tcx, term.source_info.span)),
-                    ("type", ty_to_json(self.tcx, self.body.return_ty())),
+                    ("type", output_type(self.tcx, self.body.return_ty())),
                     ("condition", condition),
                     ("failure", Json::Str("panic".into())),
                     ("then", next),
@@ -1563,7 +1594,13 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
             ("source", span_to_json(tcx, pspan)),
         ]));
     }
-    let ret_ty_json = ty_to_json(tcx, sig.output());
+    let ret_ty_json = output_type(tcx, sig.output());
+    let result_variants = enum_output(tcx, sig.output()).map_or(Json::Null, |def| {
+        Json::Arr(def.variants().iter_enumerated().map(|(index, variant)| Json::obj(vec![
+            ("name", Json::Str(variant.name.to_string())),
+            ("tag", Json::Uint(def.discriminant_for_variant(tcx, index).val)),
+        ])).collect())
+    });
 
     let mut extraction_status = "extracted";
     let mut unsupported_reason: Option<String> = None;
@@ -1660,6 +1697,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         ("cleanups", Json::Arr(cleanups)),
         ("unrolled_backedges", Json::Uint(unrolled as u128)),
         ("result_type", ret_ty_json),
+        ("result_variants", result_variants),
         ("extraction_status", Json::Str(extraction_status.into())),
         (
             "unsupported_reason",

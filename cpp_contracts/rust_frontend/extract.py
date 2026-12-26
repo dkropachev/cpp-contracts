@@ -516,6 +516,7 @@ def extract_rust_shared_input(
                 "def_path": fn["def_path"],
                 "def_hash": fn["def_hash"],
                 "parameter_projections": fn["projections"],
+                "result_variants": fn["result_variants"],
                 "mutable_parameters": fn["mutable_parameters"],
                 "atomic_event": fn["atomic_event"],
                 "cursor_split": fn["cursor_split"],

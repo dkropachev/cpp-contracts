@@ -120,6 +120,30 @@ pub fn classify(n: i32) -> u8 {
             self.assertIn("p0 == 4294967294u32", source)
             self.assertIn("p0 == 4294967295u32", source)
 
+    def test_unsigned_enum_output_uses_logical_discriminant(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            units = self.extract(root, """
+#[repr(u8)]
+pub enum Kind { Value = 9, Missing = 2 }
+#[contract(ensures(result == if n < 0 { 2 } else { 9 }))]
+pub fn classify(n: i32) -> Kind {
+    if n < 0 { Kind::Missing } else { Kind::Value }
+}
+#[repr(u8)]
+pub enum Payload { Empty, Value(u8) }
+pub fn invalid(n: u8) -> Payload { Payload::Value(n) }
+""")
+            unit = units["classify"]
+            self.assertEqual(unit["source_receipt"]["result_variants"],
+                             [{"tag": 9, "name": "Value"}, {"tag": 2, "name": "Missing"}])
+            self.assertEqual(unit["result_type"]["source_type"], "u8")
+            self.assertEqual(units["invalid"]["extraction_status"], "unsupported")
+            generate_from_unit(unit, root / "classify", root, root)
+            code = (root / "classify/src/main.rt").read_text()
+            self.assertIn("return 2u8;", code)
+            self.assertIn("return 9u8;", code)
+
     def test_shared_enum_observes_only_the_live_tag(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
