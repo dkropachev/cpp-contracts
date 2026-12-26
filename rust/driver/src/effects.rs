@@ -143,6 +143,7 @@ fn value<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, expr: &Rvalue<'tcx>) -> Opt
         Rvalue::BinaryOp(
             op @ (BinOp::Eq
             | BinOp::Ne
+            | BinOp::BitAnd
             | BinOp::Lt
             | BinOp::Gt
             | BinOp::Div
@@ -288,11 +289,17 @@ pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
         .args_iter()
         .any(|a| matches!(body.local_decls[a].ty.kind(),TyKind::Ref(_,_,m) if m.is_mut()));
     let returns_enum = matches!(result.kind(), TyKind::Adt(def, _) if def.is_enum());
+    let initializer =
+        body.arg_count == 0 && matches!(result.kind(), TyKind::Adt(def, _) if def.is_struct());
     let relevant = || {
         body.basic_blocks.indices().any(|bb| {
         if sync::event(tcx,body,bb).is_some() { return true; }
         let TerminatorKind::Call{func,..} = &body.basic_blocks[bb].terminator().kind else {return false;};
-        matches!(func.ty(body,tcx).kind(),TyKind::FnDef(id,_) if tcx.def_path_str(*id)=="std::mem::forget")
+        matches!(func.ty(body,tcx).kind(),TyKind::FnDef(id,_) if matches!(
+            tcx.def_path_str(*id).as_str(),
+            "std::mem::forget" | "std::sync::atomic::Atomic::<u64>::fetch_or"
+            | "std::sync::atomic::Atomic::<u64>::fetch_and" | "std::sync::atomic::Atomic::<u64>::load"
+        ))
     })
     };
     let indexed = || {
@@ -320,7 +327,7 @@ pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
         tcx.def_kind(body.source.def_id()),
         rustc_hir::def::DefKind::Closure
     );
-    if !(mutable_input || returns_enum || returns_pair || is_closure)
+    if !(mutable_input || returns_enum || returns_pair || initializer || is_closure)
         && closures.is_empty()
         && !relevant()
         && !indexed()
