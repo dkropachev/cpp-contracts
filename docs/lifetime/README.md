@@ -1017,3 +1017,131 @@ reconstruction, a successful assignment and the selected callee bodies.
 The caller must bind the selected symbol, source extent, compiler and
 dependencies. An unsupported expression stops extraction. A successful
 local check provides no whole-program verdict.
+
+## Extended C++23 lifetime & IR extraction (templates, subobjects, intrusive lists, dispatch, unwinding)
+
+Issue #191 extends the schema-6 lifetime dialect with five additive,
+source-linked capabilities. Every construct retains strict AST-to-IR
+validation, `Lifetime.antt` algebra reification (`Reify`), independent
+finite-store Rattle lowering (`Emit`), and concrete reference execution
+(`LifetimeMachine`). Unsupported C++ constructs continue to fail closed as
+`unsupported` and propagate through callers.
+
+### 1. Clang-instantiated templates and canonical specialization receipts (`templates.py`)
+
+`capture_specialization_receipt` and `capture_template_specializations` bind
+concrete Clang-instantiated class templates (such as
+`basic_semaphore<ExceptionFactory, Clock>`, `future<T>`, `future_state<T>`,
+`promise<T>`, `sharded<Service>`, `deferred_action<Func>`), class-template
+members, and function templates through libclang's template-argument C APIs
+(`Cursor_getNumTemplateArguments`, `Cursor_getTemplateArgumentKind`,
+`Cursor_getTemplateArgumentType`, `Cursor_getTemplateArgumentValue`, and
+`Type_getNumTemplateArguments`).
+
+Every `template-specialization-receipt` seals:
+- Primary template identity (`id`, `usr`, `qualified_name`, `kind`, location, extent).
+- Ordered concrete specialization arguments (canonical type spelling, declaration USR,
+  layout size/alignment, or exact signed/unsigned integral value).
+- Enclosing class specialization (for class-template members).
+- Specialization source location/extent, parsed file buffer SHA-256, `source_fingerprint`,
+  and `receipt_fingerprint`.
+
+Selected concrete function template definitions lowered by `LifetimeLowerer`
+wrap their lowered body in `template-specialization-boundary` carrying the
+verified receipt. Mutating any argument, argument order, template USR,
+location, buffer digest, or fingerprint fails closed with `IRError`.
+
+### 2. Record subobject lifetimes (`subobjects.py`)
+
+Adds explicit lifetime IR nodes, validators, algebra reification, independent
+Rattle lowering, and Clang AST layout capture (`capture_subobject_layout` via
+`Type_visitFields` so instantiated template records with empty CIndex children
+preserve exact instantiated fields and anonymous union members):
+
+- **Optional storage (`std::optional` / `optimized_optional`)**:
+  `optional-init`, `optional-emplace`, `optional-reset`, `optional-access`,
+  `optional-is-engaged`. Accessing an unengaged or reset optional fails closed
+  with status 4 (undefined behavior).
+- **Placement construction and explicit destruction (`construct_at` / placement `new` / `~T()`)**:
+  `placement-construct` and `placement-destroy`. Double placement construction
+  without intervening destruction, or destroying unconstructed/already-destroyed
+  storage, fails closed with status 4 while preserving reusable storage.
+- **Discriminated union payload tags (`future_state<T>`)**:
+  `union-init`, `union-activate`, `union-deactivate`, `union-read`, `union-tag`.
+  Activating over an already-active variant or reading/deactivating an inactive
+  union payload tag fails closed with status 4.
+- **Default member initializers**: `capture_subobject_layout` binds `FieldDecl`
+  default member initializer expressions alongside `LifetimeLowerer`'s existing
+  declaration-order initialization and constructor-override suppression.
+
+### 3. Intrusive list ownership (`intrusive.py`)
+
+Models `boost::intrusive::list` waiter and subscription queue ownership without
+class-name intrinsics (`intrusive-list-init`, `intrusive-hook-init`,
+`intrusive-link`, `intrusive-unlink`, `intrusive-hook-move`,
+`intrusive-hook-destroy`, `intrusive-list-destroy`, `intrusive-hook-is-linked`,
+`intrusive-list-empty`, plus Clang AST structural capture via
+`capture_intrusive_ownership`):
+
+- Tracks link/unlink state (`owner_list_id == 0` vs owning `list_id`) and live
+  member counts per list.
+- Enforces single-list membership: double-linking or cross-list linking fails
+  closed with status 5 (ownership/invariant failure).
+- Enforces non-dangling destruction and move: destroying a linked `safe-link`
+  hook, destroying a nonempty list, moving into an already-linked destination
+  hook, or auto-unlinking against an already-destroyed list fails closed with
+  status 5.
+
+### 4. Virtual dispatch and type-erased callbacks (`dispatch.py`)
+
+Models polymorphic interfaces (`task::run_and_dispose`, `continuation_base`,
+`io_completion`) and type-erased/user callbacks (`noncopyable_function`,
+template functors, function pointers) through explicit, sealed behavioral
+contracts (`virtual-interface-contract`, `type-erased-callback-contract`) and
+`virtual-dispatch-call` / `callback-dispatch-call` IR nodes, plus Clang AST
+site capture (`capture_dispatch_sites`):
+
+- **No silent axioms (#217)**: missing or withdrawn contracts fail closed
+  (`assess_dispatch_obligations` returns `status="rejected"`, `Reify`/`Emit`
+  refuse with `Unsupported`, and `execute` returns `incomplete`).
+- **Explicit unresolved assumptions**: open virtual override sets and arbitrary
+  callbacks without a proved concrete implementation MUST record explicit
+  `unresolved_assumptions` with `used_as_axiom=False` and
+  `discharged_by_safety=False`. Attempting to omit them fails schema validation.
+  Unbounded callbacks record `callback-nontermination-boundary` and refuse
+  unconditional termination/completion claims.
+- **Reentrant callback frame/aliasing obligations**: calling a virtual method
+  or callback declaring `reentrancy="arbitrary"` or
+  `frame_aliasing="may-alias-caller-frame"` while `caller_frame_guard="frame-borrowed"`
+  fails closed (status 5 in both Algebra and Rattle; rejected by
+  `assess_dispatch_obligations`). Invoking a null receiver or empty callback
+  fails closed with status 4.
+
+### 5. Exception-unwinding and `noexcept` boundary edges (`unwinding.py`)
+
+`extract_unwinding_graph`, `validate_unwinding_graph`,
+`check_unwinding_obligations`, `unwinding-boundary`, and Clang AST
+`capture_exception_boundaries` represent normal, `unwind`, `cleanup-unwind`,
+`partial-construct-rollback`, `double-exception-terminate`,
+`noexcept-terminate`, and `catch-handle` edges explicitly:
+
+- Dropping or reordering any required destructor or partial-construction
+  rollback cleanup on a throwing/unwinding edge fails closed with a
+  `dropped-cleanup-on-unwind` violation.
+- Leaving a linked `safe-link` intrusive hook uncleaned on a throwing path
+  fails closed with `dangling-intrusive-hook-on-unwind`.
+- An uncaught exception reaching a `noexcept(true)` function boundary MUST
+  route to `noexcept-terminate` (`exit:terminate`, matching status 3 in both
+  Algebra and Rattle), never an escaping `unwind` edge; violating a
+  `no_terminate=True` source contract fails closed with
+  `noexcept-terminate-contract-violation`.
+
+### Trust boundaries
+
+These extensions trust pinned Clang 22.1.8 parsing/type checking, libclang
+template/layout/virtual queries, the IR schema validator, and the checked
+reifier/emitter correspondence. Open virtual overrides and arbitrary user
+callbacks remain conditional on their explicitly recorded caller/override
+contracts (`used_as_axiom=False`, `discharged_by_safety=False`). Neither
+receipt validation nor concrete differential traces replace full AnTT/Rattle
+kernel proof checking for a downstream C++ target.
