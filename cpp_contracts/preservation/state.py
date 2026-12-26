@@ -226,6 +226,8 @@ class AstState:
 
     @staticmethod
     def convert(value, source, destination):
+        if source.get("volatile") or destination.get("volatile"):
+            raise Unsupported("volatile source needs another state semantics")
         if source == destination:
             return value
         if destination["clang_kind"] == 3:
@@ -257,10 +259,11 @@ class AstState:
 
     def expression(self, node):
         kind, children, type_ = node["kind"], node["children"], node["type"]
-        if kind in {"IntegerLiteral", "CXXBoolLiteralExpr"} and not children and node["literal"] >= 0:
+        if (kind in {"IntegerLiteral", "CXXBoolLiteralExpr"} and not children
+                and not type_["volatile"] and isinstance(node.get("literal"), int) and int(node["literal"]) >= 0):
             if type_["clang_kind"] != 17:
                 source_type(type_)
-            return action("nothing"), number(node["literal"])
+            return action("nothing"), number(int(node["literal"]))
         if kind == "CXXNullPtrLiteralExpr" and not children:
             return action("nothing"), number(0)
         if kind in {"UnexposedExpr", "ParenExpr", "CXXStaticCastExpr", "CStyleCastExpr"} and len(children) == 1:
@@ -429,7 +432,12 @@ def related_objects(source, ir_model):
     pairs = []
     for obj in source.objects:
         if obj["kind"] == "parameter":
-            parameter = ir_model.root["parameters"][obj["parameter"]]
+            index = obj["parameter"]
+            if index >= len(ir_model.root["parameters"]):
+                raise Unsupported("AST parameter count differs from actual IR")
+            parameter = ir_model.root["parameters"][index]
+            if parameter["source"] != obj["source"]:
+                raise Unsupported("AST parameter declaration differs from actual IR")
             binding = ir_model.root_bindings[parameter["id"]]
             address, type_ = binding.address, binding.type
         elif obj["kind"] == "allocation":
@@ -573,8 +581,11 @@ from preservation.Lifetime use ''' + OPERATIONS + '\n\n'
     if getattr(source, "builtin_targets", ()):
         from .builtin import ASSUMPTION
         assumptions.append(ASSUMPTION)
+    for extra in function.get("assumptions", ()):
+        if extra not in assumptions:
+            assumptions.append(extra)
     (directory / "inputs.json").write_text(json.dumps({"ast_observation": observation, "ir": ir, "source_contract": contract,
-        "source_ast_program": source.program, "source_objects": source.objects, "source_choices": source.inputs, "source_calls": source.calls,
+        "source_ast_program": source.program, "source_objects": source.objects, "source_choices": source.inputs, "source_calls": getattr(source, "calls", []),
         "ir_program": target.program, "ir_origins": target.origins, "ir_records": target.record_layout(), "ir_choices": target.inputs,
         "object_relation": pairs, "input_relation": input_map, "source_exception_types": source.exception_types,
         "source_builtin_calls": getattr(source, "builtin_calls", []), "builtin_relation": builtin_pairs,
@@ -584,6 +595,6 @@ from preservation.Lifetime use ''' + OPERATIONS + '\n\n'
         "coverage": {"canonical_target": function["id"], "scope": "this captured target and its finite actual source closure",
                      "record_objects": sum(obj["kind"] == "record" for obj in source.objects),
                      "nested_record_subobjects": sum(obj["kind"] == "record" and bool(obj["field_path"]) for obj in source.objects),
-                     "canonical_call_contexts": len(source.calls), "source_while_loops": len(getattr(source, "loops", ()))},
+                     "canonical_call_contexts": len(getattr(source, "calls", ())), "source_while_loops": len(getattr(source, "loops", ()))},
         "pending": ["AST-model adequacy beyond declared trust", "actual IR-to-Rattle MIR correspondence", "backend/executable composition"]}, indent=2))
     return directory

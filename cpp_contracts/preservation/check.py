@@ -15,6 +15,435 @@ from .generate import generate, Unsupported
 
 SEMANTICS = "cpp-contracts.ast-scalar.v1"
 AST_FINGERPRINT_FORMAT = "cpp-contracts.ast-buffer-digests.v1"
+SUMMARY_KIND = "preservation-evidence-summary"
+
+
+def construct_coverage(semantics, *, builtin_targets=()):
+    """Explicit supported/unsupported construct matrix across all #15 domains."""
+    from .state import SEMANTICS as STATE_SEMANTICS
+    from .loop_generate import SEMANTICS as LOOP_SEMANTICS
+    from .operand import SEMANTICS as OPERAND_SEMANTICS
+    if semantics in {SEMANTICS, OPERAND_SEMANTICS}:
+        return {
+            "control_flow": {
+                "supported": ["if-else", "conditional-operator", "short-circuit-logical", "terminal-return"],
+                "unsupported": ["fallthrough", "switch", "goto", "general-if-without-else", "calls"],
+            },
+            "arithmetic": {
+                "supported": ["unsigned-32-64-wrapping-add-sub-mul", "unsigned-conversions", "boolean-conversions", "scalar-comparisons"],
+                "unsupported": ["signed-arithmetic", "division-modulo", "bitwise-shift", "floating-point", "implicit-usual-arithmetic-promotion"],
+            },
+            "heap_lifetime": {
+                "supported": [],
+                "unsupported": ["local-objects", "heap-new-delete", "pointers", "records-raii", "implicit-destructors"],
+            },
+            "loops": {
+                "supported": [],
+                "unsupported": ["while-loops", "for-loops", "do-while-loops", "nested-loops", "break-continue"],
+            },
+            "exceptions": {
+                "supported": [],
+                "unsupported": ["throw", "try-catch", "noexcept", "stack-unwinding"],
+            },
+        }
+    if semantics in {STATE_SEMANTICS, LOOP_SEMANTICS}:
+        heap_supported = [
+            "automatic-scalar-locals", "scalar-new-delete", "explicit-allocation-failure",
+            "pointer-dereference-and-equality", "explicit-records-raii", "nested-record-subobjects",
+            "explicit-constructors-destructors", "reverse-scope-cleanup", "reference-return-helpers",
+        ]
+        if semantics == STATE_SEMANTICS and builtin_targets:
+            heap_supported.append("pinned-builtin-move-998")
+        loops_coverage = (
+            {
+                "supported": ["single-lexical-root-while", "typed-loop-invariant", "bounded-unrolling-no-cutoff", "unbounded-inductive-trace"],
+                "unsupported": ["callee-loops", "nested-loops", "conditional-entry-loops", "loop-local-declarations-allocations", "abrupt-loop-control"],
+            }
+            if semantics == LOOP_SEMANTICS
+            else {
+                "supported": [],
+                "unsupported": ["while-loops", "for-loops", "do-while-loops", "nested-loops", "break-continue"],
+            }
+        )
+        return {
+            "control_flow": {
+                "supported": ["if-else", "conditional-operator", "short-circuit-logical", "terminal-return", "general-if", "finite-internal-calls"],
+                "unsupported": ["fallthrough", "switch", "goto", "recursion", "virtual-dispatch", "unsequenced-effectful-binary-operands"],
+            },
+            "arithmetic": {
+                "supported": ["unsigned-32-64-wrapping-add-sub-mul", "unsigned-conversions", "boolean-conversions", "scalar-comparisons"],
+                "unsupported": ["signed-arithmetic", "division-modulo", "bitwise-shift", "floating-point", "implicit-usual-arithmetic-promotion"],
+            },
+            "heap_lifetime": {
+                "supported": heap_supported,
+                "unsupported": ["non-automatic-storage", "array-new-delete", "placement-new", "defaulted-deleted-members", "inheritance-bases", "temporaries", "volatile-objects"],
+            },
+            "loops": loops_coverage,
+            "exceptions": {
+                "supported": ["scalar-throw", "explicit-exception-storage-failure", "typed-catch-by-value", "catch-all",
+                              "noexcept-termination", "raii-unwind-cleanup", "constructor-failure-partial-unwind", "double-exception-termination"],
+                "unsupported": ["rethrow-current-exception", "catch-by-reference", "record-exception-objects", "exception-inheritance-matching"],
+            },
+        }
+    raise VerificationError("unknown preservation semantics")
+
+
+def _extract_relation_observation(relation):
+    project = relation.get("project")
+    if not isinstance(project, str) or not project:
+        return None
+    inputs_file = Path(project) / "inputs.json"
+    if inputs_file.is_symlink() or not inputs_file.is_file():
+        return None
+    try:
+        data = json.loads(inputs_file.read_text())
+    except (OSError, ValueError):
+        return None
+    obs = data.get("ast_observation")
+    return obs if isinstance(obs, dict) else None
+
+
+def preservation_summary(report, *, ir=None, ast=None):
+    """Build a structured, fingerprinted preservation evidence packet for downstream stages.
+
+    Retains source locations, compiler/profile inputs and flags, construct coverage,
+    explicit assumptions, and unsupported constructs. Never promotes an assessment
+    to proved.
+    """
+    from .state import SEMANTICS as STATE_SEMANTICS
+    from .loop_generate import SEMANTICS as LOOP_SEMANTICS
+    if not isinstance(report, dict):
+        raise VerificationError("preservation report must be a mapping")
+    if report.get("kind") != "preservation-development-assessment" or report.get("outcome") not in {"unproved", "tool-error"}:
+        raise VerificationError("invalid preservation assessment kind or outcome")
+    if report.get("ast_fingerprint_format") != AST_FINGERPRINT_FORMAT:
+        raise VerificationError("unknown preservation AST fingerprint format")
+    semantics = report.get("semantics")
+    if semantics not in {SEMANTICS, STATE_SEMANTICS, LOOP_SEMANTICS}:
+        raise VerificationError("unknown preservation semantics")
+    if not isinstance(report.get("inputs_fingerprint"), str) or not report["inputs_fingerprint"]:
+        raise VerificationError("preservation report lacks inputs_fingerprint")
+    impl = report.get("implementation")
+    if not isinstance(impl, dict) or not isinstance(impl.get("fingerprint"), str) or not impl["fingerprint"]:
+        raise VerificationError("preservation report lacks implementation identity")
+    if not isinstance(report.get("tools"), dict) or not isinstance(report.get("profiles"), list):
+        raise VerificationError("preservation report lacks tools or profiles")
+    configuration = report.get("configuration")
+    builtin_targets = ()
+    if semantics == STATE_SEMANTICS and isinstance(configuration, dict) and configuration.get("builtin_targets"):
+        builtin_targets = tuple(configuration["builtin_targets"])
+    coverage = construct_coverage(semantics, builtin_targets=builtin_targets)
+    ir_profiles = {p["id"]: p for p in ir.get("profiles", ())} if isinstance(ir, dict) else {}
+    ast_profiles = {p["id"]: p for p in ast.get("profiles", ())} if isinstance(ast, dict) else {}
+    toolchain = ir.get("toolchain") if isinstance(ir, dict) else None
+    profile_definitions = ir.get("profile_definitions") if isinstance(ir, dict) else None
+    base_assumptions = list(report.get("external_assumptions") or ())
+    all_assumptions = set(base_assumptions)
+    function_assumptions = {}
+    compiler_profiles = []
+    functions_summary = []
+    unsupported_constructs = []
+
+    for profile in report["profiles"]:
+        pid = profile.get("id")
+        pstatus = profile.get("status")
+        ir_profile = ir_profiles.get(pid)
+        ast_profile = ast_profiles.get(pid)
+        ir_functions = {f["id"]: f for f in ir_profile.get("functions", ())} if ir_profile else {}
+        ast_obs_by_target = {}
+        if ast_profile:
+            for obs in ast_profile.get("observations", ()):
+                ast_obs_by_target.setdefault(obs["target_id"], []).append(obs)
+        profile_flags = {}
+        profile_input_fp = ir_profile.get("input_fingerprint") if ir_profile else profile.get("input_fingerprint")
+        if pstatus != "extracted":
+            unsupported_constructs.append({
+                "scope": "profile",
+                "profile_id": pid,
+                "target_id": None,
+                "qualified_name": None,
+                "outcome": pstatus,
+                "reason": f"profile status is {pstatus}",
+                "source_location": None,
+                "unsupported_dependencies": [],
+            })
+        for item in profile.get("functions", ()):
+            fid = item["target_id"]
+            binding = item.get("binding") or {}
+            ver = binding.get("verification") or {}
+            if toolchain is None and "toolchain" in ver:
+                toolchain = ver["toolchain"]
+            if profile_definitions is None and "profile_definitions" in ver:
+                profile_definitions = ver["profile_definitions"]
+            if profile_input_fp is None and "profile_input_fingerprint" in ver:
+                profile_input_fp = ver["profile_input_fingerprint"]
+            ir_fn = ir_functions.get(fid)
+            obs_list = ast_obs_by_target.get(fid, [])
+            relations = item.get("relations") or []
+            if obs_list:
+                flags_by_ctx = {o["context"]: list(o.get("arguments", ())) for o in sorted(obs_list, key=lambda o: o["context"])}
+            elif isinstance(item.get("compiler_flags"), dict):
+                flags_by_ctx = {k: list(v) for k, v in sorted(item["compiler_flags"].items())}
+            else:
+                flags_by_ctx = {}
+                for rel in relations:
+                    obs_meta = _extract_relation_observation(rel)
+                    if obs_meta is not None and "arguments" in obs_meta and rel.get("context") is not None:
+                        flags_by_ctx[rel["context"]] = list(obs_meta["arguments"])
+                flags_by_ctx = dict(sorted(flags_by_ctx.items()))
+            profile_flags.update(flags_by_ctx)
+            source_location = None
+            if ir_fn and ir_fn.get("source") is not None:
+                source_location = ir_fn["source"]
+            elif item.get("source_location") is not None:
+                source_location = item["source_location"]
+            elif obs_list and isinstance(obs_list[0].get("tree"), dict) and obs_list[0]["tree"].get("source") is not None:
+                source_location = obs_list[0]["tree"]["source"]
+            fn_assumptions = sorted({
+                *base_assumptions,
+                *(ver.get("external_assumptions") or ()),
+                *(item.get("assumptions") or ()),
+                *((ir_fn.get("assumptions") or ()) if ir_fn else ()),
+            })
+            all_assumptions.update(fn_assumptions)
+            if set(fn_assumptions) - set(base_assumptions):
+                function_assumptions[f"{pid}::{fid}"] = fn_assumptions
+            unsupported_deps = (list(ir_fn.get("unsupported") or ()) if ir_fn and ir_fn.get("unsupported")
+                                else list(item.get("unsupported_dependencies") or ()))
+            observing_contexts = sorted({
+                *(r["context"] for r in relations if r.get("context") is not None),
+                *flags_by_ctx.keys(),
+                *((ir_fn.get("observing_contexts") or ()) if ir_fn else ()),
+            })
+            checked_contexts = sum(1 for r in relations if r.get("status") == "checked")
+            outcome = item["outcome"]
+            exec_status = ("tool-error" if outcome == "tool-error"
+                           else "unsupported" if outcome in {"unsupported", "incomplete"}
+                           else "unproved")
+            reason = item.get("reason") if outcome in {"unsupported", "incomplete", "tool-error"} else None
+            if outcome in {"unsupported", "incomplete"}:
+                unsupported_constructs.append({
+                    "scope": "function",
+                    "profile_id": pid,
+                    "target_id": fid,
+                    "qualified_name": item.get("qualified_name"),
+                    "outcome": outcome,
+                    "reason": reason or f"function preservation outcome is {outcome}",
+                    "source_location": source_location,
+                    "unsupported_dependencies": unsupported_deps,
+                })
+            functions_summary.append({
+                "profile_id": pid,
+                "target_id": fid,
+                "qualified_name": item.get("qualified_name"),
+                "outcome": outcome,
+                "executable_claim_status": exec_status,
+                "source_location": source_location,
+                "source_fingerprint": ver.get("source_fingerprint"),
+                "dependency_fingerprint": ver.get("dependency_fingerprint"),
+                "ir_fingerprint": ver.get("ir_fingerprint"),
+                "contract_fingerprint": ver.get("contract_fingerprint"),
+                "ast_observations_fingerprint": binding.get("ast_observations"),
+                "observing_contexts": observing_contexts,
+                "compiler_flags_by_context": flags_by_ctx,
+                "checked_contexts": checked_contexts,
+                "total_relations": len(relations),
+                "unsupported_reason": reason if outcome in {"unsupported", "incomplete"} else None,
+                "unsupported_dependencies": unsupported_deps,
+                "assumptions": fn_assumptions,
+            })
+        compiler_profiles.append({
+            "id": pid,
+            "status": pstatus,
+            "input_fingerprint": profile_input_fp,
+            "compiler_flags": dict(sorted(profile_flags.items())),
+        })
+
+    counts = {
+        "total_functions": len(functions_summary),
+        "checked_relations": sum(f["checked_contexts"] for f in functions_summary),
+        "total_relations": sum(f["total_relations"] for f in functions_summary),
+        "unproved_functions": sum(1 for f in functions_summary if f["outcome"] == "unproved"),
+        "unsupported_functions": sum(1 for f in functions_summary if f["outcome"] == "unsupported"),
+        "incomplete_functions": sum(1 for f in functions_summary if f["outcome"] == "incomplete"),
+        "tool_error_functions": sum(1 for f in functions_summary if f["outcome"] == "tool-error"),
+    }
+    ver_impl = report.get("verification_implementation")
+    summary = {
+        "schema_version": 1,
+        "kind": SUMMARY_KIND,
+        "semantics": semantics,
+        "outcome": report["outcome"],
+        "inputs_fingerprint": report["inputs_fingerprint"],
+        "implementation_fingerprint": impl["fingerprint"],
+        "verification_implementation_fingerprint": ver_impl.get("fingerprint") if isinstance(ver_impl, dict) else None,
+        "tools": report["tools"],
+        "configuration": configuration,
+        "construct_coverage": coverage,
+        "compiler_inputs": {
+            "toolchain": toolchain,
+            "profile_definitions": profile_definitions,
+            "profiles": compiler_profiles,
+        },
+        "functions": functions_summary,
+        "assumptions": {
+            "external_assumptions": sorted(all_assumptions),
+            "function_assumptions": dict(sorted(function_assumptions.items())),
+        },
+        "unsupported_constructs": unsupported_constructs,
+        "trusted_bridges": list(report.get("trusted_bridges") or ()),
+        "required_pending": list(report.get("required_pending") or ()),
+        "counts": counts,
+        "propagates_unsupported": bool(unsupported_constructs),
+    }
+    return {**summary, "fingerprint": digest(summary)}
+
+
+def verify_preservation_summary(summary):
+    """Validate structure, construct coverage, and exact content fingerprint of a summary."""
+    from .state import SEMANTICS as STATE_SEMANTICS
+    if not isinstance(summary, dict) or summary.get("kind") != SUMMARY_KIND or summary.get("schema_version") != 1:
+        raise VerificationError("invalid preservation evidence summary kind or schema")
+    if summary.get("outcome") not in {"unproved", "tool-error"}:
+        raise VerificationError("invalid preservation evidence summary outcome")
+    recorded = summary.get("fingerprint")
+    if not isinstance(recorded, str) or not recorded:
+        raise VerificationError("preservation evidence summary lacks fingerprint")
+    expected = digest({k: v for k, v in summary.items() if k != "fingerprint"})
+    if expected != recorded:
+        raise VerificationError("preservation evidence summary fingerprint mismatch")
+    configuration = summary.get("configuration")
+    builtin_targets = ()
+    if summary.get("semantics") == STATE_SEMANTICS and isinstance(configuration, dict) and configuration.get("builtin_targets"):
+        builtin_targets = tuple(configuration["builtin_targets"])
+    if summary.get("construct_coverage") != construct_coverage(summary.get("semantics"), builtin_targets=builtin_targets):
+        raise VerificationError("preservation evidence summary construct coverage differs from declared semantics")
+    if summary.get("propagates_unsupported") is not bool(summary.get("unsupported_constructs")):
+        raise VerificationError("preservation evidence summary unsupported propagation flag is inconsistent")
+    if summary.get("counts", {}).get("tool_error_functions", 0) > 0 and summary["outcome"] != "tool-error":
+        raise VerificationError("preservation evidence summary hides a function tool-error")
+    return True
+
+
+def propagate_to_claim(summary, claim, *, target_id=None, profile_id=None):
+    """Propagate preservation assumptions, unsupported constructs, and outcome into a dependent claim.
+
+    Never promotes an outcome upward, never drops assumptions, and never silently
+    accepts an unexamined target or unsupported callee dependency.
+    """
+    verify_preservation_summary(summary)
+    if not isinstance(claim, dict):
+        raise VerificationError("dependent executable claim must be a mapping")
+    functions = summary["functions"]
+    if profile_id is not None:
+        known_profiles = {p["id"] for p in summary["compiler_inputs"]["profiles"]}
+        if profile_id not in known_profiles:
+            raise VerificationError("profile is absent from preservation evidence summary")
+    if target_id is not None:
+        selected = [f for f in functions if f["target_id"] == target_id and (profile_id is None or f["profile_id"] == profile_id)]
+        if not selected:
+            raise VerificationError("target is absent from preservation evidence summary")
+    else:
+        selected = [f for f in functions if profile_id is None or f["profile_id"] == profile_id]
+
+    propagated_unsupported = []
+    if target_id is None:
+        for entry in summary["unsupported_constructs"]:
+            if profile_id is None or entry.get("profile_id") == profile_id:
+                propagated_unsupported.append(dict(entry))
+    else:
+        if profile_id is not None:
+            for entry in summary["unsupported_constructs"]:
+                if entry.get("scope") == "profile" and entry.get("profile_id") == profile_id:
+                    propagated_unsupported.append(dict(entry))
+        for fn in selected:
+            if fn["outcome"] in {"unsupported", "incomplete"}:
+                propagated_unsupported.append({
+                    "scope": "function",
+                    "profile_id": fn["profile_id"],
+                    "target_id": fn["target_id"],
+                    "qualified_name": fn["qualified_name"],
+                    "outcome": fn["outcome"],
+                    "reason": fn["unsupported_reason"] or f"function preservation outcome is {fn['outcome']}",
+                    "source_location": fn["source_location"],
+                    "unsupported_dependencies": list(fn["unsupported_dependencies"]),
+                })
+
+    dep_records = []
+    for dep_id in claim.get("dependencies", ()):
+        matches = [f for f in functions if f["target_id"] == dep_id and (profile_id is None or f["profile_id"] == profile_id)]
+        if not matches:
+            propagated_unsupported.append({
+                "scope": "dependency",
+                "profile_id": profile_id,
+                "target_id": dep_id,
+                "qualified_name": None,
+                "outcome": "unsupported",
+                "reason": "dependent callee has no preservation evidence",
+                "source_location": None,
+                "unsupported_dependencies": [],
+            })
+            continue
+        dep_records.extend(matches)
+        for dep in matches:
+            if dep["outcome"] in {"unsupported", "incomplete"}:
+                propagated_unsupported.append({
+                    "scope": "dependency",
+                    "profile_id": dep["profile_id"],
+                    "target_id": dep["target_id"],
+                    "qualified_name": dep["qualified_name"],
+                    "outcome": dep["outcome"],
+                    "reason": dep["unsupported_reason"] or f"dependent callee preservation outcome is {dep['outcome']}",
+                    "source_location": dep["source_location"],
+                    "unsupported_dependencies": list(dep["unsupported_dependencies"]),
+                })
+
+    combined = [*selected, *dep_records]
+    propagated_assumptions = sorted({
+        *(claim.get("assumptions") or ()),
+        *summary["assumptions"]["external_assumptions"],
+        *(assumption for fn in combined for assumption in fn.get("assumptions", ())),
+    })
+    incoming = claim.get("outcome", "unproved")
+    if incoming not in {"proved", "conditional", "violated", "unproved", "unsupported", "incomplete", "tool-error"}:
+        raise VerificationError("dependent claim has an unrecognized outcome")
+    has_tool_error = (incoming == "tool-error" or summary["outcome"] == "tool-error"
+                      or any(fn["outcome"] == "tool-error" for fn in combined))
+    has_unsupported = incoming in {"unsupported", "incomplete"} or bool(propagated_unsupported)
+    if has_tool_error:
+        outcome = "tool-error"
+    elif has_unsupported:
+        outcome = "unsupported"
+    elif incoming == "violated":
+        outcome = "violated"
+    else:
+        outcome = "unproved"
+
+    evidence = {
+        "summary_fingerprint": summary["fingerprint"],
+        "inputs_fingerprint": summary["inputs_fingerprint"],
+        "semantics": summary["semantics"],
+        "implementation_fingerprint": summary["implementation_fingerprint"],
+        "construct_coverage": summary["construct_coverage"],
+    }
+    updated = {
+        **claim,
+        "outcome": outcome,
+        "assumptions": propagated_assumptions,
+        "unsupported_constructs": propagated_unsupported,
+        "trusted_bridges": list(summary["trusted_bridges"]),
+        "required_pending": list(summary["required_pending"]),
+        "preservation_evidence": evidence,
+    }
+    updated["propagation_fingerprint"] = digest({
+        "target_id": target_id,
+        "profile_id": profile_id,
+        "outcome": outcome,
+        "assumptions": propagated_assumptions,
+        "unsupported_constructs": propagated_unsupported,
+        "preservation_evidence": evidence,
+    })
+    return updated
 
 
 def _fingerprint_inputs(ir, contracts, ast):
@@ -170,6 +599,8 @@ def _assess(source_root, compilation_database, profiles, toolchain_lock, output_
                                    "backend/executable composition"]}
     for profile in ir["profiles"]:
         result = {"id": profile["id"], "status": profile["status"], "functions": []}
+        if profile["status"] == "extracted":
+            result["input_fingerprint"] = profile["input_fingerprint"]
         report["profiles"].append(result)
         if profile["status"] != "extracted":
             continue
@@ -186,12 +617,21 @@ def _assess(source_root, compilation_database, profiles, toolchain_lock, output_
                 raise VerificationError("AST and IR source identities differ")
             observation_digest = digest({"format": AST_FINGERPRINT_FORMAT,
                                          "observations": [projected[id(o)] for o in observations]})
+            source_location = function.get("source")
+            if source_location is None and observations and isinstance(observations[0].get("tree"), dict):
+                source_location = observations[0]["tree"].get("source")
+            compiler_flags = {o["context"]: list(o.get("arguments", ()))
+                              for o in sorted(observations, key=lambda o: o["context"])}
+            fn_assumptions = sorted(set(external_assumptions) | set(function.get("assumptions", ())))
             item = {"target_id": function["id"], "qualified_name": function["qualified_name"], "outcome": "unproved",
+                    "source_location": source_location, "compiler_flags": compiler_flags, "assumptions": fn_assumptions,
                     "binding": {"verification": provenance(ir, profile, function, contract, contracts, tool_identity),
                                 "preservation": implementation, "ast_observations": observation_digest}, "relations": []}
             result["functions"].append(item)
             if function["closure_status"] != "extracted":
-                item.update(outcome=function["closure_status"], reason="IR dependency closure is incomplete or unsupported")
+                item.update(outcome=function["closure_status"],
+                            reason="IR dependency closure is incomplete or unsupported",
+                            unsupported_dependencies=list(function.get("unsupported", ())))
                 continue
             contexts = sorted(o["context"] for o in observations)
             if not contexts or contexts != sorted(function["observing_contexts"]):
@@ -222,6 +662,7 @@ def _assess(source_root, compilation_database, profiles, toolchain_lock, output_
         from .builtin import retain_receipts
         report["native_builtin_evidence"] = retain_receipts(directory, "native-builtin-receipts.json.gz",
             [initial_ast_receipts, final_ast_receipts, builtin_ir_receipts], ast)
+    report["preservation_summary"] = preservation_summary(report, ir=ir, ast=ast)
     (directory / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
 
@@ -345,14 +786,43 @@ def require_current_inputs(report, source_root, compilation_database, profiles, 
                 continue
             if item.get("outcome") not in {"unproved", "tool-error", "unsupported"}:
                 raise VerificationError("invalid preservation function outcome")
+            if item["outcome"] == "unsupported":
+                if not isinstance(item.get("reason"), str) or not item["reason"].strip():
+                    raise VerificationError("unsupported preservation outcome lacks an explicit reason")
+            if "compiler_flags" in item:
+                expected_flags = {o["context"]: list(o.get("arguments", ()))
+                                  for o in sorted(observations, key=lambda o: o["context"])}
+                if item["compiler_flags"] != expected_flags:
+                    raise VerificationError("preservation compiler flags differ from fresh extraction")
+            if "assumptions" in item:
+                expected_fn_assumptions = sorted(set(report["external_assumptions"]) | set(function.get("assumptions", ())))
+                if item["assumptions"] != expected_fn_assumptions:
+                    raise VerificationError("preservation function assumptions differ from fresh extraction")
             if item["outcome"] in {"unproved", "tool-error"}:
                 if sorted(r.get("context") for r in item["relations"]) != sorted(function["observing_contexts"]):
                     raise VerificationError("preservation function relations omit observing contexts")
             for relation in item["relations"]:
                 if snapshot(relation["project"]) != relation["generated_inputs"]:
                     raise VerificationError("generated preservation model or theorem inputs are stale")
-                for check in relation["checks"].values():
+                checks = relation.get("checks")
+                if not isinstance(checks, dict) or not checks:
+                    raise VerificationError("preservation relation lacks checker receipts")
+                if "status" in relation:
+                    if relation["status"] not in {"checked", "unproved", "tool-error"}:
+                        raise VerificationError("invalid preservation relation status")
+                    if relation["status"] == "tool-error" and item["outcome"] != "tool-error":
+                        raise VerificationError("function outcome hides a relation tool-error")
+                obs_meta = _extract_relation_observation(relation)
+                if obs_meta is not None and "context" in obs_meta and obs_meta["context"] != relation.get("context"):
+                    raise VerificationError("relation project context differs from reported context")
+                for check in checks.values():
                     log = Path(check["log"])
                     if log.is_symlink() or not log.is_file() or file_hash(log) != check["log_sha256"]:
                         raise VerificationError("retained checker log changed")
+    if any(f.get("outcome") == "tool-error" for p in report["profiles"] for f in p.get("functions", ())) and report["outcome"] != "tool-error":
+        raise VerificationError("report outcome hides a function tool-error")
+    if "preservation_summary" in report:
+        verify_preservation_summary(report["preservation_summary"])
+        if report["preservation_summary"] != preservation_summary(report, ir=ir, ast=ast):
+            raise VerificationError("retained preservation summary differs from fresh extraction")
     return True
