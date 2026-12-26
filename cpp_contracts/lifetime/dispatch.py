@@ -178,7 +178,14 @@ def required_assumptions_for_dispatch(node):
         closed_proved = (contract["override_set_closed"]
                          and bool(contract["verified_overrides"])
                          and all(o["proof_status"] == "proved" for o in contract["verified_overrides"]))
-        if not closed_proved:
+        if closed_proved:
+            assumptions.append({
+                **base,
+                "kind": "virtual-closed-world-and-precondition-assumption",
+                "contract_fingerprint": contract["fingerprint"],
+                "reason": "contract-abstracted virtual dispatch relies on unverified closed-world hierarchy completeness, call-site precondition discharge, and override body refinement",
+            })
+        else:
             assumptions.append({
                 **base,
                 "kind": "virtual-override-contract-assumption",
@@ -188,7 +195,14 @@ def required_assumptions_for_dispatch(node):
     else:
         impl = contract["verified_implementation"]
         proved_impl = impl is not None and impl["proof_status"] == "proved"
-        if not proved_impl:
+        if proved_impl:
+            assumptions.append({
+                **base,
+                "kind": "callback-binding-and-precondition-assumption",
+                "contract_fingerprint": contract["fingerprint"],
+                "reason": "contract-abstracted callback dispatch relies on unverified runtime callable binding and call-site precondition discharge",
+            })
+        else:
             assumptions.append({
                 **base,
                 "kind": "callback-contract-assumption",
@@ -211,7 +225,7 @@ def required_assumptions_for_dispatch(node):
 
 def _check_frame_reentrancy(contract, caller_frame_guard):
     if caller_frame_guard == "frame-borrowed":
-        if contract["reentrancy"] == "arbitrary" or contract["frame_aliasing"] == "may-alias-caller-frame":
+        if contract["reentrancy"] != "non-reentrant" or contract["frame_aliasing"] != "disjoint-from-caller-frame":
             return False
     return True
 
@@ -302,6 +316,8 @@ def assess_dispatch_obligations(function):
         contract = node["contract"]
         node_assumptions = required_assumptions_for_dispatch(node)
         assumptions.extend(node_assumptions)
+        # Contract-abstracted dispatch never proves termination without inlining verified bodies.
+        termination_proved = False
         if contract is None:
             violations.append({
                 "kind": "missing-dispatch-contract",
@@ -311,8 +327,17 @@ def assess_dispatch_obligations(function):
                 "source": node["source"],
                 "reason": "missing or withdrawn virtual/callback behavioral contract fails closed",
             })
-            termination_proved = False
             continue
+        if contract["modifies"]:
+            violations.append({
+                "kind": "unsupported-dispatch-modifies-footprint",
+                "node": node["id"],
+                "op": node["op"],
+                "target_usr": node["target_usr"],
+                "modifies": list(contract["modifies"]),
+                "source": node["source"],
+                "reason": "nonempty dispatch modifies footprint requires explicit memory-havoc rules",
+            })
         if not _check_frame_reentrancy(contract, node["caller_frame_guard"]):
             violations.append({
                 "kind": "reentrancy-frame-aliasing-violation",
@@ -325,19 +350,17 @@ def assess_dispatch_obligations(function):
                 "source": node["source"],
                 "reason": "callback/override may reenter or alias a borrowed caller frame",
             })
-        if contract["termination"] != "checked-implementation":
-            termination_proved = False
 
     if violations:
         status = "rejected"
         proof_ceiling = "unproved"
         unconditional = False
-    elif assumptions:
+    elif dispatches:
         status = "conditional"
         proof_ceiling = "conditional"
         unconditional = False
     else:
-        status = "checked-closed"
+        status = "no-dispatch"
         proof_ceiling = "proved"
         unconditional = True
 
@@ -366,6 +389,8 @@ def reify_expression(reifier, node):
     if contract is None:
         raise Unsupported(f"{op} lacks an explicit behavioral contract; refusing silent axiom")
     validate_dispatch_contract(contract)
+    if contract["modifies"]:
+        raise Unsupported(f"{op} nonempty modifies footprint requires explicit memory-havoc rules")
     if node["type"]["kind"] != "void":
         reifier.scalar(node["type"])
 
@@ -423,6 +448,8 @@ def emit_expression(emitter, node):
     if contract is None:
         raise Unsupported(f"Rattle {op} lacks an explicit behavioral contract; refusing silent axiom")
     validate_dispatch_contract(contract)
+    if contract["modifies"]:
+        raise Unsupported(f"Rattle {op} nonempty modifies footprint requires explicit memory-havoc rules")
     if node["type"]["kind"] != "void":
         emitter.scalar(node["type"])
 
@@ -451,11 +478,11 @@ def emit_expression(emitter, node):
         if emitter.branch_context:
             emitter.inputs[-1]["branch_context"] = copy.deepcopy(emitter.branch_context)
         if node["type"]["kind"] == "bool":
-            val_expr = f"(if p{idx} {{1u64}} else {{0u64}})"
+            val_expr = f"(if p{idx} != 0u64 {{1u64}} else {{0u64}})"
         elif node["type"]["bits"] == 32:
-            val_expr = f"((p{idx} as u64) & 4294967295u64)"
+            val_expr = f"(p{idx} & 4294967295u64)"
         else:
-            val_expr = f"(p{idx} as u64)"
+            val_expr = f"p{idx}"
 
     def normal_branch():
         emitter.write(dest, "0u64" if val_expr is None else val_expr)
@@ -478,6 +505,8 @@ def execute_expression(machine, node):
     if contract is None:
         raise Completion("incomplete", node=node, reason=f"{op} lacks explicit behavioral contract")
     validate_dispatch_contract(contract)
+    if contract["modifies"]:
+        raise Completion("incomplete", node=node, reason=f"{op} nonempty modifies footprint requires explicit memory-havoc rules")
     target_expr = node["receiver"] if op == "virtual-dispatch-call" else node["target_callable"]
     t_val = machine.expression(target_expr)
     for arg in node["arguments"]:

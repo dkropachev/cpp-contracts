@@ -15,6 +15,7 @@ from cpp_contracts.inventory.extract import digest
 from cpp_contracts.ir.schema import IRError
 from cpp_contracts.lifetime import current_implementation, execute as execute_source
 from cpp_contracts.lifetime.algebra import Reify, Unsupported
+from cpp_contracts.lifetime.entry import machine_input
 from cpp_contracts.lifetime.dispatch import (
     assess_dispatch_obligations,
     build_callback_contract,
@@ -226,7 +227,7 @@ def _check_correspondence(testcase, report, fn_id, input_values=()):
     alg_mem = _run_code(model.program, list(input_values), {})
     state = {}
     for i, (desc, val) in enumerate(zip(target.inputs, input_values)):
-        state[f"p{i}"] = ("bool", bool(val)) if desc["type"]["kind"] == "bool" else ("num", int(val))
+        state[f"p{i}"] = ("bool", bool(val)) if (desc["type"]["kind"] == "bool" and machine_input(desc)) else ("num", int(val))
     for addr in range(model.next_address):
         state["cell_index"] = ("num", addr)
         rattle_val = execute_rattle(program, state, {})["$result"]
@@ -342,6 +343,20 @@ class TemplateSpecializationTests(unittest.TestCase):
                                 "parameters": [], "result_type": U64, "body": body}])
         with self.assertRaises(IRError):
             validate(report)
+
+    def test_unsupported_template_argument_kinds_fail_closed(self):
+        for bad_kind in ("pack", "declaration", "template", "expression", "invalid"):
+            with self.subTest(bad_kind=bad_kind), self.assertRaises(IRError):
+                build_specialization_receipt(
+                    specialization_kind="class-template-specialization",
+                    canonical_id="rec:bad",
+                    specialization_usr="c:@S@bad",
+                    qualified_name="bad",
+                    primary_template={"id": "template:bad", "usr": "c:@ST@bad", "qualified_name": "bad",
+                                      "kind": "ClassTemplate", "location": LOC, "extent": SOURCE},
+                    arguments=[{"index": 0, "kind": bad_kind, "canonical_type": "int"}],
+                    location=LOC, extent=SOURCE, buffer={"path": "src/unit.cc", "sha256": BUF_HASH},
+                )
 
 
 class SubobjectLifetimeTests(unittest.TestCase):
@@ -478,6 +493,163 @@ class SubobjectLifetimeTests(unittest.TestCase):
         self.assertEqual(mem3[0], 4)
         self.assertEqual(execute_source(r3, "c++23-dev", "union_overwrite_live", [])["outcome"]["kind"], "undefined")
 
+    def test_branched_placement_construct_and_helper_call_frame_isolation(self):
+        # Positive: branched placement-construct reserves storage at function entry so BOTH branches work!
+        b = _Builder("place_branch")
+        cond_param = {"id": "place_branch/v0", "name": "cond", "type": BOOL, "source": SOURCE}
+        cond_var = b.node("load", type_=BOOL, place=b.node("variable", type_=BOOL, variable=cond_param["id"]),
+                          requires=["object-alive", "initialized"])
+        body = b.scope(
+            b.node("if", condition=cond_var,
+                   then=b.scope(b.node("placement-construct", slot="p0", construct_kind="placement-new",
+                                       value_type=U64, initializer=b.lit(10),
+                                       requires=["storage-valid", "object-not-alive"])),
+                   **{"else": b.scope(b.node("placement-construct", slot="p0", construct_kind="construct_at",
+                                             value_type=U64, initializer=b.lit(20),
+                                             requires=["storage-valid", "object-not-alive"]))}),
+            b.node("placement-destroy", slot="p0", destroy_kind="explicit-destructor",
+                   requires=["storage-valid", "object-alive"]),
+            b.ret(b.lit(1)),
+        )
+        r = _make_report([{"id": "place_branch", "parameters": [cond_param], "result_type": U64, "body": body}])
+        for cond in (0, 1):
+            _, _, mem = _check_correspondence(self, r, "place_branch", input_values=[cond])
+            self.assertEqual((mem[0], mem[1]), (1, 1))
+            self.assertEqual(execute_source(r, "c++23-dev", "place_branch", [cond])["outcome"], {"kind": "normal", "value": 1})
+
+        # Negative: double placement-construct on else branch still fails closed with status 4!
+        b_neg = _Builder("place_branch_neg")
+        cond_p2 = {"id": "place_branch_neg/v0", "name": "cond", "type": BOOL, "source": SOURCE}
+        cond_v2 = b_neg.node("load", type_=BOOL, place=b_neg.node("variable", type_=BOOL, variable=cond_p2["id"]),
+                             requires=["object-alive", "initialized"])
+        body_neg = b_neg.scope(
+            b_neg.node("if", condition=cond_v2,
+                       then=b_neg.scope(b_neg.node("placement-construct", slot="p0", construct_kind="placement-new",
+                                                   value_type=U64, initializer=b_neg.lit(1),
+                                                   requires=["storage-valid", "object-not-alive"])),
+                       **{"else": b_neg.scope(
+                           b_neg.node("placement-construct", slot="p0", construct_kind="placement-new",
+                                      value_type=U64, initializer=b_neg.lit(2),
+                                      requires=["storage-valid", "object-not-alive"]),
+                           b_neg.node("placement-construct", slot="p0", construct_kind="placement-new",
+                                      value_type=U64, initializer=b_neg.lit(3),
+                                      requires=["storage-valid", "object-not-alive"]),
+                       )}),
+            b_neg.ret(b_neg.lit(0)),
+        )
+        r_neg = _make_report([{"id": "place_branch_neg", "parameters": [cond_p2], "result_type": U64, "body": body_neg}])
+        _, _, mem_neg = _check_correspondence(self, r_neg, "place_branch_neg", input_values=[0])
+        self.assertEqual(mem_neg[0], 4)
+        self.assertEqual(execute_source(r_neg, "c++23-dev", "place_branch_neg", [0])["outcome"]["kind"], "undefined")
+
+        # Helper-call frame isolation: caller and helper both use slot "opt0" and list "q" + hook "w" without clobbering!
+        bh = _Builder("helper_iso")
+        helper_fn = {
+            "id": "helper_iso", "parameters": [], "result_type": U64,
+            "body": bh.scope(
+                bh.node("optional-init", slot="opt0", storage_kind="std::optional", value_type=U64, initializer=bh.lit(99)),
+                bh.node("intrusive-list-init", list="q"),
+                bh.node("intrusive-hook-init", hook="w", link_mode="safe-link"),
+                bh.node("intrusive-link", list="q", hook="w", requires=["list-alive", "hook-alive", "hook-unlinked"]),
+                bh.node("intrusive-unlink", list="q", hook="w", requires=["list-alive", "hook-alive", "hook-linked-to-list"]),
+                bh.node("intrusive-hook-destroy", hook="w", link_mode="safe-link", requires=["hook-alive", "hook-unlinked"]),
+                bh.node("intrusive-list-destroy", list="q", requires=["list-alive", "list-empty"]),
+                bh.ret(bh.node("optional-access", type_=U64, slot="opt0",
+                               requires=["optional-engaged", "payload-alive", "payload-initialized"])),
+            ),
+        }
+        bc = _Builder("caller_iso")
+        caller_fn = {
+            "id": "caller_iso", "parameters": [], "result_type": U64,
+            "body": bc.scope(
+                bc.node("optional-init", slot="opt0", storage_kind="std::optional", value_type=U64, initializer=bc.lit(41)),
+                bc.node("intrusive-list-init", list="q"),
+                bc.node("intrusive-hook-init", hook="w", link_mode="safe-link"),
+                bc.node("intrusive-link", list="q", hook="w", requires=["list-alive", "hook-alive", "hook-unlinked"]),
+                bc.node("evaluate", expression=bc.node("call", type_=U64, target="helper_iso", arguments=[],
+                                                       outcomes=["normal"], evaluation="pure-arguments")),
+                bc.node("intrusive-unlink", list="q", hook="w", requires=["list-alive", "hook-alive", "hook-linked-to-list"]),
+                bc.node("intrusive-hook-destroy", hook="w", link_mode="safe-link", requires=["hook-alive", "hook-unlinked"]),
+                bc.node("intrusive-list-destroy", list="q", requires=["list-alive", "list-empty"]),
+                bc.ret(bc.node("optional-access", type_=U64, slot="opt0",
+                               requires=["optional-engaged", "payload-alive", "payload-initialized"])),
+            ),
+        }
+        r_iso = _make_report([caller_fn, helper_fn])
+        _, _, mem_iso = _check_correspondence(self, r_iso, "caller_iso")
+        self.assertEqual((mem_iso[0], mem_iso[1]), (1, 41))
+        self.assertEqual(execute_source(r_iso, "c++23-dev", "caller_iso", [])["outcome"], {"kind": "normal", "value": 41})
+
+    def test_subobject_payload_initializer_and_result_type_mismatches_fail_closed(self):
+        tag_map = {"invalid": 0, "result": 1}
+        variants = {"val": {"tag": "result", "type": U64, "usr": "c:@U@u@FI@val"}}
+
+        # 1. optional-init initializer type mismatch (U32 vs U64)
+        b1 = _Builder("t1")
+        r1 = _make_report([{"id": "t1", "parameters": [], "result_type": U64, "body": b1.scope(
+            b1.node("optional-init", slot="o", storage_kind="std::optional", value_type=U64, initializer=b1.lit(1, U32)),
+            b1.ret(b1.lit(0)),
+        )}])
+        with self.assertRaises(IRError):
+            validate(r1)
+
+        # 2. optional-emplace initializer type mismatch
+        b2 = _Builder("t2")
+        r2 = _make_report([{"id": "t2", "parameters": [], "result_type": U64, "body": b2.scope(
+            b2.node("optional-init", slot="o", storage_kind="std::optional", value_type=U64, initializer=None),
+            b2.node("optional-emplace", slot="o", initializer=b2.lit(1, U32)),
+            b2.ret(b2.lit(0)),
+        )}])
+        with self.assertRaises(IRError):
+            validate(r2)
+
+        # 3. optional-access result type mismatch
+        b3 = _Builder("t3")
+        r3 = _make_report([{"id": "t3", "parameters": [], "result_type": U32, "body": b3.scope(
+            b3.node("optional-init", slot="o", storage_kind="std::optional", value_type=U64, initializer=b3.lit(1, U64)),
+            b3.ret(b3.node("optional-access", type_=U32, slot="o",
+                           requires=["optional-engaged", "payload-alive", "payload-initialized"])),
+        )}])
+        with self.assertRaises(IRError):
+            validate(r3)
+
+        # 4. repeated placement-construct on same slot with conflicting value_type
+        b4 = _Builder("t4")
+        r4 = _make_report([{"id": "t4", "parameters": [], "result_type": U64, "body": b4.scope(
+            b4.node("placement-construct", slot="p", construct_kind="placement-new", value_type=U64,
+                    initializer=b4.lit(1, U64), requires=["storage-valid", "object-not-alive"]),
+            b4.node("placement-destroy", slot="p", destroy_kind="explicit-destructor",
+                    requires=["storage-valid", "object-alive"]),
+            b4.node("placement-construct", slot="p", construct_kind="placement-new", value_type=U32,
+                    initializer=b4.lit(2, U32), requires=["storage-valid", "object-not-alive"]),
+            b4.ret(b4.lit(0)),
+        )}])
+        with self.assertRaises(IRError):
+            validate(r4)
+
+        # 5. union-activate initializer type mismatch
+        b5 = _Builder("t5")
+        r5 = _make_report([{"id": "t5", "parameters": [], "result_type": U64, "body": b5.scope(
+            b5.node("union-init", slot="u", tag_map=tag_map, inactive_tag=0, variants=variants),
+            b5.node("union-activate", slot="u", variant="val", target_tag=1, initializer=b5.lit(1, U32),
+                    requires=["union-storage-valid", "union-inactive"]),
+            b5.ret(b5.lit(0)),
+        )}])
+        with self.assertRaises(IRError):
+            validate(r5)
+
+        # 6. union-read result type mismatch
+        b6 = _Builder("t6")
+        r6 = _make_report([{"id": "t6", "parameters": [], "result_type": U32, "body": b6.scope(
+            b6.node("union-init", slot="u", tag_map=tag_map, inactive_tag=0, variants=variants),
+            b6.node("union-activate", slot="u", variant="val", target_tag=1, initializer=b6.lit(1, U64),
+                    requires=["union-storage-valid", "union-inactive"]),
+            b6.ret(b6.node("union-read", type_=U32, slot="u", variant="val", expected_tag=1,
+                           requires=["union-storage-valid", "union-tag-active", "variant-alive", "variant-initialized"])),
+        )}])
+        with self.assertRaises(IRError):
+            validate(r6)
+
 
 class IntrusiveOwnershipTests(unittest.TestCase):
     def test_safe_link_move_unlink_and_auto_unlink_positive(self):
@@ -575,6 +747,21 @@ class IntrusiveOwnershipTests(unittest.TestCase):
         self.assertEqual(mem4[0], 5)
         self.assertEqual(execute_source(r4, "c++23-dev", "intrusive_wrong_unlink", [])["outcome"]["kind"], "invariant-failure")
 
+        # Negative 5: destroying a safe-link hook via mismatched auto-unlink mode fails closed across Reify, Emit, and Executor!
+        b5 = _Builder("intrusive_mode_mismatch")
+        body5 = b5.scope(
+            b5.node("intrusive-hook-init", hook="w", link_mode="safe-link"),
+            b5.node("intrusive-hook-destroy", hook="w", link_mode="auto-unlink",
+                    requires=["hook-alive", "owner-list-alive-if-linked"]),
+            b5.ret(b5.lit(0)),
+        )
+        r5 = _make_report([{"id": "intrusive_mode_mismatch", "parameters": [], "result_type": U64, "body": body5}])
+        with self.assertRaises(Unsupported):
+            Reify(r5, "c++23-dev", "intrusive_mode_mismatch", {"types": [], "contracts": []})
+        with self.assertRaises(Unsupported):
+            Emit(r5, "c++23-dev", "intrusive_mode_mismatch", {"types": [], "contracts": []})
+        self.assertEqual(execute_source(r5, "c++23-dev", "intrusive_mode_mismatch", [])["outcome"]["kind"], "undefined")
+
 
 class VirtualAndCallbackDispatchTests(unittest.TestCase):
     def test_virtual_dispatch_with_explicit_contract_records_unresolved_override_assumptions(self):
@@ -623,7 +810,7 @@ class VirtualAndCallbackDispatchTests(unittest.TestCase):
         self.assertEqual({a["kind"] for a in audit["unresolved_assumptions"]},
                          {"virtual-override-contract-assumption", "callback-termination-assumption"})
 
-    def test_closed_proved_virtual_override_set_permits_checked_closed_status(self):
+    def test_self_asserted_closed_override_set_remains_conditional_with_explicit_assumptions(self):
         vcontract = build_virtual_contract(
             target_id="clang:io_complete",
             target_usr="c:@S@io_completion@F@complete_with#l#",
@@ -647,13 +834,91 @@ class VirtualAndCallbackDispatchTests(unittest.TestCase):
         )
         fn = {"id": "vcall_closed", "parameters": [], "result_type": U64,
               "body": b.scope(b.node("evaluate", expression=call), b.ret(b.lit(1)))}
+        # Negative: omitting the closed-world/precondition assumption fails schema validation!
+        with self.assertRaises(IRError):
+            validate(_make_report([fn]))
+
+        # Even with self-asserted override_set_closed=True + proof_status="proved", contract-abstracted dispatch
+        # MUST remain conditional (unconditional_proof_allowed=False, termination_proved=False)!
+        call["unresolved_assumptions"] = required_assumptions_for_dispatch(call)
         report = _make_report([fn])
         validate(report)
         audit = assess_dispatch_obligations(fn)
-        self.assertEqual(audit["status"], "checked-closed")
-        self.assertTrue(audit["unconditional_proof_allowed"])
-        self.assertTrue(audit["termination_proved"])
-        self.assertEqual(audit["unresolved_assumptions"], [])
+        self.assertEqual(audit["status"], "conditional")
+        self.assertEqual(audit["proof_ceiling"], "conditional")
+        self.assertFalse(audit["unconditional_proof_allowed"])
+        self.assertFalse(audit["termination_proved"])
+        self.assertFalse(audit["used_as_axiom"])
+        self.assertEqual({a["kind"] for a in audit["unresolved_assumptions"]},
+                         {"virtual-closed-world-and-precondition-assumption"})
+
+    def test_nonempty_modifies_bounded_reentrancy_and_bool_returning_dispatch(self):
+        # 1. Nonempty modifies footprint fails closed in Reify, Emit, execute, and audit!
+        mod_cb = build_callback_contract(
+            target_id="cb:mut", target_usr="c:@S@fn@F@op#", source=SOURCE,
+            modifies=["state.count"], noexcept=True, reentrancy="non-reentrant",
+            frame_aliasing="disjoint-from-caller-frame",
+        )
+        b_mod = _Builder("cb_modifies")
+        c_mod = b_mod.node(
+            "callback-dispatch-call", type_=VOID, callback_slot="cb", target_usr="c:@S@fn@F@op#",
+            target_callable=b_mod.lit(1, U64), arguments=[], contract=mod_cb,
+            caller_frame_guard="frame-released", nullable=False,
+            unresolved_assumptions=[], outcomes=["normal"],
+        )
+        c_mod["unresolved_assumptions"] = required_assumptions_for_dispatch(c_mod)
+        fn_mod = {"id": "cb_modifies", "parameters": [], "result_type": U64,
+                  "body": b_mod.scope(b_mod.node("evaluate", expression=c_mod), b_mod.ret(b_mod.lit(1)))}
+        r_mod = _make_report([fn_mod])
+        validate(r_mod)
+        audit_mod = assess_dispatch_obligations(fn_mod)
+        self.assertEqual(audit_mod["status"], "rejected")
+        self.assertEqual(audit_mod["violations"][0]["kind"], "unsupported-dispatch-modifies-footprint")
+        with self.assertRaises(Unsupported):
+            Reify(r_mod, "c++23-dev", "cb_modifies", {"types": [], "contracts": []})
+        with self.assertRaises(Unsupported):
+            Emit(r_mod, "c++23-dev", "cb_modifies", {"types": [], "contracts": []})
+        self.assertEqual(execute_source(r_mod, "c++23-dev", "cb_modifies", [])["outcome"]["kind"], "incomplete")
+
+        # 2. bounded-reentrant rejected on frame-borrowed!
+        br_cb = build_callback_contract(
+            target_id="cb:br", target_usr="c:@S@fn@F@op#", source=SOURCE,
+            noexcept=True, reentrancy="bounded-reentrant", frame_aliasing="disjoint-from-caller-frame",
+        )
+        b_br = _Builder("cb_bounded_reentrant")
+        c_br = b_br.node(
+            "callback-dispatch-call", type_=VOID, callback_slot="cb", target_usr="c:@S@fn@F@op#",
+            target_callable=b_br.lit(1, U64), arguments=[], contract=br_cb,
+            caller_frame_guard="frame-borrowed", nullable=False,
+            unresolved_assumptions=[], outcomes=["normal"],
+        )
+        c_br["unresolved_assumptions"] = required_assumptions_for_dispatch(c_br)
+        fn_br = {"id": "cb_bounded_reentrant", "parameters": [], "result_type": U64,
+                 "body": b_br.scope(b_br.node("evaluate", expression=c_br), b_br.ret(b_br.lit(1)))}
+        r_br = _make_report([fn_br])
+        _, _, mem_br = _check_correspondence(self, r_br, "cb_bounded_reentrant")
+        self.assertEqual(mem_br[0], 5)
+        self.assertEqual(execute_source(r_br, "c++23-dev", "cb_bounded_reentrant", [])["outcome"]["kind"], "invariant-failure")
+        self.assertEqual(assess_dispatch_obligations(fn_br)["status"], "rejected")
+
+        # 3. bool-returning dispatch has exact Algebra vs Rattle cell-for-cell correspondence!
+        bool_cb = build_callback_contract(
+            target_id="cb:bool", target_usr="c:@S@pred@F@op#", source=SOURCE,
+            noexcept=True, reentrancy="non-reentrant", frame_aliasing="disjoint-from-caller-frame",
+        )
+        b_bool = _Builder("cb_bool")
+        c_bool = b_bool.node(
+            "callback-dispatch-call", type_=BOOL, callback_slot="pred", target_usr="c:@S@pred@F@op#",
+            target_callable=b_bool.lit(1, U64), arguments=[], contract=bool_cb,
+            caller_frame_guard="frame-released", nullable=False,
+            unresolved_assumptions=[], outcomes=["normal"],
+        )
+        c_bool["unresolved_assumptions"] = required_assumptions_for_dispatch(c_bool)
+        r_bool = _make_report([{"id": "cb_bool", "parameters": [], "result_type": BOOL,
+                                "body": b_bool.scope(b_bool.ret(c_bool))}])
+        for raw, expected in ((0, 0), (1, 1), (7, 1)):
+            _, _, mem_b = _check_correspondence(self, r_bool, "cb_bool", input_values=[raw])
+            self.assertEqual((mem_b[0], mem_b[1]), (1, expected))
 
     def test_missing_or_withdrawn_contract_fails_closed_and_never_becomes_silent_axiom(self):
         b = _Builder("cb_missing")
@@ -879,6 +1144,97 @@ class UnwindingBoundaryTests(unittest.TestCase):
         self.assertEqual(res["status"], "violated")
         self.assertEqual(res["violations"][0]["kind"], "dangling-intrusive-hook-on-unwind")
         self.assertEqual(res["violations"][0]["hooks"], ["w"])
+
+    def test_unwinding_handler_type_matching_branch_union_hook_move_and_dropped_edges(self):
+        # 1. Mismatched catch type inside noexcept: try { throw 3u; } catch (unsigned long) {} -> MUST reach noexcept-terminate!
+        b1 = _Builder("catch_mismatch")
+        thr1 = b1.node("evaluate", expression=b1.node(
+            "throw", value=b1.lit(3, U32), exception_type=U32,
+            outcomes=["exception", "terminate-on-exception-storage-failure"],
+            lifetime={"begin": "after-payload-evaluation", "end": "after-last-handler", "representation": "scalar-payload"},
+        ))
+        h_u64 = b1.node("catch", variable={"id": "catch_mismatch/e", "name": "e", "type": U64, "source": SOURCE},
+                        exception_type=U64, body=b1.scope(b1.ret(b1.lit(9))))
+        fn1 = {"id": "catch_mismatch", "parameters": [], "result_type": U64, "noexcept": True,
+               "body": b1.scope(b1.node("try", body=b1.scope(thr1), handlers=[h_u64]), b1.ret(b1.lit(0)))}
+        g1 = extract_unwinding_graph(fn1)
+        self.assertFalse(any(e["kind"] == "catch-handle" for e in g1["edges"]))
+        self.assertTrue(any(e["kind"] == "noexcept-terminate" for e in g1["edges"]))
+        self.assertEqual(check_unwinding_obligations(fn1, graph=g1, contract={"no_terminate": True})["status"], "violated")
+
+        # 2. Sequential handlers: first mismatches (U64), second matches (U32) -> definitely caught, NO noexcept-terminate!
+        b2 = _Builder("catch_second")
+        thr2 = b2.node("evaluate", expression=b2.node(
+            "throw", value=b2.lit(3, U32), exception_type=U32,
+            outcomes=["exception", "terminate-on-exception-storage-failure"],
+            lifetime={"begin": "after-payload-evaluation", "end": "after-last-handler", "representation": "scalar-payload"},
+        ))
+        h1 = b2.node("catch", variable={"id": "catch_second/e1", "name": "e1", "type": U64, "source": SOURCE},
+                     exception_type=U64, body=b2.scope(b2.ret(b2.lit(1))))
+        h2 = b2.node("catch", variable={"id": "catch_second/e2", "name": "e2", "type": U32, "source": SOURCE},
+                     exception_type=U32, body=b2.scope(b2.ret(b2.lit(2))))
+        fn2 = {"id": "catch_second", "parameters": [], "result_type": U64, "noexcept": True,
+               "body": b2.scope(b2.node("try", body=b2.scope(thr2), handlers=[h1, h2]), b2.ret(b2.lit(0)))}
+        g2 = extract_unwinding_graph(fn2)
+        self.assertEqual([e["to"] for e in g2["edges"] if e["kind"] == "catch-handle"], [h2["id"]])
+        self.assertFalse(any(e["kind"] == "noexcept-terminate" for e in g2["edges"]))
+
+        # 3. Unknown-exception call inside non-catch-all try block inside noexcept -> MUST STILL reach noexcept-terminate!
+        b3 = _Builder("catch_non_all")
+        call_throw = b3.node("evaluate", expression=b3.node(
+            "call", type_=VOID, target="clang:ext_throw", arguments=[],
+            outcomes=["normal", "exception"], evaluation="pure-arguments",
+        ))
+        h3 = b3.node("catch", variable={"id": "catch_non_all/e", "name": "e", "type": U32, "source": SOURCE},
+                     exception_type=U32, body=b3.scope(b3.ret(b3.lit(1))))
+        fn3 = {"id": "catch_non_all", "parameters": [], "result_type": U64, "noexcept": True,
+               "body": b3.scope(b3.node("try", body=b3.scope(call_throw), handlers=[h3]), b3.ret(b3.lit(0)))}
+        g3 = extract_unwinding_graph(fn3)
+        self.assertTrue(any(e["kind"] == "catch-handle" for e in g3["edges"]))
+        self.assertTrue(any(e["kind"] == "noexcept-terminate" for e in g3["edges"]))
+
+        # 4. Branch union & intrusive-hook-move on throwing path -> flags dangling safe-link hook!
+        b4 = _Builder("hook_branch_move")
+        thr4 = b4.node("evaluate", expression=b4.node(
+            "throw", value=b4.lit(1, U32), exception_type=U32,
+            outcomes=["exception", "terminate-on-exception-storage-failure"],
+            lifetime={"begin": "after-payload-evaluation", "end": "after-last-handler", "representation": "scalar-payload"},
+        ))
+        fn4 = {"id": "hook_branch_move", "parameters": [], "result_type": U64, "noexcept": False,
+               "body": b4.scope(
+                   b4.node("intrusive-list-init", list="q"),
+                   b4.node("intrusive-hook-init", hook="h1", link_mode="safe-link"),
+                   b4.node("intrusive-hook-init", hook="h2", link_mode="safe-link"),
+                   b4.node("if", condition=b4.lit(1, BOOL),
+                           then=b4.scope(
+                               b4.node("intrusive-link", list="q", hook="h1", requires=["list-alive", "hook-alive", "hook-unlinked"]),
+                               b4.node("intrusive-hook-move", dst="h2", src="h1", requires=["src-alive", "dst-alive", "dst-unlinked"]),
+                           ),
+                           **{"else": None}),
+                   thr4,
+                   b4.ret(b4.lit(0)),
+               )}
+        res4 = check_unwinding_obligations(fn4)
+        self.assertEqual(res4["status"], "violated")
+        self.assertEqual(res4["violations"][0]["kind"], "dangling-intrusive-hook-on-unwind")
+        self.assertEqual(res4["violations"][0]["hooks"], ["h2"])
+
+        # 5. Dropping double-exception-terminate or escaping unwind edge fails closed!
+        fn_dbl, fns_dbl, _, _ = self._throwing_fn_with_two_guards(noexcept=False, dtor_noexcept=False)
+        g_dbl = extract_unwinding_graph(fn_dbl, functions_by_id=fns_dbl)
+        dropped_dbl = copy.deepcopy(g_dbl)
+        dropped_dbl["edges"] = [e for e in dropped_dbl["edges"] if e["kind"] != "double-exception-terminate"]
+        dropped_dbl["fingerprint"] = digest({k: v for k, v in dropped_dbl.items() if k != "fingerprint"})
+        res_dbl = check_unwinding_obligations(fn_dbl, functions_by_id=fns_dbl, graph=dropped_dbl)
+        self.assertEqual(res_dbl["status"], "violated")
+        self.assertIn("dropped-double-exception-terminate-edge", {v["kind"] for v in res_dbl["violations"]})
+
+        dropped_esc = copy.deepcopy(g_dbl)
+        dropped_esc["edges"] = [e for e in dropped_esc["edges"] if e["kind"] != "unwind"]
+        dropped_esc["fingerprint"] = digest({k: v for k, v in dropped_esc.items() if k != "fingerprint"})
+        res_esc = check_unwinding_obligations(fn_dbl, functions_by_id=fns_dbl, graph=dropped_esc)
+        self.assertEqual(res_esc["status"], "violated")
+        self.assertIn("dropped-escaping-unwind-edge", {v["kind"] for v in res_esc["violations"]})
 
     def test_noexcept_boundary_matches_algebra_and_rattle_terminate_status(self):
         b = _Builder("ne_term")

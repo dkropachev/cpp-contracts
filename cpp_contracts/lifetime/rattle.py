@@ -579,6 +579,10 @@ class Emit:
         previous_result=self.result_destination;self.result_destination=result_destination
         previous_cleanup=self.result_cleanup_node;self.result_cleanup_node=None
         previous_nrvo=self.nrvo;self.nrvo=None
+        previous_subobject_slots=self.__dict__.get('_subobject_slots')
+        previous_intrusive_state=self.__dict__.get('_intrusive_state')
+        self._subobject_slots={}
+        self._intrusive_state={'lists':{},'hooks':{}}
         if f['result_type']['kind']=='record'and(result_destination is None or result_destination.type!=f['result_type']):
             raise Unsupported('Rattle record callee requires an exact caller-owned result destination')
         if result_destination is not None:
@@ -614,6 +618,8 @@ class Emit:
                     if p['type']['kind']!='pointer':self.scalar(p['type'])
                     s=self.fresh(p['type'],node);self.origins[-1]['parameter']={'function_id':identity,'parameter_id':p['id'],'index':index,'source':p['source']};self.environment[p['id']]=s;self.reserve(s,alive=1,initialized=1,value=v);parameters.append(s)
             if identity==self.root['id']:self.root_bindings=dict(self.environment)
+            from .subobjects import preallocate_placement_emit
+            preallocate_placement_emit(self,f['body'])
             self.statement(f['body'])
             if f['result_type']['kind']!='void':self.require('false')
             def exit():
@@ -623,7 +629,13 @@ class Emit:
                     else:self.end(s)
             self.cleanup(self.capture(exit))
             if f['noexcept']:self.line('if m0 == 2u64 {m0=3u64;}')
-        finally:self.environment,self.scopes=previous,scopes;self.result_destination=previous_result;self.result_cleanup_node=previous_cleanup;self.nrvo=previous_nrvo;self.stack.pop();self.sites.pop()
+        finally:
+            self.environment,self.scopes=previous,scopes;self.result_destination=previous_result;self.result_cleanup_node=previous_cleanup;self.nrvo=previous_nrvo
+            if previous_subobject_slots is None:self.__dict__.pop('_subobject_slots',None)
+            else:self._subobject_slots=previous_subobject_slots
+            if previous_intrusive_state is None:self.__dict__.pop('_intrusive_state',None)
+            else:self._intrusive_state=previous_intrusive_state
+            self.stack.pop();self.sites.pop()
 
     def scalar_policy(self,n,*,entry=False):
         op=n['op']

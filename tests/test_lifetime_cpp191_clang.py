@@ -204,6 +204,10 @@ class ClangCpp191ExtractionTests(unittest.TestCase):
         self.assertFalse(dangling["has_explicit_unlink_on_destroy"])
         self.assertTrue(dangling["requires_unlink_before_destroy"])
 
+        # Instantiated class template basic_semaphore<...> owns _waiters hook member (empty CIndex children -> traits.fields)!
+        sem_info = capture_intrusive_ownership(self.clang, self.tu, self.source, records["basic_semaphore"][0])
+        self.assertTrue(any(m["name"] == "_waiters" for m in sem_info["hook_members"]))
+
     def test_clang_virtual_dispatch_and_callback_sites_captured(self):
         captured = capture_dispatch_sites(self.clang, self.tu, self.source)
         v_names = {v["name"] for v in captured["virtual_interfaces"]}
@@ -261,6 +265,26 @@ class ClangCpp191ExtractionTests(unittest.TestCase):
         self.assertEqual(res_nwt["status"], "violated")
         self.assertEqual(res_nwt["violations"][0]["kind"], "noexcept-terminate-contract-violation")
 
+        # 2b. computed_noexcept_true_throw (noexcept(true)): ir/extract marks noexcept=True, omits "exception", and terminates (status 3)!
+        cnt = funcs["computed_noexcept_true_throw"]
+        self.assertEqual(cnt["closure_status"], "extracted", cnt["unsupported"])
+        self.assertTrue(cnt["noexcept"])
+        self.assertNotIn("exception", cnt["observable_outcomes"])
+        g_cnt = extract_unwinding_graph(cnt, functions_by_id=by_id)
+        self.assertTrue(any(e["kind"] == "noexcept-terminate" for e in g_cnt["edges"]))
+        self.assertEqual(execute_source(report, "c++23-dev", cnt["id"], [0])["outcome"]["kind"], "terminate")
+        self.assertEqual(execute_source(report, "c++23-dev", cnt["id"], [5])["outcome"], {"kind": "normal", "value": 5})
+        contracts = {"types": [], "contracts": []}
+        m_cnt = Reify(report, "c++23-dev", cnt["id"], contracts)
+        t_cnt = Emit(report, "c++23-dev", cnt["id"], contracts)
+        self.assertEqual(m_cnt.origins, t_cnt.origins)
+        self.assertEqual(m_cnt.inputs, t_cnt.inputs)
+        _, _, p_cnt, _, _ = parse_program(t_cnt.render(), ())
+        # x == 0 throws inside noexcept(true) -> status 3 (terminate) in Rattle for both storage choices!
+        for exc_fail in (0, 1):
+            st = {"p0": ("num", 0), "p1": ("num", exc_fail), "cell_index": ("num", 0)}
+            self.assertEqual(execute_rattle(p_cnt, st, {})["$result"], ("num", 3))
+
         # 3. caught_throw: try/catch intercepts throw -> zero noexcept-terminate edges!
         ct = funcs["caught_throw"]
         self.assertEqual(ct["closure_status"], "extracted", ct["unsupported"])
@@ -276,6 +300,45 @@ class ClangCpp191ExtractionTests(unittest.TestCase):
         self.assertEqual(leaf["closure_status"], "unsupported")
         self.assertEqual(caller["closure_status"], "unsupported")
         self.assertEqual(caller["proof_status"], "unsupported")
+
+    def test_nrvo_function_template_retains_specialization_receipt_inside_nrvo_body(self):
+        receipts = capture_template_specializations(self.clang, self.tu, self.source)
+        nrvo_fn = [r for r in receipts if r["qualified_name"] == "seastar_like::make_nrvo_box"
+                   and r["specialization_kind"] == "function-template-specialization"][0]
+        records = _find_records(self.clang, self.tu)
+        # Also include trivial_box::trivial_box(unsigned long) from header as selected supporting definition
+        from cpp_contracts.inventory import canonical_identity
+        box_ctors = [canonical_identity(self.clang, ch, self.source)[0]
+                     for ch in self.clang.children(records["trivial_box"][0])
+                     if self.clang.kind(ch) == "CXXConstructor" and self.clang.isCursorDefinition(ch)
+                     and not self.clang.CXXMethod_isDefaulted(ch)]
+        selected = (nrvo_fn["canonical_id"], *box_ctors)
+        report = extract_lifetime(
+            self.root, self.database, self.environment / "profiles.json",
+            self.environment / "toolchain.lock.json",
+            include_prefixes=["src"], selected_profiles=["c++23-dev"],
+            selected_definitions=selected,
+        )
+        profile = report["profiles"][0]
+        self.assertEqual(profile["status"], "extracted")
+        supporting = {f["id"]: f for f in profile["supporting_definitions"]}
+        fn = supporting[nrvo_fn["canonical_id"]]
+        self.assertEqual(fn["closure_status"], "extracted", fn["unsupported"])
+        self.assertEqual(fn["body"]["op"], "nrvo-body")
+        self.assertEqual(fn["body"]["body"]["op"], "template-specialization-boundary")
+        validate_specialization_receipt(fn["body"]["body"]["receipt"], expected_canonical_id=nrvo_fn["canonical_id"])
+
+        funcs = {f["qualified_name"]: f for f in profile["functions"]}
+        caller = funcs["call_nrvo_template"]
+        self.assertEqual(caller["closure_status"], "extracted", caller["unsupported"])
+        contracts = {"types": [], "contracts": []}
+        model = Reify(report, "c++23-dev", caller["id"], contracts)
+        target = Emit(report, "c++23-dev", caller["id"], contracts)
+        self.assertEqual(model.origins, target.origins)
+        self.assertEqual(model.inputs, target.inputs)
+        for policy in ("copy", "elide"):
+            trace = execute_source(report, "c++23-dev", caller["id"], [41], nrvo=policy)
+            self.assertEqual(trace["outcome"], {"kind": "normal", "value": 42})
 
 
 if __name__ == "__main__":

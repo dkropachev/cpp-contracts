@@ -39,7 +39,7 @@ CX_TEMPLATE_ARG_KINDS = {
     9: "invalid",
 }
 
-SUPPORTED_ARG_KINDS = frozenset({"type", "integral", "nullptr", "declaration", "template", "pack"})
+SUPPORTED_ARG_KINDS = frozenset({"type", "integral", "nullptr"})
 
 
 def _is_sha256(value):
@@ -111,7 +111,7 @@ def extract_template_arguments(clang, cursor):
         for index in range(count):
             raw_kind = clang.Cursor_getTemplateArgumentKind(cursor, index)
             kind = CX_TEMPLATE_ARG_KINDS.get(raw_kind, "invalid")
-            if kind in {"invalid", "null", "expression", "template-expansion"}:
+            if kind in {"invalid", "null", "expression", "template-expansion", "declaration", "template", "pack"}:
                 raise IRError(f"unsupported template argument kind {kind!r} at index {index}")
             if kind == "type":
                 arg_type = clang.Cursor_getTemplateArgumentType(cursor, index)
@@ -132,19 +132,8 @@ def extract_template_arguments(clang, cursor):
                 })
             elif kind == "nullptr":
                 arguments.append({"index": index, "kind": "nullptr", "canonical_type": "std::nullptr_t", "value": None})
-            elif kind == "pack":
-                # Libclang represents variadic packs without direct child expansion; fail closed
-                # unless arguments are unpacked via Type_getNumTemplateArguments below.
-                raise IRError(f"unexpanded template argument pack at index {index} requires explicit specialization expansion")
             else:
-                # declaration or template-template argument: preserve canonical spelling when available
-                arg_type = clang.getCanonicalType(clang.Cursor_getTemplateArgumentType(cursor, index))
-                spelling = clang.string(clang.getTypeSpelling(arg_type))
-                arguments.append({
-                    "index": index,
-                    "kind": kind,
-                    "canonical_type": spelling or kind,
-                })
+                raise IRError(f"unsupported template argument kind {kind!r} at index {index}")
         return arguments
 
     # Fallback for class template specializations where libclang exposes args via CXType.
@@ -243,8 +232,7 @@ def _validate_argument(arg, expected_index):
         if set(arg) != {"index", "kind", "canonical_type", "value"} or arg["value"] is not None:
             raise IRError("invalid nullptr template argument descriptor")
     else:
-        if not isinstance(arg.get("canonical_type"), str) or not arg["canonical_type"]:
-            raise IRError("invalid template argument descriptor")
+        raise IRError(f"unsupported template argument kind: {kind!r}")
 
 
 def _validate_primary(primary):
@@ -387,6 +375,8 @@ def capture_specialization_receipt(clang, tu, source, cursor):
                 "extent": source.extent(clang, parent),
             }
             method_args = extract_template_arguments(clang, cursor) if template_kind == "FunctionTemplate" else []
+            if template_kind == "FunctionTemplate" and not method_args:
+                raise IRError("member function template specialization yielded no concrete arguments")
             primary = _primary_template_info(clang, template if template_kind not in {"InvalidFile", "NoDeclFound", ""} else parent_template, source)
             return build_specialization_receipt(
                 specialization_kind="class-template-member-specialization",
@@ -490,8 +480,13 @@ def capture_template_specializations(clang, tu, source):
                              if clang.kind(parent) in {"StructDecl", "ClassDecl"} else None)
                     if (clang.kind(tmpl) == "FunctionTemplate"
                             or (ptmpl is not None and clang.kind(ptmpl) in {"ClassTemplate", "ClassTemplatePartialSpecialization"})):
-                        rcpt = capture_specialization_receipt(clang, tu, source, target)
-                        receipts.setdefault(rcpt["specialization_usr"], rcpt)
+                        if clang.kind(tmpl) == "FunctionTemplate" and clang.Cursor_getNumTemplateArguments(target) < 0:
+                            # libclang does not expose template arguments on CXXMethod member-template specializations;
+                            # skip during TU scan rather than manufacturing empty args (capture_specialization_receipt fails closed).
+                            pass
+                        else:
+                            rcpt = capture_specialization_receipt(clang, tu, source, target)
+                            receipts.setdefault(rcpt["specialization_usr"], rcpt)
         if in_scope and kind in {"StructDecl", "ClassDecl"}:
             tmpl = clang.getSpecializedCursorTemplate(cursor)
             if clang.kind(tmpl) in {"ClassTemplate", "ClassTemplatePartialSpecialization"}:

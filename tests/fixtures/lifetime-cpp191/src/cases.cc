@@ -46,6 +46,11 @@ unsigned long call_selected_template(unsigned long x) {
     return transform_count<unsigned long>(x);
 }
 
+unsigned long call_nrvo_template(unsigned long x) {
+    trivial_box b = make_nrvo_box<unsigned long>(x);
+    return b.value;
+}
+
 void dispatch_task(task* t) noexcept {
     if (t) {
         t->run_and_dispose();
@@ -84,6 +89,13 @@ unsigned long throwing_with_guard(unsigned long x) {
 unsigned long noexcept_with_throw(unsigned long x) noexcept {
     if (x == 0) {
         throw 2u;
+    }
+    return x;
+}
+
+unsigned long computed_noexcept_true_throw(unsigned long x) noexcept(true) {
+    if (x == 0) {
+        throw 4u;
     }
     return x;
 }

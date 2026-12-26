@@ -1104,18 +1104,23 @@ site capture (`capture_dispatch_sites`):
 - **No silent axioms (#217)**: missing or withdrawn contracts fail closed
   (`assess_dispatch_obligations` returns `status="rejected"`, `Reify`/`Emit`
   refuse with `Unsupported`, and `execute` returns `incomplete`).
-- **Explicit unresolved assumptions**: open virtual override sets and arbitrary
-  callbacks without a proved concrete implementation MUST record explicit
-  `unresolved_assumptions` with `used_as_axiom=False` and
-  `discharged_by_safety=False`. Attempting to omit them fails schema validation.
-  Unbounded callbacks record `callback-nontermination-boundary` and refuse
-  unconditional termination/completion claims.
+- **Explicit unresolved assumptions**: contract-abstracted virtual dispatch and
+  type-erased callbacks MUST record explicit `unresolved_assumptions` with
+  `used_as_axiom=False` and `discharged_by_safety=False` (even when a contract
+  declares `override_set_closed=True` or `verified_implementation`, until
+  override bodies are inlined with checked call-site preconditions and
+  closed-world hierarchy evidence; `unconditional_proof_allowed=False`).
+  Attempting to omit them fails schema validation. Unbounded callbacks record
+  `callback-nontermination-boundary` and refuse unconditional termination/
+  completion claims. Nonempty `modifies` footprints fail closed until memory-
+  havoc rules exist.
 - **Reentrant callback frame/aliasing obligations**: calling a virtual method
-  or callback declaring `reentrancy="arbitrary"` or
-  `frame_aliasing="may-alias-caller-frame"` while `caller_frame_guard="frame-borrowed"`
-  fails closed (status 5 in both Algebra and Rattle; rejected by
-  `assess_dispatch_obligations`). Invoking a null receiver or empty callback
-  fails closed with status 4.
+  or callback declaring `reentrancy != "non-reentrant"` (including
+  `"bounded-reentrant"` and `"arbitrary"`) or
+  `frame_aliasing != "disjoint-from-caller-frame"` while
+  `caller_frame_guard="frame-borrowed"` fails closed (status 5 in both Algebra
+  and Rattle; rejected by `assess_dispatch_obligations`). Invoking a null
+  receiver or empty callback fails closed with status 4.
 
 ### 5. Exception-unwinding and `noexcept` boundary edges (`unwinding.py`)
 
@@ -1127,8 +1132,15 @@ site capture (`capture_dispatch_sites`):
 
 - Dropping or reordering any required destructor or partial-construction
   rollback cleanup on a throwing/unwinding edge fails closed with a
-  `dropped-cleanup-on-unwind` violation.
-- Leaving a linked `safe-link` intrusive hook uncleaned on a throwing path
+  `dropped-cleanup-on-unwind` violation. Dropping any required
+  `double-exception-terminate`, `noexcept-terminate`, `catch-handle`, or
+  escaping `unwind` edge also fails closed with an explicit violation kind.
+- Handler matching checks each `try` block's handlers sequentially against the
+  thrown exception type (`catch(...)` or exact match for a known thrown type);
+  mismatched handlers or non-catch-all handlers around calls/dispatches with
+  unknown exception types continue unwinding to outer scopes/boundaries.
+- Leaving a linked `safe-link` intrusive hook (including across `if`/`else`/`while`
+  branches and `intrusive-hook-move` transfers) uncleaned on a throwing path
   fails closed with `dangling-intrusive-hook-on-unwind`.
 - An uncaught exception reaching a `noexcept(true)` function boundary MUST
   route to `noexcept-terminate` (`exit:terminate`, matching status 3 in both

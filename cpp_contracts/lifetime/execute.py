@@ -22,7 +22,13 @@ class LifetimeMachine(Machine):
         previous = self.result_destination
         previous_cleanup = self.result_cleanup_node
         previous_nrvo=self.nrvo;self.nrvo=None
+        previous_subobject_slots = self.__dict__.get("_subobject_slots")
+        previous_intrusive_state = self.__dict__.get("_intrusive_state")
+        self._subobject_slots = {}
+        self._intrusive_state = {"lists": {}, "hooks": {}}
         body=self.functions[identity]['body']
+        from .subobjects import preallocate_placement_execute
+        preallocate_placement_execute(self, body)
         if body and body['op']=='nrvo-body':
             self.nrvo={'candidate':body['candidate']['id'],'alternative':self.nrvo_policy,'returned':False}
         self.result_destination = result_destination
@@ -42,6 +48,14 @@ class LifetimeMachine(Machine):
             self.result_destination = previous
             self.result_cleanup_node = previous_cleanup
             self.nrvo=previous_nrvo
+            if previous_subobject_slots is None:
+                self.__dict__.pop("_subobject_slots", None)
+            else:
+                self._subobject_slots = previous_subobject_slots
+            if previous_intrusive_state is None:
+                self.__dict__.pop("_intrusive_state", None)
+            else:
+                self._intrusive_state = previous_intrusive_state
 
     def call_with_record_parameters(self,function,arguments,node):
         if function['closure_status']!='extracted' or len(arguments)!=len(function['parameters']):

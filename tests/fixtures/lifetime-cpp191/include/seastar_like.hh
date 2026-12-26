@@ -167,6 +167,19 @@ T transform_count(T x) noexcept {
     return x + static_cast<T>(1);
 }
 
+struct trivial_box {
+    unsigned long value;
+    explicit trivial_box(unsigned long v) noexcept : value(v) {}
+    trivial_box(const trivial_box&) = default;
+    trivial_box(trivial_box&&) = default;
+};
+
+template <typename T>
+trivial_box make_nrvo_box(T x) noexcept {
+    trivial_box box(static_cast<unsigned long>(x) + 1ul);
+    return box;
+}
+
 struct task {
     virtual void run_and_dispose() noexcept = 0;
     virtual ~task() = default;

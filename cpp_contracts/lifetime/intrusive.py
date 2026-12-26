@@ -96,7 +96,14 @@ _U64 = {"kind": "integer", "bits": 64, "signed": False, "cpp": "unsigned long"}
 
 
 def _state(owner):
-    return owner.__dict__.setdefault("_intrusive_state", {"lists": {}, "hooks": {}, "next_list_id": 1})
+    return owner.__dict__.setdefault("_intrusive_state", {"lists": {}, "hooks": {}})
+
+
+def _next_list_id(owner):
+    counter = owner.__dict__.setdefault("_intrusive_next_list_id", [1])
+    val = counter[0]
+    counter[0] += 1
+    return val
 
 
 # ---- Algebra (Lifetime.antt Code) lowering ----
@@ -106,8 +113,7 @@ def reify_statement(reifier, node):
     st = _state(reifier)
     if op == "intrusive-list-init":
         name = node["list"]
-        list_id = st["next_list_id"]
-        st["next_list_id"] += 1
+        list_id = _next_list_id(reifier)
         blk = reifier.fresh(_U64, node)
         st["lists"][name] = {"id": list_id, "block": blk}
         return seq(write(blk.address, lit(0)), write(blk.address + 1, lit(1)),
@@ -230,8 +236,7 @@ def emit_statement(emitter, node):
     st = _state(emitter)
     if op == "intrusive-list-init":
         name = node["list"]
-        list_id = st["next_list_id"]
-        st["next_list_id"] += 1
+        list_id = _next_list_id(emitter)
         blk = emitter.fresh(_U64, node)
         st["lists"][name] = {"id": list_id, "block": blk}
         emitter.write(blk.address, "0u64")
@@ -350,8 +355,7 @@ def execute_statement(machine, node):
     op = node["op"]
     st = _state(machine)
     if op == "intrusive-list-init":
-        list_id = st["next_list_id"]
-        st["next_list_id"] += 1
+        list_id = _next_list_id(machine)
         st["lists"][node["list"]] = {"id": list_id, "count": 0, "alive": True}
         return
     if op == "intrusive-hook-init":
@@ -391,6 +395,8 @@ def execute_statement(machine, node):
         hook = st["hooks"].get(node["hook"])
         if not hook or not hook["alive"]:
             machine.undefined(node, "intrusive-hook-destroy on dead hook")
+        if hook["link_mode"] != node["link_mode"]:
+            machine.undefined(node, "intrusive-hook-destroy link_mode differs from hook declaration")
         if hook["owner_list_id"] != 0:
             if node["link_mode"] == "safe-link":
                 raise Completion("invariant-failure", node=node, reason="dangling safe-link intrusive hook on destruction")
@@ -435,12 +441,17 @@ def capture_intrusive_ownership(clang, tu, source, record_cursor):
 
     Does NOT rely on class-name intrinsics: binds canonical Clang base/field
     declarations, method USRs, and source extents directly from the AST.
+    Uses `traits.fields` (`Type_visitFields`) so instantiated class templates
+    (whose direct CIndex children are empty) preserve their hook members.
     """
+    from .traits import fields as instantiated_fields
     if clang.kind(record_cursor) not in {"StructDecl", "ClassDecl"}:
         raise IRError("intrusive ownership capture requires a class or struct declaration")
-    identity = canonical_record_identity(clang, clang.getCursorType(record_cursor), source)
+    record_type = clang.getCursorType(record_cursor)
+    identity = canonical_record_identity(clang, record_type, source)
     hook_bases = []
     hook_members = []
+    seen_member_usrs = set()
     destructor = None
     move_operations = []
 
@@ -457,41 +468,65 @@ def capture_intrusive_ownership(clang, tu, source, record_cursor):
         for ch in clang.children(cursor):
             collect_calls(ch, out)
 
-    def looks_like_hook_record(decl):
+    def looks_like_hook_record(decl, decl_type=None):
         defn = clang.getCursorDefinition(decl)
         if clang.kind(defn) not in {"InvalidFile", "NoDeclFound"}:
             decl = defn
         if clang.kind(decl) not in {"StructDecl", "ClassDecl"}:
             return False
-        method_names = {clang.string(clang.getCursorSpelling(ch)) for ch in clang.children(decl)
+        children = clang.children(decl)
+        if not children:
+            tmpl = clang.getSpecializedCursorTemplate(decl)
+            if clang.kind(tmpl) in {"ClassTemplate", "ClassTemplatePartialSpecialization"}:
+                children = clang.children(tmpl)
+        method_names = {clang.string(clang.getCursorSpelling(ch)) for ch in children
                         if clang.kind(ch) == "CXXMethod"}
-        field_ptrs = [ch for ch in clang.children(decl) if clang.kind(ch) == "FieldDecl"
-                      and clang.getCanonicalType(clang.getCursorType(ch)).kind == 101]
+        fields_to_check = (instantiated_fields(clang, decl_type) if decl_type is not None else []) or [
+            ch for ch in children if clang.kind(ch) == "FieldDecl"
+        ]
+        field_ptrs = [ch for ch in fields_to_check
+                      if clang.getCanonicalType(clang.getCursorType(ch)).kind == 101]
         # Structural check: intrusive node hook has self-referential/node pointer(s) or unlink/is_linked methods.
         return bool(method_names & {"unlink", "is_linked"}) or len(field_ptrs) >= 2
 
-    for child in clang.children(record_cursor):
+    def check_field(field_cursor):
+        ft = clang.getCanonicalType(clang.getCursorType(field_cursor))
+        if ft.kind == 105:
+            fusr = clang.string(clang.getCursorUSR(field_cursor))
+            if fusr in seen_member_usrs:
+                return
+            fdecl = clang.getTypeDeclaration(ft)
+            if looks_like_hook_record(fdecl, ft):
+                seen_member_usrs.add(fusr)
+                hook_members.append({
+                    "name": clang.string(clang.getCursorSpelling(field_cursor)),
+                    "usr": fusr,
+                    "type": canonical_record_identity(clang, ft, source),
+                    "source": source.extent(clang, field_cursor),
+                })
+
+    for field in instantiated_fields(clang, record_type):
+        check_field(field)
+
+    direct_children = clang.children(record_cursor)
+    if not direct_children:
+        tmpl = clang.getSpecializedCursorTemplate(record_cursor)
+        if clang.kind(tmpl) in {"ClassTemplate", "ClassTemplatePartialSpecialization"}:
+            direct_children = clang.children(tmpl)
+
+    for child in direct_children:
         ckind = clang.kind(child)
         if ckind == "C++ base class specifier":
             base_type = clang.getCanonicalType(clang.getCursorType(child))
             base_decl = clang.getTypeDeclaration(base_type)
-            if looks_like_hook_record(base_decl):
+            if looks_like_hook_record(base_decl, base_type):
                 base_id = canonical_record_identity(clang, base_type, source)
                 hook_bases.append({
                     "base": base_id,
                     "source": source.extent(clang, child),
                 })
         elif ckind == "FieldDecl":
-            ft = clang.getCanonicalType(clang.getCursorType(child))
-            if ft.kind == 105:
-                fdecl = clang.getTypeDeclaration(ft)
-                if looks_like_hook_record(fdecl):
-                    hook_members.append({
-                        "name": clang.string(clang.getCursorSpelling(child)),
-                        "usr": clang.string(clang.getCursorUSR(child)),
-                        "type": canonical_record_identity(clang, ft, source),
-                        "source": source.extent(clang, child),
-                    })
+            check_field(child)
         elif ckind == "CXXDestructor":
             calls = []
             collect_calls(child, calls)

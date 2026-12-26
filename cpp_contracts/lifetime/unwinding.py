@@ -2,15 +2,15 @@
 
 Builds, validates, and checks explicit control-flow / unwinding edges so
 destructor cleanup, intrusive-hook cleanup, partial-construction rollback,
-double-exception termination, and noexcept boundaries on throwing paths are
-checked directly against source contracts.
+handler exception-type matching, double-exception termination, and noexcept
+boundaries on throwing paths are checked directly against source contracts.
 """
 
 import copy
 
 from cpp_contracts.inventory import canonical_identity
 from cpp_contracts.inventory.extract import digest
-from cpp_contracts.ir.schema import IRError, _source, walk_nodes
+from cpp_contracts.ir.schema import IRError, _source
 
 from .schema import NodeRule
 
@@ -49,19 +49,24 @@ def _callee_may_throw(target_id, functions_by_id):
     return True
 
 
-def _node_throwing_reason(node, functions_by_id):
+def _node_throwing_info(node, functions_by_id):
+    """Return `(reason, thrown_type)` if node may throw, else `None`.
+
+    `thrown_type` is an exact IR type dict for `throw`/`allocate`, or `None`
+    when the exception type is unknown/polymorphic (calls and dispatches).
+    """
     op = node.get("op")
     if op == "throw":
-        return "source-throw"
+        return "source-throw", copy.deepcopy(node.get("exception_type"))
     if op == "allocate" and "std::bad_alloc" in node.get("outcomes", []):
-        return "allocation-bad-alloc"
+        return "allocation-bad-alloc", {"kind": "external-exception", "cpp": "std::bad_alloc"}
     if op == "call":
         if _callee_may_throw(node["target"], functions_by_id):
-            return "callee-may-throw"
+            return "callee-may-throw", None
     if op in {"virtual-dispatch-call", "callback-dispatch-call"}:
         contract = node.get("contract")
         if contract is None or not contract.get("noexcept", False):
-            return "dispatch-may-throw"
+            return "dispatch-may-throw", None
     return None
 
 
@@ -97,11 +102,18 @@ def extract_unwinding_graph(function, *, functions_by_id=None):
     functions_by_id = functions_by_id or {}
     noexcept_fn = bool(function.get("noexcept", False))
     edges = []
-    throwing_sites = []
+    seen_edge_keys = set()
+    throwing_sites_by_id = {}
+    throwing_site_order = []
     required_cleanups_by_site = {}
     edge_counter = [0]
+    hook_modes = {}
 
     def add_edge(kind, src, dst, *, source=None, reason=None, cleanup=None):
+        key = (kind, src, dst)
+        if key in seen_edge_keys:
+            return None
+        seen_edge_keys.add(key)
         edge_counter[0] += 1
         edge = {
             "id": f"{function['id']}/edge/{edge_counter[0]}",
@@ -115,49 +127,85 @@ def extract_unwinding_graph(function, *, functions_by_id=None):
         edges.append(edge)
         return edge
 
-    def emit_unwind_chain(throw_node_id, throw_source, reason, scope_stack, handler_stack, linked_hooks):
-        throwing_sites.append({
-            "node": throw_node_id,
-            "reason": reason,
-            "source": copy.deepcopy(throw_source),
-            "linked_safe_hooks": sorted(linked_hooks),
-        })
-        # Determine active cleanups up to the nearest enclosing try handler (or function exit).
-        catch_depth = handler_stack[-1]["scope_depth"] if handler_stack else 0
-        active_cleanups = []
-        for frame in reversed(scope_stack[catch_depth:]):
-            for entry in reversed(frame["cleanups"]):
-                active_cleanups.append(entry)
-
-        required_cleanups_by_site[throw_node_id] = [entry["descriptor"] for entry in active_cleanups]
-        current = throw_node_id
-        for entry in active_cleanups:
-            desc = entry["descriptor"]
-            edge_kind = ("partial-construct-rollback" if entry["kind"] == "constructor-subobject"
-                         else "cleanup-unwind")
-            add_edge(edge_kind, current, desc["cleanup_node"],
-                     source=desc["source"], reason=reason, cleanup=desc)
-            if _cleanup_may_throw(entry["node"], functions_by_id):
-                add_edge("double-exception-terminate", desc["cleanup_node"], "exit:terminate",
-                         source=desc["source"], reason="throwing-cleanup-during-unwinding", cleanup=desc)
-            current = desc["cleanup_node"]
-
-        if handler_stack:
-            handler = handler_stack[-1]
-            add_edge("catch-handle", current, handler["handler_id"],
-                     source=handler["source"], reason=reason)
-        elif noexcept_fn:
-            add_edge("noexcept-terminate", current, "exit:terminate",
-                     source=throw_source, reason="uncaught-exception-at-noexcept-boundary")
+    def emit_unwind_chain(throw_node_id, throw_source, reason, thrown_type, scope_stack, handler_stack, linked_hooks):
+        safe_linked = sorted(h for h in linked_hooks if hook_modes.get(h, "safe-link") == "safe-link")
+        if throw_node_id in throwing_sites_by_id:
+            existing = throwing_sites_by_id[throw_node_id]
+            merged = sorted(set(existing["linked_safe_hooks"]) | set(safe_linked))
+            existing["linked_safe_hooks"] = merged
         else:
-            add_edge("unwind", current, "exit:exception",
-                     source=throw_source, reason=reason)
+            site = {
+                "node": throw_node_id,
+                "reason": reason,
+                "thrown_type": copy.deepcopy(thrown_type),
+                "source": copy.deepcopy(throw_source),
+                "linked_safe_hooks": safe_linked,
+            }
+            throwing_sites_by_id[throw_node_id] = site
+            throwing_site_order.append(throw_node_id)
+
+        current = throw_node_id
+        emitted_depth = len(scope_stack)
+        required_cleanups = []
+
+        def unwind_down_to(target_depth):
+            nonlocal current, emitted_depth
+            while emitted_depth > target_depth:
+                emitted_depth -= 1
+                frame = scope_stack[emitted_depth]
+                for entry in reversed(frame["cleanups"]):
+                    desc = entry["descriptor"]
+                    required_cleanups.append(desc)
+                    edge_kind = ("partial-construct-rollback" if entry["kind"] == "constructor-subobject"
+                                 else "cleanup-unwind")
+                    add_edge(edge_kind, current, desc["cleanup_node"],
+                             source=desc["source"], reason=reason, cleanup=desc)
+                    if _cleanup_may_throw(entry["node"], functions_by_id):
+                        add_edge("double-exception-terminate", desc["cleanup_node"], "exit:terminate",
+                                 source=desc["source"], reason="throwing-cleanup-during-unwinding", cleanup=desc)
+                    current = desc["cleanup_node"]
+
+        definitely_caught = False
+        for try_entry in reversed(handler_stack):
+            unwind_down_to(try_entry["scope_depth"])
+            for handler in try_entry["handlers"]:
+                h_type = handler["exception_type"]
+                if h_type is None:
+                    # catch(...) definitely catches any exception.
+                    add_edge("catch-handle", current, handler["id"],
+                             source=handler["source"], reason=reason)
+                    definitely_caught = True
+                    break
+                if thrown_type is not None:
+                    if h_type == thrown_type:
+                        add_edge("catch-handle", current, handler["id"],
+                                 source=handler["source"], reason=reason)
+                        definitely_caught = True
+                        break
+                    # Known thrown type does not match this typed handler; try next handler.
+                    continue
+                # Unknown/polymorphic thrown type: handler may catch, but cannot definitely stop unwinding.
+                add_edge("catch-handle", current, handler["id"],
+                         source=handler["source"], reason=reason)
+            if definitely_caught:
+                break
+
+        if not definitely_caught:
+            unwind_down_to(0)
+            if noexcept_fn:
+                add_edge("noexcept-terminate", current, "exit:terminate",
+                         source=throw_source, reason="uncaught-exception-at-noexcept-boundary")
+            else:
+                add_edge("unwind", current, "exit:exception",
+                         source=throw_source, reason=reason)
+
+        if throw_node_id not in required_cleanups_by_site:
+            required_cleanups_by_site[throw_node_id] = required_cleanups
 
     def scan_expression(node, scope_stack, handler_stack, linked_hooks):
         if not isinstance(node, dict) or "op" not in node:
             return
         op = node["op"]
-        # Scan children in evaluation order first.
         for key, value in node.items():
             if key in {"source", "type", "cleanup", "contract", "unresolved_assumptions", "receipt", "descriptor"}:
                 continue
@@ -167,9 +215,11 @@ def extract_unwinding_graph(function, *, functions_by_id=None):
                 for item in value:
                     if isinstance(item, dict) and "op" in item:
                         scan_expression(item, scope_stack, handler_stack, linked_hooks)
-        reason = _node_throwing_reason(node, functions_by_id)
-        if reason is not None:
-            emit_unwind_chain(node["id"], node["source"], reason, scope_stack, handler_stack, linked_hooks)
+        info = _node_throwing_info(node, functions_by_id)
+        if info is not None:
+            reason, thrown_type = info
+            emit_unwind_chain(node["id"], node["source"], reason, thrown_type,
+                              scope_stack, handler_stack, linked_hooks)
         if op == "materialize-record" and scope_stack:
             desc = _cleanup_descriptor(node["cleanup"], "temporary", node["variable"]["id"])
             scope_stack[-1]["cleanups"].append({"kind": "temporary", "node": node["cleanup"], "descriptor": desc})
@@ -187,7 +237,6 @@ def extract_unwinding_graph(function, *, functions_by_id=None):
             scan_statement(node["body"], scope_stack, handler_stack, linked_hooks)
             return
         if op == "constructor-body":
-            # Track completed subobjects for partial-construction rollback.
             frame = {"kind": "constructor", "cleanups": []}
             scope_stack.append(frame)
             cleanups_by_usr = {orig["field_usr"]: cl for cl, orig in zip(node["cleanups"], node["cleanup_origins"])}
@@ -206,7 +255,6 @@ def extract_unwinding_graph(function, *, functions_by_id=None):
             return
         if op == "destructor-body":
             frame = {"kind": "destructor", "cleanups": []}
-            # In a destructor, child cleanups always run after the parent body (even if parent body throws).
             for cl, orig in zip(reversed(node["cleanups"]), reversed(node["cleanup_origins"])):
                 desc = _cleanup_descriptor(cl, "destructor-subobject", orig["field_usr"])
                 frame["cleanups"].append({"kind": "destructor-subobject", "node": cl, "descriptor": desc})
@@ -229,31 +277,54 @@ def extract_unwinding_graph(function, *, functions_by_id=None):
             return
         if op == "try":
             handlers = node.get("handlers", [])
-            first_handler = handlers[0] if handlers else None
-            if first_handler is not None:
+            entry_hooks = set(linked_hooks)
+            if handlers:
                 handler_stack.append({
-                    "handler_id": first_handler["id"],
-                    "source": first_handler["source"],
+                    "handlers": [
+                        {"id": h["id"], "exception_type": copy.deepcopy(h.get("exception_type")),
+                         "source": h["source"]}
+                        for h in handlers
+                    ],
                     "scope_depth": len(scope_stack),
                 })
             try:
-                scan_statement(node["body"], scope_stack, handler_stack, linked_hooks)
+                body_hooks = set(entry_hooks)
+                scan_statement(node["body"], scope_stack, handler_stack, body_hooks)
             finally:
-                if first_handler is not None:
+                if handlers:
                     handler_stack.pop()
+            merged_hooks = set(body_hooks)
+            # Handlers may be entered from any point in the try body (conservatively entry_hooks | body_hooks).
+            handler_entry = entry_hooks | body_hooks
             for handler in handlers:
-                scan_statement(handler["body"], scope_stack, handler_stack, set(linked_hooks))
+                h_hooks = set(handler_entry)
+                scan_statement(handler["body"], scope_stack, handler_stack, h_hooks)
+                merged_hooks |= h_hooks
+            linked_hooks.clear()
+            linked_hooks.update(merged_hooks)
             return
         if op == "if":
             scan_expression(node["condition"], scope_stack, handler_stack, linked_hooks)
-            before = set(linked_hooks)
-            scan_statement(node["then"], scope_stack, handler_stack, set(before))
+            then_hooks = set(linked_hooks)
+            scan_statement(node["then"], scope_stack, handler_stack, then_hooks)
+            else_hooks = set(linked_hooks)
             if node.get("else") is not None:
-                scan_statement(node["else"], scope_stack, handler_stack, set(before))
+                scan_statement(node["else"], scope_stack, handler_stack, else_hooks)
+            # Conservative union of may-linked hooks across branches.
+            linked_hooks.clear()
+            linked_hooks.update(then_hooks | else_hooks)
             return
         if op == "while":
+            # Monotone fixed-point over may-linked hooks across loop iterations.
             scan_expression(node["condition"], scope_stack, handler_stack, linked_hooks)
-            scan_statement(node["body"], scope_stack, handler_stack, set(linked_hooks))
+            after_first = set(linked_hooks)
+            scan_statement(node["body"], scope_stack, handler_stack, after_first)
+            if not after_first <= linked_hooks:
+                linked_hooks.update(after_first)
+                scan_expression(node["condition"], scope_stack, handler_stack, linked_hooks)
+                after_second = set(linked_hooks)
+                scan_statement(node["body"], scope_stack, handler_stack, after_second)
+                linked_hooks.update(after_second)
             return
         if op == "construct":
             scan_expression(node["invocation"], scope_stack, handler_stack, linked_hooks)
@@ -284,10 +355,7 @@ def extract_unwinding_graph(function, *, functions_by_id=None):
             add_edge("normal", node["id"], "exit:normal", source=node["source"], reason=op)
             return
         if op == "intrusive-hook-init":
-            if node["link_mode"] == "safe-link":
-                scope_stack_ref = scope_stack[-1] if scope_stack else None
-                if scope_stack_ref is not None:
-                    scope_stack_ref.setdefault("safe_hooks", set()).add(node["hook"])
+            hook_modes[node["hook"]] = node["link_mode"]
             return
         if op == "intrusive-link":
             linked_hooks.add(node["hook"])
@@ -295,10 +363,14 @@ def extract_unwinding_graph(function, *, functions_by_id=None):
         if op == "intrusive-unlink":
             linked_hooks.discard(node["hook"])
             return
+        if op == "intrusive-hook-move":
+            if node["src"] in linked_hooks:
+                linked_hooks.discard(node["src"])
+                linked_hooks.add(node["dst"])
+            return
         if op == "intrusive-hook-destroy":
             linked_hooks.discard(node["hook"])
             return
-        # Other statements with optional initializer expressions (e.g. optional/union/placement)
         for key in ("initializer", "value"):
             child = node.get(key)
             if isinstance(child, dict) and "op" in child:
@@ -308,6 +380,7 @@ def extract_unwinding_graph(function, *, functions_by_id=None):
     if not any(e["kind"] == "normal" for e in edges):
         add_edge("normal", body["id"], "exit:normal", source=body["source"], reason="fallthrough")
 
+    throwing_sites = [throwing_sites_by_id[nid] for nid in throwing_site_order]
     graph = {
         "schema_version": 1,
         "kind": "lifetime-unwinding-graph",
@@ -359,25 +432,28 @@ def validate_unwinding_graph(graph, *, function=None):
 
 
 def check_unwinding_obligations(function, *, functions_by_id=None, graph=None, contract=None):
-    """Verify destructor cleanup, intrusive hooks, and noexcept boundaries along every throwing path.
+    """Verify destructor cleanup, intrusive hooks, and all unwinding/noexcept edges along every throwing path.
 
     Compares the supplied (or extracted) unwinding graph against the authoritative
     source-derived unwinding graph so any dropped cleanup edge, missing rollback,
-    dangling intrusive hook, or violated noexcept contract fails closed.
+    dropped double-exception-terminate / noexcept-terminate / catch-handle /
+    escaping unwind edge, dangling intrusive hook, or violated noexcept contract
+    fails closed.
     """
     expected = extract_unwinding_graph(function, functions_by_id=functions_by_id)
     actual = expected if graph is None else validate_unwinding_graph(graph, function=function)
     violations = []
 
-    # 1. Verify every throwing site has every required cleanup edge in exact reverse order.
     actual_edges_by_from = {}
+    actual_edge_keys = set()
     for edge in actual["edges"]:
         actual_edges_by_from.setdefault(edge["from"], []).append(edge)
+        actual_edge_keys.add((edge["kind"], edge["from"], edge["to"]))
 
+    # 1. Verify every throwing site has every required cleanup edge in exact reverse order.
     for site in expected["throwing_sites"]:
         site_id = site["node"]
         required_cleanups = expected["required_cleanups_by_site"].get(site_id, [])
-        # Walk cleanup chain in actual graph starting at site_id.
         observed_cleanups = []
         current = site_id
         visited = set()
@@ -416,17 +492,32 @@ def check_unwinding_obligations(function, *, functions_by_id=None, graph=None, c
                     "reason": "linked safe-link intrusive hook lacks unlink cleanup along throwing path",
                 })
 
-        # 3. Check noexcept boundary termination vs escape.
-        terminal_edges = [e for e in actual_edges_by_from.get(current, [])
-                          if e["kind"] in {"unwind", "noexcept-terminate", "catch-handle"}]
-        if expected["noexcept"]:
-            if not any(e["kind"] in {"noexcept-terminate", "catch-handle"} for e in terminal_edges):
-                violations.append({
-                    "kind": "missing-noexcept-terminate-boundary",
-                    "throwing_node": site_id,
-                    "source": site["source"],
-                    "reason": "uncaught exception in noexcept function lacks explicit noexcept-terminate edge",
-                })
+    # 3. Verify EVERY required non-normal unwinding/termination/handler edge in expected exists in actual.
+    edge_violation_kinds = {
+        "double-exception-terminate": ("dropped-double-exception-terminate-edge",
+                                       "required double-exception-terminate edge missing from unwinding graph"),
+        "noexcept-terminate": ("missing-noexcept-terminate-boundary",
+                               "required noexcept-terminate boundary edge missing from unwinding graph"),
+        "catch-handle": ("dropped-catch-handle-edge",
+                         "required catch-handle edge missing from unwinding graph"),
+        "unwind": ("dropped-escaping-unwind-edge",
+                   "required escaping unwind edge missing from unwinding graph"),
+    }
+    for exp_edge in expected["edges"]:
+        kind = exp_edge["kind"]
+        if kind not in edge_violation_kinds:
+            continue
+        key = (kind, exp_edge["from"], exp_edge["to"])
+        if key not in actual_edge_keys:
+            vkind, vreason = edge_violation_kinds[kind]
+            violations.append({
+                "kind": vkind,
+                "expected_edge": exp_edge["id"],
+                "from": exp_edge["from"],
+                "to": exp_edge["to"],
+                "source": exp_edge["source"],
+                "reason": vreason,
+            })
 
     # 4. Check source contract constraints on noexcept termination / throwing.
     noexcept_terminates = [e for e in actual["edges"] if e["kind"] == "noexcept-terminate"]
@@ -501,8 +592,10 @@ def capture_exception_boundaries(clang, tu, source):
             if clang.isCursorDefinition(cursor):
                 spec_code = int(clang.getCursorExceptionSpecificationType(cursor))
                 spec_name = EXCEPTION_SPEC_KINDS.get(spec_code, "unknown")
-                type_spelling = clang.string(clang.getTypeSpelling(clang.getCursorType(cursor)))
-                is_noexcept = spec_code in {1, 4, 9} or (spec_code == 5 and type_spelling.endswith(" noexcept(true)"))
+                raw_spelling = clang.string(clang.getTypeSpelling(clang.getCursorType(cursor)))
+                type_spelling = clang.string(clang.getTypeSpelling(clang.getCanonicalType(clang.getCursorType(cursor))))
+                is_noexcept = spec_code in {1, 4, 9} or (
+                    spec_code == 5 and (raw_spelling.endswith(" noexcept(true)") or type_spelling.endswith(" noexcept")))
                 throws, tries = [], []
                 for ch in clang.children(cursor):
                     if clang.kind(ch) == "CompoundStmt":

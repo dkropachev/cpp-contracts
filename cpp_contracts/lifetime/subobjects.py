@@ -14,7 +14,7 @@ import ctypes as C
 from cpp_contracts.contracts import canonical_record_identity
 from cpp_contracts.inventory.clang import Cursor, Type
 from cpp_contracts.inventory.extract import digest
-from cpp_contracts.ir.schema import IRError, _source, validate_type as scalar_type
+from cpp_contracts.ir.schema import IRError, _source, validate_type as scalar_type, walk_nodes
 
 from .algebra import Binding, Unsupported, both, cell, code, equal, expr, lit, seq, write
 from .schema import NodeRule, validate_type
@@ -45,6 +45,8 @@ def _validate_optional_init(node, **_):
     validate_type(node["value_type"])
     if node["value_type"]["kind"] not in {"integer", "bool"}:
         raise IRError("optional payload currently requires a supported scalar type")
+    if node["initializer"] is not None and node["initializer"]["type"] != node["value_type"]:
+        raise IRError("optional-init initializer type differs from declared value_type")
 
 
 def _validate_optional_emplace(node, **_):
@@ -77,6 +79,8 @@ def _validate_placement_construct(node, **_):
     validate_type(node["value_type"])
     if node["value_type"]["kind"] not in {"integer", "bool"}:
         raise IRError("placement-construct currently requires a supported scalar type")
+    if node["initializer"]["type"] != node["value_type"]:
+        raise IRError("placement-construct initializer type differs from declared value_type")
 
 
 def _validate_placement_destroy(node, **_):
@@ -157,6 +161,144 @@ SUBOBJECT_NODE_RULES = (
 SUBOBJECT_OPS = frozenset(rule.operation for rule in SUBOBJECT_NODE_RULES)
 
 
+def validate_function_subobjects(body):
+    """Enforce payload/initializer/result IR type and tag consistency across a function body."""
+    if body is None:
+        return
+    declared = {}
+    for node in walk_nodes(body):
+        op = node.get("op")
+        if op == "optional-init":
+            slot = node["slot"]
+            prev = declared.get(slot)
+            if prev is not None and (prev["kind"] != "optional" or prev["value_type"] != node["value_type"]):
+                raise IRError("conflicting optional-init slot declaration: " + slot)
+            declared[slot] = {"kind": "optional", "value_type": node["value_type"]}
+        elif op == "placement-construct":
+            slot = node["slot"]
+            prev = declared.get(slot)
+            if prev is not None and (prev["kind"] != "placement" or prev["value_type"] != node["value_type"]):
+                raise IRError("conflicting placement-construct value_type for slot: " + slot)
+            declared[slot] = {"kind": "placement", "value_type": node["value_type"]}
+        elif op == "union-init":
+            slot = node["slot"]
+            spec = {"kind": "union", "tag_map": node["tag_map"], "inactive_tag": node["inactive_tag"],
+                    "variants": node["variants"]}
+            prev = declared.get(slot)
+            if prev is not None and prev != spec:
+                raise IRError("conflicting union-init slot declaration: " + slot)
+            declared[slot] = spec
+
+    for node in walk_nodes(body):
+        op = node.get("op")
+        if op == "optional-emplace":
+            entry = declared.get(node["slot"])
+            if not entry or entry["kind"] != "optional":
+                raise IRError("optional-emplace targets undeclared optional slot: " + node["slot"])
+            if node["initializer"]["type"] != entry["value_type"]:
+                raise IRError("optional-emplace initializer type differs from optional value_type")
+        elif op == "optional-access":
+            entry = declared.get(node["slot"])
+            if not entry or entry["kind"] != "optional":
+                raise IRError("optional-access targets undeclared optional slot: " + node["slot"])
+            if node["type"] != entry["value_type"]:
+                raise IRError("optional-access result type differs from optional value_type")
+        elif op in {"optional-reset", "optional-is-engaged"}:
+            entry = declared.get(node["slot"])
+            if not entry or entry["kind"] != "optional":
+                raise IRError(f"{op} targets undeclared optional slot: {node['slot']}")
+        elif op == "placement-destroy":
+            entry = declared.get(node["slot"])
+            if not entry or entry["kind"] != "placement":
+                raise IRError("placement-destroy targets undeclared placement slot: " + node["slot"])
+        elif op == "union-activate":
+            entry = declared.get(node["slot"])
+            if not entry or entry["kind"] != "union" or node["variant"] not in entry["variants"]:
+                raise IRError("union-activate targets undeclared union or variant: " + node["slot"])
+            var = entry["variants"][node["variant"]]
+            if entry["tag_map"][var["tag"]] != node["target_tag"]:
+                raise IRError("union-activate target_tag differs from union tag_map")
+            if node["initializer"]["type"] != var["type"]:
+                raise IRError("union-activate initializer type differs from variant payload type")
+        elif op == "union-deactivate":
+            entry = declared.get(node["slot"])
+            if not entry or entry["kind"] != "union" or node["variant"] not in entry["variants"]:
+                raise IRError("union-deactivate targets undeclared union or variant: " + node["slot"])
+            var = entry["variants"][node["variant"]]
+            if entry["tag_map"][var["tag"]] != node["expected_tag"]:
+                raise IRError("union-deactivate expected_tag differs from union tag_map")
+        elif op == "union-read":
+            entry = declared.get(node["slot"])
+            if not entry or entry["kind"] != "union" or node["variant"] not in entry["variants"]:
+                raise IRError("union-read targets undeclared union or variant: " + node["slot"])
+            var = entry["variants"][node["variant"]]
+            if entry["tag_map"][var["tag"]] != node["expected_tag"]:
+                raise IRError("union-read expected_tag differs from union tag_map")
+            if node["type"] != var["type"]:
+                raise IRError("union-read result type differs from variant payload type")
+        elif op == "union-tag":
+            entry = declared.get(node["slot"])
+            if not entry or entry["kind"] != "union":
+                raise IRError("union-tag targets undeclared union slot: " + node["slot"])
+
+
+def _placement_declarations(body):
+    """Collect distinct placement-construct slots in deterministic AST order."""
+    seen = {}
+    if body is None:
+        return []
+    ordered = []
+    for node in walk_nodes(body):
+        if node.get("op") == "placement-construct":
+            slot = node["slot"]
+            if slot not in seen:
+                seen[slot] = node["value_type"]
+                ordered.append(node)
+            elif seen[slot] != node["value_type"]:
+                raise Unsupported("conflicting placement-construct value_type for slot: " + slot)
+    return ordered
+
+
+def preallocate_placement_reify(reifier, body):
+    """Reserve placement storage blocks once at function entry so branched paths share valid storage."""
+    slots = reifier.__dict__.setdefault("_subobject_slots", {})
+    inits = []
+    for node in _placement_declarations(body):
+        slot = node["slot"]
+        reifier.scalar(node["value_type"])
+        blk = reifier.fresh(node["value_type"], node)
+        slots[slot] = {"kind": "placement", "block": blk, "value_type": node["value_type"]}
+        inits.extend([
+            write(blk.address, lit(0)), write(blk.address + 1, lit(0)),
+            write(blk.address + 2, lit(0)), write(blk.address + 3, lit(1)),
+        ])
+    return seq(*inits)
+
+
+def preallocate_placement_emit(emitter, body):
+    """Independently reserve placement storage blocks once at function entry in Rattle."""
+    slots = emitter.__dict__.setdefault("_subobject_slots", {})
+    for node in _placement_declarations(body):
+        slot = node["slot"]
+        emitter.scalar(node["value_type"])
+        blk = emitter.fresh(node["value_type"], node)
+        slots[slot] = {"kind": "placement", "block": blk, "value_type": node["value_type"]}
+        emitter.write(blk.address, "0u64")
+        emitter.write(blk.address + 1, "0u64")
+        emitter.write(blk.address + 2, "0u64")
+        emitter.write(blk.address + 3, "1u64")
+
+
+def preallocate_placement_execute(machine, body):
+    """Reserve placement storage slots once at function entry in concrete executor."""
+    slots = machine.__dict__.setdefault("_subobject_slots", {})
+    for node in _placement_declarations(body):
+        slots[node["slot"]] = {
+            "kind": "placement", "alive": False, "value": None, "storage": True,
+            "value_type": node["value_type"],
+        }
+
+
 # ---- Algebra (Lifetime.antt Code) lowering ----
 
 def reify_statement(reifier, node):
@@ -212,13 +354,13 @@ def reify_statement(reifier, node):
         entry = slots.get(slot)
         if entry is None:
             blk = reifier.fresh(node["value_type"], node)
-            entry = {"kind": "placement", "block": blk}
+            entry = {"kind": "placement", "block": blk, "value_type": node["value_type"]}
             slots[slot] = entry
             reserve = seq(write(blk.address, lit(0)), write(blk.address + 1, lit(0)),
                           write(blk.address + 2, lit(0)), write(blk.address + 3, lit(1)))
         else:
-            if entry["kind"] != "placement":
-                raise Unsupported("placement-construct slot kind mismatch: " + slot)
+            if entry["kind"] != "placement" or entry["value_type"] != node["value_type"]:
+                raise Unsupported("placement-construct slot kind or type mismatch: " + slot)
             blk = entry["block"]
             reserve = code("skip")
         pre, val = reifier.expression(node["initializer"])
@@ -387,15 +529,15 @@ def emit_statement(emitter, node):
         entry = slots.get(slot)
         if entry is None:
             blk = emitter.fresh(node["value_type"], node)
-            entry = {"kind": "placement", "block": blk}
+            entry = {"kind": "placement", "block": blk, "value_type": node["value_type"]}
             slots[slot] = entry
             emitter.write(blk.address, "0u64")
             emitter.write(blk.address + 1, "0u64")
             emitter.write(blk.address + 2, "0u64")
             emitter.write(blk.address + 3, "1u64")
         else:
-            if entry["kind"] != "placement":
-                raise Unsupported("Rattle placement-construct slot kind mismatch: " + slot)
+            if entry["kind"] != "placement" or entry["value_type"] != node["value_type"]:
+                raise Unsupported("Rattle placement-construct slot kind or type mismatch: " + slot)
             blk = entry["block"]
         emitter.require(f"m{blk.address + 3} != 0u64 && m{blk.address + 1} == 0u64")
         val = emitter.expression(node["initializer"])
@@ -529,10 +671,11 @@ def execute_statement(machine, node):
     if op == "placement-construct":
         entry = slots.get(node["slot"])
         if entry is None:
-            entry = {"kind": "placement", "alive": False, "value": None, "storage": True}
+            entry = {"kind": "placement", "alive": False, "value": None, "storage": True,
+                     "value_type": node["value_type"]}
             slots[node["slot"]] = entry
-        if entry["kind"] != "placement" or not entry["storage"] or entry["alive"]:
-            machine.undefined(node, "placement-construct on already-alive or invalid storage")
+        if entry["kind"] != "placement" or entry.get("value_type") != node["value_type"] or not entry["storage"] or entry["alive"]:
+            machine.undefined(node, "placement-construct on already-alive, mistyped, or invalid storage")
         entry["value"] = machine.expression(node["initializer"])
         entry["alive"] = True
         return

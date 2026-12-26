@@ -772,9 +772,13 @@ class Reify:
         previous_result=self.result_destination
         previous_result_cleanup=self.result_cleanup_node
         previous_nrvo=self.nrvo
+        previous_subobject_slots=self.__dict__.get('_subobject_slots')
+        previous_intrusive_state=self.__dict__.get('_intrusive_state')
         self.nrvo=None
         self.result_destination=result_destination
         self.result_cleanup_node=None
+        self._subobject_slots={}
+        self._intrusive_state={'lists':{},'hooks':{}}
         if function['result_type']['kind']=='record' and (result_destination is None or result_destination.type!=function['result_type']):
             raise Unsupported('record callee requires an exact caller-owned result destination')
         if result_destination is not None:
@@ -826,6 +830,10 @@ class Reify:
                     'type_id':result_destination.type['id'],'call_node':node['id']}
             if identity == self.root["id"]:
                 self.root_bindings = dict(self.environment)
+            from .subobjects import preallocate_placement_reify
+            placement_init=preallocate_placement_reify(self,function["body"])
+            if placement_init != code("skip"):
+                prefix.append(placement_init)
             body=self.statement(function["body"])
             if function["result_type"]["kind"] != "void":
                 body=seq(body,code("require",lit(0)))
@@ -836,6 +844,14 @@ class Reify:
             self.result_destination=previous_result
             self.result_cleanup_node=previous_result_cleanup
             self.nrvo=previous_nrvo
+            if previous_subobject_slots is None:
+                self.__dict__.pop('_subobject_slots',None)
+            else:
+                self._subobject_slots=previous_subobject_slots
+            if previous_intrusive_state is None:
+                self.__dict__.pop('_intrusive_state',None)
+            else:
+                self._intrusive_state=previous_intrusive_state
             self.call_stack.pop()
             self.call_sites.pop()
 

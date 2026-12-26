@@ -502,6 +502,9 @@ def validate(report, *, semantics=SEMANTICS, schema_version=SCHEMA_VERSION, node
             for key in ('parameters','result_type','body'):native_records(function[key])
             if function["extraction_status"] == "extracted":
                 _roles(function["body"], set(), function=function, node_rules=rules)
+                if schema_version == SCHEMA_VERSION:
+                    from .subobjects import validate_function_subobjects
+                    validate_function_subobjects(function["body"])
                 from cpp_contracts.ir.schema import walk_nodes
                 for node in walk_nodes(function['body']):
                     if node['op']==ENTRY_BOUNDARY:
