@@ -142,35 +142,27 @@ def _missing_bodies(profile):
     """
     tables = profile["dispatch"]
     expected = {}
+
+    def expect(unit, symbol, instance):
+        # Deduplicate only identical instances. A function can be called
+        # directly at one substitution and reified at another in the same MIR.
+        key = (unit, symbol, instance["definition"], instance["args"])
+        expected[key] = instance
+
     for row in profile["instances"].values():
         if row["kind"] == "function" and row["definition"] in profile["definitions"]:
-            expected[row["unit"], row["symbol"]] = row
+            expect(row["unit"], row["symbol"], row)
     for unit, instances in tables.items():
         for symbol, row in instances.items():
-            expected.setdefault((unit, symbol), row)
-            for call in row.get("calls", []):
-                for target in call["targets"]:
-                    if "symbol" in target and target["definition"] in profile["definitions"]:
-                        expected.setdefault((unit, target["symbol"]), target)
-
-    # A nested body or reified function can disappear entirely during
-    # optimization. Keep its unresolved source edge even without a symbol.
-    known = {row["definition"] for row in expected.values()}
-    for unit, instances in tables.items():
-        for definition in sorted({row["definition"] for row in instances.values()}):
-            source = profile["definitions"].get(definition)
-            if not source:
+            expect(unit, symbol, row)
+            if "calls" not in row:
                 continue
-            called = {e["target"] for e in source["uses"] if e["kind"] == "call"}
-            for edge in source["uses"]:
-                key = edge["target"]
-                if (edge["kind"] in {"nested-body", "function-item"} and key not in called
-                        and key not in known and key in profile["definitions"]):
-                    target = profile["definitions"][key]
-                    yield unit, key, {"definition": key, "name": target["name"], "args": ""}, (
-                        f"unmaterialized {edge['kind']} from {source['name']}")
+            callees = [target for call in row["calls"] for target in call["targets"]]
+            for target in [*callees, *row["references"]]:
+                if target["definition"] in profile["definitions"]:
+                    expect(unit, target.get("symbol", ""), target)
 
-    for (unit, symbol), instance in sorted(expected.items()):
+    for (unit, symbol, _, _), instance in sorted(expected.items()):
         row = tables[unit].get(symbol)
         if row and all(instance[key] == row[key] for key in ("definition", "args")):
             if "calls" in row:

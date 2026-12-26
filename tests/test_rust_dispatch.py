@@ -172,6 +172,9 @@ class DispatchTests(Fixture):
             pub trait Choose { fn choose(&self) -> u8; }
             #[inline(never)]
             pub fn relay<T: Choose>(t: &T) -> u8 { t.choose() }
+            pub struct Good;
+            impl Choose for Good { fn choose(&self) -> u8 { 42 } }
+            pub fn materialize() -> u8 { relay(&Good) }
             #[inline(always)]
             fn inner<T: Choose>(t: &T) -> u8 { t.choose() }
             #[inline(always)]
@@ -194,6 +197,7 @@ class DispatchTests(Fixture):
             ("relay", "#[inline(never)] pub fn pointer() -> fn(&Bad) -> u8 { api::relay::<Bad> }"),
             ("outer", "pub fn via() -> u8 { api::outer(&Bad) }"),
             ("relay", "pub fn pointer() -> fn(&Bad) -> u8 { api::relay::<Bad> }"),
+            ("relay", "pub fn both() -> (u8, fn(&Bad) -> u8) { (api::relay(&Good), api::relay::<Bad>) }"),
         )):
             with self.subTest(body=body):
                 self.source.write_text(source + body)
@@ -201,12 +205,37 @@ class DispatchTests(Fixture):
                 result = verify_dispatch(self.manifest, LOCK, output, TOOLS, **selection)
                 self.assertEqual(result["status"], "unsupported")
                 spec = json.loads((output / "spec.json").read_text())
-                self.assertEqual({s["caller_name"] for s in spec["sites"]}, {"demo::direct"})
+                self.assertEqual({s["caller_name"] for s in spec["sites"]}, {"demo::direct", "api::relay"})
+                for profile in spec["coverage"]["profiles"]:
+                    if "fn(&Bad)" in body:
+                        refs = [ref for rows in profile["dispatch"].values() for row in rows.values()
+                                for ref in row.get("references", []) if ref["name"] == "api::relay"]
+                        self.assertTrue(any(ref["args"] == "[Bad]" for ref in refs), refs)
                 for profile in ("dev", "release"):
                     self.assertTrue(any(b.startswith(profile) and f"api::{name}" in b
-                                        and ("[Bad]" in b or "unmaterialized function-item" in b)
+                                        and "[Bad]" in b
                                         for b in spec["blockers"]), spec["blockers"])
                     self.assertTrue(any(gap[0] == profile for gap in spec["unexamined"]))
+
+    def test_nested_bodies_have_independent_substitutions(self):
+        self.source.write_text(SOURCE + """
+            pub fn nested<T: Choose>(t: &T) -> u8 { (|| t.choose(7))() }
+            pub fn run() -> (u8, u8) { (nested(&A), nested(&B)) }
+        """)
+        spec = self.derive()
+        self.assertFalse(spec["blockers"])
+        for profile in spec["coverage"]["profiles"]:
+            symbols = set()
+            for table in profile["dispatch"].values():
+                for row in table.values():
+                    if row["name"] != "demo::nested":
+                        continue
+                    ref, = [r for r in row["references"] if r["kind"] == "nested-body"]
+                    nested = table[ref["symbol"]]
+                    self.assertEqual(nested["args"], ref["args"])
+                    self.assertEqual(nested["calls"][0]["substitution"], row["args"])
+                    symbols.add(ref["symbol"])
+            self.assertEqual(len(symbols), 2)
 
     def test_failed_compilation_is_a_tool_error(self):
         self.source.write_text('compile_error!("dispatch build failed");')

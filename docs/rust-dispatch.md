@@ -72,8 +72,11 @@ without selecting laws.
   it. The checker follows source dependencies back from each selected
   item and blocks missing callers, including transitive callers. A direct
   call on one implementation cannot cover a generic caller with different
-  substitutions. Unmaterialized nested bodies and function references
-  also remain visible.
+  substitutions. Each specialized caller has a `references` list for
+  nested bodies and functions used as values. A direct call and a
+  function pointer in the same MIR can refer to different substitutions
+  of one definition. Both require their own matching evidence even if
+  release optimization removes one of the symbols.
 * Each call retains the caller symbol, basic block, source span, substitutions,
   instantiated predicates, associated type projections, target definitions
   and symbols. Rustc checks the type bounds. An associated type needing
@@ -164,5 +167,5 @@ contracts = {
 This law is specific to the selected consumer calls on the one-field row.
 Serialization behavior and other row types require separate checks.
 Dispatch capture on all four driver crates also completed, with 87 open
-virtual sites in dev and 82 in release. Those counts include the separate
+virtual sites in dev and 90 in release. Those counts include the separate
 host dependency build of the macro crate in release and give no proof credit.

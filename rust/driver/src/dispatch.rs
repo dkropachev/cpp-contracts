@@ -3,6 +3,7 @@
 use super::*;
 use crate::coverage::{id, name};
 use rustc_hir::def::DefKind;
+use rustc_middle::mir::visit::Visitor as MirVisitor;
 use rustc_middle::mono::MonoItem;
 use rustc_middle::ty::adjustment::PointerCoercion;
 use rustc_middle::ty::{Instance, InstanceKind, TypingEnv};
@@ -252,6 +253,84 @@ fn signature<'tcx>(
     ]))
 }
 
+// Function items used as values and nested bodies survive in pre-inline
+// MIR even when they have no final codegen item. Keep each specialized
+// occurrence independently of any direct calls to the same definition.
+struct References<'a, 'tcx> {
+    tcx: TyCtxt<'tcx>,
+    body: &'a Body<'tcx>,
+    pending: &'a mut Vec<Instance<'tcx>>,
+    rows: Vec<Json>,
+}
+
+impl<'tcx> References<'_, 'tcx> {
+    fn record(
+        &mut self,
+        kind: &str,
+        def: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+        resolved: Option<Instance<'tcx>>,
+    ) {
+        let mut fields = vec![("kind", Json::Str(kind.into()))];
+        let (target, substitution) =
+            if let Some(instance) = resolved.filter(|i| matches!(i.def, InstanceKind::Item(_))) {
+                fields.push(("symbol", Json::Str(symbol(self.tcx, instance))));
+                if instance.def_id().is_local() {
+                    self.pending.push(instance);
+                }
+                (instance.def_id(), instance.args)
+            } else {
+                (def, args)
+            };
+        fields.extend([
+            ("definition", Json::Str(id(self.tcx, target))),
+            ("name", Json::Str(name(self.tcx, target))),
+            ("args", Json::Str(format!("{substitution:?}"))),
+        ]);
+        self.rows.push(Json::obj(fields));
+    }
+}
+
+impl<'tcx> MirVisitor<'tcx> for References<'_, 'tcx> {
+    fn visit_terminator(&mut self, term: &mir::Terminator<'tcx>, loc: mir::Location) {
+        match &term.kind {
+            // calls() already handles the callee. Arguments can themselves
+            // contain function items with unrelated substitutions.
+            TerminatorKind::Call { args, .. } | TerminatorKind::TailCall { args, .. } => {
+                for arg in args {
+                    self.visit_operand(&arg.node, loc);
+                }
+            }
+            _ => self.super_terminator(term, loc),
+        }
+    }
+
+    fn visit_operand(&mut self, op: &Operand<'tcx>, _: mir::Location) {
+        if let TyKind::FnDef(def, args) = *op.ty(self.body, self.tcx).kind() {
+            let args = self.tcx.instantiate_bound_regions_with_erased(args);
+            let instance =
+                Instance::try_resolve(self.tcx, TypingEnv::fully_monomorphized(), def, args)
+                    .ok()
+                    .flatten();
+            self.record("function-item", def, args, instance);
+        }
+    }
+
+    fn visit_rvalue(&mut self, value: &Rvalue<'tcx>, loc: mir::Location) {
+        if let Rvalue::Aggregate(kind, _) = value {
+            match **kind {
+                mir::AggregateKind::Closure(def, args)
+                | mir::AggregateKind::Coroutine(def, args)
+                | mir::AggregateKind::CoroutineClosure(def, args) => {
+                    self.record("nested-body", def, args, Some(Instance::new_raw(def, args)));
+                }
+                _ => {}
+            }
+        }
+        self.super_rvalue(value, loc);
+    }
+}
+
 fn calls<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, pending: &mut Vec<Instance<'tcx>>) -> Json {
     let mut sites = vec![];
     for (bb, block) in body.basic_blocks.iter_enumerated() {
@@ -418,6 +497,14 @@ pub(super) fn collect(tcx: TyCtxt<'_>) -> Json {
             });
             if let Some(body) = materialized {
                 fields.push(("calls", calls(tcx, &body, &mut pending)));
+                let mut refs = References {
+                    tcx,
+                    body: &body,
+                    pending: &mut pending,
+                    rows: vec![],
+                };
+                refs.visit_body(&body);
+                fields.push(("references", Json::Arr(refs.rows)));
                 match lower(tcx, &body, def) {
                     Ok(model) => fields.push(("model", model)),
                     Err(reason) => fields.push(("unsupported", Json::Str(reason))),
