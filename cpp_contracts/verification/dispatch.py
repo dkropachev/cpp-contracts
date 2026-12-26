@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 
 from ..rust_frontend.dispatch import derive_dispatch
+from ..rust_frontend.extract import RustToolError
 from ..shared import scalar
 from ..shared.schema import canonical_digest
 from . import trace, transfer
@@ -117,7 +118,7 @@ def verify_dispatch(manifest_path, toolchain_lock, output, tools, *, expected=No
         )
     except trace.TransferFailure as exc:
         report.update(status="unproved", stage=exc.stage, reason=str(exc))
-    except (VerificationError, OSError, subprocess.SubprocessError) as exc:
+    except (VerificationError, RustToolError, OSError, subprocess.SubprocessError) as exc:
         report.update(status="tool-error", reason=str(exc))
     except (KeyError, TypeError, ValueError, RecursionError) as exc:
         report.update(reason=str(exc))

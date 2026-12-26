@@ -160,6 +160,13 @@ class DispatchTests(Fixture):
         self.assertTrue(all(s["blockers"] for s in reads))
         self.assertEqual(self.verify("blocked")["status"], "unsupported")
 
+    def test_failed_compilation_is_a_tool_error(self):
+        self.source.write_text('compile_error!("dispatch build failed");')
+        result = self.verify("broken")
+        self.assertEqual(result["status"], "tool-error")
+        self.assertIn("dispatch build failed", result["reason"])
+        self.assertEqual(json.loads((self.root / "broken/report.json").read_text()), result)
+
     def test_strict_replay(self):
         spec = self.derive()
         tampered = deepcopy(spec)

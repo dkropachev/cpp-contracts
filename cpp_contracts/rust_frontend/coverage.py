@@ -15,7 +15,7 @@ import shutil
 from ..shared.schema import canonical_digest
 from .inventory import _definition
 from .extract import (
-    PINNED_NIGHTLY, RustExtractionError, _cargo_metadata, _compiler_inputs,
+    PINNED_NIGHTLY, RustExtractionError, RustToolError, _cargo_metadata, _compiler_inputs,
     _file_sha256, _git_state, _scalar_units, _verify_driver_toolchain_match, ensure_driver_built,
     rust_frontend_identity,
 )
@@ -117,7 +117,7 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, fron
         "CPP_CONTRACTS_RUST_EXTRACT_NONCE": nonce,
     })
     if result.returncode:
-        raise RustExtractionError(f"{profile} coverage build failed\n{result.stderr}")
+        raise RustToolError(f"{profile} coverage build failed\n{result.stderr}")
 
     # Cargo's artifact stream is independent of the wrapper. A cache hit,
     # absent receipt, duplicate build or different package must be visible.
