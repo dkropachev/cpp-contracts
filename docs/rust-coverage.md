@@ -1,0 +1,159 @@
+# Rust workspace coverage
+
+`cargo contracts coverage` inventories public entry points and their transitive
+dependencies. A successful command means that extraction and inventory checks
+completed. The whole-driver result is always **unproved**. No proof verdict is
+imported, even if another run proved a contract with the same name.
+
+## Reproduce an inventory
+
+Install the [pinned compiler and components](rust-extractor.md). Build the
+stable Cargo command in the verifier checkout. The selected workspace must have
+a current lockfile. Use fresh output directories under its `build/` directory.
+
+```sh
+cargo +stable build --manifest-path rust/cargo-contracts/Cargo.toml
+export PATH="$PWD/rust/cargo-contracts/target/debug:$PATH"
+manifest=/path/to/workspace/Cargo.toml
+out="$(dirname "$manifest")/build"
+cargo contracts coverage --manifest-path "$manifest" \
+  --package api --package dep --output-directory "$out/first"
+cargo contracts coverage --manifest-path "$manifest" \
+  --package api --package dep --output-directory "$out/second" \
+  --compare-to "$out/first/coverage.json"
+cargo contracts report --run "$out/second" --require-completed
+```
+
+Select one or more workspace library or proc-macro packages. Repeat
+`--feature package/feature` and use `--no-default-features` to change selection.
+The feature maps preserve the declared Cargo relationships. The unexamined
+matrix is the power set of the listed package-feature axes crossed with both
+default switches, excluding the current request. The representation includes
+potentially equivalent or invalid requests. It gives neither category proof
+credit. Only the effective targets, build profiles, feature sets and dependency
+versions in the compiler receipts were inventoried. All other targets and
+profiles remain unexamined.
+
+Each invocation performs fresh locked dev and release library builds with
+incremental compilation disabled. Keep the workspace, verifier, toolchain,
+Cargo home, configuration and paths fixed for replay. Some imported artifacts
+embed paths. The extractor uses a deterministic `build/.coverage-…` directory,
+refuses a preexisting directory, and removes its own directory after each
+build. A concurrent invocation with the same selection therefore fails.
+`coverage.json` retains compiler arguments, source and imported artifact
+digests, toolchain identity, Cargo artifact features and profile settings.
+`<target>`, `<workspace>`, `<sysroot>` and `<cargo-home>` stand for their
+corresponding directories in the recorded inputs.
+
+A fresh wrapper nonce and Cargo's compiler-artifact stream detect missing
+invocations and cached selections. A fingerprint and recomputed graph summary
+detect changes in retained reports. Use `--compare-to` for full clean replay.
+A modified graph with recomputed summaries and hashes still has to agree with
+the fresh compiler output. This assumes a trusted compiler, Cargo, extractor
+and build environment.
+
+## Follow a public operation
+
+Each profile stores the graph once. Definition keys are rustc DefPathHash
+values. A monomorphized instance uses the emitting Cargo unit and a digest of
+its retained symbol, since multiple crates can emit the same symbol.
+`DependencyGraph.closure` follows cycles to a fixed point.
+
+```python
+import json
+from cpp_contracts.rust_frontend.coverage import DependencyGraph, validate_coverage
+
+with open("build/first/coverage.json") as stream:
+    report = json.load(stream)
+validate_coverage(report)
+for profile in report["profiles"]:
+    graph = DependencyGraph(profile)
+    for root in sorted(graph.roots):
+        if root not in profile["definitions"]:
+            print("re-export boundary", root, graph.boundaries[root])
+            continue
+        row = profile["definitions"][root]
+        if row["kind"] not in ("Fn", "AssocFn"):
+            continue
+        reached = graph.closure([root])
+        pending = sum(len(graph.boundaries.get(k, ())) for k in reached)
+        print(profile["id"], row["name"], root, len(reached), pending)
+```
+
+The root set conservatively includes every compiler-visible operation,
+including trait methods, constructors and bodies reachable through opaque
+types. Public reexports also contribute their target IDs. A reexport without
+a selected definition, including a type or module, is a named boundary.
+Visibility levels, source locations, compiler signatures, doc comments and
+concrete Result error enum variants aid specification work. A listed error
+variant is a candidate. A contract still needs to specify when it can occur.
+
+The source graph covers MIR keys, callable declarations and macros. It visits
+unoptimized calls, function operands, nested closures and coroutines, static
+and constant references, promoted bodies, cleanup and coroutine drop paths.
+Expansion traces retain compiler macro identities and call sites. We include
+all known overrides at a trait method root and at each call site. Default
+methods retain an open-dispatch boundary even without a known override. The
+instance graph follows rustc's used codegen items, including instantiated
+shims, vtable dependencies and drop glue. Traversal unions the two graphs.
+This can include infeasible paths and several substitutions of one definition.
+
+External providers, dispatch through unknown pointers or traits, generic
+destruction, assembly and compiler runtime behavior remain explicit
+boundaries. Downstream monomorphizations outside this build require their own
+inventory. A definition outside the traversed union still needs a reachability
+justification. Neither missing edges beyond these boundaries nor the absence
+of a codegen instance establishes dead code.
+
+Counts distinguish function bodies (the earlier inventory denominator), all
+definition rows, compiler expansions, instances and effective public roots.
+`ready` counts successfully type-checked annotations, independently of body
+support. `unsupported` records scalar frontend refusals and rows outside that
+extractor. The same signature checks, byte cursor projection, serializer and
+emitter as the single-package inventory apply to pending and annotated
+functions. Other rows remain `unproved`. Every `proved` count is zero.
+
+## Driver inventory for [#154](https://github.com/dkropachev/cpp-contracts/issues/154)
+
+The reference run used [driver revision 92a398bd](https://github.com/dkropachev/scylla-rust-driver/commit/92a398bd935d2c5048ae7e9bf0a100b57e528926),
+Linux x86-64, rustc `f7d782a3be46d6bb4b9792fe69a61db389ba1769` and default
+features. In a fresh checkout of that revision, reconstruct the ignored
+lockfile with `cp contracts/baseline.lock Cargo.lock` and
+`git apply contracts/experiment.patch`. Its SHA-256 is
+`be1b53a97ad82e5c859ebeba9be463cd0257008cc17a3d383f52c8496877268a`.
+Use the workspace manifest and replace the example package selection in both
+commands with `--package scylla --package scylla-cql --package scylla-cql-core --package scylla-macros`.
+
+| Build unit | Function bodies | Ready | All rows | Expanded | Public | Reachable | Unsupported | Unproved | Instances | Drop glue |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| dev scylla | 1900 | 19 | 3940 | 1558 | 1460 | 3629 | 3921 | 19 | 19260 | 2020 |
+| dev scylla-cql | 252 | 0 | 488 | 68 | 282 | 453 | 484 | 4 | 1740 | 120 |
+| dev scylla-cql-core | 1190 | 9 | 2912 | 1872 | 1446 | 2766 | 2899 | 13 | 3109 | 144 |
+| dev scylla-macros | 104 | 0 | 345 | 98 | 12 | 246 | 345 | 0 | 2061 | 217 |
+| release scylla | 1900 | 19 | 3940 | 1558 | 1460 | 3629 | 3921 | 19 | 13401 | 2199 |
+| release scylla-cql | 252 | 0 | 488 | 68 | 282 | 453 | 484 | 4 | 1307 | 176 |
+| release scylla-cql-core | 1190 | 9 | 2912 | 1872 | 1446 | 2766 | 2899 | 13 | 1685 | 160 |
+| release scylla-macros library | 104 | 0 | 345 | 98 | 12 | 246 | 345 | 0 | 2736 | 709 |
+| release scylla-macros host dependency | 104 | 0 | 345 | 98 | 12 | 246 | 345 | 0 | 2047 | 217 |
+
+The original three crates account for 3,342 function bodies and 28 ready
+annotations. The proc macro adds 104 bodies. Cargo builds it twice in release,
+once as an optimized library and once as an unoptimized host dependency. Both
+invocations have distinct compiler identities. The dev graph has 230,613
+edges and 64,134 reachable boundary records. Release has 231,328 edges and
+64,272 such records. A boundary count counts each distinct obligation once
+per originating node. Each profile has 59 public trait method roots, of which
+52 have known overrides. All of those overrides are directly reachable from
+the corresponding method. Both profiles match the earlier dev inventory on
+scalar support and diagnostic reason for each of the 3,342 function bodies.
+
+With dependencies cached, `CARGO_NET_OFFLINE=true`, `CARGO_BUILD_JOBS=5`
+and `/usr/bin/time -v`, extraction took 28.22 seconds with peak RSS 778,016 KiB.
+The second clean extraction including comparison took 27.36 seconds with
+peak RSS 783,032 KiB. Both coverage files were byte-identical. Times and
+memory describe these local runs. The verifier runs only during the build.
+
+Run `python3 -m unittest tests.test_rust_coverage` for the generated impl,
+same-named methods, optional helper, external library, async and dispatch
+cases. The tests also remove a reachable edge, omit a compiler invocation,
+alter a selection and inject a false whole-driver verdict.

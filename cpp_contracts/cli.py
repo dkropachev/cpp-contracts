@@ -76,6 +76,13 @@ def parser():
                             help="explicit complete durable inventory directory; never loads its full JSON archive")
         sub.add_argument("--output-directory", type=Path, required=True)
         sub.add_argument("--libclang", dest="library")
+    coverage = commands.add_parser("coverage-rust", help="inventory public roots in dev and release")
+    coverage.add_argument("--manifest-path", type=Path, required=True)
+    coverage.add_argument("--package", dest="packages", action="append", required=True)
+    coverage.add_argument("--feature", dest="features", action="append", default=[])
+    coverage.add_argument("--no-default-features", action="store_true")
+    coverage.add_argument("--compare-to", type=Path, help="require agreement with this coverage.json")
+    coverage.add_argument("--output-directory", type=Path, required=True)
     rust = argparse.ArgumentParser(add_help=False)
     rust.add_argument("--manifest-path", type=Path, required=True)
     rust.add_argument("--package", required=True)
@@ -734,7 +741,7 @@ def main(argv=None):
                 if original.get("schema_version") != 1 or original.get("kind") != "source-inventory":
                     raise RunError("requires a schema-1 source-inventory")
                 root = original["source_root"]
-        elif options.command in {"inventory-rust", "verify-rust"}:
+        elif options.command in {"inventory-rust", "coverage-rust", "verify-rust"}:
             root = options.manifest_path.resolve().parent
         else:
             root = options.source_root
@@ -743,6 +750,16 @@ def main(argv=None):
             code = run_source(options, run)
         elif options.command == "verify":
             code = run_verify(options, run)
+        elif options.command == "coverage-rust":
+            from .rust_frontend.coverage import inventory_workspace, validate_coverage
+            coverage = inventory_workspace(
+                options.manifest_path, packages=options.packages, features=options.features,
+                no_default_features=options.no_default_features,
+            )
+            replay = read_json(options.compare_to) if options.compare_to else None
+            validate_coverage(coverage, replay=replay)
+            run.add("coverage.json", coverage)
+            code = 0
         elif options.command == "inventory-rust":
             from .rust_frontend.inventory import inventory_rust
             run.add("inventory.json", inventory_rust(
