@@ -16,6 +16,7 @@ fn place<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, p: Place<'tcx>) -> Option<J
     for (prefix, elem) in p.iter_projections() {
         path.push(match elem {
             Deref => text("*"),
+            mir::ProjectionElem::Index(i) => Json::obj(vec![("index", index(i.index()))]),
             Field(field, _) => {
                 let parent = prefix.ty(body, tcx);
                 if let TyKind::Adt(def, _) = parent.ty.kind() {
@@ -54,6 +55,31 @@ fn operand<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, op: &Operand<'tcx>) -> Op
         Operand::Move(p) => Some(Json::obj(vec![("move", place(tcx, body, *p)?)])),
         Operand::Constant(c) => {
             let ty = c.const_.ty();
+            if let TyKind::FnDef(id, _) = ty.kind() {
+                return Some(Json::obj(vec![("function", text(&tcx.def_path_str(*id)))]));
+            }
+            if matches!(ty.kind(),TyKind::Ref(_, t, _) if matches!(t.kind(), TyKind::Array(elem, _) if *elem == tcx.types.u8))
+            {
+                return Some(text("byte-string"));
+            }
+            if ty == tcx.types.usize {
+                return Some(Json::obj(vec![(
+                    "usize",
+                    Json::Uint(
+                        c.const_
+                            .try_eval_bits(tcx, ty::TypingEnv::fully_monomorphized())?,
+                    ),
+                )]));
+            }
+            if ty == tcx.types.u64 {
+                return Some(Json::obj(vec![(
+                    "u64",
+                    Json::Uint(
+                        c.const_
+                            .try_eval_bits(tcx, ty::TypingEnv::fully_monomorphized())?,
+                    ),
+                )]));
+            }
             if ty == tcx.types.bool {
                 return Some(Json::Bool(
                     c.const_
@@ -84,6 +110,53 @@ fn value<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, expr: &Rvalue<'tcx>) -> Opt
             },
             place(tcx, body, *p)?,
         )])),
+        Rvalue::Cast(kind, op, ty)
+            if matches!(
+                kind,
+                mir::CastKind::PointerCoercion(..) | mir::CastKind::BoxDerefTransmute
+            ) =>
+        {
+            Some(Json::obj(vec![
+                ("cast", text(&format!("{kind:?}"))),
+                ("type", text(&ty.to_string())),
+                ("operand", operand(tcx, body, op)?),
+            ]))
+        }
+        Rvalue::BinaryOp(BinOp::Ne, args) if args.0.ty(body, tcx) == tcx.types.u64 => {
+            Some(Json::obj(vec![(
+                "ne",
+                Json::Arr(vec![
+                    operand(tcx, body, &args.0)?,
+                    operand(tcx, body, &args.1)?,
+                ]),
+            )]))
+        }
+        Rvalue::Cast(mir::CastKind::IntToInt, op, ty) => Some(Json::obj(vec![
+            ("cast", text(&format!("{} as {ty}", op.ty(body, tcx)))),
+            ("type", text(&ty.to_string())),
+            ("operand", operand(tcx, body, op)?),
+        ])),
+        Rvalue::BinaryOp(op @ (BinOp::Eq | BinOp::Lt | BinOp::Div | BinOp::Rem), args)
+            if args.0.ty(body, tcx) == tcx.types.usize =>
+        {
+            Some(Json::obj(vec![
+                ("operation", text(&format!("{op:?}"))),
+                (
+                    "args",
+                    Json::Arr(vec![
+                        operand(tcx, body, &args.0)?,
+                        operand(tcx, body, &args.1)?,
+                    ]),
+                ),
+            ]))
+        }
+        Rvalue::UnaryOp(op @ (UnOp::PtrMetadata | UnOp::Not), arg) => Some(Json::obj(vec![
+            ("operation", text(&format!("{op:?}"))),
+            ("args", Json::Arr(vec![operand(tcx, body, arg)?])),
+        ])),
+        Rvalue::RawPtr(mir::RawPtrKind::FakeForPtrMetadata, p) => {
+            Some(Json::obj(vec![("metadata", place(tcx, body, *p)?)]))
+        }
         Rvalue::Discriminant(p) => {
             let TyKind::Adt(def, _) = p.ty(body, tcx).ty.kind() else {
                 return None;
@@ -119,6 +192,11 @@ fn value<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, expr: &Rvalue<'tcx>) -> Opt
                     ("variant", text(tcx.adt_def(id).variant(v).name.as_str())),
                     ("fields", fields),
                 ])),
+                mir::AggregateKind::Array(..) => Some(Json::obj(vec![("array", fields)])),
+                mir::AggregateKind::Closure(id, _) => Some(Json::obj(vec![
+                    ("closure", text(&tcx.def_path_str(id))),
+                    ("captures", fields),
+                ])),
                 mir::AggregateKind::Tuple => Some(Json::obj(vec![("tuple", fields)])),
                 _ => None,
             }
@@ -133,11 +211,21 @@ pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
     let mutable_input = body
         .args_iter()
         .any(|a| matches!(body.local_decls[a].ty.kind(),TyKind::Ref(_,_,m) if m.is_mut()));
-    if !(mutable_input && matches!(result.kind(), TyKind::Adt(def,_) if def.is_enum()))
-        && !body.basic_blocks.indices().any(|bb| sync::event(tcx,body,bb).is_some() ||
-            matches!(&body.basic_blocks[bb].terminator().kind,TerminatorKind::Call{func,..}
-                if matches!(func.ty(body,tcx).kind(),TyKind::FnDef(id,_) if tcx.def_path_str(*id)=="std::mem::forget")))
-    { return None; }
+    let returns_enum = matches!(result.kind(), TyKind::Adt(def, _) if def.is_enum());
+    let relevant = || {
+        body.basic_blocks.indices().any(|bb| {
+        if sync::event(tcx,body,bb).is_some() { return true; }
+        let TerminatorKind::Call{func,..} = &body.basic_blocks[bb].terminator().kind else {return false;};
+        matches!(func.ty(body,tcx).kind(),TyKind::FnDef(id,_) if tcx.def_path_str(*id)=="std::mem::forget")
+    })
+    };
+    let indexed = || {
+        body.basic_blocks.iter().any(|data| matches!(
+        data.terminator().kind,TerminatorKind::Assert { msg: ref m, .. } if matches!(**m,AssertKind::BoundsCheck{..})))
+    };
+    if !(mutable_input && returns_enum) && !relevant() && !indexed() {
+        return None;
+    }
     let Json::Arr(mut blocks) = suspension::flow(tcx, body) else {
         return None;
     };
@@ -186,6 +274,17 @@ pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
                     ),
                 );
                 block.insert("dest".into(), index(destination.as_local()?.index()));
+            }
+            TerminatorKind::Assert {
+                cond,
+                expected,
+                target,
+                ..
+            } => {
+                block.insert("kind".into(), text("assert"));
+                block.insert("condition".into(), operand(tcx, body, cond)?);
+                block.insert("expected".into(), Json::Bool(*expected));
+                block.insert("normal".into(), index(target.index()));
             }
             TerminatorKind::SwitchInt { discr, .. } => {
                 block.insert("discr".into(), operand(tcx, body, discr)?);

@@ -143,3 +143,31 @@ pub fn resume(p: &mut Pending, again: bool) -> Option<String> {
             self.assertEqual(trace_effects(graph, budget=1)["paths"], [])
             graph["blocks"][0]["normal"] = 0
             self.assertEqual(trace_effects(graph)["status"], "unsupported")
+
+    def test_loop_reports_only_origins_read_on_reentry(self):
+        from cpp_contracts.rust_frontend.effects import trace_effects
+
+        source = """
+pub fn advance(p: &mut u64, mut current: u64, next: u64) -> Option<u64> {
+    while current != u64::MAX {
+        *p = current;
+        current = next;
+    }
+    Some(current)
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = make_workspace(root)
+            (root / "src/lib.rs").write_text(source)
+            data = extract_rust_shared_input(manifest, package="machine_widths",
+                                             include_uncontracted=True, target_dir=root / "target")
+            fn, = data["profiles"][0]["units"]
+            graph = fn["source_receipt"]["effects"]
+            self.assertEqual(trace_effects(graph)["status"], "unsupported")
+            observed = trace_effects(graph, stop_at_backedge=True)
+            self.assertEqual(observed["status"], "observed")
+            loop, = [p for p in observed["paths"] if "backedge" in p]
+            self.assertEqual(loop["restart"], 0)
+            self.assertEqual(loop["changed"], ((("arg", 2), ("arg", 3)),))
+            self.assertEqual(loop["events"][-1], ("write", ("at", ("arg", 1), "*"), ("arg", 2)))

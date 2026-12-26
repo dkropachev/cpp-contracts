@@ -20,19 +20,83 @@ def result(index):
     return ("result", index)
 
 
-def trace_effects(graph, *, budget=4096):
-    """Return all structural paths, or no paths at all on unsupported input."""
+def _live_inputs(blocks):
+    """Compute locals read before replacement, including nested backedges."""
+    def address(path):
+        return {path[0]} | {i["index"] for i in path[1:] if isinstance(i, dict)}
+
+    def inputs(expr):
+        if not isinstance(expr, dict):
+            return set()
+        for key in ("ref", "mut", "copy", "move", "tag", "metadata"):
+            if key in expr:
+                return address(expr[key])
+        if "cast" in expr:
+            return inputs(expr["operand"])
+        for key in ("fields", "ne", "tuple", "array", "captures", "args"):
+            if key in expr:
+                return set().union(*(inputs(e) for e in expr[key]))
+        if "function" in expr or "u64" in expr or "usize" in expr:
+            return set()
+        raise ValueError("unknown expression")
+
+    live = [set() for _ in blocks]
+    changed = True
+    while changed:
+        changed = False
+        for b in reversed(blocks):
+            if b["cleanup"]:
+                continue
+            i = b["block"]
+            needed = set().union(*(live[j] for j in b["successors"] if not blocks[j]["cleanup"]))
+            if "dest" in b:
+                needed.discard(b["dest"])
+                for arg in b["args"]:
+                    needed.update(inputs(arg))
+            elif "discr" in b:
+                needed.update(inputs(b["discr"]))
+            elif "place" in b:
+                needed.update(address(b["place"]))
+            elif "condition" in b:
+                needed.update(inputs(b["condition"]))
+            elif b["kind"] == "return":
+                needed.add(0)
+            for stmt in reversed(b["statements"]):
+                if "clear" in stmt:
+                    needed.discard(stmt["clear"])
+                    continue
+                dest = stmt["dest"]
+                if len(dest) == 1:
+                    needed.discard(dest[0])
+                else:
+                    needed.update(address(dest))
+                needed.update(inputs(stmt["value"]))
+            if needed != live[i]:
+                live[i] = needed
+                changed = True
+    return live
+
+
+def trace_effects(graph, *, budget=4096, stop_at_backedge=False):
+    """Return all structural paths, or no paths at all on unsupported input.
+
+    With stop_at_backedge, include the event index at the loop header and
+    all changes to origins used on reentry. This does not unroll the loop
+    or establish an invariant for the caller.
+    """
     result = {"status": "unsupported", "graph_fingerprint": canonical_digest(graph), "paths": []}
     if not graph:
         return result
     paths = []
     blocks = graph["blocks"]
-    pending = [(0, {i: ("arg", i) for i in range(1, graph["arguments"] + 1)}, (), (), {})]
+    pending = [(0, {i: ("arg", i) for i in range(1, graph["arguments"] + 1)}, (), (), {}, {})]
 
     def place(p):
         value = locals_[p[0]]
         for field in p[1:]:
-            if field == "*" and isinstance(value, tuple) and value[0] in ("mut", "ref"):
+            if isinstance(field, dict):
+                value = ("index", value, locals_[field["index"]])
+            elif field == "*" and isinstance(value, tuple) and value[0] in ("mut", "ref"):
                 value = value[1]
             elif isinstance(value, tuple) and value[0] == "tuple" and type(field) is int:
                 value = value[1 + field]
@@ -43,6 +107,22 @@ def trace_effects(graph, *, budget=4096):
     def read(expr):
         if not isinstance(expr, dict):
             return expr
+        if "function" in expr:
+            return ("function", expr["function"])
+        if "u64" in expr:
+            return ("u64", expr["u64"])
+        if "usize" in expr:
+            return ("usize", expr["usize"])
+        if "operation" in expr:
+            return (expr["operation"], *(read(a) for a in expr["args"]))
+        if "ne" in expr:
+            return ("ne", *(read(a) for a in expr["ne"]))
+        if "cast" in expr:
+            return ("cast", expr["cast"], expr["type"], read(expr["operand"]))
+        if "closure" in expr:
+            return ("closure", expr["closure"], *(read(a) for a in expr["captures"]))
+        if "array" in expr:
+            return ("array", *(read(a) for a in expr["array"]))
         if "variant" in expr:
             return ("construct", expr["type"], expr["variant"], *(read(f) for f in expr["fields"]))
         if "tuple" in expr:
@@ -53,19 +133,28 @@ def trace_effects(graph, *, budget=4096):
         origin = place(p)
         if kind in ("copy", "move"):
             return origin
-        if kind not in ("ref", "mut"):
+        if kind not in ("ref", "mut", "metadata"):
             raise ValueError("unknown MIR operand")
         return (kind, origin)
 
     try:
+        live = _live_inputs(blocks) if stop_at_backedge else None
         while pending:
-            index, locals_, events, prefix, tags = pending.pop()
+            index, locals_, events, prefix, tags, entries = pending.pop()
             budget -= 1
+            if stop_at_backedge and index in prefix:
+                position, entry = entries[index]
+                changes = tuple((entry[k], locals_[k]) for k in sorted(live[index]) if entry[k] != locals_[k])
+                paths.append({"blocks": list(prefix), "events": events, "returned": False,
+                              "backedge": index, "restart": position, "changed": changes})
+                continue
             if budget < 0 or index in prefix or not 0 <= index < len(blocks):
                 return result
             block = blocks[index]
             if block["cleanup"] or block["block"] != index:
                 return result
+            if stop_at_backedge:
+                entries = {**entries, index: (len(events), {k: locals_.get(k) for k in live[index]})}
             prefix += (index,)
             for stmt in block["statements"]:
                 if "clear" in stmt:
@@ -85,6 +174,9 @@ def trace_effects(graph, *, budget=4096):
                 events += (("call", block["crate"], block["callee"], *(read(a) for a in block["args"])),)
                 locals_[block["dest"]] = symbol
                 tags = {}
+                target = block["normal"]
+            elif kind == "assert":
+                events += (("assert", read(block["condition"]), block["expected"]),)
                 target = block["normal"]
             elif kind == "drop":
                 events += (("drop", place(block["place"])),)
@@ -107,7 +199,7 @@ def trace_effects(graph, *, budget=4096):
                         continue
                     branch = events if known else events + (("branch", test, name),)
                     next_tags = tags if block["boolean"] else {**tags, test: name}
-                    pending.append((cases.get(value, block["otherwise"]), locals_.copy(), branch, prefix, next_tags))
+                    pending.append((cases.get(value, block["otherwise"]), locals_.copy(), branch, prefix, next_tags, entries))
                 continue
             elif kind == "return":
                 events += (("return", locals_[0]),)
@@ -117,7 +209,7 @@ def trace_effects(graph, *, budget=4096):
             if target is None:
                 paths.append({"blocks": list(prefix), "events": events, "returned": kind == "return"})
             else:
-                pending.append((target, locals_, events, prefix, tags))
+                pending.append((target, locals_, events, prefix, tags, entries))
     except (KeyError, IndexError, TypeError, ValueError):
         return result
     return dict(result, status="observed", paths=paths) if paths else result

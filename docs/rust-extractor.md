@@ -274,3 +274,11 @@ calls separately. Unsupported statements, cycles and budget exhaustion
 discard the analysis. The origin of a place identifies its syntactic
 source. The graph supplies no heap semantics, alias proof, panic safety
 or cross-thread visibility guarantee.
+
+With `stop_at_backedge=True`, a repeated block instead ends the current
+path. The observation records the event position of the loop header
+and changes to the origins of locals live on reentry. Backward liveness
+includes nested loops, indexing operands and the success edges of
+assertions. Conditions for normal assertion returns remain explicit.
+Casts and pointer metadata remain symbolic. This mode checks the first
+traversal only and gives no termination or memory safety verdict.
