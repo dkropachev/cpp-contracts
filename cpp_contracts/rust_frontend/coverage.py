@@ -15,7 +15,7 @@ import shutil
 from ..shared.schema import canonical_digest
 from .inventory import _definition
 from .extract import (
-    PINNED_NIGHTLY, RustExtractionError, _cargo_metadata, _compiler_inputs,
+    PINNED_NIGHTLY, RustExtractionError, RustToolError, _cargo_metadata, _compiler_inputs,
     _file_sha256, _git_state, _scalar_units, _verify_driver_toolchain_match, ensure_driver_built,
     rust_frontend_identity,
 )
@@ -117,11 +117,12 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, fron
         "CPP_CONTRACTS_RUST_EXTRACT_NONCE": nonce,
     })
     if result.returncode:
-        raise RustExtractionError(f"{profile} coverage build failed\n{result.stderr}")
+        raise RustToolError(f"{profile} coverage build failed\n{result.stderr}")
 
     # Cargo's artifact stream is independent of the wrapper. A cache hit,
     # absent receipt, duplicate build or different package must be visible.
     artifacts = []
+    libraries = defaultdict(list)
     expected = {t["manifest"]: crate for crate, t in targets.items()}
     selected = defaultdict(list)
     for line in result.stdout.splitlines():
@@ -136,6 +137,11 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, fron
             "crate": event["target"]["name"], "kind": kind,
             "features": sorted(event["features"]), "profile": event["profile"],
         })
+        # An --extern argument can point at .rmeta. For calls with a
+        # checked buffer adapter also pin the code in the same Cargo event.
+        for filename in event["filenames"]:
+            if filename.endswith(".rlib"):
+                libraries[event["target"]["name"]].append((event["filenames"], filename))
         if not crate or kind != targets[crate]["kind"]:
             continue
         if event["fresh"] or event["target"]["name"] != crate:
@@ -144,7 +150,9 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, fron
     if selected.keys() != targets.keys():
         raise RustExtractionError("missing selected Cargo artifact")
 
+    unsafe_impls = []
     invocations, definitions, instances, exports = {}, {}, {}, []
+    dispatch = {}
     for path in sorted(work.glob("*.json")):
         raw = json.loads(path.read_text())
         crate = raw["crate_name"]
@@ -156,12 +164,29 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, fron
         invocations[unit] = _capture(raw, root, target, info)
         _classify(raw, invocations[unit], targets[crate]["package"], profile, info, frontend)
         graph = raw["coverage"]
+        if "CPP_CONTRACTS_RUST_DISPATCH" in env:
+            if graph["dispatch"] is None:
+                raise RustExtractionError(f"missing dispatch evidence for {unit}")
+            dispatch[unit] = graph["dispatch"]
+        unsafe_impls.extend(dict(row, unit=unit) for row in graph["unsafe_impls"])
         exports.extend(graph["reexports"])
         for row in graph["definitions"]:
             key = row.pop("id")
             if key in definitions:
                 raise RustExtractionError(f"duplicate definition {key}")
             row["unit"] = unit
+            sites = row["boundaries"]
+            if len(sites["adapter"] or ()) == 3:
+                call = next(c for c in sites["calls"] if c["block"] == sites["adapter"][-1])
+                imported = {
+                    raw["rustc_args"][int(binding.split(":")[1])].split("=", 1)[-1]
+                    for binding in invocations[unit]["imports"]
+                    if binding.endswith(":" + call["crate"])
+                }
+                matches = [rlib for files, rlib in libraries[call["crate"]]
+                           if imported.intersection(files)]
+                if len(matches) == 1:
+                    call["artifact_sha256"] = _file_sha256(Path(matches[0]))
             definitions[key] = row
         # The same symbol may be emitted by several crates. Keep all copies.
         for symbol, row in graph["instances"].items():
@@ -176,9 +201,12 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, fron
         "command": ["<target>" if x == str(target) else
                     str(manifest.relative_to(root)) if x == str(manifest) else x for x in command],
         "invocations": invocations, "artifacts": sorted(artifacts, key=canonical_digest),
+        "unsafe_impls": sorted(unsafe_impls, key=canonical_digest),
         "definitions": definitions, "instances": instances,
         "reexports": sorted(exports, key=canonical_digest),
     }
+    if dispatch:
+        profile_data["dispatch"] = dispatch
     profile_data.update(_summary(profile_data))
     return profile_data
 
@@ -281,7 +309,7 @@ def _summary(profile):
     }
 
 
-def inventory_workspace(manifest_path, *, packages, features=(), no_default_features=False):
+def inventory_workspace(manifest_path, *, packages, features=(), no_default_features=False, dispatch=False):
     """Run clean dev and release builds. Missing inputs are fatal."""
     features = sorted(set(features))
     manifest = Path(manifest_path).resolve(strict=True)
@@ -291,6 +319,10 @@ def inventory_workspace(manifest_path, *, packages, features=(), no_default_feat
     binary, info = ensure_driver_built()
     env = _verify_driver_toolchain_match(binary, info)
     env["RUSTC_WRAPPER"] = str(binary)
+    if dispatch:
+        env["CPP_CONTRACTS_RUST_DISPATCH"] = "1"
+    else:
+        env.pop("CPP_CONTRACTS_RUST_DISPATCH", None)
     revision, dirty = _git_state(root)
     lock = root / "Cargo.lock"
     inputs = {Path(t["manifest"]) for t in targets.values()} | {root / "Cargo.toml", lock}

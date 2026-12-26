@@ -58,6 +58,15 @@ fn place<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, p: Place<'tcx>) -> Option<J
 }
 
 fn operand<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, op: &Operand<'tcx>) -> Option<Json> {
+    exit_operand(tcx, body, op, false)
+}
+
+fn exit_operand<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    op: &Operand<'tcx>,
+    extended: bool,
+) -> Option<Json> {
     match op {
         Operand::Copy(p) => Some(Json::obj(vec![("copy", place(tcx, body, *p)?)])),
         Operand::Move(p) => Some(Json::obj(vec![("move", place(tcx, body, *p)?)])),
@@ -69,6 +78,23 @@ fn operand<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, op: &Operand<'tcx>) -> Op
             if matches!(ty.kind(),TyKind::Ref(_, t, _) if matches!(t.kind(), TyKind::Array(elem, _) if *elem == tcx.types.u8))
             {
                 return Some(text("byte-string"));
+            }
+            if extended
+                && matches!(
+                    ty.kind(),
+                    TyKind::Int(_) | TyKind::Uint(UintTy::U16 | UintTy::U128)
+                )
+            {
+                return Some(Json::obj(vec![
+                    (
+                        "bits",
+                        Json::Uint(
+                            c.const_
+                                .try_eval_bits(tcx, ty::TypingEnv::fully_monomorphized())?,
+                        ),
+                    ),
+                    ("type", text(&ty.to_string())),
+                ]));
             }
             if let TyKind::Uint(width) = ty.kind() {
                 let key = match width {
@@ -106,7 +132,33 @@ fn operand<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, op: &Operand<'tcx>) -> Op
 }
 
 fn value<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, expr: &Rvalue<'tcx>) -> Option<Json> {
+    exit_value(tcx, body, expr, false)
+}
+
+fn exit_value<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    expr: &Rvalue<'tcx>,
+    extended: bool,
+) -> Option<Json> {
+    let operand = |tcx, body, arg| exit_operand(tcx, body, arg, extended);
     match expr {
+        Rvalue::BinaryOp(op, args) if extended => Some(Json::obj(vec![
+            ("operation", text(&format!("{op:?}"))),
+            ("type", text(&args.0.ty(body, tcx).to_string())),
+            (
+                "args",
+                Json::Arr(vec![
+                    operand(tcx, body, &args.0)?,
+                    operand(tcx, body, &args.1)?,
+                ]),
+            ),
+        ])),
+        Rvalue::UnaryOp(op, arg) if extended => Some(Json::obj(vec![
+            ("operation", text(&format!("{op:?}"))),
+            ("type", text(&arg.ty(body, tcx).to_string())),
+            ("args", Json::Arr(vec![operand(tcx, body, arg)?])),
+        ])),
         Rvalue::Use(op, _) => operand(tcx, body, op),
         Rvalue::Ref(_, borrow, p) => Some(Json::obj(vec![(
             if matches!(borrow, mir::BorrowKind::Mut { .. }) {
@@ -144,6 +196,7 @@ fn value<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, expr: &Rvalue<'tcx>) -> Opt
             op @ (BinOp::Eq
             | BinOp::Ne
             | BinOp::BitAnd
+            | BinOp::BitOr
             | BinOp::Lt
             | BinOp::Gt
             | BinOp::Div
@@ -224,6 +277,37 @@ fn value<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, expr: &Rvalue<'tcx>) -> Opt
     }
 }
 
+// Trait declaration names alone do not identify library summaries. Resolve
+// against this body's parameter environment, including generic Vec<Arc<T>>.
+fn collection_impl<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    func: &Operand<'tcx>,
+) -> Option<Json> {
+    let TyKind::FnDef(id, args) = *func.ty(body, tcx).kind() else {
+        return None;
+    };
+    if tcx.crate_name(id.krate).as_str() != "core"
+        || !matches!(
+            tcx.def_path_str(id).as_str(),
+            "std::iter::IntoIterator::into_iter"
+                | "std::iter::Iterator::next"
+                | "std::clone::Clone::clone"
+                | "std::ops::Index::index"
+        )
+    {
+        return None;
+    }
+    let args = tcx.instantiate_bound_regions_with_erased(args);
+    let target = ty::Instance::try_resolve(tcx, body.typing_env(tcx), id, args).ok()??;
+    let def = target.def_id();
+    Some(Json::obj(vec![
+        ("crate", text(tcx.crate_name(def.krate).as_str())),
+        ("name", text(&tcx.def_path_str(def))),
+        ("def_hash", text(&format!("{}", tcx.def_path_hash(def).0))),
+    ]))
+}
+
 /// Record local data flow in promoted coroutines. An opaque expression
 /// still kills its destination. Unlike a complete effects graph, a missing
 /// value may never be interpreted as preserving the previous origin.
@@ -263,6 +347,9 @@ pub(super) fn coroutine_facts<'tcx>(
             if let TyKind::FnDef(id, _) = *func.ty(body, tcx).kind() {
                 facts.push(("crate", text(tcx.crate_name(id.krate).as_str())));
             }
+            if let Some(target) = collection_impl(tcx, body, func) {
+                facts.push(("collection_impl", target));
+            }
             facts.push(("dest", place(tcx, body, *destination)?));
             facts.push((
                 "args",
@@ -283,6 +370,33 @@ pub(super) fn coroutine_facts<'tcx>(
 }
 
 pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json> {
+    graph(tcx, body, false)
+}
+
+/// Capture unwind edges, cleanup blocks and operand widths only on request.
+/// A partial graph is never evidence of a safe exit.
+pub(super) fn exits<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json> {
+    let Json::Obj(mut graph) = graph(tcx, body, true)? else {
+        return None;
+    };
+    graph.insert(
+        "unwinds".into(),
+        Json::Bool(tcx.sess.panic_strategy().unwinds()),
+    );
+    graph.insert(
+        "types".into(),
+        Json::Arr(
+            body.local_decls
+                .iter()
+                .map(|d| text(&d.ty.to_string()))
+                .collect(),
+        ),
+    );
+    Some(Json::Obj(graph))
+}
+
+fn graph<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, extended: bool) -> Option<Json> {
+    let operand = |tcx, body, arg| exit_operand(tcx, body, arg, extended);
     // Keep observations small. Skip unrelated bodies and unsupported operations.
     let result = body.return_ty();
     let mutable_input = body
@@ -297,7 +411,7 @@ pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
         let TerminatorKind::Call{func,..} = &body.basic_blocks[bb].terminator().kind else {return false;};
         matches!(func.ty(body,tcx).kind(),TyKind::FnDef(id,_) if matches!(
             tcx.def_path_str(*id).as_str(),
-            "std::mem::forget" | "std::sync::atomic::Atomic::<u64>::fetch_or"
+            "std::vec::Vec::<T>::new" | "std::vec::Vec::<T>::with_capacity" | "std::mem::forget" | "std::sync::atomic::Atomic::<u64>::fetch_or"
             | "std::sync::atomic::Atomic::<u64>::fetch_and" | "std::sync::atomic::Atomic::<u64>::load"
         ))
     })
@@ -327,7 +441,19 @@ pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
         tcx.def_kind(body.source.def_id()),
         rustc_hir::def::DefKind::Closure
     );
-    if !(mutable_input || returns_enum || returns_pair || initializer || is_closure)
+    // Keep the async constructor, whose aggregate maps the public
+    // function arguments to captures in its returned coroutine.
+    let is_async_fn = matches!(
+        tcx.def_kind(body.source.def_id()),
+        rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn
+    ) && tcx.asyncness(body.source.def_id()).is_async();
+    if !extended
+        && !(mutable_input
+            || returns_enum
+            || returns_pair
+            || initializer
+            || is_closure
+            || is_async_fn)
         && closures.is_empty()
         && !relevant()
         && !indexed()
@@ -338,12 +464,23 @@ pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
         return None;
     };
     for (bb, data) in body.basic_blocks.iter_enumerated() {
-        if data.is_cleanup {
+        if data.is_cleanup && !extended {
             continue;
         }
         let Json::Obj(block) = &mut blocks[bb.index()] else {
             return None;
         };
+        if extended {
+            if let Some(action) = data.terminator().kind.unwind() {
+                let target = match action {
+                    mir::UnwindAction::Continue => text("resume"),
+                    mir::UnwindAction::Cleanup(bb) => index(bb.index()),
+                    mir::UnwindAction::Terminate(_) => text("abort"),
+                    mir::UnwindAction::Unreachable => text("unreachable"),
+                };
+                block.insert("on_panic".into(), target);
+            }
+        }
         let mut statements = Vec::new();
         for stmt in &data.statements {
             match &stmt.kind {
@@ -351,7 +488,7 @@ pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
                     let (dest, expr) = a.as_ref();
                     statements.push(Json::obj(vec![
                         ("dest", place(tcx, body, *dest)?),
-                        ("value", value(tcx, body, expr)?),
+                        ("value", exit_value(tcx, body, expr, extended)?),
                     ]));
                 }
                 StatementKind::StorageDead(l) | StatementKind::StorageLive(l) => {
@@ -372,6 +509,18 @@ pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
                 let TyKind::FnDef(id, generics) = *func.ty(body, tcx).kind() else {
                     return None;
                 };
+                if extended {
+                    // A similarly named provider must not inherit core or
+                    // alloc contracts. Bind to the actual lang-item crates.
+                    let lang = tcx.lang_items();
+                    if ![lang.slice_len_fn(), lang.owned_box()]
+                        .into_iter()
+                        .flatten()
+                        .any(|item| item.krate == id.krate)
+                    {
+                        return None;
+                    }
+                }
                 block.insert(
                     "constants".into(),
                     Json::Arr(
@@ -382,6 +531,9 @@ pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
                             .collect(),
                     ),
                 );
+                if let Some(target) = collection_impl(tcx, body, func) {
+                    block.insert("collection_impl".into(), target);
+                }
                 block.insert("crate".into(), text(tcx.crate_name(id.krate).as_str()));
                 block.insert(
                     "args".into(),
@@ -414,6 +566,7 @@ pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
             TerminatorKind::Drop { place: p, .. } => {
                 block.insert("place".into(), place(tcx, body, *p)?);
             }
+            TerminatorKind::UnwindResume if extended => (),
             TerminatorKind::Return | TerminatorKind::Unreachable | TerminatorKind::Goto { .. } => {
                 ()
             }
@@ -444,6 +597,18 @@ pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
     Some(Json::obj(vec![
         ("closures", Json::Arr(children)),
         ("arguments", index(body.arg_count)),
+        (
+            "inputs",
+            Json::Arr(
+                body.args_iter()
+                    .map(|a| match body.local_decls[a].ty.kind() {
+                        TyKind::Param(_) => text("payload"),
+                        TyKind::Bool => text("bool"),
+                        _ => Json::Null,
+                    })
+                    .collect(),
+            ),
+        ),
         ("blocks", Json::Arr(blocks)),
     ]))
 }
