@@ -149,3 +149,24 @@ the scalar result and any update. This check alone establishes no
 happens-before relationship between threads. The atomic operation semantics
 are trusted at the Rust library boundary. Rattle checks the scalar transition
 over arbitrary old values. It does not execute a concurrent memory model.
+
+## Borrowed prefix results
+
+A reader taking `(count: usize, buf: &mut &'a [u8])` and returning
+`Result<&'a [u8], E>` can specify success and cursor length.
+
+```rust
+#[contract(
+    modifies(buf),
+    ensures(result == (count <= old(buf.len))
+        && buf.len == if result { old(buf.len) - count } else { old(buf.len) })
+)]
+```
+
+In this fragment `result` is the success flag. The compiler adapter requires
+the returned success value to be the prefix produced by `split_at(count)`.
+It admits only the matching suffix for a write through the exclusive cursor.
+The entry length ranges from zero through the target's `isize::MAX`. The count
+ranges over all `usize` values. A separate guard checks every executed split.
+Error payload fields and the contents of individual bytes are outside this
+logical signature.

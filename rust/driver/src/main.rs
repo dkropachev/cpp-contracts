@@ -1,6 +1,7 @@
 #![feature(rustc_private)]
 
 mod atomic;
+mod cursor;
 mod suspension;
 
 extern crate rustc_driver;
@@ -1345,6 +1346,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
     let mut entry = HashMap::new();
     let atomic_word = sig.inputs().first().and_then(|t| atomic::word_type(tcx, *t));
     let mut atomic_event = Json::Null;
+    let mut cursor_split = Json::Null;
     let mut projections = Vec::new();
     let mut mutable = Vec::new();
     for (idx, (ty, ident_opt)) in sig.inputs().iter().zip(arg_idents.iter()).enumerate() {
@@ -1491,6 +1493,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
             unsupported_reason = Some("unsafe block inside function body is outside the scalar fragment".into());
 
         } else {
+            cursor_split = cursor::inspect(tcx, sig, &body).unwrap_or(Json::Null);
             let mut lowerer = MirLowerer {
                 tcx,
                 body: &body,
@@ -1549,6 +1552,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         ("projections", Json::Arr(projections)),
         ("mutable_parameters", Json::Arr(mutable)),
         ("atomic_event", atomic_event),
+        ("cursor_split", cursor_split),
         ("unrolled_backedges", Json::Uint(unrolled as u128)),
         ("result_type", ret_ty_json),
         ("extraction_status", Json::Str(extraction_status.into())),

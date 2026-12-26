@@ -24,6 +24,7 @@ from cpp_contracts.shared.schema import (
 )
 
 from .composition import expand_local_calls
+from .cursor import lower_cursor
 from .suspension import link_states
 from .contracts import RustContractError, decode_contract_metadata, typecheck_rust_contract
 
@@ -49,6 +50,8 @@ def rust_frontend_identity(driver_path=None):
         "rust_frontend/composition.py": _file_sha256(here / "composition.py"),
         "rust_frontend/contracts.py": _file_sha256(here / "contracts.py"),
         "rust_frontend/extract.py": _file_sha256(here / "extract.py"),
+        "driver/src/cursor.rs": _file_sha256(REPO_ROOT / "rust/driver/src/cursor.rs"),
+        "rust_frontend/cursor.py": _file_sha256(here / "cursor.py"),
         "driver/src/atomic.rs": _file_sha256(REPO_ROOT / "rust/driver/src/atomic.rs"),
         "driver/src/suspension.rs": _file_sha256(REPO_ROOT / "rust/driver/src/suspension.rs"),
         "driver/src/main.rs": _file_sha256(REPO_ROOT / "rust/driver/src/main.rs"),
@@ -411,6 +414,8 @@ def extract_rust_shared_input(
     units = []
     macro_versions = set()
     for fn in raw.get("functions", []):
+        if fn["cursor_split"]:
+            lower_cursor(fn)
         decoded = decode_contract_metadata(fn.get("contract_docs", []))
         if decoded is None:
             if not include_uncontracted:
@@ -436,7 +441,8 @@ def extract_rust_shared_input(
             macro_versions.add(macro_version)
             metadata_sha = decoded["metadata_sha256"]
             contract = typecheck_rust_contract(decoded, fn["parameters"], fn["result_type"], fn["source"],
-                                               pointer_width=raw["pointer_width"], atomic_event=fn["atomic_event"])
+                                               pointer_width=raw["pointer_width"], atomic_event=fn["atomic_event"],
+                                               cursor_split=fn["cursor_split"])
 
         target_id = "rustc:" + canonical_digest({
             "crate_name": fn["crate_name"],
@@ -511,6 +517,7 @@ def extract_rust_shared_input(
                 "parameter_projections": fn["projections"],
                 "mutable_parameters": fn["mutable_parameters"],
                 "atomic_event": fn["atomic_event"],
+                "cursor_split": fn["cursor_split"],
                 "coroutines": [{**frame, "dispatch": link_states(frame)} for frame in fn["coroutines"]],
                 "unrolled_backedges": fn["unrolled_backedges"],
                 "rustc_args_sha256": args_hash,
@@ -586,6 +593,10 @@ def extract_rust_shared_input(
         ],
         "profiles": profiles_out,
     }
+    if any(u["source_receipt"]["cursor_split"] for u in units):
+        bundle["trusted_components"].append(
+            "Rust slice len and split_at semantics, typed shared prefix and exclusive cursor update"
+        )
     if any(u["source_receipt"]["atomic_event"] for u in units):
         bundle["trusted_components"].append(
             "Rust core atomic word semantics at one linearization point, without cross-thread ordering guarantees"

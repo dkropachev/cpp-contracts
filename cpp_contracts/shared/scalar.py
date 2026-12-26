@@ -666,6 +666,8 @@ def _parameter_limits(unit):
     # layout or niche encoding is needed for a typed MIR switch.
     limits = {p["id"]: 1 << p["type"]["bits"] for p in unit["parameters"]}
     if unit["language"] == "rust":
+        if unit["source_receipt"].get("cursor_split"):
+            limits[unit["parameters"][1]["id"]] //= 2
         for item in unit["source_receipt"].get("parameter_projections", []):
             if item["slice_offsets"] is not None:
                 # A valid byte slice cannot span more than isize::MAX bytes.

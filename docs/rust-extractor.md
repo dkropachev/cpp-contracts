@@ -153,3 +153,16 @@ receipt identifies the method, ordering variant, parameter, span and
 definition hash. A load with release semantics, a computed ordering or
 another operation in the wrapper is unsupported. The atomic input is a
 single observation and cannot serve as a pure leaf in call composition.
+
+## Prefix-split readers
+
+The cursor adapter follows the typed MIR for a length comparison and its
+two paths. It checks the input and output slice lifetimes against the
+bound signature, identifies the core slice length and split operations,
+and follows reborrows, tuple projections and assignments through the
+exclusive cursor. A success must return the original prefix. Only the
+original suffix can replace the cursor. A skipped assignment leaves the
+entry length unchanged, so the postcondition can reject it. Extra calls,
+additional splits, escaping aliases and unrecognized cleanup paths fall
+outside this fragment. A recognized reader records both paths in
+`cursor_split` and uses separate Rattle outputs for success and length.

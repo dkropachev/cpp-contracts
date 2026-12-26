@@ -613,6 +613,27 @@ def _validate_projections(receipt, params, label):
 ATOMIC_ORDERS = ("Relaxed", "Acquire", "Release", "AcqRel", "SeqCst")
 
 
+def _validate_cursor(unit, receipt, label):
+    split = receipt["cursor_split"]
+    params = unit["parameters"]
+    if (unit["language"] != "rust" or unit["dependencies"] or unit["result_type"]["kind"] != "bool"
+            or len(params) != 2 or params[0]["type"] != params[1]["type"]
+            or params[0]["type"].get("source_type") != "usize"
+            or params[0]["type"]["bits"] != receipt.get("pointer_width")
+            or not params[1]["name"].endswith(".len") or receipt.get("mutable_parameters") != [params[1]["id"]]
+            or type(split) is not dict or set(split) != {"comparison", "source", "then", "else"}
+            or split["comparison"] not in ("<", "<=")):
+        raise SharedSchemaError(f"{label} inconsistent slice cursor")
+    validate_span(split["source"], f"{label}.cursor_split.source")
+    for key in ("then", "else"):
+        path = split[key]
+        if (type(path) is not dict or set(path) != {"prefix", "split", "consumed", "source"}
+                or any(type(path[k]) is not bool for k in ("prefix", "consumed", "split"))
+                or ((path["prefix"] or path["consumed"]) and not path["split"])):
+            raise SharedSchemaError(f"{label} invalid prefix or suffix origin")
+        validate_span(path["source"], f"{label}.cursor_split.{key}.source")
+
+
 def _validate_atomic_event(unit, event, label):
     if type(event) is not dict or set(event) != {"operation", "parameter", "ordering", "source", "def_hash"}:
         raise SharedSchemaError(f"{label} invalid atomic receipt")
@@ -795,6 +816,8 @@ def validate_unit(unit, *, expected_language=None, expected_profile=None, label=
     if (type(mutable) is not list or any(type(pid) is not str or pid not in param_ids for pid in mutable)
             or len(set(mutable)) != len(mutable) or (mutable and language != "rust")):
         raise SharedSchemaError(f"{label} invalid exclusive input receipt")
+    if receipt.get("cursor_split") is not None:
+        _validate_cursor(unit, receipt, label)
     if receipt.get("atomic_event") is not None:
         _validate_atomic_event(unit, receipt["atomic_event"], label)
     if unit["extraction_status"] == "extracted":
