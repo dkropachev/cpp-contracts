@@ -1,0 +1,119 @@
+-- The generated instance supplies Resource, Need and the rank of each resource.
+-- A path has at least one edge. A rank certificate excludes paths of any
+-- length from a node to itself, even when tasks can be started repeatedly.
+pub data Level : Type 0 where
+  base : Level
+  above : Level → Level
+
+pub data Below : Level → Level → Type 0 where
+  bottom : {n : Level} → Below base (above n)
+  lift : {m n : Level} → Below m n → Below (above m) (above n)
+
+pub transitive : {i j k : Level} → Below i j → Below j k → Below i k
+transitive bottom (lift q) = bottom
+transitive (lift p) (lift q) = lift (transitive p q)
+
+pub strict : {i : Level} → Below i i → ⊥
+strict (lift p) = strict p
+
+-- INSTANCE
+
+pub data Chain (x : Resource) : Resource → Type 0 where
+  one : {y : Resource} → Need x y → Chain x y
+  extend : {y z : Resource} → Chain x y → Need y z → Chain x z
+
+pub ordered : {x y : Resource} → Chain x y → Below (rank x) (rank y)
+ordered (one step) = increasing step
+ordered (extend path step) = transitive (ordered path) (increasing step)
+
+pub acyclic : {x : Resource} → Chain x x → ⊥
+acyclic path = strict (ordered path)
+
+pub data Held : Type 0 where
+  unlocked : Held
+  push : Resource → Held → Held
+
+pub data Own (x : Resource) : Held → Type 0 where
+  top : {s : Held} → Own x (push x s)
+  deeper : {s : Held} → {y : Resource} → Own x s → Own x (push y s)
+
+-- Two different tasks cannot both access one protected value. The
+-- per-path derivation requires Own at every borrow and projected store.
+-- Apply exclusion only at the concrete conflicting cell. Different
+-- cells may have independent locks in the same order class.
+abbrev pub Separate : Resource → Held → Held → Type 0
+Separate x s t = Own x s → Own x t → ⊥
+
+pub data Dependencies (x : Resource) : Held → Type 0 where
+  done : Dependencies x unlocked
+  more : {s : Held} → {y : Resource} → Need y x → Dependencies x s → Dependencies x (push y s)
+
+pub data Plan : Type 0 where
+  stop : Plan
+  lock unlock access wait : Resource → Plan → Plan
+  acquire release barrier : Bool → Plan → Plan
+
+-- The path starts with no locks, checks every potentially blocking step
+-- against the actor and all outer locks, and releases everything at exit.
+pub data Safe (actor : Resource) : Held → Plan → Type 0 where
+  finish : Safe actor unlocked stop
+  enter : {s : Held} → {x : Resource} → {p : Plan} →
+    Need actor x → Dependencies x s → Safe actor (push x s) p → Safe actor s (lock x p)
+  leave : {s : Held} → {x : Resource} → {p : Plan} →
+    Safe actor s p → Safe actor (push x s) (unlock x p)
+  use_guard : {s : Held} → {x : Resource} → {p : Plan} →
+    Own x s → Safe actor s p → Safe actor s (access x p)
+  block : {s : Held} → {x : Resource} → {p : Plan} →
+    Need actor x → Dependencies x s → Safe actor s p → Safe actor s (wait x p)
+  win : {s : Held} → {p : Plan} → {ordered : Bool} →
+    So ordered → Safe actor s p → Safe actor s (acquire ordered p)
+  clear : {s : Held} → {p : Plan} → {ordered : Bool} →
+    So ordered → Safe actor s p → Safe actor s (release ordered p)
+  fence : {s : Held} → {p : Plan} → {ordered : Bool} →
+    So ordered → Safe actor s p → Safe actor s (barrier ordered p)
+
+pub data Bundle : Type 0 where
+  end : Bundle
+  program : Resource → Plan → Bundle → Bundle
+
+pub data Checked : Bundle → Type 0 where
+  complete : Checked end
+  checked : {x : Resource} → {p : Plan} → {rest : Bundle} →
+    Safe x unlocked p → Checked rest → Checked (program x p rest)
+
+-- Pick any access in a path, including an access through an outer guard
+-- while inner guards are held. Suspended actors may stutter indefinitely.
+pub data Reaches (cell : Resource) (here : Held) : Held → Plan → Type 0 where
+  hit : {p : Plan} → Reaches cell here here (access cell p)
+  locked : {s : Held} → {x : Resource} → {p : Plan} →
+    Reaches cell here (push x s) p → Reaches cell here s (lock x p)
+  unlocked_step : {s : Held} → {x y : Resource} → {p : Plan} →
+    Reaches cell here s p → Reaches cell here (push y s) (unlock x p)
+  used : {s : Held} → {x : Resource} → {p : Plan} →
+    Reaches cell here s p → Reaches cell here s (access x p)
+  resumed : {s : Held} → {x : Resource} → {p : Plan} →
+    Reaches cell here s p → Reaches cell here s (wait x p)
+  won : {s : Held} → {b : Bool} → {p : Plan} →
+    Reaches cell here s p → Reaches cell here s (acquire b p)
+  cleared : {s : Held} → {b : Bool} → {p : Plan} →
+    Reaches cell here s p → Reaches cell here s (release b p)
+  fenced : {s : Held} → {b : Bool} → {p : Plan} →
+    Reaches cell here s p → Reaches cell here s (barrier b p)
+
+pub protected : {actor cell : Resource} → {s here : Held} → {p : Plan} →
+  Safe actor s p → Reaches cell here s p → Own cell here
+protected finish path = elim path [ ]
+protected (use_guard guard rest) hit = guard
+protected (enter edge deps rest) (locked path) = protected rest path
+protected (leave rest) (unlocked_step path) = protected rest path
+protected (use_guard guard rest) (used path) = protected rest path
+protected (block edge deps rest) (resumed path) = protected rest path
+protected (win edge rest) (won path) = protected rest path
+protected (clear edge rest) (cleared path) = protected rest path
+protected (fence edge rest) (fenced path) = protected rest path
+
+pub interference : {x a b : Resource} → {s t : Held} → {p q : Plan} →
+  Safe a unlocked p → Safe b unlocked q → Separate x s t →
+  Reaches x s unlocked p → Reaches x t unlocked q → ⊥
+interference first second exclusive left right =
+  exclusive (protected first left) (protected second right)
