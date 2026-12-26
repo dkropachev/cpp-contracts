@@ -712,15 +712,25 @@ from std.Path use ◌≡◌
         serialized += state
     needs_bit_laws = any(token in serialized for token in ("(mask ", "(union_bits ", "(xor_bits ", "(arithmetic_right "))
     needs_bit_laws |= "bit_" in pre or "bit_" in post
+    absorption = ("(union_bits " in serialized or "bit_or" in post) and "bit_and" in post
     obligations = imports
+    if absorption:
+        obligations += "from native.Bits use eq_of_test_bit-eq, digit_laws\n"
     if needs_bit_laws:
         obligations += "from native.Bits use bit_laws\n"
     outputs = "".join(f", state_{i}" for i in range(len(states)))
     obligations += f"from cpp_contracts_checked use source, safe{outputs}\n\n"
+    if absorption:
+        obligations += """absorption : (x y : ℕ) → bit_and (bit_or x y) y ≡ y
+absorption x y = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+"""
     quantification = binders + " → " if binders else ""
     obligations += f"source_contract : {quantification}{assumptions} → (let result : ℕ = {application} in ({safety}) && ({post})) ≡ true\n"
     lhs = f"source_contract {arguments} {hypotheses}".strip()
     tactic = "grind bit_laws" if needs_bit_laws else "grind"
+    if absorption:
+        tactic = "grind (bit_laws, absorption)"
     obligations += f"{lhs} = {tactic}\n"
 
     params_rt = ", ".join(name + ": " + _boundary_type(p["type"]) for name, p in zip(parameters, unit["parameters"]))

@@ -14,7 +14,7 @@ SOURCE = """
 use cpp_contracts_macros::contract;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[contract(ordering(Acquire), modifies(word), ensures(result == old(word) && word == (old(word) | mask)))]
+#[contract(ordering(Acquire), modifies(word), ensures(result == old(word) && word == (old(word) | mask) && (word & mask) == mask))]
 pub fn claim(word: &AtomicU64, mask: u64) -> u64 { word.fetch_or(mask, Ordering::Acquire) }
 
 #[contract(ordering(Release), modifies(word), ensures(result == old(word) && word == (old(word) & mask)))]
@@ -23,7 +23,7 @@ pub fn clear(word: &AtomicU64, mask: u64) -> u64 { word.fetch_and(mask, Ordering
 #[contract(ordering(Relaxed), ensures(result == word))]
 pub fn observe(word: &AtomicU64) -> u64 { word.load(Ordering::Relaxed) }
 
-#[contract(ordering(Acquire), modifies(word), ensures(result == old(word) && word == (old(word) | mask)))]
+#[contract(ordering(Acquire), modifies(word), ensures(result == old(word) && word == (old(word) | mask) && (word & mask) == mask))]
 pub fn relaxed(word: &AtomicU64, mask: u64) -> u64 { word.fetch_or(mask, Ordering::Relaxed) }
 
 #[contract(ordering(Release), modifies(word), ensures(result == old(word) && word == (old(word) & mask)))]
