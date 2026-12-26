@@ -51,6 +51,42 @@ pub(super) fn install(config: &mut interface::Config) {
     });
 }
 
+// Associate a successful boolean call with the precise outgoing edge
+// only if its return local is tested immediately, without intervening writes.
+fn bool_edges<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    place: Place<'tcx>,
+    target: BasicBlock,
+) -> Option<Json> {
+    if place.as_local().is_none() || place.ty(body, tcx).ty != tcx.types.bool {
+        return None;
+    }
+    let data = &body.basic_blocks[target];
+    if data.statements.iter().any(|s| {
+        !matches!(
+            s.kind,
+            StatementKind::StorageDead(_) | StatementKind::StorageLive(_) | StatementKind::Nop
+        )
+    }) {
+        return None;
+    }
+    let TerminatorKind::SwitchInt {
+        discr: Operand::Move(test) | Operand::Copy(test),
+        targets,
+    } = &data.terminator().kind
+    else {
+        return None;
+    };
+    (*test == place).then(|| {
+        Json::obj(vec![
+            ("local", Json::Uint(place.local.index() as u128)),
+            ("true", block(targets.target_for_value(1))),
+            ("false", block(targets.target_for_value(0))),
+        ])
+    })
+}
+
 fn block(bb: BasicBlock) -> Json {
     Json::Uint(bb.index() as u128)
 }
@@ -89,8 +125,16 @@ pub(super) fn flow<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Json {
                 fields.push(("normal", block(*target)));
                 "drop"
             }
-            TerminatorKind::Call { func, target, .. } => {
+            TerminatorKind::Call {
+                func,
+                target,
+                destination,
+                ..
+            } => {
                 fields.push(("normal", target.map_or(Json::Null, block)));
+                if let Some(test) = target.and_then(|bb| bool_edges(tcx, body, *destination, bb)) {
+                    fields.push(("tested_result", test));
+                }
                 if let TyKind::FnDef(id, _) = *func.ty(body, tcx).kind() {
                     fields.push(("callee", Json::Str(tcx.def_path_str(id))));
                     fields.push((

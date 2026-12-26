@@ -51,3 +51,39 @@ class RustSuspensionTests(unittest.TestCase):
             broken = deepcopy(outer)
             broken["variants"][3]["fields"].append(999)
             self.assertEqual(link_states(broken)["status"], "unsupported")
+
+    def test_reservations_follow_the_true_edge_through_yield_and_backedge(self):
+        from cpp_contracts.rust_frontend.suspension import check_reservations
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = make_workspace(root)
+
+            def check(launch):
+                (root / "src/lib.rs").write_text("""
+fn reserve(x: bool) -> bool { x }
+fn consume() {}
+pub async fn run(x: bool) {
+    consume();
+    loop {
+        if reserve(x) {
+            std::future::ready(()).await;
+            consume();
+            EXTRA
+        } else { break; }
+    }
+}
+""".replace("EXTRA", launch))
+                data = extract_rust_shared_input(manifest, package="machine_widths",
+                                                  include_uncontracted=True, target_dir=root / "target")
+                receipts = {u["qualified_name"].split("::")[-1]: u["source_receipt"]
+                            for u in data["profiles"][0]["units"]}
+                frame, = receipts["run"]["coroutines"]
+                args = (frame, receipts["reserve"]["def_hash"], receipts["consume"]["def_hash"])
+                self.assertEqual(check_reservations(*args)["status"], "unreserved")
+                return check_reservations(*args, initial=1)
+
+            passed = check("")
+            self.assertEqual(passed["status"], "checked", passed)
+            self.assertEqual(len(passed["uses"]), 2)
+            self.assertEqual(check("consume();")["status"], "unreserved")
