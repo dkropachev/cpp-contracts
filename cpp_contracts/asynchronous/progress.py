@@ -195,6 +195,7 @@ def progress_report(
         "covered_premise_categories": list(spec.covered_categories),
         "missing_premise_categories": list(spec.missing_categories),
         "checked": checked,
+        "discharged_by_safety": False,
         "inferred_from_safety": False,
         "safety_upgraded_by_progress_assumptions": False,
     }
@@ -218,6 +219,8 @@ def validate_safety_progress_separation(report):
     progress = report.get("progress")
     if not isinstance(progress, dict):
         raise IRError("async report is missing an explicit progress section")
+    if progress.get("discharged_by_safety") is not False:
+        raise IRError("progress report must explicitly record discharged_by_safety=False")
     if progress.get("inferred_from_safety") is not False:
         raise IRError("progress report must explicitly record inferred_from_safety=False")
     if progress.get("safety_upgraded_by_progress_assumptions") is True:

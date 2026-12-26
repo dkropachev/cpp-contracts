@@ -7,7 +7,11 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
-from cpp_contracts.asynchronous import classify_closure_propagation, inspect_entry
+from cpp_contracts.asynchronous import (
+    classify_closure_propagation,
+    inspect_entry,
+    propagate_async_statuses,
+)
 from cpp_contracts.inventory.extract import digest
 from cpp_contracts.ir.schema import IRError
 
@@ -168,6 +172,26 @@ class AsyncDependencyPropagationTests(unittest.TestCase):
         self.assertEqual(report["progress"]["status"], "incomplete")
         self.assertEqual(report["dependency_propagation"]["effective_closure_status"], "incomplete")
         self.assertEqual(report["dependency_propagation"]["incomplete_dependencies"], [unknown])
+
+    def test_unsupported_scheduling_construct_propagates_across_profile(self):
+        caller = _fn_id("sched_caller")
+        relay = _fn_id("sched_relay")
+        alien = _fn_id("alien_submit")
+        profile = {
+            "id": "c++23-debug",
+            "status": "extracted",
+            "functions": [
+                _fn(caller, closure="unsupported", dependencies=[_dep(relay, status="unsupported-scheduling")]),
+                {
+                    **_fn(relay, closure="unsupported", dependencies=[_dep(alien, kind="external", status="unsupported-scheduling")]),
+                    "unsupported_scheduling": ["alien::submit_to"],
+                },
+            ],
+        }
+        table = propagate_async_statuses(profile)
+        self.assertEqual(table[caller]["effective_closure_status"], "unsupported")
+        self.assertEqual(table[caller]["unsupported_scheduling"][relay]["constructs"], ["alien::submit_to"])
+        self.assertEqual(table[caller]["propagation_paths"]["unsupported"][alien], [caller, relay, alien])
 
 
 if __name__ == "__main__":

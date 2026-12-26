@@ -463,11 +463,88 @@ def enforce_shard_transfer_soundness(report, *, shard_error_targets):
     }
 
 
+def audit_shard_violations(
+    candidate_outcome,
+    *,
+    shard_model=None,
+    shard_error_kind=None,
+    counterevidence=None,
+):
+    """Audit shard ownership/transfer state and refuse unconditional ``proved``.
+
+    When ``shard_model`` recorded any violations or ``shard_error_kind`` marks a
+    known shard/transfer defect, any ``proved`` or ``conditional`` candidate
+    outcome is downgraded to ``violated`` (only with checked counterevidence)
+    or ``unproved``, accompanied by explicit diagnostics.
+    """
+    if shard_model is not None and not isinstance(shard_model, ShardModel):
+        raise IRError("shard_model must be a ShardModel instance")
+    if shard_error_kind is not None and shard_error_kind not in SHARD_VIOLATION_KINDS:
+        raise IRError("unknown shard error classification: " + str(shard_error_kind))
+    violations = []
+    model_snapshot = None
+    if shard_model is not None:
+        model_snapshot = shard_model.snapshot()
+        violations.extend(model_snapshot["violations"])
+    if shard_error_kind is not None and not any(v.get("kind") == shard_error_kind for v in violations):
+        violations.append({
+            "kind": shard_error_kind,
+            "message": f"declared shard/transfer error classification: {shard_error_kind}",
+            "details": {"source": "declared-target-classification"},
+        })
+
+    has_violations = bool(violations)
+    effective_outcome = candidate_outcome
+    downgraded_from = None
+    diagnostics = []
+    if has_violations:
+        has_checked_counterevidence = (
+            isinstance(counterevidence, dict) and counterevidence.get("status") == "checked"
+        )
+        if candidate_outcome in {"proved", "conditional"}:
+            downgraded_from = candidate_outcome
+            effective_outcome = "violated" if has_checked_counterevidence else "unproved"
+            diagnostics.append({
+                "code": "shard-violation-refused-proved",
+                "message": (
+                    f"refused {candidate_outcome!r} due to shard ownership/transfer violation(s): "
+                    + ", ".join(sorted({v["kind"] for v in violations}))
+                ),
+                "downgraded_to": effective_outcome,
+            })
+        elif candidate_outcome == "violated" and not has_checked_counterevidence:
+            downgraded_from = "violated"
+            effective_outcome = "unproved"
+            diagnostics.append({
+                "code": "shard-violation-unchecked-counterevidence",
+                "message": "downgraded unchecked 'violated' outcome to 'unproved'",
+                "downgraded_to": "unproved",
+            })
+        elif candidate_outcome is None:
+            effective_outcome = "violated" if has_checked_counterevidence else "unproved"
+        for violation in violations:
+            diagnostics.append({
+                "code": "shard-" + violation["kind"],
+                "message": violation["message"],
+                "details": violation.get("details", {}),
+            })
+    return {
+        "has_violations": has_violations,
+        "violation_kinds": sorted({v["kind"] for v in violations}),
+        "violations": violations,
+        "effective_outcome": effective_outcome,
+        "downgraded_from": downgraded_from,
+        "diagnostics": diagnostics,
+        "model_snapshot": model_snapshot,
+    }
+
+
 __all__ = [
     "MessageSlot",
     "ResourceOwnership",
     "SHARD_VIOLATION_KINDS",
     "ShardAccessViolation",
     "ShardModel",
+    "audit_shard_violations",
     "enforce_shard_transfer_soundness",
 ]
