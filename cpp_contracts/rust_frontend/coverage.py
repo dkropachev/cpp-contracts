@@ -1,0 +1,348 @@
+"""Inventory the production API and its dependencies in locked Cargo builds.
+
+Definition edges come from unoptimized MIR. Instance edges are rustc's used
+mono items, including instantiated drop glue. Neither graph is proof evidence.
+"""
+
+from collections import Counter, defaultdict
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import shutil
+
+from ..shared.schema import canonical_digest
+from .contracts import decode_contract_metadata, typecheck_rust_contract
+from .cursor import lower_cursor
+from .extract import (
+    PINNED_NIGHTLY, RustExtractionError, _cargo_metadata, _compiler_inputs,
+    _file_sha256, _git_state, _verify_driver_toolchain_match, ensure_driver_built,
+    rust_frontend_identity,
+)
+
+
+def _annotation(row, pointer_width):
+    fn = row.pop("contract")
+    if not fn:
+        return None
+    if fn["cursor_split"]:
+        lower_cursor(fn)
+        row["lowering_error"] = None
+    decoded = decode_contract_metadata(fn["contract_docs"])
+    contract = typecheck_rust_contract(
+        decoded, fn["parameters"], fn["result_type"], fn["source"],
+        pointer_width=pointer_width, atomic_event=fn["atomic_event"],
+        cursor_split=fn["cursor_split"], projections=fn["projections"],
+    )
+    return contract["contract_fingerprint"]
+
+
+def _targets(metadata, packages):
+    targets = {}
+    for package in metadata["packages"]:
+        if package["name"] not in packages:
+            continue
+        for target in package["targets"]:
+            if not set(target["kind"]).intersection({"lib", "rlib", "proc-macro"}):
+                continue
+            crate = target["name"].replace("-", "_")
+            if crate in targets:
+                raise RustExtractionError(f"ambiguous Cargo library {crate}")
+            targets[crate] = {
+                "package": package["name"], "version": package["version"],
+                "kind": target["kind"], "feature_map": package["features"],
+                "manifest": package["manifest_path"],
+            }
+    if not packages or len(targets) != len(packages) or set(packages) != {
+            t["package"] for t in targets.values()}:
+        raise RustExtractionError("select each workspace library or proc macro exactly once")
+    return dict(sorted(targets.items()))
+
+
+def _capture(raw, root, target, info):
+    paths = {Path(raw_path) for raw_path in raw["source_files"]}
+    args = raw["rustc_args"]
+    _, imports = _compiler_inputs(args, target, root)
+    prefixes = (
+        (str(target), "<target>"), (str(root), "<workspace>"),
+        (info["sysroot"], "<sysroot>"),
+        (str(Path(os.environ.get("CARGO_HOME", "~/.cargo")).expanduser()), "<cargo-home>"),
+    )
+
+    def normalize(value):
+        for prefix, token in prefixes:
+            value = value.replace(prefix, token)
+        return value
+
+    inputs = {}
+    for path in paths:
+        source = root / path
+        if not source.is_file():
+            raise RustExtractionError(f"missing rustc source input {source}")
+        inputs[normalize(str(source))] = _file_sha256(source)
+    return {
+        "rustc_args": [normalize(v) for v in args], "inputs": inputs, "imports": imports,
+        **{key: raw[key] for key in ("crate_name", "target_triple", "pointer_width",
+                                    "opt_level", "debug_assertions", "overflow_checks", "features")},
+    }
+
+
+def _build(root, manifest, targets, profile, features, defaults, env, info, work):
+    target = work / "target"
+    command = [
+        "cargo", "+" + PINNED_NIGHTLY, "build", "--locked", "--lib",
+        "--manifest-path", str(manifest), "--target-dir", str(target),
+        "--profile", profile, "--message-format=json-render-diagnostics",
+    ]
+    for selection in targets.values():
+        command.extend(["-p", selection["package"]])
+    if not defaults:
+        command.append("--no-default-features")
+    if features:
+        command.extend(["--features", ",".join(features)])
+    nonce = secrets.token_hex(16)
+    result = subprocess.run(command, cwd=root, text=True, capture_output=True, env={
+        **env, "CARGO_INCREMENTAL": "0", "CPP_CONTRACTS_RUST_COVERAGE": "1",
+        "CPP_CONTRACTS_RUST_TARGET_CRATE": ",".join(targets),
+        "CPP_CONTRACTS_RUST_EXTRACT_OUT": str(work),
+        "CPP_CONTRACTS_RUST_EXTRACT_NONCE": nonce,
+    })
+    if result.returncode:
+        raise RustExtractionError(f"{profile} coverage build failed\n{result.stderr}")
+
+    # Cargo's artifact stream is independent of the wrapper. A cache hit,
+    # absent receipt, duplicate build or different package must be visible.
+    artifacts = []
+    expected = {t["manifest"]: crate for crate, t in targets.items()}
+    selected = defaultdict(list)
+    for line in result.stdout.splitlines():
+        event = json.loads(line)
+        if event["reason"] != "compiler-artifact":
+            continue
+        crate = expected.get(event["manifest_path"])
+        kind = event["target"]["kind"]
+        artifacts.append({
+            "selected": bool(crate and kind == targets[crate]["kind"]),
+            "package_id": event["package_id"].replace(root.as_uri(), "<workspace>"),
+            "crate": event["target"]["name"], "kind": kind,
+            "features": sorted(event["features"]), "profile": event["profile"],
+        })
+        if not crate or kind != targets[crate]["kind"]:
+            continue
+        if event["fresh"] or event["target"]["name"] != crate:
+            raise RustExtractionError(f"expected a fresh compiler invocation for {crate}")
+        selected[crate].append(sorted(event["features"]))
+    if selected.keys() != targets.keys():
+        raise RustExtractionError("missing selected Cargo artifact")
+
+    invocations, definitions, instances, exports = {}, {}, {}, []
+    for path in sorted(work.glob("*.json")):
+        raw = json.loads(path.read_text())
+        crate = raw["crate_name"]
+        if (raw.get("nonce") != nonce or crate not in selected
+                or raw["features"] not in selected[crate]):
+            raise RustExtractionError(f"mismatched compiler invocation for {crate}")
+        selected[crate].remove(raw["features"])
+        unit = path.stem
+        invocations[unit] = _capture(raw, root, target, info)
+        graph = raw["coverage"]
+        exports.extend(graph["reexports"])
+        for row in graph["definitions"]:
+            key = row.pop("id")
+            if key in definitions:
+                raise RustExtractionError(f"duplicate definition {key}")
+            row["unit"] = unit
+            row["annotation"] = _annotation(row, raw["pointer_width"])
+            row["outcome"] = "unsupported" if row["lowering_error"] else "unproved"
+            definitions[key] = row
+        # The same symbol may be emitted by several crates. Keep all copies.
+        for symbol, row in graph["instances"].items():
+            key = unit + ":" + canonical_digest(symbol)
+            row["uses"] = sorted(unit + ":" + canonical_digest(s) for s in row["uses"])
+            instances[key] = {"unit": unit, "symbol": symbol, **row}
+
+    if any(selected.values()):
+        raise RustExtractionError("missing compiler invocation")
+    profile_data = {
+        "id": profile, "status": "inventoried",
+        "command": ["<target>" if x == str(target) else
+                    str(manifest.relative_to(root)) if x == str(manifest) else x for x in command],
+        "invocations": invocations, "artifacts": sorted(artifacts, key=canonical_digest),
+        "definitions": definitions, "instances": instances,
+        "reexports": sorted(exports, key=canonical_digest),
+    }
+    profile_data.update(_summary(profile_data))
+    return profile_data
+
+
+class DependencyGraph:
+    """A conservative union of source and emitted-instance dependencies.
+
+    Keep adjacency shared instead of duplicating potentially cyclic subgraphs
+    for every public operation. The closure includes all known impls of a trait
+    method and still records the open dispatch obligation.
+    """
+
+    def __init__(self, profile):
+        self.edges = defaultdict(set)
+        self.boundaries = defaultdict(set)
+        self.roots = set()
+        definitions = profile["definitions"]
+        instances = profile["instances"]
+        impls = defaultdict(set)
+        for key, row in definitions.items():
+            if row["implements"]:
+                impls[row["implements"]].add(key)
+            if row["visibility"]:
+                self.roots.add(key)
+        for export in profile["reexports"]:
+            key = export["target"]
+            self.roots.add(key)
+            if key not in definitions:
+                self.boundaries[key].add(("reexport", export["name"]))
+        for key, row in definitions.items():
+            for edge in row["uses"]:
+                target = edge["target"]
+                if target in definitions:
+                    self.edges[key].add(target)
+                else:
+                    self.boundaries[key].add((edge["kind"], edge["detail"]))
+                if target in impls:
+                    self.edges[key].update(impls[target])
+            for expansion in row["expansion"]:
+                provider = expansion["macro"]
+                if provider in definitions:
+                    self.edges[key].add(provider)
+                else:
+                    self.boundaries[key].add(("expansion", expansion["kind"]))
+        for key, row in instances.items():
+            if any(target not in instances for target in row["uses"]):
+                raise RustExtractionError(f"missing codegen dependency of {key}")
+            self.edges[key].update(row["uses"])
+            definition = row["definition"]
+            if definition in definitions:
+                self.edges[definition].add(key)
+                self.edges[key].add(definition)
+            else:
+                self.boundaries[key].add((row["kind"], row["name"]))
+
+    def closure(self, roots):
+        """Return IDs in the transitive graph, including the starting roots."""
+        pending = list(roots)
+        if not set(pending) <= self.roots:
+            raise RustExtractionError("unknown public root")
+        seen = set(pending)
+        while pending:
+            new = self.edges.get(pending.pop(), set()) - seen
+            seen.update(new)
+            pending.extend(new)
+        return seen
+
+
+def _summary(profile):
+    graph = DependencyGraph(profile)
+    reached = graph.closure(graph.roots)
+    counts = {unit: Counter(dict(
+        definitions=0, function_bodies=0, expanded=0, public=0, reachable=0,
+        unsupported=0, unproved=0, ready=0, proved=0, instances=0, drop_glue=0,
+    )) for unit in profile["invocations"]}
+    for key, row in profile["definitions"].items():
+        tally = counts[row["unit"]]
+        tally["definitions"] += 1
+        tally["function_bodies"] += row["kind"] in ("Fn", "AssocFn") and row["stage"] != "declaration"
+        tally["expanded"] += bool(row["expansion"])
+        tally["public"] += key in graph.roots
+        tally["reachable"] += key in reached
+        tally["ready"] += row["annotation"] is not None
+        outcome = "unsupported" if row["lowering_error"] else "unproved"
+        if row["outcome"] != outcome:
+            raise RustExtractionError("an inventory cannot assert a proof outcome")
+        tally[outcome] += 1
+    for row in profile["instances"].values():
+        tally = counts[row["unit"]]
+        tally["instances"] += 1
+        tally["drop_glue"] += row["kind"] == "drop-glue"
+    return {
+        "counts": counts, "roots": sorted(graph.roots),
+        "reachable_nodes": len(reached),
+        "reachable_boundaries": sum(len(graph.boundaries.get(k, ())) for k in reached),
+        "edges": sum(map(len, graph.edges.values())),
+    }
+
+
+def inventory_workspace(manifest_path, *, packages, features=(), no_default_features=False):
+    """Run clean dev and release builds. Missing inputs are fatal."""
+    features = sorted(set(features))
+    manifest = Path(manifest_path).resolve(strict=True)
+    metadata = _cargo_metadata(manifest, PINNED_NIGHTLY)
+    root = Path(metadata["workspace_root"])
+    targets = _targets(metadata, packages)
+    binary, info = ensure_driver_built()
+    env = _verify_driver_toolchain_match(binary, info)
+    env["RUSTC_WRAPPER"] = str(binary)
+    revision, dirty = _git_state(root)
+    lock = root / "Cargo.lock"
+    inputs = {Path(t["manifest"]) for t in targets.values()} | {root / "Cargo.toml", lock}
+    digests = {str(f.relative_to(root)): _file_sha256(f) for f in inputs}
+    profiles = []
+    # Some rmeta files embed build paths. Use a stable path and insist on a
+    # fresh directory we created ourselves, even for sequential clean replay.
+    build = root / "build"
+    if build.resolve() != build:
+        raise RustExtractionError("workspace build directory redirects through a symlink")
+    work = build / (".coverage-" + canonical_digest([targets, features, no_default_features]))
+    for profile in ("dev", "release"):
+        work.mkdir(parents=True)
+        try:
+            profiles.append(_build(root, manifest, targets, profile, features,
+                                   not no_default_features, env, info, work))
+        finally:
+            shutil.rmtree(work)
+    if (revision, dirty) != _git_state(root) or any(
+            _file_sha256(root / f) != digest for f, digest in digests.items()):
+        raise RustExtractionError("Cargo inputs changed during coverage extraction")
+    for target in targets.values():
+        target["manifest"] = str(Path(target["manifest"]).relative_to(root))
+    result = {
+        "kind": "rust-workspace-coverage", "schema_version": 1,
+        "source_revision": revision, "source_dirty": dirty, "cargo_inputs": digests,
+        "compiler": info["raw_version"], "frontend": rust_frontend_identity(binary),
+        "packages": targets, "profiles": profiles, "whole_driver": "unproved",
+        "unexamined": {
+            "features": {
+                "domain": "powerset",
+                "axes": sorted(t["package"] + "/" + f for t in targets.values() for f in t["feature_map"]),
+                "default_switch": [True, False],
+                "except": {"requested": features, "default_switch": not no_default_features},
+            },
+            "targets": "all other targets", "profiles": "all other profiles",
+            "counts": None,
+        },
+    }
+    result["fingerprint"] = canonical_digest(result)
+    return result
+
+
+def validate_coverage(report, *, replay=None):
+    """Check retained structure and, when supplied, an independent rebuild."""
+    if report["kind"] != "rust-workspace-coverage" or report["schema_version"] != 1:
+        raise RustExtractionError("expected Rust workspace coverage")
+    if report["whole_driver"] != "unproved":
+        raise RustExtractionError("a coverage inventory cannot establish whole-driver success")
+    if [p["id"] for p in report["profiles"]] != ["dev", "release"]:
+        raise RustExtractionError("missing coverage build")
+    for profile in report["profiles"]:
+        invocations = Counter((i["crate_name"], tuple(i["features"])) for i in profile["invocations"].values())
+        artifacts = Counter((a["crate"], tuple(a["features"])) for a in profile["artifacts"] if a["selected"])
+        if (not invocations or invocations != artifacts
+                or {name for name, _ in invocations} != set(report["packages"])):
+            raise RustExtractionError("missing compiler invocation")
+        for key, value in _summary(profile).items():
+            if profile[key] != value:
+                raise RustExtractionError(f"inconsistent coverage {key}")
+    fingerprint = canonical_digest({k: v for k, v in report.items() if k != "fingerprint"})
+    if fingerprint != report["fingerprint"]:
+        raise RustExtractionError("coverage fingerprint mismatch")
+    if replay is not None and replay != report:
+        raise RustExtractionError("coverage differs from the clean compiler replay")

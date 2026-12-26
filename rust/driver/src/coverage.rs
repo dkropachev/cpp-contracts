@@ -1,0 +1,409 @@
+//! Coverage is independent of scalar lowering. Observe both generic MIR (before
+//! inlining) and the actual codegen instance graph in the same rustc session.
+use super::*;
+use rustc_hir::def::DefKind;
+use rustc_middle::mir::{
+    visit::Visitor as MirVisitor, AggregateKind, Const, ConstOperand, Location,
+};
+use rustc_middle::mono::{CollectionMode, MonoItem};
+use rustc_span::def_id::DefId;
+use std::collections::BTreeSet;
+use std::sync::{LazyLock, Mutex};
+
+type Uses = BTreeSet<(&'static str, String, String)>;
+static SNAPSHOTS: LazyLock<Mutex<HashMap<LocalDefId, Uses>>> = LazyLock::new(Default::default);
+
+// Some queries consume MIR before after_analysis (e.g. synthetic closures).
+// Record edges at the provider boundary without stealing or rewriting the body.
+pub(super) fn install(config: &mut interface::Config) {
+    config.override_queries = Some(|_, providers| {
+        providers.queries.mir_drops_elaborated_and_const_checked = |tcx, local| {
+            let original = rustc_interface::DEFAULT_QUERY_PROVIDERS
+                .queries
+                .mir_drops_elaborated_and_const_checked;
+            let body = original(tcx, local);
+            let mut edges = Edges {
+                tcx,
+                uses: BTreeSet::new(),
+            };
+            edges.scan(&body.borrow());
+            SNAPSHOTS.lock().unwrap().insert(local, edges.uses);
+            body
+        }
+    });
+}
+
+fn id(tcx: TyCtxt<'_>, def: DefId) -> String {
+    tcx.def_path_hash(def).0.to_string()
+}
+
+fn name(tcx: TyCtxt<'_>, def: DefId) -> String {
+    let path = tcx.def_path_str(def);
+    if def.is_local() {
+        format!("{}::{path}", tcx.crate_name(def.krate))
+    } else {
+        path
+    }
+}
+
+struct Edges<'tcx> {
+    tcx: TyCtxt<'tcx>,
+    uses: Uses,
+}
+
+impl<'tcx> Edges<'tcx> {
+    fn add(&mut self, kind: &'static str, def: DefId) {
+        self.uses
+            .insert((kind, id(self.tcx, def), name(self.tcx, def)));
+    }
+
+    fn boundary(&mut self, kind: &'static str, detail: String) {
+        self.uses.insert((kind, String::new(), detail));
+    }
+
+    fn scan(&mut self, body: &Body<'tcx>) {
+        let tcx = self.tcx;
+        for block in body.basic_blocks.iter() {
+            match &block.terminator().kind {
+                TerminatorKind::Call { func, .. } | TerminatorKind::TailCall { func, .. } => {
+                    let ty = func.ty(body, tcx);
+                    if let TyKind::FnDef(def, args) = ty.kind() {
+                        self.add("call", *def);
+                        if tcx.trait_of_assoc(*def).is_some() {
+                            self.boundary(
+                                "trait-dispatch",
+                                format!("{} {args:?}", name(tcx, *def)),
+                            );
+                        }
+                    } else {
+                        self.boundary("indirect-call", ty.to_string());
+                    }
+                }
+                TerminatorKind::Drop { place, .. } => {
+                    self.boundary("drop", place.ty(body, tcx).ty.to_string());
+                }
+                TerminatorKind::InlineAsm { .. } => {
+                    self.boundary("inline-assembly", "asm".into());
+                }
+                TerminatorKind::Assert { .. } => {
+                    self.boundary("assert", "panic runtime".into());
+                }
+                _ => {}
+            }
+        }
+        self.visit_body(body);
+        if let Some(drop) = body.coroutine_drop() {
+            self.scan(drop);
+        }
+    }
+}
+
+impl<'tcx> MirVisitor<'tcx> for Edges<'tcx> {
+    fn visit_const_operand(&mut self, op: &ConstOperand<'tcx>, _: Location) {
+        if let TyKind::FnDef(def, _) = op.const_.ty().kind() {
+            self.add("function-item", *def);
+        }
+        if let Const::Unevaluated(value, _) = op.const_ {
+            self.add("constant", value.def);
+        }
+        if let Some(def) = op.check_static_ptr(self.tcx) {
+            self.add("static", def);
+        }
+    }
+
+    fn visit_rvalue(&mut self, value: &Rvalue<'tcx>, loc: Location) {
+        match value {
+            Rvalue::Aggregate(kind, _) => match **kind {
+                AggregateKind::Closure(def, _)
+                | AggregateKind::Coroutine(def, _)
+                | AggregateKind::CoroutineClosure(def, _) => self.add("nested-body", def),
+                _ => {}
+            },
+            Rvalue::ThreadLocalRef(def) => self.add("thread-local", *def),
+            _ => {}
+        }
+        self.super_rvalue(value, loc);
+    }
+}
+
+fn return_error<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Json {
+    let output = tcx.get_impl_future_output_ty(ty).unwrap_or(ty);
+    let TyKind::Adt(result, args) = output.kind() else {
+        return Json::Null;
+    };
+    if !tcx.is_diagnostic_item(rustc_span::sym::Result, result.did()) {
+        return Json::Null;
+    }
+    let error = args.type_at(1);
+    let TyKind::Adt(adt, _) = error.kind() else {
+        return Json::Null;
+    };
+    if !adt.is_enum() {
+        return Json::Null;
+    }
+    Json::obj(vec![
+        ("name", Json::Str(name(tcx, adt.did()))),
+        (
+            "variants",
+            Json::Arr(
+                adt.variants()
+                    .iter()
+                    .map(|v| Json::Str(v.name.to_string()))
+                    .collect(),
+            ),
+        ),
+        (
+            "non_exhaustive",
+            Json::Bool(adt.is_variant_list_non_exhaustive()),
+        ),
+    ])
+}
+
+#[allow(deprecated)]
+fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
+    let def = local.to_def_id();
+    let kind = tcx.def_kind(def);
+    let has_body = tcx.mir_keys(()).contains(&local);
+    let function = has_body && matches!(kind, DefKind::Fn | DefKind::AssocFn);
+    let mut edges = Edges {
+        tcx,
+        uses: BTreeSet::new(),
+    };
+    let stage = if !has_body {
+        edges.boundary("declaration", name(tcx, def));
+        "declaration"
+    } else if tcx.is_trivial_const(local) {
+        "trivial_const"
+    } else if matches!(
+        kind,
+        DefKind::AnonConst
+            | DefKind::Const { .. }
+            | DefKind::AssocConst { .. }
+            | DefKind::Static { .. }
+            | DefKind::Ctor(..)
+    ) {
+        edges.scan(tcx.mir_for_ctfe(def));
+        "mir_for_ctfe"
+    } else {
+        let _ = tcx.mir_drops_elaborated_and_const_checked(local);
+        edges.uses = SNAPSHOTS
+            .lock()
+            .unwrap()
+            .remove(&local)
+            .expect("missing MIR snapshot");
+        MIR_STAGE
+    };
+    if has_body && !tcx.is_trivial_const(local) {
+        for promoted in tcx.promoted_mir(def) {
+            edges.scan(promoted);
+        }
+    }
+    let span = tcx.def_span(def);
+    let origin = span
+        .macro_backtrace()
+        .map(|expansion| {
+            Json::obj(vec![
+                ("kind", Json::Str(format!("{:?}", expansion.kind))),
+                ("call", span_to_json(tcx, expansion.call_site)),
+                (
+                    "macro",
+                    expansion
+                        .macro_def_id
+                        .map_or(Json::Null, |d| Json::Str(id(tcx, d))),
+                ),
+            ])
+        })
+        .collect();
+    let visibility = tcx.effective_visibilities(()).public_at_level(local);
+    let lowering_error;
+    let contract = if function
+        && !tcx
+            .mir_drops_elaborated_and_const_checked(local)
+            .is_stolen()
+    {
+        // Reuse the normal extractor's projection and signature for type checking.
+        let Json::Obj(mut receipt) = extract_function(tcx, local).unwrap() else {
+            unreachable!()
+        };
+        lowering_error = receipt.remove("unsupported_reason").unwrap();
+        if matches!(&receipt["contract_docs"], Json::Arr(docs) if !docs.is_empty()) {
+            receipt.retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "contract_docs"
+                        | "parameters"
+                        | "result_type"
+                        | "source"
+                        | "cursor_split"
+                        | "atomic_event"
+                        | "projections"
+                )
+            });
+            Json::Obj(receipt)
+        } else {
+            Json::Null
+        }
+    } else {
+        if function {
+            assert!(
+                extract_doc_contracts(tcx, local).is_empty(),
+                "annotated body consumed before checking"
+            );
+        }
+        lowering_error = Json::Str("outside the scalar function extractor".into());
+        Json::Null
+    };
+    let method = if matches!(kind, DefKind::AssocFn) {
+        tcx.trait_item_of(def)
+    } else {
+        None
+    };
+    let mut fields = vec![];
+    if matches!(kind, DefKind::Fn | DefKind::AssocFn) {
+        let sig = tcx.fn_sig(def).instantiate_identity().skip_norm_wip();
+        let docs = tcx
+            .get_all_attrs(local)
+            .iter()
+            .filter_map(|attr| attr.doc_str())
+            .filter(|s| !s.as_str().starts_with("cpp-contracts:"))
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        fields.extend([
+            ("docs", Json::Str(docs)),
+            ("signature", Json::Str(sig.to_string())),
+            ("async", Json::Bool(tcx.asyncness(def).is_async())),
+            (
+                "return_error",
+                return_error(tcx, sig.skip_binder().output()),
+            ),
+        ]);
+    }
+    fields.extend([
+        ("id", Json::Str(id(tcx, def))),
+        ("name", Json::Str(name(tcx, def))),
+        ("kind", Json::Str(format!("{kind:?}"))),
+        ("stage", Json::Str(stage.into())),
+        (
+            "visibility",
+            visibility.map_or(Json::Null, |v| Json::Str(format!("{v:?}"))),
+        ),
+        ("source", span_to_json(tcx, span)),
+        ("expansion", Json::Arr(origin)),
+        (
+            "implements",
+            method.map_or(Json::Null, |m| Json::Str(id(tcx, m))),
+        ),
+        ("contract", contract),
+        ("lowering_error", lowering_error),
+        (
+            "uses",
+            Json::Arr(
+                edges
+                    .uses
+                    .into_iter()
+                    .map(|(kind, target, detail)| {
+                        Json::obj(vec![
+                            ("kind", Json::Str(kind.into())),
+                            (
+                                "target",
+                                if target.is_empty() {
+                                    Json::Null
+                                } else {
+                                    Json::Str(target)
+                                },
+                            ),
+                            ("detail", Json::Str(detail)),
+                        ])
+                    })
+                    .collect(),
+            ),
+        ),
+    ]);
+    Json::obj(fields)
+}
+
+fn instances(tcx: TyCtxt<'_>) -> Json {
+    let mut items = HashSet::new();
+    for unit in tcx.collect_and_partition_mono_items(()).codegen_units {
+        items.extend(unit.items().keys().copied());
+    }
+    let mut rows = BTreeMap::new();
+    for item in items {
+        let mut used = BTreeSet::new();
+        let (kind, args) = match item {
+            MonoItem::Fn(instance) => {
+                let (deps, _) = tcx
+                    .items_of_instance((instance, CollectionMode::UsedItems))
+                    .unwrap();
+                for dep in deps {
+                    used.insert(dep.node.symbol_name(tcx).to_string());
+                }
+                let kind = match instance.def {
+                    ty::InstanceKind::Shim(ty::ShimKind::DropGlue(..)) => "drop-glue",
+                    ty::InstanceKind::Shim(_) => "shim",
+                    _ => "function",
+                };
+                (kind, format!("{:?}", instance.args))
+            }
+            MonoItem::Static(_) => ("static", String::new()),
+            MonoItem::GlobalAsm(_) => ("global-assembly", String::new()),
+        };
+        let def = item.def_id();
+        let row = Json::obj(vec![
+            ("definition", Json::Str(id(tcx, def))),
+            ("name", Json::Str(name(tcx, def))),
+            ("args", Json::Str(args)),
+            ("kind", Json::Str(kind.into())),
+            ("uses", Json::Arr(used.into_iter().map(Json::Str).collect())),
+        ]);
+        assert!(rows
+            .insert(item.symbol_name(tcx).to_string(), row)
+            .is_none());
+    }
+    Json::Obj(rows)
+}
+
+pub(super) fn collect(tcx: TyCtxt<'_>) -> Json {
+    let mut definitions = Vec::new();
+    let mut exports = Vec::new();
+    for local in tcx.iter_local_def_id() {
+        if tcx.def_kind(local) == DefKind::Mod
+            && (local.is_top_level_module() || tcx.effective_visibilities(()).is_exported(local))
+        {
+            for child in tcx.module_children_local(local) {
+                if !child.vis.is_public() || child.reexport_chain.is_empty() {
+                    continue;
+                }
+                if let Some(def) = child.res.opt_def_id() {
+                    exports.push(Json::obj(vec![
+                        ("module", Json::Str(name(tcx, local.to_def_id()))),
+                        ("alias", Json::Str(child.ident.name.to_string())),
+                        ("target", Json::Str(id(tcx, def))),
+                        ("name", Json::Str(name(tcx, def))),
+                        ("kind", Json::Str(format!("{:?}", tcx.def_kind(def)))),
+                    ]));
+                }
+            }
+        }
+        if tcx.mir_keys(()).contains(&local)
+            || matches!(
+                tcx.def_kind(local),
+                DefKind::Fn
+                    | DefKind::AssocFn
+                    | DefKind::Ctor(..)
+                    | DefKind::AssocConst { .. }
+                    | DefKind::Macro(_)
+                    | DefKind::GlobalAsm
+            )
+        {
+            definitions.push(definition(tcx, local));
+        }
+    }
+    // Partitioning can consume unoptimized MIR, so force it only after recording all bodies.
+    Json::obj(vec![
+        ("definitions", Json::Arr(definitions)),
+        ("reexports", Json::Arr(exports)),
+        ("instances", instances(tcx)),
+    ])
+}

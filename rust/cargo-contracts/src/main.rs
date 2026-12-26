@@ -13,6 +13,7 @@ fn usage() {
          \n\
          USAGE:\n\
          \tcargo contracts inventory [OPTIONS]\n\
+         \tcargo contracts coverage [OPTIONS]\n\
          \tcargo contracts verify [OPTIONS]\n\
          \tcargo contracts report --run <DIR> [--format text|json]\n\
          \tcargo contracts --version\n\
@@ -64,6 +65,7 @@ fn main() {
     let sub = args[0].as_str();
     let cli_sub = match sub {
         "inventory" => "inventory-rust",
+        "coverage" => "coverage-rust",
         "verify" => "verify-rust",
         "report" => "report",
         other => {

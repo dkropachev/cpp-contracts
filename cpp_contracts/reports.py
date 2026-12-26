@@ -19,7 +19,7 @@ KINDS = {
     "checked-verification", "source-contract-assessment", "verification-ir", "ci-baseline", "ci-test-execution",
     "source-suite-plan", "source-proof-suite", "proof-resource-preflight", "durable-inventory-reference",
     "shared-verification-input", "shared-verification-report", "incremental-verification-index",
-    "rust-function-inventory", "rust-proof-suite",
+    "rust-function-inventory", "rust-proof-suite", "rust-workspace-coverage",
 } | WAVE1_ASSESSMENT_KINDS
 PROOF_KINDS = {"rust-proof-suite", "checked-verification", "source-contract-assessment", "source-proof-suite", "shared-verification-report"}
 INCOMPLETE_OMITTED_KINDS = PROOF_KINDS | {"incremental-verification-index"} | WAVE1_ASSESSMENT_KINDS
@@ -142,6 +142,17 @@ def overview(report, ir=None, shared_input=None):
                 or not re.fullmatch(r"[0-9a-f]{64}", report["implementation"]["fingerprint"])):
             raise RunError("historical IR lacks its implementation identity")
     result = {"kind": kind, "status": report.get("status"), "profiles": []}
+    if kind == "rust-workspace-coverage":
+        from .rust_frontend.coverage import validate_coverage
+        validate_coverage(report)
+        profiles = report["profiles"]
+        return {
+            **result, "status": report["whole_driver"], "language": "rust",
+            "source_revision": report["source_revision"], "source_dirty": report["source_dirty"],
+            "profiles": [{k: p[k] for k in ("id", "status", "counts", "reachable_boundaries")}
+                         for p in profiles],
+            "unexamined": report["unexamined"], **_profile_partition(profiles),
+        }
     if kind == "durable-inventory-reference":
         summary = report["summary"]
         profiles = summary["profiles"]
@@ -813,6 +824,11 @@ def render_text(report):
         if stage["kind"] == "ci-baseline" and stage.get("revision"):
             lines.append("  baseline: " + str(stage["revision"]) + ":" + str(stage.get("path"))
                          + " (sha256=" + str(stage.get("sha256")) + ")")
+        if stage["kind"] == "rust-workspace-coverage":
+            for profile in stage["profiles"]:
+                lines.append(f"  {profile['id']}: {profile['reachable_boundaries']} reachable boundaries")
+                for crate, counts in profile["counts"].items():
+                    lines.append(f"    {crate}: " + ", ".join(f"{k}={v}" for k, v in counts.items()))
         if stage["kind"] == "annotation-coverage":
             lines.append("  coverage: completeness=" + str(stage.get("annotation_completeness"))
                          + ", whole_library=" + str(stage.get("whole_library_status"))

@@ -16,7 +16,11 @@ Clang or any C++ tooling.
 
 ## Cargo Integration and Warm-Cache Safety
 
-`cpp-contracts-rustc-driver` runs as Cargo's `RUSTC_WRAPPER`:
+`cpp-contracts-rustc-driver` runs as Cargo's `RUSTC_WRAPPER`.
+
+The following rules apply to single-package extraction. For multi-package
+coverage, see [Rust workspace coverage](rust-coverage.md), which also captures
+selected proc macros and monomorphized codegen items.
 
 - Probe invocations (`-vV`, `--print`), build scripts, proc-macro crates, and
   non-target dependency crates pass straight through to `rustc`.

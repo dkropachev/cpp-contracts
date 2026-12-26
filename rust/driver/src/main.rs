@@ -1,6 +1,7 @@
 #![feature(rustc_private)]
 
 mod atomic;
+mod coverage;
 mod cursor;
 mod counted;
 mod suspension;
@@ -1796,11 +1797,16 @@ struct ExtractCallbacks {
     out_path: PathBuf,
     nonce: String,
     rustc_args: Vec<String>,
+    coverage: bool,
 }
 
 impl Callbacks for ExtractCallbacks {
     fn config(&mut self, config: &mut interface::Config) {
-        suspension::install(config);
+        if self.coverage {
+            coverage::install(config);
+        } else {
+            suspension::install(config);
+        }
     }
 
     fn after_analysis<'tcx>(&mut self, _compiler: &interface::Compiler, tcx: TyCtxt<'tcx>) -> Compilation {
@@ -1840,16 +1846,21 @@ impl Callbacks for ExtractCallbacks {
         source_files.sort();
         source_files.dedup();
 
-        let mut coroutines = suspension::collect(tcx);
-        let mut functions = Vec::new();
-        for local_def_id in tcx.hir_body_owners() {
-            if let Some(mut fn_json) = extract_function(tcx, local_def_id) {
-                if let Json::Obj(fields) = &mut fn_json {
-                    fields.insert("coroutines".into(), Json::Arr(coroutines.remove(&local_def_id).unwrap_or_default()));
+        let (field, records) = if self.coverage {
+            ("coverage", coverage::collect(tcx))
+        } else {
+            let mut coroutines = suspension::collect(tcx);
+            let mut functions = Vec::new();
+            for local_def_id in tcx.hir_body_owners() {
+                if let Some(mut fn_json) = extract_function(tcx, local_def_id) {
+                    if let Json::Obj(fields) = &mut fn_json {
+                        fields.insert("coroutines".into(), Json::Arr(coroutines.remove(&local_def_id).unwrap_or_default()));
+                    }
+                    functions.push(fn_json);
                 }
-                functions.push(fn_json);
             }
-        }
+            ("functions", Json::Arr(functions))
+        };
 
         let payload = Json::obj(vec![
             ("schema_version", Json::Int(1)),
@@ -1866,7 +1877,7 @@ impl Callbacks for ExtractCallbacks {
             ("source_files", Json::Arr(source_files.into_iter().map(Json::Str).collect())),
             ("pointer_width", Json::Uint(tcx.data_layout.pointer_size().bits() as u128)),
             ("rustc_args", Json::Arr(self.rustc_args.iter().cloned().map(Json::Str).collect())),
-            ("functions", Json::Arr(functions)),
+            (field, records),
         ]);
 
         if let Some(parent) = self.out_path.parent() {
@@ -1930,18 +1941,19 @@ fn main() {
     let is_primary = env::var("CARGO_PRIMARY_PACKAGE").ok().as_deref() == Some("1");
     let nonce = env::var("CPP_CONTRACTS_RUST_EXTRACT_NONCE").unwrap_or_default();
 
-    if out_env.is_none() || is_probe_invocation(rustc_args) || !is_primary {
+    let coverage = env::var_os("CPP_CONTRACTS_RUST_COVERAGE").is_some();
+    if out_env.is_none() || is_probe_invocation(rustc_args) || (!is_primary && !coverage) {
         pass_through(actual_rustc, rustc_args);
     }
 
-    // Skip build scripts and proc-macro crates.
+    // The coverage build also inventories selected proc-macro crates.
     let crate_type = find_arg_value(rustc_args, "--crate-type").unwrap_or("");
     let crate_name = find_arg_value(rustc_args, "--crate-name").unwrap_or("");
-    if crate_type == "proc-macro" || crate_name == "build_script_build" {
+    if (crate_type == "proc-macro" && !coverage) || crate_name == "build_script_build" {
         pass_through(actual_rustc, rustc_args);
     }
     if let Some(ref wanted) = target_crate {
-        if crate_name != wanted.as_str() {
+        if !wanted.split(',').any(|name| name == crate_name) {
             pass_through(actual_rustc, rustc_args);
         }
     }
@@ -1952,7 +1964,18 @@ fn main() {
     driver_args.extend(rustc_args.iter().cloned());
 
     let mut callbacks = ExtractCallbacks {
-        out_path: PathBuf::from(out_env.unwrap()),
+        coverage,
+        out_path: if coverage {
+            // Release can compile a proc macro twice (host dependency and
+            // selected library). A single per-crate path would drop one build.
+            let unit = rustc_args.iter()
+                .find_map(|arg| arg.strip_prefix("metadata="))
+                .expect("expected Cargo metadata disambiguator");
+            assert!(unit.chars().all(|c| c.is_ascii_hexdigit()));
+            PathBuf::from(out_env.unwrap()).join(format!("{crate_name}-{unit}.json"))
+        } else {
+            PathBuf::from(out_env.unwrap())
+        },
         nonce,
         rustc_args: rustc_args.to_vec(),
     };
