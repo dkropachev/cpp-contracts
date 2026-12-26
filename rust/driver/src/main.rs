@@ -4,6 +4,7 @@ mod atomic;
 mod cursor;
 mod counted;
 mod suspension;
+mod frame;
 mod sync;
 mod take;
 mod reader;

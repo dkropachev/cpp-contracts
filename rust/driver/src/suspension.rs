@@ -19,26 +19,11 @@ pub(super) fn install(config: &mut interface::Config) {
                 .mir_promoted)(tcx, local);
             if tcx.is_coroutine(local.to_def_id()) {
                 let body = result.0.borrow();
-                let mut graph = flow(tcx, &body);
-                if let Json::Arr(blocks) = &mut graph {
-                    for (bb, data) in body.basic_blocks.iter_enumerated() {
-                        if data.is_cleanup {
-                            continue;
-                        }
-                        if let Json::Obj(block) = &mut blocks[bb.index()] {
-                            block.insert(
-                                "facts".into(),
-                                effects::coroutine_facts(tcx, &body, data).unwrap_or(Json::Null),
-                            );
-                        }
-                    }
-                }
-                FLOWS
-                    .lock()
-                    .unwrap()
-                    .entry(local)
-                    .or_default()
-                    .push(("blocks", graph));
+                let graph = with_facts(tcx, &body);
+                FLOWS.lock().unwrap().entry(local).or_default().extend([
+                    ("blocks", graph),
+                    ("await_locals", frame::promoted(tcx, &body)),
+                ]);
             }
             result
         };
@@ -49,9 +34,12 @@ pub(super) fn install(config: &mut interface::Config) {
             let mir = original(tcx, local);
             if tcx.is_coroutine(local.to_def_id()) {
                 let body = mir.borrow();
-                let mut graphs = vec![("poll_blocks", flow(tcx, &body))];
+                let mut graphs = vec![
+                    ("poll_blocks", flow_with_frame(tcx, &body, true)),
+                    ("layout", frame::layout(tcx, &body).unwrap_or(Json::Null)),
+                ];
                 if let Some(drop) = body.coroutine_drop() {
-                    graphs.push(("drop_blocks", flow(tcx, drop)));
+                    graphs.push(("drop_blocks", flow_with_frame(tcx, drop, true)));
                 }
                 FLOWS
                     .lock()
@@ -274,6 +262,10 @@ fn block(bb: BasicBlock) -> Json {
 }
 
 pub(super) fn flow<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Json {
+    flow_with_frame(tcx, body, false)
+}
+
+fn flow_with_frame<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, lowered: bool) -> Json {
     let mut blocks = Vec::new();
     for (bb, data) in body.basic_blocks.iter_enumerated() {
         let term = data.terminator();
@@ -286,6 +278,9 @@ pub(super) fn flow<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Json {
                 Json::Arr(term.successors().map(block).collect()),
             ),
         ];
+        if lowered {
+            fields.push(("ownership", frame::effects(tcx, body, bb)));
+        }
         if let Some(event) = sync::event(tcx, body, bb) {
             fields.push(("event", Json::Str(event.into())));
         }
@@ -426,7 +421,69 @@ pub(super) fn flow<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Json {
     Json::Arr(blocks)
 }
 
+fn with_facts<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Json {
+    let mut graph = flow(tcx, body);
+    if let Json::Arr(blocks) = &mut graph {
+        for (bb, data) in body.basic_blocks.iter_enumerated() {
+            if data.is_cleanup {
+                continue;
+            }
+            if let Json::Obj(block) = &mut blocks[bb.index()] {
+                block.insert(
+                    "facts".into(),
+                    effects::coroutine_facts(tcx, body, data).unwrap_or(Json::Null),
+                );
+            }
+        }
+    }
+    graph
+}
+
+// poll_fn and selection macros can hide the actual poll operation in a
+// closure. Keep its compiler identity and graph separate from the frame.
+fn closures(tcx: TyCtxt<'_>) -> HashMap<LocalDefId, Vec<Json>> {
+    let mut result: HashMap<LocalDefId, Vec<Json>> = HashMap::new();
+    for local in tcx.hir_body_owners() {
+        if !matches!(tcx.def_kind(local), DefKind::Closure) || tcx.coroutine_kind(local).is_some() {
+            continue;
+        }
+        let Some(owner) = tcx.opt_local_parent(local) else {
+            continue;
+        };
+        let Some(parent) = std::iter::successors(Some(owner), |id| tcx.opt_local_parent(*id))
+            .take_while(|id| matches!(tcx.def_kind(*id), DefKind::Closure))
+            .find(|id| tcx.is_coroutine(id.to_def_id()))
+        else {
+            continue;
+        };
+        let id = local.to_def_id();
+        let mir = tcx.mir_drops_elaborated_and_const_checked(local);
+        let mut fields = vec![
+            (
+                "parent_hash",
+                Json::Str(format!("{}", tcx.def_path_hash(owner.to_def_id()).0)),
+            ),
+            (
+                "def_hash",
+                Json::Str(format!("{}", tcx.def_path_hash(id).0)),
+            ),
+            ("def_path", Json::Str(tcx.def_path_str(id))),
+        ];
+        if !mir.is_stolen() {
+            let body = mir.borrow();
+            fields.push(("blocks", with_facts(tcx, &body)));
+            fields.push((
+                "effects",
+                effects::inspect(tcx, &body).unwrap_or(Json::Null),
+            ));
+        }
+        result.entry(parent).or_default().push(Json::obj(fields));
+    }
+    result
+}
+
 pub(super) fn collect(tcx: TyCtxt<'_>) -> HashMap<LocalDefId, Vec<Json>> {
+    let mut closures = closures(tcx);
     let mut result: HashMap<_, Vec<Json>> = HashMap::new();
     for local in tcx.hir_body_owners() {
         if !matches!(tcx.def_kind(local), DefKind::Closure) || tcx.coroutine_kind(local).is_none() {
@@ -448,6 +505,10 @@ pub(super) fn collect(tcx: TyCtxt<'_>) -> HashMap<LocalDefId, Vec<Json>> {
             ),
             ("def_path", Json::Str(tcx.def_path_str(id))),
             ("source", span_to_json(tcx, tcx.def_span(id))),
+            (
+                "closures",
+                Json::Arr(closures.remove(&local).unwrap_or_default()),
+            ),
         ];
         if let Some(layout) = tcx.mir_coroutine_witnesses(id) {
             let saved = layout
