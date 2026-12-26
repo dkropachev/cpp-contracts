@@ -651,6 +651,9 @@ struct ModeLayout {
     int count;
     int debug_tag;
 };
+struct DebugOnlyRecord {
+    int marker;
+};
 #else
 struct ModeLayout {
     int count;
@@ -662,8 +665,10 @@ struct GateHolder {
     int get_count() const noexcept { return count; }
 #ifdef SEASTAR_GATE_HOLDER_DEBUG
     void debug_hold_gate() noexcept { count += 1; }
+    int mode_tag() const noexcept { return count + 1; }
 #else
     void debug_hold_gate() noexcept { }
+    int mode_tag() const noexcept { return count; }
 #endif
 };
 
@@ -831,29 +836,155 @@ void trigger_diagnostics(int level) noexcept { dump_memory_diagnostics(level); }
     def test_profile_scoped_pure_marker_does_not_leak_across_profiles(self):
         report = self.combined_inventory()
         scaffold(report)
-        # Mark GateHolder::debug_hold_gate pure ONLY in the debug block (not dev/release).
-        gate_id = self._entry_by_name(report, "c++23-dev", "seastar::GateHolder::debug_hold_gate")["id"]
-        path = self.root / "gate.hh.contracts.hpp"
-        lines = path.read_text().splitlines()
-        out = []
-        last_bind = None
-        for line in lines:
-            if line.startswith("//@ bind "):
-                last_bind = json.loads(line.removeprefix("//@ bind "))
-            if (line == "//@ status pending" and last_bind
-                    and last_bind["id"] == gate_id and "c++23-debug" in last_bind["profiles"]):
+        # Mark GateHolder::mode_tag pure ONLY in the debug block (not dev/release).
+        mode_id = self._entry_by_name(report, "c++23-dev", "seastar::GateHolder::mode_tag")["id"]
+        gate_path = self.root / "gate.hh.contracts.hpp"
+
+        def mark_pure(target_id, required_profile):
+            lines = gate_path.read_text().splitlines()
+            out = []
+            last_bind = None
+            for line in lines:
+                if line.startswith("//@ bind "):
+                    last_bind = json.loads(line.removeprefix("//@ bind "))
+                if (line == "//@ status pending" and last_bind
+                        and last_bind["id"] == target_id and required_profile in last_bind["profiles"]):
+                    out.append(line)
+                    out.append("//@ pure")
+                    last_bind = None
+                    continue
                 out.append(line)
-                out.append("//@ pure")
-                last_bind = None
-                continue
-            out.append(line)
-        path.write_text("\n".join(out) + "\n")
+            gate_path.write_text("\n".join(out) + "\n")
+
+        mark_pure(mode_id, "c++23-debug")
         result = lint(report)
         self.assertEqual(result["status"], "passed", result["diagnostics"])
-        by_profile = {c["profile_id"]: c for c in result["contracts"] if c["target_id"] == gate_id}
+        by_profile = {c["profile_id"]: c for c in result["contracts"] if c["target_id"] == mode_id}
         self.assertTrue(by_profile["c++23-debug"]["pure"])
         self.assertFalse(by_profile["c++23-dev"]["pure"])
         self.assertFalse(by_profile["c++23-release"]["pure"])
+
+        # Calling the debug-only pure method from the shared combined use_gate block
+        # must fail closed on c++23-dev/c++23-release rather than leaking purity.
+        use_gate_id = self._entry_by_name(report, "c++23-dev", "seastar::use_gate")["id"]
+        future_cc = self.root / "future.cc.contracts.hpp"
+        future_lines = future_cc.read_text().splitlines()
+        updated = []
+        last_bind = None
+        for line in future_lines:
+            if line.startswith("//@ bind "):
+                last_bind = json.loads(line.removeprefix("//@ bind "))
+            if line == "//@ status pending" and last_bind and last_bind["id"] == use_gate_id:
+                updated.extend([
+                    "//@ status ready",
+                    "//@ requires true",
+                    "//@ ensures holder.mode_tag() >= 0",
+                    "//@ throws false",
+                    "//@ modifies nothing",
+                ])
+                last_bind = None
+                continue
+            updated.append(line)
+        future_cc.write_text("\n".join(updated) + "\n")
+        leaked = lint(report)
+        self.assertEqual(leaked["status"], "failed")
+        self.assertTrue(any(d["code"] == "invalid-predicate" and d["target_id"] == use_gate_id
+                            for d in leaked["diagnostics"]))
+
+        # Once dev/release also explicitly mark mode_tag pure, all 3 profiles pass.
+        mark_pure(mode_id, "c++23-dev")
+        passed = lint(report)
+        self.assertEqual(passed["status"], "passed", passed["diagnostics"])
+
+    def test_profile_scoped_type_blocks_positive_and_negative_controls(self):
+        report = self.combined_inventory()
+        scaffold(report)
+        gate_path = self.root / "gate.hh.contracts.hpp"
+        original = gate_path.read_text()
+
+        # Verify scaffold emitted disjoint profile-scoped //@ type blocks for ModeLayout.
+        type_payloads = [
+            json.loads(line.removeprefix("//@ type "))
+            for line in original.splitlines() if line.startswith("//@ type ")
+        ]
+        mode_types = [p for p in type_payloads if p["cpp"] == "seastar::ModeLayout"]
+        self.assertEqual(len(mode_types), 2)
+        self.assertCountEqual([set(p["profiles"]) for p in mode_types],
+                              [{"c++23-debug"}, {"c++23-dev", "c++23-release"}])
+        debug_only = next(p for p in type_payloads if p["cpp"] == "seastar::DebugOnlyRecord")
+        self.assertNotIn("profiles", debug_only)
+
+        # Positive (d): debug-only field invariant on debug ModeLayout block passes.
+        lines = original.splitlines()
+        for idx, line in enumerate(lines):
+            if line.startswith("//@ type "):
+                payload = json.loads(line.removeprefix("//@ type "))
+                if payload["cpp"] == "seastar::ModeLayout" and payload.get("profiles") == ["c++23-debug"]:
+                    lines[idx] = line + "\n//@ invariant self.debug_tag >= 0"
+        gate_path.write_text("\n".join(lines) + "\n")
+        passed = lint(report)
+        self.assertEqual(passed["status"], "passed", passed["diagnostics"])
+        debug_type = next(t for t in passed["types"]
+                          if t["profile_id"] == "c++23-debug" and t["predicates"]["invariant"])
+        self.assertEqual(debug_type["proof_status"], "unproved")
+
+        # Negative (d): debug-only field invariant on dev/release ModeLayout block fails closed.
+        lines = original.splitlines()
+        for idx, line in enumerate(lines):
+            if line.startswith("//@ type "):
+                payload = json.loads(line.removeprefix("//@ type "))
+                if payload["cpp"] == "seastar::ModeLayout" and "c++23-dev" in payload.get("profiles", []):
+                    lines[idx] = line + "\n//@ invariant self.debug_tag >= 0"
+        gate_path.write_text("\n".join(lines) + "\n")
+        self.assertIn("invalid-predicate", {d["code"] for d in lint(report)["diagnostics"]})
+
+        # Negative (a): duplicate/overlapping //@ type blocks on the same (profile_id, type_id).
+        debug_mode = next(p for p in mode_types if p["profiles"] == ["c++23-debug"])
+        duplicate_type = (
+            "//@ type " + json.dumps(debug_mode, sort_keys=True)
+            + "\nstruct record_" + debug_mode["id"][:20] + ";"
+        )
+        gate_path.write_text(original.replace("\n}\n", "\n\n" + duplicate_type + "\n}\n"))
+        dup_result = lint(report)
+        self.assertEqual(dup_result["status"], "failed")
+        self.assertTrue(any(d["code"] == "invalid-predicate" and "duplicate canonical type contract" in d["message"]
+                            for d in dup_result["diagnostics"]))
+
+        # Negative (b): unscoped //@ type when record locations differ across profiles.
+        lines = original.splitlines()
+        for idx, line in enumerate(lines):
+            if line.startswith("//@ type "):
+                payload = json.loads(line.removeprefix("//@ type "))
+                if payload["cpp"] == "seastar::ModeLayout" and payload.get("profiles") == ["c++23-debug"]:
+                    unscoped = {k: v for k, v in payload.items() if k != "profiles"}
+                    lines[idx] = "//@ type " + json.dumps(unscoped, sort_keys=True)
+        gate_path.write_text("\n".join(lines) + "\n")
+        unscoped_result = lint(report)
+        self.assertEqual(unscoped_result["status"], "failed")
+        self.assertTrue(any(d["code"] == "invalid-predicate" and "stale or misplaced defining-type annotation" in d["message"]
+                            for d in unscoped_result["diagnostics"]))
+
+        # Negative (c): //@ type "profiles" referencing unexamined profile, duplicate profile,
+        # or a profile where the record is absent (DebugOnlyRecord in c++23-dev).
+        for case, target_cpp, bad_profiles in (
+            ("unexamined", "seastar::ModeLayout", ["c++23-debug", "c++26-dev"]),
+            ("duplicate-profile", "seastar::ModeLayout", ["c++23-debug", "c++23-debug"]),
+            ("absent-record", "seastar::DebugOnlyRecord", ["c++23-debug", "c++23-dev"]),
+        ):
+            with self.subTest(case=case):
+                lines = original.splitlines()
+                for idx, line in enumerate(lines):
+                    if line.startswith("//@ type "):
+                        payload = json.loads(line.removeprefix("//@ type "))
+                        if payload["cpp"] == target_cpp and (
+                            target_cpp == "seastar::DebugOnlyRecord" or payload.get("profiles") == ["c++23-debug"]
+                        ):
+                            mutated = {**payload, "profiles": bad_profiles}
+                            lines[idx] = "//@ type " + json.dumps(mutated, sort_keys=True)
+                gate_path.write_text("\n".join(lines) + "\n")
+                bad = lint(report)
+                self.assertEqual(bad["status"], "failed")
+                self.assertTrue(any(d["code"] == "invalid-predicate" for d in bad["diagnostics"]))
 
     def test_negative_controls_fail_closed_for_disjoint_profile_bindings(self):
         report = self.combined_inventory()

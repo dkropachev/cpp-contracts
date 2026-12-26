@@ -762,6 +762,31 @@ int run_entry(Gate& g, int code) noexcept {
         with self.assertRaisesRegex(DurableError, 'non-empty mapping'):
             open_inventories({})
 
+        # Excluded-only extra selected profile has status=="unexamined" with a live
+        # SQLite _DiskList for translation_units; open_inventories must fail closed
+        # with DurableError rather than crashing deepcopy on the SQLite journal.
+        excl_dev = self.base / 'excl-dev'
+        excl_debug = self.base / 'excl-debug'
+        excl_extra = self.base / 'excl-extra'
+        inventory_durable(excl_dev, self.root, self.dev_db, ENVIRONMENT / 'profiles.json',
+                          ENVIRONMENT / 'toolchain.lock.json', selected_profiles=['c++23-dev'],
+                          include_prefixes=('unobserved-library',))
+        inventory_durable(excl_debug, self.root, self.debug_db, ENVIRONMENT / 'profiles.json',
+                          ENVIRONMENT / 'toolchain.lock.json', selected_profiles=['c++23-debug'],
+                          include_prefixes=('unobserved-library',))
+        inventory_durable(excl_extra, self.root, self.dev_db, ENVIRONMENT / 'profiles.json',
+                          ENVIRONMENT / 'toolchain.lock.json', selected_profiles=['c++23-dev', 'c++23-release'],
+                          include_prefixes=('unobserved-library',))
+        with open_inventories({'c++23-dev': excl_dev, 'c++23-debug': excl_debug}) as stored:
+            by_id = {p['id']: p for p in stored.report['profiles']}
+            self.assertEqual(by_id['c++23-dev']['reason'], 'no in-scope translation units')
+            self.assertEqual(by_id['c++23-debug']['reason'], 'no in-scope translation units')
+            self.assertEqual(by_id['c++23-release']['reason'], 'not selected')
+        with self.assertRaisesRegex(DurableError, 'examine only its named profile'):
+            open_inventories({'c++23-dev': excl_extra})
+        with self.assertRaisesRegex(DurableError, 'examine only its named profile'):
+            open_inventories({'c++23-dev': excl_extra, 'c++23-debug': excl_debug})
+
         # Tampering with the second store fails closed.
         with (debug_dir / 'records.sqlite').open('ab') as s:
             s.write(b'corrupt')

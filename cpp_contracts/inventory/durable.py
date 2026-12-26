@@ -637,7 +637,13 @@ class CombinedDurableInventory:
                 if [p["id"] for p in report["profiles"]] != declared or profile_id not in declared:
                     raise DurableError("durable configuration inventories declare different profiles")
                 for profile in report["profiles"]:
-                    if profile["id"] != profile_id and profile["status"] != "unexamined":
+                    if profile["id"] != profile_id and (
+                        profile["status"] != "unexamined"
+                        or profile["translation_units"]
+                        or isinstance(profile["translation_units"], _DiskList)
+                        or isinstance(profile["functions"], _DiskList)
+                        or profile.get("reason") not in {None, "not selected"}
+                    ):
                         raise DurableError("each durable configuration input may examine only its named profile")
                     if profile["id"] == profile_id:
                         selected[profile_id] = profile
