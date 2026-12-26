@@ -122,6 +122,7 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, fron
     # Cargo's artifact stream is independent of the wrapper. A cache hit,
     # absent receipt, duplicate build or different package must be visible.
     artifacts = []
+    libraries = defaultdict(list)
     expected = {t["manifest"]: crate for crate, t in targets.items()}
     selected = defaultdict(list)
     for line in result.stdout.splitlines():
@@ -136,6 +137,11 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, fron
             "crate": event["target"]["name"], "kind": kind,
             "features": sorted(event["features"]), "profile": event["profile"],
         })
+        # An --extern argument can point at .rmeta. For calls with a
+        # checked buffer adapter also pin the code in the same Cargo event.
+        for filename in event["filenames"]:
+            if filename.endswith(".rlib"):
+                libraries[event["target"]["name"]].append((event["filenames"], filename))
         if not crate or kind != targets[crate]["kind"]:
             continue
         if event["fresh"] or event["target"]["name"] != crate:
@@ -144,6 +150,7 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, fron
     if selected.keys() != targets.keys():
         raise RustExtractionError("missing selected Cargo artifact")
 
+    unsafe_impls = []
     invocations, definitions, instances, exports = {}, {}, {}, []
     dispatch = {}
     for path in sorted(work.glob("*.json")):
@@ -161,12 +168,25 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, fron
             if graph["dispatch"] is None:
                 raise RustExtractionError(f"missing dispatch evidence for {unit}")
             dispatch[unit] = graph["dispatch"]
+        unsafe_impls.extend(dict(row, unit=unit) for row in graph["unsafe_impls"])
         exports.extend(graph["reexports"])
         for row in graph["definitions"]:
             key = row.pop("id")
             if key in definitions:
                 raise RustExtractionError(f"duplicate definition {key}")
             row["unit"] = unit
+            sites = row["boundaries"]
+            if len(sites["adapter"] or ()) == 3:
+                call = next(c for c in sites["calls"] if c["block"] == sites["adapter"][-1])
+                imported = {
+                    raw["rustc_args"][int(binding.split(":")[1])].split("=", 1)[-1]
+                    for binding in invocations[unit]["imports"]
+                    if binding.endswith(":" + call["crate"])
+                }
+                matches = [rlib for files, rlib in libraries[call["crate"]]
+                           if imported.intersection(files)]
+                if len(matches) == 1:
+                    call["artifact_sha256"] = _file_sha256(Path(matches[0]))
             definitions[key] = row
         # The same symbol may be emitted by several crates. Keep all copies.
         for symbol, row in graph["instances"].items():
@@ -181,6 +201,7 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, fron
         "command": ["<target>" if x == str(target) else
                     str(manifest.relative_to(root)) if x == str(manifest) else x for x in command],
         "invocations": invocations, "artifacts": sorted(artifacts, key=canonical_digest),
+        "unsafe_impls": sorted(unsafe_impls, key=canonical_digest),
         "definitions": definitions, "instances": instances,
         "reexports": sorted(exports, key=canonical_digest),
     }
