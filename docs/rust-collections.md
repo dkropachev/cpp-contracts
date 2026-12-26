@@ -43,10 +43,12 @@ its weak handle and destroys the unconsumed second payload.
   at the requested capacity and growing to cover the initialized length.
   The checker makes no prediction about spare capacity or address changes.
   A shared index must identify an initialized cell in the same epoch.
+  An indexed clone requires a previously issued loan in the current epoch.
   Exclusive mutation ends that epoch, even when the allocation stays put.
   `into_iter` consumes the vector. Each successful `next` removes the first
   remaining handle and transfers it to the caller. Empty iteration yields
-  `None`. Drop discharges every remaining cell.
+  `None`. Drop discharges every remaining cell. After destruction starts,
+  the only permitted steps are dropping another cell and closing storage.
 * Each `Arc::new` consumes a unique payload. The model records each handle
   with a fresh serial and the original allocation identity. The count is
   the number of live handles with that identity. Clone and successful
@@ -72,6 +74,9 @@ paths and identities. The safety receipt checks the generated `Replay.antt`
 through both kernels with no axioms. Frame proofs have separate receipts.
 Source correspondence and proof success are independent. Reversing the
 returned pair still produces an accurate trace but fails the result theorem.
+The durable `report.json` distinguishes `checked`, `unproved`, `unsupported`
+and `tool-error`. Unsupported operations and failed compiler invocations
+leave source correspondence unproved.
 
 ## Assumptions and limits
 
@@ -98,4 +103,71 @@ the two kernel tests.
 cargo +stable test --manifest-path tests/fixtures/collections/Cargo.toml
 cargo +nightly-2026-08-20 miri test --manifest-path tests/fixtures/collections/Cargo.toml
 python3 -m unittest tests.test_rust_collections -v
+```
+
+One cold positive run in the pinned proof image took **45.35 seconds** and
+peaked at **1,398,595,584 bytes** of container memory. This measured elapsed
+time with Python's monotonic clock and the cgroup's `memory.peak`, with
+three CPUs, three Cargo jobs and a 10 GiB limit. The run included a fresh
+compiler helper build, two extractions, all eight paths in the five fixture
+functions, the frame transfer and the repeated-pending theorem through
+both kernels. It excluded the negative controls and runtime tests. This
+single observation is workload dependent.
+
+## Reproduce the driver integration
+
+Run from the verifier root with `DRIVER` pointing to a local driver fork
+containing the pinned revision. This temporary client uses real
+`SerializedRequest` payloads with distinct stream numbers. It checks
+storage identity, byte order, early return and weak-handle expiry on
+stable and Miri. The ownership theorem treats each payload as opaque.
+Serialization and frame contents are exercised by these runtime checks.
+
+```sh
+set -eu
+work=$(mktemp -d)
+mkdir -p "$work/driver" "$work/client/src"
+git -C "$DRIVER" archive 92a398bd935d2c5048ae7e9bf0a100b57e528926 |
+    tar -xf - -C "$work/driver"
+cat >"$work/client/Cargo.toml" <<TOML
+[workspace]
+[package]
+name = "frame-client"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+collections = { path = "$PWD/tests/fixtures/collections" }
+scylla-cql = { path = "../driver/scylla-cql" }
+TOML
+cat >"$work/client/src/lib.rs" <<'RS'
+#[test]
+fn request_buffers() {
+    use collections::{borrow, consume, empty, upgrade};
+    use scylla_cql::frame::{SerializedRequest, request::options::Options};
+    use std::sync::Arc;
+    let request = |stream| {
+        let mut r = SerializedRequest::make(&Options, None, false).unwrap();
+        r.set_stream(stream);
+        r
+    };
+    let first = request(1);
+    let addr = first.get_data().as_ptr();
+    let (head, tail) = consume(first, request(2), false);
+    let head = head.unwrap();
+    assert_eq!(addr, head.get_data().as_ptr());
+    assert_eq!(head.get_data(), request(1).get_data());
+    assert_eq!(tail.unwrap().get_data(), request(2).get_data());
+    assert_eq!(Arc::strong_count(&head), 1);
+    let weak = Arc::downgrade(&head);
+    drop(head);
+    assert!(weak.upgrade().is_none());
+    let (a, b) = consume(request(1), request(2), true);
+    assert!(a.is_none() && b.is_none());
+    assert!(empty::<SerializedRequest>().is_none());
+    assert_eq!(borrow(request(3)).unwrap().get_data(), request(3).get_data());
+    assert_eq!(upgrade(request(4)).unwrap().get_data(), request(4).get_data());
+}
+RS
+cargo +stable test --manifest-path "$work/client/Cargo.toml"
+cargo +nightly-2026-08-20 miri test --manifest-path "$work/client/Cargo.toml"
 ```

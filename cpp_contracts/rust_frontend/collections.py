@@ -4,10 +4,13 @@ from dataclasses import dataclass
 from itertools import product
 import json
 from pathlib import Path
+import subprocess
 
 from ..shared.schema import canonical_digest
+from ..verification.check import VerificationError
 from ..verification.temporal import ModelClaim, verify_safety_model
-from .extract import extract_rust_shared_input
+from ..verification.trace import TransferFailure
+from .extract import RustToolError, extract_rust_shared_input
 from .frame import check_frame, verify_frame
 from .refinement import rust_source
 
@@ -411,6 +414,25 @@ def _proposition(path):
 
 def verify_collections(manifest_path, expected, toolchain_lock, output, tools, *, package, target_dir):
     """Extract fresh Rust twice around independent kernel replay of each path."""
+    output = Path(output)
+    output.mkdir(parents=True, exist_ok=False)
+    report = dict(kind="rust-collection-safety", schema_version=1, status="unsupported", passed=False,
+                  source_correspondence="unproved", progress="unproved", frames={})
+    try:
+        _verify(report, manifest_path, expected, toolchain_lock, output, tools, package, target_dir)
+    except TransferFailure as exc:
+        report.update(status="unproved", stage=exc.stage, reason=str(exc))
+    except (RustToolError, VerificationError, OSError, subprocess.SubprocessError, json.JSONDecodeError) as exc:
+        report.update(status="tool-error", reason=str(exc))
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError, RecursionError) as exc:
+        report.update(reason=str(exc))
+    (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    return report
+
+
+def _verify(report, manifest_path, expected, toolchain_lock, output, tools, package, target_dir):
+    _require(isinstance(expected, dict) and expected, "select at least one collection function")
+
     def extract(*, frames=None):
         bundle = extract_rust_shared_input(manifest_path, package=package, include_uncontracted=True,
                                           target_dir=target_dir)
@@ -427,9 +449,7 @@ def verify_collections(manifest_path, expected, toolchain_lock, output, tools, *
                                              tools, tools={"driver": driver})
         return selected
 
-    frames = {}
-    output = Path(output)
-    output.mkdir(parents=True, exist_ok=False)
+    frames = report["frames"]
     traces = extract(frames=frames)
     evidence = output / "paths.json"
     evidence.write_text(json.dumps(traces, indent=2) + "\n")
@@ -448,11 +468,12 @@ def verify_collections(manifest_path, expected, toolchain_lock, output, tools, *
     model.write_text(text)
     replay = verify_safety_model(model, claims, toolchain_lock, output / "proof", tools,
                                  context=(RULES, Path(__file__), evidence))
-    _require(canonical_digest(extract()) == canonical_digest(traces), "source changed during verification")
-    _require(model.read_text() == text and json.loads(evidence.read_text()) == traces,
-             "ownership proof inputs changed")
+    if canonical_digest(extract()) != canonical_digest(traces):
+        raise TransferFailure("correspondence", "source changed during verification")
+    if model.read_text() != text or json.loads(evidence.read_text()) != traces:
+        raise TransferFailure("freshness", "ownership proof inputs changed")
+    statuses = {c["model_status"] for c in replay["claims"]} | {f["status"] for f in frames.values()}
     passed = replay["passed"] and all(result["passed"] for result in frames.values())
-    report = dict(passed=passed, kind="rust-collection-safety", source_correspondence="checked",
-                  progress="unproved", frames=frames, paths=canonical_digest(traces), safety=replay)
-    (output / "report.json").write_text(json.dumps(report, indent=2) + "\n")
-    return report
+    status = "checked" if passed else next(s for s in ("tool-error", "unsupported", "unproved") if s in statuses)
+    report.update(status=status, passed=passed, source_correspondence="checked",
+                  paths=canonical_digest(traces), safety=replay)

@@ -1,6 +1,7 @@
 """Real generic Rust, kernel replay and ownership counterexamples."""
 
 from copy import deepcopy
+import json
 from pathlib import Path
 import shutil
 import tempfile
@@ -110,6 +111,23 @@ class CollectionTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "only Some"):
                     derive_collections(bundle, units[name], CONTRACTS[name])
 
+    def test_durable_failures(self):
+        for status, mutation, message in [
+            ("unsupported", self.source.replace("drop(first);", "std::mem::forget(first);"),
+             "unsupported call"),
+            ("tool-error", self.source + "\ncompile_error!(\"build failed\");", "Cargo extraction failed"),
+        ]:
+            with self.subTest(status=status):
+                self.lib.write_text(mutation)
+                root = self.root / status
+                report = verify_collections(self.manifest, {"consume": CONTRACTS["consume"]},
+                                            LOCK, root, TOOLS, **self.cargo)
+                self.assertEqual(report, json.loads((root / "report.json").read_text()))
+                self.assertEqual(report["status"], status)
+                self.assertIn(message, report["reason"])
+                self.assertFalse(report["passed"])
+                self.assertEqual(report["source_correspondence"], "unproved")
+
     def test_source_and_path_binding(self):
         bundle, units = self.extract()
         with self.assertRaisesRegex(ValueError, "path contracts"):
@@ -127,7 +145,8 @@ class CollectionTests(unittest.TestCase):
     @unittest.skipUnless(PROOFS, "requires pinned proof image")
     def test_fresh_source_and_both_kernels(self):
         result = verify_collections(self.manifest, CONTRACTS, LOCK, self.root / "positive", TOOLS, **self.cargo)
-        self.assertTrue(result["passed"], result["safety"]["elaboration"])
+        self.assertTrue(result["passed"], result.get("reason"))
+        self.assertEqual(result["status"], "checked")
         self.assertEqual(result["source_correspondence"], "checked")
         self.assertEqual(set(result["frames"]["pause"]["kernels"]), {"new", "proved"})
         self.assertEqual(set(result["safety"]["kernels"]), {f"ownership_{i}" for i in range(8)} | {"repeat_pending"})
@@ -137,6 +156,7 @@ class CollectionTests(unittest.TestCase):
                                     self.root / "reversed", TOOLS, **self.cargo)
         self.assertEqual(result["source_correspondence"], "checked")
         self.assertFalse(result["passed"])
+        self.assertEqual(result["status"], "unproved")
         self.assertEqual(result["safety"]["elaboration"]["status"], "unproved")
 
     @unittest.skipUnless(PROOFS, "requires pinned proof image")
@@ -148,10 +168,12 @@ class CollectionTests(unittest.TestCase):
             ("growth", "consume", "0", ["push", 4, 2, 2], [["push", 4, 2, 1]]),
             ("order", "consume", "0", ["take", 3, 1], [["take", 4, 2]]),
             ("bounds", "borrow", "normal", ["index", 1, 0, 1, 1], [["index", 1, 1, 1, 1]]),
+            ("invented_loan", "borrow", "normal", ["index", 1, 0, 1, 1], []),
             ("stale", "borrow", "normal", ["clone_at", 1, 0, 1, 1], [["clone_at", 0, 0, 1, 1]]),
             ("alias", "borrow", "normal", ["clone_at", 1, 0, 1, 1], [["duplicate", 1, 1]]),
             ("lost", "borrow", "normal", ["retain", 2, 1], []),
-            ("dead", "consume", "1", ["expired", 2, 1], [["acquire", 2, 1]]),
+            ("dead", "consume", "1", ["expired", 2, 1], [["acquire", 2, 1], ["release", 5, 1, True]]),
+            ("mid_drop", "pause", "cancel", ["drain", 2, 2, True], [["drain", 2, 2, True], ["exhausted"]]),
             ("weak", "upgrade", "normal", ["unweak", 2, 1], []),
             ("early_drop", "upgrade", "normal", ["drain", 1, 1, False], [["drain", 1, 1, True]]),
             ("double_drop", "consume", "1", ["release", 3, 1, True], [["release", 3, 1, True]] * 2),
@@ -164,6 +186,10 @@ class CollectionTests(unittest.TestCase):
             path = deepcopy(paths[name][arm])
             index = path["events"].index(event)
             path["events"][index:index + 1] = replacement
+            if label == "lost":
+                path["expected"] = []  # No returned owner to account for the missing release.
+            if label == "order":
+                path["events"][index + 1] = ["take", 3, 1]
             theorem = f"reject_{label}"
             model += f"\npub {theorem} : So (not {_proposition(path)})\n{theorem} = refl\n"
             claims.append(ModelClaim(theorem, f"Reject {label}", PREMISES, {}))
