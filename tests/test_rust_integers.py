@@ -39,7 +39,7 @@ class RustIntegerTests(unittest.TestCase):
             (root / "src/lib.rs").write_text("""
 use cpp_contracts_macros::contract;
 #[contract(ensures(result == 0))]
-pub fn twice(x: i64) -> i64 { let sign = x >> 63; sign ^ sign }
+pub fn twice(x: i64) -> i64 { let sign = x >> 62; sign ^ sign }
 """)
             bundle = extract_rust_shared_input(manifest, package="machine_widths")
             unit, = bundle["profiles"][0]["units"]
@@ -47,7 +47,7 @@ pub fn twice(x: i64) -> i64 { let sign = x >> 63; sign ^ sign }
             code = (root / "p/src/main.rt").read_text()
             self.assertEqual(code.count("if p0 <"), 1)
             self.assertIn("return (shift_0 ^ shift_0)", code)
-            self.assertIn("63u32 < 64u32", code)
+            self.assertIn("62u32 < 64u32", code)
 
     def test_unsigned_view_keeps_machine_width(self):
         for suffix in ("8", "16", "32", "64", "128", "size"):
@@ -216,7 +216,7 @@ pub fn sign(x: i8) -> i8 { x >> 7 }
                 "minimum": "(less (xor_bits (parameter 0) (literal 32768))",
                 "add": "(add 340282366920938463463374607431768211456",
                 "negate": "(guard (negate (equal (parameter 0) (literal 9223372036854775808)))",
-                "sign": "(arithmetic_right 8",
+                "sign": "(subtract 256 (literal 0) (shift_right 8",
             }
             for unit in units:
                 name = unit["qualified_name"].split("::")[-1]

@@ -156,6 +156,11 @@ def check_unit_supported(unit, *, callee_proofs=None):
         raise SharedUnsupported("only explicit throws false is supported for this nonthrowing scalar subset")
 
 
+def _sign_extension_shift(node):
+    count = node["right"]
+    return count["op"] == "literal" and count["value"] == node["type"]["bits"] - 1
+
+
 class SharedSerialize:
     """Serialize a validated shared scalar body into Scalar.antt Expr/Code."""
 
@@ -236,6 +241,10 @@ class SharedSerialize:
             if operator in {"<<", ">>"}:
                 name = "shift_left" if operator == "<<" else "shift_right"
                 if operator == ">>" and type_["signed"]:
+                    # A full sign extension is the negation of the unsigned
+                    # top bit in the same machine width.
+                    if _sign_extension_shift(node):
+                        return f"(subtract {1 << type_['bits']} (literal 0) (shift_right {type_['bits']} {left} {right}))"
                     name = "arithmetic_right"
                 return f"({name} {type_['bits']} {left} {right})"
             if operator in {"&", "|", "^"}:
@@ -412,6 +421,8 @@ class SharedEmit:
                     count = f"({right} % {width}{rattle_type(node['right']['type'])})"
                 if operator == ">>" and node["type"]["signed"]:
                     suffix = rattle_type(node["type"])
+                    if _sign_extension_shift(node):
+                        return f"0{suffix}.wrapping_sub(({left} >> {count}))"
                     mask = f"{(1 << width) - 1}{suffix}"
                     sign = f"{1 << (width - 1)}{suffix}"
                     shift = (f"(if {left} < {sign} {{ {left} >> {count} }} "
