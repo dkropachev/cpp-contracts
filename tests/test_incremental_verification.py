@@ -2429,6 +2429,120 @@ class MultiStrategyReplayAndEquivalenceTests(unittest.TestCase):
                     store, key_a, bad_proved, proof_scope="full", assumptions=["external-allocator-v1"]
                 )
 
+    def test_negative_controls_cycle2_replay_reconciliation_and_grade_guards(self):
+        """Cycle 2 negative controls:
+        (1) full cross-target slot substitution without fresh_inputs;
+        (2) whole-driver report_status='proved' with conditional target or external assumptions;
+        (3) unconditional progress/assumptions vs verdicts reconciliation;
+        (4) None compiler/frontend fingerprint bypass and coverage.complete equivalence check."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            tools = _make_stub_tools(tmp_path)
+            strat = _make_stub_strategy("async", obligations=("obligations.source_contract", "obligations.async_safe"))
+            ir, contracts, joined, (tid_h, _, tid_i) = _make_cpp_strategy_ir("async")
+            store = tmp_path / "store-c2"
+            premises = {"__global__": ["fair-scheduler"], tid_h: ["wakeup-delivered"]}
+
+            with patch.object(ProofTools, "identity", return_value=self.tool_id), \
+                    patch.object(
+                        ProofTools, "check",
+                        side_effect=lambda p, manifest=None, proof_scope="full": _stub_strategy_check_result(manifest, proof_scope),
+                    ):
+                run_dir = tmp_path / "run-c2"
+                verify_strategy_incremental(
+                    tmp_path, tmp_path / "db.json", tmp_path / "profiles.json", self.lock,
+                    run_dir, tools, strategy_name="async", strategy=strat, evidence_store=store,
+                    proof_scope="full", progress_premises=premises,
+                    extract_fn=lambda: (ir, contracts, joined),
+                )
+
+            rb = load_replay_bundle(run_dir)
+            pt_h = f"c++23-dev={tid_h}"
+            pt_i = f"c++23-dev={tid_i}"
+
+            def _resign(doc):
+                doc.pop("bundle_sha256", None)
+                doc["bundle_sha256"] = canonical_digest(doc)
+                return doc
+
+            # (1a) Full cross-target slot substitution (copying H's verdict + proof_inputs + kernel_logs into I's slot)
+            #      WITHOUT fresh_inputs, WITH evidence_store -> MUST fail both phases!
+            sub_slot = copy.deepcopy(rb)
+            sub_slot["verdicts"][pt_i] = copy.deepcopy(rb["verdicts"][pt_h])
+            sub_slot["proof_inputs"]["targets"][pt_i] = copy.deepcopy(rb["proof_inputs"]["targets"][pt_h])
+            sub_slot["kernel_logs"][pt_i] = copy.deepcopy(rb["kernel_logs"][pt_h])
+            _resign(sub_slot)
+            res_sub = verify_replay_bundle(sub_slot, evidence_store=store)
+            self.assertEqual(res_sub["status"], "failed")
+            self.assertEqual(res_sub["source_correspondence"]["status"], "failed")
+            self.assertEqual(res_sub["model_proof_validity"]["status"], "failed")
+
+            # (1b) Mutating source_mappings[tid_h].ir_fingerprint WITHOUT fresh_inputs -> caught by store replay_bundle cross-check!
+            sm_tamper = copy.deepcopy(rb)
+            sm_tamper["source_mappings"]["profiles"]["c++23-dev"]["targets"][tid_h]["ir_fingerprint"] = hex64("forged-ir-fp")
+            _resign(sm_tamper)
+            res_sm = verify_replay_bundle(sm_tamper, evidence_store=store)
+            self.assertEqual(res_sm["status"], "failed")
+            self.assertEqual(res_sm["model_proof_validity"]["status"], "failed")
+
+            # (2) Whole-driver report_status='proved' when targets are conditional / have external assumptions -> FAILS!
+            promoted = copy.deepcopy(rb)
+            promoted["report_status"] = "proved"
+            _resign(promoted)
+            res_prom = verify_replay_bundle(promoted)
+            self.assertEqual(res_prom["status"], "failed")
+            self.assertEqual(res_prom["model_proof_validity"]["status"], "failed")
+
+            # (3a) Unconditional progress reconciliation (WITHOUT passing expected_progress_premises):
+            #      mutating progress.premises / per_target_premises while verdicts stay unchanged -> FAILS!
+            prog_mismatch = copy.deepcopy(rb)
+            prog_mismatch["progress"]["premises"] = ["unverified-strong-fairness"]
+            _resign(prog_mismatch)
+            res_pm = verify_replay_bundle(prog_mismatch)
+            self.assertEqual(res_pm["status"], "failed")
+            self.assertEqual(res_pm["source_correspondence"]["status"], "failed")
+
+            prog_pt_mismatch = copy.deepcopy(rb)
+            prog_pt_mismatch["progress"]["per_target_premises"][pt_i] = ["fair-scheduler", "leaked-premise"]
+            _resign(prog_pt_mismatch)
+            res_ppt = verify_replay_bundle(prog_pt_mismatch)
+            self.assertEqual(res_ppt["status"], "failed")
+            self.assertEqual(res_ppt["source_correspondence"]["status"], "failed")
+
+            # (3b) Unconditional assumptions reconciliation:
+            #      mutating assumptions.per_target or external_assumptions while leaving verdicts empty/stale -> FAILS!
+            assump_mismatch = copy.deepcopy(rb)
+            assump_mismatch["assumptions"]["per_target"][pt_h] = []
+            _resign(assump_mismatch)
+            res_am = verify_replay_bundle(assump_mismatch)
+            self.assertEqual(res_am["status"], "failed")
+            self.assertEqual(res_am["source_correspondence"]["status"], "failed")
+            self.assertEqual(res_am["model_proof_validity"]["status"], "failed")
+
+            ext_mismatch = copy.deepcopy(rb)
+            ext_mismatch["assumptions"]["external_assumptions"] = []
+            _resign(ext_mismatch)
+            res_em = verify_replay_bundle(ext_mismatch)
+            self.assertEqual(res_em["status"], "failed")
+            self.assertEqual(res_em["source_correspondence"]["status"], "failed")
+
+            # (4a) Setting compiler_fingerprint=None or frontend_fingerprint=None cannot bypass fresh_inputs drift check
+            for field in ("compiler_fingerprint", "frontend_fingerprint"):
+                null_fp = copy.deepcopy(rb)
+                null_fp["source_mappings"]["profiles"]["c++23-dev"]["targets"][tid_h][field] = None
+                _resign(null_fp)
+                res_null = verify_replay_bundle(null_fp, fresh_inputs={"ir": ir, "contracts": contracts})
+                self.assertEqual(res_null["status"], "failed")
+                self.assertEqual(res_null["source_correspondence"]["status"], "failed")
+
+            # (4b) compare_clean_and_incremental checks coverage['complete']
+            diff_comp = copy.deepcopy(rb)
+            diff_comp["coverage"]["complete"] = False
+            _resign(diff_comp)
+            eq_comp = compare_clean_and_incremental(rb, diff_comp)
+            self.assertFalse(eq_comp["equivalent"])
+            self.assertFalse(eq_comp["coverage_match"])
+
 
 if __name__ == "__main__":
     unittest.main()
