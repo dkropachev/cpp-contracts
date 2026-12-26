@@ -23,6 +23,8 @@ on:
       - "tests/test_rust_cursor.py"
       - "tests/test_rust_suspension.py"
       - "tests/test_rust_frame.py"
+      - "tests/test_rust_waker.py"
+      - "tests/fixtures/waker/**"
       - "tests/test_rust_refinement.py"
       - "tests/test_rust_synchronization.py"
       - "tests/test_rust_concurrent.py"
@@ -64,6 +66,8 @@ on:
       - "tests/test_rust_cursor.py"
       - "tests/test_rust_suspension.py"
       - "tests/test_rust_frame.py"
+      - "tests/test_rust_waker.py"
+      - "tests/fixtures/waker/**"
       - "tests/test_rust_refinement.py"
       - "tests/test_rust_synchronization.py"
       - "tests/test_rust_concurrent.py"
@@ -180,10 +184,11 @@ jobs:
             -e RUSTUP_HOME=/host-rustup \
             -e CARGO_HOME=/host-cargo \
             -e CARGO_NET_OFFLINE=true \
+            -e CPP_CONTRACTS_DRIVER_TARGET_DIR=/tmp/rust-proof-driver \
             -e PATH="/host-cargo/bin:/usr/local/bin:/usr/bin:/bin" \
             -e PYTHONDONTWRITEBYTECODE=1 \
             "$PROOF_IMAGE" \
-            sh -ec 'test -x /usr/local/bin/antt && test -x /usr/local/bin/antt-core && python3 -m unittest tests.test_rust_source_proofs tests.test_temporal_models tests.test_rust_transfer tests.test_rust_frame tests.test_rust_concurrent -v'
+            sh -ec 'test -x /usr/local/bin/antt && test -x /usr/local/bin/antt-core && python3 -m unittest tests.test_rust_source_proofs tests.test_temporal_models tests.test_rust_transfer tests.test_rust_frame tests.test_rust_concurrent tests.test_rust_waker -v'
       - name: Run bounded Rust proof path without Clang or C++ extraction
         env:
           PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}
