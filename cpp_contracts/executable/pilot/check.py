@@ -23,6 +23,7 @@ from cpp_contracts.verification.strategy import ScalarStrategy, strategy_identit
 CANONICAL_TARGET_RE = re.compile(r"clang:[0-9a-f]{64}")
 VALID_SOURCE_OUTCOMES = frozenset({"proved", "conditional", "violated", "unproved", "unsupported", "tool-error"})
 VALID_PRESERVATION_OUTCOMES = frozenset({"unproved", "unsupported", "incomplete", "tool-error"})
+VALID_EXECUTABLE_OUTCOMES = frozenset({"unproved", "conditional", "unsupported", "violated", "tool-error"})
 
 _PROGRESS_STATUS = {
     "outcome": "unproved",
@@ -67,6 +68,64 @@ def conditional_boundaries(*, extra=None):
     if extra:
         result.update(extra)
     return result
+
+
+def source_evidence_from_components(components_report, target):
+    """Extract a validated Stage 1 source-evidence record from a pilot-component-assessment."""
+    if type(target) is not Target:
+        raise VerificationError("source_evidence_from_components requires an explicit immutable Target")
+    target.__post_init__()
+    if (not isinstance(components_report, dict)
+            or components_report.get("kind") != "pilot-component-assessment"
+            or components_report.get("schema_version") != 1):
+        raise VerificationError("expected a schema_version 1 pilot-component-assessment report")
+    if components_report.get("outcome") not in {"unproved", "tool-error"}:
+        raise VerificationError("pilot component report cannot assert a proved or invalid outcome")
+    matches = [
+        item for item in components_report.get("targets", ())
+        if isinstance(item, dict)
+        and (item.get("profile_id"), item.get("target_id"), item.get("role"))
+        == (target.profile_id, target.target_id, target.role)
+    ]
+    if len(matches) != 1:
+        raise VerificationError("selected canonical pilot target/role is missing or duplicated in component report")
+    entry = matches[0]
+    binding = entry.get("binding")
+    _verify_binding_fingerprint(binding, "pilot-component")
+    outcomes = entry.get("component_outcomes")
+    if not isinstance(outcomes, dict) or "source" not in outcomes:
+        raise VerificationError("pilot component target lacks source outcome")
+    source_outcome = outcomes["source"]
+    if source_outcome not in VALID_SOURCE_OUTCOMES:
+        raise VerificationError("pilot component target has invalid source outcome: " + repr(source_outcome))
+    if components_report.get("outcome") == "tool-error" and source_outcome != "tool-error":
+        source_outcome = "tool-error"
+    source_location = entry.get("source")
+    if not isinstance(source_location, dict) or not source_location:
+        source_location = (binding.get("contract") or {}).get("location") or {}
+    return {
+        "source_revision": binding["source_revision"],
+        "source_dirty": binding["source_dirty"],
+        "target_id": binding["target_id"],
+        "source_location": copy.deepcopy(source_location),
+        "source_fingerprint": binding["source_fingerprint"],
+        "dependency_fingerprint": binding["dependency_fingerprint"],
+        "contract_fingerprint": binding["contract_fingerprint"],
+        "ir_fingerprint": binding["ir_fingerprint"],
+        "profile_id": binding["profile_id"],
+        "profile_input_fingerprint": binding["profile_input_fingerprint"],
+        "toolchain": copy.deepcopy(binding["toolchain"]),
+        "source_outcome": source_outcome,
+        "contract": copy.deepcopy(binding.get("contract")),
+        "type_contracts": copy.deepcopy(binding.get("type_contracts", [])),
+        "profile_definitions": copy.deepcopy(binding.get("profile_definitions")),
+        "extractor": copy.deepcopy(binding.get("extractor")),
+        "tools": copy.deepcopy(binding.get("tools")),
+        "trusted_components": list(components_report.get("trusted_components", ())),
+        "external_assumptions": list(binding.get("external_assumptions", ())),
+        "obligation_locations": copy.deepcopy(entry.get("obligation_locations", ())),
+        "unexamined_profiles": list(components_report.get("unexamined_profiles", ())),
+    }
 
 
 @dataclass(frozen=True)
