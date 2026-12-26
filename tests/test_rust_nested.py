@@ -10,7 +10,7 @@ import unittest
 from cpp_contracts.rust_frontend.extract import extract_rust_shared_input
 from cpp_contracts.rust_frontend.interference import async_constructor
 from cpp_contracts.rust_frontend.nested import (
-    channel, immediate, nested, sequence, service, select_drop, spawn_join, wait_ranks,
+    AwaitContract, channel, from_state, immediate, nested, sequence, service, select_drop, spawn_join, wait_ranks,
 )
 from cpp_contracts.rust_frontend.refinement import rust_source
 from cpp_contracts.rust_frontend.waker import check_waker
@@ -26,6 +26,7 @@ pub async fn outer(wait: Wait<'_>) -> Result<String, String> {
 }
 """
 EXTERNAL = "Local calls return normally and all finite sections get CPU time."
+RUN = AwaitContract("run", "frame", "poll", {"ready": "ready", "cancelled": "cancelled"})
 WAITS = {"caller": ("wait",), "wait": ("resolver",), "resolver": ()}
 
 
@@ -54,7 +55,7 @@ class CompositionTests(unittest.TestCase):
         bundle, unit, child = self.extract()
         child = service(child, "peer", {"poll", "waiting", "suspending", "replacing"},
                         "A live waiter resolves by completion or shutdown.")
-        outer = nested(bundle, unit, {3: ("{async fn body of run()}", child)}, synchronous=EXTERNAL)
+        outer = nested(bundle, unit, {3: (RUN, child)}, synchronous=EXTERNAL)
         source = rust_source(bundle, unit)
         race = select_drop(source, outer, "Poll the owned child fairly or select the stopper at suspension. "
                            "Drop the losing future once. Dropping finishes normally.")
@@ -130,7 +131,7 @@ class CompositionTests(unittest.TestCase):
 
     def test_unsupported_and_changed_producer(self):
         bundle, unit, child = self.extract()
-        for bad in ({}, {3: ("other", child)}, {3: ("{async fn body of run()}", immediate(rust_source(bundle, unit)))}):
+        for bad in ({}, {3: ("other", child)}, {3: (RUN, immediate(rust_source(bundle, unit)))}):
             with self.assertRaises(ValueError):
                 nested(bundle, unit, bad, synchronous=EXTERNAL)
         self.source.write_text(SOURCE + "pub fn outer() {drop(async {std::future::ready(()).await});}")
@@ -199,3 +200,42 @@ class CompositionTests(unittest.TestCase):
         result = verify_nested(weaker, LOCK, self.root / "weaker", TOOLS)
         self.assertEqual(result["status"], "unsupported")
         self.assertIn("terminal", result["reason"])
+
+    def test_partial_child_with_same_producer(self):
+        bundle, unit, child = self.extract()
+        producer, = [u for u in bundle["profiles"][0]["units"] if u["source_receipt"]["def_path"] == "run"]
+        for bad in (immediate(rust_source(bundle, producer)), immediate(child["sources"]["frame"]),
+                    channel(child["sources"]["frame"], "send", "A slot opens."), from_state(child, "direct")):
+            with self.assertRaisesRegex(ValueError, "producer frame|entry or terminal"):
+                nested(bundle, unit, {3: (RUN, bad)}, synchronous=EXTERNAL)
+
+    def test_reject_disconnected_success_before_slicing(self):
+        _, _, child = self.extract()
+        for side in ("concrete", "abstract"):
+            broken = deepcopy(child)
+            for step in broken[side]["transitions"].values():
+                if step["to"] == "ready":
+                    step["to"] = "cancelled"
+            with self.assertRaisesRegex(ValueError, "unreachable handoff"):
+                from_state(broken, "ready")
+
+    def test_return_stage_cannot_shadow_nested_loop(self):
+        bundle, unit, _ = self.extract()
+        source = rust_source(bundle, unit)
+        start = immediate(source)
+        loop = immediate(source)
+        for side in ("concrete", "abstract"):
+            start[side]["states"] = ["poll", "0"]
+            start[side]["transitions"]["0"]["to"] = "0"
+            start[side]["terminal"] = {"0": "ready"}
+            steps = loop[side]["transitions"]
+            steps["1"] = steps["0"]
+            steps["0"] = dict(steps["1"], to="poll", event="repeat")
+        start["abstraction"] = {"poll": "poll", "0": "0"}
+        tail = sequence({"x": loop}, "x", {}, source)
+        for parts in ({"x": start, "return": tail}, {"return": tail, "x": start}):
+            joined = sequence(parts, "x", {("x", "ready"): "return"}, source)
+            self.assertEqual(len(joined["concrete"]["transitions"]), 4)
+            report = diagnose(joined)
+            self.assertEqual(report["status"], "violated")
+            self.assertEqual(report["progress"]["cycle"][0][1], "return/x/0")

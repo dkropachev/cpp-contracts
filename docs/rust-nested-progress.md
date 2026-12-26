@@ -57,9 +57,15 @@ by the adapter. No rule consumes a saved child verdict.
   outer loop still require a global proof.
 * `nested` requires the actual async constructor, capture order, and the
   [frame ownership check](rust-future-frames.md). For each suspension
-  variant supply its lowered type and child input. A direct local async
-  call requires evidence for the compiler-selected definition. The adapter
-  binds individual arguments, external and generic instantiations. Every
+  variant supply a pair of an independently reviewed `AwaitContract` and
+  the child input. Set the contract's producer to the compiler definition
+  path. Select its exact async frame by source role, the child entry state
+  and the complete map of terminal states to outcomes. The checker matches
+  this policy to the lowered type, compiler-selected frame and both sides
+  of the relation. A permit grant is insufficient if the call still owes
+  a response. A fresh `std::future::Ready` takes its full type and an
+  `immediate` summary. Other external future types are unsupported at
+  this boundary. The adapter binds arguments and instantiations. Every
   child completion continues through the enclosing Ready arm. The
   reserved `cancelled` result propagates cancellation instead. Promotion
   and lowering must agree on the intervening calls, branches and targets.

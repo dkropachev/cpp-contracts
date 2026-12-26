@@ -1,6 +1,7 @@
 """Substitute concrete and abstract child transitions at compiler-selected awaits."""
 
 from copy import deepcopy
+from dataclasses import asdict, dataclass
 from graphlib import TopologicalSorter
 
 from ..shared.schema import canonical_digest
@@ -21,6 +22,7 @@ def _premise(text, owner="environment"):
 
 
 def _rename(index, name):
+    _require(type(name) is str and name, "invalid child name")
     return f"{index}/{name}"
 
 
@@ -43,7 +45,9 @@ def _splice(parts, links, entry, side):
                 step = {"from": state, "event": "continue." + label, "to": resume}
                 if side == "concrete":
                     step["operation"] = "handoff"
-                edges["return/" + state] = step
+                # Stage names are nonempty and contain no slash. Reserve
+                # the empty prefix exclusively for continuation edges.
+                edges["/" + state] = step
     for index, part in parts.items():
         for key, hits in part[side]["fairness"].items():
             # A child justice condition is vacuous outside that invocation.
@@ -89,17 +93,23 @@ def sequence(parts, entry, links, caller):
                 concrete=concrete, abstract=abstract, abstraction=alpha, premises=premises)
 
 
+def _reachable(system, initial):
+    _require(initial in system["states"], "unknown entry")
+    seen = {initial}
+    while True:
+        destinations = {e["to"] for e in system["transitions"].values() if e["from"] in seen}
+        if destinations <= seen:
+            return seen
+        seen.update(destinations)
+
+
 def from_state(part, start):
     """Restrict a derived contract to the suffix reached by the caller's handoff."""
     part = deepcopy(part)
     for side, initial in (("concrete", start), ("abstract", part["abstraction"][start])):
         system = part[side]
-        seen = {initial}
-        while True:
-            destinations = {e["to"] for e in system["transitions"].values() if e["from"] in seen}
-            if destinations <= seen:
-                break
-            seen.update(destinations)
+        _require(initial in _reachable(system, system["initial"]), "unreachable handoff")
+        seen = _reachable(system, initial)
         system["initial"] = initial
         system["states"] = [s for s in system["states"] if s in seen]
         system["terminal"] = {s: label for s, label in system["terminal"].items() if s in seen}
@@ -143,6 +153,42 @@ def _local(source, start, terminal, edges, premises):
                 abstraction={s: s for s in names})
 
 
+@dataclass(frozen=True)
+class AwaitContract:
+    """The caller's independently selected boundary for one local async producer."""
+
+    producer: str
+    frame_role: str
+    entry: str
+    terminal: dict[str, str]
+
+
+def _check_child(bundle, unit, frame, lowered, expected, part):
+    if lowered.startswith("std::future::Ready<"):
+        _require(expected == lowered and part == immediate(rust_source(bundle, unit)),
+                 "expected the Ready primitive")
+        return
+    _require(isinstance(expected, AwaitContract) and lowered == "{async fn body of " + expected.producer + "()}",
+             "different awaited future type")
+    profile, = [p for p in bundle["profiles"] if p["id"] == unit["profile_id"]]
+    producer, = [u for u in profile.get("definitions", profile.get("units"))
+                 if u["source_receipt"]["def_path"] == expected.producer]
+    receipt = producer["source_receipt"]
+    child_frame = rust_source(bundle, producer, async_constructor(receipt))
+    _require(part["sources"].get(expected.frame_role) == child_frame, "missing producer frame")
+    _require(any(b.get("def_hash") == receipt["def_hash"] and not b["cleanup"] for b in frame["blocks"]),
+             "missing producer call in this frame")
+    # A partial claim (e.g. permit acquisition) may refer to the correct
+    # frame. Only the reviewed final outcomes can resume this caller.
+    concrete, abstract = part["concrete"], part["abstract"]
+    alpha = part["abstraction"]
+    _require(expected.terminal and concrete["initial"] == expected.entry
+             and abstract["initial"] == alpha[expected.entry]
+             and concrete["terminal"] == expected.terminal
+             and abstract["terminal"] == {alpha[s]: label for s, label in expected.terminal.items()},
+             "child contract has a different entry or terminal")
+
+
 def nested(bundle, unit, children, *, synchronous):
     """Expand each poll using its child and each Ready arm using the compiler CFG."""
     frame = async_constructor(unit["source_receipt"])
@@ -154,19 +200,7 @@ def nested(bundle, unit, children, *, synchronous):
     lowered = _segments(frame, list(awaits.values()), True, 32768)
     parts, links = {}, {}
     for variant, (expected, child) in children.items():
-        _require(awaits[variant]["lowered_type"] == expected, "different awaited future type")
-        if expected.startswith("{async fn body of "):
-            # A shared implementation or an identically shaped future in a
-            # different crate cannot supply this local producer's proof.
-            name = expected.removeprefix("{async fn body of ").removesuffix("()}")
-            profile, = [p for p in bundle["profiles"] if p["id"] == unit["profile_id"]]
-            producer, = [u for u in profile.get("definitions", profile.get("units"))
-                         if u["source_receipt"]["def_path"] == name]
-            identity = rust_source(bundle, producer)
-            _require(any(s["unit_sha256"] == identity["unit_sha256"] for s in child["sources"].values()),
-                     "missing evidence for awaited producer")
-            _require(any(b.get("def_hash") == identity["def_hash"] and not b["cleanup"]
-                         for b in frame["blocks"]), "missing producer call in this frame")
+        _check_child(bundle, unit, frame, awaits[variant]["lowered_type"], expected, child)
         role = f"poll{variant}"
         parts[role] = child
         for label in child["concrete"]["terminal"].values():
@@ -186,6 +220,8 @@ def nested(bundle, unit, children, *, synchronous):
         parts[index] = _local(source, "entry", {row[1]: row[1] for row in routes}, routes,
                               {"synchronous": _premise(synchronous, "library")})
     result = sequence(parts, "entry", links, source)
+    result["tools"]["boundaries"] = canonical_digest({
+        str(v): asdict(rule) if isinstance(rule, AwaitContract) else rule for v, (rule, _) in children.items()})
     result["tools"]["nested"] = file_hash(__file__)
     result["tools"]["frame-paths"] = canonical_digest(report)
     return result
