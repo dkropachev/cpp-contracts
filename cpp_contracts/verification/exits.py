@@ -76,6 +76,13 @@ def _binding(spec, lock, tools, refute):
 
 def verify_exits(manifest_path, toolchain_lock, output, tools, *, expected=None, refute=False, **selection):
     """Replay a universal claim or independently confirm a supplied failing input."""
+    def derive():
+        return exits.derive_exits(manifest_path, **selection)
+
+    return _verify(derive, toolchain_lock, output, tools, expected, refute)
+
+
+def _verify(derive, toolchain_lock, output, tools, expected, refute):
     root = Path(output).resolve()
     root.mkdir(parents=True, exist_ok=False)
     report = {
@@ -90,8 +97,10 @@ def verify_exits(manifest_path, toolchain_lock, output, tools, *, expected=None,
         ],
     }
     try:
-        spec = exits.derive_exits(manifest_path, **selection)
+        spec = derive()
         (root / "spec.json").write_text(json.dumps(spec, indent=2) + "\n")
+        if not spec["claims"]:
+            raise ValueError("no supported exit claims")
         if expected is not None and canonical_digest(expected) != canonical_digest(spec):
             raise trace.TransferFailure("correspondence", "exit plan differs from fresh rustc evidence")
         lock = Path(toolchain_lock)
@@ -101,7 +110,7 @@ def verify_exits(manifest_path, toolchain_lock, output, tools, *, expected=None,
         report.update(fingerprint=fingerprint, binding=binding, theorem="exits." + theorem)
         transfer.check_certificate(report, root, tools, theorem, _source(spec, theorem, refute),
                                    project="exits", modules=MODULES)
-        replay = exits.derive_exits(manifest_path, **selection)
+        replay = derive()
         if canonical_digest(_binding(replay, lock, tools, refute)) != fingerprint:
             raise trace.TransferFailure("freshness", "source or tools changed")
         transfer.check_certificate_freshness(report, root)

@@ -14,6 +14,7 @@ on:
       - "examples/downstream-rust/**"
       - "tests/test_shared_interface.py"
       - "tests/test_rust_exits.py"
+      - "tests/test_rust_profiles.py"
       - "tests/fixtures/exits/**"
       - "tests/test_rust_boundaries.py"
       - "tests/fixtures/boundaries/**"
@@ -67,6 +68,7 @@ on:
       - "examples/downstream-rust/**"
       - "tests/test_shared_interface.py"
       - "tests/test_rust_exits.py"
+      - "tests/test_rust_profiles.py"
       - "tests/fixtures/exits/**"
       - "tests/test_rust_boundaries.py"
       - "tests/fixtures/boundaries/**"
@@ -163,7 +165,7 @@ jobs:
           cargo +stable test --locked --manifest-path tests/fixtures/exits/Cargo.toml
           cargo +stable test --locked --release --manifest-path tests/fixtures/exits/Cargo.toml
           cargo +nightly-2026-08-20 miri test --locked --manifest-path tests/fixtures/exits/Cargo.toml
-          python3 -m unittest tests.test_rust_exits -v
+          python3 -m unittest tests.test_rust_exits tests.test_rust_profiles -v
       - name: Run shared schema, incremental, and packaging tests (no Clang)
         run: |
           python3 -m unittest \
@@ -227,7 +229,7 @@ jobs:
             -e PATH="/host-cargo/bin:/usr/local/bin:/usr/bin:/bin" \
             -e PYTHONDONTWRITEBYTECODE=1 \
             "$PROOF_IMAGE" \
-            sh -ec 'test -x /usr/local/bin/antt && test -x /usr/local/bin/antt-core && python3 -m unittest tests.test_rust_source_proofs tests.test_rust_dispatch tests.test_temporal_models tests.test_rust_transfer tests.test_rust_frame tests.test_rust_concurrent tests.test_rust_interference tests.test_rust_nested tests.test_rust_collections tests.test_rust_waker tests.test_rust_boundaries tests.test_rust_exits -v'
+            sh -ec 'test -x /usr/local/bin/antt && test -x /usr/local/bin/antt-core && python3 -m unittest tests.test_rust_source_proofs tests.test_rust_dispatch tests.test_temporal_models tests.test_rust_transfer tests.test_rust_frame tests.test_rust_concurrent tests.test_rust_interference tests.test_rust_nested tests.test_rust_collections tests.test_rust_waker tests.test_rust_boundaries tests.test_rust_exits tests.test_rust_profiles -v'
       - name: Run bounded Rust proof path without Clang or C++ extraction
         env:
           PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}
