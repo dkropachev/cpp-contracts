@@ -93,3 +93,35 @@ pub fn classify(n: i32) -> u8 {
             source = (project / "src/main.rt").read_text()
             self.assertIn("p0 == 4294967294u32", source)
             self.assertIn("p0 == 4294967295u32", source)
+
+    def test_option_result_and_enum_switches_refine_payloads(self):
+        from cpp_contracts.shared.scalar import generate_counterexample_from_unit
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            units = self.extract(root, """
+pub enum Decision { Abort, Same, Next }
+#[contract(ensures(result == if v.tag == 0 { 0 } else { v.Some }))]
+pub fn optional(v: Option<u16>) -> u16 {
+    match v { None => 0, Some(x) => x }
+}
+#[contract(ensures(result == if v.tag == 0 { v.Ok } else { v.Err }))]
+pub fn outcome(v: Result<u16, u32>) -> u32 {
+    match v { Ok(x) => x as u32, Err(y) => y }
+}
+#[contract(ensures(result == if v.tag == 0 { 0 } else { 1 }))]
+pub fn retry(v: Decision) -> u8 {
+    match v { Decision::Abort => 0, _ => 1 }
+}
+""")
+            for name, variants in (("optional", ["None", "Some"]), ("outcome", ["Ok", "Err"]),
+                                   ("retry", ["Abort", "Same", "Next"])):
+                unit = units[name]
+                projection, = unit["source_receipt"]["parameter_projections"]
+                self.assertEqual([v["name"] for v in projection["variants"]], variants)
+                project = root / name
+                generate_from_unit(unit, project, root / "rattle", root / "antt")
+                self.assertIn(f"p0 < {len(variants)} →", (project / "antt/src/Lib.antt").read_text())
+                invalid = [len(variants)] + [0] * (len(unit["parameters"]) - 1)
+                with self.assertRaisesRegex(ValueError, "enum"):
+                    generate_counterexample_from_unit(unit, project, invalid, root / "antt")

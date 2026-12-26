@@ -54,6 +54,11 @@ Clang or any C++ tooling.
   original argument index and type, borrow mode, field order and scalar
   bindings. Assignment to an owned field updates only that symbolic path.
   The backend checks the resulting scalar expression for every entry state.
+- By-value enums, including `Option` and `Result`, can be matched if tags
+  start at zero and each variant has at most one integer field. The theorem
+  restricts the logical tag to the actual variants. Payload reads require
+  the corresponding active arm. Unused payloads are universally quantified.
+  The representation makes no assumptions about the compiled byte layout.
 - Explicitly reported `unsupported`: `unsafe fn`, `unsafe { ... }` blocks,
   `async fn`, generics, mutable references, destructors, nested records, loops (CFG cycles),
   and function calls (recording callees in `dependencies` with

@@ -223,6 +223,8 @@ enum SymVal {
     // A non-escaping parameter. Only integer fields and shared reads are
     // permitted. Replacing a field updates the path-local symbolic store.
     Projected { shared: bool, record: bool, values: Vec<Json> },
+    Enum { tag: Json, payloads: Vec<Option<Json>>, active: Option<usize> },
+    Discriminant { source: Local, tag: Json },
     CheckedTuple {
         op: &'static str,
         left: Json,
@@ -257,6 +259,14 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
     }
 
     fn eval_place(&mut self, place: &Place<'tcx>, env: &HashMap<Local, SymVal>, span: Span) -> Result<Json, String> {
+        if let Some(SymVal::Enum { payloads, active, .. }) = env.get(&place.local) {
+            if let [mir::ProjectionElem::Downcast(_, variant), mir::ProjectionElem::Field(field, _)] = place.projection.as_ref() {
+                if *active == Some(variant.index()) && field.index() == 0 {
+                    return payloads[variant.index()].clone().ok_or("missing enum payload".into());
+                }
+            }
+            return Err("payload access requires a matching discriminant branch".into());
+        }
         if let Some(SymVal::Projected { shared, record, values }) = env.get(&place.local) {
             use mir::ProjectionElem::{Deref, Field};
             let index = match (*shared, *record, place.projection.as_ref()) {
@@ -305,7 +315,8 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
         if let Some(sym) = env.get(&place.local) {
             match sym {
                 SymVal::Expr(e) => return Ok(e.clone()),
-                SymVal::Projected { .. } => unreachable!(),
+                SymVal::Discriminant { tag, .. } => return Ok(tag.clone()),
+                SymVal::Projected { .. } | SymVal::Enum { .. } => unreachable!(),
                 SymVal::CheckedTuple { .. } => return Err("unexpected direct read of checked-overflow tuple".into()),
             }
         }
@@ -363,6 +374,12 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
 
     fn eval_rvalue(&mut self, rvalue: &Rvalue<'tcx>, target_ty: Ty<'tcx>, env: &HashMap<Local, SymVal>, span: Span) -> Result<SymVal, String> {
         match rvalue {
+            Rvalue::Discriminant(place) if place.projection.is_empty() => {
+                let Some(SymVal::Enum { tag, .. }) = env.get(&place.local) else {
+                    return Err("discriminant requires a supported enum input".into());
+                };
+                Ok(SymVal::Discriminant { source: place.local, tag: tag.clone() })
+            }
             Rvalue::Use(op, _) => Ok(SymVal::Expr(self.eval_operand(op, env, span)?)),
             Rvalue::UnaryOp(UnOp::Not, op) => {
                 let operand = self.eval_operand(op, env, span)?;
@@ -645,9 +662,41 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 if matches!(discr_ty.kind(), TyKind::Uint(_) | TyKind::Int(_)) {
                     let span = term.source_info.span;
                     let value = self.eval_operand(discr, &local_env, span)?;
-                    let mut cases = self.lower_block(targets.otherwise(), &local_env, visiting)?;
+                    // Only valid variant tags inhabit the source type. Select
+                    // every inhabited arm, including any wildcard, and refine
+                    // the active payload before lowering that arm.
+                    let source = match discr {
+                        Operand::Copy(p) | Operand::Move(p) if p.projection.is_empty() => match local_env.get(&p.local) {
+                            Some(SymVal::Discriminant { source, .. }) => Some(*source),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    let mut arms: Vec<_> = if let Some(local) = source {
+                        let Some(SymVal::Enum { payloads, .. }) = local_env.get(&local) else {
+                            return Err("enum changed between discriminant and switch".into());
+                        };
+                        (0..payloads.len() as u128).map(|i| (i, targets.target_for_value(i))).collect()
+                    } else {
+                        targets.iter().collect()
+                    };
+                    let mut arm = |this: &mut Self, bits: u128, target| {
+                        let mut branch = local_env.clone();
+                        if let Some(local) = source {
+                            if let Some(SymVal::Enum { active, .. }) = branch.get_mut(&local) {
+                                *active = Some(bits as usize);
+                            }
+                        }
+                        this.lower_block(target, &branch, visiting)
+                    };
+                    let mut cases = if source.is_some() {
+                        let (bits, target) = arms.pop().ok_or("empty enum")?;
+                        arm(self, bits, target)?
+                    } else {
+                        arm(self, 0, targets.otherwise())?
+                    };
                     let bool_ty = ty_to_json(self.tcx, self.tcx.types.bool);
-                    for (bits, target) in targets.iter() {
+                    for (bits, target) in arms {
                         let literal = match discr_ty.kind() {
                             TyKind::Int(kind) => Json::Int(signed_value(self.tcx, *kind, bits)),
                             _ => Json::Uint(bits),
@@ -680,7 +729,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             ("source", span_to_json(self.tcx, span)),
                             ("type", ty_to_json(self.tcx, self.body.return_ty())),
                             ("condition", condition),
-                            ("then", self.lower_block(target, &local_env, visiting)?),
+                            ("then", arm(self, bits, target)?),
                             ("else", cases),
                         ]);
                     }
@@ -952,15 +1001,48 @@ fn has_cfg_cycle(body: &Body<'_>) -> bool {
 
 // A parameter can be flattened only when all observable state is captured
 // by its integer fields. No arbitrary reference, union or destructor is erased.
+struct Projection<'tcx> {
+    shared: bool,
+    record: bool,
+    fields: Vec<(String, Ty<'tcx>)>,
+    variants: Vec<(String, Option<usize>)>,
+}
+
 fn projected_inputs<'tcx>(
     tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, name: &str,
-) -> Option<(bool, bool, Vec<(String, Ty<'tcx>)>)> {
+) -> Option<Projection<'tcx>> {
     let (shared, inner) = match ty.kind() {
         TyKind::Ref(_, pointee, mutability) if !mutability.is_mut() => (true, *pointee),
         _ => (false, ty),
     };
     match inner.kind() {
-        TyKind::Int(_) | TyKind::Uint(_) if shared => Some((true, false, vec![(name.into(), inner)])),
+        TyKind::Int(_) | TyKind::Uint(_) if shared => Some(Projection {
+            shared, record: false, fields: vec![(name.into(), inner)], variants: vec![],
+        }),
+        TyKind::Adt(def, args) if !shared && def.is_enum() && !def.has_dtor(tcx) => {
+            let mut fields = vec![(format!("{name}.tag"), inner.discriminant_ty(tcx))];
+            let mut variants = Vec::new();
+            for (index, variant) in def.variants().iter_enumerated() {
+                if def.discriminant_for_variant(tcx, index).val != index.index() as u128 {
+                    return None;
+                }
+                let binding = match variant.fields.len() {
+                    0 => None,
+                    1 if variant.name.as_str() != "tag" => {
+                        let payload = variant.fields.iter().next()?.ty(tcx, args).skip_norm_wip();
+                        if !matches!(payload.kind(), TyKind::Int(_) | TyKind::Uint(_)) {
+                            return None;
+                        }
+                        let binding = fields.len();
+                        fields.push((format!("{name}.{}", variant.name), payload));
+                        Some(binding)
+                    }
+                    _ => return None,
+                };
+                variants.push((variant.name.to_string(), binding));
+            }
+            (!variants.is_empty()).then_some(Projection { shared, record: false, fields, variants })
+        }
         TyKind::Adt(def, args) if def.is_struct() && !def.has_dtor(tcx) && args.is_empty() => {
             let mut fields = Vec::new();
             for field in &def.non_enum_variant().fields {
@@ -971,7 +1053,7 @@ fn projected_inputs<'tcx>(
                 }
                 fields.push((format!("{name}.{}", field.name), field_ty));
             }
-            (!fields.is_empty()).then_some((shared, true, fields))
+            (!fields.is_empty()).then_some(Projection { shared, record: true, fields, variants: vec![] })
         }
         _ => None,
     }
@@ -1008,7 +1090,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         let local = Local::from_usize(idx + 1);
         let pspan = ident_opt.map(|id| id.span).unwrap_or(span);
         if !is_generic && !name.is_empty() {
-            if let Some((shared, record, fields)) = projected_inputs(tcx, *ty, &name) {
+            if let Some(Projection { shared, record, fields, variants }) = projected_inputs(tcx, *ty, &name) {
                 let mut values = Vec::new();
                 let mut bindings = Vec::new();
                 for (index, (field, field_ty)) in fields.into_iter().enumerate() {
@@ -1035,14 +1117,28 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
                         ("requires", Json::Arr(vec![Json::Str("object-alive".into()), Json::Str("initialized".into())])),
                     ]));
                 }
+                let variant_map = variants.iter().enumerate().map(|(tag, (name, binding))| {
+                    Json::obj(vec![
+                        ("tag", Json::Uint(tag as u128)),
+                        ("name", Json::Str(name.clone())),
+                        ("payload_index", binding.map_or(Json::Null, |n| Json::Uint(n as u128))),
+                    ])
+                }).collect();
                 projections.push(Json::obj(vec![
+                    ("variants", Json::Arr(variant_map)),
                     ("argument", Json::Uint(idx as u128)),
                     ("source_type", Json::Str(ty.to_string())),
                     ("shared", Json::Bool(shared)),
                     ("record", Json::Bool(record)),
                     ("bindings", Json::Arr(bindings)),
                 ]));
-                entry.insert(local, SymVal::Projected { shared, record, values });
+                let input = if variants.is_empty() {
+                    SymVal::Projected { shared, record, values }
+                } else {
+                    let payloads = variants.into_iter().map(|(_, i)| i.map(|n| values[n].clone())).collect();
+                    SymVal::Enum { tag: values[0].clone(), payloads, active: None }
+                };
+                entry.insert(local, input);
                 continue;
             }
         }

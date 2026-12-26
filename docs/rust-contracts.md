@@ -49,6 +49,13 @@ pub fn min_u32(a: u32, b: u32) -> u32 {
   `&&`, `||`, `==>` (implication).
 - Conditionals: `if <cond> { <then> } else { <else> }`.
 
+For supported enum inputs, `v.tag` is the zero-based variant index.
+A variant with an integer payload binds it by variant name. For example,
+`ensures(result == if v.tag == 0 { 0 } else { v.Some })` specifies an
+`Option<u16>` unwrapped with a zero default. The receipt lists each tag and
+payload binding. A witness must include a valid tag and the payload slots
+in the recorded order. Only the active payload is read by the source body.
+
 Ordinary mathematical expressions use exact integer addition, subtraction
 and multiplication. Signed division truncates toward zero. Explicit
 `wrapping_add`, `wrapping_sub` and `wrapping_mul` preserve the low bits,

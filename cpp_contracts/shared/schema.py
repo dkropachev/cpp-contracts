@@ -526,6 +526,58 @@ def unit_fingerprint(unit):
     return canonical_digest(payload)
 
 
+def _validate_projections(receipt, params, label):
+    projections = receipt.get("parameter_projections", [])
+    if not isinstance(projections, list):
+        raise SharedSchemaError(f"{label} projection receipt must be a list")
+    parameters = {p["id"]: p for p in params}
+    seen = set()
+    for projection in projections:
+        if not isinstance(projection, dict) or set(projection) != {
+            "argument", "source_type", "shared", "record", "bindings", "variants",
+        }:
+            raise SharedSchemaError(f"{label} invalid parameter projection")
+        index = projection["argument"]
+        if type(index) is not int or index < 0 or index in seen:
+            raise SharedSchemaError(f"{label} invalid original argument index")
+        seen.add(index)
+        _require_nonempty_str(projection["source_type"], f"{label} projection type")
+        _require_bool(projection["shared"], f"{label} projection borrow")
+        _require_bool(projection["record"], f"{label} projection record")
+        bindings = projection["bindings"]
+        if type(bindings) is not list or not bindings:
+            raise SharedSchemaError(f"{label} projection requires scalar bindings")
+        for i, binding in enumerate(bindings):
+            pid = f"p{index}_{i}"
+            param = parameters.get(pid)
+            if not param or binding != {"parameter": pid, "name": param["name"], "index": i, "type": param["type"]}:
+                raise SharedSchemaError(f"{label} field binding differs from parameter")
+        variants = projection["variants"]
+        if not isinstance(variants, list):
+            raise SharedSchemaError(f"{label} invalid variant list")
+        if not variants:
+            continue
+        tag = bindings[0]
+        ty = tag["type"]
+        if (projection["shared"] or projection["record"] or not tag["name"].endswith(".tag")
+                or ty["kind"] != "integer" or len(variants) > 1 << (ty["bits"] - int(ty["signed"]))):
+            raise SharedSchemaError(f"{label} invalid enum discriminant")
+        next_payload = 1
+        for i, variant in enumerate(variants):
+            if (not isinstance(variant, dict) or set(variant) != {"tag", "name", "payload_index"}
+                    or type(variant["tag"]) is not int or variant["tag"] != i):
+                raise SharedSchemaError(f"{label} invalid enum variant tag")
+            _require_nonempty_str(variant["name"], f"{label} variant name")
+            payload = variant["payload_index"]
+            if payload is not None:
+                if (type(payload) is not int or payload != next_payload or payload >= len(bindings)
+                        or bindings[payload]["name"] != tag["name"][:-3] + variant["name"]):
+                    raise SharedSchemaError(f"{label} invalid enum payload")
+                next_payload += 1
+        if next_payload != len(bindings):
+            raise SharedSchemaError(f"{label} unmatched enum payload")
+
+
 def validate_unit(unit, *, expected_language=None, expected_profile=None, label="unit"):
     required = {
         "target_id",
@@ -631,6 +683,7 @@ def validate_unit(unit, *, expected_language=None, expected_profile=None, label=
         if not receipt.get("canonical_signature") or not receipt.get("sidecar_file"):
             raise SharedSchemaError(f"{label}.source_receipt for cpp requires canonical_signature and sidecar_file")
     elif language == "rust":
+        _validate_projections(receipt, params, label)
         for key in ("crate_name", "def_path", "mir_stage", "target_triple", "profile_name", "macro_version"):
             _require_nonempty_str(receipt.get(key), f"{label}.source_receipt.{key}")
 
