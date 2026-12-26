@@ -38,6 +38,10 @@ def is_unsigned_scalar(type_):
 
 def machine_bits(value, ty):
     """Encode the exact signed or unsigned value, rejecting out-of-range witnesses."""
+    if ty["kind"] == "bool":
+        if type(value) is not bool:
+            raise ValueError("expected a boolean witness")
+        return int(value)
     limit = 1 << (ty["bits"] - int(ty["signed"]))
     if type(value) is not int or not (-(limit if ty["signed"] else 0) <= value < limit):
         raise ValueError("value outside the source machine type")
@@ -51,6 +55,12 @@ def rattle_type(type_):
     if type_.get("kind") == "bool":
         return "bool"
     raise SharedUnsupported("shared scalar backend supports 8/16/32/64/128-bit values and boolean expressions")
+
+
+def _boundary_type(ty):
+    # Booleans are represented by bits in the interpreter. Use byte arguments
+    # with explicit normalization in Rattle so the model equality is total.
+    return "u8" if ty["kind"] == "bool" else rattle_type(ty)
 
 
 def shared_scalar_identity():
@@ -84,7 +94,11 @@ def _check_scalar_boundary(unit):
         raise SharedUnsupported("calls/dependencies need checked callee correspondence; no axioms introduced: " + names)
     if unit["assumptions"]:
         raise SharedUnsupported("external assumptions have no validated boundary in this scalar backend")
-    supported = is_machine_scalar if unit["language"] == "rust" else is_unsigned_scalar
+    def supported(ty):
+        if unit["language"] == "rust":
+            return is_machine_scalar(ty) or ty["kind"] == "bool"
+        return is_unsigned_scalar(ty)
+
     if not supported(unit["result_type"]) or any(not supported(p["type"]) for p in unit["parameters"]):
         raise SharedUnsupported("function boundary requires supported 8-, 16-, 32-, 64- or 128-bit values")
     if any(not p["name"] for p in unit["parameters"]):
@@ -153,7 +167,8 @@ class SharedSerialize:
             identifier = node["parameter"]
             if identifier not in self.parameters or node["requires"] != ["object-alive", "initialized"]:
                 raise SharedUnsupported("parameter read requires an initialized live scalar parameter")
-            return f"(parameter {self.parameters[identifier]})"
+            value = f"(parameter {self.parameters[identifier]})"
+            return f"(nonzero {value})" if type_["kind"] == "bool" else value
         if op == "convert":
             if node["requires"] or any(item in ABNORMAL_OUTCOMES for item in node["outcomes"]):
                 raise SharedUnsupported("checked or abnormal conversion is outside the wrapping scalar subset")
@@ -314,7 +329,8 @@ class SharedEmit:
                 return "true" if node["value"] else "false"
             return str(machine_bits(node["value"], node["type"])) + rattle_type(node["type"])
         if op == "parameter":
-            return self.parameters[node["parameter"]]
+            value = self.parameters[node["parameter"]]
+            return f"({value} != 0u8)" if node["type"]["kind"] == "bool" else value
         if op == "convert":
             if node["requires"] or any(item in ABNORMAL_OUTCOMES for item in node["outcomes"]):
                 raise SharedUnsupported("checked or abnormal conversion has no executable lowering rule")
@@ -401,10 +417,13 @@ class SharedEmit:
             return "{\n" + self.code(node["statements"][0]) + "\n}"
         if op == "return":
             expr = node["value"] if self.output is None else node["state"][self.output["id"]]
-            return "return " + self.expr(expr) + ";"
+            value = self.expr(expr)
+            if (self.output or node)["type"]["kind"] == "bool":
+                value = f"if {value} {{ 1u8 }} else {{ 0u8 }}"
+            return "return " + value + ";"
         if op == "assert":
             return ("if " + self.expr(node["condition"]) + " {\n" + self.code(node["then"])
-                    + "\n} else { return 0" + rattle_type((self.output or node)["type"]) + "; }")
+                    + "\n} else { return 0" + _boundary_type((self.output or node)["type"]) + "; }")
         if op == "if":
             then_code = self.code(node["then"])
             else_code = self.code(node["else"])
@@ -471,11 +490,10 @@ def shared_contract_expression(node, names, result):
             raise SharedUnsupported("negative contract literal requires signed mathematical integers")
         return str(node["value"])
     if op == "symbol":
-        if node["name"] == "result":
-            return result
-        if node["name"] not in names:
+        if node["name"] != "result" and node["name"] not in names:
             raise SharedUnsupported("unknown source parameter in contract: " + node["name"])
-        return names[node["name"]]
+        value = result if node["name"] == "result" else names[node["name"]]
+        return f"(not (eqb {value} 0))" if node["type"]["kind"] == "bool" else value
     if op in {"to-math", "old"}:
         # Entry snapshots have already been bound by _contract_boolean.
         return shared_contract_expression(node["value"], names, result)
@@ -668,11 +686,11 @@ from std.Path use ◌≡◌
     tactic = "grind bit_laws" if needs_bit_laws else "grind"
     obligations += f"{lhs} = {tactic}\n"
 
-    params_rt = ", ".join(name + ": " + rattle_type(p["type"]) for name, p in zip(parameters, unit["parameters"]))
-    program = '#![targets("x86_64-linux")]\n\n#[total]\npub fn verified(' + params_rt + ") -> " + rattle_type(unit["result_type"]) + "\n"
+    params_rt = ", ".join(name + ": " + _boundary_type(p["type"]) for name, p in zip(parameters, unit["parameters"]))
+    program = '#![targets("x86_64-linux")]\n\n#[total]\npub fn verified(' + params_rt + ") -> " + _boundary_type(unit["result_type"]) + "\n"
     program += f"    ensures {{ result ≡ specs.{application} }}\n{executable}\n\n"
     for i, (parameter, body) in enumerate(states):
-        program += f"#[total]\npub fn verified_state_{i}({params_rt}) -> {rattle_type(parameter['type'])}\n"
+        program += f"#[total]\npub fn verified_state_{i}({params_rt}) -> {_boundary_type(parameter['type'])}\n"
         program += f"    ensures {{ result ≡ specs.state_{i} {arguments} }}\n{body}\n\n"
     program += "#[total]\nfn main() {}\n"
 

@@ -28,8 +28,8 @@ pub fn min_u32(a: u32, b: u32) -> u32 {
   multiple postconditions with `&&`). At least one of `requires` or `ensures`
   must be present.
 
-- `modifies(x)` declares the caller-visible integer behind `x: &mut T`.
-  Repeat the clause once per exclusive integer input. In a postcondition
+- `modifies(x)` declares the caller-visible scalar behind `x: &mut T`.
+  Repeat the clause once per exclusive integer or boolean input. In a postcondition
   `x` denotes its final value, and `old(x)` denotes its entry value.
 
 ```rust

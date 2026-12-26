@@ -48,6 +48,9 @@ on arithmetic operators) is rejected by `validate_shared_input`.
 
 The shared scalar generator (`cpp_contracts.shared.scalar`) accepts:
 
+- Rust boolean arguments and outputs. The interpreter uses zero and one.
+  Rattle normalizes each byte input with a nonzero test. The theorem
+  quantifies over the two source values. Witnesses use JSON booleans.
 - Unsigned 8-, 16-, 32-, 64- and 128-bit integer parameters and results.
   The Rust adapter also accepts the corresponding signed types. The input
   domain is all bit patterns at the declared width. Signed literals and

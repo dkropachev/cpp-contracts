@@ -1122,7 +1122,7 @@ fn projected_inputs<'tcx>(
         _ => (false, ty),
     };
     match inner.kind() {
-        TyKind::Int(_) | TyKind::Uint(_) if shared => Some(Projection {
+        TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_) if shared => Some(Projection {
             shared, record: false, fields: vec![(name.into(), inner)], variants: vec![],
         }),
         TyKind::Array(element, count) if matches!(element.kind(), TyKind::Int(_) | TyKind::Uint(_)) => {
@@ -1161,7 +1161,7 @@ fn projected_inputs<'tcx>(
             let mut fields = Vec::new();
             for field in &def.non_enum_variant().fields {
                 let field_ty = field.ty(tcx, args).skip_norm_wip();
-                if !matches!(field_ty.kind(), TyKind::Int(_) | TyKind::Uint(_))
+                if !matches!(field_ty.kind(), TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_))
                     || field.name.as_str().starts_with(|c: char| c.is_ascii_digit()) {
                     return None;
                 }
@@ -1265,7 +1265,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         }
         let pid = format!("p{idx}");
         let ty_j = match ty.kind() {
-            TyKind::Ref(_, inner, mode) if mode.is_mut() && matches!(inner.kind(), TyKind::Int(_) | TyKind::Uint(_)) => {
+            TyKind::Ref(_, inner, mode) if mode.is_mut() && matches!(inner.kind(), TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_)) => {
                 let ty = ty_to_json(tcx, *inner);
                 mutable.push(Json::Str(pid.clone()));
                 let value = Json::obj(vec![

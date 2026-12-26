@@ -204,3 +204,24 @@ pub fn discarded(bytes: &[u8; 2], i: usize) -> u8 { let _ = bytes[i]; 0 }
                     self.assertIn("{ p3 } else { p0 }", source)
                 else:
                     self.assertIn("return 0u8", source)
+
+    def test_boolean_entry_and_exit_states_are_constrained_to_bits(self):
+        from cpp_contracts.shared.scalar import generate_counterexample_from_unit
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            unit = self.extract(root, """
+#[contract(modifies(taken),
+           ensures(result == (allow && !old(taken)) && taken == (old(taken) || allow)))]
+pub fn consume(taken: &mut bool, allow: bool) -> bool {
+    if !*taken && allow { *taken = true; true } else { false }
+}
+""")["consume"]
+            project = root / "consume"
+            generate_from_unit(unit, project, root / "rattle", root / "antt")
+            self.assertIn("p0 < 2 → p1 < 2 →", (project / "antt/src/Lib.antt").read_text())
+            source = (project / "src/main.rt").read_text()
+            self.assertIn("p0 != 0u8", source)
+            self.assertIn("verified_state_0(p0: u8, p1: u8) -> u8", source)
+            with self.assertRaisesRegex(ValueError, "boolean"):
+                generate_counterexample_from_unit(unit, project, [2, False], root / "antt")

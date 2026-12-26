@@ -59,7 +59,7 @@ Clang or any C++ tooling.
   restricts the logical tag to the actual variants. Payload reads require
   the corresponding active arm. Unused payloads are universally quantified.
   The representation makes no assumptions about the compiled byte layout.
-- An exclusive integer input supports direct loads and stores. Each return
+- An exclusive integer or boolean input supports direct loads and stores. Each return
   carries every final referent value, including a value unchanged on that
   path. The model relies on valid Rust borrows at entry and accepts no
   alias-producing operations. The source checker proves the return and
