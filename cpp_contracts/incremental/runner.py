@@ -22,6 +22,7 @@ from cpp_contracts.shared.schema import (
 from cpp_contracts.shared.verify import (
     SharedVerificationError,
     _extract_tool_identity,
+    _local_call_proofs,
     _provenance,
     _shared_status,
     _stage_summary,
@@ -166,7 +167,8 @@ def verify_incremental(
     reused_targets = []
     reproved_targets = []
     pending_stores = []
-    work_items = []
+    leaves, callers = [], []
+    by_profile = {}
 
     report = {
         "schema_version": SCHEMA_VERSION,
@@ -222,13 +224,16 @@ def verify_incremental(
             "functions": [],
         }
         report["profiles"].append(p_result)
+        by_profile[pid] = {}
         reusable_set = set(p_sel["reusable_candidates"])
 
         for unit in profile["units"]:
             tid = unit["target_id"]
             key_info = p_sel["proof_input_keys"][tid]
             binding = _provenance(bundle, profile, unit, tool_identity, verifier_before)
+            binding.pop("fingerprint")
             binding["proof_input_key"] = key_info["key"]
+            binding["fingerprint"] = canonical_digest(binding)
             item = {
                 "target_id": tid,
                 "qualified_name": unit["qualified_name"],
@@ -244,6 +249,7 @@ def verify_incremental(
                 "evidence_stages": _stage_summary(unit, {}, proof_scope),
             }
             p_result["functions"].append(item)
+            by_profile[pid][tid] = item
 
             if tool_error:
                 item.update(outcome="tool-error", reason="proof tool unavailable or invalid: " + tool_error)
@@ -264,7 +270,27 @@ def verify_incremental(
                 item.update(outcome="unsupported", reason="dependency closure is " + unit["closure_status"])
                 continue
 
-            if tid in reusable_set:
+            group = callers if unit["source_receipt"].get("expanded_calls") else leaves
+            group.append((pid, unit, key_info, binding, item, tid in reusable_set))
+
+    def _prepare(group):
+        nonlocal cache_hits, cache_misses, skipped_non_ready_or_unsupported
+        work_items = []
+        for pid, unit, key_info, binding, item, reusable in group:
+            tid = unit["target_id"]
+            p_sel = selection["profiles"][pid]
+            # A cached caller cannot make a failed or missing callee valid.
+            # Wait for all leaf cache checks and fresh proofs in this profile.
+            if unit["source_receipt"].get("expanded_calls"):
+                proofs = _local_call_proofs(unit, by_profile[pid], proof_scope)
+                if not proofs:
+                    skipped_non_ready_or_unsupported += 1
+                    item.update(outcome="unsupported", reason="callee proof unavailable in this profile")
+                    continue
+                binding.pop("fingerprint")
+                binding["callee_proofs"] = proofs
+                binding["fingerprint"] = canonical_digest(binding)
+            if reusable:
                 cached, miss_reason = lookup_checked_evidence(
                     evidence_store, key_info, required_proof_scope=proof_scope
                 )
@@ -290,11 +316,13 @@ def verify_incremental(
             cache_misses += 1
             reproved_targets.append([pid, tid])
             work_items.append((pid, unit, key_info, binding, item))
+        return work_items
 
     def _run_one(pid, unit, key_info, binding, item):
         project = directory / binding["fingerprint"]
         try:
-            generate_from_unit(unit, project, tools.rattle_root, tools.antt_root)
+            generate_from_unit(unit, project, tools.rattle_root, tools.antt_root,
+                               callee_proofs=binding.get("callee_proofs"))
             (project / "BUILD.bazel").write_text(rattle_build_file(tools.backend))
         except SharedUnsupported as error:
             item.update(outcome="unsupported", reason=str(error))
@@ -337,7 +365,10 @@ def verify_incremental(
         return None
 
     t_proof_start = time.monotonic()
-    if work_items:
+    for group in (leaves, callers):
+        work_items = _prepare(group)
+        if not work_items:
+            continue
         if max_workers == 1 or len(work_items) == 1:
             for args in work_items:
                 res = _run_one(*args)

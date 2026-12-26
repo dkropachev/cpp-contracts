@@ -659,7 +659,7 @@ class IncrementalSelectionAndReuseTests(unittest.TestCase):
                 )
             self.assertFalse(fresh_store.exists())
 
-            def fake_generate(unit, project, rattle_root, antt_root):
+            def fake_generate(unit, project, rattle_root, antt_root, *, callee_proofs=None):
                 proj = Path(project)
                 (proj / "antt/src").mkdir(parents=True, exist_ok=True)
                 (proj / "src").mkdir(parents=True, exist_ok=True)

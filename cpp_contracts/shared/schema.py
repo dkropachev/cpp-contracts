@@ -649,6 +649,10 @@ def _validate_atomic_event(unit, event, label):
 
 
 def _validate_expanded_calls(receipt, deps, label):
+    # An extracted call graph alone has no expansion proof. Such a graph
+    # can drive affected-unit selection but cannot authorize code emission.
+    if "expanded_calls" not in receipt and not any("dependency_fingerprint" in dep for dep in deps):
+        return
     calls = receipt.get("expanded_calls", [])
     if type(calls) is not list:
         raise SharedSchemaError(f"{label} invalid Rust call receipts")

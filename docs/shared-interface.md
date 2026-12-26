@@ -91,8 +91,10 @@ callee binding digest and its proof stages. For a full proof, each leaf
 requires checked source kernels, Rattle correspondence and a retained
 verdict. A source-only assessment can use a leaf checked by both source
 kernels and remains incomplete. Missing, changed or unsuccessful leaf
-evidence leaves the caller unsupported. Standalone generation and
-incremental checking without these receipts also reject dependent units.
+evidence leaves the caller unsupported. Incremental checking
+finishes the leaf proofs or validates their immutable evidence before looking
+up a caller, even on a warm run. Standalone generation without these receipts
+rejects dependent units.
 
 Any construct outside this fragment (unguarded abnormal outcomes,
 unresolved dependencies, `unsafe`, loops requiring induction, heap,

@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 
+from cpp_contracts.incremental import verify_incremental
 from cpp_contracts.rust_frontend import extract_rust_shared_input
 from cpp_contracts.shared.scalar import generate_counterexample_from_unit, generate_from_unit
 from cpp_contracts.shared.verify import assess_shared_source
@@ -76,6 +77,37 @@ WITNESSES = {
 
 @unittest.skipUnless(TOOLS.antt.is_file() and TOOLS.antt_core.is_file(), "requires pinned proof image")
 class RustSourceProofTests(unittest.TestCase):
+    def test_incremental_caller_waits_for_its_callee(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = make_workspace(root)
+            source = root / "src/lib.rs"
+            source.write_text(CALLS.split("#[contract(ensures(result == x))]")[0])
+
+            def extract():
+                return extract_rust_shared_input(
+                    manifest, package="machine_widths", target_dir=root / "target",
+                    driver_binary=ROOT / "rust/driver/target/debug/cpp-contracts-rustc-driver",
+                )
+
+            def run(name, previous=None):
+                return verify_incremental(
+                    extract, ROOT / "environment/toolchain.lock.json", root / name, TOOLS,
+                    evidence_store=root / "store", previous_index=previous, proof_scope="source-contracts",
+                )
+
+            cold, index = run("cold")
+            self.assertEqual(cold["incremental"]["cache"]["stored"], 2)
+            warm, index = run("warm", index)
+            self.assertEqual(warm["incremental"]["cache"]["hits"], 2)
+            caller = next(f for f in warm["profiles"][0]["functions"] if f["qualified_name"].endswith("::caller"))
+            self.assertTrue(caller["binding"]["callee_proofs"])
+            source.write_text(source.read_text().replace("{ 1 }", "{ 0 }", 1))
+            changed, _ = run("changed", index)
+            self.assertEqual(changed["incremental"]["cache"]["hits"], 0)
+            caller = next(f for f in changed["profiles"][0]["functions"] if f["qualified_name"].endswith("::caller"))
+            self.assertEqual(caller["outcome"], "unsupported")
+
     def test_checked_leaf_required_even_for_discarded_results(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
