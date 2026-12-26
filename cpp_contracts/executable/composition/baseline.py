@@ -29,6 +29,20 @@ def _interface(declaration):
 def inspect_baseline(directory, *, linked=None):
     """Resolve imports in the ten objects and optionally compare baseline ELF bytes."""
     directory = Path(directory).resolve(strict=True)
+    report, selected = _inspect_objects(directory, select_items=linked is not None)
+    for record in report["objects"]:
+        check_path = directory / (record["crate"] + ".rto")
+        if check_path.is_symlink() or not check_path.is_file():
+            raise Refusal("baseline object replaced by symlink or removed during inspection")
+        with check_path.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != record["sha256"]:
+                raise Refusal("baseline object changed during inspection")
+    extra = {} if linked is None else {"placement": compare_placement(selected, linked)}
+    return {**extra, **report, "implementation": _implementation()}
+
+
+def _inspect_objects(directory, *, select_items):
+    """Decode and check the object set independently of the linked ELF bytes."""
     definitions, imports, versions, objects = {}, [], {}, []
     targets = Counter()
     layout = Layout()
@@ -47,7 +61,7 @@ def inspect_baseline(directory, *, linked=None):
             if key in definitions:
                 raise Refusal("duplicate baseline definition " + str(key))
             definitions[key] = (crate, block, index, _interface(declaration))
-            if linked is not None and key[1] in ITEMS:
+            if select_items and key[1] in ITEMS:
                 selected.append((key[1], key[0], crate, definition))
             declared.add(key)
             layout.add(key, bytes(declaration["name"]), definition["contents"])
@@ -95,17 +109,9 @@ def inspect_baseline(directory, *, linked=None):
                       "block": block, "index": index, "declaration": item})
     missing = [{"target": list(key), "references": targets[key]}
                for key in sorted(targets.keys() - definitions.keys()) if key[0] != "Marker"]
-    for record in objects:
-        check_path = directory / (record["crate"] + ".rto")
-        if check_path.is_symlink() or not check_path.is_file():
-            raise Refusal("baseline object replaced by symlink or removed during inspection")
-        with check_path.open("rb") as stream:
-            if hashlib.file_digest(stream, "sha256").hexdigest() != record["sha256"]:
-                raise Refusal("baseline object changed during inspection")
-    extra = {} if linked is None else {"placement": compare_placement(selected, linked)}
-    return {**extra, "kind": "rattle-baseline-declarations-v2", "outcome": "unproved",
-            "implementation": _implementation(), "objects": objects, "imports": edges,
+    return {"kind": "rattle-baseline-declarations-v2", "outcome": "unproved",
+            "objects": objects, "imports": edges,
             "layout_bounds": asdict(layout), "definitions": len(definitions), "references": sum(targets.values()),
             "unresolved_targets": missing, "runtime_start_defined": ("Runtime", "Start") in definitions,
             "pending": ["runtime and loader", "target placement and reachability",
-                        "kernel decoder and ABI correspondence", "compiler origin and optimized linking"]}
+                        "kernel decoder and ABI correspondence", "compiler origin and optimized linking"]}, selected

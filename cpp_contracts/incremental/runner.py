@@ -97,7 +97,7 @@ def verify_incremental(
 ):
     """Run conservative affected-contract verification with bounded concurrency and immutable reuse."""
     from cpp_contracts.verification.backend import backend_identity, rattle_build_file
-    from cpp_contracts.verification.check import ProofTools, _fresh_preset_cache, snapshot
+    from cpp_contracts.verification.check import ProofTools, _fresh_dependency_cache, snapshot
 
     if type(max_workers) is not int or not (1 <= max_workers <= 16):
         raise SharedVerificationError("max_workers must be an integer between 1 and 16")
@@ -376,7 +376,7 @@ def verify_incremental(
     t_proof_start = time.monotonic()
     # A single worker may reuse Bazel dependencies across both passes.
     # Concurrent workers keep independent workspaces and output roots.
-    cache = _fresh_preset_cache(directory, suite=True) if proof_scope == "full" and max_workers == 1 else nullcontext()
+    cache = _fresh_dependency_cache(directory, suite=True) if proof_scope == "full" and max_workers == 1 else nullcontext()
     with cache:
         for group in (leaves, callers):
             work_items = _prepare(group)

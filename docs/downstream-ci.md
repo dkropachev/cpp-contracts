@@ -105,6 +105,15 @@ proof evidence:
    compiler, tool, dependency, or contract change misses and forces fresh
    re-verification.
 
+For a full verification of multiple targets, the shared scalar driver opens
+an empty private Bazel disk cache after extraction and removes it before
+rechecking freshness. The Rust example can build the pinned Rattle libraries
+once for all three functions. Each function keeps its own Bazel output tree,
+AnTT cache, kernel checks, theorem and verdict. The driver checks the captured
+action graph for `no-cache` on every Rattle action for `//:checked`. This
+temporary cache is independent of incremental verification and never supplies
+results to another run.
+
 ## Retained Proof Evidence and Visible Failures
 
 Every verification job uploads its run output directory (`build/contracts-pr` or

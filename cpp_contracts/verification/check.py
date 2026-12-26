@@ -35,27 +35,27 @@ class VerificationError(ValueError):
     pass
 
 
-_preset_cache = ContextVar("preset_cache", default=None)
+_dependency_cache = ContextVar("dependency_cache", default=None)
 
 
 @contextmanager
-def _fresh_preset_cache(directory, *, suite=False):
-    """Share Bazel dependencies only among sibling projects in one fresh run."""
+def _fresh_dependency_cache(directory, *, by_preset=False, suite=False):
+    """Share Bazel dependencies only between projects in this verification."""
     root = Path(directory).resolve()
     with TemporaryDirectory(prefix="bazel-deps-", dir=root.parent) as cache:
-        token = _preset_cache.set((root, cache, suite))
+        token = _dependency_cache.set((root, cache, by_preset, suite))
         try:
             yield
         finally:
-            _preset_cache.reset(token)
+            _dependency_cache.reset(token)
 
 
-def _preset_arguments(project, backend):
-    scope = _preset_cache.get()
+def _dependency_arguments(project, backend):
+    scope = _dependency_cache.get()
     if scope is None:
         return []
-    root, cache, suite = scope
-    if project.parent != (root if suite else root / backend.preset):
+    root, cache, by_preset, suite = scope
+    if project.parent != (root / backend.preset if by_preset else root):
         return []
     # The separate kernel check reads intermediate proof directories that
     # Bazel's default top-level download policy can leave unmaterialized.
@@ -67,8 +67,8 @@ def _preset_arguments(project, backend):
 
 def _bazel_project(project, inputs):
     """Keep each case in a distinct package of a fresh, private suite workspace."""
-    scope = _preset_cache.get()
-    if scope is None or not scope[2] or project.parent != scope[0]:
+    scope = _dependency_cache.get()
+    if scope is None or not scope[3] or project.parent != scope[0]:
         return project, project / "bazel-output", ""
     if not re.fullmatch(r"[a-f0-9]{64}", project.name):
         raise VerificationError("suite package must use the proof binding fingerprint")
@@ -270,13 +270,14 @@ class ProofTools:
         # The Rattle function's contract is the IR interpreter equality. A
         # successful standalone source contract cannot replace this MIR proof.
         if proof_scope == "full":
+            cache_args = _dependency_arguments(project, self.backend)
             workspace, output_root, package = _bazel_project(project, before)
             label = f"//{package}:checked"
             bazel = [self.bazel, "--batch", "--ignore_all_rc_files", "--output_user_root=" + str(output_root)]
             checks["ir_to_rattle_mir"] = invoke(
                 [*bazel,
                  "build", "--repo_contents_cache=", "--define=checked=off",
-                 *_preset_arguments(project, self.backend), *build_resource_arguments(self.build_resources), label],
+                 *cache_args, *build_resource_arguments(self.build_resources), label],
                 workspace, project / "rattle.log", timeout=self.timeout)
         else:
             checks["ir_to_rattle_mir"] = {"status": "unproved", "reason": "source-contract assessment only; MIR was not checked"}
@@ -303,7 +304,8 @@ class ProofTools:
             checks["backend_action_graph"] = capture
             if capture["status"] == "checked":
                 try:
-                    capture["selected_verdict"] = validate_verdict_action_graph(graph, self.backend, package=package)
+                    capture["selected_verdict"] = validate_verdict_action_graph(
+                        graph, self.backend, package=package, require_no_cache=bool(cache_args))
                 except ValueError as error:
                     capture.update(status="tool-error", reason=str(error))
             _check_bazel_inputs(workspace, package, before)

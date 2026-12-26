@@ -31,6 +31,36 @@ class NativeQuerySessionTests(unittest.TestCase):
             self.clang, tu, self.source, queries=QUERIES, transport_id="session-fixture-v1",
             timeout=20, max_bytes=128 * 1024 * 1024, caller=self.caller, session=session)
 
+    def test_embed_guard_skips_only_impossible_buffers(self):
+        with self.clang.parse(self.path, ["-std=c++23"]) as tu:
+            data = self.path.read_bytes()
+            with patch.object(self.clang, "tokenize", wraps=self.clang.tokenize) as tokenize:
+                self.assertEqual(self.clang.embed_candidates(tu, self.path, data), [])
+                tokenize.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "differs from its parsed buffer"):
+                self.clang.embed_candidates(tu, self.path, data.replace(b"1", b"2"))
+
+        for marker in (b"embed", b"??/", b"\\u0065", b"\\U00000065", b"\\N{LATIN SMALL LETTER E}",
+                       b"\\\\", b"\0", b"\xef\xbb\xbf"):
+            with self.subTest(marker=marker):
+                data = b"// " + marker + b"\n"
+                self.path.write_bytes(data)
+                with self.clang.parse(self.path, ["-std=c++23"]) as tu, \
+                        patch.object(self.clang, "tokenize", wraps=self.clang.tokenize) as tokenize:
+                    self.assertEqual(self.clang.embed_candidates(tu, self.path, data), [])
+                    tokenize.assert_called_once()
+
+    def test_embed_guard_keeps_inactive_spliced_directives(self):
+        for split in range(1, len(b"embed")):
+            with self.subTest(split=split):
+                name = b"embed"[:split] + b"\\\n" + b"embed"[split:]
+                data = b'#if 0\n%:' + name + b' "absent.bin"\n#endif\n'
+                self.path.write_bytes(data)
+                with self.clang.parse(self.path, ["-std=c++23"]) as tu:
+                    candidate, = self.clang.embed_candidates(tu, self.path, data)
+                    self.assertEqual(candidate["token_spelling"], "%:")
+                    self.assertEqual(candidate["line"], 2)
+
     def test_preprocessing_resolves_each_filename_again_on_the_next_scan(self):
         header = self.root / "alias.hh"
         self.path.write_text('#include "alias.hh"\n')
@@ -43,13 +73,15 @@ class NativeQuerySessionTests(unittest.TestCase):
                 if name == "second.hh":
                     header.unlink()
                     header.symlink_to(name)
-                with patch.object(self.source, "path", wraps=self.source.path) as resolve:
+                with (patch.object(self.source, "path", wraps=self.source.path) as resolve,
+                      patch.object(self.clang, "getFileName", wraps=self.clang.getFileName) as lookup):
                     record = native_roles.replay._preprocessing(self.clang, tu, self.source)
                 locations = [item["location"] for item in record["macro_expansions"]]
                 self.assertEqual([point["file"] for point in locations], [name, name])
                 self.assertNotEqual(locations[0]["offset"], locations[1]["offset"])
                 extent, = record["skipped_ranges"]
                 self.assertEqual([extent[side]["file"] for side in ("begin", "end")], [name, name])
+                lookup.assert_called_once()
                 resolve.assert_called_once_with(str(header))
 
     def test_one_immutable_preparation_but_every_query_revalidates(self):
@@ -94,6 +126,47 @@ class NativeQuerySessionTests(unittest.TestCase):
         self.assertEqual(sum(label == "snapshot" for label, _ in checks), 5)
         self.assertEqual(sum(label == "preprocessing" for label, _ in checks), 5)
         print("QUERY SESSION PREPARATION TIMINGS", timings, "PER-QUERY CHECKS", checks)
+
+    def test_discovery_only_preprocesses_but_closed_replay_checks_the_full_tu(self):
+        header = self.root / "included.hh"
+        header.write_text('#pragma once\n[[deprecated("old")]] int old_api();\n')
+        (self.root / "available.hh").write_text("// probe only\n")
+        (self.root / "alias.hh").symlink_to("available.hh")
+        self.path.write_text(
+            '#include "included.hh"\n'
+            '#if __has_include("alias.hh") && !__has_include("absent.hh")\n'
+            'int selected() { return old_api(); }\n'
+            '#endif\n')
+        phases = {}
+        run = native_roles.replay._run
+
+        def observe(command, **options):
+            result = run(command, **options)
+            if "-MF" in command:
+                deps = Path(command[command.index("-MF") + 1]).read_bytes()
+                phases[options["phase"]] = command, deps
+            return result
+
+        with self.clang.parse(self.path, ["-std=c++23", "-Wall"]) as tu:
+            with native_roles._QuerySession(self.clang, tu, self.source) as session, \
+                    patch.object(native_roles.replay, "_run", observe):
+                receipt = self.query(tu, session)["receipt"]
+        discovery, paths = phases["native role dependency discovery"]
+        closed, verified = phases["native role closed dependency replay"]
+        self.assertIn("-M", discovery)
+        self.assertNotIn("-fsyntax-only", discovery)
+        self.assertIn("-fsyntax-only", closed)
+        self.assertIn("-MD", closed)
+        self.assertEqual(paths, verified)
+        self.assertEqual([item["path"] for item in receipt["driver_only_dependencies"]], ["available.hh"])
+        self.assertTrue(any("deprecated" in line for line in receipt["compilation_diagnostics"]))
+
+    def test_dependency_only_discovery_cannot_mask_a_warning_promoted_to_error(self):
+        self.path.write_text('#warning bad input\nint selected() { return 1; }\n')
+        with self.clang.parse(self.path, ["-std=c++23", "-Werror"]) as tu:
+            with native_roles._QuerySession(self.clang, tu, self.source) as session:
+                with self.assertRaisesRegex(native_roles.NativeReplayError, "bad input"):
+                    self.query(tu, session)
 
     def reparse(self, tu, contents=None):
         # Direct official CAPI test only: production exposes no reparse API and

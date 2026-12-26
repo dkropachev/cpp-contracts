@@ -9,7 +9,6 @@ from ..rust_frontend import extract_rust_shared_input
 from ..rust_frontend.inventory import inventory_from_bundle
 from ..shared.schema import canonical_digest
 from ..shared.verify import verify_shared_source
-from ..verification.check import _fresh_preset_cache
 from .provenance import assert_build_directory_path
 from .runner import Suite, SuiteError, _check_negative, _check_positive
 
@@ -87,10 +86,10 @@ def run_rust_suite(suite, manifest_path, toolchain_lock, output_directory, tools
             raise SuiteError(f"missing selected Rust definitions: {sorted(expected - found)}")
         return bundle
 
-    with _fresh_preset_cache(output / "verification", suite=True):
-        verification = verify_shared_source(
-            extract, toolchain_lock, output / "verification", tools, counterexamples=counterexamples,
-        )
+    verification = verify_shared_source(
+        extract, toolchain_lock, output / "verification", tools,
+        counterexamples=counterexamples, suite_workspace=True,
+    )
     if implementation != _implementation() or canonical_digest(plan) != plan_hash:
         raise SuiteError("suite implementation or plan changed during verification")
     bundle = read_json(output / "verification/shared-input.json")

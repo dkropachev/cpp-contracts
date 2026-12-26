@@ -15,7 +15,7 @@ from cpp_contracts.suites import Case, Suite, SuiteError
 from cpp_contracts.suites.rust import _check_case, run_rust_suite
 from cpp_contracts.verification import ProofTools
 from cpp_contracts.verification.check import (
-    _bazel_project, _check_bazel_inputs, _fresh_preset_cache, _preset_arguments,
+    _bazel_project, _check_bazel_inputs, _fresh_dependency_cache, _dependency_arguments,
     snapshot, VerificationError,
 )
 from cpp_contracts.verification.backend import validate_verdict_action_graph
@@ -123,17 +123,17 @@ pub fn pending(a: u32) -> u32 { a }
 
     def test_build_cache_is_scoped_to_fresh_suite(self):
         root = self.root / "projects"
-        with _fresh_preset_cache(root, suite=True):
-            args = _preset_arguments(root / "first", self.tools.backend)
-            self.assertEqual(args, _preset_arguments(root / "second", self.tools.backend))
-            self.assertEqual([], _preset_arguments(root.parent / "other", self.tools.backend))
+        with _fresh_dependency_cache(root, suite=True):
+            args = _dependency_arguments(root / "first", self.tools.backend)
+            self.assertEqual(args, _dependency_arguments(root / "second", self.tools.backend))
+            self.assertEqual([], _dependency_arguments(root.parent / "other", self.tools.backend))
             cache = Path(args[0].removeprefix("--repository_cache=")).parent
             self.assertTrue(cache.is_dir())
         self.assertFalse(cache.exists())
 
     def test_suite_builds_distinct_packages_and_checks_both_input_copies(self):
         root = self.root / "workspace-root"
-        with _fresh_preset_cache(root, suite=True):
+        with _fresh_dependency_cache(root, suite=True):
             workspace = None
             for digit in ("1", "2"):
                 project = root / (digit * 64)

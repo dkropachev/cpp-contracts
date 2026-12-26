@@ -194,7 +194,7 @@ def _semantic_read_guard(clang, tu, source, buffers, arguments, driver, timeout,
     """
     candidates = {}
     for filename, data in buffers.items():
-        found = clang.embed_candidates(tu, filename, len(data))
+        found = clang.embed_candidates(tu, filename, data)
         if found:
             for location in found:
                 end = location["token_end"]
@@ -445,13 +445,12 @@ def _capture_query(clang, tu, source, *, queries, transport_id, timeout, max_byt
     # targets even when they were not included. Freeze this availability
     # closure as data, then require an exact original-buffer/preprocessing
     # replay. Never discover availability paths by interpreting C++ text.
-    # Discovery freezes original parsed bytes while permitting the native
-    # collector to observe additional filesystem availability. Its output is
-    # not semantic evidence: every use below requires the same byte-verified fallthrough:false
-    # overlay, proven original CAPI replay and a fresh exact native read closure.
+    # Discovery needs only dependency paths, including system headers. -M
+    # suppresses warnings, so the closed replay below still runs a full
+    # syntax check and compares both diagnostics and the exact file set.
     with replay._buffer_overlay(tu, source, buffers, max_bytes, fallthrough=True) as (root, overlay, _):
         native_dependencies = root / "dependencies.d"
-        replay._run([driver["path"], *arguments, "-ivfsoverlay", str(overlay), "-fsyntax-only", "-MD", "-MF", str(native_dependencies),
+        replay._run([driver["path"], *arguments, "-ivfsoverlay", str(overlay), "-M", "-MF", str(native_dependencies),
                      "-MT", "cpp-contracts-native-ast", str(filename)],
                     directory=source.working_directory, timeout=timeout, limit=65536,
                     phase="native role dependency discovery")

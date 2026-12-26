@@ -199,9 +199,11 @@ def main():
         if resources["status"] != "passed":
             raise ValueError("host resource preflight failed: " + "; ".join(resources["failures"]))
         cpus = min(4, int(resources["effective_cpus"]))
-        # Leave room for the JVM and keep large library theorems exclusive.
-        # Only overlap smaller actions on a full four-CPU codegen runner.
-        parallel = options.proof_selection == "codegen" and cpus == 4
+        # The pinned core and std theorems each reserve 10665 MB, so the
+        # 8192 MB budget only allows smaller actions to overlap.
+        parallel = cpus == 4 and options.proof_selection in {
+            "codegen", "cli-positive", "cli-violation", "source-freshness", "tool-freshness",
+        }
         jobs, memory_mb = (2, 8192) if parallel else (1, 12000)
         if command(["docker", "image", "inspect", options.image, "--format", "{{.Id}}"] ) != IMAGE_ID:
             raise ValueError("proof image config differs from the accepted image")

@@ -407,6 +407,18 @@ inline std::function<void()> callback([] {});
                    if entry["qualified_name"] == "Constructor::Constructor"}
         self.assertEqual(len(old_ids & new_ids), 1)
 
+    def test_cursor_kind_spelling_is_reused_only_within_one_clang_binding(self):
+        file = self.root / "src/first.cc"
+        file.write_text("int first(); int second(); int value;\n")
+        for clang in (Clang(), Clang()):
+            with patch.object(clang, "getCursorKindSpelling", wraps=clang.getCursorKindSpelling) as spell:
+                for _ in range(2):
+                    with clang.parse(file, ["-std=c++23"]) as tu:
+                        kinds = [clang.kind(node) for node in clang.children(clang.getTranslationUnitCursor(tu.handle))
+                                 if clang.string(clang.getCursorSpelling(node)) in {"first", "second", "value"}]
+                        self.assertEqual(kinds, ["FunctionDecl", "FunctionDecl", "VarDecl"])
+                self.assertEqual(spell.call_count, 2)
+
     def test_constructor_failures_dispose_native_resources(self):
         clang = Clang()
         with patch.object(clang, "createIndex", wraps=clang.createIndex) as create:
