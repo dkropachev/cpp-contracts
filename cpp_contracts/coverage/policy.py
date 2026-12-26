@@ -9,6 +9,7 @@ import subprocess
 
 from cpp_contracts.contracts import lint, scaffold
 from cpp_contracts.inventory import SourceContext
+from cpp_contracts.inventory.extract import EXCLUDED_PARTS
 
 
 class CoverageError(ValueError):
@@ -26,14 +27,24 @@ def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
+def _profile_summary(profiles):
+    return {
+        "declared_profiles": [p["id"] for p in profiles],
+        "examined_profiles": [p["id"] for p in profiles if p["status"] == "inventoried"],
+        "unexamined_profiles": [p["id"] for p in profiles if p["status"] != "inventoried"],
+    }
+
+
 def source_files(report):
     """Audit actual in-scope files, including files absent from the compile DB."""
     root = Path(report["source_root"]).resolve()
     scope = report["scope"]
+    excluded = set(scope.get("excluded_path_components", ()))
+    if excluded != EXCLUDED_PARTS:
+        raise CoverageError("inventory excluded_path_components differs from agreed exclusion policy")
     context = SourceContext(root, scope["include_prefixes"], exclude_prefixes=scope.get("exclude_prefixes", ()))
     extensions = {".h", ".hh", ".hpp", ".hxx", ".c", ".cc", ".cpp", ".cxx"}
     result = []
-    excluded = set(scope["excluded_path_components"])
     for directory, directories, filenames in os.walk(root):
         directories[:] = [name for name in directories if name not in excluded and name != ".git"]
         for filename in filenames:
@@ -49,6 +60,12 @@ def snapshot(report, checked):
     profiles = report["profiles"]
     if not profiles or len({p["id"] for p in profiles}) != len(profiles):
         raise CoverageError("requires distinct declared profiles")
+    definitions = report.get("profile_definitions")
+    if isinstance(definitions, dict) and "dialects" in definitions and "modes" in definitions:
+        expected_declared = {f"{dialect}-{mode}" for dialect in definitions["dialects"]
+                             for mode in definitions["modes"]}
+        if {p["id"] for p in profiles} != expected_declared:
+            raise CoverageError("inventory profiles differ from declared profile definitions")
     if not any(p["status"] == "inventoried" for p in profiles):
         raise CoverageError("no inventoried profiles")
     if any(p["status"] not in {"inventoried", "unexamined"} for p in profiles):
@@ -69,6 +86,8 @@ def snapshot(report, checked):
     functions = []
     type_inputs = {}
     for item in checked["types"]:
+        if item.get("proof_status", "unproved") != "unproved":
+            raise CoverageError("type contract lint cannot assert proved status")
         type_inputs.setdefault(item["profile_id"], []).append(item)
     type_fingerprints = {p["id"]: digest(type_inputs.get(p["id"], [])) for p in profiles}
     for profile in profiles:
@@ -77,14 +96,18 @@ def snapshot(report, checked):
             if entry["id"] in identifiers:
                 raise CoverageError("duplicate inventory identity")
             identifiers.add(entry["id"])
-            if entry["classification"] not in {"definition", "declaration-only", "defaulted", "deleted"}:
+            if entry.get("classification") not in {"definition", "declaration-only", "defaulted", "deleted"}:
                 raise CoverageError("function requires explicit inventory classification")
+            if entry.get("annotation_required") is not True:
+                raise CoverageError("inventoried function must require annotation")
             key = (profile["id"], entry["id"])
             item = contracts.pop(key, None)
             if item is None:
                 raise CoverageError("missing canonical function/profile contract")
             if item["status"] not in {"pending", "ready"}:
                 raise CoverageError("unknown annotation state")
+            if item.get("proof_status", "unproved") != "unproved":
+                raise CoverageError("contract lint cannot assert proved status")
             if any(item[field] != entry[field] for field in ("source_fingerprint", "dependency_fingerprint")):
                 raise CoverageError("lint and source fingerprints differ")
             # Type contracts, handwritten proof bytes and typed models are inputs,
@@ -115,7 +138,8 @@ def snapshot(report, checked):
                                "function_count": len(profile["functions"]),
                                "unobserved_source_files": [name for name in files if name not in observed]})
     return {"source_revision": report.get("source_revision"), "source_dirty": report.get("source_dirty"),
-            "profile_definitions": report["profile_definitions"], "profiles": scope_profiles,
+            "profile_definitions": report["profile_definitions"],
+            **_profile_summary(scope_profiles), "profiles": scope_profiles,
             "scope": report["scope"], "source_files": files, "functions": functions,
             "toolchain_fingerprint": report["toolchain"]["lock_fingerprint"]}
 
@@ -178,7 +202,7 @@ def _check(report, baseline, *, library, lint_results=None):
         return {"schema_version": 1, "kind": "annotation-coverage", "status": "failed",
                 "diagnostics": checked["diagnostics"], "lint": checked,
                 "scope": report["scope"], "profile_definitions": report["profile_definitions"],
-                "profiles": failed_profiles,
+                **_profile_summary(failed_profiles), "profiles": failed_profiles,
                 "whole_library_status": report["scope"]["whole_library_status"],
                 "annotation_completeness": "unknown", "proof_status": "unproved", "functions": [],
                 "limits": list(_LIMITS)}

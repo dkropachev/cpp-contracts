@@ -7,9 +7,9 @@ it caches neither annotation decisions nor an ambient filesystem assumption.
 
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-import copy
 import gzip
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -82,9 +82,18 @@ def _query(*args, **kwargs):
     result = _BASE_QUERY(*args, **kwargs)
     session = _current_session()
     if session:
-        native_roles._check_query_result(result)
-        session._retain(result)
+        session._retain(result, verify_query=True)
     return result
+
+
+def _fd_identity(value):
+    return (value.st_dev, value.st_ino, value.st_mode, value.st_size,
+            value.st_mtime_ns, value.st_ctime_ns)
+
+
+def _clone_metadata(value):
+    """Deep-copy plain JSON metadata trees without copy.deepcopy overhead."""
+    return json.loads(json.dumps(value, allow_nan=False))
 
 
 def _fits_batch(rows):
@@ -120,16 +129,21 @@ def _fits_batch(rows):
 
 
 def _receipt_chunks(value):
-    """Preserve canonical byte order while batching materialized receipt arrays."""
-    if type(value) is dict and all(type(key) is str for key in value):
-        yield b"{"
-        for index, key in enumerate(sorted(value)):
-            if index:
-                yield b","
-            yield json.dumps(key).encode()
-            yield b":"
-            yield from _receipt_chunks(value[key])
-        yield b"}"
+    """Preserve canonical byte order while batching materialized receipt arrays and small plain dicts."""
+    if type(value) is dict:
+        if len(value) <= 16 and _fits_batch((value,)):
+            yield json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        elif all(type(key) is str for key in value):
+            yield b"{"
+            for index, key in enumerate(sorted(value)):
+                if index:
+                    yield b","
+                yield json.dumps(key).encode()
+                yield b":"
+                yield from _receipt_chunks(value[key])
+            yield b"}"
+        else:
+            yield from canonical_chunks(value)
     elif type(value) is list:
         yield b"["
         for start in range(0, len(value), 128):
@@ -155,7 +169,7 @@ def _receipt_digest(value):
     return result.hexdigest()
 
 
-def _context(receipt):
+def _check_context_schema(receipt):
     if not isinstance(receipt, dict) or type(receipt.get("schema_version")) is not int or receipt["schema_version"] != 1:
         raise AnnotationSessionError("unknown source guard receipt schema")
     extra = {"facts_fingerprint", "macro_owner_evidence"} if receipt.get("kind") == "native-associated-roles" else set()
@@ -165,8 +179,47 @@ def _context(receipt):
     accepted = (required, required | {"macro_owner_evidence"}) if extra else (required,)
     if set(receipt) not in accepted or not _CONTEXT <= set(receipt):
         raise AnnotationSessionError("unknown source guard receipt fields")
-    if receipt["fingerprint"] != _receipt_digest({k: v for k, v in receipt.items() if k != "fingerprint"}):
+
+
+def _context_and_digest(receipt):
+    """Verify the receipt seal and hash its canonical context projection in one pass."""
+    _check_context_schema(receipt)
+    seal = hashlib.sha256()
+    context = hashlib.sha256()
+    seal.update(b"{")
+    context.update(b"{")
+    seal_sep = False
+    context_sep = False
+    for key in sorted(receipt):
+        in_seal = key != "fingerprint"
+        in_context = key in _CONTEXT
+        if not in_seal and not in_context:
+            continue
+        key_bytes = json.dumps(key).encode() + b":"
+        if in_seal:
+            if seal_sep:
+                seal.update(b",")
+            seal_sep = True
+            seal.update(key_bytes)
+        if in_context:
+            if context_sep:
+                context.update(b",")
+            context_sep = True
+            context.update(key_bytes)
+        for chunk in _receipt_chunks(receipt[key]):
+            if in_seal:
+                seal.update(chunk)
+            if in_context:
+                context.update(chunk)
+    seal.update(b"}")
+    context.update(b"}")
+    if receipt["fingerprint"] != seal.hexdigest():
         raise AnnotationSessionError("source guard receipt seal differs")
+    return context.hexdigest()
+
+
+def _context(receipt):
+    _context_and_digest(receipt)
     return {key: receipt[key] for key in sorted(_CONTEXT)}
 
 
@@ -190,6 +243,7 @@ class AnnotationSession:
         self._contexts = []
         self._captures = []
         self._operations = []
+        self._last_retained = None
         self._entered = False
         self._failure = None
 
@@ -241,8 +295,8 @@ class AnnotationSession:
             if profile["translation_units"] is not self._tu_arrays[index]:
                 raise AnnotationSessionError("original TU journal was replaced")
             value["profiles"].append({k: v for k, v in profile.items() if k != "translation_units"})
-        return stream_digest({"artifact": self._stored.manifest_hash, "working_report": value,
-                              "parsed_commands": self._locators})
+        return _receipt_digest({"artifact": self._stored.manifest_hash, "working_report": value,
+                                "parsed_commands": self._locators})
 
     def _check(self):
         if self._failure is not None:
@@ -255,41 +309,40 @@ class AnnotationSession:
             raise AnnotationSessionError("annotation session ownership, context or implementation changed")
         self._stored.check_current()
         for path, (fd, before, expected) in self._fds.items():
-            current = os.fstat(fd)
-            identity = lambda s: (s.st_dev, s.st_ino, s.st_mode, s.st_size, s.st_mtime_ns, s.st_ctime_ns)
-            h = hashlib.sha256()
+            if (_fd_identity(os.fstat(fd)) != before
+                    or _fd_identity(os.stat(path, follow_symlinks=False)) != before):
+                raise AnnotationSessionError("source input changed, including mutate/restore: " + str(path))
             with os.fdopen(os.dup(fd), "rb") as f:
                 f.seek(0)
-                while chunk := f.read(1024 * 1024):
-                    h.update(chunk)
-            if identity(current) != before or identity(os.stat(path, follow_symlinks=False)) != before or h.hexdigest() != expected:
-                raise AnnotationSessionError("source input changed, including mutate/restore: " + str(path))
-        if self._metadata is not None and stream_digest(self._metadata) != self._metadata_hash:
+                if hashlib.file_digest(f, "sha256").hexdigest() != expected:
+                    raise AnnotationSessionError("source input changed, including mutate/restore: " + str(path))
+        if self._metadata is not None and _receipt_digest(self._metadata) != self._metadata_hash:
             raise AnnotationSessionError("sealed source metadata changed")
-        if self._metadata is not None and stream_digest(self._contexts) != self._contexts_hash:
+        if self._metadata is not None and _receipt_digest(self._contexts) != self._contexts_hash:
             raise AnnotationSessionError("sealed source contexts changed")
 
     def _hold_file(self, path, expected):
-        path = Path(path).resolve(strict=True)
-        if path in self._fds:
-            if self._fds[path][2] != expected:
+        resolved = os.path.realpath(path, strict=True)
+        existing = self._fds.get(resolved)
+        if existing is not None:
+            if existing[2] != expected:
                 raise AnnotationSessionError("conflicting original input bytes")
             return
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        fd = os.open(resolved, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         value = os.fstat(fd)
         if not stat.S_ISREG(value.st_mode):
             os.close(fd)
             raise AnnotationSessionError("input is not a regular file")
-        self._fds[path] = (fd, (value.st_dev, value.st_ino, value.st_mode, value.st_size,
-                               value.st_mtime_ns, value.st_ctime_ns), expected)
+        self._fds[resolved] = (fd, _fd_identity(value), expected)
 
     def _hold(self, source, receipt):
-        for item in receipt["dependencies"] + receipt["driver_only_dependencies"]:
+        root = str(source.root)
+        for item in itertools.chain(receipt["dependencies"], receipt["driver_only_dependencies"]):
             # Receipts use source-root-relative paths, not raw driver paths
             # relative to the original build working directory.
-            self._hold_file(source.root / item["path"], item["sha256"])
+            self._hold_file(os.path.join(root, item["path"]), item["sha256"])
         backend = self._report["toolchain"]["native_role_backend"]
-        for item in [*receipt["toolchain"].values(), backend["executable"], *backend["libraries"]]:
+        for item in itertools.chain(receipt["toolchain"].values(), (backend["executable"],), backend["libraries"]):
             self._hold_file(item["path"], item["sha256"])
 
     def _source(self, command):
@@ -323,7 +376,7 @@ class AnnotationSession:
         # documents remain in the artifact and retained capture files.
         if not isinstance(receipt, dict) or receipt.get("kind") != "native-associated-roles":
             raise AnnotationSessionError("source recovery requires native-associated-roles evidence")
-        self._contexts.append(_receipt_digest(_context(receipt)))
+        self._contexts.append(_context_and_digest(receipt))
         self._hold(source, receipt)
 
     def _capture(self, clang, tu, source):
@@ -352,23 +405,30 @@ class AnnotationSession:
             command = self._command(index)
             source = self._source(command)
             with clang.parse(Path(self._report["source_root"]) / command["file"], command["arguments"]) as tu:
+                self._last_retained = None
                 actual = self._capture(clang, tu, source)
-                if _receipt_digest(_context(actual["receipt"])) != expected:
+                retained, self._last_retained = self._last_retained, None
+                if (retained is not None and retained[0] is actual["receipt"]
+                        and retained[1] == actual["receipt"].get("fingerprint")):
+                    actual_context_digest = retained[2]
+                else:
+                    actual_context_digest = _context_and_digest(actual["receipt"])
+                if actual_context_digest != expected:
                     raise AnnotationSessionError("current native source context differs from recovered types")
                 self._hold(source, actual["receipt"])
             del command, actual
         self._check()
 
     def _types(self, report, library):
-        self._check()
-        if report is not self._report or library != self.library:
-            raise AnnotationSessionError("source types requested for another report/library")
         if self._metadata is None:
+            self._check()
+            if report is not self._report or library != self.library:
+                raise AnnotationSessionError("source types requested for another report/library")
             for index in range(len(self._locators)):
                 receipt = self._command(index).get("native_roles")
                 if not isinstance(receipt, dict) or receipt.get("kind") != "native-associated-roles":
                     raise AnnotationSessionError("source recovery requires native-associated-roles evidence")
-                _context(receipt)
+                _context_and_digest(receipt)
                 del receipt
             self._recovering = True
             try:
@@ -377,30 +437,120 @@ class AnnotationSession:
                 self._recovering = False
             if len(self._contexts) != len(self._locators):
                 raise AnnotationSessionError("incomplete original source recovery")
-            self._metadata = copy.deepcopy(recovered)
-            self._metadata_hash = stream_digest(self._metadata)
-            self._contexts_hash = stream_digest(self._contexts)
+            self._metadata = _clone_metadata(recovered)
+            self._metadata_hash = _receipt_digest(self._metadata)
+            self._contexts_hash = _receipt_digest(self._contexts)
+            self._check()
         else:
+            if self._failure is not None:
+                raise AnnotationSessionError("annotation session previously failed: " + self._failure)
+            if report is not self._report or library != self.library:
+                raise AnnotationSessionError("source types requested for another report/library")
             self._validate_sources()
-        self._check()
-        return copy.deepcopy(self._metadata)
+        return _clone_metadata(self._metadata)
 
-    def _retain(self, result):
+    def _retain(self, result, *, verify_query=False):
+        if verify_query:
+            if (not isinstance(result, dict) or set(result) != {"raw_output", "receipt"}
+                    or not isinstance(result["raw_output"], bytes) or not isinstance(result["receipt"], dict)):
+                raise native_roles.NativeRoleError("native query historical result has an unknown schema")
+            receipt = result["receipt"]
+            if (set(receipt) != native_roles._QUERY_RECEIPT_FIELDS
+                    or receipt.get("kind") != "native-query-transaction"
+                    or type(receipt.get("schema_version")) is not int or receipt["schema_version"] != 1):
+                raise native_roles.NativeRoleError("native query historical receipt has an unknown schema")
+            if receipt["raw_output_sha256"] != hashlib.sha256(result["raw_output"]).hexdigest():
+                raise native_roles.NativeRoleError("native query historical raw bytes or receipt fingerprint differ")
         index = len(self._captures) + 1
         paths = {}
-        for suffix in ("raw.gz", "receipt.json.gz"):
-            path = self.output / f"{index:06d}.{suffix}"
-            with path.open("xb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", mtime=0) as stream:
-                if suffix == "raw.gz":
-                    stream.write(result["raw_output"])
-                else:
-                    total = 0
-                    for encoded in _receipt_chunks(result["receipt"]):
-                        total += len(encoded)
+        raw_path = self.output / f"{index:06d}.raw.gz"
+        receipt_path = self.output / f"{index:06d}.receipt.json.gz"
+        with raw_path.open("xb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", mtime=0, compresslevel=1) as stream:
+            stream.write(result["raw_output"])
+        paths["raw.gz"] = raw_path.name
+        if verify_query:
+            receipt = result["receipt"]
+            seal = hashlib.sha256()
+            context = hashlib.sha256()
+            seal.update(b"{")
+            context.update(b"{")
+            seal_sep = False
+            context_sep = False
+            total = 0
+            buffer = bytearray()
+            try:
+                with receipt_path.open("xb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", mtime=0, compresslevel=1) as stream:
+                    def emit(chunk, in_seal, in_context):
+                        nonlocal total
+                        total += len(chunk)
                         if total > 128 * 1024 * 1024:
+                            if buffer:
+                                stream.write(buffer)
+                                buffer.clear()
                             raise AnnotationSessionError("session receipt exceeds retained artifact bound")
-                        stream.write(encoded)
-            paths[suffix] = path.name
+                        if in_seal:
+                            seal.update(chunk)
+                        if in_context:
+                            context.update(chunk)
+                        buffer.extend(chunk)
+                        if len(buffer) >= 65536:
+                            stream.write(buffer)
+                            buffer.clear()
+
+                    emit(b"{", False, False)
+                    for key_index, key in enumerate(sorted(receipt)):
+                        if key_index:
+                            emit(b",", False, False)
+                        in_seal = key != "fingerprint"
+                        in_context = key in _CONTEXT
+                        if in_seal:
+                            if seal_sep:
+                                seal.update(b",")
+                            seal_sep = True
+                        if in_context:
+                            if context_sep:
+                                context.update(b",")
+                            context_sep = True
+                        emit(json.dumps(key).encode(), in_seal, in_context)
+                        emit(b":", in_seal, in_context)
+                        for encoded in _receipt_chunks(receipt[key]):
+                            emit(encoded, in_seal, in_context)
+                    emit(b"}", False, False)
+                    if buffer:
+                        stream.write(buffer)
+                        buffer.clear()
+            except (TypeError, ValueError) as error:
+                if isinstance(error, AnnotationSessionError):
+                    raise
+                raw_path.unlink(missing_ok=True)
+                receipt_path.unlink(missing_ok=True)
+                raise native_roles.NativeRoleError("native query historical receipt is malformed") from error
+            seal.update(b"}")
+            context.update(b"}")
+            if receipt["fingerprint"] != seal.hexdigest():
+                raw_path.unlink(missing_ok=True)
+                receipt_path.unlink(missing_ok=True)
+                raise native_roles.NativeRoleError("native query historical raw bytes or receipt fingerprint differ")
+            self._last_retained = (receipt, receipt["fingerprint"], context.hexdigest())
+        else:
+            with receipt_path.open("xb") as raw, gzip.GzipFile(fileobj=raw, mode="wb", mtime=0, compresslevel=1) as stream:
+                total = 0
+                buffer = bytearray()
+                for encoded in _receipt_chunks(result["receipt"]):
+                    total += len(encoded)
+                    if total > 128 * 1024 * 1024:
+                        if buffer:
+                            stream.write(buffer)
+                            buffer.clear()
+                        raise AnnotationSessionError("session receipt exceeds retained artifact bound")
+                    buffer.extend(encoded)
+                    if len(buffer) >= 65536:
+                        stream.write(buffer)
+                        buffer.clear()
+                if buffer:
+                    stream.write(buffer)
+                    buffer.clear()
+        paths["receipt.json.gz"] = receipt_path.name
         self._captures.append({"index": index, "files": paths, "fingerprint": result["receipt"]["fingerprint"],
                                "raw_output_sha256": result["receipt"]["raw_output_sha256"]})
 
@@ -411,7 +561,7 @@ class AnnotationSession:
                    "source_contexts_fingerprint": getattr(self, "_contexts_hash", None),
                    "metadata_recoveries": int(self._metadata is not None),
                    "captures": self._captures, "operations": self._operations, "error": error}
-        receipt["fingerprint"] = stream_digest(receipt)
+        receipt["fingerprint"] = _receipt_digest(receipt)
         temporary = self.output / "transaction.json.writing"
         total = 0
         with temporary.open("wb") as stream:
@@ -445,7 +595,7 @@ class AnnotationSession:
             self._validate_sources()
             if self._annotation_state() != after:
                 raise AnnotationSessionError("annotation inputs changed during source validation")
-            self._operations.append({"operation": name, "result_fingerprint": stream_digest(result),
+            self._operations.append({"operation": name, "result_fingerprint": _receipt_digest(result),
                                      "source_metadata_fingerprint": self._metadata_hash,
                                      "annotations_before": before, "annotations_after": after})
             self._receipt("incomplete")
