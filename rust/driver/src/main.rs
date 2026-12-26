@@ -222,6 +222,7 @@ enum SymVal {
     Expr(Json),
     Mutable { parameter: String, value: Json },
     Array { shared: bool, elements: Vec<Json> },
+    ByteSlice { length: Json, bytes: BTreeMap<u128, Json> },
     // A non-escaping parameter. Only integer fields and shared reads are
     // permitted. Replacing a field updates the path-local symbolic store.
     Projected { shared: bool, record: bool, values: Vec<Json> },
@@ -298,6 +299,19 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
     }
 
     fn eval_place(&mut self, place: &Place<'tcx>, env: &HashMap<Local, SymVal>, span: Span) -> Result<Json, String> {
+        if let Some(SymVal::ByteSlice { bytes, .. }) = env.get(&place.local) {
+            if let [mir::ProjectionElem::Deref, mir::ProjectionElem::Index(i)] = place.projection.as_ref() {
+                let index = self.eval_place(&Place::from(*i), env, span)?;
+                if let Json::Obj(node) = index {
+                    if let Some(Json::Uint(offset)) = node.get("value") {
+                        if let Some(value) = bytes.get(offset) {
+                            return Ok(value.clone());
+                        }
+                    }
+                }
+            }
+            return Err("byte slice reads require a statically known offset".into());
+        }
         if let Some(SymVal::Array { shared, elements }) = env.get(&place.local) {
             use mir::ProjectionElem::{Deref, Index};
             let index = match (*shared, place.projection.as_ref()) {
@@ -383,7 +397,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             match sym {
                 SymVal::Expr(e) => return Ok(e.clone()),
                 SymVal::Discriminant { tag, .. } => return Ok(tag.clone()),
-                SymVal::Array { .. } | SymVal::Projected { .. } | SymVal::Enum { .. } | SymVal::Mutable { .. } => unreachable!(),
+                SymVal::ByteSlice { .. } | SymVal::Array { .. } | SymVal::Projected { .. } | SymVal::Enum { .. } | SymVal::Mutable { .. } => unreachable!(),
                 SymVal::CheckedTuple { .. } => return Err("unexpected direct read of checked-overflow tuple".into()),
             }
         }
@@ -439,8 +453,29 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
         }
     }
 
+    fn slice_length(op: &Operand<'tcx>, env: &HashMap<Local, SymVal>) -> Result<Json, String> {
+        if let Operand::Copy(place) | Operand::Move(place) = op {
+            if place.projection.is_empty() {
+                if let Some(SymVal::ByteSlice { length, .. }) = env.get(&place.local) {
+                    return Ok(length.clone());
+                }
+            }
+        }
+        Err("metadata requires a supported byte slice".into())
+    }
+
     fn eval_rvalue(&mut self, rvalue: &Rvalue<'tcx>, target_ty: Ty<'tcx>, env: &HashMap<Local, SymVal>, span: Span) -> Result<SymVal, String> {
         match rvalue {
+            Rvalue::Ref(_, mir::BorrowKind::Shared, place)
+                if matches!(place.projection.as_ref(), [mir::ProjectionElem::Deref]) => {
+                match env.get(&place.local) {
+                    Some(slice @ SymVal::ByteSlice { .. }) => Ok(slice.clone()),
+                    _ => Err("unmodelled shared reborrow".into()),
+                }
+            }
+            Rvalue::UnaryOp(UnOp::PtrMetadata, op) => {
+                Ok(SymVal::Expr(Self::slice_length(op, env)?))
+            }
             Rvalue::Discriminant(place) if place.projection.is_empty() => {
                 let Some(SymVal::Enum { tag, .. }) = env.get(&place.local) else {
                     return Err("discriminant requires a supported enum input".into());
@@ -946,7 +981,14 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     } else {
                         None
                     };
-                    if let (Some(op_str), Some(next_bb)) = (wrapping_op, *target) {
+                    if Some(*callee_def_id) == self.tcx.lang_items().slice_len_fn() {
+                        if args.len() != 1 || !destination.projection.is_empty() {
+                            return Err("unexpected slice length call".into());
+                        }
+                        let length = Self::slice_length(&args[0].node, &local_env)?;
+                        local_env.insert(destination.local, SymVal::Expr(length));
+                        self.lower_block(target.ok_or("missing slice length continuation")?, &local_env, visiting)
+                    } else if let (Some(op_str), Some(next_bb)) = (wrapping_op, *target) {
                         if args.len() != 2 || !destination.projection.is_empty() {
                             Err(format!("unexpected wrapping call shape for `{callee_path}`"))
                         } else {
@@ -1020,6 +1062,9 @@ fn collect_all_callees<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Vec<Json> 
             if let TyKind::FnDef(callee_def_id, _) = func_ty.kind() {
                 let callee_path = tcx.def_path_str(*callee_def_id);
                 let krate = tcx.crate_name(callee_def_id.krate).to_string();
+                if Some(*callee_def_id) == tcx.lang_items().slice_len_fn() {
+                    continue;
+                }
                 if krate == "core"
                     && (callee_path.ends_with("::wrapping_add")
                         || callee_path.ends_with("::wrapping_sub")
@@ -1173,6 +1218,28 @@ fn projected_inputs<'tcx>(
     }
 }
 
+// A fixed offset is an observation of a slice, not a bound on its length.
+// Different reads of the same offset share one symbolic byte.
+fn slice_offsets<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Vec<u128> {
+    let mut offsets = Vec::new();
+    for block in body.basic_blocks.iter() {
+        for statement in &block.statements {
+            if let StatementKind::Assign(assign) = &statement.kind {
+                if let Rvalue::Use(Operand::Constant(c), _) = &assign.1 {
+                    if c.const_.ty() == tcx.types.usize {
+                        if let Some(i) = c.const_.try_eval_bits(tcx, ty::TypingEnv::fully_monomorphized()) {
+                            offsets.push(i);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    offsets.sort_unstable();
+    offsets.dedup();
+    offsets
+}
+
 fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option<Json> {
     let def_id = local_def_id.to_def_id();
     let def_kind = tcx.def_kind(def_id);
@@ -1197,6 +1264,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
     let is_unsafe = sig.safety() == Safety::Unsafe;
     let arg_idents = tcx.fn_arg_idents(def_id);
 
+    let body = tcx.mir_drops_elaborated_and_const_checked(local_def_id).borrow();
     let mut params_json = Vec::new();
     let mut param_map = HashMap::new();
     let mut entry = HashMap::new();
@@ -1207,7 +1275,19 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         let local = Local::from_usize(idx + 1);
         let pspan = ident_opt.map(|id| id.span).unwrap_or(span);
         if !is_generic && !name.is_empty() {
-            if let Some(Projection { shared, record, fields, variants }) = projected_inputs(tcx, *ty, &name) {
+            let mut observations = None;
+            let shape = match ty.kind() {
+                TyKind::Ref(_, inner, mode) if !mode.is_mut() && matches!(inner.kind(),
+                    TyKind::Slice(element) if *element == tcx.types.u8) => {
+                    let offsets = slice_offsets(tcx, &body);
+                    let mut fields = vec![(format!("{name}.len"), tcx.types.usize)];
+                    fields.extend(offsets.iter().map(|i| (format!("{name}[{i}]"), tcx.types.u8)));
+                    observations = Some(offsets);
+                    Some(Projection { shared: true, record: false, fields, variants: vec![] })
+                }
+                _ => projected_inputs(tcx, *ty, &name),
+            };
+            if let Some(Projection { shared, record, fields, variants }) = shape {
                 let mut values = Vec::new();
                 let mut bindings = Vec::new();
                 for (index, (field, field_ty)) in fields.into_iter().enumerate() {
@@ -1243,6 +1323,8 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
                 }).collect();
                 projections.push(Json::obj(vec![
                     ("variants", Json::Arr(variant_map)),
+                    ("slice_offsets", observations.as_ref().map_or(Json::Null, |indices|
+                        Json::Arr(indices.iter().copied().map(Json::Uint).collect()))),
                     ("argument", Json::Uint(idx as u128)),
                     ("source_type", Json::Str(ty.to_string())),
                     ("shared", Json::Bool(shared)),
@@ -1253,7 +1335,11 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
                     TyKind::Ref(_, inner, _) => *inner,
                     _ => *ty,
                 };
-                let input = if matches!(projected_ty.kind(), TyKind::Array(..)) {
+                let input = if let Some(offsets) = observations {
+                    let length = values[0].clone();
+                    let bytes = offsets.into_iter().zip(values.into_iter().skip(1)).collect();
+                    SymVal::ByteSlice { length, bytes }
+                } else if matches!(projected_ty.kind(), TyKind::Array(..)) {
                     SymVal::Array { shared, elements: values }
                 } else if variants.is_empty() {
                     SymVal::Projected { shared, record, values }
@@ -1301,7 +1387,6 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
     let mut body_json = Json::Null;
     // Record direct call edges even when scalar lowering refuses the signature.
     // An async constructor alone does not describe calls in the future's poll body.
-    let body = tcx.mir_drops_elaborated_and_const_checked(local_def_id).borrow();
     let deps_json = collect_all_callees(tcx, &body);
 
     if is_async {

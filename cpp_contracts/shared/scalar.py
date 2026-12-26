@@ -580,19 +580,31 @@ def _contract_boolean(unit, kind, names, result):
     # Division in an assertion must be defined. Never let a partial
     # precondition silently shrink the domain of a proof.
     clauses = []
+    observations = {}
+    for projection in unit["source_receipt"].get("parameter_projections", []):
+        bindings = projection["bindings"]
+        for index, byte in zip(projection["slice_offsets"] or [], bindings[1:]):
+            observations[byte["name"]] = (bindings[0]["name"], index)
+
+    def require_defined(test, path):
+        for condition in reversed(path):
+            test = f"((not {condition}) || {test})"
+        clauses.append(test)
 
     def visit(node, path=()):
         op = node["op"]
+        if op == "symbol" and node["name"].removeprefix("@entry.") in observations:
+            if kind == "requires":
+                raise SharedUnsupported("slice indexing in requires needs a separate bounds proof")
+            length, index = observations[node["name"].removeprefix("@entry.")]
+            require_defined(f"(ltb {index} {names[length]})", path)
         if op in {"/", "%"}:
             divisor = node["right"]
             if divisor["op"] != "literal" or divisor["value"] <= 0:
                 if kind == "requires":
                     raise SharedUnsupported("division in a precondition requires a positive constant divisor")
                 a, b = _integer_parts(divisor, names, result)
-                check = f"(not (eqb {a} {b}))"
-                for condition in reversed(path):
-                    check = f"((not {condition}) || {check})"
-                clauses.append(check)
+                require_defined(f"(not (eqb {a} {b}))", path)
         if op == "conditional":
             visit(node["condition"], path)
             test = shared_contract_expression(node["condition"], names, result)
@@ -620,6 +632,9 @@ def _parameter_limits(unit):
     limits = {p["id"]: 1 << p["type"]["bits"] for p in unit["parameters"]}
     if unit["language"] == "rust":
         for item in unit["source_receipt"].get("parameter_projections", []):
+            if item["slice_offsets"] is not None:
+                # A valid byte slice cannot span more than isize::MAX bytes.
+                limits[item["bindings"][0]["parameter"]] //= 2
             if item["variants"]:
                 limits[item["bindings"][0]["parameter"]] = len(item["variants"])
     return [limits[p["id"]] for p in unit["parameters"]]
@@ -748,7 +763,7 @@ def generate_counterexample_from_unit(unit, project, arguments, antt_root):
     safety = "safe" + (" " + " ".join(map(str, arguments)) if arguments else "")
     limits = _parameter_limits(unit)
     if any(value >= limit for value, limit in zip(arguments, limits)):
-        raise ValueError("counterexample does not inhabit the original enum type")
+        raise ValueError("counterexample does not inhabit the original enum or slice type")
     facts = [f"{value} < {limit}" for value, limit in zip(arguments, limits)]
     facts += [f"({boolean('requires')}) ≡ true", f"(let result : ℕ = {source} in ({safety}) && ({boolean('ensures')})) ≡ false"]
     statement = "checked_counterexample : " + " × ".join("(" + fact + ")" for fact in facts) + "\n"

@@ -69,6 +69,11 @@ Refer to fixed array inputs with a constant decimal index such as
 `bytes[0]`. Dynamic indices in the Rust implementation require a bounds
 proof, for example `requires(i < 2)` for a two-element array.
 
+Use `bytes.len` to refer to the length of a shared byte slice. Fixed byte
+observations such as `bytes[1]` can appear in postconditions when the
+compiler has exposed that constant offset. Guard reads using the length,
+for example `requires(bytes.len >= 2)`.
+
 For supported enum inputs, `v.tag` is the zero-based variant index.
 A variant with an integer payload binds it by variant name. For example,
 `ensures(result == if v.tag == 0 { 0 } else { v.Some })` specifies an

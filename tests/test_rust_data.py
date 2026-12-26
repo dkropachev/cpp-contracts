@@ -225,3 +225,30 @@ pub fn consume(taken: &mut bool, allow: bool) -> bool {
             self.assertIn("verified_state_0(p0: u8, p1: u8) -> u8", source)
             with self.assertRaisesRegex(ValueError, "boolean"):
                 generate_counterexample_from_unit(unit, project, [2, False], root / "antt")
+
+    def test_slice_metadata_and_fixed_observations(self):
+        from cpp_contracts.shared.scalar import generate_counterexample_from_unit
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            units = self.extract(root, """
+#[contract(ensures(result == bytes.len))]
+pub fn size(bytes: &[u8]) -> usize { bytes.len() }
+#[contract(requires(bytes.len >= 2), ensures(result == bytes[1]))]
+pub fn second(bytes: &[u8]) -> u8 { bytes[1] }
+#[contract(ensures(result == if bytes.len == 0 { 0 } else { bytes[0] }))]
+pub fn first(bytes: &[u8]) -> u8 { if bytes.len() == 0 { 0 } else { bytes[0] } }
+pub fn variable(bytes: &[u8], n: usize) -> u8 { bytes[n] }
+""")
+            self.assertEqual(units.pop("variable")["extraction_status"], "unsupported")
+            for name, unit in units.items():
+                project = root / name
+                generate_from_unit(unit, project, root / "rattle", root / "antt")
+                theorem = (project / "antt/src/Lib.antt").read_text()
+                width = unit["source_receipt"]["pointer_width"]
+                self.assertIn(f"p0 < {1 << (width - 1)} →", theorem)
+                if name == "second":
+                    self.assertIn("(ltb 1 p0)", theorem)
+                    self.assertEqual([p["name"] for p in unit["parameters"]], ["bytes.len", "bytes[1]"])
+                    with self.assertRaisesRegex(ValueError, "slice"):
+                        generate_counterexample_from_unit(unit, project, [1 << (width - 1), 0], root / "antt")

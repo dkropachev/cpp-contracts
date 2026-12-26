@@ -80,6 +80,13 @@ the extractor uses a dedicated `cpp-contracts-target` child for its builds.
   bounds assertions remain mandatory even when the element is discarded.
   Larger arrays require a different representation to keep the generated
   conditional expressions bounded.
+- Shared byte slices support length queries and reads at statically known
+  offsets. The receipt binds the target-width length and one byte for each
+  candidate constant offset. Repeated reads of an offset use the same
+  value. Length is bounded by `isize::MAX`. The body retains rustc bounds
+  checks. An evaluated contract access has a separate bounds obligation.
+  The model does not yet represent dynamic offsets, returned subslices or
+  changing the caller's slice cursor.
 - Explicitly reported `unsupported`: `unsafe fn`, `unsafe { ... }` blocks,
   `async fn`, generics, reborrows, escaping references, destructors, nested records,
   loops (CFG cycles),

@@ -554,7 +554,7 @@ def _validate_projections(receipt, params, label):
     seen = set()
     for projection in projections:
         if not isinstance(projection, dict) or set(projection) != {
-            "argument", "source_type", "shared", "record", "bindings", "variants",
+            "argument", "source_type", "shared", "record", "bindings", "variants", "slice_offsets",
         }:
             raise SharedSchemaError(f"{label} invalid parameter projection")
         index = projection["argument"]
@@ -572,6 +572,18 @@ def _validate_projections(receipt, params, label):
             param = parameters.get(pid)
             if not param or binding != {"parameter": pid, "name": param["name"], "index": i, "type": param["type"]}:
                 raise SharedSchemaError(f"{label} field binding differs from parameter")
+        offsets = projection["slice_offsets"]
+        if offsets is not None:
+            length = bindings[0]
+            if (not projection["shared"] or projection["record"] or projection["variants"]
+                    or length["type"].get("source_type") != "usize" or not length["name"].endswith(".len")
+                    or not isinstance(offsets, list) or len(bindings) != len(offsets) + 1
+                    or any(type(i) is not int or i < 0 for i in offsets) or sorted(set(offsets)) != offsets):
+                raise SharedSchemaError(f"{label} invalid slice observations")
+            for offset, binding in zip(offsets, bindings[1:]):
+                if (binding["type"].get("source_type") != "u8"
+                        or binding["name"] != f"{length['name'][:-4]}[{offset}]"):
+                    raise SharedSchemaError(f"{label} invalid byte binding")
         variants = projection["variants"]
         if not isinstance(variants, list):
             raise SharedSchemaError(f"{label} invalid variant list")
