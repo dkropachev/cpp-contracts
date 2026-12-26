@@ -39,11 +39,11 @@ _preset_cache = ContextVar("preset_cache", default=None)
 
 
 @contextmanager
-def _fresh_preset_cache(directory):
-    """Share Bazel dependencies only between sibling dev and O3 builds."""
+def _fresh_preset_cache(directory, *, suite=False):
+    """Share Bazel dependencies only among sibling projects in one fresh run."""
     root = Path(directory).resolve()
     with TemporaryDirectory(prefix="bazel-deps-", dir=root.parent) as cache:
-        token = _preset_cache.set((root, cache))
+        token = _preset_cache.set((root, cache, suite))
         try:
             yield
         finally:
@@ -52,11 +52,17 @@ def _fresh_preset_cache(directory):
 
 def _preset_arguments(project, backend):
     scope = _preset_cache.get()
-    if scope is None or project.parent != scope[0] / backend.preset:
+    if scope is None:
+        return []
+    root, cache, suite = scope
+    if project.parent != (root if suite else root / backend.preset):
         return []
     # The separate kernel check reads intermediate proof directories that
     # Bazel's default top-level download policy can leave unmaterialized.
-    return ["--disk_cache=" + scope[1], "--remote_download_outputs=all"]
+    args = ["--disk_cache=" + cache, "--remote_download_outputs=all"]
+    if suite:
+        args.append("--repository_cache=" + str(Path(cache) / "downloads"))
+    return args
 
 
 def file_hash(path):

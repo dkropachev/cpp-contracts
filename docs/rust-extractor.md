@@ -45,3 +45,25 @@ Clang or any C++ tooling.
   `async fn`, generics, non-scalar/reference/struct types, loops (CFG cycles),
   and function calls (recording callees in `dependencies` with
   `used_as_axiom: false`).
+
+## Function inventory
+
+Run `cargo contracts inventory --manifest-path Cargo.toml --package my_crate
+--profile dev --declared-profile rust-release --target-dir target/contracts
+--output-directory build/inventory-dev` from a workspace with the
+`cargo-contracts` binary on PATH. Choose a fresh output directory for each
+invocation. The target directory can be reused across runs.
+
+`inventory.json` lists compiler-selected free functions and methods with
+bodies, including unannotated definitions. The report keeps the Cargo command,
+actual rustc arguments, revision, feature selection, source spans, canonical
+IDs and direct MIR call edges. These edges exclude recognized scalar intrinsics
+and do not establish transitive closure. For async functions the constructor
+does not include the future's poll body. Closures, bodyless declarations and
+definitions removed by cfg are outside this inventory.
+
+The body counts partition the selected definitions into supported and
+unsupported. Support requires both the AnTT and executable Rattle scalar
+translations. The independent annotation counts partition them into ready and
+pending. Neither dimension establishes a checked proof. Unexamined profiles
+have null counts. Missing fresh compiler output fails the run.

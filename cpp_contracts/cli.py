@@ -76,18 +76,21 @@ def parser():
                             help="explicit complete durable inventory directory; never loads its full JSON archive")
         sub.add_argument("--output-directory", type=Path, required=True)
         sub.add_argument("--libclang", dest="library")
-    sub = commands.add_parser("verify-rust")
-    sub.add_argument("--manifest-path", type=Path, required=True)
-    sub.add_argument("--package", required=True)
-    sub.add_argument("--profile", choices=("dev", "release"), default="dev")
-    sub.add_argument("--feature", dest="features", action="append", default=[])
-    sub.add_argument("--no-default-features", action="store_true")
-    sub.add_argument("--declared-profile", dest="declared_profiles", action="append", default=[])
-    sub.add_argument("--target-dir", type=Path)
-    sub.add_argument("--driver-binary", type=Path)
-    sub.add_argument("--toolchain", default="nightly-2026-08-20")
+    rust = argparse.ArgumentParser(add_help=False)
+    rust.add_argument("--manifest-path", type=Path, required=True)
+    rust.add_argument("--package", required=True)
+    rust.add_argument("--profile", choices=("dev", "release"), default="dev")
+    rust.add_argument("--feature", dest="features", action="append", default=[])
+    rust.add_argument("--no-default-features", action="store_true")
+    rust.add_argument("--declared-profile", dest="declared_profiles", action="append", default=[])
+    rust.add_argument("--target-dir", type=Path)
+    rust.add_argument("--driver-binary", type=Path)
+    rust.add_argument("--toolchain", default="nightly-2026-08-20")
+    rust.add_argument("--output-directory", type=Path, required=True)
+    commands.add_parser("inventory-rust", parents=[rust])
+    sub = commands.add_parser("verify-rust", parents=[rust])
+    sub.add_argument("--suite", type=Path, help="check a full Rust safety suite with concrete negative witnesses")
     sub.add_argument("--toolchain-lock", type=Path, required=True)
-    sub.add_argument("--output-directory", type=Path, required=True)
     for name in ("rattle-root", "antt", "antt-core", "bazel"):
         sub.add_argument("--" + name, type=Path, required=True)
     sub.add_argument("--timeout", type=int, default=1800)
@@ -510,6 +513,7 @@ def verification_suite(options):
     if options.source_components:
         raise RunError("proof suites require full verification; source components cannot satisfy a suite")
     from .suites import Case, Suite
+    rust = getattr(options, "command", None) == "verify-rust"
     value = read_json(options.suite)
     required = {"name", "required_areas", "cases"}
     optional = {"progress_premises", "require_negative_per_area"}
@@ -532,15 +536,16 @@ def verification_suite(options):
         if (type(row) is not dict or not fields <= row.keys()
                 or row.keys() - (fields | {"expected_outcome", "external_assumptions"})):
             raise RunError("suite case has missing or unknown fields")
-        if (type(row["target_id"]) is not str or not re.fullmatch(r"clang:[0-9a-f]{64}", row["target_id"])
-                or row["profile_id"] not in options.selected_profiles):
+        prefix = "rustc:" if rust else "clang:"
+        if (type(row["target_id"]) is not str or not re.fullmatch(prefix + r"[0-9a-f]{64}", row["target_id"])
+                or (not rust and row["profile_id"] not in options.selected_profiles)):
             raise RunError("suite cases require canonical targets in explicitly selected profiles")
         cases.append(Case(row["name"], row["target_id"], row["profile_id"], strings(row["areas"]),
                           row.get("expected_outcome", "proved"), strings(row.get("external_assumptions", []))))
     suite = Suite(value["name"], strings(value["required_areas"]), tuple(cases),
                   strings(value.get("progress_premises", [])),
                   require_negative_per_area=require_neg_per_area)
-    suite.validate()
+    suite.validate(language="rust" if rust else "cpp")
     return suite
 
 
@@ -602,6 +607,10 @@ def run_verify_rust(options, run):
     }
     run.save()
 
+    suite = verification_suite(options)
+    if suite and (options.checked_target or options.evidence_store):
+        raise RunError("a Rust suite selects its own targets and requires fresh full proofs")
+
     def extract_fn():
         return extract_rust_shared_input(
             options.manifest_path,
@@ -653,6 +662,21 @@ def run_verify_rust(options, run):
     )
     counterexamples = read_json(options.counterexamples) if options.counterexamples else None
     proof_directory = run.directory / "proofs"
+    if suite:
+        from .suites.rust import run_rust_suite
+        result = run_rust_suite(
+            suite, options.manifest_path, options.toolchain_lock, proof_directory, tools,
+            counterexamples=counterexamples, package=options.package, profile=options.profile,
+            features=options.features, no_default_features=options.no_default_features,
+            declared_profiles=options.declared_profiles, toolchain=options.toolchain,
+            driver_binary=options.driver_binary, target_dir=options.target_dir,
+        )
+        run.add("suite.json", result)
+        run.add("shared-input.json", read_json(proof_directory / "verification/shared-input.json"))
+        run.add("verification.json", read_json(proof_directory / "verification/report.json"))
+        if any(c["outcome"] == "tool-error" for c in result["cases"]):
+            return 2
+        return 0 if result["passed"] else 1
     if options.evidence_store is not None:
         from .incremental import verify_incremental
         result, index_data = verify_incremental(
@@ -710,7 +734,7 @@ def main(argv=None):
                 if original.get("schema_version") != 1 or original.get("kind") != "source-inventory":
                     raise RunError("requires a schema-1 source-inventory")
                 root = original["source_root"]
-        elif options.command == "verify-rust":
+        elif options.command in {"inventory-rust", "verify-rust"}:
             root = options.manifest_path.resolve().parent
         else:
             root = options.source_root
@@ -719,6 +743,15 @@ def main(argv=None):
             code = run_source(options, run)
         elif options.command == "verify":
             code = run_verify(options, run)
+        elif options.command == "inventory-rust":
+            from .rust_frontend.inventory import inventory_rust
+            run.add("inventory.json", inventory_rust(
+                options.manifest_path, package=options.package, profile=options.profile,
+                features=options.features, no_default_features=options.no_default_features,
+                declared_profiles=options.declared_profiles, toolchain=options.toolchain,
+                driver_binary=options.driver_binary, target_dir=options.target_dir,
+            ))
+            code = 0
         elif options.command == "verify-rust":
             code = run_verify_rust(options, run)
         elif options.inventory_directory:

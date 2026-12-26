@@ -56,8 +56,8 @@ def shared_scalar_identity():
     return {**value, "fingerprint": canonical_digest(value)}
 
 
-def check_unit_supported(unit):
-    """Fail closed if the unit falls outside the checked wrapping scalar subset."""
+def _check_scalar_boundary(unit):
+    """Check the definition independently of contract readiness."""
     try:
         validate_unit(unit)
     except SharedSchemaError as error:
@@ -77,6 +77,18 @@ def check_unit_supported(unit):
         raise SharedUnsupported("function boundary requires unsigned 32- or 64-bit values")
     if any(not p["name"] for p in unit["parameters"]):
         raise SharedUnsupported("unnamed parameters need an explicit contract-symbol binding")
+
+
+def check_scalar_body(unit):
+    """Exercise both lowering paths without inventing a contract for pending bodies."""
+    _check_scalar_boundary(unit)
+    SharedSerialize(unit).code(unit["body"])
+    SharedEmit(unit).code(unit["body"])
+
+
+def check_unit_supported(unit):
+    """Fail closed if the unit falls outside the checked wrapping scalar subset."""
+    _check_scalar_boundary(unit)
     contract = unit["contract"]
     if contract["status"] != "ready":
         raise SharedUnsupported("contract is pending")

@@ -772,7 +772,10 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
     let mut extraction_status = "extracted";
     let mut unsupported_reason: Option<String> = None;
     let mut body_json = Json::Null;
-    let mut deps_json = Vec::new();
+    // Record direct call edges even when scalar lowering refuses the signature.
+    // An async constructor alone does not describe calls in the future's poll body.
+    let body = tcx.mir_drops_elaborated_and_const_checked(local_def_id).borrow();
+    let deps_json = collect_all_callees(tcx, &body);
 
     if is_async {
         extraction_status = "unsupported";
@@ -784,8 +787,6 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         extraction_status = "unsupported";
         unsupported_reason = Some("generic functions are outside the monomorphic scalar fragment".into());
     } else {
-        let body = tcx.mir_drops_elaborated_and_const_checked(local_def_id).borrow();
-        deps_json = collect_all_callees(tcx, &body);
         if body_contains_unsafe(tcx, local_def_id) {
             extraction_status = "unsupported";
             unsupported_reason = Some("unsafe block inside function body is outside the scalar fragment".into());

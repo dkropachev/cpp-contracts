@@ -16,6 +16,7 @@ from cpp_contracts.rust_frontend import (
     ensure_driver_built,
     extract_rust_shared_input,
 )
+from cpp_contracts.rust_frontend.inventory import inventory_rust
 from cpp_contracts.shared.scalar import SharedUnsupported, check_unit_supported, generate_from_unit
 from cpp_contracts.shared.schema import validate_shared_input
 
@@ -165,6 +166,38 @@ class RustExtractorTests(unittest.TestCase):
             )
             b_names = [u["qualified_name"] for u in b_bundle["profiles"][0]["units"]]
             self.assertEqual(b_names, ["member_b::double_u32"])
+
+    def test_inventory_separates_body_support_from_annotation_and_profile_status(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            selection = dict(package="member_a", profile="dev", target_dir=Path(tmp) / "target",
+                             driver_binary=self.driver_bin, declared_profiles=["rust-release"])
+            manifest = FIXTURE_WORKSPACE / "Cargo.toml"
+            inventory = inventory_rust(manifest, **selection)
+            self.assertEqual(inventory, inventory_rust(manifest, **selection))
+            selected, other = inventory["profiles"]
+            self.assertEqual(other["status"], "unexamined")
+            self.assertIsNone(other["counts"])
+            rows = {row["qualified_name"]: row for row in selected["definitions"]}
+            self.assertEqual(selected["counts"], {
+                "definitions": 11, "supported": 6, "unsupported": 5, "pending": 1, "ready": 10,
+            })
+            self.assertEqual(len(rows), inventory["invocation"]["definition_count"])
+            self.assertIn("--crate-name", inventory["invocation"]["rustc_args"])
+            self.assertEqual(rows["member_a::helper"]["annotation"], "pending")
+            self.assertEqual(rows["member_a::helper"]["body_support"], "supported")
+            self.assertEqual(rows["member_a::checked_add_u32"]["body_support"], "unsupported")
+            self.assertIn("overflow", rows["member_a::checked_add_u32"]["reason"])
+            self.assertEqual(rows["member_a::calls_helper"]["dependencies"][0]["target_id"],
+                             rows["member_a::helper"]["target_id"])
+            self.assertNotEqual(rows["member_a::alpha::pick"]["target_id"],
+                                rows["member_a::beta::pick"]["target_id"])
+            with self.assertRaisesRegex(RustExtractionError, "warm Cargo cache"):
+                inventory_rust(manifest, force_rebuild=False, **selection)
+            alt = inventory_rust(manifest, **selection, features=["alt_impl"], no_default_features=True)
+            variant = next(r for r in alt["profiles"][0]["definitions"]
+                           if r["qualified_name"] == "member_a::feature_selected")
+            self.assertEqual(variant["source_receipt"]["features"], ["alt_impl"])
+            self.assertNotEqual(variant["source"], rows["member_a::feature_selected"]["source"])
 
     def test_metadata_version_and_driver_toolchain_mismatch_diagnostics(self):
         with self.assertRaisesRegex(RustContractError, "unsupported Rust contract metadata version"):

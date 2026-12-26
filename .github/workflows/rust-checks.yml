@@ -6,6 +6,7 @@ on:
       - "rust/**"
       - "cpp_contracts/rust_frontend/**"
       - "cpp_contracts/shared/**"
+      - "cpp_contracts/suites/**"
       - "cpp_contracts/verification/**"
       - "cpp_contracts/incremental/**"
       - "cpp_contracts/cli.py"
@@ -13,6 +14,7 @@ on:
       - "examples/downstream-rust/**"
       - "tests/test_shared_interface.py"
       - "tests/test_rust_extractor.py"
+      - "tests/test_rust_suites.py"
       - "tests/test_cross_language_verification.py"
       - "tests/test_incremental_verification.py"
       - "tests/test_incremental_rust.py"
@@ -29,6 +31,7 @@ on:
       - "rust/**"
       - "cpp_contracts/rust_frontend/**"
       - "cpp_contracts/shared/**"
+      - "cpp_contracts/suites/**"
       - "cpp_contracts/verification/**"
       - "cpp_contracts/incremental/**"
       - "cpp_contracts/cli.py"
@@ -36,6 +39,7 @@ on:
       - "examples/downstream-rust/**"
       - "tests/test_shared_interface.py"
       - "tests/test_rust_extractor.py"
+      - "tests/test_rust_suites.py"
       - "tests/test_cross_language_verification.py"
       - "tests/test_incremental_verification.py"
       - "tests/test_incremental_rust.py"
@@ -80,7 +84,7 @@ jobs:
       - name: Build pinned rustc_driver helper
         run: cargo +nightly-2026-08-20 build --manifest-path rust/driver/Cargo.toml
       - name: Run Rust MIR extraction test in clean interpreter (no Clang or C++ inventory import)
-        run: python3 -m unittest tests/test_rust_extractor.py -v
+        run: python3 -m unittest tests/test_rust_extractor.py tests/test_rust_suites.py -v
       - name: Run shared schema, incremental, and packaging tests (no Clang)
         run: |
           python3 -m unittest \

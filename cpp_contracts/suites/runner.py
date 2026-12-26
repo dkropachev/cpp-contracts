@@ -21,6 +21,7 @@ from .provenance import (
     extract_case_provenance,
     invalidated_cases as _invalidated_cases,
     is_canonical_id,
+    is_hex64,
     is_nonempty_text,
     valid_obligations,
     valid_source_location,
@@ -86,7 +87,7 @@ class Suite:
     require_negative_per_area: bool = False
     scheduling_premises: tuple[SchedulingPremise, ...] = ()
 
-    def validate(self):
+    def validate(self, *, language="cpp"):
         def strings(values):
             return type(values) is tuple and all(is_nonempty_text(value) for value in values)
 
@@ -130,7 +131,10 @@ class Suite:
                 raise SuiteError("each case needs a name, canonical target, profile and semantic areas")
             if case.expected_failed_obligation is not None and not is_nonempty_text(case.expected_failed_obligation):
                 raise SuiteError("expected_failed_obligation must be None or a nonempty string")
-            if not is_canonical_id(case.target_id):
+            if language == "rust":
+                if not case.target_id.startswith("rustc:") or not is_hex64(case.target_id[6:]):
+                    raise SuiteError("suite case target_id must be a canonical Rust identity (rustc:<64-hex>)")
+            elif language != "cpp" or not is_canonical_id(case.target_id):
                 raise SuiteError("suite case target_id must be a canonical C++ identity (clang:<64-hex>)")
             key = (case.profile_id, case.target_id)
             if case.name in names or key in targets:

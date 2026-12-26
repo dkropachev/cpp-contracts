@@ -540,4 +540,11 @@ def extract_rust_shared_input(
         ],
         "profiles": profiles_out,
     }
+    if include_uncontracted:
+        bundle["metadata"] = {
+            "selection": "all-function-bodies",
+            "definition_count": len(raw["functions"]),
+            "cargo_command": cargo_cmd,
+            "rustc_args": raw["rustc_args"],
+        }
     return validate_shared_input(bundle)
