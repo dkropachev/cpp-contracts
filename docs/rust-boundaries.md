@@ -21,11 +21,15 @@ obligations. The graph includes known trait overrides and emitted instances.
 Each site identifies its immediate owner. The reverse edges in
 `index.callers` allow tracing back to the public entry. Marker traits can
 affect generic code without a method call. All unsafe impls in the selection
-therefore remain potential obligations of every root. A raw place includes
-address formation as well as accesses. Its context describes the operation.
+therefore remain potential obligations of every root. A `raw-address` record
+captures pointer formation, even from a safe reference. A `raw-place` records
+a projection through a raw pointer and its MIR context. Both can occur at
+one location. Taking an address alone does not read or write the pointee.
 
-The provider of a direct call is the unique Cargo package ID for its crate,
-including the version, or the recorded rustc version for the standard library.
+A direct call or function item retains its target ID, ABI and safety. Its
+provider is the unique Cargo package ID for its crate, including the version,
+or the recorded rustc version for the standard library. Taking a function
+pointer leaves the target of any later indirect call open.
 A foreign declaration alone does not identify the linked library. Unknown or
 ambiguous providers, indirect calls and missing summaries stay unresolved.
 The inventory cannot approve a claim.
@@ -66,8 +70,9 @@ source correspondence and per-root assumptions in `source.json` and binds
 this file to the separate `Boundary.antt` replay. Both kernels check the
 prefix bounds, original length on error and return of ownership, plus
 negative controls. The verifier repeats both compiler runs after the proof.
-`report.json` records conditional success, unsupported operations, tool
-errors such as compiler failure or replay mismatch, or unproved results.
+`report.json` records conditional success, unsupported selections or
+summaries, tool errors such as compiler failure or replay mismatch, or
+unproved results.
 The conclusion depends on the premises above. It does not establish
 termination or temporal progress. The separate `check_fill` function checks
 a finite store trace against a [buffer snapshot](rust-collections.md),

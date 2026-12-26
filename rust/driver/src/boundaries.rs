@@ -1,13 +1,27 @@
 //! Observe pre-inlining MIR calls at their individual source locations. The
 //! normal dependency graph coalesces these and cannot justify argument flow.
 use super::*;
+use crate::coverage::{id, name};
 use rustc_hir::{BlockCheckMode, ItemKind, Mutability, Node};
 use rustc_middle::mir::visit::{PlaceContext, Visitor as MirVisitor};
 use rustc_middle::mir::{BorrowKind, ProjectionElem::Deref, UnwindAction};
 use rustc_span::def_id::DefId;
 
-fn id(tcx: TyCtxt<'_>, def: DefId) -> Json {
-    Json::Str(tcx.def_path_hash(def).0.to_string())
+// Taking a function's address carries the same ABI and safety obligations
+// as a direct call, but does not determine a later indirect call target.
+pub(super) fn callable(tcx: TyCtxt<'_>, def: DefId) -> [(&'static str, Json); 5] {
+    let sig = tcx
+        .fn_sig(def)
+        .instantiate_identity()
+        .skip_norm_wip()
+        .skip_binder();
+    [
+        ("crate", Json::Str(tcx.crate_name(def.krate).to_string())),
+        ("unsafe", Json::Bool(sig.safety() == Safety::Unsafe)),
+        ("abi", Json::Str(sig.abi().as_str().to_string())),
+        ("ffi", Json::Bool(!sig.abi().is_rustic_abi())),
+        ("foreign", Json::Bool(tcx.is_foreign_item(def))),
+    ]
 }
 
 pub(super) fn unsafe_impls(tcx: TyCtxt<'_>) -> Json {
@@ -28,9 +42,9 @@ pub(super) fn unsafe_impls(tcx: TyCtxt<'_>) -> Json {
         if header.safety == Safety::Unsafe {
             let def = header.trait_ref.trait_def_id().unwrap();
             rows.push(Json::obj(vec![
-                ("id", id(tcx, local.to_def_id())),
+                ("id", Json::Str(id(tcx, local.to_def_id()))),
                 ("source", span_to_json(tcx, item.span)),
-                ("trait", id(tcx, def)),
+                ("trait", Json::Str(id(tcx, def))),
                 ("name", Json::Str(tcx.def_path_str(def))),
                 ("crate", Json::Str(tcx.crate_name(def.krate).to_string())),
                 (
@@ -68,7 +82,37 @@ struct RawUses<'a, 'tcx> {
     sites: &'a mut Sites,
 }
 
+impl<'tcx> RawUses<'_, 'tcx> {
+    fn record(
+        &mut self,
+        kind: &'static str,
+        place: &Place<'tcx>,
+        context: String,
+        location: mir::Location,
+    ) {
+        self.sites.raw.push(Json::obj(vec![
+            ("kind", Json::Str(kind.into())),
+            ("body", Json::Uint(self.sites.bodies as u128)),
+            ("block", Json::Uint(location.block.as_u32() as u128)),
+            ("statement", Json::Uint(location.statement_index as u128)),
+            ("context", Json::Str(context)),
+            ("place", Json::Str(format!("{place:?}"))),
+            (
+                "source",
+                span_to_json(self.tcx, self.body.source_info(location).span),
+            ),
+        ]));
+    }
+}
+
 impl<'tcx> MirVisitor<'tcx> for RawUses<'_, 'tcx> {
+    fn visit_rvalue(&mut self, value: &Rvalue<'tcx>, location: mir::Location) {
+        if let Rvalue::RawPtr(kind, place) = value {
+            self.record("raw-address", place, format!("{kind:?}"), location);
+        }
+        self.super_rvalue(value, location);
+    }
+
     fn visit_place(&mut self, place: &Place<'tcx>, context: PlaceContext, location: mir::Location) {
         if matches!(place.projection.first(), Some(Deref))
             && matches!(
@@ -76,17 +120,7 @@ impl<'tcx> MirVisitor<'tcx> for RawUses<'_, 'tcx> {
                 TyKind::RawPtr(..)
             )
         {
-            self.sites.raw.push(Json::obj(vec![
-                ("body", Json::Uint(self.sites.bodies as u128)),
-                ("block", Json::Uint(location.block.as_u32() as u128)),
-                ("statement", Json::Uint(location.statement_index as u128)),
-                ("context", Json::Str(format!("{context:?}"))),
-                ("place", Json::Str(format!("{place:?}"))),
-                (
-                    "source",
-                    span_to_json(self.tcx, self.body.source_info(location).span),
-                ),
-            ]));
+            self.record("raw-place", place, format!("{context:?}"), location);
         }
         self.super_place(place, context, location);
     }
@@ -109,18 +143,14 @@ impl Sites {
             // A promoted body or coroutine drop would require its own check.
             self.adapter = None;
         }
-        if body
-            .local_decls
-            .iter()
-            .any(|local| matches!(local.ty.kind(), TyKind::RawPtr(..)))
-        {
-            RawUses {
-                body,
-                tcx,
-                sites: self,
-            }
-            .visit_body(body);
+        // Address formation can write into a projected field without
+        // introducing any raw pointer locals.
+        RawUses {
+            body,
+            tcx,
+            sites: self,
         }
+        .visit_body(body);
         for (block, data) in body.basic_blocks.iter_enumerated() {
             let term = data.terminator();
             let func = match &term.kind {
@@ -134,20 +164,9 @@ impl Sites {
                 ("source", span_to_json(tcx, term.source_info.span)),
             ];
             if let TyKind::FnDef(def, _) = *ty.kind() {
-                let sig = tcx
-                    .fn_sig(def)
-                    .instantiate_identity()
-                    .skip_norm_wip()
-                    .skip_binder();
-                row.extend([
-                    ("target", id(tcx, def)),
-                    ("name", Json::Str(tcx.def_path_str(def))),
-                    ("crate", Json::Str(tcx.crate_name(def.krate).to_string())),
-                    ("unsafe", Json::Bool(sig.safety() == Safety::Unsafe)),
-                    ("abi", Json::Str(sig.abi().as_str().to_string())),
-                    ("ffi", Json::Bool(!sig.abi().is_rustic_abi())),
-                    ("foreign", Json::Bool(tcx.is_foreign_item(def))),
-                ]);
+                row.push(("target", Json::Str(id(tcx, def))));
+                row.push(("name", Json::Str(name(tcx, def))));
+                row.extend(callable(tcx, def));
             } else {
                 row.push(("indirect", Json::Str(ty.to_string())));
             }

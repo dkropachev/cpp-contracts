@@ -179,10 +179,59 @@ pub unsafe fn call(ptr: *mut u8) { unsafe { *ptr = 0; opaque(ptr) } }
         with self.assertRaisesRegex(RustExtractionError, "unsafe trait"):
             _check_root(index, "buffer_client::forward", self.contracts)
 
-    def verify(self, directory, contracts, manifest=None):
+    def test_raw_address_is_separate_from_raw_access(self):
+        manifest = self.copy("raw")
+        with (manifest.parent / "src/lib.rs").open("a") as out:
+            out.write("""
+pub fn address(x: &mut u8) -> *mut u8 { &raw mut *x }
+pub unsafe fn read(x: *const u8) -> u8 { unsafe { *x } }
+""")
+        report = self.compile(manifest)
+        for profile in ("dev", "release"):
+            index = BoundaryInventory(report, profile)
+            sites = [s for s in index.reachable(index.graph.roots) if s["kind"].startswith("raw-")]
+            observed = [(s["kind"], index.profile["definitions"][s["owner"]]["name"]) for s in sites]
+            self.assertCountEqual(observed, [
+                ("raw-address", "buffer_client::address"), ("raw-place", "buffer_client::read"),
+            ])
+
+    def test_function_items_preserve_provider_and_indirect_calls_stay_open(self):
+        manifest = self.copy("callbacks")
+        with (manifest.parent / "provider/src/lib.rs").open("a") as out:
+            out.write("pub fn identity(x: u8) -> u8 { x }\n")
+        with (manifest.parent / "src/lib.rs").open("a") as out:
+            out.write("""
+pub type Callback = unsafe extern "C" fn(*mut MaybeUninit<u8>, usize) -> isize;
+pub fn handle() -> Callback { mock_fill::fill }
+pub fn safe_handle() -> fn(u8) -> u8 { mock_fill::identity }
+pub unsafe fn invoke(cb: Callback, p: *mut MaybeUninit<u8>, n: usize) -> isize {
+    unsafe { cb(p, n) }
+}
+""")
+        report = self.compile(manifest)
+        for profile in ("dev", "release"):
+            index = BoundaryInventory(report, profile)
+            keys = {row["name"]: key for key, row in index.profile["definitions"].items()}
+            for source, function, abi, unsafe in (("handle", "fill", "C", True),
+                                                   ("safe_handle", "identity", "Rust", False)):
+                key = keys["buffer_client::" + source]
+                items = [s for s in index.reachable([key]) if s["kind"] == "function-item"]
+                item, = items
+                self.assertEqual(item["name"], "mock_fill::" + function)
+                self.assertEqual(item["provider"], self.contracts[0].package_id)
+                self.assertEqual(item["abi"], abi)
+                self.assertEqual(item["unsafe"], unsafe)
+                self.assertTrue(item["target"])
+                self.assertEqual(item["owner"], key)
+            indirect, = (s for s in index.reachable([keys["buffer_client::invoke"]])
+                         if s["kind"] == "indirect-call")
+            self.assertIsNone(indirect["provider"])
+            self.assertIsNone(indirect.get("target"))
+
+    def verify(self, directory, contracts, manifest=None, packages=("buffer-client",)):
         output = self.work / directory
         result = verify_fill(
-            manifest or self.manifest, packages=["buffer-client"],
+            manifest or self.manifest, packages=packages,
             roots=["buffer_client::forward", "buffer_client::receive"],
             contracts=contracts, toolchain_lock=ROOT / "environment/toolchain.lock.json",
             output=output, tools=TOOLS,
@@ -191,6 +240,11 @@ pub unsafe fn call(ptr: *mut u8) { unsafe { *ptr = 0; opaque(ptr) } }
         return result
 
     def test_failures_are_retained_and_classified(self):
+        for index, packages in enumerate(([], ["unknown-package"], ["buffer-client"] * 2)):
+            invalid = self.verify(f"selection{index}", self.contracts, packages=packages)
+            self.assertFalse(invalid["passed"])
+            self.assertEqual(invalid["status"], "unsupported")
+            self.assertIn("select each workspace library", invalid["reason"])
         missing = self.verify("missing", self.contracts[:1])
         self.assertFalse(missing["passed"])
         self.assertEqual(missing["status"], "unsupported")

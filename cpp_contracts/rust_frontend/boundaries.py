@@ -13,7 +13,7 @@ from pathlib import Path
 
 from .collections import Buffer
 from .coverage import DependencyGraph, inventory_workspace, validate_coverage
-from .extract import RustExtractionError
+from .extract import RustExtractionError, RustToolError
 from ..verification.check import VerificationError
 from ..verification.temporal import ModelClaim, verify_safety_model
 
@@ -119,8 +119,12 @@ class BoundaryInventory:
                     yield dict(kind="unsafe-block", owner=key, callers=callers,
                                provider=self._version(local), source=span)
                 for site in sites["raw_uses"]:
-                    yield dict(site, kind="raw-place", owner=key, callers=callers,
-                               provider=self._version(local))
+                    yield dict(site, owner=key, callers=callers, provider=self._version(local))
+                for edge in row["uses"]:
+                    if edge["kind"] == "function-item" and (
+                            edge["target"] not in definitions or edge["foreign"] or edge["ffi"] or edge["unsafe"]):
+                        yield dict(edge, name=edge["detail"], owner=key, callers=[key],
+                                   provider=None if edge["foreign"] else self._version(edge["crate"]))
                 for site in sites["calls"]:
                     if "indirect" in site:
                         kind = "indirect-call"
@@ -135,7 +139,7 @@ class BoundaryInventory:
                     yield dict(site, kind=kind, owner=key, callers=[key],
                                provider=None if site.get("foreign") else self._version(site.get("crate")))
             for kind, detail in sorted(self.graph.boundaries.get(key, ())):
-                if kind not in ("call", "indirect-call"):
+                if kind not in ("call", "indirect-call", "function-item"):
                     yield dict(kind=kind, owner=key, callers=callers, name=detail, provider=None)
 
 
@@ -154,13 +158,9 @@ class FillContract:
     unwind: bool = False
 
 
-class UnsupportedBoundary(RustExtractionError):
-    """The selected operations do not have a matching source rule or summary."""
-
-
 def _require(condition, reason):
     if not condition:
-        raise UnsupportedBoundary(reason)
+        raise RustExtractionError(reason)
 
 
 def _check_root(inventory, name, contracts):
@@ -251,10 +251,10 @@ def verify_fill(manifest_path, *, packages, roots, contracts, toolchain_lock, ou
     try:
         result.update(_verify(manifest_path, options, roots, tuple(contracts), path,
                               toolchain_lock, tools))
-    except UnsupportedBoundary as error:
-        result.update(status="unsupported", reason=str(error))
-    except (RustExtractionError, OSError, subprocess.SubprocessError, VerificationError) as error:
+    except (RustToolError, OSError, subprocess.SubprocessError, VerificationError) as error:
         result.update(status="tool-error", reason=str(error))
+    except RustExtractionError as error:
+        result.update(status="unsupported", reason=str(error))
     (path / "report.json").write_text(json.dumps(result, indent=2) + "\n")
     return result
 
@@ -283,7 +283,11 @@ def _verify(manifest_path, options, roots, contracts, path, toolchain_lock, tool
     source.write_text(evidence)
     model = verify_safety_model(rules, _CLAIMS, toolchain_lock, path / "model", tools,
                                 context=(source, __file__))
-    validate_coverage(coverage, replay=inventory_workspace(manifest_path, **options))
+    try:
+        validate_coverage(coverage, replay=inventory_workspace(manifest_path, **options))
+    except RustExtractionError as error:
+        # A selection that already compiled must still replay unchanged.
+        raise VerificationError(f"boundary compiler replay failed: {error}") from error
     if source.read_text() != evidence or [p.read_bytes() for p in inputs] != original:
         raise VerificationError("boundary proof inputs changed during verification")
     status = "conditional" if model["passed"] else "unproved"

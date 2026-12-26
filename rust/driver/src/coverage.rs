@@ -10,7 +10,7 @@ use rustc_span::def_id::DefId;
 use std::collections::BTreeSet;
 use std::sync::{LazyLock, Mutex};
 
-type Uses = BTreeSet<(&'static str, String, String)>;
+type Uses = BTreeMap<(&'static str, String, String), Option<DefId>>;
 static SNAPSHOTS: LazyLock<Mutex<HashMap<LocalDefId, (Uses, boundaries::Sites)>>> =
     LazyLock::new(Default::default);
 
@@ -25,7 +25,7 @@ pub(super) fn install(config: &mut interface::Config) {
             let body = original(tcx, local);
             let mut edges = Edges {
                 tcx,
-                uses: BTreeSet::new(),
+                uses: Uses::new(),
                 sites: boundaries::Sites::default(),
             };
             edges.scan(&body.borrow());
@@ -60,11 +60,11 @@ struct Edges<'tcx> {
 impl<'tcx> Edges<'tcx> {
     fn add(&mut self, kind: &'static str, def: DefId) {
         self.uses
-            .insert((kind, id(self.tcx, def), name(self.tcx, def)));
+            .insert((kind, id(self.tcx, def), name(self.tcx, def)), Some(def));
     }
 
     fn boundary(&mut self, kind: &'static str, detail: String) {
-        self.uses.insert((kind, String::new(), detail));
+        self.uses.insert((kind, String::new(), detail), None);
     }
 
     fn scan(&mut self, body: &Body<'tcx>) {
@@ -174,7 +174,7 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
     let function = has_body && matches!(kind, DefKind::Fn | DefKind::AssocFn);
     let mut edges = Edges {
         tcx,
-        uses: BTreeSet::new(),
+        uses: Uses::new(),
         sites: boundaries::Sites::default(),
     };
     let stage = if !has_body {
@@ -322,8 +322,8 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
                 edges
                     .uses
                     .into_iter()
-                    .map(|(kind, target, detail)| {
-                        Json::obj(vec![
+                    .map(|((kind, target, detail), definition)| {
+                        let mut edge = vec![
                             ("kind", Json::Str(kind.into())),
                             (
                                 "target",
@@ -334,7 +334,11 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
                                 },
                             ),
                             ("detail", Json::Str(detail)),
-                        ])
+                        ];
+                        if let ("function-item", Some(def)) = (kind, definition) {
+                            edge.extend(boundaries::callable(tcx, def));
+                        }
+                        Json::obj(edge)
                     })
                     .collect(),
             ),
