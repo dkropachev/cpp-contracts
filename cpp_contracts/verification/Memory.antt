@@ -1,0 +1,71 @@
+-- Projection of a single one-hot RMW onto a bit of its word.
+from std.Bool use Bool, So, true, false, false≢true
+from std.Path use ◌≡◌, refl
+
+abbrev pub project_bit : Bool → Bool → Bool → Bool
+project_bit true value old = value
+project_bit false value old = old
+
+-- An arbitrary number of other-bit RMWs in the same modification order.
+pub data Interference (start : Bool) : Bool → Type 0 where
+  empty : Interference start start
+  other : {old : Bool} → (value : Bool) → Interference start old →
+    Interference start (project_bit false value old)
+
+pub preserves : {start last : Bool} → Interference start last → last ≡ start
+preserves empty = refl
+preserves (other value prefix) = preserves prefix
+
+-- A competing claim cannot observe a clear bit until a same-bit
+-- release intervenes. That release enables the next winner.
+pub unique_claim : (old last : Bool) →
+  Interference (project_bit true true old) last → last ≡ true
+unique_claim old last prefix = preserves prefix
+
+pub reusable : (old last : Bool) →
+  Interference (project_bit true false old) last → last ≡ false
+reusable old last prefix = preserves prefix
+
+-- A skipped lock means scan did not observe the published slot.
+pub data Locks : Type 0 where
+  skipped register_first scan_first : Locks
+
+-- The first fence is identified by a Boolean, true for registration.
+-- With both fences SC a stale read must be before publication in the
+-- coherence order, so the reader must have fenced first.
+abbrev pub coherence : Bool → Bool → Bool → Bool → Locks → Bool
+coherence false right first closed locks = true
+coherence true false first closed locks = true
+coherence true true true closed skipped = false
+coherence true true true closed register_first = true
+coherence true true true closed scan_first = true
+coherence true true false closed locks = closed
+
+abbrev pub handoff : Bool → Locks → Bool
+handoff closed scan_first = closed
+handoff closed register_first = true
+handoff closed skipped = true
+
+-- Registration either sees closure directly or installs before scan locks.
+abbrev pub resolved : Bool → Locks → Bool
+resolved closed register_first = true
+resolved closed scan_first = closed
+resolved closed skipped = closed
+
+pub visibility : (first closed : Bool) → (locks : Locks) →
+  So (coherence true true first closed locks) → So (handoff closed locks) →
+  So (resolved closed locks)
+visibility true closed skipped edge guard = absurd (false≢true edge)
+visibility false closed skipped edge guard = edge
+visibility first closed register_first edge guard = refl
+visibility first closed scan_first edge guard = guard
+
+pub data Miss (left right : Bool) : Type 0 where
+  miss : (first : Bool) → So (coherence left right first false skipped) →
+    So (handoff false skipped) → resolved false skipped ≡ false → Miss left right
+
+pub weak_registration : Miss false true
+weak_registration = miss true refl refl refl
+
+pub weak_scan : Miss true false
+weak_scan = miss false refl refl refl
