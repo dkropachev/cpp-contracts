@@ -87,9 +87,15 @@ the extractor uses a dedicated `cpp-contracts-target` child for its builds.
   checks. An evaluated contract access has a separate bounds obligation.
   The model does not yet represent dynamic offsets, returned subslices or
   changing the caller's slice cursor.
+- The extractor can unroll a loop when it resolves every repeated header
+  from closed unsigned arithmetic and an integer comparison. It retains
+  overflow and bounds assertions from each iteration. A definition has a
+  budget of eight expanded backedges across all paths. Reaching the limit
+  before an exit or encountering a symbolic loop condition reports
+  `unsupported`. The source receipt records the actual expansion count.
 - Explicitly reported `unsupported`: `unsafe fn`, `unsafe { ... }` blocks,
   `async fn`, generics, reborrows, escaping references, destructors, nested records,
-  loops (CFG cycles),
+  loops requiring induction,
   and function calls (recording callees in `dependencies` with
   `used_as_axiom: false`).
 

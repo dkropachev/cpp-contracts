@@ -504,6 +504,7 @@ def extract_rust_shared_input(
                 "def_hash": fn["def_hash"],
                 "parameter_projections": fn["projections"],
                 "mutable_parameters": fn["mutable_parameters"],
+                "unrolled_backedges": fn["unrolled_backedges"],
                 "rustc_args_sha256": args_hash,
                 "mir_stage": raw["mir_stage"],
                 "target_triple": raw["target_triple"],

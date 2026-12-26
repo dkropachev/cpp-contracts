@@ -252,3 +252,41 @@ pub fn variable(bytes: &[u8], n: usize) -> u8 { bytes[n] }
                     self.assertEqual([p["name"] for p in unit["parameters"]], ["bytes.len", "bytes[1]"])
                     with self.assertRaisesRegex(ValueError, "slice"):
                         generate_counterexample_from_unit(unit, project, [1 << (width - 1), 0], root / "antt")
+
+    def test_bounded_loop_expands_only_when_the_exit_is_established(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            units = self.extract(root, """
+#[contract(ensures(result == a[0].wrapping_add(a[1]).wrapping_add(a[2])))]
+pub fn sum(a: &[u8; 3]) -> u8 {
+    let mut s = 0u8;
+    let mut i = 0;
+    while i < 3 { s = s.wrapping_add(a[i]); i += 1; }
+    s
+}
+#[contract(ensures(result == x.wrapping_add(3)))]
+pub fn increment(mut x: u32) -> u32 {
+    let mut i = 0u32;
+    while i < 3 { x = x.wrapping_add(1); i += 1; }
+    x
+}
+pub fn unknown(n: u32) -> u32 {
+    let mut i = 0u32;
+    while i < n { i += 1; }
+    i
+}
+pub fn over_budget() -> u32 {
+    let mut i = 0u32;
+    while i < 10 { i += 1; }
+    i
+}
+""")
+            for name in ("sum", "increment"):
+                unit = units[name]
+                self.assertEqual(unit["source_receipt"]["unrolled_backedges"], 3)
+                project = root / name
+                generate_from_unit(unit, project, root / "rattle", root / "antt")
+                program = (project / "src/main.rt").read_text()
+                self.assertIn("wrapping_add", program)
+            self.assertIn("invariant", units["unknown"]["unsupported_reason"])
+            self.assertIn("budget", units["over_budget"]["unsupported_reason"])

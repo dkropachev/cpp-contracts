@@ -211,6 +211,53 @@ fn ty_to_json<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Json {
     }
 }
 
+// Constant folding is limited to operations whose full machine semantics
+// are explicit in the extracted expression. The MIR assertions stay in Code.
+fn constant_unsigned(expr: &Json) -> Option<u128> {
+    let Json::Obj(node) = expr else { return None };
+    let Json::Obj(ty) = node.get("type")? else { return None };
+    if !matches!(ty.get("signed"), Some(Json::Bool(false))) { return None; }
+    let Json::Int(bits) = ty.get("bits")? else { return None };
+    let Json::Str(op) = node.get("op")? else { return None };
+    if op == "literal" {
+        return match node.get("value")? {
+            Json::Uint(value) => Some(*value),
+            _ => None,
+        };
+    }
+    if op != "binary" { return None; }
+    let Json::Obj(domain) = node.get("domain")? else { return None };
+    if !matches!(domain.get("overflow"), Some(Json::Str(s)) if s == "modulo-2^bits") {
+        return None;
+    }
+    let Json::Str(operator) = node.get("operator")? else { return None };
+    let a = constant_unsigned(node.get("left")?)?;
+    let b = constant_unsigned(node.get("right")?)?;
+    let value = match operator.as_str() {
+        "+" => a.wrapping_add(b),
+        "-" => a.wrapping_sub(b),
+        "*" => a.wrapping_mul(b),
+        _ => return None,
+    };
+    Some(value & (u128::MAX >> (128 - bits)))
+}
+
+fn constant_test(expr: &Json) -> Option<bool> {
+    let Json::Obj(node) = expr else { return None };
+    let Json::Str(operator) = node.get("operator")? else { return None };
+    let a = constant_unsigned(node.get("left")?)?;
+    let b = constant_unsigned(node.get("right")?)?;
+    Some(match operator.as_str() {
+        "==" => a == b,
+        "!=" => a != b,
+        "<" => a < b,
+        "<=" => a <= b,
+        ">" => a > b,
+        ">=" => a >= b,
+        _ => return None,
+    })
+}
+
 fn signed_value(tcx: TyCtxt<'_>, kind: IntTy, bits: u128) -> i128 {
     let width = kind.bit_width().unwrap_or(tcx.data_layout.pointer_size().bits());
     let shift = 128 - width;
@@ -244,6 +291,7 @@ struct MirLowerer<'a, 'tcx> {
     param_map: HashMap<Local, (String, Json)>,
     next_id: usize,
     deps: Vec<Json>,
+    unrolled: usize,
 }
 
 impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
@@ -320,11 +368,9 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             };
             // The dominating bounds assertion is retained even for constant
             // indices. Its failure makes the returned expression irrelevant.
-            if let Json::Obj(node) = &index {
-                if let Some(Json::Uint(i)) = node.get("value") {
-                    if let Some(value) = elements.get(*i as usize) {
-                        return Ok(value.clone());
-                    }
+            if let Some(i) = constant_unsigned(&index) {
+                if let Some(value) = elements.get(i as usize) {
+                    return Ok(value.clone());
                 }
             }
             let (last, rest) = elements.split_last().ok_or("empty array")?;
@@ -691,8 +737,12 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
         env: &HashMap<Local, SymVal>,
         visiting: &mut HashSet<BasicBlock>,
     ) -> Result<Json, String> {
-        if !visiting.insert(bb) {
-            return Err("cyclic control flow / loop is outside the scalar fragment".into());
+        let backedge = !visiting.insert(bb);
+        if backedge {
+            if self.unrolled >= 8 {
+                return Err("loop requires an invariant beyond the unrolling budget".into());
+            }
+            self.unrolled += 1;
         }
         let mut local_env = env.clone();
         let data = &self.body.basic_blocks[bb];
@@ -773,6 +823,17 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
         }
 
         let term = data.terminator();
+        if backedge {
+            // Resolve a repeated header only with a closed, typed integer
+            // comparison. Never turn exhaustion into an assumed loop exit.
+            if let TerminatorKind::SwitchInt { discr, targets } = &term.kind {
+                let condition = self.eval_operand(discr, &local_env, term.source_info.span)?;
+                if let Some(value) = constant_test(&condition) {
+                    return self.lower_block(targets.target_for_value(value as u128), &local_env, &mut HashSet::from([bb]));
+                }
+            }
+            return Err("loop header requires an inductive invariant".into());
+        }
         let result = match &term.kind {
             TerminatorKind::Goto { target } => self.lower_block(*target, &local_env, visiting),
             TerminatorKind::Return => {
@@ -875,6 +936,11 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     Err(format!("non-boolean switchInt on `{discr_ty}` is outside the scalar subset"))
                 } else {
                     let cond = self.eval_operand(discr, &local_env, term.source_info.span)?;
+                    if let Some(value) = constant_test(&cond) {
+                        let next = self.lower_block(targets.target_for_value(value as u128), &local_env, visiting);
+                        visiting.remove(&bb);
+                        return next;
+                    }
                     let mut false_bb = None;
                     let mut true_bb = None;
                     for (val, target) in targets.iter() {
@@ -1123,33 +1189,6 @@ fn extract_doc_contracts(tcx: TyCtxt<'_>, local_def_id: LocalDefId) -> Vec<Strin
     out
 }
 
-fn has_cfg_cycle(body: &Body<'_>) -> bool {
-    let mut visited = HashSet::new();
-    let mut on_stack = HashSet::new();
-    fn dfs(
-        bb: BasicBlock,
-        body: &Body<'_>,
-        visited: &mut HashSet<BasicBlock>,
-        on_stack: &mut HashSet<BasicBlock>,
-    ) -> bool {
-        if on_stack.contains(&bb) {
-            return true;
-        }
-        if !visited.insert(bb) {
-            return false;
-        }
-        on_stack.insert(bb);
-        for succ in body.basic_blocks[bb].terminator().successors() {
-            if dfs(succ, body, visited, on_stack) {
-                return true;
-            }
-        }
-        on_stack.remove(&bb);
-        false
-    }
-    dfs(BasicBlock::from_usize(0), body, &mut visited, &mut on_stack)
-}
-
 // A parameter can be flattened only when all observable state is captured
 // by its integer fields. No arbitrary reference, union or destructor is erased.
 struct Projection<'tcx> {
@@ -1385,6 +1424,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
     let mut extraction_status = "extracted";
     let mut unsupported_reason: Option<String> = None;
     let mut body_json = Json::Null;
+    let mut unrolled = 0;
     // Record direct call edges even when scalar lowering refuses the signature.
     // An async constructor alone does not describe calls in the future's poll body.
     let deps_json = collect_all_callees(tcx, &body);
@@ -1402,9 +1442,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         if body_contains_unsafe(tcx, local_def_id) {
             extraction_status = "unsupported";
             unsupported_reason = Some("unsafe block inside function body is outside the scalar fragment".into());
-        } else if has_cfg_cycle(&body) {
-            extraction_status = "unsupported";
-            unsupported_reason = Some("cyclic control flow / loop is outside the scalar fragment".into());
+
         } else {
             let mut lowerer = MirLowerer {
                 tcx,
@@ -1412,10 +1450,12 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
                 param_map,
                 next_id: 1,
                 deps: Vec::new(),
+                unrolled: 0,
             };
             let mut visiting = HashSet::new();
             match lowerer.lower_block(BasicBlock::from_usize(0), &entry, &mut visiting) {
                 Ok(stmt) => {
+                    unrolled = lowerer.unrolled;
                     body_json = Json::obj(vec![
                         ("id", Json::Str("m0".into())),
                         ("op", Json::Str("scope".into())),
@@ -1451,6 +1491,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         ("parameters", Json::Arr(params_json)),
         ("projections", Json::Arr(projections)),
         ("mutable_parameters", Json::Arr(mutable)),
+        ("unrolled_backedges", Json::Uint(unrolled as u128)),
         ("result_type", ret_ty_json),
         ("extraction_status", Json::Str(extraction_status.into())),
         (
