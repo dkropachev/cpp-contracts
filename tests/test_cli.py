@@ -4,57 +4,33 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
-import tempfile
 import unittest
 from unittest.mock import patch
 
 from cpp_contracts import cli
 from cpp_contracts.contracts import scaffold, sidecars
-from contract_fixture import refresh_bindings
-from cpp_contracts.coverage import bootstrap
 from cpp_contracts.coverage.policy import digest
 from cpp_contracts.inventory import inventory
 from cpp_contracts.runs import Run, RunError, load_run
+
+if __package__:
+    from .contract_fixture import CoverageFixture, refresh_bindings
+else:
+    from contract_fixture import CoverageFixture, refresh_bindings
 
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 ENVIRONMENT = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", REPOSITORY / "environment"))
 
 
-class CliTests(unittest.TestCase):
+class CliTests(CoverageFixture):
+    commit_baseline = True
+
     def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
-        shutil.copytree(Path(__file__).parent / "fixtures/coverage", self.root, dirs_exist_ok=True)
-        self.git("init", "-q")
-        self.git("add", ".")
-        self.git("commit", "-qm", "Initial library source")
-        synchronized = self.git("rev-parse", "HEAD").strip()
-        self.database = self.root / "compile_commands.json"
-        self.database.write_text(json.dumps([{"directory": str(self.root), "file": "api.cc",
-                                             "arguments": ["clang++", "-I.", "-c", "api.cc"]}]))
-        self.current = self.inventory()
-        baseline, _ = bootstrap(self.current, {"baseline": {"repository": "fixture/library", "sha": synchronized},
-                                               "upstream": {"sha": synchronized}, "synchronization": {"method": "fast-forward"}})
-        self.baseline_path = self.root / "annotations.json"
-        self.baseline_path.write_text(json.dumps(baseline))
-        self.git("add", ".")
-        self.git("commit", "-qm", "Retain reviewed initial annotation backlog")
-        self.base = self.git("rev-parse", "HEAD").strip()
+        super().setUp()
         self.sequence = 0
-
-    def git(self, *args):
-        return subprocess.check_output(["git", "-c", "commit.gpgsign=false", "-c", "user.name=Fixture",
-                                        "-c", "user.email=fixture@example.invalid", "-C", str(self.root), *args],
-                                       text=True, stderr=subprocess.STDOUT, timeout=30)
-
-    def inventory(self):
-        return inventory(self.root, self.database, ENVIRONMENT / "profiles.json", ENVIRONMENT / "toolchain.lock.json",
-                         selected_profiles=["c++23-dev"])
 
     def output(self):
         self.sequence += 1
