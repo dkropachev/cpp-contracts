@@ -395,3 +395,6 @@ For ownership across repeated polling, see
 the distinct lowered layout, closure graphs and kernel-checked frame relation.
 
 See [Rust reservation and shutdown safety](rust-concurrency.md) for the memory rules, caller obligations and concurrent fixture.
+
+See [Notification and repoll](rust-waker.md) for the checked handoff from a
+guarded registration through delivery and resumption of the same wait.

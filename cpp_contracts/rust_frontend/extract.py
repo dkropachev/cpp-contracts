@@ -64,6 +64,8 @@ def rust_frontend_identity(driver_path=None):
         "driver/src/ownership.rs": _file_sha256(REPO_ROOT / "rust/driver/src/ownership.rs"),
         "driver/src/counted.rs": _file_sha256(REPO_ROOT / "rust/driver/src/counted.rs"),
         "driver/src/cursor.rs": _file_sha256(REPO_ROOT / "rust/driver/src/cursor.rs"),
+        "rust_frontend/waker.py": _file_sha256(here / "waker.py"),
+        "rust_frontend/waker_paths.py": _file_sha256(here / "waker_paths.py"),
         "rust_frontend/cursor.py": _file_sha256(here / "cursor.py"),
         "driver/src/atomic.rs": _file_sha256(REPO_ROOT / "rust/driver/src/atomic.rs"),
         "driver/src/suspension.rs": _file_sha256(REPO_ROOT / "rust/driver/src/suspension.rs"),
