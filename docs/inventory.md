@@ -140,7 +140,10 @@ Driver-only dependencies cannot authorize semantic reads whose original bytes
 libclang did not expose. A native raw-lexer guard rejects `#embed`, including
 empty embedded files, macro-expanded filenames and inactive directives. It uses
 CINDEX lexer candidates from the original buffers and bounded native raw-token
-`StartOfLine` evidence; it does not infer embedded paths from source text.
+`StartOfLine` evidence. It avoids tokenization only for ASCII buffers that
+cannot spell the identifier. Possible line splices inside the identifier,
+trigraph backslashes, universal escapes, NUL bytes and non-ASCII bytes all
+retain native tokenization. No embedded paths are inferred from source text.
 Ordinary macro stringification remains supported when its hash has a unique
 non-directive native record. Clean `#` and `%:` introducers are supported by the
 guard; cleaned or ambiguous introducer evidence fails explicitly. Inactive embed
