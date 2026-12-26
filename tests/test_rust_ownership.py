@@ -78,3 +78,33 @@ class RustOwnershipTests(unittest.TestCase):
             self.assertNotEqual(scoped["freshness"]["dependency_fingerprint"],
                                 changed["freshness"]["dependency_fingerprint"])
             self.assertTrue(all(c["value"] for c in changed["source_receipt"]["cleanups"]))
+
+    def test_closure_calls_keep_their_own_graph_and_captures(self):
+        from cpp_contracts.rust_frontend.effects import trace_effects
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = make_workspace(root)
+            source = root / "src/lib.rs"
+
+            def extract(shift):
+                source.write_text("""
+pub fn positions(length: usize) -> Vec<usize> {
+    (0..length).map(|i| (i + length) << SHIFT).collect()
+}
+""".replace("SHIFT", shift))
+                bundle = extract_rust_shared_input(manifest, package="machine_widths",
+                                                   include_uncontracted=True, target_dir=root / "target")
+                unit, = bundle["profiles"][0]["units"]
+                graph = unit["source_receipt"]["effects"]
+                child, = graph["closures"]
+                parent, = trace_effects(graph)["paths"]
+                self.assertEqual(parent["events"][0][-1],
+                                 ("closure", child["def_path"], ("ref", ("arg", 1))))
+                path, = trace_effects(child["effects"])["paths"]
+                self.assertTrue(path["returned"])
+                self.assertEqual(path["events"][-1][1][0], "Shl")
+                self.assertEqual(path["events"][-1][1][1][1][0], "AddWithOverflow")
+                return trace_effects(graph)["graph_fingerprint"]
+
+            self.assertNotEqual(extract("1u32"), extract("2u32"))

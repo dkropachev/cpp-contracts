@@ -212,3 +212,39 @@ pub fn late(a: &OnceLock<bool>, b: &OnceLock<bool>) -> bool {
                 self.assertEqual(negative["counterexample"], {
                     "first_fence": None, "left_observes": False, "right_observes": False})
             self.assertEqual(publication_pair(sc, sides["late"])["status"], "unsupported")
+
+    def test_guard_release_belongs_to_the_acquired_mutex_before_wake(self):
+        from cpp_contracts.rust_frontend.synchronization import check_mutex_guards
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = make_workspace(root)
+
+            def check(finish):
+                (root / "src/lib.rs").write_text("""
+use std::sync::Mutex;
+pub fn update(a: &Mutex<bool>, b: &Mutex<bool>, w: std::task::Waker, early: bool) {
+    let mut first = a.lock().unwrap();
+    *first = true;
+    if early { return; }
+    let mut second = b.lock().unwrap();
+    *second = false;
+    drop(second);
+    FINISH
+}
+""".replace("FINISH", finish))
+                data = extract_rust_shared_input(manifest, package="machine_widths",
+                                                 include_uncontracted=True, target_dir=root / "target")
+                unit, = data["profiles"][0]["units"]
+                return check_mutex_guards(unit["source_receipt"]["effects"])
+
+            good = check("drop(first); w.wake();")
+            self.assertEqual(good["status"], "checked", good)
+            short, long = sorted(good["paths"], key=lambda p: len(p["guards"]))
+            self.assertEqual(len(short["guards"]), 1)
+            a, b = long["guards"]
+            self.assertNotEqual(a["mutex"], b["mutex"])
+            self.assertNotEqual(a["release"], b["release"])
+            self.assertTrue(a["uses"] and b["uses"])
+            self.assertEqual(check("w.wake(); drop(first);")["reason"], "wake while holding a mutex")
+            self.assertEqual(check("std::mem::forget(first); w.wake();")["reason"], "unmodeled guard transfer")

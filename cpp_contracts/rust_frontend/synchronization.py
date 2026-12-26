@@ -115,3 +115,74 @@ def publication_pair(left, right):
     missed = next((p for p in permitted if not p["left_observes"] and not p["right_observes"]), None)
     return dict(report, status="violated" if missed else "conditional", permitted=permitted,
                 rejected=rejected, counterexample=missed)
+
+
+def check_mutex_guards(graph):
+    """Match normal lock results, guard dereferences and releases by origin.
+
+    This is an ownership check on compiler paths. Exclusion on the same
+    mutex and publication on guard handoff are library premises. Opaque
+    operations cannot consume a guard. No guard may cross a backedge.
+    """
+    from .effects import result, trace_effects
+
+    trace = trace_effects(graph, stop_at_backedge=True)
+    paths = []
+    report = {"status": "unsupported", "graph": trace["graph_fingerprint"], "paths": paths,
+              "scope": "returning paths and loop backedges, excluding panic and unwind",
+              "assumptions": ["A successful lock grants exclusive access until its guard is dropped.",
+                              "Unlock publishes writes to the next successful lock of the same mutex."]}
+    if trace["status"] != "observed":
+        return dict(report, reason="missing effect trace")
+    locks = {b["block"] for b in graph["blocks"] if b.get("event") == "mutex-lock" and not b["cleanup"]}
+    observed = set()
+    for path in trace["paths"]:
+        if not path["returned"] and "backedge" not in path:
+            continue
+        blocks = [graph["blocks"][i] for i in path["blocks"]]
+        events = path["events"]
+        held, released, guards = {}, set(), []
+        calls = iter(b for b in blocks if b["kind"] in ("call", "drop"))
+
+        def fail(reason):
+            return dict(report, reason=reason, blocks=path["blocks"])
+
+        for i, event in enumerate(events):
+            if event[0] not in ("call", "drop"):
+                continue
+            block = next(calls, None)
+            if not block or block["kind"] != event[0]:
+                return fail("ambiguous synchronization site")
+            op = block.get("event")
+            if op == "mutex-lock":
+                if (i + 1 == len(events) or events[i + 1] != (
+                        "call", "core", "std::result::Result::<T, E>::unwrap", result(i))):
+                    return fail("lock result is not directly unwrapped")
+                observed.add(block["block"])
+                guard = {"lock": block["block"], "mutex": event[3], "uses": []}
+                held[result(i + 1)] = guard
+                guards.append(guard)
+            elif op == "mutex-drop":
+                origin = event[-1]
+                if origin not in held:
+                    return fail("release of an unknown or already released guard")
+                held.pop(origin)["release"] = block["block"]
+                released.add(origin)
+            elif op in ("wake", "wake-ref") and held:
+                return fail("wake while holding a mutex")
+            elif event[0] == "call":
+                for arg in event[3:]:
+                    if arg in held or arg in released:
+                        return fail("unmodeled guard transfer")
+                    if (isinstance(arg, tuple) and arg[0] in ("ref", "mut")
+                            and (arg[1] in held or arg[1] in released)):
+                        if arg[1] not in held or event[1] != "core" or event[2] not in (
+                                "std::ops::Deref::deref", "std::ops::DerefMut::deref_mut"):
+                            return fail("unmodeled guard borrow")
+                        held[arg[1]]["uses"].append(block["block"])
+        if held or next(calls, None) is not None:
+            return fail("unreleased mutex at normal boundary")
+        paths.append({"blocks": path["blocks"], "guards": guards})
+    if not locks or observed != locks:
+        return dict(report, reason="missing reachable lock")
+    return dict(report, status="checked")

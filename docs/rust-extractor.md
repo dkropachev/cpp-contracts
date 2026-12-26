@@ -224,6 +224,24 @@ event also fails. A failure path is a sequence of blocks that may include
 infeasible branches. The check excludes cleanup and makes no inference
 about lock identity, successful acquisition or visibility between threads.
 
+`check_mutex_guards` follows a standard lock result through direct
+unwrap, guard dereferences and explicit or implicit destruction. It
+requires a matching release before every wake, normal return and loop
+backedge in the selected trace. A second guard cannot authorize the
+first guard's release. Opaque direct transfers such as forgetting the
+guard fail the check. Exclusion and visibility on successful handoff
+are explicit standard library premises. Poisoning and unwinding are
+outside the normal path guarantee.
+
+Effect graphs also retain directly constructed closures by compiler
+identity. Each nested closure has its own argument namespace and graph.
+A missing graph leaves the body unsupported. A parent graph records
+the captured values separately at each construction. Changing a child
+body changes the enclosing graph fingerprint. The adapter can trace
+pair results, unsigned shifts and checked addition and subtraction
+with their overflow assertions. Consumers must check the guards and
+supply the semantics of library calls.
+
 `check_reservations` follows the true and false successors of an immediate
 test of a boolean call result, tracking one permission through each normal
 resume edge. It consumes the permission on the selected call and revisits

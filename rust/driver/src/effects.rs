@@ -147,6 +147,11 @@ fn value<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, expr: &Rvalue<'tcx>) -> Opt
             | BinOp::Gt
             | BinOp::Div
             | BinOp::Rem
+            | BinOp::AddWithOverflow
+            | BinOp::Add
+            | BinOp::Sub
+            | BinOp::Shl
+            | BinOp::Shr
             | BinOp::SubWithOverflow),
             args,
         ) if matches!(args.0.ty(body, tcx).kind(), TyKind::Uint(_)) => Some(Json::obj(vec![
@@ -294,7 +299,32 @@ pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
         body.basic_blocks.iter().any(|data| matches!(
         data.terminator().kind,TerminatorKind::Assert { msg: ref m, .. } if matches!(**m,AssertKind::BoundsCheck{..})))
     };
-    if !(mutable_input || returns_enum) && !relevant() && !indexed() {
+    let returns_pair = matches!(result.kind(), TyKind::Tuple(fields) if fields.len()==2);
+    let mut closures = Vec::new();
+    for stmt in body.basic_blocks.iter().flat_map(|b| &b.statements) {
+        let StatementKind::Assign(a) = &stmt.kind else {
+            continue;
+        };
+        let Rvalue::Aggregate(kind, _) = &a.1 else {
+            continue;
+        };
+        if let mir::AggregateKind::Closure(id, _) = **kind {
+            if let Some(local) = id.as_local() {
+                if tcx.opt_parent(id) == Some(body.source.def_id()) {
+                    closures.push(local);
+                }
+            }
+        }
+    }
+    let is_closure = matches!(
+        tcx.def_kind(body.source.def_id()),
+        rustc_hir::def::DefKind::Closure
+    );
+    if !(mutable_input || returns_enum || returns_pair || is_closure)
+        && closures.is_empty()
+        && !relevant()
+        && !indexed()
+    {
         return None;
     }
     let Json::Arr(mut blocks) = suspension::flow(tcx, body) else {
@@ -383,7 +413,29 @@ pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
             _ => return None,
         }
     }
+    // Closure parameters refer to captured places. Keep the child graph
+    // separate so its locals cannot be confused with the parent's.
+    let children = closures
+        .into_iter()
+        .map(|local| {
+            let mir = tcx.mir_drops_elaborated_and_const_checked(local);
+            let graph = if mir.is_stolen() {
+                None
+            } else {
+                inspect(tcx, &mir.borrow())
+            };
+            Json::obj(vec![
+                ("def_path", text(&tcx.def_path_str(local.to_def_id()))),
+                (
+                    "def_hash",
+                    text(&format!("{}", tcx.def_path_hash(local.to_def_id()).0)),
+                ),
+                ("effects", graph.unwrap_or(Json::Null)),
+            ])
+        })
+        .collect();
     Some(Json::obj(vec![
+        ("closures", Json::Arr(children)),
         ("arguments", index(body.arg_count)),
         ("blocks", Json::Arr(blocks)),
     ]))
