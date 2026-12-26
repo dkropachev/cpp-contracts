@@ -185,6 +185,11 @@ def check_await_paths(frame):
     Only direct, unbranched paths are supported. The compiler can reveal
     an opaque type during lowering, so compare types within each stage.
     """
+    return _await_paths(frame, direct_drop=True)
+
+
+def _await_paths(frame, *, direct_drop):
+    """With conditional glue, defer every drop check to the ownership interpreter."""
     from ..shared.schema import canonical_digest
 
     def first(graph, start, end):
@@ -245,7 +250,7 @@ def check_await_paths(frame):
             if (returned["result_variant"] != "Pending" or returned["saved_variant"] != state["variant"]
                     or poll["source"] != repoll["source"] or poll["def_hash"] != repoll["def_hash"]):
                 raise ValueError("generated poll does not restore its suspension")
-            drops = _drop_path(frame["drop_blocks"], state, pin)
+            drops = _drop_path(frame["drop_blocks"], state, pin) if direct_drop else []
             drop = next((d["block"] for d in drops if d.get("field") == pin["field"]), None)
             observations.append({
                 "variant": state["variant"], "poll": poll["block"], "repoll": repoll["block"],
@@ -255,7 +260,7 @@ def check_await_paths(frame):
             })
     except (IndexError, KeyError, TypeError, ValueError) as error:
         return dict(report, reason=str(error))
-    return dict(report, status="checked", states=observations)
+    return dict(report, status="checked" if direct_drop else "linked", states=observations)
 
 
 def trace_poll_paths(frame, *, budget=4096):

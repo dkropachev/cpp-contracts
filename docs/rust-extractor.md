@@ -390,4 +390,8 @@ caller must separately establish object identity, one-way publication,
 normal completion and any lock semantics. This model covers one pair of
 observations, without modeling general Rust weak memory.
 
+For ownership across repeated polling, see
+[Ownership of a compiled Rust future](rust-future-frames.md). It documents
+the distinct lowered layout, closure graphs and kernel-checked frame relation.
+
 See [Rust reservation and shutdown safety](rust-concurrency.md) for the memory rules, caller obligations and concurrent fixture.

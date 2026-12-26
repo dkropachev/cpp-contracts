@@ -48,6 +48,7 @@ def rust_frontend_identity(driver_path=None):
     files = {
         "rust_frontend/suspension.py": _file_sha256(here / "suspension.py"),
         "rust_frontend/progress.py": _file_sha256(here / "progress.py"),
+        "rust_frontend/frame.py": _file_sha256(here / "frame.py"),
         "rust_frontend/refinement.py": _file_sha256(here / "refinement.py"),
         "rust_frontend/inventory.py": _file_sha256(here / "inventory.py"),
         "verification/finite.py": _file_sha256(here.parent / "verification/finite.py"),
@@ -66,6 +67,7 @@ def rust_frontend_identity(driver_path=None):
         "rust_frontend/cursor.py": _file_sha256(here / "cursor.py"),
         "driver/src/atomic.rs": _file_sha256(REPO_ROOT / "rust/driver/src/atomic.rs"),
         "driver/src/suspension.rs": _file_sha256(REPO_ROOT / "rust/driver/src/suspension.rs"),
+        "driver/src/frame.rs": _file_sha256(REPO_ROOT / "rust/driver/src/frame.rs"),
         "driver/src/main.rs": _file_sha256(REPO_ROOT / "rust/driver/src/main.rs"),
         "driver/Cargo.toml": _file_sha256(DRIVER_MANIFEST),
         "driver/rust-toolchain.toml": _file_sha256(REPO_ROOT / "rust/driver/rust-toolchain.toml"),
