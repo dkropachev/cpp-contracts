@@ -148,6 +148,8 @@ fn tokenize(stream: TokenStream) -> Result<Vec<Tok>, Error> {
                         let two = match pair {
                             ['=', '='] => Some("=="),
                             ['!', '='] => Some("!="),
+                            ['<', '<'] => Some("<<"),
+                            ['>', '>'] => Some(">>"),
                             ['<', '='] => Some("<="),
                             ['>', '='] => Some(">="),
                             ['&', '&'] => Some("&&"),
@@ -246,6 +248,7 @@ impl<'a> ExprParser<'a> {
             "|" => Some((6, false)),
             "^" => Some((7, false)),
             "&" => Some((8, false)),
+            "<<" | ">>" => Some((9, false)),
             "+" | "-" => Some((10, false)),
             "*" | "/" | "%" => Some((11, false)),
             _ => None,

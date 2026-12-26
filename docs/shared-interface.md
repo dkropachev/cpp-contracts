@@ -58,13 +58,18 @@ The shared scalar generator (`cpp_contracts.shared.scalar`) accepts:
 - Comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), boolean operations
   (`&&`, `||`, `!`), conditional expressions, and terminal `scope`/`if`/`return`
   control flow.
+- Unsigned division and remainder under an explicit matching nonzero
+  assertion. The serializer rejects unguarded operations and checks that
+  the assertion covers the same symbolic divisor.
+- Unsigned shifts with count reduced modulo the value width. Checked Rust
+  shifts also carry a separate panic guard.
 - Explicit unsigned wrapping `+`, `-`, `*` (`overflow: "modulo-2^bits"`).
 - Unsigned conversions (`nonzero`, `congruent-modulo-destination-width`).
 - Contracts with `status: "ready"`, `outcomes: {"throws": [false], "panics": "forbidden"}`,
   `modifies: [empty-footprint]`, and `models: {}`.
 
 Any construct outside this fragment (unguarded abnormal outcomes, signed
-arithmetic, division/remainder, calls/dependencies, `unsafe`, loops, heap,
+arithmetic, calls/dependencies, `unsafe`, loops, heap,
 ownership, async, external assumptions) fails closed as `unsupported`.
 
 ## Shared Report Composition

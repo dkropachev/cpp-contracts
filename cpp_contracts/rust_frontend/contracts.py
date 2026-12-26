@@ -18,7 +18,7 @@ TOKEN_RE = re.compile(
     r"(0[xX][0-9a-fA-F_]+(?:u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize)?|"
     r"[0-9][0-9_]*(?:u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize)?)"
     r"|([A-Za-z_][A-Za-z0-9_]*)"
-    r"|(==>|&&|\|\||==|!=|<=|>=|[()\{\}.,+*/%&|^<!>\-])"
+    r"|(==>|&&|\|\||==|!=|<=|>=|<<|>>|[()\{\}.,+*/%&|^<!>\-])"
     r")"
 )
 
@@ -35,6 +35,8 @@ PRECEDENCE = {
     "|": (6, False),
     "^": (7, False),
     "&": (8, False),
+    "<<": (9, False),
+    ">>": (9, False),
     "+": (10, False),
     "-": (10, False),
     "*": (11, False),
@@ -221,6 +223,14 @@ class _RustExprParser:
                 if left["type"]["kind"] != "bool" or right["type"]["kind"] != "bool":
                     raise RustContractError(f"logical operator {op!r} requires boolean operands")
                 left = {"op": op, "type": BOOL, "left": left, "right": right}
+            elif op in {"<<", ">>"}:
+                if right["op"] == "literal" and right["type"] == MATH:
+                    right["type"] = INT_SUFFIX_TYPES["u32"]
+                if (left["type"]["kind"] != "integer" or left["type"]["signed"]
+                        or right["type"]["kind"] != "integer" or right["type"]["signed"]):
+                    raise RustContractError("shift requires unsigned machine operands")
+                left = {"op": op, "type": left["type"], "domain": "machine",
+                        "overflow": "masked-shift", "left": left, "right": right}
             elif op in {"&", "|", "^"}:
                 left, right = self._machine_pair(left, right)
                 if left["type"]["signed"]:

@@ -41,9 +41,14 @@ pub fn min_u32(a: u32, b: u32) -> u32 {
   through 128 bits. The extractor range-checks typed literals using the
   compiler target for `usize` and `isize`. The grammar also accepts booleans.
 - Unary operators: `!`, `-`, `+`.
-- Binary operators: `*`, `/`, `%`, `+`, `-`, `&`, `^`, `|`, `==`, `!=`, `<`, `<=`, `>`, `>=`,
+- Binary operators: `*`, `/`, `%`, `+`, `-`, `<<`, `>>`, `&`, `^`, `|`, `==`, `!=`, `<`, `<=`, `>`, `>=`,
   `&&`, `||`, `==>` (implication).
 - Conditionals: `if <cond> { <then> } else { <else> }`.
+
+Machine shifts reduce the count modulo the width of the left operand. Use
+a precondition such as `requires(n < 64)` to exclude a shift panic for a
+64-bit value. The backend checks divisors in evaluated postcondition terms
+for zero. Division in a precondition requires a positive literal divisor.
 
 ### Unsupported Positions and Diagnostics
 

@@ -105,3 +105,60 @@ pub fn discarded(x: u32) -> u32 { let _ = x + 1; 0 }
                     self.assertEqual(statement["then"]["value"]["value"], 0)
                 else:
                     self.assertEqual(statement["op"], "return")
+
+    def test_division_and_remainder_require_the_correct_nonzero_guard(self):
+        from cpp_contracts.shared.scalar import SharedSerialize, SharedUnsupported
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = make_workspace(root)
+            (root / "src/lib.rs").write_text("""
+use cpp_contracts_macros::contract;
+#[contract(requires(d > 0), ensures(result == x % d))]
+pub fn rem(x: u16, d: u16) -> u16 { x % d }
+#[contract(requires(d > 0), ensures(result == x / d))]
+pub fn div(x: u16, d: u16) -> u16 { x / d }
+""")
+            for profile in ("dev", "release"):
+                units = extract_rust_shared_input(manifest, package="machine_widths", profile=profile)["profiles"][0]["units"]
+                self.assertEqual(len(units), 2)
+                for unit in units:
+                    stmt, = unit["body"]["statements"]
+                    self.assertEqual(stmt["op"], "assert")
+                    value = stmt["then"]["value"]
+                    self.assertEqual(value["requires"], ["nonzero-divisor"])
+                    name = unit["qualified_name"].split("::")[-1]
+                    project = root / profile / name
+                    generate_from_unit(unit, project, root / "rattle", root / "antt")
+                    spec = (project / "specs/Lib.antt").read_text()
+                    self.assertIn("(guard (negate (equal (parameter 1) (literal 0)))", spec)
+                    self.assertIn("(divide " if name == "div" else "(modulo ", spec)
+                    serializer = SharedSerialize(unit)
+                    with self.assertRaisesRegex(SharedUnsupported, "dominating"):
+                        serializer.code(stmt["then"])
+                    value["right"] = value["left"]
+                    with self.assertRaisesRegex(SharedUnsupported, "dominating"):
+                        serializer.code(stmt)
+
+    def test_shift_counts_follow_the_selected_overflow_profile(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = make_workspace(root)
+            (root / "src/lib.rs").write_text("""
+use cpp_contracts_macros::contract;
+#[contract(requires(n < 64), ensures(result == x << n))]
+pub fn shift(x: u64, n: u8) -> u64 { x << n }
+#[contract(ensures(result == x >> 64))]
+pub fn high(x: u128) -> u64 { (x >> 64) as u64 }
+""")
+            for profile in ("dev", "release"):
+                units = extract_rust_shared_input(manifest, package="machine_widths", profile=profile)["profiles"][0]["units"]
+                self.assertEqual(len(units), 2)
+                for unit in units:
+                    name = unit["qualified_name"].split("::")[-1]
+                    project = root / profile / name
+                    generate_from_unit(unit, project, root / "rattle", root / "antt")
+                    stmt, = unit["body"]["statements"]
+                    self.assertEqual(stmt["op"], "assert" if profile == "dev" else "return")
+                    rt = (project / "src/main.rt").read_text()
+                    self.assertIn("p0 << (p1 % 64u8)" if name == "shift" else "p0 >> 64", rt)

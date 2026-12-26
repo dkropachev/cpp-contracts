@@ -41,8 +41,9 @@ TARGET_ID_PATTERNS = {
 ARITHMETIC_OPERATORS = frozenset({"+", "-", "*", "/", "%"})
 COMPARISON_OPERATORS = frozenset({"==", "!=", "<", "<=", ">", ">="})
 LOGICAL_OPERATORS = frozenset({"&&", "||"})
+SHIFT_OPERATORS = frozenset({"<<", ">>"})
 BITWISE_OPERATORS = frozenset({"&", "|", "^"})
-BINARY_OPERATORS = ARITHMETIC_OPERATORS | BITWISE_OPERATORS | COMPARISON_OPERATORS | LOGICAL_OPERATORS
+BINARY_OPERATORS = SHIFT_OPERATORS | ARITHMETIC_OPERATORS | BITWISE_OPERATORS | COMPARISON_OPERATORS | LOGICAL_OPERATORS
 UNARY_OPERATORS = frozenset({"!", "-", "+", "~"})
 CONVERT_RULES = frozenset({
     "nonzero",
@@ -147,6 +148,13 @@ def _validate_bitwise(node, label):
         raise SharedSchemaError(f"{label} bitwise operands require the same unsigned machine type")
 
 
+def _validate_shift(node, label):
+    if (node["type"]["kind"] != "integer" or node["type"]["signed"]
+            or node["left"]["type"] != node["type"]
+            or node["right"]["type"]["kind"] != "integer"):
+        raise SharedSchemaError(f"{label} shift needs an unsigned value and integer count")
+
+
 def _validate_domain(domain, *, operator, result_type, requires, outcomes, label):
     if type(domain) is not dict or set(domain) != {"arithmetic", "type", "overflow"}:
         raise SharedSchemaError(f"{label}.domain must specify arithmetic, type, and overflow explicitly")
@@ -154,6 +162,16 @@ def _validate_domain(domain, *, operator, result_type, requires, outcomes, label
     overflow = domain["overflow"]
     if arithmetic not in {"machine", "non-arithmetic"}:
         raise SharedSchemaError(f"{label}.domain.arithmetic must be 'machine' or 'non-arithmetic'")
+    if operator in SHIFT_OPERATORS:
+        if (arithmetic != "machine" or overflow != "masked-shift" or domain["type"] != result_type
+                or requires or outcomes != ["normal"]):
+            raise SharedSchemaError(f"{label} invalid shift semantics")
+        return
+    if operator in {"/", "%"} and overflow == "not-applicable":
+        if (arithmetic != "machine" or domain["type"] != result_type or result_type.get("signed") is not False
+                or requires != ["nonzero-divisor"] or outcomes != ["normal"]):
+            raise SharedSchemaError(f"{label} invalid guarded division semantics")
+        return
     if overflow not in OVERFLOW_MODES:
         raise SharedSchemaError(f"{label}.domain.overflow has unrecognized mode {overflow!r}")
     validate_machine_type(domain["type"], allow_math=False, label=f"{label}.domain.type")
@@ -318,6 +336,11 @@ def _validate_body_node(node, seen, param_ids, role="statement", label="body"):
             _validate_body_node(node["right"], seen, param_ids, role="expression", label=f"{label}.right")
             if operator in BITWISE_OPERATORS:
                 _validate_bitwise(node, label)
+            if operator in SHIFT_OPERATORS:
+                _validate_shift(node, label)
+            if operator in {"/", "%"} and requires == ["nonzero-divisor"]:
+                if node["type"]["kind"] != "integer" or any(node[k]["type"] != node["type"] for k in ("left", "right")):
+                    raise SharedSchemaError(f"{label} division needs matching integer operands")
             return
         if op == "unary":
             if set(node) != {"id", "op", "source", "type", "operator", "operand", "domain", "requires", "outcomes"}:
@@ -395,6 +418,13 @@ def validate_contract_expression(node, param_names, *, phase="ensures", in_old=F
         validate_contract_expression(node.get("condition"), param_names, phase=phase, in_old=in_old, label=f"{label}.condition")
         validate_contract_expression(node.get("then"), param_names, phase=phase, in_old=in_old, label=f"{label}.then")
         validate_contract_expression(node.get("otherwise"), param_names, phase=phase, in_old=in_old, label=f"{label}.otherwise")
+        return
+    if op in SHIFT_OPERATORS:
+        if node.get("domain") != "machine" or node.get("overflow") != "masked-shift":
+            raise SharedSchemaError(f"{label} invalid shift contract")
+        for side in ("left", "right"):
+            validate_contract_expression(node.get(side), param_names, phase=phase, in_old=in_old, label=f"{label}.{side}")
+        _validate_shift(node, label)
         return
     if op in BITWISE_OPERATORS:
         if node.get("domain") != "machine" or node.get("overflow") != "not-applicable":

@@ -42,6 +42,10 @@ Clang or any C++ tooling.
   guard. Every path allowed by the precondition must complete without panic,
   even when the program discards the computed value. For plain unchecked
   profile arithmetic the MIR carries the wrapping result directly.
+- Unsigned division and remainder require the matching rustc nonzero guard
+  in both profiles. Shifts use the low bits of the count in the value model.
+  In checked builds, the MIR assertion independently requires a count below
+  the value width before evaluating that expression.
 - Explicitly reported `unsupported`: `unsafe fn`, `unsafe { ... }` blocks,
   `async fn`, generics, non-scalar/reference/struct types, loops (CFG cycles),
   and function calls (recording callees in `dependencies` with

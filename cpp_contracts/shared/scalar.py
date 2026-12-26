@@ -109,6 +109,7 @@ class SharedSerialize:
 
     def __init__(self, unit):
         self.parameters = {p["id"]: i for i, p in enumerate(unit["parameters"])}
+        self.nonzero = []
 
     def expr(self, node):
         op, type_ = node["op"], node["type"]
@@ -140,6 +141,13 @@ class SharedSerialize:
             test = "fits_add" if node["operator"] == "+" else "fits_mul"
             return f"({test} {2 ** node['machine']['bits']} {left} {right})"
         if op == "binary":
+            if node["operator"] in {"/", "%"}:
+                left, right = self.expr(node["left"]), self.expr(node["right"])
+                if (node["requires"] != ["nonzero-divisor"] or node["outcomes"] != ["normal"]
+                        or not is_unsigned_scalar(type_) or right not in self.nonzero):
+                    raise SharedUnsupported("division requires a dominating nonzero assertion")
+                name = "divide" if node["operator"] == "/" else "modulo"
+                return f"({name} {left} {right})"
             if node["requires"] or any(item in ABNORMAL_OUTCOMES for item in node["outcomes"]):
                 raise SharedUnsupported(
                     f"overflow-checked or guarded operator {node['operator']!r} "
@@ -156,6 +164,9 @@ class SharedSerialize:
                         f"operator {operator!r} requires explicit wrapping modulo-2^bits arithmetic, got {domain['overflow']!r}"
                     )
                 return f"({arithmetic[operator]} {2 ** type_['bits']} {left} {right})"
+            if operator in {"<<", ">>"}:
+                name = "shift_left" if operator == "<<" else "shift_right"
+                return f"({name} {type_['bits']} {left} {right})"
             if operator in {"&", "|", "^"}:
                 name = {"&": "mask", "|": "union_bits", "^": "xor_bits"}[operator]
                 return f"({name} {left} {right})"
@@ -183,7 +194,23 @@ class SharedSerialize:
         if op == "return":
             return f"(returns {self.expr(node['value'])})"
         if op == "assert":
-            return f"(guard {self.expr(node['condition'])} {self.code(node['then'])})"
+            condition = self.expr(node["condition"])
+            test = node["condition"]
+            # rustc emits assert(!(divisor == 0)). Only that assertion's
+            # successful continuation may use the same symbolic divisor.
+            match test:
+                case {"op": "unary", "operator": "!", "operand": {
+                    "op": "binary", "operator": "==", "left": divisor,
+                    "right": {"op": "literal", "value": 0}
+                }} if is_unsigned_scalar(divisor["type"]):
+                    self.nonzero.append(self.expr(divisor))
+                    try:
+                        body = self.code(node["then"])
+                    finally:
+                        self.nonzero.pop()
+                case _:
+                    body = self.code(node["then"])
+            return f"(guard {condition} {body})"
         if op == "if":
             return f"(branch {self.expr(node['condition'])} {self.code(node['then'])} {self.code(node['else'])})"
         raise SharedUnsupported("no checked terminal control rule for " + op)
@@ -200,6 +227,8 @@ class SharedEmit:
         if op == "literal":
             if node["type"]["kind"] == "bool":
                 return "true" if node["value"] else "false"
+            if node["type"].get("signed") and node["value"] >= 0:
+                return f"{node['value']}u{node['type']['bits']}"
             return str(node["value"]) + rattle_type(node["type"])
         if op == "parameter":
             return self.parameters[node["parameter"]]
@@ -227,6 +256,8 @@ class SharedEmit:
                 return f"({right} <= {left})"
             return f"(({right} == 0) || ({left} <= ({maximum} / {right})))"
         if op == "binary":
+            if node["operator"] in {"/", "%"} and node["requires"] == ["nonzero-divisor"]:
+                return f"({self.expr(node['left'])} {node['operator']} {self.expr(node['right'])})"
             if node["requires"] or any(item in ABNORMAL_OUTCOMES for item in node["outcomes"]):
                 raise SharedUnsupported(
                     f"overflow-checked operator {node['operator']!r} has no wrapping executable rule"
@@ -237,6 +268,13 @@ class SharedEmit:
                 if node["domain"]["overflow"] != "modulo-2^bits":
                     raise SharedUnsupported("non-wrapping arithmetic has no wrapping executable rule")
                 return f"({left}).{methods[operator]}({right})"
+            if operator in {"<<", ">>"}:
+                width = node["type"]["bits"]
+                if node["right"]["op"] == "literal":
+                    count = str(node["right"]["value"] % width)
+                else:
+                    count = f"({right} % {width}{rattle_type(node['right']['type'])})"
+                return f"({left} {operator} {count})"
             if operator in {"==", "!=", "<", "<=", ">", ">=", "&&", "||", "&", "|", "^"}:
                 return f"({left} {operator} {right})"
             raise SharedUnsupported("no executable binary rule for " + operator)
@@ -296,6 +334,14 @@ def shared_contract_expression(node, names, result):
     if "left" in node and "right" in node:
         left = shared_contract_expression(node["left"], names, result)
         right = shared_contract_expression(node["right"], names, result)
+        if op in {"<<", ">>"}:
+            width = node["type"]["bits"]
+            scale = f"(2 ^ ({right} % {width}))"
+            return f"(({left} * {scale}) % {2 ** width})" if op == "<<" else f"({left} / {scale})"
+        if op in {"/", "%"}:
+            if node["right"]["type"].get("signed") or node["left"]["type"].get("signed"):
+                raise SharedUnsupported("signed division needs truncation toward zero")
+            return f"({left} {op} {right})"
         if op in {"&", "|", "^"}:
             name = {"&": "bit_and", "|": "bit_or", "^": "bit_xor"}[op]
             return f"({name} {left} {right})"
@@ -331,6 +377,43 @@ def shared_contract_expression(node, names, result):
     raise SharedUnsupported("contract expression needs a checked rule: " + op)
 
 
+def _contract_boolean(contract, kind, names, result):
+    # Division in an assertion must be defined. Never let a partial
+    # precondition silently shrink the domain of a proof.
+    clauses = []
+
+    def visit(node, path=()):
+        op = node["op"]
+        if op in {"/", "%"}:
+            divisor = node["right"]
+            if divisor["op"] != "literal" or divisor["value"] <= 0:
+                if kind == "requires":
+                    raise SharedUnsupported("division in a precondition requires a positive constant divisor")
+                value = shared_contract_expression(divisor, names, result)
+                check = f"(not (eqb {value} 0))"
+                for condition in reversed(path):
+                    check = f"((not {condition}) || {check})"
+                clauses.append(check)
+        if op == "conditional":
+            visit(node["condition"], path)
+            test = shared_contract_expression(node["condition"], names, result)
+            visit(node["then"], (*path, test))
+            visit(node["otherwise"], (*path, f"(not {test})"))
+        elif op in {"&&", "||", "==>"}:
+            visit(node["left"], path)
+            test = shared_contract_expression(node["left"], names, result)
+            visit(node["right"], (*path, f"(not {test})" if op == "||" else test))
+        else:
+            for child in node.values():
+                if isinstance(child, dict) and "op" in child:
+                    visit(child, path)
+
+    for clause in contract[kind]:
+        visit(clause)
+        clauses.append(shared_contract_expression(clause, names, result))
+    return " && ".join(clauses) or "true"
+
+
 def generate_from_unit(unit, directory, rattle_root, antt_root):
     """Write a fresh Rattle + AnTT project for a validated shared VerificationUnit."""
     check_unit_supported(unit)
@@ -347,21 +430,21 @@ def generate_from_unit(unit, directory, rattle_root, antt_root):
     contract = unit["contract"]
 
     def boolean(kind, result):
-        return " && ".join(shared_contract_expression(node, names, result) for node in contract[kind]) or "true"
+        return _contract_boolean(contract, kind, names, result)
 
     pre = boolean("requires", "0")
     post = boolean("ensures", "result")
     ranges = [f"{name} < {2 ** p['type']['bits']}" for name, p in zip(parameters, unit["parameters"])]
     assumptions = " → ".join(ranges + [f"({pre}) ≡ true"])
     hypotheses = " ".join("h" + str(i) for i in range(len(ranges) + 1))
-    imports = """from Prim.Native.Nat use ℕ, bit_and, bit_or, bit_xor, ◌+◌, ◌-◌, ◌*◌, ◌%◌, ◌<◌
+    imports = """from Prim.Native.Nat use ℕ, bit_and, bit_or, bit_xor, ◌+◌, ◌-◌, ◌*◌, ◌%◌, ◌/◌, ◌^◌, ◌<◌
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, true, false, cond, not, beq, ◌&&◌, ◌||◌
 from std.Path use ◌≡◌
 """
     specs = (
         imports
-        + "from Scalar use Expr, literal, parameter, convert, nonzero, add, subtract, multiply, mask, union_bits, xor_bits, fits_add, fits_mul, equal, less, less_equal, negate, both, either, select, Code, scope, returns, branch, guard, run, succeeds\n\n"
+        + "from Scalar use Expr, literal, parameter, convert, nonzero, add, subtract, multiply, shift_left, shift_right, divide, modulo, mask, union_bits, xor_bits, fits_add, fits_mul, equal, less, less_equal, negate, both, either, select, Code, scope, returns, branch, guard, run, succeeds\n\n"
     )
     specs += f"abbrev pub program : Code\nprogram = {serialized}\n\nabbrev pub source : {'ℕ → ' * len(parameters)}ℕ\nsource"
     if arguments:
@@ -433,7 +516,7 @@ def generate_counterexample_from_unit(unit, project, arguments, antt_root):
     contract = unit["contract"]
 
     def boolean(kind):
-        return " && ".join(shared_contract_expression(node, names, "result") for node in contract[kind]) or "true"
+        return _contract_boolean(contract, kind, names, "result")
 
     source = "source" + (" " + " ".join(map(str, arguments)) if arguments else "")
     safety = "safe" + (" " + " ".join(map(str, arguments)) if arguments else "")
@@ -441,7 +524,7 @@ def generate_counterexample_from_unit(unit, project, arguments, antt_root):
     facts += [f"({boolean('requires')}) ≡ true", f"(let result : ℕ = {source} in ({safety}) && ({boolean('ensures')})) ≡ false"]
     statement = "checked_counterexample : " + " × ".join("(" + fact + ")" for fact in facts) + "\n"
     statement += "checked_counterexample = (" + ", ".join("grind" for _ in facts) + ")\n"
-    imports = """from Prim.Native.Nat use ℕ, bit_and, bit_or, bit_xor, ◌+◌, ◌-◌, ◌*◌, ◌%◌, ◌<◌
+    imports = """from Prim.Native.Nat use ℕ, bit_and, bit_or, bit_xor, ◌+◌, ◌-◌, ◌*◌, ◌%◌, ◌/◌, ◌^◌, ◌<◌
 from native.Bool use eqb, leb, ltb
 from std.Bool use true, false, cond, not, beq, ◌&&◌, ◌||◌
 from std.Path use ◌≡◌

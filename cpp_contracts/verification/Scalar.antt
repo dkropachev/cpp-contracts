@@ -1,6 +1,6 @@
 -- Scalar correspondence semantics for cpp-contracts verification IR v1.
 -- Values are target unsigned integers or boolean bits (0 and 1).
-from Prim.Native.Nat use ℕ, bit_and, bit_or, bit_xor, ◌+◌, ◌-◌, ◌*◌, ◌%◌
+from Prim.Native.Nat use ℕ, bit_and, bit_or, bit_xor, ◌+◌, ◌-◌, ◌*◌, ◌%◌, ◌/◌, ◌^◌
 from native.Bool use eqb, leb, ltb
 from std.Bool use Bool, true, cond, not, ◌&&◌, ◌||◌
 
@@ -10,6 +10,8 @@ pub data Expr : Type 0 where
   convert : ℕ → Expr → Expr
   nonzero : Expr → Expr
   add subtract multiply : ℕ → Expr → Expr → Expr
+  shift_left shift_right : ℕ → Expr → Expr → Expr
+  divide modulo : Expr → Expr → Expr
   mask union_bits xor_bits : Expr → Expr → Expr
   fits_add fits_mul : ℕ → Expr → Expr → Expr
   equal less less_equal : Expr → Expr → Expr
@@ -34,6 +36,10 @@ eval (nonzero value) environment = bit (truth (eval value environment))
 eval (add modulus left right) environment = (eval left environment + eval right environment) % modulus
 eval (subtract modulus left right) environment = (eval left environment + modulus - eval right environment) % modulus
 eval (multiply modulus left right) environment = (eval left environment * eval right environment) % modulus
+eval (shift_left width left right) environment = (eval left environment * 2 ^ (eval right environment % width)) % (2 ^ width)
+eval (shift_right width left right) environment = eval left environment / (2 ^ (eval right environment % width))
+eval (divide left right) environment = eval left environment / eval right environment
+eval (modulo left right) environment = eval left environment % eval right environment
 eval (mask left right) environment = bit_and (eval left environment) (eval right environment)
 eval (union_bits left right) environment = bit_or (eval left environment) (eval right environment)
 eval (xor_bits left right) environment = bit_xor (eval left environment) (eval right environment)

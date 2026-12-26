@@ -316,6 +316,18 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 ("type", ty_to_json(self.tcx, ty)),
                 ("value", Json::Bool(bits != 0)),
             ])),
+            (TyKind::Int(kind), Some(bits)) => {
+                let width = kind.bit_width().unwrap_or(self.tcx.data_layout.pointer_size().bits());
+                let shift = 128 - width;
+                let value = ((bits << shift) as i128) >> shift;
+                Ok(Json::obj(vec![
+                    ("id", Json::Str(self.fresh_id())),
+                    ("op", Json::Str("literal".into())),
+                    ("source", span_to_json(self.tcx, span)),
+                    ("type", ty_to_json(self.tcx, ty)),
+                    ("value", Json::Int(value)),
+                ]))
+            }
             (TyKind::Uint(_), Some(bits)) => Ok(Json::obj(vec![
                 ("id", Json::Str(self.fresh_id())),
                 ("op", Json::Str("literal".into())),
@@ -427,6 +439,35 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             ("outcomes", Json::Arr(outcomes)),
                         ])))
                     }
+                    BinOp::Div | BinOp::Rem | BinOp::Shl | BinOp::Shr => {
+                        if !matches!(target_ty.kind(), TyKind::Uint(_)) {
+                            return Err(format!("unsupported integer operation on `{target_ty}`"));
+                        }
+                        let (operator, overflow, requires) = match binop {
+                            BinOp::Div => ("/", "not-applicable", vec![Json::Str("nonzero-divisor".into())]),
+                            BinOp::Rem => ("%", "not-applicable", vec![Json::Str("nonzero-divisor".into())]),
+                            BinOp::Shl => ("<<", "masked-shift", vec![]),
+                            BinOp::Shr => (">>", "masked-shift", vec![]),
+                            _ => unreachable!(),
+                        };
+                        let ty = ty_to_json(self.tcx, target_ty);
+                        Ok(SymVal::Expr(Json::obj(vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("binary".into())),
+                            ("source", span_to_json(self.tcx, span)),
+                            ("type", ty.clone()),
+                            ("operator", Json::Str(operator.into())),
+                            ("left", lhs),
+                            ("right", rhs),
+                            ("domain", Json::obj(vec![
+                                ("arithmetic", Json::Str("machine".into())),
+                                ("type", ty),
+                                ("overflow", Json::Str(overflow.into())),
+                            ])),
+                            ("requires", Json::Arr(requires)),
+                            ("outcomes", Json::Arr(vec![Json::Str("normal".into())])),
+                        ])))
+                    }
                     BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor
                     | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                         let bitwise = matches!(binop, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor);
@@ -471,7 +512,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             }
             Rvalue::Cast(mir::CastKind::IntToInt, op, dest_ty) => {
                 let src_ty = op.ty(self.body, self.tcx);
-                if matches!(src_ty.kind(), TyKind::Uint(_)) && matches!(dest_ty.kind(), TyKind::Uint(_)) {
+                if matches!(src_ty.kind(), TyKind::Uint(_) | TyKind::Int(_)) && matches!(dest_ty.kind(), TyKind::Uint(_)) {
                     let inner = self.eval_operand(op, env, span)?;
                     Ok(SymVal::Expr(Json::obj(vec![
                         ("id", Json::Str(self.fresh_id())),
@@ -605,6 +646,28 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             ("operator", Json::Str((*op).into())),
                             ("left", left.clone()),
                             ("right", right.clone()),
+                        ])
+                    }
+                    AssertKind::Overflow(BinOp::Shl | BinOp::Shr, ..) if *expected => {
+                        self.eval_operand(cond, &local_env, term.source_info.span)?
+                    }
+                    AssertKind::DivisionByZero(_) | AssertKind::RemainderByZero(_) if !*expected => {
+                        let test = self.eval_operand(cond, &local_env, term.source_info.span)?;
+                        let bool_ty = ty_to_json(self.tcx, self.tcx.types.bool);
+                        Json::obj(vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("unary".into())),
+                            ("source", span_to_json(self.tcx, term.source_info.span)),
+                            ("type", bool_ty.clone()),
+                            ("operator", Json::Str("!".into())),
+                            ("operand", test),
+                            ("domain", Json::obj(vec![
+                                ("arithmetic", Json::Str("non-arithmetic".into())),
+                                ("type", bool_ty),
+                                ("overflow", Json::Str("not-applicable".into())),
+                            ])),
+                            ("requires", Json::Arr(vec![])),
+                            ("outcomes", Json::Arr(vec![Json::Str("normal".into())])),
                         ])
                     }
                     other => return Err(format!("abnormal runtime assert `{other:?}` is outside the scalar subset")),
