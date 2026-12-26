@@ -25,6 +25,8 @@ on:
       - "tests/test_rust_frame.py"
       - "tests/test_rust_refinement.py"
       - "tests/test_rust_synchronization.py"
+      - "tests/test_rust_concurrent.py"
+      - "tests/fixtures/concurrency/**"
       - "tests/test_rust_atomics.py"
       - "tests/test_rust_composition.py"
       - "tests/test_rust_source_proofs.py"
@@ -64,6 +66,8 @@ on:
       - "tests/test_rust_frame.py"
       - "tests/test_rust_refinement.py"
       - "tests/test_rust_synchronization.py"
+      - "tests/test_rust_concurrent.py"
+      - "tests/fixtures/concurrency/**"
       - "tests/test_rust_atomics.py"
       - "tests/test_rust_composition.py"
       - "tests/test_rust_source_proofs.py"
@@ -109,6 +113,12 @@ jobs:
         run: |
           rustup toolchain install nightly-2026-08-20 --profile minimal \
             --component rustc-dev --component llvm-tools-preview --component rust-src
+      - name: Run reservation interleavings
+        run: cargo +stable test --manifest-path tests/fixtures/concurrency/Cargo.toml
+      - name: Run reservation tests under Miri
+        run: |
+          rustup component add miri --toolchain nightly-2026-08-20
+          cargo +nightly-2026-08-20 miri test --manifest-path tests/fixtures/concurrency/Cargo.toml
       - name: Build pinned rustc_driver helper
         run: cargo +nightly-2026-08-20 build --manifest-path rust/driver/Cargo.toml
       - name: Run Rust MIR extraction test in clean interpreter (no Clang or C++ inventory import)
@@ -173,7 +183,7 @@ jobs:
             -e PATH="/host-cargo/bin:/usr/local/bin:/usr/bin:/bin" \
             -e PYTHONDONTWRITEBYTECODE=1 \
             "$PROOF_IMAGE" \
-            sh -ec 'test -x /usr/local/bin/antt && test -x /usr/local/bin/antt-core && python3 -m unittest tests.test_rust_source_proofs tests.test_temporal_models tests.test_rust_transfer tests.test_rust_frame -v'
+            sh -ec 'test -x /usr/local/bin/antt && test -x /usr/local/bin/antt-core && python3 -m unittest tests.test_rust_source_proofs tests.test_temporal_models tests.test_rust_transfer tests.test_rust_frame tests.test_rust_concurrent -v'
       - name: Run bounded Rust proof path without Clang or C++ extraction
         env:
           PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}
