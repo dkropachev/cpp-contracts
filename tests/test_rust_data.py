@@ -143,6 +143,25 @@ pub fn invalid(event: &Impossible) -> bool { matches!(event, Impossible::Bad(_))
             self.assertEqual(units["invalid"]["extraction_status"], "unsupported")
             generate_from_unit(unit, root / "waiting", root, root)
 
+    def test_shared_enum_discriminants_follow_dense_wire_tags(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            units = self.extract(root, """
+#[repr(u16)]
+pub enum Level { First = 0, Last = 2, Middle = 1 }
+#[contract(ensures(result == (level.tag == 1)))]
+pub fn middle(level: &Level) -> bool { matches!(level, Level::Middle) }
+#[repr(u16)]
+pub enum Sparse { First = 0, Last = 2 }
+pub fn gap(level: &Sparse) -> bool { matches!(level, Sparse::Last) }
+""")
+            middle = units["middle"]
+            projection, = middle["source_receipt"]["parameter_projections"]
+            self.assertEqual([(v["tag"], v["name"]) for v in projection["variants"]],
+                             [(0, "First"), (1, "Middle"), (2, "Last")])
+            generate_from_unit(middle, root / "middle", root, root)
+            self.assertEqual(units["gap"]["extraction_status"], "unsupported")
+
     def test_option_result_and_enum_switches_refine_payloads(self):
         from cpp_contracts.shared.scalar import generate_counterexample_from_unit
 

@@ -1324,15 +1324,19 @@ fn projected_inputs<'tcx>(
         // transfer, inspect, or destroy the payload. Reject unknown or
         // impossible payloads so a concrete tag witness is meaningful.
         TyKind::Adt(def, args) if shared && def.is_enum() && def.did().is_local() && args.is_empty() => {
-            let mut variants = Vec::new();
+            // The shared projection has no payload bindings to refine.
+            // Index tags by compiler discriminant even for reordered repr
+            // enums. The source domain is still exactly 0..variant_count.
+            let mut variants = vec![None; def.variants().len()];
             for (index, variant) in def.variants().iter_enumerated() {
-                if def.discriminant_for_variant(tcx, index).val != index.index() as u128 ||
-                    variant.fields.iter().any(|f| !f.ty(tcx, args).skip_norm_wip()
+                let tag = usize::try_from(def.discriminant_for_variant(tcx, index).val).ok()?;
+                if variant.fields.iter().any(|f| !f.ty(tcx, args).skip_norm_wip()
                         .is_opsem_inhabited(tcx, ty::TypingEnv::fully_monomorphized())) {
                     return None;
                 }
-                variants.push((variant.name.to_string(), None));
+                *variants.get_mut(tag)? = Some((variant.name.to_string(), None));
             }
+            let variants = variants.into_iter().collect::<Option<Vec<_>>>()?;
             (!variants.is_empty()).then_some(Projection {
                 shared, record: false,
                 fields: vec![(format!("{name}.tag"), inner.discriminant_ty(tcx))], variants,
