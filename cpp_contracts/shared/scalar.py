@@ -28,16 +28,29 @@ class SharedUnsupported(ValueError):
     """A construct, arithmetic overflow mode, or contract feature outside the shared scalar proof subset."""
 
 
+def is_machine_scalar(type_):
+    return type_.get("kind") == "integer" and type_.get("bits") in {8, 16, 32, 64, 128}
+
+
 def is_unsigned_scalar(type_):
-    return type_.get("kind") == "integer" and type_.get("signed") is False and type_.get("bits") in {8, 16, 32, 64, 128}
+    return is_machine_scalar(type_) and type_["signed"] is False
+
+
+def machine_bits(value, ty):
+    """Encode the exact signed or unsigned value, rejecting out-of-range witnesses."""
+    limit = 1 << (ty["bits"] - int(ty["signed"]))
+    if type(value) is not int or not (-(limit if ty["signed"] else 0) <= value < limit):
+        raise ValueError("value outside the source machine type")
+    return value % (1 << ty["bits"])
 
 
 def rattle_type(type_):
-    if is_unsigned_scalar(type_):
+    # Rattle receives the bit pattern, even for signed Rust values.
+    if is_machine_scalar(type_):
         return "u" + str(type_["bits"])
     if type_.get("kind") == "bool":
         return "bool"
-    raise SharedUnsupported("shared scalar backend supports unsigned 8/16/32/64/128-bit values and boolean expressions")
+    raise SharedUnsupported("shared scalar backend supports 8/16/32/64/128-bit values and boolean expressions")
 
 
 def shared_scalar_identity():
@@ -71,10 +84,9 @@ def _check_scalar_boundary(unit):
         raise SharedUnsupported("calls/dependencies need checked callee correspondence; no axioms introduced: " + names)
     if unit["assumptions"]:
         raise SharedUnsupported("external assumptions have no validated boundary in this scalar backend")
-    if not is_unsigned_scalar(unit["result_type"]) or any(
-        not is_unsigned_scalar(p["type"]) for p in unit["parameters"]
-    ):
-        raise SharedUnsupported("function boundary requires unsigned 8-, 16-, 32-, 64- or 128-bit values")
+    supported = is_machine_scalar if unit["language"] == "rust" else is_unsigned_scalar
+    if not supported(unit["result_type"]) or any(not supported(p["type"]) for p in unit["parameters"]):
+        raise SharedUnsupported("function boundary requires supported 8-, 16-, 32-, 64- or 128-bit values")
     if any(not p["name"] for p in unit["parameters"]):
         raise SharedUnsupported("unnamed parameters need an explicit contract-symbol binding")
 
@@ -110,15 +122,19 @@ class SharedSerialize:
     def __init__(self, unit):
         self.parameters = {p["id"]: i for i, p in enumerate(unit["parameters"])}
         self.nonzero = []
+        self.division_safe = []
 
     def expr(self, node):
         op, type_ = node["op"], node["type"]
         if op == "literal":
             if type_["kind"] == "bool":
                 return f"(literal {1 if node['value'] else 0})"
-            if type_["kind"] == "integer" and isinstance(node["value"], int) and node["value"] >= 0:
-                return f"(literal {int(node['value'])})"
-            raise SharedUnsupported("negative or nonintegral source literal")
+            if not is_machine_scalar(type_):
+                raise SharedUnsupported("nonintegral source literal")
+            try:
+                return f"(literal {machine_bits(node['value'], type_)})"
+            except ValueError as error:
+                raise SharedUnsupported(str(error)) from error
         rattle_type(type_)
         if op == "parameter":
             identifier = node["parameter"]
@@ -131,11 +147,17 @@ class SharedSerialize:
             value = self.expr(node["value"])
             if node["rule"] == "nonzero" and type_["kind"] == "bool":
                 return f"(nonzero {value})"
-            if node["rule"] == "congruent-modulo-destination-width" and is_unsigned_scalar(type_):
+            if node["rule"] == "congruent-modulo-destination-width" and is_machine_scalar(type_):
+                src = node["value"]["type"]
+                if src.get("signed") and src["bits"] < type_["bits"]:
+                    return f"(extend {1 << src['bits']} {1 << type_['bits']} {value})"
                 return f"(convert {2 ** type_['bits']} {value})"
             raise SharedUnsupported("conversion requires an additional checked rule: " + node["rule"])
         if op == "fits":
             left, right = self.expr(node["left"]), self.expr(node["right"])
+            if node["machine"]["signed"]:
+                test = {"+": "signed_add_ok", "-": "signed_sub_ok", "*": "signed_mul_ok"}[node["operator"]]
+                return f"({test} {1 << node['machine']['bits']} {left} {right})"
             if node["operator"] == "-":
                 return f"(less_equal {right} {left})"
             test = "fits_add" if node["operator"] == "+" else "fits_mul"
@@ -144,8 +166,13 @@ class SharedSerialize:
             if node["operator"] in {"/", "%"}:
                 left, right = self.expr(node["left"]), self.expr(node["right"])
                 if (node["requires"] != ["nonzero-divisor"] or node["outcomes"] != ["normal"]
-                        or not is_unsigned_scalar(type_) or right not in self.nonzero):
+                        or not is_machine_scalar(type_) or right not in self.nonzero):
                     raise SharedUnsupported("division requires a dominating nonzero assertion")
+                if type_["signed"]:
+                    if (left, right, type_["bits"]) not in self.division_safe:
+                        raise SharedUnsupported("signed division requires a dominating MIN / -1 assertion")
+                    name = "signed_div" if node["operator"] == "/" else "signed_rem"
+                    return f"({name} {1 << type_['bits']} {left} {right})"
                 name = "divide" if node["operator"] == "/" else "modulo"
                 return f"({name} {left} {right})"
             if node["requires"] or any(item in ABNORMAL_OUTCOMES for item in node["outcomes"]):
@@ -157,7 +184,7 @@ class SharedSerialize:
             left, right = self.expr(node["left"]), self.expr(node["right"])
             arithmetic = {"+": "add", "-": "subtract", "*": "multiply"}
             relation = {"==": "equal", "<": "less", "<=": "less_equal", "&&": "both", "||": "either"}
-            if operator in arithmetic and is_unsigned_scalar(type_):
+            if operator in arithmetic and is_machine_scalar(type_):
                 domain = node["domain"]
                 if domain["arithmetic"] != "machine" or domain["overflow"] != "modulo-2^bits":
                     raise SharedUnsupported(
@@ -166,10 +193,15 @@ class SharedSerialize:
                 return f"({arithmetic[operator]} {2 ** type_['bits']} {left} {right})"
             if operator in {"<<", ">>"}:
                 name = "shift_left" if operator == "<<" else "shift_right"
+                if operator == ">>" and type_["signed"]:
+                    name = "arithmetic_right"
                 return f"({name} {type_['bits']} {left} {right})"
             if operator in {"&", "|", "^"}:
                 name = {"&": "mask", "|": "union_bits", "^": "xor_bits"}[operator]
                 return f"({name} {left} {right})"
+            if operator in {"<", "<=", ">", ">="} and node["left"]["type"].get("signed"):
+                sign = 1 << (node["left"]["type"]["bits"] - 1)
+                left, right = (f"(xor_bits {x} (literal {sign}))" for x in (left, right))
             if operator in relation:
                 return f"({relation[operator]} {left} {right})"
             if operator == "!=":
@@ -178,6 +210,10 @@ class SharedSerialize:
                 return f"({'less' if operator == '>' else 'less_equal'} {right} {left})"
             raise SharedUnsupported("unsupported binary operator " + operator)
         if op == "unary":
+            if (node["operator"] == "-" and type_.get("signed") and node["operand"]["type"] == type_
+                    and node["domain"] == {"type": type_, "arithmetic": "machine", "overflow": "modulo-2^bits"}
+                    and not node["requires"] and node["outcomes"] == ["normal"]):
+                return f"(subtract {1 << type_['bits']} (literal 0) {self.expr(node['operand'])})"
             if node["operator"] == "!" and not node["requires"] and node["outcomes"] == ["normal"]:
                 return f"(negate {self.expr(node['operand'])})"
             raise SharedUnsupported("unsupported unary operator " + node["operator"])
@@ -202,18 +238,52 @@ class SharedSerialize:
                 case {"op": "unary", "operator": "!", "operand": {
                     "op": "binary", "operator": "==", "left": divisor,
                     "right": {"op": "literal", "value": 0}
-                }} if is_unsigned_scalar(divisor["type"]):
+                }} if is_machine_scalar(divisor["type"]):
                     self.nonzero.append(self.expr(divisor))
                     try:
                         body = self.code(node["then"])
                     finally:
                         self.nonzero.pop()
+                case {"op": "unary", "operator": "!", "operand": {
+                    "op": "binary", "operator": "&&",
+                    "left": {"operator": "==", "left": rhs, "right": {"op": "literal", "value": -1}},
+                    "right": {"operator": "==", "left": lhs, "right": {"op": "literal", "value": minimum}}
+                }} if lhs["type"].get("signed") and minimum == -(1 << (lhs["type"]["bits"] - 1)):
+                    self.division_safe.append((self.expr(lhs), self.expr(rhs), lhs["type"]["bits"]))
+                    try:
+                        body = self.code(node["then"])
+                    finally:
+                        self.division_safe.pop()
                 case _:
                     body = self.code(node["then"])
             return f"(guard {condition} {body})"
         if op == "if":
             return f"(branch {self.expr(node['condition'])} {self.code(node['then'])} {self.code(node['else'])})"
         raise SharedUnsupported("no checked terminal control rule for " + op)
+
+
+def _signed_operation(operator, left, right, ty):
+    """Rattle operations on two's complement bit patterns."""
+    suffix = rattle_type(ty)
+    high = 1 << (ty["bits"] - 1)
+    sign = f"{high}{suffix}"
+    same = f"(({left} < {sign}) == ({right} < {sign}))"
+    if operator in {"+", "-"}:
+        method = "wrapping_add" if operator == "+" else "wrapping_sub"
+        result = f"({left}).{method}({right})"
+        allowed = f"(!{same})" if operator == "+" else same
+        return f"({allowed} || (({left} < {sign}) == ({result} < {sign})))"
+
+    def magnitude(value):
+        return f"(if {value} < {sign} {{ {value} }} else {{ 0{suffix}.wrapping_sub({value}) }})"
+
+    a, b = magnitude(left), magnitude(right)
+    if operator == "*":
+        bound = f"(if {same} {{ {high - 1}{suffix} }} else {{ {sign} }})"
+        return f"(({b} == 0) || ({a} <= ({bound} / {b})))"
+    positive = same if operator == "/" else f"({left} < {sign})"
+    value = f"({a} {operator} {b})"
+    return f"(if {positive} {{ {value} }} else {{ 0{suffix}.wrapping_sub({value}) }})"
 
 
 class SharedEmit:
@@ -227,9 +297,7 @@ class SharedEmit:
         if op == "literal":
             if node["type"]["kind"] == "bool":
                 return "true" if node["value"] else "false"
-            if node["type"].get("signed") and node["value"] >= 0:
-                return f"{node['value']}u{node['type']['bits']}"
-            return str(node["value"]) + rattle_type(node["type"])
+            return str(machine_bits(node["value"], node["type"])) + rattle_type(node["type"])
         if op == "parameter":
             return self.parameters[node["parameter"]]
         if op == "convert":
@@ -243,12 +311,22 @@ class SharedEmit:
             if node["type"]["kind"] == "bool":
                 return f"({value} != 0)"
             source_type = node["value"]["type"]
+            if source_type.get("signed") and source_type["bits"] < node["type"]["bits"]:
+                sign = 1 << (source_type["bits"] - 1)
+                target = rattle_type(node["type"])
+                extension = (1 << node["type"]["bits"]) - 2 * sign
+                return (f"(if {value} < {sign}{rattle_type(source_type)} {{ {value} as {target} }} "
+                        f"else {{ ({value} as {target}) | {extension}{target} }})")
+            if source_type["bits"] == node["type"]["bits"]:
+                return value
             if source_type["bits"] > node["type"]["bits"]:
                 value = f"({value} % {2 ** node['type']['bits']}{rattle_type(source_type)})"
             return f"({value} as {rattle_type(node['type'])})"
         if op == "fits":
             left, right = self.expr(node["left"]), self.expr(node["right"])
             ty = node["machine"]
+            if ty["signed"]:
+                return _signed_operation(node["operator"], left, right, ty)
             maximum = f"{2 ** ty['bits'] - 1}{rattle_type(ty)}"
             if node["operator"] == "+":
                 return f"({left} <= ({maximum} - {right}))"
@@ -257,6 +335,9 @@ class SharedEmit:
             return f"(({right} == 0) || ({left} <= ({maximum} / {right})))"
         if op == "binary":
             if node["operator"] in {"/", "%"} and node["requires"] == ["nonzero-divisor"]:
+                if node["type"]["signed"]:
+                    return _signed_operation(node["operator"], self.expr(node["left"]),
+                                             self.expr(node["right"]), node["type"])
                 return f"({self.expr(node['left'])} {node['operator']} {self.expr(node['right'])})"
             if node["requires"] or any(item in ABNORMAL_OUTCOMES for item in node["outcomes"]):
                 raise SharedUnsupported(
@@ -274,11 +355,23 @@ class SharedEmit:
                     count = str(node["right"]["value"] % width)
                 else:
                     count = f"({right} % {width}{rattle_type(node['right']['type'])})"
+                if operator == ">>" and node["type"]["signed"]:
+                    suffix = rattle_type(node["type"])
+                    mask = f"{(1 << width) - 1}{suffix}"
+                    sign = f"{1 << (width - 1)}{suffix}"
+                    return (f"(if {left} < {sign} {{ {left} >> {count} }} "
+                            f"else {{ {mask} ^ (({mask} ^ {left}) >> {count}) }})")
                 return f"({left} {operator} {count})"
+            if operator in {"<", "<=", ">", ">="} and node["left"]["type"].get("signed"):
+                ty = node["left"]["type"]
+                sign = f"{1 << (ty['bits'] - 1)}{rattle_type(ty)}"
+                left, right = (f"({x} ^ {sign})" for x in (left, right))
             if operator in {"==", "!=", "<", "<=", ">", ">=", "&&", "||", "&", "|", "^"}:
                 return f"({left} {operator} {right})"
             raise SharedUnsupported("no executable binary rule for " + operator)
         if op == "unary":
+            if node["operator"] == "-" and node["type"].get("signed"):
+                return f"0{rattle_type(node['type'])}.wrapping_sub({self.expr(node['operand'])})"
             if node["operator"] != "!" or node["requires"] or node["outcomes"] != ["normal"]:
                 raise SharedUnsupported("no executable unary rule for " + node["operator"])
             value = self.expr(node["operand"])
@@ -307,12 +400,57 @@ class SharedEmit:
         raise SharedUnsupported("no executable statement rule for " + op)
 
 
+def _integer_parts(node, names, result):
+    """Represent an exact mathematical integer as a difference of naturals."""
+    op = node["op"]
+    if op in {"old", "to-math"}:
+        return _integer_parts(node["value"], names, result)
+    if op == "literal":
+        value = node["value"]
+        return str(max(value, 0)), str(max(-value, 0))
+    if node["type"]["kind"] == "mathematical-integer":
+        if op == "conditional":
+            test = shared_contract_expression(node["condition"], names, result)
+            yes = _integer_parts(node["then"], names, result)
+            no = _integer_parts(node["otherwise"], names, result)
+            return tuple(f"(cond {test} {a} {b})" for a, b in zip(yes, no))
+        if op not in {"+", "-", "*", "/", "%"}:
+            raise SharedUnsupported("unsupported mathematical expression " + op)
+        a, b = _integer_parts(node["left"], names, result)
+        c, d = _integer_parts(node["right"], names, result)
+        if b == d == "0" and op != "-":
+            return f"({a} {op} {c})", "0"
+        if op == "+":
+            return f"({a} + {c})", f"({b} + {d})"
+        if op == "-":
+            return f"({a} + {d})", f"({b} + {c})"
+        if op == "*":
+            return f"(({a} * {c}) + ({b} * {d}))", f"(({a} * {d}) + ({b} * {c}))"
+        # Divide magnitudes, then restore the quotient sign. A remainder
+        # takes the dividend sign, including when the divisor is negative.
+        dividend = f"(({a} - {b}) + ({b} - {a}))"
+        divisor = f"(({c} - {d}) + ({d} - {c}))"
+        magnitude = f"({dividend} {op} {divisor})"
+        negative = f"(ltb {a} {b})"
+        if op == "/":
+            negative = f"(not (beq {negative} (ltb {c} {d})))"
+        return f"(cond {negative} 0 {magnitude})", f"(cond {negative} {magnitude} 0)"
+    value = shared_contract_expression(node, names, result)
+    ty = node["type"]
+    if ty.get("signed"):
+        sign = 1 << (ty["bits"] - 1)
+        return value, f"(cond (ltb {value} {sign}) 0 {sign * 2})"
+    return value, "0"
+
+
 def shared_contract_expression(node, names, result):
     """Translate a shared typed contract term to AnTT boolean/Nat syntax."""
     op = node["op"]
     if op == "literal":
         if node["type"]["kind"] == "bool":
             return "true" if node["value"] else "false"
+        if is_machine_scalar(node["type"]):
+            return str(machine_bits(node["value"], node["type"]))
         if node["value"] < 0:
             raise SharedUnsupported("negative contract literal requires signed mathematical integers")
         return str(node["value"])
@@ -332,11 +470,21 @@ def shared_contract_expression(node, names, result):
     if op == "unary!":
         return f"(not {shared_contract_expression(node['value'], names, result)})"
     if "left" in node and "right" in node:
-        left = shared_contract_expression(node["left"], names, result)
-        right = shared_contract_expression(node["right"], names, result)
+        if op in {"==", "!=", "<", "<=", ">", ">="} and node["left"]["type"]["kind"] != "bool":
+            a, b = _integer_parts(node["left"], names, result)
+            c, d = _integer_parts(node["right"], names, result)
+            left = a if d == "0" else f"({a} + {d})"
+            right = c if b == "0" else f"({c} + {b})"
+        else:
+            left = shared_contract_expression(node["left"], names, result)
+            right = shared_contract_expression(node["right"], names, result)
         if op in {"<<", ">>"}:
             width = node["type"]["bits"]
             scale = f"(2 ^ ({right} % {width}))"
+            if op == ">>" and node["type"]["signed"]:
+                mask = (1 << width) - 1
+                return (f"(cond (ltb {left} {1 << (width - 1)}) ({left} / {scale}) "
+                        f"(bit_xor {mask} ((bit_xor {mask} {left}) / {scale})))")
             return f"(({left} * {scale}) % {2 ** width})" if op == "<<" else f"({left} / {scale})"
         if op in {"/", "%"}:
             if node["right"]["type"].get("signed") or node["left"]["type"].get("signed"):
@@ -348,14 +496,14 @@ def shared_contract_expression(node, names, result):
         if op in {"+", "*"}:
             value = f"({left} {op} {right})"
             if node.get("domain") == "machine":
-                if not is_unsigned_scalar(node["type"]) or node.get("overflow") != "modulo-2^bits":
-                    raise SharedUnsupported("machine contract arithmetic requires unsigned modulo-2^bits wrapping")
+                if not is_machine_scalar(node["type"]) or node.get("overflow") != "modulo-2^bits":
+                    raise SharedUnsupported("machine contract arithmetic requires modulo-2^bits wrapping")
                 value = f"({value} % {2 ** node['type']['bits']})"
             return value
         if op == "-":
             if node.get("domain") == "machine":
-                if not is_unsigned_scalar(node["type"]) or node.get("overflow") != "modulo-2^bits":
-                    raise SharedUnsupported("machine contract subtraction requires unsigned modulo-2^bits wrapping")
+                if not is_machine_scalar(node["type"]) or node.get("overflow") != "modulo-2^bits":
+                    raise SharedUnsupported("machine contract subtraction requires modulo-2^bits wrapping")
                 modulus = 2 ** node["type"]["bits"]
                 return f"((({left} + {modulus}) - {right}) % {modulus})"
             raise SharedUnsupported("mathematical subtraction requires signed integers, not truncated Nat subtraction")
@@ -389,8 +537,8 @@ def _contract_boolean(contract, kind, names, result):
             if divisor["op"] != "literal" or divisor["value"] <= 0:
                 if kind == "requires":
                     raise SharedUnsupported("division in a precondition requires a positive constant divisor")
-                value = shared_contract_expression(divisor, names, result)
-                check = f"(not (eqb {value} 0))"
+                a, b = _integer_parts(divisor, names, result)
+                check = f"(not (eqb {a} {b}))"
                 for condition in reversed(path):
                     check = f"((not {condition}) || {check})"
                 clauses.append(check)
@@ -444,7 +592,7 @@ from std.Path use ◌≡◌
 """
     specs = (
         imports
-        + "from Scalar use Expr, literal, parameter, convert, nonzero, add, subtract, multiply, shift_left, shift_right, divide, modulo, mask, union_bits, xor_bits, fits_add, fits_mul, equal, less, less_equal, negate, both, either, select, Code, scope, returns, branch, guard, run, succeeds\n\n"
+        + "from Scalar use Expr, literal, parameter, convert, extend, nonzero, add, subtract, multiply, shift_left, shift_right, arithmetic_right, divide, modulo, signed_div, signed_rem, signed_add_ok, signed_sub_ok, signed_mul_ok, mask, union_bits, xor_bits, fits_add, fits_mul, equal, less, less_equal, negate, both, either, select, Code, scope, returns, branch, guard, run, succeeds\n\n"
     )
     specs += f"abbrev pub program : Code\nprogram = {serialized}\n\nabbrev pub source : {'ℕ → ' * len(parameters)}ℕ\nsource"
     if arguments:
@@ -455,11 +603,17 @@ from std.Path use ◌≡◌
         specs += f" {arguments}"
     specs += f" = succeeds program (λ index. {environment})\n"
     safety = "safe " + arguments if arguments else "safe"
-    obligations = imports + "from cpp_contracts_checked use source, safe\n\n"
+    needs_bit_laws = any(token in serialized for token in ("(mask ", "(union_bits ", "(xor_bits ", "(arithmetic_right "))
+    needs_bit_laws |= "bit_" in pre or "bit_" in post
+    obligations = imports
+    if needs_bit_laws:
+        obligations += "from native.Bits use bit_laws\n"
+    obligations += "from cpp_contracts_checked use source, safe\n\n"
     quantification = binders + " → " if binders else ""
     obligations += f"source_contract : {quantification}{assumptions} → (let result : ℕ = {application} in ({safety}) && ({post})) ≡ true\n"
     lhs = f"source_contract {arguments} {hypotheses}".strip()
-    obligations += f"{lhs} = grind\n"
+    tactic = "grind bit_laws" if needs_bit_laws else "grind"
+    obligations += f"{lhs} = {tactic}\n"
 
     params_rt = ", ".join(name + ": " + rattle_type(p["type"]) for name, p in zip(parameters, unit["parameters"]))
     program = '#![targets("x86_64-linux")]\n\n#[total]\npub fn verified(' + params_rt + ") -> " + rattle_type(unit["result_type"]) + "\n"
@@ -507,11 +661,9 @@ from std.Path use ◌≡◌
 
 def generate_counterexample_from_unit(unit, project, arguments, antt_root):
     """Generate a concrete AnTT counterexample obligation for a shared VerificationUnit."""
-    if len(arguments) != len(unit["parameters"]) or any(
-        type(v) is not int or v < 0 or v >= 2 ** p["type"]["bits"]
-        for v, p in zip(arguments, unit["parameters"])
-    ):
-        raise ValueError("counterexample arguments must inhabit the original unsigned parameter types")
+    if len(arguments) != len(unit["parameters"]):
+        raise ValueError("counterexample arity must match the source parameters")
+    arguments = [machine_bits(v, p["type"]) for v, p in zip(arguments, unit["parameters"])]
     names = {p["name"]: str(value) for p, value in zip(unit["parameters"], arguments)}
     contract = unit["contract"]
 

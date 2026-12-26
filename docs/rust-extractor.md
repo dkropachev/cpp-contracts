@@ -33,17 +33,19 @@ Clang or any C++ tooling.
 
 ## Supported Subset and Explicit Refusals
 
-- The scalar backend accepts unsigned parameters and results from `u8` through
-  `u128` and `usize`. The compiler target determines the pointer width. Bodies
-  may use boolean expressions, comparisons, branches, unsigned casts, bitwise
+- The scalar backend accepts signed and unsigned integer parameters and results
+  from 8 through 128 bits, including `isize` and `usize`. The compiler target determines the pointer width. Bodies
+  may use boolean expressions, comparisons, branches, integer casts, bitwise
   `&`, `|`, `^` and explicit wrapping addition, subtraction and multiplication.
-- When rustc emits checked unsigned arithmetic, the extractor binds the
+- When rustc emits checked arithmetic, the extractor binds the
   overflow flag to its tuple and preserves the assertion as a control-flow
   guard. Every path allowed by the precondition must complete without panic,
   even when the program discards the computed value. For plain unchecked
   profile arithmetic the MIR carries the wrapping result directly.
-- Unsigned division and remainder require the matching rustc nonzero guard
-  in both profiles. Shifts use the low bits of the count in the value model.
+- Division and remainder require the matching rustc nonzero guard
+  in both profiles. Signed operations also preserve the `MIN / -1` and
+  `MIN % -1` overflow checks. In checked profiles, negation requires the
+  corresponding minimum-value guard. Shifts use the low bits of the count in the value model.
   In checked builds, the MIR assertion independently requires a count below
   the value width before evaluating that expression.
 - Explicitly reported `unsupported`: `unsafe fn`, `unsafe { ... }` blocks,

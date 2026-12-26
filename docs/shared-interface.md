@@ -49,7 +49,13 @@ on arithmetic operators) is rejected by `validate_shared_input`.
 The shared scalar generator (`cpp_contracts.shared.scalar`) accepts:
 
 - Unsigned 8-, 16-, 32-, 64- and 128-bit integer parameters and results.
-- Bitwise `&`, `|` and `^` on equal unsigned machine types.
+  The Rust adapter also accepts the corresponding signed types. The input
+  domain is all bit patterns at the declared width. Signed literals and
+  witnesses must fit the source range before encoding. Signed order uses
+  the high bit as a bias. Widening casts sign-extend negative values.
+  Mathematical comparisons represent integers as differences of naturals
+  and compare after moving the subtracted terms to the other side.
+- Bitwise `&`, `|` and `^` on equal machine types.
 - Rust `assert` statements with a boolean condition and a panic edge. A
   `fits` expression checks the exact sum, difference or product against the
   destination range. The source theorem requires both successful execution
@@ -58,18 +64,21 @@ The shared scalar generator (`cpp_contracts.shared.scalar`) accepts:
 - Comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), boolean operations
   (`&&`, `||`, `!`), conditional expressions, and terminal `scope`/`if`/`return`
   control flow.
-- Unsigned division and remainder under an explicit matching nonzero
+- Integer division and remainder under an explicit matching nonzero
   assertion. The serializer rejects unguarded operations and checks that
-  the assertion covers the same symbolic divisor.
-- Unsigned shifts with count reduced modulo the value width. Checked Rust
-  shifts also carry a separate panic guard.
-- Explicit unsigned wrapping `+`, `-`, `*` (`overflow: "modulo-2^bits"`).
-- Unsigned conversions (`nonzero`, `congruent-modulo-destination-width`).
+  the assertion covers the same symbolic divisor. Signed division truncates
+  toward zero. The remainder has the dividend sign. The minimum integer and
+  divisor -1 require a second guard, including for remainder.
+- Integer shifts with count reduced modulo the value width. Checked Rust
+  shifts also carry a separate panic guard. Signed right shifts replicate
+  the sign bit.
+- Explicit wrapping `+`, `-`, `*` (`overflow: "modulo-2^bits"`).
+- Integer conversions (`nonzero`, `congruent-modulo-destination-width`).
 - Contracts with `status: "ready"`, `outcomes: {"throws": [false], "panics": "forbidden"}`,
   `modifies: [empty-footprint]`, and `models: {}`.
 
-Any construct outside this fragment (unguarded abnormal outcomes, signed
-arithmetic, calls/dependencies, `unsafe`, loops, heap,
+Any construct outside this fragment (unguarded abnormal outcomes,
+calls/dependencies, `unsafe`, loops, heap,
 ownership, async, external assumptions) fails closed as `unsupported`.
 
 ## Shared Report Composition

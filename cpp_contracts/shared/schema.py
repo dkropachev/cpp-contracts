@@ -143,16 +143,16 @@ def validate_machine_type(value, *, allow_math=False, label="type"):
 
 def _validate_bitwise(node, label):
     ty = node["type"]
-    if (ty["kind"] != "integer" or ty["signed"]
+    if (ty["kind"] != "integer"
             or any(node[side]["type"] != ty for side in ("left", "right"))):
-        raise SharedSchemaError(f"{label} bitwise operands require the same unsigned machine type")
+        raise SharedSchemaError(f"{label} bitwise operands require the same machine type")
 
 
 def _validate_shift(node, label):
-    if (node["type"]["kind"] != "integer" or node["type"]["signed"]
+    if (node["type"]["kind"] != "integer"
             or node["left"]["type"] != node["type"]
             or node["right"]["type"]["kind"] != "integer"):
-        raise SharedSchemaError(f"{label} shift needs an unsigned value and integer count")
+        raise SharedSchemaError(f"{label} shift needs an integer value and integer count")
 
 
 def _validate_domain(domain, *, operator, result_type, requires, outcomes, label):
@@ -168,7 +168,7 @@ def _validate_domain(domain, *, operator, result_type, requires, outcomes, label
             raise SharedSchemaError(f"{label} invalid shift semantics")
         return
     if operator in {"/", "%"} and overflow == "not-applicable":
-        if (arithmetic != "machine" or domain["type"] != result_type or result_type.get("signed") is not False
+        if (arithmetic != "machine" or domain["type"] != result_type or result_type.get("kind") != "integer"
                 or requires != ["nonzero-divisor"] or outcomes != ["normal"]):
             raise SharedSchemaError(f"{label} invalid guarded division semantics")
         return
@@ -185,8 +185,6 @@ def _validate_domain(domain, *, operator, result_type, requires, outcomes, label
         if domain["type"]["bits"] != result_type["bits"] or domain["type"]["signed"] != result_type["signed"]:
             raise SharedSchemaError(f"{label} arithmetic domain type must match result type")
         if overflow == "modulo-2^bits":
-            if domain["type"]["signed"]:
-                raise SharedSchemaError(f"{label} modulo-2^bits overflow is only valid for unsigned machine integers")
             if operator in {"+", "-", "*"} and outcomes != ["normal"]:
                 raise SharedSchemaError(f"{label} explicit wrapping {operator!r} must have normal-only outcomes")
         else:
@@ -279,12 +277,12 @@ def _validate_body_node(node, seen, param_ids, role="statement", label="body"):
             validate_machine_type(node["machine"], label=f"{label}.machine")
             ty = node["machine"]
             if (node["operator"] not in {"+", "-", "*"} or node["type"]["kind"] != "bool"
-                    or ty["kind"] != "integer" or ty["signed"]):
-                raise SharedSchemaError(f"{label} invalid unsigned overflow test")
+                    or ty["kind"] != "integer"):
+                raise SharedSchemaError(f"{label} invalid integer overflow test")
             for side in ("left", "right"):
                 _validate_body_node(node[side], seen, param_ids, role="expression", label=f"{label}.{side}")
                 if node[side]["type"] != ty:
-                    raise SharedSchemaError(f"{label} expected matching unsigned operands")
+                    raise SharedSchemaError(f"{label} expected matching integer operands")
             return
         if op == "literal":
             if set(node) != {"id", "op", "source", "type", "value"}:

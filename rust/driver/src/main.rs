@@ -227,7 +227,6 @@ enum SymVal {
 struct MirLowerer<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     body: &'a Body<'tcx>,
-    overflow_checks: bool,
     param_map: HashMap<Local, (String, Json)>,
     next_id: usize,
     deps: Vec<Json>,
@@ -368,6 +367,25 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     Err(format!("bitwise not on non-bool type `{target_ty}` is unsupported"))
                 }
             }
+            Rvalue::UnaryOp(UnOp::Neg, op) if matches!(target_ty.kind(), TyKind::Int(_)) => {
+                let operand = self.eval_operand(op, env, span)?;
+                let ty = ty_to_json(self.tcx, target_ty);
+                Ok(SymVal::Expr(Json::obj(vec![
+                    ("id", Json::Str(self.fresh_id())),
+                    ("op", Json::Str("unary".into())),
+                    ("source", span_to_json(self.tcx, span)),
+                    ("type", ty.clone()),
+                    ("operator", Json::Str("-".into())),
+                    ("operand", operand),
+                    ("domain", Json::obj(vec![
+                        ("arithmetic", Json::Str("machine".into())),
+                        ("type", ty),
+                        ("overflow", Json::Str("modulo-2^bits".into())),
+                    ])),
+                    ("requires", Json::Arr(vec![])),
+                    ("outcomes", Json::Arr(vec![Json::Str("normal".into())])),
+                ])))
+            }
             Rvalue::UnaryOp(unop, _) => Err(format!("unary operator `{unop:?}` is outside the unsigned scalar subset")),
             Rvalue::BinaryOp(binop, operands) => {
                 let (lhs_op, rhs_op) = operands.as_ref();
@@ -382,7 +400,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             _ => unreachable!(),
                         };
                         let elem_ty = match target_ty.kind() {
-                            TyKind::Tuple(elems) if elems.len() == 2 && matches!(elems[0].kind(), TyKind::Uint(_)) => {
+                            TyKind::Tuple(elems) if elems.len() == 2 && matches!(elems[0].kind(), TyKind::Uint(_) | TyKind::Int(_)) => {
                                 ty_to_json(self.tcx, elems[0])
                             }
                             _ => return Err("unexpected type for *WithOverflow".into()),
@@ -405,20 +423,11 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         };
                         let ty_j = ty_to_json(self.tcx, target_ty);
                         let unchecked = matches!(binop, BinOp::AddUnchecked | BinOp::SubUnchecked | BinOp::MulUnchecked);
-                        let is_unsigned = matches!(target_ty.kind(), TyKind::Uint(_));
-                        let (overflow, requires, outcomes) = if unchecked || !is_unsigned {
-                            (
-                                "undefined",
-                                vec![Json::Str("no-arithmetic-overflow".into())],
-                                vec![Json::Str("normal".into()), Json::Str("ub".into())],
-                            )
-                        } else if self.overflow_checks {
-                            // Defensive: if a plain BinOp::Add appears under overflow-checks=on without AddWithOverflow,
-                            // wait: in rustc `wrapping_add` or `Add` with overflow-checks=off emits plain BinOp::Add.
-                            ("modulo-2^bits", vec![], vec![Json::Str("normal".into())])
-                        } else {
-                            ("modulo-2^bits", vec![], vec![Json::Str("normal".into())])
-                        };
+                        if unchecked || !matches!(target_ty.kind(), TyKind::Uint(_) | TyKind::Int(_)) {
+                            return Err(format!("unsupported arithmetic `{binop:?}` on `{target_ty}`"));
+                        }
+                        // With overflow checking rustc emits *WithOverflow and a separate assert.
+                        // A plain integer operation computes the low bits of the result.
                         Ok(SymVal::Expr(Json::obj(vec![
                             ("id", Json::Str(self.fresh_id())),
                             ("op", Json::Str("binary".into())),
@@ -432,15 +441,15 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                                 Json::obj(vec![
                                     ("arithmetic", Json::Str("machine".into())),
                                     ("type", ty_j),
-                                    ("overflow", Json::Str(overflow.into())),
+                                    ("overflow", Json::Str("modulo-2^bits".into())),
                                 ]),
                             ),
-                            ("requires", Json::Arr(requires)),
-                            ("outcomes", Json::Arr(outcomes)),
+                            ("requires", Json::Arr(vec![])),
+                            ("outcomes", Json::Arr(vec![Json::Str("normal".into())])),
                         ])))
                     }
                     BinOp::Div | BinOp::Rem | BinOp::Shl | BinOp::Shr => {
-                        if !matches!(target_ty.kind(), TyKind::Uint(_)) {
+                        if !matches!(target_ty.kind(), TyKind::Uint(_) | TyKind::Int(_)) {
                             return Err(format!("unsupported integer operation on `{target_ty}`"));
                         }
                         let (operator, overflow, requires) = match binop {
@@ -470,11 +479,13 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     }
                     BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor
                     | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                        let bitwise = matches!(binop, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor);
-                        if bitwise && !matches!(target_ty.kind(), TyKind::Uint(_)) {
+                        let boolean_and = matches!(binop, BinOp::BitAnd) && matches!(target_ty.kind(), TyKind::Bool);
+                        let bitwise = !boolean_and && matches!(binop, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor);
+                        if bitwise && !matches!(target_ty.kind(), TyKind::Uint(_) | TyKind::Int(_)) {
                             return Err(format!("bitwise operator on `{target_ty}` needs a checked representation"));
                         }
                         let op_str = match binop {
+                            BinOp::BitAnd if boolean_and => "&&",
                             BinOp::BitAnd => "&",
                             BinOp::BitOr => "|",
                             BinOp::BitXor => "^",
@@ -512,7 +523,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             }
             Rvalue::Cast(mir::CastKind::IntToInt, op, dest_ty) => {
                 let src_ty = op.ty(self.body, self.tcx);
-                if matches!(src_ty.kind(), TyKind::Uint(_) | TyKind::Int(_)) && matches!(dest_ty.kind(), TyKind::Uint(_)) {
+                if matches!(src_ty.kind(), TyKind::Uint(_) | TyKind::Int(_)) && matches!(dest_ty.kind(), TyKind::Uint(_) | TyKind::Int(_)) {
                     let inner = self.eval_operand(op, env, span)?;
                     Ok(SymVal::Expr(Json::obj(vec![
                         ("id", Json::Str(self.fresh_id())),
@@ -525,7 +536,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         ("outcomes", Json::Arr(vec![Json::Str("normal".into())])),
                     ])))
                 } else {
-                    Err(format!("integer cast `{src_ty} as {dest_ty}` is outside unsigned scalar conversions"))
+                    Err(format!("integer cast `{src_ty} as {dest_ty}` is outside integer scalar conversions"))
                 }
             }
             other => Err(format!("unsupported MIR rvalue `{other:?}`")),
@@ -651,7 +662,8 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     AssertKind::Overflow(BinOp::Shl | BinOp::Shr, ..) if *expected => {
                         self.eval_operand(cond, &local_env, term.source_info.span)?
                     }
-                    AssertKind::DivisionByZero(_) | AssertKind::RemainderByZero(_) if !*expected => {
+                    AssertKind::DivisionByZero(_) | AssertKind::RemainderByZero(_) | AssertKind::OverflowNeg(_)
+                    | AssertKind::Overflow(BinOp::Div | BinOp::Rem, ..) if !*expected => {
                         let test = self.eval_operand(cond, &local_env, term.source_info.span)?;
                         let bool_ty = ty_to_json(self.tcx, self.tcx.types.bool);
                         Json::obj(vec![
@@ -706,8 +718,8 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             Err(format!("unexpected wrapping call shape for `{callee_path}`"))
                         } else {
                             let dest_ty = self.body.local_decls[destination.local].ty;
-                            if !matches!(dest_ty.kind(), TyKind::Uint(_)) {
-                                Err(format!("wrapping call on non-unsigned type `{dest_ty}` is unsupported"))
+                            if !matches!(dest_ty.kind(), TyKind::Uint(_) | TyKind::Int(_)) {
+                                Err(format!("wrapping call on non-integer type `{dest_ty}` is unsupported"))
                             } else {
                                 let lhs = self.eval_operand(&args[0].node, &local_env, term.source_info.span)?;
                                 let rhs = self.eval_operand(&args[1].node, &local_env, term.source_info.span)?;
@@ -923,7 +935,6 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
             let mut lowerer = MirLowerer {
                 tcx,
                 body: &body,
-                overflow_checks: tcx.sess.overflow_checks(),
                 param_map,
                 next_id: 1,
                 deps: Vec::new(),

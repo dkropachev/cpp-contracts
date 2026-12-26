@@ -45,6 +45,11 @@ pub fn min_u32(a: u32, b: u32) -> u32 {
   `&&`, `||`, `==>` (implication).
 - Conditionals: `if <cond> { <then> } else { <else> }`.
 
+Ordinary mathematical expressions use exact integer addition, subtraction
+and multiplication. Signed division truncates toward zero. Explicit
+`wrapping_add`, `wrapping_sub` and `wrapping_mul` preserve the low bits,
+including for signed operands.
+
 Machine shifts reduce the count modulo the width of the left operand. Use
 a precondition such as `requires(n < 64)` to exclude a shift panic for a
 64-bit value. The backend checks divisors in evaluated postcondition terms

@@ -184,7 +184,7 @@ class _RustExprParser:
         for a, b in ((left, right), (right, left)):
             if a["op"] == "literal" and a["type"] == MATH and b["type"]["kind"] == "integer":
                 bits, signed = b["type"]["bits"], b["type"]["signed"]
-                if not 0 <= a["value"] < 2 ** (bits - (1 if signed else 0)):
+                if not (-(1 << (bits - 1)) if signed else 0) <= a["value"] < 2 ** (bits - int(signed)):
                     raise RustContractError("literal is outside machine integer range")
                 a["type"] = b["type"]
         if left["type"]["kind"] != "integer" or right["type"]["kind"] != "integer":
@@ -226,15 +226,13 @@ class _RustExprParser:
             elif op in {"<<", ">>"}:
                 if right["op"] == "literal" and right["type"] == MATH:
                     right["type"] = INT_SUFFIX_TYPES["u32"]
-                if (left["type"]["kind"] != "integer" or left["type"]["signed"]
+                if (left["type"]["kind"] != "integer"
                         or right["type"]["kind"] != "integer" or right["type"]["signed"]):
-                    raise RustContractError("shift requires unsigned machine operands")
+                    raise RustContractError("shift requires an integer and an unsigned count")
                 left = {"op": op, "type": left["type"], "domain": "machine",
                         "overflow": "masked-shift", "left": left, "right": right}
             elif op in {"&", "|", "^"}:
                 left, right = self._machine_pair(left, right)
-                if left["type"]["signed"]:
-                    raise RustContractError("bitwise terms currently require unsigned machine integers")
                 left = {"op": op, "type": left["type"], "domain": "machine",
                         "overflow": "not-applicable", "left": left, "right": right}
             elif op in {"==", "!=", "<", "<=", ">", ">="}:
@@ -354,8 +352,6 @@ class _RustExprParser:
                 self.domain = prev_domain
             self.take("OP", ")")
             lhs, rhs = self._machine_pair(node, rhs)
-            if lhs["type"]["signed"]:
-                raise RustContractError(f"`.{method}` requires unsigned integer operands in the scalar subset")
             node = {
                 "op": op_map[method],
                 "type": lhs["type"],
