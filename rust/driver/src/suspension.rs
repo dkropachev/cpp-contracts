@@ -18,7 +18,21 @@ pub(super) fn install(config: &mut interface::Config) {
                 .queries
                 .mir_promoted)(tcx, local);
             if tcx.is_coroutine(local.to_def_id()) {
-                let graph = flow(tcx, &result.0.borrow());
+                let body = result.0.borrow();
+                let mut graph = flow(tcx, &body);
+                if let Json::Arr(blocks) = &mut graph {
+                    for (bb, data) in body.basic_blocks.iter_enumerated() {
+                        if data.is_cleanup {
+                            continue;
+                        }
+                        if let Json::Obj(block) = &mut blocks[bb.index()] {
+                            block.insert(
+                                "facts".into(),
+                                effects::coroutine_facts(tcx, &body, data).unwrap_or(Json::Null),
+                            );
+                        }
+                    }
+                }
                 FLOWS
                     .lock()
                     .unwrap()

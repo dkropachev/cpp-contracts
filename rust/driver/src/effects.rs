@@ -201,6 +201,10 @@ fn value<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, expr: &Rvalue<'tcx>) -> Opt
                     ("fields", fields),
                 ])),
                 mir::AggregateKind::Array(..) => Some(Json::obj(vec![("array", fields)])),
+                mir::AggregateKind::Coroutine(id, _) => Some(Json::obj(vec![
+                    ("coroutine", text(&format!("{}", tcx.def_path_hash(id).0))),
+                    ("captures", fields),
+                ])),
                 mir::AggregateKind::Closure(id, _) => Some(Json::obj(vec![
                     ("closure", text(&tcx.def_path_str(id))),
                     ("captures", fields),
@@ -211,6 +215,64 @@ fn value<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, expr: &Rvalue<'tcx>) -> Opt
         }
         _ => None,
     }
+}
+
+/// Record local data flow in promoted coroutines. An opaque expression
+/// still kills its destination. Unlike a complete effects graph, a missing
+/// value may never be interpreted as preserving the previous origin.
+pub(super) fn coroutine_facts<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    data: &mir::BasicBlockData<'tcx>,
+) -> Option<Json> {
+    let mut assignments = Vec::new();
+    for stmt in &data.statements {
+        match &stmt.kind {
+            StatementKind::Assign(a) => {
+                assignments.push(Json::obj(vec![
+                    ("dest", place(tcx, body, a.0)?),
+                    ("value", value(tcx, body, &a.1).unwrap_or(Json::Null)),
+                ]));
+            }
+            StatementKind::StorageDead(l) | StatementKind::StorageLive(l) => {
+                assignments.push(Json::obj(vec![("clear", index(l.index()))]));
+            }
+            StatementKind::Nop
+            | StatementKind::PlaceMention(_)
+            | StatementKind::FakeRead(..)
+            | StatementKind::AscribeUserType(..)
+            | StatementKind::BackwardIncompatibleDropHint { .. } => (),
+            _ => return None,
+        }
+    }
+    let mut facts = vec![("assignments", Json::Arr(assignments))];
+    match &data.terminator().kind {
+        TerminatorKind::Call {
+            func,
+            destination,
+            args,
+            ..
+        } => {
+            if let TyKind::FnDef(id, _) = *func.ty(body, tcx).kind() {
+                facts.push(("crate", text(tcx.crate_name(id.krate).as_str())));
+            }
+            facts.push(("dest", place(tcx, body, *destination)?));
+            facts.push((
+                "args",
+                Json::Arr(
+                    args.iter()
+                        .map(|a| operand(tcx, body, &a.node).unwrap_or(Json::Null))
+                        .collect(),
+                ),
+            ));
+        }
+        TerminatorKind::SwitchInt { discr, .. } => {
+            facts.push(("discr", operand(tcx, body, discr)?));
+            facts.push(("boolean", Json::Bool(discr.ty(body, tcx) == tcx.types.bool)));
+        }
+        _ => (),
+    }
+    Some(Json::obj(facts))
 }
 
 pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json> {

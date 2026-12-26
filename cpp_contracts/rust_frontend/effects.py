@@ -38,7 +38,7 @@ def _live_inputs(blocks):
         for key in ("fields", "tuple", "array", "captures", "args"):
             if key in expr:
                 return set().union(*(inputs(e) for e in expr[key]))
-        if expr.keys() & {"function", "u64", "usize", "u8", "u32"}:
+        if expr.keys() & {"opaque", "function", "u64", "usize", "u8", "u32"}:
             return set()
         raise ValueError("unknown expression")
 
@@ -111,6 +111,10 @@ def trace_effects(graph, *, budget=4096, stop_at_backedge=False):
     def read(expr):
         if not isinstance(expr, dict):
             return expr
+        if "opaque" in expr:
+            return ("opaque", *expr["opaque"])
+        if "coroutine" in expr:
+            return ("coroutine", expr["coroutine"], *(read(a) for a in expr["captures"]))
         if "function" in expr:
             return ("function", expr["function"])
         for width in ("u8", "u32", "u64", "usize"):
@@ -213,6 +217,13 @@ def trace_effects(graph, *, budget=4096, stop_at_backedge=False):
                     next_tags = tags if block["boolean"] else {**tags, test: name}
                     pending.append((cases.get(value, block["otherwise"]), locals_.copy(), branch, prefix, next_tags, entries))
                 continue
+            elif kind == "promoted-drop":
+                events += (("drop-site", block["local"], block["drop_type"]),)
+                target = block["normal"]
+                tags = {}
+            elif kind == "suspend":
+                events += (("suspend", index),)
+                target = None
             elif kind == "return":
                 events += (("return", locals_[0]),)
                 target = None

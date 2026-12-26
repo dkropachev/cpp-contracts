@@ -69,3 +69,26 @@ def inventory_from_bundle(bundle):
         "invocation": invocation,
         "profiles": profiles,
     }
+
+
+def internal_call_sites(caller, callee):
+    """Resolve a selected call edge, including those in nested coroutine bodies.
+
+    Direct dependency entries have no block index. For an async constructor
+    the calls in its future must be resolved in promoted MIR by DefPathHash.
+    Neither form implies that the call is reached or that its contract holds.
+    """
+    sites = []
+    for dep in caller["dependencies"]:
+        if (dep["kind"] == "internal" and dep["target_id"] == callee["target_id"]
+                and dep["qualified_name"] == callee["qualified_name"]):
+            sites.append({"kind": "dependency"})
+    target = callee["source_receipt"]
+    for frame in caller["source_receipt"]["coroutines"]:
+        for block in frame.get("blocks") or ():
+            if (not block["cleanup"] and block["kind"] in ("call", "poll")
+                    and block.get("def_hash") == target["def_hash"]
+                    and block.get("callee") == target["def_path"]):
+                sites.append({"kind": "coroutine", "frame": frame["def_hash"],
+                              "block": block["block"], "source": block["source"]})
+    return sites

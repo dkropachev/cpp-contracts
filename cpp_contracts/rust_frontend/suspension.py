@@ -191,3 +191,50 @@ def check_await_paths(frame):
     except (IndexError, KeyError, TypeError, ValueError) as error:
         return dict(report, reason=str(error))
     return dict(report, status="checked", states=observations)
+
+
+def trace_poll_paths(frame, *, budget=4096):
+    """Trace symbolic origins from entry to return, suspension or first backedge.
+
+    Promoted drops are conditional until drop elaboration. Record their
+    locations without assuming they run. Calls and unknown values are opaque.
+    This check does not establish invariants across repeated polls.
+    """
+    from .effects import trace_effects
+    from ..shared.schema import canonical_digest
+
+    unsupported = {"status": "unsupported", "paths": [], "frame_fingerprint": canonical_digest(frame)}
+    try:
+        if link_states(frame)["status"] != "linked":
+            return unsupported
+        blocks = []
+        for source in frame["blocks"]:
+            block = source.copy()
+            blocks.append(block)
+            if block["cleanup"]:
+                continue
+            facts = source["facts"]
+            def origin(expr, role, index):
+                return expr if expr is not None else {"opaque": (source["block"], role, index)}
+
+            block["statements"] = [
+                dict(stmt, value=origin(stmt["value"], "assignment", i)) if "dest" in stmt else stmt
+                for i, stmt in enumerate(facts["assignments"])
+            ]
+            kind = block["kind"]
+            if kind in ("call", "poll"):
+                dest, = facts["dest"]
+                args = [origin(arg, "argument", i) for i, arg in enumerate(facts["args"])]
+                block.update(dest=dest, args=args, crate=facts["crate"])
+            elif kind == "switch":
+                block.update(discr=facts["discr"], boolean=facts["boolean"])
+            elif kind == "imaginary":
+                block.update(kind="goto", successors=[block["normal"]])
+            elif kind == "drop":
+                block.update(kind="promoted-drop")
+            elif kind == "suspend":
+                block.update(successors=[])
+        data = trace_effects({"arguments": 2, "blocks": blocks}, budget=budget, stop_at_backedge=True)
+        return dict(data, frame_fingerprint=unsupported["frame_fingerprint"])
+    except (KeyError, ValueError, TypeError, IndexError):
+        return unsupported

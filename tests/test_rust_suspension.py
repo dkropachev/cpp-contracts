@@ -115,3 +115,43 @@ pub async fn run(job: std::pin::Pin<Box<dyn std::future::Future<Output=u64>>>) -
                 changed = deepcopy(frame)
                 changed[graph][state[block]][key] = wrong
                 self.assertEqual(check_await_paths(changed)["status"], "unsupported")
+
+    def test_promoted_enum_payload_and_permit_follow_distinct_branches(self):
+        from cpp_contracts.rust_frontend.effects import at, result
+        from cpp_contracts.rust_frontend.suspension import trace_poll_paths
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = make_workspace(root)
+            (root / "src/lib.rs").write_text("""
+fn reserve() -> Result<u32, ()> { Ok(1) }
+fn submit(x: u32) -> u32 { x }
+pub async fn run() -> u32 {
+    match reserve() {
+        Ok(x) => submit(x),
+        Err(_) => std::future::ready(0).await,
+    }
+}
+""")
+            bundle = extract_rust_shared_input(manifest, package="machine_widths",
+                                               include_uncontracted=True, target_dir=root / "target")
+            unit, = [u for u in bundle["profiles"][0]["units"] if u["qualified_name"].endswith("::run")]
+            from cpp_contracts.rust_frontend.inventory import internal_call_sites
+            target, = [u for u in bundle["profiles"][0]["units"] if u["qualified_name"].endswith("::submit")]
+            frame, = unit["source_receipt"]["coroutines"]
+            site, = internal_call_sites(unit, target)
+            self.assertEqual(site["frame"], frame["def_hash"])
+            changed = deepcopy(target)
+            changed["source_receipt"]["def_hash"] = "changed"
+            self.assertFalse(internal_call_sites(unit, changed))
+            trace = trace_poll_paths(frame)
+            self.assertEqual(trace["status"], "observed", trace)
+            success, = [p for p in trace["paths"] if p["events"][1] == ("branch", result(0), "Ok")]
+            submit, = [e for e in success["events"] if e[0] == "call" and e[2].endswith("submit")]
+            self.assertEqual(submit[3:], (at(result(0), "Ok", 0),))
+            waiting, = [p for p in trace["paths"] if p["events"][-1][0] == "suspend"]
+            self.assertEqual(waiting["events"][1], ("branch", result(0), "Err"))
+            self.assertEqual(trace_poll_paths(frame, budget=1)["status"], "unsupported")
+            broken = deepcopy(frame)
+            broken["blocks"][0]["facts"] = None
+            self.assertEqual(trace_poll_paths(broken)["status"], "unsupported")

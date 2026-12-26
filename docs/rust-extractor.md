@@ -296,6 +296,17 @@ Branches before a required event, unrelated earlier drops and missing
 saved types remain unsupported. These are structural observations. They
 cannot determine whether an executor delivers a wake or runs the task.
 
+`trace_poll_paths` traces local origins in promoted coroutine MIR from
+entry until a return, suspension or first backedge. A nested coroutine
+value records its compiler definition hash and captured inputs. Switches
+retain their enum tags and payload projections. Each opaque assignment
+replaces the previous origin with a location-specific symbol. Missing
+statement or branch information makes the trace unsupported. A promoted
+drop is a conditional site, since the compiler elaborates drops later.
+Origins denote places and producers. A mutable call can change the value
+at a place. Reasoning across a second poll or loop iteration requires
+separate invariants and the semantics of the called functions.
+
 ### Finite protocol checks
 
 `verification.finite.check_invariant` computes the reachable closure of
