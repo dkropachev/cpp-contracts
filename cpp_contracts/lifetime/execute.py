@@ -228,6 +228,18 @@ class LifetimeMachine(Machine):
                 record["record_state"] = "dead"
                 self.event("destructor-end", node, object=pointer.object)
             return None
+        from .subobjects import SUBOBJECT_OPS, execute_expression as exec_subobject_expr
+        if node["op"] in SUBOBJECT_OPS:
+            self.tick(node)
+            return exec_subobject_expr(self, node)
+        from .intrusive import INTRUSIVE_OPS, execute_expression as exec_intrusive_expr
+        if node["op"] in INTRUSIVE_OPS:
+            self.tick(node)
+            return exec_intrusive_expr(self, node)
+        from .dispatch import DISPATCH_OPS, execute_expression as exec_dispatch_expr
+        if node["op"] in DISPATCH_OPS:
+            self.tick(node)
+            return exec_dispatch_expr(self, node)
         return super().expression(node)
 
     def cleanup_scope(self, objects, node, active):
@@ -284,7 +296,7 @@ class LifetimeMachine(Machine):
             raise Completion('return',node=node)
         # Internal calls already bind the receiver to caller storage. The validated
         # boundary is metadata. execute_with_machine still rejects external aliases.
-        if isinstance(node,dict) and node['op'] in {'defaulted-body','native-lifecycle-body','borrowed-entry-boundary'}:
+        if isinstance(node,dict) and node['op'] in {'defaulted-body','native-lifecycle-body','borrowed-entry-boundary','template-specialization-boundary','unwinding-boundary'}:
             return self.statement(node['body'])
         if isinstance(node,dict) and node['op'] == 'full-expression':
             self.temporary_scopes.append([])
@@ -391,6 +403,17 @@ class LifetimeMachine(Machine):
             self.scopes[-1].append((variable["id"], pointer))
             self.event("constructor-complete", node, object=pointer.object)
             return
+        if isinstance(node, dict):
+            from .subobjects import SUBOBJECT_OPS, execute_statement as exec_subobject_stmt
+            if node["op"] in SUBOBJECT_OPS:
+                self.tick(node)
+                exec_subobject_stmt(self, node)
+                return
+            from .intrusive import INTRUSIVE_OPS, execute_statement as exec_intrusive_stmt
+            if node["op"] in INTRUSIVE_OPS:
+                self.tick(node)
+                exec_intrusive_stmt(self, node)
+                return
         return super().statement(node)
 
 

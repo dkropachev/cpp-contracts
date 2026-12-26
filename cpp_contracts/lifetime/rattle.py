@@ -390,6 +390,15 @@ class Emit:
                 for field in reversed(list(r.fields.values())):self.write(field.address+1,'0u64')
                 self.write(r.address,'4u64')
             self.cleanup(self.capture(end));return '0u64'
+        from .subobjects import SUBOBJECT_OPS, emit_expression as emit_subobject_expr
+        if op in SUBOBJECT_OPS:
+            return emit_subobject_expr(self, n)
+        from .intrusive import INTRUSIVE_OPS, emit_expression as emit_intrusive_expr
+        if op in INTRUSIVE_OPS:
+            return emit_intrusive_expr(self, n)
+        from .dispatch import DISPATCH_OPS, emit_expression as emit_dispatch_expr
+        if op in DISPATCH_OPS:
+            return emit_dispatch_expr(self, n)
         raise Unsupported('Rattle expression rule missing: '+op)
 
     def statement(self,n):
@@ -398,7 +407,7 @@ class Emit:
             for child in n:self.statement(child)
             return
         op=n['op']
-        if op in{'defaulted-body','nrvo-body','native-lifecycle-body','borrowed-entry-boundary'}:self.statement(n['body'])
+        if op in{'defaulted-body','nrvo-body','native-lifecycle-body','borrowed-entry-boundary','template-specialization-boundary','unwinding-boundary'}:self.statement(n['body'])
         elif op=='nrvo-return':
             if self.nrvo is None:raise Unsupported('Rattle NRVO return lacks its alternative context')
             r=self.result_destination
@@ -540,7 +549,16 @@ class Emit:
             for tag,body in clauses:
                 handler=body if tag is None else f'if m3 == {tag}u64 {{\n{body}\n}} else {{\n{handler}\n}}'
             self.line('if m0 == 2u64 {\nm0=0u64;\n'+handler+'\n}')
-        elif op!='nop':raise Unsupported('Rattle statement rule missing: '+op)
+        elif op!='nop':
+            from .subobjects import SUBOBJECT_OPS, emit_statement as emit_subobject_stmt
+            if op in SUBOBJECT_OPS:
+                emit_subobject_stmt(self, n)
+                return
+            from .intrusive import INTRUSIVE_OPS, emit_statement as emit_intrusive_stmt
+            if op in INTRUSIVE_OPS:
+                emit_intrusive_stmt(self, n)
+                return
+            raise Unsupported('Rattle statement rule missing: '+op)
 
     def function(self,identity,arguments,node,*,result_destination=None,nrvo_alternative=None):
         f=self.functions[identity]

@@ -676,6 +676,40 @@ class LifetimeLowerer(Lowerer):
         if kind=='FunctionDecl':
             result=self.type(c.getCursorResultType(cursor),cursor)
             if result['kind']!='reference':
+                is_template_spec = (
+                    bool(self.entry['template_context'] or self.entry['template_parameters'])
+                    or c.kind(c.getSpecializedCursorTemplate(cursor)) == 'FunctionTemplate'
+                )
+                if is_template_spec and concrete_selected:
+                    spec = self.entry['qualifiers']['exception_specification']
+                    literal_noexcept = spec == 5 and (
+                        c.string(c.getTypeSpelling(c.getCursorType(cursor))).endswith(" noexcept(false)")
+                        or c.string(c.getTypeSpelling(c.getCursorType(cursor))).endswith(" noexcept(true)"))
+                    if spec not in {0, 1, 4, 9} and not literal_noexcept:
+                        self.fail(cursor, "computed/dynamic exception specification requires an extension")
+                    if c.isFunctionTypeVariadic(c.getCursorType(cursor)):
+                        self.fail(cursor, "variadic function template requires an ABI extension")
+                    self.result_type = result
+                    self.local_ids = set()
+                    parameters = []
+                    for child in c.children(cursor):
+                        if c.kind(child).endswith("Attr"):
+                            self.fail(child, "function attribute requires an explicit semantic rule")
+                        if c.kind(child) == "ParmDecl":
+                            variable = self.variable(child)
+                            self.local_ids.add(variable["id"])
+                            parameters.append(variable)
+                    bodies = [child for child in c.children(cursor) if c.kind(child) == "CompoundStmt"]
+                    if len(bodies) != 1:
+                        self.fail(cursor, "no unique source function template body")
+                    body = self.statement(bodies[0])
+                    parameters, result, body = self.finish_nrvo(parameters, result, body, cursor)
+                    from .templates import OPERATION as TEMPLATE_SPEC, capture_specialization_receipt
+                    receipt = capture_specialization_receipt(c, self.tu, self.source, cursor)
+                    if body["op"] != "nrvo-body":
+                        body = self.node(cursor, TEMPLATE_SPEC, body=body, receipt=receipt)
+                    from .boundary import wrap
+                    return wrap(self, cursor, (parameters, result, body))
                 from .boundary import wrap
                 return wrap(self,cursor,self.finish_nrvo(*super().lower(cursor),cursor))
             if (self.entry['template_context']or self.entry['template_parameters'])and not concrete_selected:
@@ -707,7 +741,8 @@ class LifetimeLowerer(Lowerer):
             self.fail(cursor, "member/template requires a specialization rule")
         static = self.entry['qualifiers']['static']
         specification = self.entry["qualifiers"]["exception_specification"]
-        literal_may_throw = specification == 5 and c.string(c.getTypeSpelling(c.getCursorType(cursor))).endswith(" noexcept(false)")
+        type_spelling = c.string(c.getTypeSpelling(c.getCursorType(cursor)))
+        literal_may_throw = specification == 5 and (type_spelling.endswith(" noexcept(false)") or type_spelling.endswith(" noexcept(true)"))
         from .projected_getter import project
         record_type = None if static else project(self, cursor)
         if not static and record_type is None:
