@@ -82,6 +82,34 @@ class CollectionTests(unittest.TestCase):
             with self.subTest(new=new), self.assertRaises(ValueError):
                 self.paths()
 
+    def test_reject_unrelated_async_body_and_wrong_captures(self):
+        bundle, units = self.extract()
+        unit = units["pause"]
+        ctor = unit["source_receipt"]["effects"]["blocks"][0]["statements"][0]["value"]
+        ctor["captures"][:2] = [{"move": [2]}, {"move": [1]}]
+        unit["unit_fingerprint"] = unit_fingerprint(unit)
+        with self.assertRaisesRegex(ValueError, "async constructor"):
+            derive_collections(bundle, unit, CONTRACTS["pause"])
+
+        wrapper = self.source.replace("pub async fn pause", "pub fn pause")
+        wrapper = wrapper.replace("gate: F) {", "gate: F) { let future = async move {")
+        wrapper = wrapper.replace("drop(it);", "drop(it); }; std::mem::forget(future);")
+        self.lib.write_text(wrapper)
+        bundle, units = self.extract()
+        self.assertEqual(len(units["pause"]["source_receipt"]["coroutines"]), 1)
+        with self.assertRaisesRegex(ValueError, "direct async"):
+            derive_collections(bundle, units["pause"], CONTRACTS["pause"])
+
+    def test_reject_nested_option_results(self):
+        for name, old in (("empty", "v.into_iter().next()"), ("borrow", "Some(Arc::clone(r))")):
+            with self.subTest(name=name):
+                prefix, body = self.source.split(f"pub fn {name}")
+                body = body.replace("Option<Arc<T>>", "Option<Option<Arc<T>>>", 1)
+                self.lib.write_text(prefix + f"pub fn {name}" + body.replace(old, f"Some({old})", 1))
+                bundle, units = self.extract()
+                with self.assertRaisesRegex(ValueError, "only Some"):
+                    derive_collections(bundle, units[name], CONTRACTS[name])
+
     def test_source_and_path_binding(self):
         bundle, units = self.extract()
         with self.assertRaisesRegex(ValueError, "path contracts"):

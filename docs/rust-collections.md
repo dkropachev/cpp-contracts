@@ -22,7 +22,8 @@ expected = {
 
 Each nonzero number names a one-based argument position. Zero denotes
 `None`, and an empty list denotes no transferred owner. Tuples are read
-left to right. A Boolean input contributes one digit in declaration order,
+left to right. An explicit `Some` must wrap a single strong handle.
+Nested options are unsupported. A Boolean input contributes one digit in declaration order,
 with zero for false. Synchronous functions without Boolean inputs use
 `normal`. All assignments must be covered. Here the ordinary path returns
 both payloads in order. Early return destroys the first, fails to upgrade
@@ -55,7 +56,10 @@ its weak handle and destroys the unconsumed second payload.
   strong handles. Only an explicit return matching the contract may
   transfer ownership beyond the path. Missing handles, lost payloads and
   duplicate releases fail the replay.
-* For a single await with a final independent future argument, the checker
+* For an async function the checker requires a direct constructor moving
+  each generic argument in declaration order into the returned coroutine.
+  Synchronous wrappers and nested async blocks are unsupported.
+  With one await and a final independent future argument, the checker
   covers immediate readiness, suspension then resumption and cancellation
   while suspended. It compares ownership before and after repoll and checks
   the [lowered frame and drop shim](rust-future-frames.md) separately.

@@ -361,7 +361,13 @@ pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
         tcx.def_kind(body.source.def_id()),
         rustc_hir::def::DefKind::Closure
     );
-    if !(mutable_input || returns_enum || returns_pair || initializer || is_closure)
+    // Keep the async constructor, whose aggregate maps the public
+    // function arguments to captures in its returned coroutine.
+    let is_async_fn = matches!(
+        tcx.def_kind(body.source.def_id()),
+        rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn
+    ) && tcx.asyncness(body.source.def_id()).is_async();
+    if !(mutable_input || returns_enum || returns_pair || initializer || is_closure || is_async_fn)
         && closures.is_empty()
         && !relevant()
         && !indexed()

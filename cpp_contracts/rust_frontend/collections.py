@@ -72,10 +72,19 @@ class _Payload:
     number: int
 
 
+@dataclass(frozen=True)
+class _Some:
+    owner: _Handle
+
+    def __post_init__(self):
+        _require(isinstance(self.owner, _Handle) and not self.owner.weak,
+                 "only Some of a strong handle is supported")
+
+
 def _owns(value):
     if isinstance(value, tuple):
         return any(_owns(v) for v in value)
-    return isinstance(value, (_Payload, _Handle)) or value in ("vec", "iter", "gate")
+    return isinstance(value, (_Payload, _Handle, _Some)) or value in ("vec", "iter", "gate")
 
 
 class _Path:
@@ -126,7 +135,7 @@ class _Path:
                 if expr["variant"] == "None":
                     return None
                 inner, = expr["fields"]
-                return self.value(inner)
+                return _Some(self.value(inner))
             if "tag" in expr:
                 variant = self.env[tuple(expr["tag"])]
                 tag, = [v["tag"] for v in expr["variants"] if v["name"] == variant]
@@ -164,6 +173,8 @@ class _Path:
         if isinstance(value, tuple):
             for item in value:
                 self.drop(item)
+        elif isinstance(value, _Some):
+            self.drop(value.owner)
         elif isinstance(value, _Handle):
             _require(value in self.handles, "double release")
             self.handles.remove(value)
@@ -185,6 +196,8 @@ class _Path:
         if isinstance(value, tuple):
             for field in value:
                 self.give(field)
+        elif isinstance(value, _Some):
+            self.give(value.owner)
         elif value is None:
             self.emit("absent")
         elif isinstance(value, _Handle) and not value.weak:
@@ -215,7 +228,7 @@ class _Path:
             case "std::sync::Weak::<T, A>::upgrade", [_Loan(_Handle(h, p, True), False)]:
                 if self.live(p):
                     self.emit("acquire", h, p)
-                    return self.mint(p)
+                    return _Some(self.mint(p))
                 self.emit("expired", h, p)
                 return None
             case "std::clone::Clone::clone", [_Loan(_Handle(h, p, False), False, e, i)]:
@@ -249,7 +262,7 @@ class _Path:
                     return None
                 item = self.cells.pop(0)
                 self.emit("take", item.serial, item.payload)
-                return item
+                return _Some(item)
             case "std::mem::drop", [value]:
                 self.drop(value)
                 return "unit"
@@ -341,8 +354,21 @@ def derive_collections(bundle, unit, expected):
     """Cover every Boolean assignment or all three outcomes of a single await."""
     receipt = unit["source_receipt"]
     frame = None
-    if receipt["coroutines"]:
+    if receipt["coroutines"] or receipt["is_async"]:
+        # The extractor also associates nested async blocks with a sync
+        # owner. Only the direct async-fn constructor transfers its inputs
+        # into the frame we verify. Check the capture order even for
+        # arguments of the same type.
+        ctor = receipt["effects"]
+        _require(receipt["is_async"] and ctor and len(receipt["coroutines"]) == 1
+                 and len(ctor["blocks"]) == 1, "expected one direct async function body")
         frame, = receipt["coroutines"]
+        entry, = ctor["blocks"]
+        count = len(frame["layout"]["captures"])
+        value = {"coroutine": frame["def_hash"], "captures": [{"move": [i + 1]} for i in range(count)]}
+        _require(ctor["arguments"] == count and ctor["inputs"] == ["payload"] * count
+                 and entry["kind"] == "return" and entry["statements"] == [{"dest": [0], "value": value}],
+                 "async constructor does not transfer the selected arguments into this frame")
         check = check_frame(frame)
         _require(check["status"] == "checked" and len(check["awaits"]) == 1,
                  "missing poll, resume or cancellation correspondence")
