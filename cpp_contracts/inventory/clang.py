@@ -213,7 +213,7 @@ class Clang:
         finally:
             self.disposeTokens(tu, tokens, count)
 
-    def embed_candidates(self, tu, filename, size):
+    def embed_candidates(self, tu, filename, data):
         """Find raw native lexer #/embed pairs, including skipped source.
 
         These are candidates only: native raw-token StartOfLine evidence
@@ -222,8 +222,19 @@ class Clang:
         file = self.getFile(tu.handle, os.fsencode(filename))
         if not file:
             raise RuntimeError("native lexer cannot resolve the original parsed file")
+        size = C.c_size_t()
+        buffer = self.getFileContents(tu.handle, file, C.byref(size))
+        if not buffer or size.value != len(data) or C.string_at(buffer, size.value) != data:
+            raise RuntimeError("native lexer file differs from its parsed buffer")
+        # Exclude only buffers that cannot spell the identifier. In plain
+        # ASCII, a splice inside 'embed' must follow e, m or b. Send all
+        # possible splices, trigraphs and universal escapes (including a
+        # spliced escape) to Clang, regardless of where they occur.
+        if data.isascii() and not any(marker in data for marker in (
+                b"embed", b"\0", b"??/", b"e\\", b"m\\", b"b\\", b"\\u", b"\\U", b"\\N", b"\\\\")):
+            return []
         extent = self.getRange(self.getLocationForOffset(tu.handle, file, 0),
-                               self.getLocationForOffset(tu.handle, file, size))
+                               self.getLocationForOffset(tu.handle, file, len(data)))
         tokens, count = C.POINTER(Token)(), C.c_uint()
         self.tokenize(tu.handle, extent, C.byref(tokens), C.byref(count))
         candidates, previous = [], None

@@ -31,6 +31,36 @@ class NativeQuerySessionTests(unittest.TestCase):
             self.clang, tu, self.source, queries=QUERIES, transport_id="session-fixture-v1",
             timeout=20, max_bytes=128 * 1024 * 1024, caller=self.caller, session=session)
 
+    def test_embed_guard_skips_only_impossible_buffers(self):
+        with self.clang.parse(self.path, ["-std=c++23"]) as tu:
+            data = self.path.read_bytes()
+            with patch.object(self.clang, "tokenize", wraps=self.clang.tokenize) as tokenize:
+                self.assertEqual(self.clang.embed_candidates(tu, self.path, data), [])
+                tokenize.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "differs from its parsed buffer"):
+                self.clang.embed_candidates(tu, self.path, data.replace(b"1", b"2"))
+
+        for marker in (b"embed", b"??/", b"\\u0065", b"\\U00000065", b"\\N{LATIN SMALL LETTER E}",
+                       b"\\\\", b"\0", b"\xef\xbb\xbf"):
+            with self.subTest(marker=marker):
+                data = b"// " + marker + b"\n"
+                self.path.write_bytes(data)
+                with self.clang.parse(self.path, ["-std=c++23"]) as tu, \
+                        patch.object(self.clang, "tokenize", wraps=self.clang.tokenize) as tokenize:
+                    self.assertEqual(self.clang.embed_candidates(tu, self.path, data), [])
+                    tokenize.assert_called_once()
+
+    def test_embed_guard_keeps_inactive_spliced_directives(self):
+        for split in range(1, len(b"embed")):
+            with self.subTest(split=split):
+                name = b"embed"[:split] + b"\\\n" + b"embed"[split:]
+                data = b'#if 0\n%:' + name + b' "absent.bin"\n#endif\n'
+                self.path.write_bytes(data)
+                with self.clang.parse(self.path, ["-std=c++23"]) as tu:
+                    candidate, = self.clang.embed_candidates(tu, self.path, data)
+                    self.assertEqual(candidate["token_spelling"], "%:")
+                    self.assertEqual(candidate["line"], 2)
+
     def test_preprocessing_resolves_each_filename_again_on_the_next_scan(self):
         header = self.root / "alias.hh"
         self.path.write_text('#include "alias.hh"\n')

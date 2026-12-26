@@ -194,7 +194,7 @@ def _semantic_read_guard(clang, tu, source, buffers, arguments, driver, timeout,
     """
     candidates = {}
     for filename, data in buffers.items():
-        found = clang.embed_candidates(tu, filename, len(data))
+        found = clang.embed_candidates(tu, filename, data)
         if found:
             for location in found:
                 end = location["token_end"]
