@@ -196,6 +196,10 @@ class SharedSerialize:
                 return f"(nonzero {value})"
             if node["rule"] == "congruent-modulo-destination-width" and is_machine_scalar(type_):
                 src = node["value"]["type"]
+                # Both interpreters already carry width-bounded bit patterns.
+                # A change of signedness alone leaves those bits untouched.
+                if src["kind"] == "integer" and src["bits"] == type_["bits"]:
+                    return value
                 if src.get("signed") and src["bits"] < type_["bits"]:
                     return f"(extend {1 << src['bits']} {1 << type_['bits']} {value})"
                 return f"(convert {2 ** type_['bits']} {value})"

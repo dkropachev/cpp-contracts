@@ -49,6 +49,24 @@ pub fn twice(x: i64) -> i64 { let sign = x >> 62; sign ^ sign }
             self.assertIn("return (shift_0 ^ shift_0)", code)
             self.assertIn("62u32 < 64u32", code)
 
+    def test_bit_pattern_cast_does_not_hide_bit_operations_under_a_modulus(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = make_workspace(root)
+            (root / "src/lib.rs").write_text("""
+use cpp_contracts_macros::contract;
+#[contract(ensures(result == x.cast_unsigned()))]
+pub fn bits(x: i64) -> u64 { x as u64 }
+#[contract(ensures(result == 0))]
+pub fn low(x: u64) -> u16 { x as u16 }
+""")
+            units = extract_rust_shared_input(manifest, package="machine_widths")["profiles"][0]["units"]
+            for unit in units:
+                name = unit["qualified_name"].split("::")[-1]
+                generate_from_unit(unit, root / name, root, root)
+            self.assertIn("(returns (parameter 0))", (root / "bits/specs/Lib.antt").read_text())
+            self.assertIn("(convert 65536 (parameter 0))", (root / "low/specs/Lib.antt").read_text())
+
     def test_unsigned_view_keeps_machine_width(self):
         for suffix in ("8", "16", "32", "64", "128", "size"):
             signed = parse_rust_contract_expr(f"1i{suffix}", {}, pointer_width=32)["type"]
