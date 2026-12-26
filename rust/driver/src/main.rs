@@ -1184,7 +1184,9 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
     let def_path = tcx.def_path_str(def_id);
     let qualified_name = format!("{crate_name}::{def_path}");
     let def_hash = format!("{}", tcx.def_path_hash(def_id).0);
-    let span = tcx.def_span(def_id);
+    // def_span stops at the signature. Evidence must also change on a
+    // body-only edit, even when the typed MIR happens to stay identical.
+    let span = tcx.hir_span_with_body(tcx.local_def_id_to_hir_id(local_def_id));
     let contracts = extract_doc_contracts(tcx, local_def_id);
 
     let generics = tcx.generics_of(def_id);
@@ -1359,6 +1361,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         ("qualified_name", Json::Str(qualified_name)),
         ("def_hash", Json::Str(def_hash)),
         ("source", span_to_json(tcx, span)),
+        ("source_text", tcx.sess.source_map().span_to_snippet(span).map_or(Json::Null, Json::Str)),
         ("contract_docs", Json::Arr(contracts.into_iter().map(Json::Str).collect())),
         ("parameters", Json::Arr(params_json)),
         ("projections", Json::Arr(projections)),

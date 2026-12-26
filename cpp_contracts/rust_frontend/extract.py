@@ -181,6 +181,8 @@ def _git_state(root):
     if rev.returncode != 0:
         return None, None
     dirty = subprocess.run([*git, "status", "--porcelain"], capture_output=True, text=True)
+    if dirty.returncode != 0:
+        raise RustExtractionError("cannot determine source tree status: " + dirty.stderr.strip())
     return rev.stdout.strip(), bool(dirty.stdout.strip())
 
 
@@ -189,6 +191,27 @@ def _resolve_source_path(raw_path, workspace_root):
     if p.is_absolute():
         return p
     return (Path(workspace_root) / p).resolve()
+
+
+def _compiler_inputs(args, target_dir, workspace_root):
+    """Bind effective rustc options and the artifacts Rust actually imported."""
+    normalized = []
+    artifacts = {}
+    for i, arg in enumerate(args):
+        normalized.append(arg.replace(str(target_dir), "<cargo-target>"))
+        if arg.startswith("--extern="):
+            binding = arg.removeprefix("--extern=")
+        elif i and args[i - 1] == "--extern":
+            binding = arg
+        else:
+            continue
+        name, separator, path = binding.partition("=")
+        if separator:
+            artifact = _resolve_source_path(path, workspace_root)
+            if not artifact.is_file():
+                raise RustExtractionError(f"missing compiler-selected dependency {name!r}")
+            artifacts[f"extern:{i}:{name}"] = _file_sha256(artifact)
+    return canonical_digest(normalized), artifacts
 
 
 def extract_rust_shared_input(
@@ -250,10 +273,15 @@ def extract_rust_shared_input(
     with tempfile.TemporaryDirectory(prefix="cpp-contracts-rust-extract-") as tmp:
         tmp_path = Path(tmp)
         effective_target_dir = Path(target_dir).resolve() if target_dir else (tmp_path / "target")
+        # Cargo only authorizes package cleanup in directories it created.
+        # Never tag or clean an existing user directory. Give Cargo its own
+        # child so a repeated extraction can reuse dependencies safely.
+        if effective_target_dir.is_dir() and not (effective_target_dir / "CACHEDIR.TAG").is_file():
+            effective_target_dir /= "cpp-contracts-target"
         extract_out = tmp_path / "extraction.json"
         nonce = secrets.token_hex(16)
 
-        if force_rebuild and effective_target_dir.exists():
+        if force_rebuild and effective_target_dir.is_dir() and any(effective_target_dir.iterdir()):
             # Clean ONLY the selected package so dependencies remain warm while
             # guaranteeing Cargo invokes our RUSTC_WRAPPER for the target crate.
             clean_cmd = [
@@ -269,7 +297,9 @@ def extract_rust_shared_input(
             ]
             if profile == "release":
                 clean_cmd.append("--release")
-            subprocess.run(clean_cmd, capture_output=True, text=True, env=run_env)
+            clean = subprocess.run(clean_cmd, capture_output=True, text=True, env=run_env)
+            if clean.returncode:
+                raise RustExtractionError(f"could not refresh Cargo package {package!r}: {clean.stderr.strip()}")
 
         cargo_cmd = [
             "cargo",
@@ -312,6 +342,7 @@ def extract_rust_shared_input(
         raw = json.loads(extract_out.read_text())
         if raw.get("nonce") != nonce:
             raise RustExtractionError("stale compiler extraction output (nonce mismatch)")
+        args_hash, extern_digests = _compiler_inputs(raw["rustc_args"], effective_target_dir, workspace_root)
 
     frontend_id = rust_frontend_identity(driver_bin)
     source_file_digests = {}
@@ -324,7 +355,7 @@ def extract_rust_shared_input(
                 rel = str(resolved)
             source_file_digests[rel] = _file_sha256(resolved)
 
-    dep_digests = {"Cargo.toml": _file_sha256(manifest)}
+    dep_digests = {"Cargo.toml": _file_sha256(manifest), **extern_digests}
     pkg_manifest = Path(pkg_obj["manifest_path"]).resolve()
     if pkg_manifest != manifest and pkg_manifest.is_file():
         dep_digests[pkg_manifest.relative_to(workspace_root).as_posix()] = _file_sha256(pkg_manifest)
@@ -342,6 +373,7 @@ def extract_rust_shared_input(
 
     profile_id = f"rust-{profile}" + ("-" + "+".join(sorted(features)) if features else "")
     profile_config = {
+        "rustc_args_sha256": args_hash,
         "package": package,
         "crate_name": raw["crate_name"],
         "profile_name": profile,
@@ -361,6 +393,7 @@ def extract_rust_shared_input(
     })
     compiler_fp = canonical_digest({
         "rustc": tc_info["raw_version"],
+        "rustc_args_sha256": args_hash,
         "driver_sha256": _file_sha256(driver_bin),
         "target_triple": raw["target_triple"],
         "pointer_width": raw["pointer_width"],
@@ -429,15 +462,11 @@ def extract_rust_shared_input(
             unsupported_reason = "calls/dependencies require checked callee correspondence"
 
         src_file_key = fn["source"]["begin"]["file"]
-        resolved_src = _resolve_source_path(src_file_key, workspace_root)
-        if resolved_src.is_file():
-            raw_bytes = resolved_src.read_bytes()
-            b_off = int(fn["source"]["begin"]["offset"])
-            e_off = int(fn["source"]["end"]["offset"])
-            span_bytes = raw_bytes[b_off:e_off] if 0 <= b_off <= e_off <= len(raw_bytes) else raw_bytes
-            src_fp = hashlib.sha256(span_bytes).hexdigest()
-        else:
-            src_fp = canonical_digest(source_file_digests)
+        # Use the compiler source map (including its normalization of CRLF),
+        # never offsets into an unrelated or remapped file on disk.
+        text = fn["source_text"]
+        src_fp = (hashlib.sha256(text.encode()).hexdigest()
+                  if text is not None else canonical_digest(source_file_digests))
 
         unit = {
             "target_id": target_id,
@@ -475,6 +504,7 @@ def extract_rust_shared_input(
                 "def_hash": fn["def_hash"],
                 "parameter_projections": fn["projections"],
                 "mutable_parameters": fn["mutable_parameters"],
+                "rustc_args_sha256": args_hash,
                 "mir_stage": raw["mir_stage"],
                 "target_triple": raw["target_triple"],
                 "pointer_width": raw["pointer_width"],

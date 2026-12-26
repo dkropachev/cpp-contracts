@@ -31,6 +31,15 @@ Clang or any C++ tooling.
   compiled target dir), missing or nonce-mismatched output fails closed with
   `RustExtractionError`.
 
+The input key hashes the full compiler-selected definition including its
+body, the effective rustc arguments with the temporary Cargo target root
+normalized, and the exact artifacts passed via `--extern`. A body-only
+edit can therefore invalidate one proof without evicting an unaffected
+neighbor. Compiler option and dependency changes invalidate all dependent
+units. The source text is read from rustc’s source map. Reports retain its
+digest. When a target directory already exists without Cargo's cache tag,
+the extractor uses a dedicated `cpp-contracts-target` child for its builds.
+
 ## Supported Subset and Explicit Refusals
 
 - The scalar backend accepts signed and unsigned integer parameters and results

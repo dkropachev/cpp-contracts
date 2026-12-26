@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from cpp_contracts.rust_frontend import (
     PINNED_NIGHTLY,
@@ -28,6 +29,52 @@ class RustExtractorTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.driver_bin, cls.tc_info = ensure_driver_built(toolchain=PINNED_NIGHTLY)
+
+    def test_body_configuration_and_compiled_dependency_bindings(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "src").mkdir()
+            (root / "dep/src").mkdir(parents=True)
+            (root / "Cargo.toml").write_text(
+                '[package]\nname="consumer"\nversion="0.1.0"\nedition="2021"\n'
+                '[dependencies]\ndep={path="dep"}\n'
+            )
+            (root / "dep/Cargo.toml").write_text(
+                '[package]\nname="dep"\nversion="0.1.0"\nedition="2021"\n'
+            )
+            (root / "dep/src/lib.rs").write_text("pub mod values;")
+            values = root / "dep/src/values.rs"
+            values.write_text("pub const N: u32 = 1;")
+            source = root / "src/lib.rs"
+            source.write_text("pub fn f(x:u32)->u32 { /* one */ x }\npub fn g(x:u32)->u32 { x }\n")
+            target = root / "target"
+            target.mkdir()
+
+            from cpp_contracts.incremental.keys import compute_proof_input_key
+
+            def extract():
+                bundle = extract_rust_shared_input(root / "Cargo.toml", package="consumer",
+                    driver_binary=self.driver_bin, target_dir=target, include_uncontracted=True)
+                profile = bundle["profiles"][0]
+                return {u["qualified_name"]: {**u, "proof_key": compute_proof_input_key(
+                    bundle, profile, u, tool_identity={}, verifier_identity={})["key"]}
+                    for u in profile["units"]}
+
+            first = extract()
+            source.write_text(source.read_text().replace("one", "two"))
+            changed = extract()
+            f1, f2 = first["consumer::f"]["freshness"], changed["consumer::f"]["freshness"]
+            self.assertEqual(f1["ir_fingerprint"], f2["ir_fingerprint"])
+            self.assertNotEqual(f1["source_fingerprint"], f2["source_fingerprint"])
+            self.assertNotEqual(first["consumer::f"]["proof_key"], changed["consumer::f"]["proof_key"])
+            self.assertEqual(first["consumer::g"]["proof_key"], changed["consumer::g"]["proof_key"])
+            values.write_text("pub const N: u32 = 345;")
+            dep = extract()["consumer::f"]
+            self.assertNotEqual(dep["freshness"]["dependency_fingerprint"], f2["dependency_fingerprint"])
+            with patch.dict(os.environ, {"RUSTFLAGS": "--cfg alternate_receipt"}):
+                configured = extract()["consumer::f"]
+            self.assertNotEqual(dep["source_receipt"]["rustc_args_sha256"],
+                                configured["source_receipt"]["rustc_args_sha256"])
 
     def test_workspace_builds_on_stable_and_extraction_needs_no_clang(self):
         # Verify in a clean subprocess that importing rust_frontend never loads Clang/inventory.

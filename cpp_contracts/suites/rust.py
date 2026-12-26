@@ -26,7 +26,7 @@ def _check_case(case, unit, item, profile):
     if (receipt["language"] != "rust" or any(
         receipt.get(key) != profile["configuration"][key]
         for key in ("crate_name", "package", "profile_name", "features", "mir_stage",
-                    "target_triple", "overflow_checks", "opt_level")
+                    "target_triple", "pointer_width", "rustc_args_sha256", "overflow_checks", "opt_level")
     )):
         return False, "Rust source receipt does not match selected Cargo configuration"
     stages = item["evidence_stages"]
