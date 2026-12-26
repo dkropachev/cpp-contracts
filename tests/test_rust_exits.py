@@ -89,6 +89,36 @@ class ExitTests(Fixture):
         self.source.write_text(self.source.read_text().replace("prefix.push(7)", "prefix.push(8)"))
         self.assertEqual(self.verify("body", expected=spec)["stage"], "correspondence")
 
+    def test_malformed_laws_have_durable_reports(self):
+        for i, contract in enumerate(([], {"exits::add": []}, {"exits::add": {"ensures": ["true"]}},
+                                      {"exits::add": {"requires": [], "ensures": "true"}},
+                                      {"exits::add": {"ensures": "true", "witness": "0"}})):
+            result = self.verify(str(i), contract)
+            self.assertEqual(result["status"], "unsupported")
+            self.assertEqual(json.loads((self.root / str(i) / "report.json").read_text()), result)
+
+    def test_selection_and_tool_failures_are_distinct(self):
+        result = self.verify("profile", profile="missing")
+        self.assertEqual(result["status"], "unsupported")
+        self.source.write_text("pub fn incomplete(")
+        result = self.verify("build")
+        self.assertEqual(result["status"], "tool-error")
+        self.assertEqual(json.loads((self.root / "build/report.json").read_text()), result)
+
+    def test_growth_without_reservation_is_unsupported(self):
+        self.source.write_text(self.source.read_text() + """
+pub fn growth() -> u8 {
+    let mut bytes = Vec::<u8>::new();
+    bytes.push(7);
+    0
+}
+""")
+        for refute in (False, True):
+            result = self.verify(str(refute), {"exits::growth": {"ensures": "true", "mode": "cleanup"}},
+                                 refute=refute)
+            self.assertEqual(result["status"], "unsupported")
+            self.assertIn("growth", result["reason"])
+
     def test_fail_closed(self):
         self.source.write_text(self.source.read_text() + """
 pub fn opaque(x: u8) -> u8 { add(x) }
@@ -120,6 +150,16 @@ class ExitKernelTests(Fixture):
             self.assertEqual(result["claims"]["exits::decode"]["mode"], "cleanup")
         vacuous = {"exits::add": {"requires": "arg1 < 0", "ensures": "true"}}
         self.assertEqual(self.verify("empty", vacuous)["stage"], "elaboration")
+
+    def test_dynamic_growth_cannot_prove_or_refute_an_exit(self):
+        self.source.write_text(self.source.read_text().replace("prefix.push(7);", "prefix.push(7); prefix.push(8);"))
+        # A reservation for one byte does not guarantee room for a second.
+        laws = {"exits::decode": {"ensures": "true", "mode": "cleanup", "witness": [0, 1, 1, 0]}}
+        for refute in (False, True):
+            result = self.verify(str(refute), laws, refute=refute)
+            self.assertEqual(result["status"], "unproved")
+            self.assertEqual(result["stage"], "elaboration")
+            self.assertFalse(result["passed"])
 
     def test_concrete_violations(self):
         # Break implementations, retaining the original laws and witnesses.

@@ -84,9 +84,13 @@ destructors are trusted.
   of all legal Rust drop orders.
 * A fresh Vec of bytes starts empty. One `try_reserve_exact` can fail on a
   nonzero request or must fail above `isize::MAX`. Zero needs no allocation.
-  Subsequent pushes require enough reserved space. Growth by push requires
-  additional rules. A Box of one byte either initializes a new owner or
-  terminates through the allocation error handler. The global allocator
+  Each push must fit the guaranteed reservation. The frontend refuses a
+  push on an unreserved vector. For a reservation of dynamic size, the
+  kernel leaves the outcome of growth arbitrary. A proof or refutation must
+  hold for every such outcome, so insufficient space alone can establish
+  neither a safety claim nor a counterexample. A Box of one byte either
+  initializes a new owner or terminates through the allocation error
+  handler. The global allocator
   must report failure or return valid memory. External termination, memory
   corruption and reentrant or panicking deallocation remain outside the model.
 

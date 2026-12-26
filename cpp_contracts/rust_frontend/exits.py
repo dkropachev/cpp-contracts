@@ -212,8 +212,9 @@ class Paths:
         if callee == ("alloc", "std::vec::Vec::<T, A>::push"):
             (borrow, owner), _ = args
             if borrow == "borrow" and isinstance(owner, Owner) and owner.sequence:
-                # Require no additional allocation. The kernel tracks
-                # initialized counts independently of the capacity floor.
+                if env[owner] == literal(0):
+                    raise ValueError("push without a reservation requires a growth model")
+                # The kernel checks the capacity floor on the selected path.
                 return ("store", owner.site, env[owner], next_with("unit"))
         if callee in {("alloc", "std::vec::Vec::<T, A>::try_reserve_exact"),
                       ("alloc", "std::boxed::Box::<T>::new")}:
@@ -297,8 +298,6 @@ def _derive(graph, width, law):
     result = paths.types[0]
     pair = re.fullmatch(r"std::result::Result<(\w+), \1>", result)
     output = word(pair[1] if pair else result, width)
-    if set(law) - {"requires", "ensures", "witness", "mode"} or not law.get("ensures"):
-        raise ValueError("expected an exit contract")
     mode = law.get("mode", "safe")
     if mode not in ("safe", "cleanup"):
         raise ValueError("expected a safety or cleanup claim")
@@ -319,8 +318,15 @@ def _derive(graph, width, law):
 
 
 def derive_exits(manifest_path, *, package, contracts, profile="dev", panic="unwind", target_dir=None):
-    if not contracts or panic not in ("abort", "unwind"):
+    if type(contracts) is not dict or not contracts or panic not in ("abort", "unwind"):
         raise ValueError("expected selected exits and a panic strategy")
+    for name, law in contracts.items():
+        if (type(name) is not str or not name.strip() or type(law) is not dict
+                or set(law) - {"requires", "ensures", "witness", "mode"}
+                or type(law.get("ensures")) is not str or not law["ensures"].strip()
+                or type(law.get("requires", "true")) is not str
+                or type(law.get("witness", [])) is not list):
+            raise ValueError("expected a named exit contract with string clauses and a witness list")
     bundle = extract_rust_shared_input(
         manifest_path, package=package, profile=profile, include_uncontracted=True,
         panic=panic, exit_roots=contracts, target_dir=target_dir,

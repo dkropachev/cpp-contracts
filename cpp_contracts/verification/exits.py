@@ -5,7 +5,7 @@ from pathlib import Path
 import subprocess
 
 from ..rust_frontend import exits
-from ..rust_frontend.extract import RustExtractionError
+from ..rust_frontend.extract import RustToolError
 from ..shared import scalar
 from ..shared.schema import canonical_digest
 from . import trace, transfer
@@ -50,15 +50,15 @@ def _source(spec, theorem, refute):
         post = scalar._contract_boolean(unit, "ensures", {**names, "kind": "tag"}, "result")
         if claim["mode"] == "safe":
             post = f"(ltb tag 2) && ({post})"
-        goal = f"accepts body{i} nil (λ index. {env}) (λ tag result. {post})"
+        goal = f"(unknown : Bool) → accepts unknown body{i} nil (λ index. {env}) (λ tag result. {post})"
         if refute:
-            prove(f"counterexample{i}", f"{goal} ≡ false")
+            prove(f"counterexample{i}", f"{goal} ≡ false", "unknown")
             continue
         pre = scalar._contract_boolean(unit, "requires", names, "0")
         binders = [f"({p} : ℕ)" for p in names.values()]
         ranges = [f"{p} < {limit}" for p, limit in zip(names.values(), claim["limits"])]
         signature = " → ".join([*binders, *ranges, f"({pre}) ≡ true", f"{goal} ≡ true"])
-        params = " ".join([*names.values(), *(f"h{j}" for j in range(len(ranges) + 1))])
+        params = " ".join([*names.values(), *(f"h{j}" for j in range(len(ranges) + 1)), "unknown"])
         bits = any(t in signature + program for t in ("bit_", "mask", "xor_bits", "union_bits", "arithmetic_right"))
         prove(f"allExits{i}", signature, params, "grind bit_laws" if bits else "grind")
     return trace.render_certificate(lines, goals, theorem)
@@ -102,11 +102,9 @@ def verify_exits(manifest_path, toolchain_lock, output, tools, *, expected=None,
         transfer.check_certificate(report, root, tools, theorem, _source(spec, theorem, refute),
                                    project="exits", modules=MODULES)
         replay = exits.derive_exits(manifest_path, **selection)
-        if (canonical_digest(_binding(replay, lock, tools, refute)) != fingerprint
-                or report["generated"] != transfer._snapshot(root)
-                or any(file_hash(c["log"]) != c["log_sha256"]
-                       for c in [report["elaboration"], *report["kernels"].values()])):
-            raise trace.TransferFailure("freshness", "source, tools or proof receipts changed")
+        if canonical_digest(_binding(replay, lock, tools, refute)) != fingerprint:
+            raise trace.TransferFailure("freshness", "source or tools changed")
+        transfer.check_certificate_freshness(report, root)
         report.update(status="violated" if refute else "checked", passed=not refute,
                       source_correspondence="replayed", claims={
                           name: {"mode": c["mode"], "witness": c["witness"],
@@ -114,7 +112,7 @@ def verify_exits(manifest_path, toolchain_lock, output, tools, *, expected=None,
                           for i, (name, c) in enumerate(spec["claims"].items())})
     except trace.TransferFailure as exc:
         report.update(status="unproved", stage=exc.stage, reason=str(exc))
-    except (RustExtractionError, VerificationError, OSError, subprocess.SubprocessError) as exc:
+    except (RustToolError, VerificationError, OSError, subprocess.SubprocessError) as exc:
         report.update(status="tool-error", reason=str(exc))
     except (KeyError, IndexError, TypeError, ValueError, RecursionError) as exc:
         report.update(reason=str(exc))
