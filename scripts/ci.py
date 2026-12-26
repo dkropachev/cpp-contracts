@@ -35,6 +35,9 @@ SOURCE_FILES = ("test_inventory_instantiated.py", "test_inventory.py", "test_con
     "test_shared_interface.py", "test_shared_cpp_adapter.py", "test_incremental_verification.py",
     "test_coverage_policy_complete.py", "test_async_end_to_end.py", "test_preservation_complete.py",
     "test_codegen_complete.py", "test_composition_complete.py", "test_cli_reports_ci_complete.py",
+    "test_core_suite_complete.py", "test_pilot_complete.py",
+    "test_preservation_guards.py", "test_codegen_guards.py", "test_composition_guards.py", "test_pilot_guards.py",
+    "test_async_progress.py", "test_async_shards.py", "test_async_dependencies.py", "test_async_traces.py",
     "test_reports.py", "test_proof_resources.py", "test_cli_process.py", "test_ci_runner.py", "test_cli_proof_auxiliary.py")
 FULL_PROOF_FILES = ("test_getter_proof.py", "test_composition_native.py", "test_pilot.py", "test_verification.py", "test_verification_resources.py", "test_verification_selection.py",
     "test_verification_evidence.py", "test_cli_proof.py", "test_native_capture.py", "test_native_query.py",
@@ -91,7 +94,17 @@ SUPPORT = {"source": ("contract_fixture.py", "cli_process.py", "isolated_case.py
                "fixtures/lifetime-borrowed/src/cases.cc", "fixtures/reports/lifetime-v4.json.gz",
                "fixtures/asynchronous/e2e/async_scenarios.cc", "fixtures/asynchronous/e2e/async_scenarios.cc.contracts.hpp",
                "fixtures/asynchronous/e2e/async_scenarios.hh", "fixtures/asynchronous/e2e/trace_driver.cc",
-               "fixtures/asynchronous/e2e/unsupported_scheduling.cc", "fixtures/asynchronous/e2e/unsupported_scheduling.cc.contracts.hpp"),
+               "fixtures/asynchronous/e2e/unsupported_scheduling.cc", "fixtures/asynchronous/e2e/unsupported_scheduling.cc.contracts.hpp",
+               "fixtures/core_suite/core_suite_common.hh",
+               "fixtures/core_suite/gate.hh", "fixtures/core_suite/gate.cc", "fixtures/core_suite/gate.cc.contracts.hpp",
+               "fixtures/core_suite/semaphore.hh", "fixtures/core_suite/semaphore.cc", "fixtures/core_suite/semaphore.cc.contracts.hpp",
+               "fixtures/core_suite/cancellation.hh", "fixtures/core_suite/cancellation.cc", "fixtures/core_suite/cancellation.cc.contracts.hpp",
+               "fixtures/core_suite/future_completion.hh", "fixtures/core_suite/future_completion.cc", "fixtures/core_suite/future_completion.cc.contracts.hpp",
+               "fixtures/core_suite/cleanup.hh", "fixtures/core_suite/cleanup.cc", "fixtures/core_suite/cleanup.cc.contracts.hpp",
+               "fixtures/core_suite/coroutine_lifetimes.hh", "fixtures/core_suite/coroutine_lifetimes.cc", "fixtures/core_suite/coroutine_lifetimes.cc.contracts.hpp",
+               "fixtures/core_suite/shard_ownership.hh", "fixtures/core_suite/shard_ownership.cc", "fixtures/core_suite/shard_ownership.cc.contracts.hpp",
+               "fixtures/core_suite/incomplete_dependency.cc", "fixtures/core_suite/incomplete_dependency.cc.contracts.hpp",
+               "fixtures/core_suite/trace_driver.cc"),
            "proof": ("cli_process.py", "test_composition_native.py", "test_codegen_native.py", "fixtures/codegen/observable.cc"), "full": ("cli_process.py", "test_getter_mir.py")}
 
 

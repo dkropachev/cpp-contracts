@@ -156,6 +156,8 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-bounded-proof-${{ github.run_id }}-${{ github.run_attempt }}
-          path: examples/downstream-rust/build/ci/rust-bounded-proof
+          path: |
+            examples/downstream-rust/build/ci/rust-bounded-proof
+            !examples/downstream-rust/build/ci/rust-bounded-proof/**/bazel-output/**
           retention-days: 14
           if-no-files-found: warn
