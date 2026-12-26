@@ -45,8 +45,14 @@ pub fn mul_bounded(a: u32, b: u32) -> u32 {
     a.wrapping_mul(b)
 }
 
+#[contract(ensures(result == x.cast_unsigned().wrapping_add(1u64)))]
+pub fn next_pattern(x: i64) -> u64 {
+    (x as u64).wrapping_add(1)
+}
+
 #[test]
 fn valid_contract_functions_compile_and_execute_without_runtime_overhead() {
+    assert_eq!(next_pattern(-1), 0);
     assert_eq!(min_u32(3, 9), 3);
     assert_eq!(min_u32(9, 3), 3);
     assert_eq!(wrap_add_u32(u32::MAX, 1), 0);

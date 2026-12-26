@@ -521,6 +521,9 @@ def shared_contract_expression(node, names, result):
             raise SharedUnsupported("unknown source parameter in contract: " + node["name"])
         value = result if node["name"] == "result" else names[node["name"]]
         return f"(not (eqb {value} 0))" if node["type"]["kind"] == "bool" else value
+    if op == "cast-unsigned":
+        # Machine values already denote the compiler-width bit pattern.
+        return shared_contract_expression(node["value"], names, result)
     if op in {"to-math", "old"}:
         # Entry snapshots have already been bound by _contract_boolean.
         return shared_contract_expression(node["value"], names, result)
@@ -663,6 +666,11 @@ def _contract_boolean(unit, kind, names, result):
     return " && ".join(clauses) or "true"
 
 
+def _nonzero_parameters(unit):
+    return {field["parameter"] for item in unit.get("source_receipt", {}).get("parameter_projections", [])
+            for field in item["bindings"] if field.get("nonzero")}
+
+
 def _parameter_limits(unit):
     # A discriminant is a logical variant index. No assumption about byte
     # layout or niche encoding is needed for a typed MIR switch.
@@ -725,6 +733,8 @@ def generate_from_unit(unit, directory, rattle_root, antt_root, *, callee_proofs
     pre = boolean("requires", "0")
     post = boolean("ensures", "result")
     ranges = [f"{name} < {limit}" for name, limit in zip(parameters, _parameter_limits(unit))]
+    nonzero = _nonzero_parameters(unit)
+    ranges.extend(f"0 < {name}" for name, p in zip(parameters, unit["parameters"]) if p["id"] in nonzero)
     assumptions = " → ".join(ranges + [f"({pre}) ≡ true"])
     hypotheses = " ".join("h" + str(i) for i in range(len(ranges) + 1))
     imports = """from Prim.Native.Nat use ℕ, bit_and, bit_or, bit_xor, ◌+◌, ◌-◌, ◌*◌, ◌%◌, ◌/◌, ◌^◌, ◌<◌
@@ -846,7 +856,11 @@ def generate_counterexample_from_unit(unit, project, arguments, antt_root):
     limits = _parameter_limits(unit)
     if any(value >= limit for value, limit in zip(arguments, limits)):
         raise ValueError("counterexample does not inhabit the original enum or slice type")
+    nonzero = _nonzero_parameters(unit)
+    if any(value == 0 and param["id"] in nonzero for param, value in zip(unit["parameters"], arguments)):
+        raise ValueError("zero does not inhabit a NonZero field")
     facts = [f"{value} < {limit}" for value, limit in zip(arguments, limits)]
+    facts.extend(f"0 < {v}" for p, v in zip(unit["parameters"], arguments) if p["id"] in nonzero)
     facts += [f"({boolean('requires')}) ≡ true", f"(let result : ℕ = {source} in ({safety}) && ({boolean('ensures')})) ≡ false"]
     proofs = ["grind"] * len(facts)
     count = _counted_proof(unit, list(names.values()), source)

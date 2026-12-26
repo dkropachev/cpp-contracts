@@ -84,6 +84,12 @@ A variant with an integer payload binds it by variant name. For example,
 payload binding. A witness must include a valid tag and the payload slots
 in the recorded order. Only the active payload is read by the source body.
 
+Use `x.cast_unsigned()` for the unsigned interpretation of a signed
+machine value at the same width. An unsigned `NonZero` field in a shared
+record denotes its nonzero integer value. The scalar input range and
+counterexamples both exclude zero for this field. The extractor checks
+the core type and its inherent `get` method.
+
 Ordinary mathematical expressions use exact integer addition, subtraction
 and multiplication. Signed division truncates toward zero. Explicit
 `wrapping_add`, `wrapping_sub` and `wrapping_mul` preserve the low bits,

@@ -35,6 +35,13 @@ pub fn wrong_count(n: u32) -> u32 {
     i
 }
 
+pub struct Config { count: std::num::NonZeroU16 }
+
+#[contract(ensures(result == x.cast_unsigned() % config.count && result < config.count))]
+pub fn route(config: &Config, x: i16) -> u16 {
+    (x as u16) % config.count.get()
+}
+
 pub struct State { first: bool, second: bool }
 
 impl State {
@@ -180,7 +187,7 @@ class RustSourceProofTests(unittest.TestCase):
                 driver_binary=ROOT / "rust/driver/target/debug/cpp-contracts-rustc-driver",
             )
             units = bundle["profiles"][0]["units"]
-            self.assertEqual(len(units), 25)
+            self.assertEqual(len(units), 26)
             for unit in units:
                 name = unit["qualified_name"].split("::")[-1]
                 with self.subTest(name=name):

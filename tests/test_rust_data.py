@@ -38,6 +38,28 @@ pub fn read(pair: &Pair, delta: &u32) -> u32 {
             generate_from_unit(unit, project, root / "rattle", root / "antt")
             self.assertIn("(p1).wrapping_add(p2)", (project / "src/main.rt").read_text())
 
+    def test_shared_nonzero_domain_is_checked_in_both_directions(self):
+        from cpp_contracts.shared.scalar import generate_counterexample_from_unit
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            units = self.extract(root, """
+pub struct Config { count: std::num::NonZeroU16 }
+#[contract(ensures(result < c.count))]
+pub fn index(c: &Config, n: u16) -> u16 { n % c.count.get() }
+pub struct Custom(u16);
+impl Custom { fn get(&self) -> u16 { self.0 } }
+pub struct Other { count: Custom }
+pub fn unknown(c: &Other) -> u16 { c.count.get() }
+""")
+            unit = units["index"]
+            self.assertTrue(unit["source_receipt"]["parameter_projections"][0]["bindings"][0]["nonzero"])
+            self.assertEqual(units["unknown"]["extraction_status"], "unsupported")
+            generate_from_unit(unit, root / "index", root, root)
+            self.assertIn("0 < p0 →", (root / "index/antt/src/Lib.antt").read_text())
+            with self.assertRaisesRegex(ValueError, "NonZero"):
+                generate_counterexample_from_unit(unit, root / "index", [0, 5], root)
+
     def test_exclusive_record_fields_and_unit_result(self):
         from cpp_contracts.shared.scalar import SharedUnsupported
 

@@ -357,6 +357,15 @@ class _RustExprParser:
         while self.peek() == ("OP", "."):
             self.take("OP", ".")
             _, method = self.take("IDENT")
+            if method == "cast_unsigned":
+                self.take("OP", "(")
+                self.take("OP", ")")
+                ty = node["type"]
+                if ty["kind"] != "integer" or not ty["signed"]:
+                    raise RustContractError("cast_unsigned requires a signed machine integer")
+                unsigned = {**ty, "signed": False, "source_type": "u" + ty["source_type"][1:]}
+                node = {"op": "cast-unsigned", "type": unsigned, "value": node}
+                continue
             op_map = {"wrapping_add": "+", "wrapping_sub": "-", "wrapping_mul": "*"}
             if method not in op_map:
                 raise RustContractError(f"unsupported method `.{method}(...)` in contract expression")

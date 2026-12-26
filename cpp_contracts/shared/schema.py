@@ -403,6 +403,13 @@ def validate_contract_expression(node, param_names, *, phase="ensures", in_old=F
         elif name not in param_names:
             raise SharedSchemaError(f"{label} references unknown parameter symbol {name!r}")
         return
+    if op == "cast-unsigned":
+        validate_contract_expression(node.get("value"), param_names, phase=phase, in_old=in_old, label=f"{label}.value")
+        src, dest = node["value"]["type"], node["type"]
+        if (src["kind"] != "integer" or dest["kind"] != "integer" or not src["signed"]
+                or dest["signed"] or src["bits"] != dest["bits"]):
+            raise SharedSchemaError(f"{label} cast_unsigned must preserve a signed integer's width")
+        return
     if op == "to-math":
         if node["type"]["kind"] != "mathematical-integer":
             raise SharedSchemaError(f"{label} to-math must have mathematical-integer type")
@@ -573,7 +580,15 @@ def _validate_projections(receipt, params, label):
         for i, binding in enumerate(bindings):
             pid = f"p{index}_{i}"
             param = parameters.get(pid)
-            if not param or binding != {"parameter": pid, "name": param["name"], "index": i, "type": param["type"]}:
+            if not isinstance(binding, dict):
+                raise SharedSchemaError(f"{label} field binding must be a mapping")
+            nonzero = binding.get("nonzero")
+            _require_bool(nonzero, f"{label} NonZero field")
+            if nonzero and (not projection["shared"] or not projection["record"] or not param
+                            or param["type"]["kind"] != "integer" or param["type"]["signed"]):
+                raise SharedSchemaError(f"{label} expected shared unsigned NonZero field")
+            if not param or binding != {"parameter": pid, "name": param["name"], "index": i,
+                                       "type": param["type"], "nonzero": nonzero}:
                 raise SharedSchemaError(f"{label} field binding differs from parameter")
         if any((b["parameter"] in receipt.get("mutable_parameters", [])) != projection["exclusive"]
                for b in bindings):

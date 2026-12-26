@@ -49,6 +49,16 @@ pub fn twice(x: i64) -> i64 { let sign = x >> 63; sign ^ sign }
             self.assertIn("return (shift_0 ^ shift_0)", code)
             self.assertIn("63u32 < 64u32", code)
 
+    def test_unsigned_view_keeps_machine_width(self):
+        for suffix in ("8", "16", "32", "64", "128", "size"):
+            signed = parse_rust_contract_expr(f"1i{suffix}", {}, pointer_width=32)["type"]
+            cast = parse_rust_contract_expr("x.cast_unsigned()", {"x": signed}, pointer_width=32)
+            self.assertEqual(cast["type"], {**signed, "source_type": "u" + suffix, "signed": False})
+            with self.assertRaises(RustContractError):
+                parse_rust_contract_expr("x.cast_unsigned()", {"x": cast["type"]})
+            with self.assertRaises(RustContractError):
+                parse_rust_contract_expr("x.cast_unsigned(1)", {"x": signed})
+
     def test_machine_literal_ranges_and_target_width(self):
         for width in (8, 16, 32, 64, 128):
             for signed in (True, False):

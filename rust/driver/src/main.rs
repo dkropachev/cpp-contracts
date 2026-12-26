@@ -1158,6 +1158,11 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             ("value", Json::Uint(0)),
                         ])));
                         self.lower_block(target.ok_or("missing drop continuation")?, &local_env, visiting)
+                    } else if nonzero_get(self.tcx, self.body, &term.kind) {
+                        let dest = destination.as_local().ok_or("projected NonZero result")?;
+                        let value = self.eval_operand(&args[0].node, &local_env, term.source_info.span)?;
+                        local_env.insert(dest, SymVal::Expr(value));
+                        self.lower_block(target.ok_or("missing NonZero continuation")?, &local_env, visiting)
                     } else if Some(*callee_def_id) == self.tcx.lang_items().slice_len_fn() {
                         if args.len() != 1 || !destination.projection.is_empty() {
                             return Err("unexpected slice length call".into());
@@ -1265,6 +1270,23 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
     }
 }
 
+fn nonzero_unsigned<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    let TyKind::Adt(def, args) = ty.kind() else { return None; };
+    if !tcx.is_diagnostic_item(rustc_span::sym::NonZero, def.did()) {
+        return None;
+    }
+    args.types().next().filter(|t| matches!(t.kind(), TyKind::Uint(_)))
+}
+
+fn nonzero_get<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, term: &TerminatorKind<'tcx>) -> bool {
+    let TerminatorKind::Call { func, args, destination, .. } = term else { return false; };
+    let TyKind::FnDef(id, _) = *func.ty(body, tcx).kind() else { return false; };
+    args.len() == 1 && tcx.crate_name(id.krate).as_str() == "core"
+        && tcx.trait_of_assoc(id).is_none()
+        && tcx.opt_item_name(id).is_some_and(|name| name.as_str() == "get")
+        && nonzero_unsigned(tcx, args[0].node.ty(body, tcx)) == Some(destination.ty(body, tcx).ty)
+}
+
 fn collect_all_callees<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Vec<Json> {
     let mut seen = HashSet::new();
     let mut deps = Vec::new();
@@ -1274,7 +1296,8 @@ fn collect_all_callees<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Vec<Json> 
             if let TyKind::FnDef(callee_def_id, _) = func_ty.kind() {
                 let callee_path = tcx.def_path_str(*callee_def_id);
                 let krate = tcx.crate_name(callee_def_id.krate).to_string();
-                if Some(*callee_def_id) == tcx.lang_items().slice_len_fn() {
+                if Some(*callee_def_id) == tcx.lang_items().slice_len_fn()
+                    || nonzero_get(tcx, body, &bb_data.terminator().kind) {
                     continue;
                 }
                 if krate == "core"
@@ -1414,7 +1437,8 @@ fn projected_inputs<'tcx>(
             let mut fields = Vec::new();
             for field in &def.non_enum_variant().fields {
                 let field_ty = field.ty(tcx, args).skip_norm_wip();
-                if !matches!(field_ty.kind(), TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_))
+                if !(matches!(field_ty.kind(), TyKind::Bool | TyKind::Int(_) | TyKind::Uint(_))
+                        || (shared && nonzero_unsigned(tcx, field_ty).is_some()))
                     || field.name.as_str().starts_with(|c: char| c.is_ascii_digit()) {
                     return None;
                 }
@@ -1518,8 +1542,10 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
                         exclusive.push(pid.clone());
                         mutable.push(Json::Str(pid.clone()));
                     }
-                    let field_type = ty_to_json(tcx, field_ty);
+                    let nonzero = nonzero_unsigned(tcx, field_ty);
+                    let field_type = ty_to_json(tcx, nonzero.unwrap_or(field_ty));
                     bindings.push(Json::obj(vec![
+                        ("nonzero", Json::Bool(nonzero.is_some())),
                         ("parameter", Json::Str(pid.clone())),
                         ("name", Json::Str(field.clone())),
                         ("index", Json::Uint(index as u128)),
