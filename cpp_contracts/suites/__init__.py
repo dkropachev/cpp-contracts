@@ -1,11 +1,32 @@
 """Fresh-source proof suites built on the shared verification driver."""
 
+from .core_seastar import (
+    CORE_ASYNC_AREAS,
+    CORE_SEASTAR_AREA_ALIASES,
+    CORE_SUITE_DRIVER_SOURCES,
+    DEFAULT_CORE_SCHEDULING_PREMISES,
+    assess_core_seastar_async_areas,
+    build_core_seastar_suite,
+    check_evidence_reusability,
+    compile_core_suite_driver,
+    inspect_core_suite_sidecars,
+    resolve_core_area,
+    run_core_suite_differential_traces,
+)
+from .provenance import (
+    INVALIDATION_AXES,
+    REASON_TO_AXIS,
+    assert_build_directory_path,
+    collect_git_provenance,
+)
 from .runner import (
     CORE_SEASTAR_AREAS,
     PROGRESS_OBLIGATIONS,
+    SAFETY_OUTCOMES,
     Case,
     Suite,
     SuiteError,
+    assert_no_stale_reuse,
     invalidated_cases,
     run_suite,
     validate_core_seastar_suite,
@@ -13,12 +34,29 @@ from .runner import (
 )
 
 __all__ = [
+    "CORE_ASYNC_AREAS",
     "CORE_SEASTAR_AREAS",
+    "CORE_SEASTAR_AREA_ALIASES",
+    "CORE_SUITE_DRIVER_SOURCES",
+    "DEFAULT_CORE_SCHEDULING_PREMISES",
+    "INVALIDATION_AXES",
     "PROGRESS_OBLIGATIONS",
+    "REASON_TO_AXIS",
+    "SAFETY_OUTCOMES",
     "Case",
     "Suite",
     "SuiteError",
+    "assess_core_seastar_async_areas",
+    "assert_build_directory_path",
+    "assert_no_stale_reuse",
+    "build_core_seastar_suite",
+    "check_evidence_reusability",
+    "collect_git_provenance",
+    "compile_core_suite_driver",
+    "inspect_core_suite_sidecars",
     "invalidated_cases",
+    "resolve_core_area",
+    "run_core_suite_differential_traces",
     "run_suite",
     "validate_core_seastar_suite",
     "validate_suite_provenance",
