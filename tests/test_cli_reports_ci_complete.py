@@ -813,18 +813,18 @@ class MultiAxisCacheInvalidationTests(unittest.TestCase):
         # Store valid evidence for base_key
         with tempfile.TemporaryDirectory() as tmp:
             store = Path(tmp) / "store"
+            from cpp_contracts.shared.verify import _stage_summary
+            from tests.test_incremental_verification import _stub_check_result
+
+            checks = _stub_check_result()["checks"]
             passing = {
                 "target_id": u_caller["target_id"],
                 "qualified_name": u_caller["qualified_name"],
                 "language": "cpp",
                 "annotation_status": "ready",
                 "outcome": "proved",
-                "checks": {"source_contract": {"status": "checked"}, "ir_to_rattle_mir": {"status": "checked"}},
-                "evidence_stages": {
-                    "source_to_model": {"status": "checked"},
-                    "source_contract": {"status": "checked"},
-                    "ir_to_rattle_mir": {"status": "checked"},
-                },
+                "checks": checks,
+                "evidence_stages": _stage_summary(u_caller, checks, "full"),
                 "obligations": {"source_contract": "a", "ir_to_rattle_mir": "b"},
                 "binding": {"fingerprint": hex64("binding")},
             }
