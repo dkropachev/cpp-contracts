@@ -120,7 +120,10 @@ class ObservableEntryProofTests(unittest.TestCase):
                 statement, = program_check["result"]["root_records"]
                 self.assertEqual(statement["name"], "Program.theorem")
                 self.assertEqual(len(mir["layer_match"]["ordered_layers"]), 14)
-                self.assertEqual(program_check["result"]["kernel_exit"], program_check["run"]["exit_code"])
+                self.assertEqual(program_check["result"]["kernel_exit"], 0)
+                self.assertIs(program_check["result"]["global_rejection"], False)
+                self.assertEqual(program_check["run"]["exit_code"], 0)
+                self.assertIs(program_check["constructive_isolation"]["allow_axioms_flags_used"], False)
                 identities.append((config["source_inputs_fingerprint"], mir["main"],
                                    [layer["unit_sha256"] for layer in mir["layer_match"]["ordered_layers"]]))
         self.assertEqual(len(identities), 2)

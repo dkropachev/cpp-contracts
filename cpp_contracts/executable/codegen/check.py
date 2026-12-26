@@ -29,6 +29,7 @@ def implementation_identity():
     for proof in sorted((Path(__file__).parent / "proofs").glob("*.antt")):
         files["proofs/" + proof.name] = sha256(proof)
     files["../encoding.py"] = sha256(Path(__file__).parents[1] / "encoding.py")
+    files["../constructive_logic.py"] = sha256(Path(__file__).parents[1] / "constructive_logic.py")
     files["../../verification/backend.py"] = sha256(Path(__file__).parents[2] / "verification/backend.py")
     documentation = Path(__file__).resolve().parents[3] / "docs/executable/codegen/README.md"
     files["specification"] = sha256(documentation) if documentation.is_file() else "not-packaged"

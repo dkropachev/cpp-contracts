@@ -563,6 +563,9 @@ def connect_preservation_to_codegen(
                 prog_res = prog.get("result", {})
                 if prog_res.get("outcome") != "unproved":
                     raise BackendError(f"codegen {preset} Program check cannot claim a proved or invalid outcome")
+                isolation = prog.get("constructive_isolation")
+                if isolation is not None and (prog_res.get("kernel_exit") != 0 or prog_res.get("global_rejection")):
+                    raise BackendError(f"codegen {preset} constructive-isolated Program check must exit 0 without global rejection")
                 program_summary = {
                     "reused_from": prog.get("reused_from"),
                     "kernel_exit": prog_res.get("kernel_exit"),
@@ -570,6 +573,9 @@ def connect_preservation_to_codegen(
                     "checked_items": prog_res.get("checked_items"),
                     "inputs_fingerprint": digest(prog.get("inputs", {})),
                     "raw_log_sha256": prog_res.get("raw_log_sha256"),
+                    "constructive_isolation_fingerprint": (
+                        isolation.get("isolation_fingerprint") if isinstance(isolation, dict) else None
+                    ),
                 }
 
             if isinstance(backend.get("observation"), dict):

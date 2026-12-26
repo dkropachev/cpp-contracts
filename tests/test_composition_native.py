@@ -18,6 +18,10 @@ from cpp_contracts.executable.codegen.actions import (
 from cpp_contracts.executable.codegen.closure import kernel_cache_closure
 from cpp_contracts.executable.codegen.entry import EntryConfig, ObservableScalarStrategy
 from cpp_contracts.executable.codegen.theorem import match_theorem_layers
+from cpp_contracts.executable.constructive_logic import (
+    prepare_constructive_caches,
+    verify_constructive_isolation,
+)
 from cpp_contracts.executable.composition import baseline
 from cpp_contracts.executable.composition.baseline import DEPENDENCIES, inspect_baseline
 from cpp_contracts.executable.composition.calls import materialize_closed_calls
@@ -279,16 +283,30 @@ class ClosedCallTests(unittest.TestCase):
         caches = kernel_cache_closure(graph, target="//:calls")["kernel_inputs"]
         self.assertEqual(len(caches), 23)
         before = input_snapshot(root, {"inputs": caches})
+        effective_caches, isolation = prepare_constructive_caches(
+            root, caches, tools=self.tools, output_directory=self.out / "constructive-logic",
+            roots=CALL_ROOTS,
+        )
+        save(self.out / "constructive-isolation.json", isolation)
+        self.assertIs(isolation["allow_axioms_flags_used"], False)
         log = self.out / "program.log"
         show = [word for name in CALL_ROOTS for word in ("--show", name)]
         run = invoke([self.tools.antt_core, "--kernel", "both", "-j", "2", "--process-memory", "10GiB",
-                      "--step-limit", "200000000", "--allow-native-ext", "nat,list,char,string", *show, *caches],
+                      "--step-limit", "200000000", "--allow-native-ext", "nat,list,char,string",
+                      *show, *effective_caches],
                      root, log, timeout=1800)
-        save(self.out / "program.json", {"run": run, "inputs": before, "outcome": "unproved"})
+        save(self.out / "program.json", {"run": run, "inputs": before, "constructive_isolation": isolation,
+                                         "outcome": "unproved"})
         after = input_snapshot(root, {"inputs": caches})
         save(self.out / "program-after.json", after)
         self.assertEqual(after, before)
-        terms = _parse_kernel_log(log.read_text(), CALL_ROOTS, exit_code=run["exit_code"], cache_count=len(caches))
+        self.assertTrue(verify_constructive_isolation(isolation, root=root, original_caches=caches,
+                                                      antt_root=self.tools.antt_root))
+        self.assertEqual(run["exit_code"], 0, log.read_text()[-1000:])
+        terms = _parse_kernel_log(log.read_text(), CALL_ROOTS, exit_code=run["exit_code"],
+                                  cache_count=len(effective_caches))
+        self.assertEqual(terms["whole_exit_code"], 0)
+        self.assertEqual(terms["whole_diagnostic"], [])
         save(self.out / "statements.json", terms)
         program = terms["terms"][-1]["statement"]
         self.assertIn('"RattleGuarantees.Verified.IsVerified"', program)
