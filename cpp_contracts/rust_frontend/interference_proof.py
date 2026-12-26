@@ -32,10 +32,10 @@ def _program(path):
                           "true" if step["valid"] else "false"))
         else:
             steps.extend(("wait", target) for target in step.get("targets", ()))
-    return path["actor"], tuple(steps)
+    return path["actor"], tuple(steps), path.get("panic_prefix", False)
 
 
-def _certificate(actor, steps, names, edges):
+def _certificate(actor, steps, panic_prefix, names, edges):
     plan, proof, held = [], [], []
     for op, key in steps:
         if op in ("acquire", "release", "barrier"):
@@ -58,8 +58,9 @@ def _certificate(actor, steps, names, edges):
         else:
             member = _nest("deeper", list(reversed(held)).index(key), "top")
             proof.append(f"(use_guard {member} ")
-    return ("".join(plan) + "stop" + ")" * len(plan),
-            "".join(proof) + "finish" + ")" * len(proof))
+    end, rule = ("before_panic", "cut") if panic_prefix else ("stop", "finish")
+    return ("".join(plan) + end + ")" * len(plan),
+            "".join(proof) + rule + ")" * len(proof))
 
 
 def generate_model(evidence):
@@ -81,8 +82,8 @@ def generate_model(evidence):
     # Paths differing only in scalar work have identical obligations.
     programs = dict.fromkeys(_program(path) for path in evidence["paths"])
     body, proof = "end", "complete"
-    for actor, steps in programs:
-        plan, checked = _certificate(actor, steps, names, edges)
+    for actor, steps, panic_prefix in programs:
+        plan, checked = _certificate(actor, steps, panic_prefix, names, edges)
         body = f"(program {names[actor]} {plan}\n  {body})"
         proof = f"(checked {checked}\n  {proof})"
     template = WAITS.read_text().replace("-- INSTANCE", "\n".join(declarations))

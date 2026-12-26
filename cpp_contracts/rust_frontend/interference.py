@@ -12,7 +12,7 @@ from ..shared.schema import canonical_digest
 from .effects import trace_effects
 from .memory import ATOMIC, ORDER, guarded_paths
 from .suspension import check_await_paths
-from .synchronization import publication_pair
+from .synchronization import is_panic_call, publication_pair
 
 
 @dataclass(frozen=True)
@@ -45,11 +45,11 @@ def _paths(graph):
     for path in trace["paths"]:
         if not path["returned"] and "backedge" not in path:
             last = graph["blocks"][path["blocks"][-1]]
-            _require(last.get("callee", "").startswith("core::panicking::"), "unknown diverging path")
+            _require(is_panic_call(last), "unknown diverging path")
 
     if any(b.get("event") == "mutex-lock" and not b["cleanup"] for b in graph["blocks"]):
-        return guarded_paths(graph, exclude=lambda p: not p["returned"] and "backedge" not in p)
-    return [p for p in trace["paths"] if p["returned"] or "backedge" in p]
+        return guarded_paths(graph, panic_prefixes=True)
+    return trace["paths"]
 
 
 def _atomic(event, bindings):
@@ -76,12 +76,17 @@ def _summarize(role, path, graph, policy, internal):
         _require(origin in locks, f"unbound mutex {role} {origin}")
         name = locks[origin]
         acquired[guard["acquired"] - 1] = name
-        released[guard["released"]] = name
+        if guard["released"] is not None:
+            released[guard["released"]] = name
         for i in guard["uses"]:
             borrows[i] = name
 
     steps = []
-    for i, event in enumerate(path["events"]):
+    panic_prefix = not path["returned"] and "backedge" not in path
+    # Keep every event leading up to the panic call. A blocking operation
+    # in this prefix could prevent the call from ever being reached.
+    events = path["events"][:-1] if panic_prefix else path["events"]
+    for i, event in enumerate(events):
         if event[0] == "write":
             place = event[1]
             while place[0] in ("at", "index", "offset"):
@@ -115,7 +120,8 @@ def _summarize(role, path, graph, policy, internal):
             if op in ("once-init", "once-read"):
                 step["receiver"] = event[3]
             steps.append(step)
-    return dict(actor=role, blocks=path["blocks"], backedge=path.get("backedge"), steps=steps)
+    return dict(actor=role, blocks=path["blocks"], backedge=path.get("backedge"),
+                panic_prefix=panic_prefix, steps=steps)
 
 
 def _call(key, block, policy, internal):
@@ -212,7 +218,7 @@ def _graph(paths, policy):
                 _require(held and held.pop() == key, "non-nested unlock")
             elif kind == "access":
                 _require(key in held, "unprotected access")
-        _require(not held, "guard escapes operation")
+        _require(not held or path.get("panic_prefix"), "guard escapes operation")
     expected = {(role, origin) for role, names in policy.locks.items() for origin in names}
     _require(used and used == expected, "missing lock acquisition")
     order = TopologicalSorter()
@@ -331,6 +337,7 @@ def lock_interleavings(evidence, indices, *, limit=10000):
     prefixes. The universal order proof is independent of this bounded search.
     """
     paths = [evidence["paths"][i] for i in indices]
+    _require(not any(p.get("panic_prefix") for p in paths), "lock search requires complete paths")
     actions = [[s for s in p["steps"] if s["kind"] in ("lock", "unlock")] for p in paths]
     _require(actions and all(actions), "expected paths with acquisitions")
     entry = (0,) * len(paths)
@@ -341,11 +348,16 @@ def lock_interleavings(evidence, indices, *, limit=10000):
         pcs, history = queue.popleft()
         owners = {}
         for i, pc in enumerate(pcs):
+            # A completed interval in one task cannot release a lock
+            # held by another task at this joint program counter.
+            active = set()
             for s in actions[i][:pc]:
                 if s["kind"] == "lock":
-                    owners[s["resource"]] = i
+                    active.add(s["resource"])
                 else:
-                    del owners[s["resource"]]
+                    active.remove(s["resource"])
+            _require(active.isdisjoint(owners), "multiple owners of one mutex")
+            owners.update(dict.fromkeys(active, i))
         blocked, advanced = [], False
         for i, pc in enumerate(pcs):
             if pc == len(actions[i]):

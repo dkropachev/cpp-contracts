@@ -23,9 +23,12 @@ pub fn callback(r: &Reservation, w: &std::task::Waker) {
     w.wake_by_ref();
 }
 
-pub fn enqueue(r: &Reservation, q: &std::sync::mpsc::SyncSender<u64>) {
+pub fn enqueue(r: &Reservation, q: &std::sync::mpsc::SyncSender<u64>, fail: bool) {
     let entry = r.slot.lock().unwrap();
-    q.send(entry.generation).unwrap();
+    if fail {
+        q.send(entry.generation).unwrap();
+        panic!();
+    }
 }
 
 pub async fn reserve(wait: impl std::future::Future<Output = ()>) {
@@ -124,6 +127,36 @@ class InterferenceTests(unittest.TestCase):
         stalled = lock_interleavings(data, indices)
         self.assertEqual(stalled["status"], "stalled")
         self.assertEqual({s["owner"] for s in stalled["blocked"]}, {0, 1})
+
+    def test_panic_prefix_keeps_the_only_send_and_held_guard(self):
+        inventory = self.extract()
+        services = {**self.policy.services, "capacity": ("complete",)}
+        data = analyze_interference(inventory, replace(self.policy, services=services))
+        self.assertEqual(set(data["graph"]["cycle"]), {"slot", "capacity", "complete"})
+        edge, = [e for e in data["graph"]["edges"] if (e["source"], e["target"]) == ("slot", "capacity")]
+        site, = edge["sites"]
+        prefix = data["paths"][site["path"]]
+        self.assertTrue(prefix["panic_prefix"])
+        self.assertEqual(site["held"], ["slot"])
+        self.assertEqual(prefix["steps"][site["step"]]["callee"], SENDER)
+        self.assertNotIn("unlock", [s["kind"] for s in prefix["steps"]])
+        with self.assertRaisesRegex(ValueError, "complete paths"):
+            lock_interleavings(data, [site["path"]])
+
+    def test_finished_interval_does_not_erase_another_owner(self):
+        def path(actor, actions):
+            return dict(actor=actor, steps=[dict(kind="lock" if op == "+" else "unlock", resource=key)
+                                           for op, key in actions.split()])
+
+        data = {"paths": [path("first", "+A +B -B -A"), path("second", "+A -A +B +A -A -B")]}
+        for indices in ([0, 1], [1, 0]):
+            with self.subTest(indices=indices):
+                witness = lock_interleavings(data, indices)
+                self.assertEqual(witness["status"], "stalled")
+                self.assertEqual({(step["task"], step["owner"]) for step in witness["blocked"]},
+                                 {(0, 1), (1, 0)})
+                self.assertEqual({(step["actor"], step["resource"]) for step in witness["blocked"]},
+                                 {("first", "B"), ("second", "A")})
 
     def test_saturated_channel_and_callback_reentry(self):
         inventory = self.extract()

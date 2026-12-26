@@ -63,8 +63,10 @@ files in `context`.
   one-way publication and a scan that locks the same concrete mutex on
   discovery. The client checks that condition and the guarded state changes.
 
-The scope is successful normal execution with no panic, poisoning,
-unwind or hidden synchronization. A loop backedge requires an empty
+The checker includes every normal path and the prefix leading to each
+diverging panic call. A task may block before it reaches that call. A
+prefix can end with live guards and gives no guarantee about panic hooks,
+unwinding or poisoning. Normal returns and loop backedges require an empty
 guard stack. The same receiver classes and summaries must apply on
 reentry. Shared access here covers guard borrows and projected stores.
 The result excludes arbitrary data invariants of opaque callees.
@@ -88,8 +90,9 @@ reproduce the evidence and generated theorem source. A compiler or proof
 tool failure leaves a `tool-error` report. Unknown effects yield
 `unsupported`. Failed ordering requirements or a possible cycle yield
 `violated`. A cycle in this conservative graph may be infeasible.
-`lock_interleavings` searches selected lock projections for a stalled
-schedule. Check the feasibility of its branch prefixes separately.
+`lock_interleavings` searches complete lock projections for a stalled
+schedule. It excludes panic prefixes because they can end with live guards.
+Check the feasibility of its branch prefixes separately.
 A search limit never counts as success.
 
 An acyclic internal dependency graph allows unbounded contention,
@@ -120,10 +123,11 @@ PYTHONPATH=/workspace python3 /driver/contracts/test_stream_interference.py \
     /driver/build/interference --lock /workspace/environment/toolchain.lock.json
 ```
 
-Thirteen selected definitions gave 44 normal paths and frames and 43
-distinct dependency edges. A single registration visited three lock
+Thirteen selected definitions gave 44 normal paths and frames, 12
+prefixes before panic and 43 distinct dependency edges. A single
+registration visited three lock
 states. The competing registration, completion, shutdown and cancellation
-search visited 134 states. Direct and saturated channel routes were
+search visited 80 states. Direct and saturated channel routes were
 checked separately against the driver protocol. Reversing the nested
 order in a recompiled source copy left two tasks waiting on each other's
 mutexes. Weakening one registration fence permitted two stale observations.

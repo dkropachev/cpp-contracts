@@ -49,14 +49,16 @@ pub data Dependencies (x : Resource) : Held → Type 0 where
   more : {s : Held} → {y : Resource} → Need y x → Dependencies x s → Dependencies x (push y s)
 
 pub data Plan : Type 0 where
-  stop : Plan
+  stop before_panic : Plan
   lock unlock access wait : Resource → Plan → Plan
   acquire release barrier : Bool → Plan → Plan
 
 -- The path starts with no locks, checks every potentially blocking step
--- against the actor and all outer locks, and releases everything at exit.
+-- against the actor and all outer locks, and releases everything on
+-- return or reentry. A panic prefix stops before any unwinding.
 pub data Safe (actor : Resource) : Held → Plan → Type 0 where
   finish : Safe actor unlocked stop
+  cut : {s : Held} → Safe actor s before_panic
   enter : {s : Held} → {x : Resource} → {p : Plan} →
     Need actor x → Dependencies x s → Safe actor (push x s) p → Safe actor s (lock x p)
   leave : {s : Held} → {x : Resource} → {p : Plan} →
@@ -103,6 +105,7 @@ pub data Reaches (cell : Resource) (here : Held) : Held → Plan → Type 0 wher
 pub protected : {actor cell : Resource} → {s here : Held} → {p : Plan} →
   Safe actor s p → Reaches cell here s p → Own cell here
 protected finish path = elim path [ ]
+protected cut path = elim path [ ]
 protected (use_guard guard rest) hit = guard
 protected (enter edge deps rest) (locked path) = protected rest path
 protected (leave rest) (unlocked_step path) = protected rest path
