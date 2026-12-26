@@ -102,3 +102,44 @@ pub fn complete(slot: &Mutex<State>, other: &Mutex<State>, data: String) -> bool
             duplicate = outcomes(source.replace("old; false", "old; true"))
             self.assertIn(("Ready", None, "Ready", True, 0, True), duplicate)
             self.assertIsNone(extract(source.replace("*state = State::Ready", "*unrelated = State::Ready")))
+
+    def test_effects_follow_the_taken_value_into_a_conditional_write(self):
+        from cpp_contracts.rust_frontend.effects import at, result, trace_effects
+
+        source = """
+pub struct Pending { held: Option<String>, other: Option<String> }
+pub fn resume(p: &mut Pending, again: bool) -> Option<String> {
+    let item = p.held.take();
+    if again {
+        p.held = item;
+        None
+    } else {
+        item
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = make_workspace(root)
+
+            def extract(text):
+                (root / "src/lib.rs").write_text(text)
+                data = extract_rust_shared_input(manifest, package="machine_widths",
+                                                 include_uncontracted=True, target_dir=root / "target")
+                fn, = data["profiles"][0]["units"]
+                return fn["source_receipt"]["effects"]
+
+            graph = extract(source)
+            paths = trace_effects(graph)["paths"]
+            self.assertEqual(len(paths), 2)
+            pending, ready = sorted((path["events"] for path in paths), key=len, reverse=True)
+            field = at(("arg", 1), "*", ".held")
+            self.assertEqual(pending[0][-1], ("mut", field))
+            self.assertEqual(pending[1], ("branch", ("arg", 2), True))
+            self.assertEqual(pending[-2], ("write", field, result(0)))
+            self.assertEqual(ready[-1], ("return", result(0)))
+            wrong = trace_effects(extract(source.replace("p.held =", "p.other =")))
+            self.assertFalse(any(pending[-2] in path["events"] for path in wrong["paths"]))
+            self.assertEqual(trace_effects(graph, budget=1)["paths"], [])
+            graph["blocks"][0]["normal"] = 0
+            self.assertEqual(trace_effects(graph)["status"], "unsupported")

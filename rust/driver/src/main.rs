@@ -7,6 +7,7 @@ mod suspension;
 mod sync;
 mod take;
 mod reader;
+mod effects;
 mod ownership;
 
 extern crate rustc_driver;
@@ -1773,6 +1774,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         ("constructor", take::constructor(tcx, &body).unwrap_or(Json::Null)),
         ("guarded_take", take::inspect(tcx, &body).unwrap_or(Json::Null)),
         ("reader_paths", reader::inspect(tcx, sig, &body).unwrap_or(Json::Null)),
+        ("effects", effects::inspect(tcx, &body).unwrap_or(Json::Null)),
         ("extraction_status", Json::Str(extraction_status.into())),
         (
             "unsupported_reason",

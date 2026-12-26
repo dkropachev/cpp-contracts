@@ -259,3 +259,18 @@ index. An input dereference after a cursor call or write, an unsupported
 statement, a cycle or exhaustion of the 256-block exploration budget
 discards the entire observation. Calls remain symbolic. Matching a path
 does not prove the library semantics, panic freedom or a scalar contract.
+
+### Argument origins and normal returns
+
+The optional `effects` graph records field projections by compiler name,
+enum constructors, moves, copies, borrows, assignments, drop targets and
+direct call arguments. It covers selected functions with synchronization,
+a mutable input and enum output, or a direct call to `mem::forget`.
+`trace_effects` follows normal edges, splitting on typed enum and boolean
+tests. Calls receive fresh result symbols. Calls, drops and projected
+writes invalidate cached discriminant choices. Repeated dereferences of a
+guard can therefore admit extra paths. The checker reports nonreturning
+calls separately. Unsupported statements, cycles and budget exhaustion
+discard the analysis. The origin of a place identifies its syntactic
+source. The graph supplies no heap semantics, alias proof, panic safety
+or cross-thread visibility guarantee.
