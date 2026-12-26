@@ -389,3 +389,5 @@ side and any counterexample. Unknown orderings are unsupported. The
 caller must separately establish object identity, one-way publication,
 normal completion and any lock semantics. This model covers one pair of
 observations, without modeling general Rust weak memory.
+
+See [Rust reservation and shutdown safety](rust-concurrency.md) for the memory rules, caller obligations and concurrent fixture.
