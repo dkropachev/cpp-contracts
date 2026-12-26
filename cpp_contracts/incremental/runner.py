@@ -1,5 +1,6 @@
 """Bounded concurrent incremental verifier with checked evidence reuse and metrics (#49)."""
 
+from contextlib import nullcontext
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 from pathlib import Path
@@ -96,7 +97,7 @@ def verify_incremental(
 ):
     """Run conservative affected-contract verification with bounded concurrency and immutable reuse."""
     from cpp_contracts.verification.backend import backend_identity, rattle_build_file
-    from cpp_contracts.verification.check import ProofTools, snapshot
+    from cpp_contracts.verification.check import ProofTools, _fresh_preset_cache, snapshot
 
     if type(max_workers) is not int or not (1 <= max_workers <= 16):
         raise SharedVerificationError("max_workers must be an integer between 1 and 16")
@@ -294,6 +295,14 @@ def verify_incremental(
                 cached, miss_reason = lookup_checked_evidence(
                     evidence_store, key_info, required_proof_scope=proof_scope
                 )
+                if cached is not None and (
+                    cached["target_id"] != tid or cached["qualified_name"] != unit["qualified_name"]
+                    or cached["language"] != unit["language"]
+                    or cached["evidence_stages"]["source_to_model"]["receipt"] != unit["source_receipt"]
+                    or (proof_scope == "full" and cached["outcome"] != (
+                        "conditional" if binding["external_assumptions"] else "proved"))
+                ):
+                    cached, miss_reason = None, "stored identity or assumption grade differs from the selected unit"
                 if cached is not None:
                     cache_hits += 1
                     reused_targets.append([pid, tid])
@@ -365,22 +374,26 @@ def verify_incremental(
         return None
 
     t_proof_start = time.monotonic()
-    for group in (leaves, callers):
-        work_items = _prepare(group)
-        if not work_items:
-            continue
-        if max_workers == 1 or len(work_items) == 1:
-            for args in work_items:
-                res = _run_one(*args)
-                if res is not None:
-                    pending_stores.append(res)
-        else:
-            with ThreadPoolExecutor(max_workers=min(max_workers, len(work_items))) as pool:
-                futures = [pool.submit(_run_one, *args) for args in work_items]
-                for fut in as_completed(futures):
-                    res = fut.result()
+    # A single worker may reuse Bazel dependencies across both passes.
+    # Concurrent workers keep independent workspaces and output roots.
+    cache = _fresh_preset_cache(directory, suite=True) if proof_scope == "full" and max_workers == 1 else nullcontext()
+    with cache:
+        for group in (leaves, callers):
+            work_items = _prepare(group)
+            if not work_items:
+                continue
+            if max_workers == 1 or len(work_items) == 1:
+                for args in work_items:
+                    res = _run_one(*args)
                     if res is not None:
                         pending_stores.append(res)
+            else:
+                with ThreadPoolExecutor(max_workers=min(max_workers, len(work_items))) as pool:
+                    futures = [pool.submit(_run_one, *args) for args in work_items]
+                    for fut in as_completed(futures):
+                        res = fut.result()
+                        if res is not None:
+                            pending_stores.append(res)
     proof_wall = time.monotonic() - t_proof_start
 
     # Final freshness check BEFORE persisting any checked evidence to the immutable store!

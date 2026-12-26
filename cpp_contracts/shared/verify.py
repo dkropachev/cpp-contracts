@@ -41,6 +41,10 @@ def shared_verifier_identity():
         "shared/verify.py": _file_hash(here / "verify.py"),
         "shared/schema.py": _file_hash(here / "schema.py"),
         "shared/scalar.py": _file_hash(here / "scalar.py"),
+        **{name: _file_hash(here.parent / name) for name in (
+            "verification/check.py", "verification/backend.py", "verification/resources.py",
+            "incremental/runner.py", "incremental/store.py", "incremental/keys.py",
+        )},
     }
     return {
         "component": "cpp_contracts.shared.verify",
