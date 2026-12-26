@@ -6,10 +6,9 @@ import tempfile
 import unittest
 
 from cpp_contracts.rust_frontend import extract_rust_shared_input
-from cpp_contracts.rust_frontend.concurrent import derive_concurrency
+from cpp_contracts.rust_frontend.concurrent import derive_concurrency, verify_concurrency
 from cpp_contracts.rust_frontend.memory import ATOMIC, ORDER, U64, publication_orders, rmw, scan_words
 from cpp_contracts.rust_frontend.refinement import make_obligations
-from cpp_contracts.verification.transfer import verify_transfer
 from tests.test_rust_source_proofs import ROOT, TOOLS
 
 FIXTURE = Path(__file__).parent / "fixtures/concurrency"
@@ -44,10 +43,7 @@ class ConcurrentTests(unittest.TestCase):
     def check(self, source, name, failure=None):
         bundle, units = self.extract(source)
 
-        def derive():
-            return derive_concurrency(bundle, units, {})
-
-        spec = make_obligations(**derive())
+        spec = make_obligations(**derive_concurrency(bundle, units, {}))
         bad = spec["concrete"]["terminal"].keys() - {"destroyed"}
         if failure:
             self.assertIn(failure, bad)
@@ -55,13 +51,14 @@ class ConcurrentTests(unittest.TestCase):
             self.assertFalse(bad)
             self.assertEqual(spec["operations"].keys(), units.keys() | {"destroy"})
         if TOOLS.antt.is_file() and TOOLS.antt_core.is_file():
-            report = verify_transfer(spec, ROOT / "environment/toolchain.lock.json",
-                                     self.root / name, TOOLS, derive=derive)
+            report = verify_concurrency(self.src / "Cargo.toml", ROOT / "environment/toolchain.lock.json",
+                                        self.root / name, TOOLS, package="reservation", target_dir=self.root / "target")
             if failure:
                 self.assertEqual(report.get("stage"), "elaboration", report)
                 self.assertFalse(report["passed"])
             else:
                 self.assertTrue(report["passed"], report)
+                self.assertEqual(report["source_correspondence"], "checked")
                 self.assertEqual(report["kernels"].keys(), {"new", "proved"})
         return units
 

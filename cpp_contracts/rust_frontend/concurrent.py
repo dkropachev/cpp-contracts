@@ -1,13 +1,16 @@
 """Derive a one-ID reservation protocol from Rust MIR under explicit memory rules."""
 
 from dataclasses import dataclass, replace
+import json
 from pathlib import Path
-from hashlib import sha256
 
 from .effects import at, result, trace_effects
 from .memory import ATOMIC, ORDER, guarded_paths, publication_orders, rmw
-from .refinement import rust_source
+from .extract import extract_rust_shared_input
+from .refinement import make_obligations, rust_source
+from ..verification.check import file_hash
 from ..verification.finite import check_invariant
+from ..verification.transfer import verify_transfer
 
 ROLES = {"claim", "install", "cancel", "complete", "take", "release", "scan"}
 GENERATION = ("arg", 2)
@@ -259,8 +262,9 @@ PREMISES = {
     "mutex": "Successful guards are exclusive. Unlock publishes protected writes to the next lock of that mutex.",
     "once": "Successful OnceLock initialization publishes once. A miss is coherence-before publication.",
     "fences": "SC fences have a common order respecting coherence across bracketed operations.",
-    "caller": "Initially empty, fresh nonzero generations, one serialized caller per winning handle. "
-              "Only a true cancellation, take or completion schedules one release. No panic or poison.",
+    "caller": "Same initially empty object. Only a winning caller installs a fresh nonzero generation. "
+              "Serialize use of that handle until cancellation or delivery. No other mutations, panic or poison. "
+              "Scan once. Only a true cancellation, take or completion schedules one release.",
     "lifetime": "Destruction consumes the final reference after shutdown with no live handle or active operation.",
 }
 
@@ -355,8 +359,29 @@ def derive_concurrency(bundle, units, tools):
         raise ValueError("expected all ownership stages to be reachable")
     claim = {"kind": "safety", "trigger": model["states"], "outcome": safe,
              "allowed_premises": list(premises)}
-    inputs = {p: sha256(Path(__file__).with_name(p).read_bytes()).hexdigest()
+    inputs = {p: file_hash(Path(__file__).with_name(p))
               for p in ("concurrent.py", "memory.py", "effects.py", "synchronization.py")}
+    inputs["rustc-driver"] = sources["claim"]["compiler"]["driver_sha256"]
     return dict(sources=sources, operations=operations, claims={"reservation": claim}, premises=premises,
                 concrete=concrete, abstract=model,
                 abstraction=alpha, tools={**tools, **inputs})
+
+
+def verify_concurrency(manifest, toolchain_lock, output, tools, *, package, target_dir=None):
+    """Re-extract the fixed reservation API before and after proof checking."""
+    def derive():
+        bundle = extract_rust_shared_input(manifest, package=package, include_uncontracted=True,
+                                           target_dir=target_dir)
+        units = {}
+        for name in ROLES:
+            unit, = [u for u in bundle["profiles"][0]["units"] if u["source_receipt"]["def_path"] == name]
+            units[name] = unit
+        return derive_concurrency(bundle, units, {})
+
+    plan = make_obligations(**derive())
+    report = verify_transfer(plan, toolchain_lock, output, tools, derive=derive)
+    if report["passed"]:
+        report.update(guarantee_level="conditional-source", source_correspondence="checked",
+                      scope="One reservation under the selected caller, memory and lifetime contracts")
+        (Path(output) / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    return report
