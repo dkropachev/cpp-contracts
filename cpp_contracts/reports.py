@@ -19,10 +19,11 @@ KINDS = {
     "checked-verification", "source-contract-assessment", "verification-ir", "ci-baseline", "ci-test-execution",
     "source-suite-plan", "source-proof-suite", "proof-resource-preflight", "durable-inventory-reference",
     "shared-verification-input", "shared-verification-report", "incremental-verification-index",
+    "verification-replay-bundle", "replay-verification-report", "incremental-equivalence-report",
     "rust-function-inventory", "rust-proof-suite", "rust-workspace-coverage",
 } | WAVE1_ASSESSMENT_KINDS
 PROOF_KINDS = {"rust-proof-suite", "checked-verification", "source-contract-assessment", "source-proof-suite", "shared-verification-report"}
-INCOMPLETE_OMITTED_KINDS = PROOF_KINDS | {"incremental-verification-index"} | WAVE1_ASSESSMENT_KINDS
+INCOMPLETE_OMITTED_KINDS = PROOF_KINDS | {"incremental-verification-index", "verification-replay-bundle"} | WAVE1_ASSESSMENT_KINDS
 
 _OUTCOME_RANK = {
     "tool-error": 0,
@@ -329,6 +330,50 @@ def overview(report, ir=None, shared_input=None):
         ]
         result.update(_profile_partition(result["profiles"]))
         result["global_env_fingerprint"] = report.get("global_env_fingerprint")
+        if report.get("strategy"):
+            result["strategy"] = report["strategy"]
+        return result
+    if kind == "verification-replay-bundle":
+        expected_sha = report.get("bundle_sha256")
+        body = {k: v for k, v in report.items() if k != "bundle_sha256"}
+        if not _is_hex64(expected_sha) or fingerprint(body) != expected_sha:
+            raise RunError("verification replay bundle integrity digest mismatch")
+        progress = report.get("progress")
+        if not isinstance(progress, dict) or progress.get("discharged_by_safety") is not False:
+            raise RunError("replay bundle cannot claim safety discharges progress")
+        source_profiles = (report.get("source_mappings") or {}).get("profiles", {})
+        if not isinstance(source_profiles, dict):
+            raise RunError("replay bundle requires source_mappings.profiles")
+        result["status"] = report.get("report_status")
+        result["strategy"] = report.get("strategy")
+        result["language"] = report.get("language")
+        result["proof_scope"] = report.get("proof_scope")
+        result["bundle_sha256"] = expected_sha
+        result["coverage"] = report.get("coverage")
+        result["progress"] = progress
+        result["profiles"] = [
+            {
+                "id": pid,
+                "status": p.get("status", "unexamined"),
+                "function_count": len(p.get("targets", {})),
+            }
+            for pid, p in sorted(source_profiles.items())
+            if isinstance(p, dict)
+        ]
+        result.update(_profile_partition(result["profiles"]))
+        return result
+    if kind == "replay-verification-report":
+        for key in ("strategy", "language", "proof_scope", "integrity", "source_correspondence",
+                    "model_proof_validity", "coverage", "progress", "equivalence"):
+            if key in report:
+                result[key] = report[key]
+        return result
+    if kind == "incremental-equivalence-report":
+        for key in ("equivalent", "clean_status", "incremental_status", "compared_targets",
+                    "coverage_match", "verdicts_match", "premises_match", "counterexamples_match",
+                    "discrepancies"):
+            if key in report:
+                result[key] = report[key]
         return result
     if kind == "contract-scaffold":
         result["created"] = report.get("created", [])
@@ -879,10 +924,28 @@ def render_text(report):
             inc = stage["incremental"]
             cache = inc.get("cache", {})
             metrics = inc.get("metrics", {})
+            sel_cov = inc.get("selection_coverage", {})
+            extra = []
+            if inc.get("strategy"):
+                extra.append(f"strategy={inc['strategy']}")
+            if inc.get("run_mode"):
+                extra.append(f"mode={inc['run_mode']}")
+            prefix = (", ".join(extra) + ", ") if extra else ""
             lines.append(
-                f"  incremental: workers={inc.get('max_workers')}, "
+                f"  incremental: {prefix}workers={inc.get('max_workers')}, "
                 f"cache hits={cache.get('hits', 0)}, misses={cache.get('misses', 0)}, stored={cache.get('stored', 0)}, "
-                f"total={metrics.get('total_wall_seconds')}s, proof={metrics.get('proof_wall_seconds')}s"
+                f"obligations selected={metrics.get('selected_obligations', 0)} reused={metrics.get('reused_obligations', 0)}, "
+                f"total={metrics.get('total_wall_seconds')}s, proof={metrics.get('proof_wall_seconds')}s, "
+                f"peak_rss={metrics.get('peak_rss_kib')}KiB"
+            )
+            widened = sel_cov.get("all_widened_reasons") or []
+            if widened:
+                lines.append("  widened reasons: " + ", ".join(widened))
+        if stage["kind"] == "verification-replay-bundle":
+            cov = stage.get("coverage") or {}
+            lines.append(
+                f"  replay bundle: strategy={stage.get('strategy')}, scope={stage.get('proof_scope')}, "
+                f"targets={cov.get('total_targets', 0)}, complete={cov.get('complete')}"
             )
         for profile, target in stage.get("checked_targets", []):
             lines.append("  selected proof target: " + profile + "=" + target)

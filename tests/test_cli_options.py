@@ -227,6 +227,26 @@ class VerificationOptionsTests(unittest.TestCase):
                 manifest, _ = load_run(out)
                 self.assertEqual(manifest['state'], 'tool-error')
 
+    def test_replay_cli_rejects_missing_symlinked_and_unpaired_contracts(self):
+        missing = self.root / 'missing-bundle.json'
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(['replay', '--bundle', str(missing)]), 2)
+
+        real_file = self.root / 'real.json'
+        real_file.write_text('{}')
+        sym = self.root / 'sym.json'
+        sym.symlink_to(real_file)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(['replay', '--bundle', str(sym)]), 2)
+
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(['replay', '--bundle', str(real_file), '--fresh-contracts', str(real_file)]), 2)
+
+    def test_verify_progress_premise_option_parses_repeated_values(self):
+        opts = self.options('--strategy', 'async', '--progress-premise', 'fair-scheduler',
+                            '--progress-premise', f'{self.target}=wakeup-delivered')
+        self.assertEqual(opts.progress_premise, ['fair-scheduler', f'{self.target}=wakeup-delivered'])
+
 
 if __name__ == '__main__':
     unittest.main()
