@@ -1,6 +1,7 @@
 """Actual three-crate verdict and separate baseline declaration joins."""
 
 from collections import Counter
+from functools import cache
 import json
 import os
 import re
@@ -8,6 +9,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import unittest
+from unittest.mock import patch
 
 from cpp_contracts.contracts import scaffold
 from cpp_contracts.executable.codegen.actions import (
@@ -16,6 +18,7 @@ from cpp_contracts.executable.codegen.actions import (
 from cpp_contracts.executable.codegen.closure import kernel_cache_closure
 from cpp_contracts.executable.codegen.entry import EntryConfig, ObservableScalarStrategy
 from cpp_contracts.executable.codegen.theorem import match_theorem_layers
+from cpp_contracts.executable.composition import baseline
 from cpp_contracts.executable.composition.baseline import DEPENDENCIES, inspect_baseline
 from cpp_contracts.executable.composition.calls import materialize_closed_calls
 from cpp_contracts.executable.composition.evidence import CALL_ROOTS, _parse_kernel_log
@@ -84,6 +87,29 @@ class ClosedCallTests(unittest.TestCase):
         signatures = selected_signatures(self.project)
         self.assertEqual(signatures["leaf"], signatures["bridge"])
 
+    def check_elf_mutations(self, dest, data, placement):
+        bridge = placement["functions"][2]["address"]
+        # Only the ELF changes here. Share the decoded declarations across
+        # these four cases, but recheck every object hash and placement each time.
+        with patch.object(baseline, "_inspect_objects", cache(baseline._inspect_objects)):
+            for at, reason in [(4096 + 16, "relative pointer"), (bridge - 10, "recipe bytes"),
+                               (bridge + 40, "body of bridge"), (placement["main_call"] + 1, "startup call")]:
+                with self.subTest(offset=at), self.assertRaisesRegex(Refusal, reason):
+                    mutated = bytearray(data)
+                    mutated[at] ^= 1
+                    inspect_baseline(dest, linked=mutated)
+
+            # A changed object must invalidate the shared decode, even for
+            # the original ELF. The object corruption tests below run uncached.
+            leaf = dest / "leaf.rto"
+            original = leaf.read_bytes()
+            try:
+                leaf.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+                with self.assertRaisesRegex(Refusal, "baseline object changed during inspection"):
+                    inspect_baseline(dest, linked=data)
+            finally:
+                leaf.write_bytes(original)
+
     def baseline(self):
         dest = self.out / "baseline"
         dest.mkdir()
@@ -126,14 +152,7 @@ class ClosedCallTests(unittest.TestCase):
         self.assertEqual(placement["layout"]["sha256"], sha256(binary))
         self.assertEqual([row["role"] for row in placement["functions"]],
                          ["arithmetic", "leaf", "bridge", "main"])
-        # Modify bytes without disturbing the static PIE program headers.
-        bridge = placement["functions"][2]["address"]
-        for at, reason in [(4096 + 16, "relative pointer"), (bridge - 10, "recipe bytes"),
-                           (bridge + 40, "body of bridge"), (placement["main_call"] + 1, "startup call")]:
-            with self.subTest(offset=at), self.assertRaisesRegex(Refusal, reason):
-                mutated = bytearray(data)
-                mutated[at] ^= 1
-                inspect_baseline(dest, linked=mutated)
+        self.check_elf_mutations(dest, data, placement)
 
         # Rebuild and relink a valid object with the same signature but a
         # different increment. Placement must still match its own ELF.
