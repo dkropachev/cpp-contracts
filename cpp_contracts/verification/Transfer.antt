@@ -1,0 +1,42 @@
+-- A trace selects an edge at every tick, including absorbing steps after termination.
+from Prim.Native.Nat use ℕ, suc
+from std.Bool use Bool, So
+from std.Path use ◌≡◌, subst
+from transfer.Temporal use Eventually, Leads, now, later
+
+abbrev pub Linked : {E S : Type 0} → (E → S) → (E → S) → (ℕ → E) → Type 0
+Linked src dst x = (t : ℕ) → dst (x t) ≡ src (x (suc t))
+
+abbrev pub Often : {E : Type 0} → (ℕ → E) → (E → Bool) → Type 0
+Often x fair = (t : ℕ) → Eventually (λ i. So (fair (x i))) t
+
+-- A region contains only states that already satisfy the goal, move
+-- into a previously certified region, or stay until a justice edge.
+pub data Exit (goal previous region justice : Bool) : Type 0 where
+  arrived : So goal → Exit goal previous region justice
+  advance : So previous → Exit goal previous region justice
+  remain : So region → (So justice → ⊥) → Exit goal previous region justice
+
+mod _ {E S : Type 0} (src dst : E → S) (goal justice : E → Bool)
+    (previous region : S → Bool)
+    (rule : (e : E) → So (region (src e)) →
+      Exit (goal e) (previous (dst e)) (region (dst e)) (justice e))
+    (x : ℕ → E) (link : Linked src dst x)
+    (prior : Leads (λ t. So (previous (src (x t)))) (λ t. So (goal (x t)))) where
+
+  use_exit : (t : ℕ) →
+    Exit (goal (x t)) (previous (dst (x t))) (region (dst (x t))) (justice (x t)) →
+    ((So (justice (x t)) → ⊥) → So (region (src (x (suc t)))) →
+      Eventually (λ i. So (goal (x i))) (suc t)) →
+    Eventually (λ i. So (goal (x i))) t
+  use_exit t (arrived p) retry = now p
+  use_exit t (advance p) retry = later (prior (suc t) (subst (λ s. So (previous s)) (link t) p))
+  use_exit t (remain p missed) retry = later (retry missed (subst (λ s. So (region s)) (link t) p))
+
+  until_hit : (t : ℕ) → Eventually (λ i. So (justice (x i))) t →
+    So (region (src (x t))) → Eventually (λ i. So (goal (x i))) t
+  until_hit t (now j) p = use_exit t (rule (x t) p) (λ missed q. absurd (missed j))
+  until_hit t (later j) p = use_exit t (rule (x t) p) (λ missed q. until_hit (suc t) j q)
+
+  pub grow : Often x justice → Leads (λ t. So (region (src (x t)))) (λ t. So (goal (x t)))
+  grow fair t p = until_hit t (fair t) p
