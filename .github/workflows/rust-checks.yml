@@ -159,5 +159,6 @@ jobs:
           path: |
             examples/downstream-rust/build/ci/rust-bounded-proof
             !examples/downstream-rust/build/ci/rust-bounded-proof/**/bazel-output/**
+            !examples/downstream-rust/build/ci/rust-bounded-proof/bazel-deps-*/**
           retention-days: 14
           if-no-files-found: warn

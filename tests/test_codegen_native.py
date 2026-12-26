@@ -11,7 +11,7 @@ import unittest
 
 from cpp_contracts.executable.codegen import EntryConfig, ObservableScalarStrategy, kernel_cache_closure
 from cpp_contracts.executable.codegen.actions import BackendError, action_graph, sha256
-from cpp_contracts.verification.check import _fresh_preset_cache, snapshot
+from cpp_contracts.verification.check import _fresh_dependency_cache, snapshot
 
 
 @unittest.skipUnless(os.environ.get("CODEGEN_REAL_TOOLS") == "1" or os.environ.get("CPP_CONTRACTS_EXECUTION_IMAGE"),
@@ -79,7 +79,7 @@ class ObservableEntryProofTests(unittest.TestCase):
             jobs=int(os.environ.get("CPP_CONTRACTS_TEST_BUILD_JOBS", "2")),
             memory_mb=int(os.environ.get("CPP_CONTRACTS_TEST_BUILD_MEMORY_MB", "12000"))))
         presets = self.artifacts / "presets"
-        with _fresh_preset_cache(presets):
+        with _fresh_dependency_cache(presets, by_preset=True):
             report = assess(*self.inputs, presets, tools, entry=EntryConfig((41,)),
                             share_program_checks=True, **self.options)
         self.assertEqual(report["outcome"], "unproved", report.get("reason"))
