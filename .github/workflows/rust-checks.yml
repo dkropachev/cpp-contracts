@@ -180,6 +180,7 @@ jobs:
             -e RUSTUP_HOME=/host-rustup \
             -e CARGO_HOME=/host-cargo \
             -e CARGO_NET_OFFLINE=true \
+            -e CPP_CONTRACTS_DRIVER_TARGET_DIR=/tmp/rust-proof-driver \
             -e PATH="/host-cargo/bin:/usr/local/bin:/usr/bin:/bin" \
             -e PYTHONDONTWRITEBYTECODE=1 \
             "$PROOF_IMAGE" \
