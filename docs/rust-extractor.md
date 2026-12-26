@@ -167,11 +167,18 @@ additional splits, escaping aliases and unrecognized cleanup paths fall
 outside this fragment. A recognized reader records both paths in
 `cursor_split` and uses separate Rattle outputs for success and length.
 
+## Enum discriminants
+
 An immutable borrow of a local enum can expose only its logical
-discriminant even when an owned payload would need destruction. Each
-variant must have its zero-based index as its discriminant and the compiler
-must accept every field as inhabited. The adapter rejects payload reads
+discriminant even when an owned payload would need destruction. The tags must form a dense range starting at zero. Declaration order
+can differ from numeric order. The compiler must accept every field as
+inhabited. The adapter rejects payload reads
 in this fragment. The caller continues to own the enum and its payload.
+
+For direct constructors of unsigned, fieldless enum results, the compiler
+records the variant names and tags in `result_variants`. The returned
+scalar denotes the logical discriminant. Payloads, generic arguments
+and drop implementations are excluded from this output rule.
 
 ## Guard ownership
 
@@ -187,3 +194,27 @@ The reference has no further drop glue. The receipt binds the destructor
 identity, body text, write span, move chain and drop site. The verifier
 checks the state after destruction even on early returns. Destructors with
 calls, branches or potential unwinding require separate cleanup rules.
+
+## Event order and reservation checks
+
+`synchronization` contains the normal and cleanup MIR graph when the
+compiler identifies a relevant library operation. It distinguishes standard
+mutex lock calls and guard destruction, OnceLock reads and initialization,
+task waker access and wake calls, and sequentially consistent fences with
+an immediate compiler-resolved ordering. An unknown fence ordering cannot
+match a required sequentially consistent fence.
+
+`check_order` explores the product of the control-flow graph and the
+required sequence of events. Each reachable final event requires its prefix.
+A fresh first event restarts the check. A persistent prefix permits repeated
+uses such as a sequence of lock calls after publication. An absent final
+event also fails. A failure path is a sequence of blocks that may include
+infeasible branches. The check excludes cleanup and makes no inference
+about lock identity, successful acquisition or visibility between threads.
+
+`check_reservations` follows the true and false successors of an immediate
+test of a boolean call result, tracking one permission through each normal
+resume edge. It consumes the permission on the selected call and revisits
+each loop with both possible permission states. It checks neither cancellation
+edges nor the implementation of the reservation. These graph checks leave
+the scalar and progress verdicts unchanged.

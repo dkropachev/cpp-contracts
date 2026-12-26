@@ -74,7 +74,10 @@ observations such as `bytes[1]` can appear in postconditions when the
 compiler has exposed that constant offset. Guard reads using the length,
 for example `requires(bytes.len >= 2)`.
 
-For supported enum inputs, `v.tag` is the zero-based variant index.
+For supported enum inputs, `v.tag` denotes the logical discriminant.
+Shared inputs can use dense wire codes declared out of numeric order.
+For directly constructed fieldless results with unsigned representation,
+`result` is the unsigned discriminant.
 A variant with an integer payload binds it by variant name. For example,
 `ensures(result == if v.tag == 0 { 0 } else { v.Some })` specifies an
 `Option<u16>` unwrapped with a zero default. The receipt lists each tag and
