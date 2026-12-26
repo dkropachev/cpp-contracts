@@ -4,8 +4,9 @@ The ordinary inventory API is unchanged. This module retains complete records in
 SQLite and streams the same logical JSON. There is deliberately no resume API.
 """
 
-from collections.abc import MutableMapping, Sequence
+from collections.abc import Mapping, MutableMapping, Sequence
 from contextlib import ExitStack, contextmanager
+import copy
 import gzip
 import hashlib
 import io
@@ -578,6 +579,13 @@ class DurableInventory:
         finally:
             self.check_current()
 
+    @property
+    def artifact_identity(self):
+        return self.manifest_hash
+
+    def input_file_records(self):
+        return tuple(self.manifest["input_files"].values())
+
     def close(self):
         if self.database is not None:
             database, self.database = self.database, None
@@ -593,5 +601,144 @@ class DurableInventory:
             self.close()
 
 
+class CombinedDurableInventory:
+    """Validated multi-profile view over per-profile durable inventories.
+
+    Each profile's SQLite journal remains on disk; full JSON archives are never
+    materialized in memory. Cross-profile invariants match coverage.combine().
+    """
+
+    def __init__(self, directories):
+        if not isinstance(directories, Mapping) or not directories:
+            raise DurableError("requires a non-empty mapping of profile IDs to durable inventory directories")
+        self.stores = {}
+        seen_paths = set()
+        try:
+            for profile_id, directory in directories.items():
+                if not isinstance(profile_id, str) or not profile_id:
+                    raise DurableError("durable configuration profile ID must be a nonempty string")
+                if not isinstance(directory, (str, os.PathLike)):
+                    raise DurableError("durable configuration directory must be a path")
+                absolute = Path(directory).absolute()
+                if absolute in seen_paths:
+                    raise DurableError("duplicate durable inventory directory across profiles")
+                seen_paths.add(absolute)
+                self.stores[profile_id] = open_inventory(directory)
+            first = next(iter(self.stores.values()))
+            shared = ("source_root", "source_revision", "toolchain", "profile_definitions", "scope")
+            declared = [p["id"] for p in first.report["profiles"]]
+            if len(set(declared)) != len(declared):
+                raise DurableError("duplicate declared profile")
+            selected = {}
+            for profile_id, stored in self.stores.items():
+                report = stored.report
+                if any(report[key] != first.report[key] for key in shared):
+                    raise DurableError("durable configuration inventories differ in source, toolchain, profiles or scope")
+                if [p["id"] for p in report["profiles"]] != declared or profile_id not in declared:
+                    raise DurableError("durable configuration inventories declare different profiles")
+                for profile in report["profiles"]:
+                    if profile["id"] != profile_id and profile["status"] != "unexamined":
+                        raise DurableError("each durable configuration input may examine only its named profile")
+                    if profile["id"] == profile_id:
+                        selected[profile_id] = profile
+            self.report = {key: copy.deepcopy(value) for key, value in first.report.items() if key != "profiles"}
+            self.report["profiles"] = [
+                selected[p["id"]] if p["id"] in selected else copy.deepcopy(p)
+                for p in first.report["profiles"]
+            ]
+            self.report["source_dirty"] = any(stored.report.get("source_dirty") for stored in self.stores.values())
+            self.report["configuration_reports"] = [
+                {"profile_id": pid, "report_fingerprint": stored.manifest["logical_report_sha256"]}
+                for pid, stored in self.stores.items()
+            ]
+            self.check_current()
+        except BaseException:
+            self.close()
+            raise
+
+    @property
+    def artifact_identity(self):
+        return {pid: stored.manifest_hash for pid, stored in self.stores.items()}
+
+    def input_file_records(self):
+        return tuple(item for stored in self.stores.values() for item in stored.input_file_records())
+
+    def check_current(self):
+        for stored in self.stores.values():
+            stored.check_current()
+
+    @contextmanager
+    def _dispatch_report(self):
+        for stored in self.stores.values():
+            if stored.database is None:
+                raise DurableError("durable inventory is closed")
+        self.check_current()
+        for stored in self.stores.values():
+            stored.database.check_current()
+            stored._validate_profiles(commands_only=True)
+            stored.database.check_current()
+        try:
+            with self.consumer_report() as report:
+                for stored in self.stores.values():
+                    stored.database.check_current()
+                yield report
+        finally:
+            for stored in self.stores.values():
+                if stored.database is not None:
+                    stored.database.check_current()
+
+    @contextmanager
+    def consumer_report(self):
+        """Project lightweight functions across all stores; keep TUs on disk."""
+        self.check_current()
+        report = {**self.report, "profiles": []}
+        unused = {"dependencies", "declarations", "references", "translation_units", "type_observations", "macro_provenance"}
+        for profile in self.report["profiles"]:
+            report["profiles"].append({**profile, "functions": [
+                {k: v for k, v in entry.items() if k not in unused} for entry in profile["functions"]]})
+        visible = {p["id"]: {f["id"] for f in p["functions"]} for p in report["profiles"]}
+        for profile in report["profiles"]:
+            for entry in profile["functions"]:
+                entry["profile_visibility"] = {
+                    p["id"]: ("visible" if entry["id"] in visible[p["id"]] else "absent")
+                    if p["status"] == "inventoried" else p["status"]
+                    for p in report["profiles"]
+                }
+        try:
+            yield report
+        finally:
+            self.check_current()
+
+    def close(self):
+        failure = None
+        for stored in list(self.stores.values()):
+            try:
+                stored.close()
+            except BaseException as error:
+                if failure is None:
+                    failure = error
+        if failure is not None:
+            raise failure
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        try:
+            self.check_current()
+        finally:
+            self.close()
+
+
 def open_inventory(directory):
     return DurableInventory(directory)
+
+
+def open_inventories(directories):
+    return CombinedDurableInventory(directories)
+
+
+def open_durable(source):
+    if isinstance(source, Mapping):
+        return open_inventories(source)
+    return open_inventory(source)

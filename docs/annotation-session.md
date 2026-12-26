@@ -14,6 +14,14 @@ with AnnotationSession(inventory_directory, new_capture_directory) as session:
     current = session.check(baseline)
 ```
 
+`inventory_directory` accepts either a single complete durable inventory
+directory or a `{profile_id: durable_inventory_directory}` mapping for
+multi-profile configurations. In multi-profile mode, each profile's SQLite TU
+journal stays on disk, every profile's input files (`compile_commands.json`,
+`profiles.json`, `toolchain.lock.json`) are held against mutate/restore, failed
+profiles (`unsupported` or `tool-error`) are rejected on session entry, and
+`transaction.json` seals the per-profile manifest hash map in `artifact`.
+
 The first actual source_types recovery remains complete. Subsequent calls reuse
 sealed annotation-independent Python metadata and return independent deep copies.
 Every annotation, attachment, binding, type/model/predicate/proof input and
