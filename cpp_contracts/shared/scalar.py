@@ -679,6 +679,32 @@ def _parameter_limits(unit):
     return [limits[p["id"]] for p in unit["parameters"]]
 
 
+# An inhabitant is a finite derivation of the actual loop result, with
+# the overflow check discharged at each increment. The invariant connects
+# the entry value plus remaining iterations to the final scalar result.
+_COUNT_INDUCTION = """data Count (m n : ℕ) : ℕ → ℕ → Type 0 where
+  finish : {i out : ℕ} → n < suc i → i ≡ out → Count m n i out
+  tick : {i out : ℕ} → i < n → suc i < m → Count m n (suc i) out → Count m n i out
+
+induction : (fuel m n i out : ℕ) → n < m → i < m → fuel ≡ n - i → out ≡ i + fuel → Count m n i out
+induction zero m n i out hn hi h e = finish omega omega
+induction (suc k) m n i out hn hi h e = tick omega omega (induction k m n (suc i) out hn omega omega omega)
+
+"""
+
+
+def _counted_proof(unit, args, application):
+    loop = unit.get("source_receipt", {}).get("induction")
+    if not loop:
+        return None
+    start = loop["initial"]
+    i = args[start["parameter"]] if "parameter" in start else str(start["literal"])
+    n = args[loop["bound"]]
+    modulus = 1 << unit["result_type"]["bits"]
+    return (f"Count {modulus} {n} {i} ({application})",
+            f"induction ({n} - {i}) {modulus} {n} {i} ({application}) omega omega omega grind")
+
+
 def generate_from_unit(unit, directory, rattle_root, antt_root, *, callee_proofs=None):
     """Write a fresh Rattle + AnTT project for a validated shared VerificationUnit."""
     check_unit_supported(unit, callee_proofs=callee_proofs)
@@ -743,11 +769,18 @@ absorption x y = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
 
 """
     quantification = binders + " → " if binders else ""
-    obligations += f"source_contract : {quantification}{assumptions} → (let result : ℕ = {application} in ({safety}) && ({post})) ≡ true\n"
+    conclusion = f"(let result : ℕ = {application} in ({safety}) && ({post})) ≡ true"
+    count = _counted_proof(unit, parameters, application)
+    if count:
+        obligations = "from Prim.Native.Nat use zero, suc\n" + obligations + _COUNT_INDUCTION
+        conclusion = f"{count[0]} × ({conclusion})"
+    obligations += f"source_contract : {quantification}{assumptions} → {conclusion}\n"
     lhs = f"source_contract {arguments} {hypotheses}".strip()
     tactic = "grind bit_laws" if needs_bit_laws else "grind"
     if absorption:
         tactic = "grind (bit_laws, absorption)"
+    if count:
+        tactic = f"({count[1]}, {tactic})"
     obligations += f"{lhs} = {tactic}\n"
 
     params_rt = ", ".join(name + ": " + _boundary_type(p["type"]) for name, p in zip(parameters, unit["parameters"]))
@@ -815,14 +848,21 @@ def generate_counterexample_from_unit(unit, project, arguments, antt_root):
         raise ValueError("counterexample does not inhabit the original enum or slice type")
     facts = [f"{value} < {limit}" for value, limit in zip(arguments, limits)]
     facts += [f"({boolean('requires')}) ≡ true", f"(let result : ℕ = {source} in ({safety}) && ({boolean('ensures')})) ≡ false"]
+    proofs = ["grind"] * len(facts)
+    count = _counted_proof(unit, list(names.values()), source)
+    if count:
+        facts.append(count[0])
+        proofs.append(count[1])
     statement = "checked_counterexample : " + " × ".join("(" + fact + ")" for fact in facts) + "\n"
-    statement += "checked_counterexample = (" + ", ".join("grind" for _ in facts) + ")\n"
+    statement += "checked_counterexample = (" + ", ".join(proofs) + ")\n"
     imports = """from Prim.Native.Nat use ℕ, bit_and, bit_or, bit_xor, ◌+◌, ◌-◌, ◌*◌, ◌%◌, ◌/◌, ◌^◌, ◌<◌
 from native.Bool use eqb, leb, ltb
 from std.Bool use true, false, cond, not, beq, ◌&&◌, ◌||◌
 from std.Path use ◌≡◌
 from cpp_contracts_checked use source, safe"""
     imports += "".join(f", state_{i}" for i in range(len(_mutable_inputs(unit)))) + "\n\n"
+    if count:
+        imports = "from Prim.Native.Nat use zero, suc\n" + imports + _COUNT_INDUCTION
     directory = Path(project) / "counterexample"
     if directory.exists():
         raise ValueError("counterexample project must be fresh")

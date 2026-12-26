@@ -360,9 +360,20 @@ pub fn increment(mut x: u32) -> u32 {
     while i < 3 { x = x.wrapping_add(1); i += 1; }
     x
 }
-pub fn unknown(n: u32) -> u32 {
+#[contract(ensures(result == n))]
+pub fn symbolic(n: u32) -> u32 {
     let mut i = 0u32;
     while i < n { i += 1; }
+    i
+}
+pub fn wrong_step(n: u32) -> u32 {
+    let mut i = 0u32;
+    while i < n { i += 2; }
+    i
+}
+pub fn unknown(mut n: u32) -> u32 {
+    let mut i = 0u32;
+    while i < n { i += 1; n -= 1; }
     i
 }
 pub fn over_budget() -> u32 {
@@ -378,5 +389,11 @@ pub fn over_budget() -> u32 {
                 generate_from_unit(unit, project, root / "rattle", root / "antt")
                 program = (project / "src/main.rt").read_text()
                 self.assertIn("wrapping_add", program)
-            self.assertIn("invariant", units["unknown"]["unsupported_reason"])
+            symbolic = units["symbolic"]
+            self.assertEqual(symbolic["source_receipt"]["induction"]["initial"], {"literal": 0})
+            generate_from_unit(symbolic, root / "symbolic", root, root)
+            self.assertIn("Count 4294967296 p0 0 (source p0)",
+                          (root / "symbolic/antt/src/Lib.antt").read_text())
+            for name in ("wrong_step", "unknown"):
+                self.assertIn("invariant", units[name]["unsupported_reason"])
             self.assertIn("budget", units["over_budget"]["unsupported_reason"])

@@ -91,8 +91,18 @@ the extractor uses a dedicated `cpp-contracts-target` child for its builds.
   from closed unsigned arithmetic and an integer comparison. It retains
   overflow and bounds assertions from each iteration. A definition has a
   budget of eight expanded backedges across all paths. Reaching the limit
-  before an exit or encountering a symbolic loop condition reports
-  `unsupported`. The source receipt records the actual expansion count.
+  before an exit reports `unsupported`. The source receipt records the
+  actual expansion count.
+- For the unsigned loop `while i < n { i += 1; }` returning `i`, an
+  independent rule recognizes the typed comparison, checked increment,
+  overflow assertion, backedge and return. The start is a literal or
+  parameter and the bound is an unchanged parameter. The `induction`
+  receipt identifies those inputs and source locations. The kernel proves
+  a finite execution by induction on the remaining distance `n - i`.
+  The invariant equates the final result with the current counter plus
+  that distance. Every increment must fit the machine type. This derivation
+  is required even for a counterexample. Other symbolic loops remain
+  unsupported.
 - A direct call to a local, monomorphic scalar leaf can be checked when the
   leaf has a ready contract, no dependencies, no
   projections and an empty footprint. The frontend substitutes actual
@@ -105,7 +115,7 @@ the extractor uses a dedicated `cpp-contracts-target` child for its builds.
   callee. The statement budget is 4096 per expanded caller.
 - Explicitly reported `unsupported`: `unsafe fn`, `unsafe { ... }` blocks,
   `async fn`, generics, reborrows, escaping references, other destructors, nested records,
-  loops requiring induction and other function calls (recording callees in `dependencies` with
+  other inductive loops and unmodeled calls (recording callees in `dependencies` with
   `used_as_axiom: false`).
 
 ## Function inventory

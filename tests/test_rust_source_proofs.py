@@ -22,6 +22,19 @@ TOOLS = ProofTools(Path("/opt/rattle/rattle"), Path("/usr/local/bin/antt"),
 SOURCE = """
 use cpp_contracts_macros::contract;
 
+#[contract(ensures(result == if i < n { n } else { i }))]
+pub fn count_to(mut i: u64, n: u64) -> u64 {
+    while i < n { i += 1; }
+    i
+}
+
+#[contract(ensures(result == 0))]
+pub fn wrong_count(n: u32) -> u32 {
+    let mut i = 0u32;
+    while i < n { i += 1; }
+    i
+}
+
 pub struct State { first: bool, second: bool }
 
 impl State {
@@ -78,6 +91,7 @@ pub fn lost_update(x: &mut u16, y: &mut u16) -> u8 { *x = *y; 0 }
 """
 
 WITNESSES = {
+    "wrong_count": [4294967295],
     "partial": [False, True],
     "relaxed": [0, 1],
     "toggle": [0, 1],
@@ -166,7 +180,7 @@ class RustSourceProofTests(unittest.TestCase):
                 driver_binary=ROOT / "rust/driver/target/debug/cpp-contracts-rustc-driver",
             )
             units = bundle["profiles"][0]["units"]
-            self.assertEqual(len(units), 23)
+            self.assertEqual(len(units), 25)
             for unit in units:
                 name = unit["qualified_name"].split("::")[-1]
                 with self.subTest(name=name):

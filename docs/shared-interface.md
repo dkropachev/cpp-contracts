@@ -97,7 +97,7 @@ up a caller, even on a warm run. Standalone generation without these receipts
 rejects dependent units.
 
 Any construct outside this fragment (unguarded abnormal outcomes,
-unresolved dependencies, `unsafe`, loops requiring induction, heap,
+unresolved dependencies, `unsafe`, unmodeled loops, heap,
 ownership, async, external assumptions) fails closed as `unsupported`.
 
 ## Shared Report Composition

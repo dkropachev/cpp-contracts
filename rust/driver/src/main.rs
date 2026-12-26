@@ -2,6 +2,7 @@
 
 mod atomic;
 mod cursor;
+mod counted;
 mod suspension;
 mod sync;
 mod ownership;
@@ -313,6 +314,7 @@ struct MirLowerer<'a, 'tcx> {
     next_id: usize,
     deps: Vec<Json>,
     unrolled: usize,
+    counted: Option<counted::Loop>,
     cleanups: Vec<Json>,
 }
 
@@ -1037,7 +1039,17 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     let otherwise = targets.otherwise();
                     let then_bb = true_bb.unwrap_or(otherwise);
                     let else_bb = false_bb.unwrap_or(otherwise);
-                    let then_stmt = self.lower_block(then_bb, &local_env, visiting)?;
+                    let then_stmt = if let Some(info) = self.counted.as_ref().filter(|info| info.header == bb) {
+                        // The inductive obligation proves termination at the bound
+                        // on this arm, including safety of every checked addition.
+                        let (counter, bound) = (info.counter, info.bound);
+                        let mut done = local_env.clone();
+                        let value = self.eval_place(&Place::from(bound), &local_env, term.source_info.span)?;
+                        done.insert(counter, SymVal::Expr(value));
+                        self.lower_block(else_bb, &done, visiting)?
+                    } else {
+                        self.lower_block(then_bb, &local_env, visiting)?
+                    };
                     let else_stmt = self.lower_block(else_bb, &local_env, visiting)?;
                     Ok(Json::obj(vec![
                         ("id", Json::Str(self.fresh_id())),
@@ -1607,6 +1619,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
     let mut unsupported_reason: Option<String> = None;
     let mut body_json = Json::Null;
     let mut unrolled = 0;
+    let mut induction = Json::Null;
     // Record direct call edges even when scalar lowering refuses the signature.
     // An async constructor alone does not describe calls in the future's poll body.
     let mut deps_json = collect_all_callees(tcx, &body);
@@ -1634,6 +1647,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
                 next_id: 1,
                 deps: Vec::new(),
                 unrolled: 0,
+                counted: counted::inspect(tcx, &body),
                 cleanups: Vec::new(),
             };
             let mut visiting = HashSet::new();
@@ -1650,6 +1664,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
             match lowered {
                 Ok(stmt) => {
                     unrolled = lowerer.unrolled;
+                    induction = lowerer.counted.map_or(Json::Null, |info| info.receipt);
                     cleanups = lowerer.cleanups;
                     if !cleanups.is_empty() {
                         if let Some(drop) = tcx.get_diagnostic_item(rustc_span::sym::mem_drop) {
@@ -1696,6 +1711,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         ("atomic_event", atomic_event),
         ("cursor_split", cursor_split),
         ("cleanups", Json::Arr(cleanups)),
+        ("induction", induction),
         ("unrolled_backedges", Json::Uint(unrolled as u128)),
         ("result_type", ret_ty_json),
         ("result_variants", result_variants),
