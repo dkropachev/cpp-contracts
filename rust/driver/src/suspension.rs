@@ -55,7 +55,7 @@ fn block(bb: BasicBlock) -> Json {
     Json::Uint(bb.index() as u128)
 }
 
-fn flow<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Json {
+pub(super) fn flow<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Json {
     let mut blocks = Vec::new();
     for (bb, data) in body.basic_blocks.iter_enumerated() {
         let term = data.terminator();
@@ -68,6 +68,9 @@ fn flow<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Json {
                 Json::Arr(term.successors().map(block).collect()),
             ),
         ];
+        if let Some(event) = sync::event(tcx, body, bb) {
+            fields.push(("event", Json::Str(event.into())));
+        }
         let kind = match &term.kind {
             TerminatorKind::Yield {
                 resume,

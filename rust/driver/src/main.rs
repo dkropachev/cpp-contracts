@@ -3,6 +3,7 @@
 mod atomic;
 mod cursor;
 mod suspension;
+mod sync;
 mod ownership;
 
 extern crate rustc_driver;
@@ -1698,6 +1699,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         ("unrolled_backedges", Json::Uint(unrolled as u128)),
         ("result_type", ret_ty_json),
         ("result_variants", result_variants),
+        ("synchronization", sync::graph(tcx, &body)),
         ("extraction_status", Json::Str(extraction_status.into())),
         (
             "unsupported_reason",
