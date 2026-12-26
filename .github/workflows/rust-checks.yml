@@ -172,7 +172,7 @@ jobs:
 
   rust-bounded-proof:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 65
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -211,7 +211,9 @@ jobs:
         env:
           PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}
         run: |
-          timeout --kill-after=30s 300s docker run --rm \
+          # This suite includes clean dev and release builds and independent
+          # kernel replay. Keep its deadline separate from the bounded proof.
+          timeout --kill-after=30s 900s docker run --rm \
             --user "$(id -u):$(id -g)" \
             -v "$GITHUB_WORKSPACE:/workspace:ro" -w /workspace \
             -v "$HOME/.rustup:/host-rustup:ro" \
