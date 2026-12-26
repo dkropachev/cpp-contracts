@@ -304,3 +304,10 @@ shortest violating trace, or an unsupported result on exhaustion of the
 state budget. This is a safety check of the supplied Python model. The
 caller must record its assumptions and any connection to compiler paths
 separately. It cannot discharge a progress obligation.
+
+For repeated array initializers the origin trace distinguishes the
+buffer, indexed writes and by-value snapshots. Copying a buffer before
+a write therefore produces a different trace. Const arguments remain
+on the call blocks. This covers the order of these operations only.
+Checking an assembled word still requires the byte and slice semantics
+of the observed callees.

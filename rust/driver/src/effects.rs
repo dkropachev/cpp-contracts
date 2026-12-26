@@ -16,6 +16,14 @@ fn place<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, p: Place<'tcx>) -> Option<J
     for (prefix, elem) in p.iter_projections() {
         path.push(match elem {
             Deref => text("*"),
+            mir::ProjectionElem::ConstantIndex {
+                offset,
+                min_length,
+                from_end: false,
+            } if offset < min_length => Json::obj(vec![
+                ("offset", Json::Uint(offset as u128)),
+                ("minimum", Json::Uint(min_length as u128)),
+            ]),
             mir::ProjectionElem::Index(i) => Json::obj(vec![("index", index(i.index()))]),
             Field(field, _) => {
                 let parent = prefix.ty(body, tcx);
@@ -62,18 +70,16 @@ fn operand<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, op: &Operand<'tcx>) -> Op
             {
                 return Some(text("byte-string"));
             }
-            if ty == tcx.types.usize {
+            if let TyKind::Uint(width) = ty.kind() {
+                let key = match width {
+                    UintTy::U8 => "u8",
+                    UintTy::U32 => "u32",
+                    UintTy::U64 => "u64",
+                    UintTy::Usize => "usize",
+                    _ => return None,
+                };
                 return Some(Json::obj(vec![(
-                    "usize",
-                    Json::Uint(
-                        c.const_
-                            .try_eval_bits(tcx, ty::TypingEnv::fully_monomorphized())?,
-                    ),
-                )]));
-            }
-            if ty == tcx.types.u64 {
-                return Some(Json::obj(vec![(
-                    "u64",
+                    key,
                     Json::Uint(
                         c.const_
                             .try_eval_bits(tcx, ty::TypingEnv::fully_monomorphized())?,
@@ -122,34 +128,36 @@ fn value<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, expr: &Rvalue<'tcx>) -> Opt
                 ("operand", operand(tcx, body, op)?),
             ]))
         }
-        Rvalue::BinaryOp(BinOp::Ne, args) if args.0.ty(body, tcx) == tcx.types.u64 => {
-            Some(Json::obj(vec![(
-                "ne",
-                Json::Arr(vec![
-                    operand(tcx, body, &args.0)?,
-                    operand(tcx, body, &args.1)?,
-                ]),
-            )]))
-        }
+        Rvalue::Repeat(op, count) => Some(Json::obj(vec![
+            ("repeat", operand(tcx, body, op)?),
+            (
+                "length",
+                Json::Uint(count.try_to_target_usize(tcx)? as u128),
+            ),
+        ])),
         Rvalue::Cast(mir::CastKind::IntToInt, op, ty) => Some(Json::obj(vec![
             ("cast", text(&format!("{} as {ty}", op.ty(body, tcx)))),
             ("type", text(&ty.to_string())),
             ("operand", operand(tcx, body, op)?),
         ])),
-        Rvalue::BinaryOp(op @ (BinOp::Eq | BinOp::Lt | BinOp::Div | BinOp::Rem), args)
-            if args.0.ty(body, tcx) == tcx.types.usize =>
-        {
-            Some(Json::obj(vec![
-                ("operation", text(&format!("{op:?}"))),
-                (
-                    "args",
-                    Json::Arr(vec![
-                        operand(tcx, body, &args.0)?,
-                        operand(tcx, body, &args.1)?,
-                    ]),
-                ),
-            ]))
-        }
+        Rvalue::BinaryOp(
+            op @ (BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Div
+            | BinOp::Rem
+            | BinOp::SubWithOverflow),
+            args,
+        ) if matches!(args.0.ty(body, tcx).kind(), TyKind::Uint(_)) => Some(Json::obj(vec![
+            ("operation", text(&format!("{op:?}"))),
+            (
+                "args",
+                Json::Arr(vec![
+                    operand(tcx, body, &args.0)?,
+                    operand(tcx, body, &args.1)?,
+                ]),
+            ),
+        ])),
         Rvalue::UnaryOp(op @ (UnOp::PtrMetadata | UnOp::Not), arg) => Some(Json::obj(vec![
             ("operation", text(&format!("{op:?}"))),
             ("args", Json::Arr(vec![operand(tcx, body, arg)?])),
@@ -223,7 +231,7 @@ pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
         body.basic_blocks.iter().any(|data| matches!(
         data.terminator().kind,TerminatorKind::Assert { msg: ref m, .. } if matches!(**m,AssertKind::BoundsCheck{..})))
     };
-    if !(mutable_input && returns_enum) && !relevant() && !indexed() {
+    if !(mutable_input || returns_enum) && !relevant() && !indexed() {
         return None;
     }
     let Json::Arr(mut blocks) = suspension::flow(tcx, body) else {
@@ -261,9 +269,19 @@ pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
                 destination,
                 ..
             } => {
-                let TyKind::FnDef(id, _) = *func.ty(body, tcx).kind() else {
+                let TyKind::FnDef(id, generics) = *func.ty(body, tcx).kind() else {
                     return None;
                 };
+                block.insert(
+                    "constants".into(),
+                    Json::Arr(
+                        generics
+                            .skip_binder()
+                            .consts()
+                            .map(|c| text(&c.to_string()))
+                            .collect(),
+                    ),
+                );
                 block.insert("crate".into(), text(tcx.crate_name(id.krate).as_str()));
                 block.insert(
                     "args".into(),

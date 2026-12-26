@@ -23,7 +23,7 @@ def result(index):
 def _live_inputs(blocks):
     """Compute locals read before replacement, including nested backedges."""
     def address(path):
-        return {path[0]} | {i["index"] for i in path[1:] if isinstance(i, dict)}
+        return {path[0]} | {i["index"] for i in path[1:] if isinstance(i, dict) and "index" in i}
 
     def inputs(expr):
         if not isinstance(expr, dict):
@@ -31,12 +31,14 @@ def _live_inputs(blocks):
         for key in ("ref", "mut", "copy", "move", "tag", "metadata"):
             if key in expr:
                 return address(expr[key])
+        if "repeat" in expr:
+            return inputs(expr["repeat"])
         if "cast" in expr:
             return inputs(expr["operand"])
-        for key in ("fields", "ne", "tuple", "array", "captures", "args"):
+        for key in ("fields", "tuple", "array", "captures", "args"):
             if key in expr:
                 return set().union(*(inputs(e) for e in expr[key]))
-        if "function" in expr or "u64" in expr or "usize" in expr:
+        if expr.keys() & {"function", "u64", "usize", "u8", "u32"}:
             return set()
         raise ValueError("unknown expression")
 
@@ -94,7 +96,9 @@ def trace_effects(graph, *, budget=4096, stop_at_backedge=False):
     def place(p):
         value = locals_[p[0]]
         for field in p[1:]:
-            if isinstance(field, dict):
+            if isinstance(field, dict) and "offset" in field:
+                value = ("offset", value, field["offset"], field["minimum"])
+            elif isinstance(field, dict):
                 value = ("index", value, locals_[field["index"]])
             elif field == "*" and isinstance(value, tuple) and value[0] in ("mut", "ref"):
                 value = value[1]
@@ -109,14 +113,13 @@ def trace_effects(graph, *, budget=4096, stop_at_backedge=False):
             return expr
         if "function" in expr:
             return ("function", expr["function"])
-        if "u64" in expr:
-            return ("u64", expr["u64"])
-        if "usize" in expr:
-            return ("usize", expr["usize"])
+        for width in ("u8", "u32", "u64", "usize"):
+            if width in expr:
+                return (width, expr[width])
+        if "repeat" in expr:
+            return ("repeat", read(expr["repeat"]), expr["length"])
         if "operation" in expr:
             return (expr["operation"], *(read(a) for a in expr["args"]))
-        if "ne" in expr:
-            return ("ne", *(read(a) for a in expr["ne"]))
         if "cast" in expr:
             return ("cast", expr["cast"], expr["type"], read(expr["operand"]))
         if "closure" in expr:
@@ -162,6 +165,15 @@ def trace_effects(graph, *, budget=4096, stop_at_backedge=False):
                     continue
                 dest = stmt["dest"]
                 value = read(stmt["value"])
+                if isinstance(value, tuple) and value[0] == "repeat":
+                    origin = ("buffer", len(events))
+                    events += (("initialize", origin, value),)
+                    value = origin
+                elif isinstance(value, tuple) and value[0] == "buffer" and "copy" in stmt["value"]:
+                    # A by-value array snapshot must not be conflated with
+                    # a later read of the same array after a projected write.
+                    events += (("snapshot", value),)
+                    value = ("snapshot", len(events) - 1)
                 if len(dest) == 1:
                     locals_[dest[0]] = value
                 else:

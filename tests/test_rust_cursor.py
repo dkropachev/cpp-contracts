@@ -94,3 +94,30 @@ pub fn stale<'a>(buf: &mut &'a [u8]) -> &'a [u8] {
             self.assertEqual(convert["args"][0], 0)
             self.assertTrue(convert["args"][1]["function"].endswith("::from_be_bytes"))
             self.assertIsNone(receipts["stale"]["reader_paths"])
+
+    def test_buffer_snapshot_occurs_after_the_indexed_write(self):
+        from cpp_contracts.rust_frontend.effects import trace_effects
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = make_workspace(root)
+            source = """
+pub fn word(i: usize, byte: u8) -> u64 {
+    let mut bytes = [0u8; 8];
+    bytes[i] = byte;
+    let snapshot = bytes;
+    u64::from_be_bytes(snapshot)
+}
+"""
+            def order(body):
+                (root / "src/lib.rs").write_text(body)
+                data = extract_rust_shared_input(manifest, package="machine_widths",
+                                                 include_uncontracted=True, target_dir=root / "target")
+                fn, = data["profiles"][0]["units"]
+                events, = trace_effects(fn["source_receipt"]["effects"])["paths"]
+                return [e[0] for e in events["events"]]
+
+            self.assertEqual(order(source), ["initialize", "assert", "write", "snapshot", "call", "return"])
+            stale = source.replace("bytes[i] = byte;\n    let snapshot = bytes;",
+                                   "let snapshot = bytes;\n    bytes[i] = byte;")
+            self.assertEqual(order(stale), ["initialize", "snapshot", "assert", "write", "call", "return"])
