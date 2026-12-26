@@ -47,14 +47,14 @@ def _snapshot(root):
             (root / "antt-project.json", root / "spec.json", *(root / "src").iterdir())}
 
 
-def _check(report, root, tools, theorem, source):
+def check_certificate(report, root, tools, theorem, source, *, project, modules):
     src = root / "src"
     src.mkdir()
     (src / "Lib.antt").write_text(source)
-    (src / "Temporal.antt").write_bytes(RULES.read_bytes())
-    (src / "Transfer.antt").write_bytes(Path(__file__).with_name("Transfer.antt").read_bytes())
+    for module in modules:
+        (src / module.name).write_bytes(module.read_bytes())
     (root / "antt-project.json").write_text(json.dumps({
-        "name": "transfer", "native-extensions": ["nat"],
+        "name": project, "native-extensions": ["nat"],
         "mounts": {"std": str(tools.antt_root / "lib"), "native": str(tools.antt_root / "lib/native")},
     }) + "\n")
     report["generated"] = _snapshot(root)
@@ -65,10 +65,10 @@ def _check(report, root, tools, theorem, source):
     if report["elaboration"]["status"] == "tool-error":
         raise VerificationError("AnTT elaborator failed")
     if report["elaboration"]["status"] != "checked":
-        raise trace.TransferFailure("elaboration", "AnTT did not elaborate the transfer")
+        raise trace.TransferFailure("elaboration", "AnTT did not elaborate the certificate")
     for kernel in ("new", "proved"):
         log = root / f"{kernel}.log"
-        name = f"transfer.{theorem}_{kernel}"
+        name = f"{project}.{theorem}_{kernel}"
         receipt = invoke([tools.antt_core, "--kernel", kernel, "--allow-native-ext", "nat",
                           "--show", name, cache], root, log, timeout=tools.timeout)
         report["kernels"][kernel] = receipt
@@ -76,11 +76,27 @@ def _check(report, root, tools, theorem, source):
         if receipt["status"] == "tool-error":
             raise VerificationError(f"{kernel} kernel failed")
         if receipt["status"] != "checked":
-            raise trace.TransferFailure("kernels", f"{kernel} kernel did not check the transfer")
-        output = log.read_text()
-        if (f'"{name}" : "transfer.Certificate"' not in output.splitlines()
-                or "axioms: none" not in output or not output.rstrip().endswith("passed")):
-            raise VerificationError(f"missing or substituted {kernel} receipt")
+            raise trace.TransferFailure("kernels", f"{kernel} kernel did not check the certificate")
+        check_kernel_log(log, kernel, name, project)
+
+
+def check_kernel_log(log, kernel, theorem, project):
+    """Require the pinned kernel's transcript for the exact certificate."""
+    try:
+        lines = log.read_text().splitlines()
+    except UnicodeDecodeError as exc:
+        raise VerificationError(f"invalid {kernel} receipt") from exc
+    if (len(lines) < 4 or lines[0] != "kernel: " + kernel
+            or lines[-3] != f'"{theorem}" : "{project}.Certificate"'
+            or not lines[-2].endswith("axioms: none") or lines[-1] != "passed"):
+        raise VerificationError(f"missing or substituted {kernel} receipt")
+
+
+def check_certificate_freshness(report, root):
+    receipts = [report["elaboration"], *report["kernels"].values()]
+    if (report["generated"] != _snapshot(root)
+            or any(file_hash(c["log"]) != c["log_sha256"] for c in receipts)):
+        raise trace.TransferFailure("freshness", "generated files or proof receipts changed")
 
 
 def verify_transfer(spec, toolchain_lock, output, tools, *, derive):
@@ -107,12 +123,12 @@ def verify_transfer(spec, toolchain_lock, output, tools, *, derive):
         report.update(fingerprint=fingerprint, binding=binding, theorem="transfer." + theorem)
         (root / "spec.json").write_text(json.dumps(spec, indent=2) + "\n")
         source = trace.generate_transfer(spec, theorem)
-        _check(report, root, tools, theorem, source)
+        check_certificate(report, root, tools, theorem, source, project="transfer",
+                          modules=[RULES, Path(__file__).with_name("Transfer.antt")])
         if (fingerprint != canonical_digest(_binding(spec, derive, lock, tools))
-                or digest != canonical_digest(spec) or report["generated"] != _snapshot(root)
-                or any(file_hash(c["log"]) != c["log_sha256"]
-                       for c in [report["elaboration"], *report["kernels"].values()])):
-            raise trace.TransferFailure("freshness", "transfer inputs or receipts changed")
+                or digest != canonical_digest(spec)):
+            raise trace.TransferFailure("freshness", "transfer inputs changed")
+        check_certificate_freshness(report, root)
         report.update(status="checked", passed=True, claims={
             name: {"theorem": "transfer." + ("conclusion" if row["kind"] == "progress" else "invariant") + str(i),
                    "kind": row["kind"], "premises": row["allowed_premises"]}

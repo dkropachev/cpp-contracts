@@ -1,7 +1,9 @@
 #![feature(rustc_private)]
 
+mod boundaries;
 mod atomic;
 mod coverage;
+mod dispatch;
 mod cursor;
 mod counted;
 mod suspension;
@@ -1518,6 +1520,8 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
     // body-only edit, even when the typed MIR happens to stay identical.
     let span = tcx.hir_span_with_body(tcx.local_def_id_to_hir_id(local_def_id));
     let contracts = extract_doc_contracts(tcx, local_def_id);
+    let exits = env::var("CPP_CONTRACTS_RUST_EXIT_ROOTS")
+        .is_ok_and(|names| names.lines().any(|name| name == qualified_name));
 
     let generics = tcx.generics_of(def_id);
     let is_generic = generics.count() > 0;
@@ -1777,6 +1781,11 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         ("guarded_take", take::inspect(tcx, &body).unwrap_or(Json::Null)),
         ("reader_paths", reader::inspect(tcx, sig, &body).unwrap_or(Json::Null)),
         ("effects", effects::inspect(tcx, &body).unwrap_or(Json::Null)),
+        ("exits", if exits && !is_unsafe && !is_generic && !is_async && !body_contains_unsafe(tcx, local_def_id) {
+            effects::exits(tcx, &body).unwrap_or(Json::Null)
+        } else {
+            Json::Null
+        }),
         ("extraction_status", Json::Str(extraction_status.into())),
         (
             "unsupported_reason",
@@ -1816,6 +1825,10 @@ impl Callbacks for ExtractCallbacks {
         let overflow_checks = tcx.sess.overflow_checks();
         let debug_assertions = tcx.sess.opts.debug_assertions;
 
+        let mut cfg: Vec<_> = tcx.sess.config.iter().map(|(name, value)| {
+            (name.to_string(), value.map(|symbol| symbol.to_string()))
+        }).collect();
+        cfg.sort();
         let mut features = Vec::new();
         let mut i = 0;
         while i < self.rustc_args.len() {
@@ -1871,6 +1884,10 @@ impl Callbacks for ExtractCallbacks {
             ("crate_name", Json::Str(crate_name)),
             ("target_triple", Json::Str(target_triple)),
             ("opt_level", Json::Str(opt_level)),
+            ("panic", Json::Str(if tcx.sess.panic_strategy().unwinds() { "unwind" } else { "abort" }.into())),
+            ("cfg", Json::Arr(cfg.into_iter().map(|(key, value)| {
+                Json::Arr(vec![Json::Str(key), value.map_or(Json::Null, Json::Str)])
+            }).collect())),
             ("overflow_checks", Json::Bool(overflow_checks)),
             ("debug_assertions", Json::Bool(debug_assertions)),
             ("features", Json::Arr(features.into_iter().map(Json::Str).collect())),

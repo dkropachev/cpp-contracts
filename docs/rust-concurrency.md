@@ -65,6 +65,9 @@ projection for an arbitrary sequence of other-bit operations, the two fence
 orders, and both lock orders. It also constructs both weak-fence witnesses.
 These theorems are conditional on the stated Rust and library semantics.
 
+For a cross-task proof that includes callbacks, channel waits and teardown,
+see [Rust interference and internal wait cycles](rust-interference.md).
+
 ## Source and proof boundary
 
 For a conditional source verdict use
