@@ -55,3 +55,50 @@ class SynchronizationTests(unittest.TestCase):
         self.assertEqual(check_order(graph, sequence, persistent=True)["status"], "checked")
         graph[2]["successors"].append(10)
         self.assertEqual(check_order(graph, sequence)["status"], "unsupported")
+
+    def test_guarded_enum_take_binds_only_same_guard_and_moved_waker(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = make_workspace(root)
+            source = """
+use std::{sync::Mutex, task::Waker};
+#[derive(Default)]
+pub enum State { #[default] Free, Waiting(Option<Waker>), Ready(String) }
+pub fn complete(slot: &Mutex<State>, other: &Mutex<State>, data: String) -> bool {
+    let mut state = slot.lock().unwrap();
+    let mut unrelated = other.lock().unwrap();
+    match std::mem::take(&mut *state) {
+        State::Waiting(waker) => {
+            *state = State::Ready(data);
+            drop(state);
+            if let Some(w) = waker { w.wake(); }
+            true
+        }
+        old => { *state = old; false }
+    }
+}
+"""
+
+            def extract(text):
+                (root / "src/lib.rs").write_text(text)
+                data = extract_rust_shared_input(manifest, package="machine_widths",
+                                                 include_uncontracted=True, target_dir=root / "target")
+                units = {u["qualified_name"].split("::")[-1]: u for u in data["profiles"][0]["units"]}
+                self.assertEqual(units["default"]["source_receipt"]["constructor"]["variant"], "Free")
+                return units["complete"]["source_receipt"]["guarded_take"]
+
+            def outcomes(text):
+                return {(p["input"], p["registered"], p["write"], p["restored"], p["wakes"], p["result"])
+                        for p in extract(text)["paths"]}
+
+            self.assertEqual(outcomes(source), {
+                ("Waiting", False, "Ready", False, 0, True),
+                ("Waiting", True, "Ready", False, 1, True),
+                ("Free", None, "Free", True, 0, False),
+                ("Ready", None, "Ready", True, 0, False),
+            })
+            lost = outcomes(source.replace("w.wake()", "drop(w)"))
+            self.assertIn(("Waiting", True, "Ready", False, 0, True), lost)
+            duplicate = outcomes(source.replace("old; false", "old; true"))
+            self.assertIn(("Ready", None, "Ready", True, 0, True), duplicate)
+            self.assertIsNone(extract(source.replace("*state = State::Ready", "*unrelated = State::Ready")))

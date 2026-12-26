@@ -5,6 +5,7 @@ mod cursor;
 mod counted;
 mod suspension;
 mod sync;
+mod take;
 mod ownership;
 
 extern crate rustc_driver;
@@ -1742,6 +1743,8 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         ("result_type", ret_ty_json),
         ("result_variants", result_variants),
         ("synchronization", sync::graph(tcx, &body)),
+        ("constructor", take::constructor(tcx, &body).unwrap_or(Json::Null)),
+        ("guarded_take", take::inspect(tcx, &body).unwrap_or(Json::Null)),
         ("extraction_status", Json::Str(extraction_status.into())),
         (
             "unsupported_reason",

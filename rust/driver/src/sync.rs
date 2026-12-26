@@ -81,3 +81,14 @@ pub(super) fn graph<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Json {
         Json::Null
     }
 }
+
+pub(super) fn is_optional_waker(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
+    let TyKind::Adt(def, args) = ty.kind() else {
+        return false;
+    };
+    tcx.is_diagnostic_item(rustc_span::sym::Option, def.did())
+        && args
+            .types()
+            .next()
+            .is_some_and(|t| adt(tcx, t, "core", "Waker"))
+}

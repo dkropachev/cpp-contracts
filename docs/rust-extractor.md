@@ -228,3 +228,20 @@ resume edge. It consumes the permission on the selected call and revisits
 each loop with both possible permission states. It checks neither cancellation
 edges nor the implementation of the reservation. These graph checks leave
 the scalar and progress verdicts unchanged.
+
+## Guarded enum transitions
+
+The optional `guarded_take` observation relates a single core `mem::take`
+of a local enum through a standard mutex guard to an immediate discriminant
+switch and boolean returns. For each variant the adapter follows direct
+moves, distinguishes restoration from constructing a new value, and tracks
+one write through the original guard. For a moved `Option<Waker>` field it
+records separate Some and None paths and counts direct consuming wake calls
+on the extracted waker. A separate `constructor` observation identifies a
+zero-argument, single-block enum constructor, including a derived default.
+
+The path set overapproximates compiler cleanup flags. Loops, ambiguous guard
+origins and more than 4096 block visits disable this observation. It covers
+normal successors only and does not prove what other calls do, what the
+new variant contains, or how the mutex orders separate threads. Paths are
+bound to the compiler receipt and do not confer a scalar proof verdict.
