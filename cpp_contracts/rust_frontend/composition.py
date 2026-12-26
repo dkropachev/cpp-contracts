@@ -32,8 +32,40 @@ def _check_leaf(unit):
             or any(p["type"]["kind"] not in ("integer", "bool") for p in unit["parameters"])
             or unit["result_type"]["kind"] not in ("integer", "bool")):
         raise _Unresolved("callee needs a checked effect or projection model")
-    if any(n["op"] != "literal" or n["value"] is not True for n in unit["contract"]["requires"]):
-        raise _Unresolved("callee precondition requires a call-site proof")
+
+
+def _precondition(node, arguments, source):
+    """Translate exact comparisons to guards only when the operands fit one machine type."""
+    def argument(expr):
+        if expr["op"] == "to-math":
+            expr = expr["value"]
+        if expr["op"] == "symbol":
+            return arguments[expr["name"]]
+        return None
+
+    def operand(expr, ty):
+        arg = argument(expr)
+        if arg is not None and arg["type"] == ty:
+            return deepcopy(arg)
+        if expr["op"] == "literal" and type(expr["value"]) is int and ty["kind"] == "integer":
+            limit = 1 << (ty["bits"] - int(ty["signed"]))
+            if (-limit if ty["signed"] else 0) <= expr["value"] < limit:
+                return {"id": "", "op": "literal", "source": source, "type": ty, "value": expr["value"]}
+        raise _Unresolved("callee precondition needs a wider call-site comparison")
+
+    op = node["op"]
+    if op in ("&&", "||"):
+        left, right = (_precondition(node[key], arguments, source) for key in ("left", "right"))
+    elif op in ("==", "!=", "<", ">", "<=", ">="):
+        ref = argument(node["left"]) or argument(node["right"])
+        if ref is None:
+            raise _Unresolved("callee precondition requires a scalar comparison")
+        left, right = (operand(node[key], ref["type"]) for key in ("left", "right"))
+    else:
+        raise _Unresolved("unsupported callee precondition at call site")
+    return {"id": "", "op": "binary", "operator": op, "source": source, "type": node["type"],
+            "left": left, "right": right, "requires": [], "outcomes": ["normal"],
+            "domain": {"arithmetic": "non-arithmetic", "overflow": "not-applicable", "type": node["type"]}}
 
 
 def _expand(unit, definitions):
@@ -69,7 +101,15 @@ def _expand(unit, definitions):
             body = _replace(leaf["body"], params, {})
             # Each return continues with the value on that path. A discarded
             # value still has to pass every guard on its way to the return.
-            return visit(body, results, node)
+            checked = visit(body, results, node)
+            arguments = {p["name"]: arg for p, arg in zip(leaf["parameters"], args)}
+            for requirement in reversed(leaf["contract"]["requires"]):
+                if requirement["op"] == "literal" and requirement["value"] is True:
+                    continue
+                condition = _precondition(requirement, arguments, node["source"])
+                checked = {"id": "", "op": "assert", "source": node["source"], "type": result_type,
+                           "condition": condition, "failure": "panic", "then": checked}
+            return checked
         if op == "return":
             value = _replace(node["value"], None, results)
             if continuation is not None:

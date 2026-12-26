@@ -30,6 +30,15 @@ pub fn positive(x: u32) -> u32 { x }
 
 #[contract(ensures(result == x))]
 pub fn unchecked(x: u32) -> u32 { positive(x) }
+
+#[contract(ensures(result == x))]
+pub fn checked(x: u32) -> u32 { if x == 0 { 0 } else { positive(x) } }
+
+#[contract(requires(x + 1 > 1), ensures(result == x))]
+pub fn complex(x: u32) -> u32 { x }
+
+#[contract(ensures(result == x))]
+pub fn unsupported(x: u32) -> u32 { complex(x) }
 """
 
 
@@ -59,7 +68,10 @@ class RustCompositionTests(unittest.TestCase):
         self.assertFalse(caller["dependencies"][0]["used_as_axiom"])
         with self.assertRaisesRegex(SharedUnsupported, "checked callee"):
             generate_from_unit(caller, self.root / "unchecked", self.root, self.root)
-        self.assertIn("call-site proof", self.units["unchecked"]["unsupported_reason"])
+        guard = self.units["unchecked"]["body"]["statements"][0]
+        self.assertEqual(guard["op"], "assert")
+        self.assertEqual(guard["condition"]["operator"], ">")
+        self.assertIn("precondition", self.units["unsupported"]["unsupported_reason"])
         self.assertEqual(self.units["discarded"]["body"]["statements"][0]["op"], "assert")
         self.assertEqual(_local_call_proofs(caller, {}, "full"), {})
 

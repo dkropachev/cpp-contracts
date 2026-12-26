@@ -94,9 +94,12 @@ the extractor uses a dedicated `cpp-contracts-target` child for its builds.
   before an exit or encountering a symbolic loop condition reports
   `unsupported`. The source receipt records the actual expansion count.
 - A direct call to a local, monomorphic scalar leaf can be checked when the
-  leaf has a ready contract, unconditional entry, no dependencies, no
+  leaf has a ready contract, no dependencies, no
   projections and an empty footprint. The frontend substitutes actual
   arguments into the leaf body and continues each return path separately.
+  Each nontrivial entry requirement becomes a guard on the path to the
+  call. Supported guards compare scalar arguments and representable integer
+  constants at a common width, optionally joined with `&&` or `||`.
   It keeps assertions even for discarded results. Each expanded path records
   the call span, argument digest and the identity and fingerprints of the
   callee. The statement budget is 4096 per expanded caller.

@@ -85,8 +85,11 @@ class RustSourceProofTests(unittest.TestCase):
                     driver_binary=ROOT / "rust/driver/target/debug/cpp-contracts-rustc-driver",
                 )
 
+            unchecked = next(u for u in extract()["profiles"][0]["units"]
+                             if u["qualified_name"].endswith("::unchecked"))
             report = assess_shared_source(extract, ROOT / "environment/toolchain.lock.json",
-                                          root / "assessment", TOOLS)
+                                          root / "assessment", TOOLS,
+                                          counterexamples={unchecked["target_id"]: [0]})
             functions = {item["qualified_name"].split("::")[-1]: item
                          for item in report["profiles"][0]["functions"]}
             caller = functions["caller"]
@@ -98,7 +101,9 @@ class RustSourceProofTests(unittest.TestCase):
             self.assertEqual(proof["evidence_stages"], leaf["evidence_stages"])
             self.assertEqual(caller["outcome"], "unproved")
             self.assertEqual(functions["discarded"]["outcome"], "unsupported")
-            self.assertEqual(functions["unchecked"]["outcome"], "unsupported")
+            self.assertEqual(functions["unchecked"]["outcome"], "violated")
+            self.assertEqual(functions["checked"]["evidence_stages"]["source_contract"]["status"], "checked")
+            self.assertEqual(functions["unsupported"]["outcome"], "unsupported")
 
     def test_positive_theorems_and_negative_witnesses(self):
         with tempfile.TemporaryDirectory() as directory:
