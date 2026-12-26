@@ -10,8 +10,9 @@ use rustc_span::def_id::DefId;
 use std::collections::BTreeSet;
 use std::sync::{LazyLock, Mutex};
 
-type Uses = BTreeSet<(&'static str, String, String)>;
-static SNAPSHOTS: LazyLock<Mutex<HashMap<LocalDefId, Uses>>> = LazyLock::new(Default::default);
+type Uses = BTreeMap<(&'static str, String, String), Option<DefId>>;
+static SNAPSHOTS: LazyLock<Mutex<HashMap<LocalDefId, (Uses, boundaries::Sites)>>> =
+    LazyLock::new(Default::default);
 
 // Some queries consume MIR before after_analysis (e.g. synthetic closures).
 // Record edges at the provider boundary without stealing or rewriting the body.
@@ -24,20 +25,24 @@ pub(super) fn install(config: &mut interface::Config) {
             let body = original(tcx, local);
             let mut edges = Edges {
                 tcx,
-                uses: BTreeSet::new(),
+                uses: Uses::new(),
+                sites: boundaries::Sites::default(),
             };
             edges.scan(&body.borrow());
-            SNAPSHOTS.lock().unwrap().insert(local, edges.uses);
+            SNAPSHOTS
+                .lock()
+                .unwrap()
+                .insert(local, (edges.uses, edges.sites));
             body
         }
     });
 }
 
-fn id(tcx: TyCtxt<'_>, def: DefId) -> String {
+pub(super) fn id(tcx: TyCtxt<'_>, def: DefId) -> String {
     tcx.def_path_hash(def).0.to_string()
 }
 
-fn name(tcx: TyCtxt<'_>, def: DefId) -> String {
+pub(super) fn name(tcx: TyCtxt<'_>, def: DefId) -> String {
     let path = tcx.def_path_str(def);
     if def.is_local() {
         format!("{}::{path}", tcx.crate_name(def.krate))
@@ -49,20 +54,22 @@ fn name(tcx: TyCtxt<'_>, def: DefId) -> String {
 struct Edges<'tcx> {
     tcx: TyCtxt<'tcx>,
     uses: Uses,
+    sites: boundaries::Sites,
 }
 
 impl<'tcx> Edges<'tcx> {
     fn add(&mut self, kind: &'static str, def: DefId) {
         self.uses
-            .insert((kind, id(self.tcx, def), name(self.tcx, def)));
+            .insert((kind, id(self.tcx, def), name(self.tcx, def)), Some(def));
     }
 
     fn boundary(&mut self, kind: &'static str, detail: String) {
-        self.uses.insert((kind, String::new(), detail));
+        self.uses.insert((kind, String::new(), detail), None);
     }
 
     fn scan(&mut self, body: &Body<'tcx>) {
         let tcx = self.tcx;
+        self.sites.scan(tcx, body);
         for block in body.basic_blocks.iter() {
             match &block.terminator().kind {
                 TerminatorKind::Call { func, .. } | TerminatorKind::TailCall { func, .. } => {
@@ -167,7 +174,8 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
     let function = has_body && matches!(kind, DefKind::Fn | DefKind::AssocFn);
     let mut edges = Edges {
         tcx,
-        uses: BTreeSet::new(),
+        uses: Uses::new(),
+        sites: boundaries::Sites::default(),
     };
     let stage = if !has_body {
         edges.boundary("declaration", name(tcx, def));
@@ -186,7 +194,7 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
         "mir_for_ctfe"
     } else {
         let _ = tcx.mir_drops_elaborated_and_const_checked(local);
-        edges.uses = SNAPSHOTS
+        (edges.uses, edges.sites) = SNAPSHOTS
             .lock()
             .unwrap()
             .remove(&local)
@@ -273,6 +281,16 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
         fields.extend([
             ("docs", Json::Str(docs)),
             ("signature", Json::Str(sig.to_string())),
+            (
+                "unsafe",
+                Json::Bool(sig.skip_binder().safety() == Safety::Unsafe),
+            ),
+            (
+                "abi",
+                Json::Str(sig.skip_binder().abi().as_str().to_string()),
+            ),
+            ("ffi", Json::Bool(!sig.skip_binder().abi().is_rustic_abi())),
+            ("foreign", Json::Bool(tcx.is_foreign_item(def))),
             ("async", Json::Bool(tcx.asyncness(def).is_async())),
             (
                 "return_error",
@@ -295,6 +313,7 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
             "implements",
             method.map_or(Json::Null, |m| Json::Str(id(tcx, m))),
         ),
+        ("boundaries", edges.sites.finish(tcx, local)),
         ("scalar", scalar),
         ("lowering_error", lowering_error),
         (
@@ -303,8 +322,8 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
                 edges
                     .uses
                     .into_iter()
-                    .map(|(kind, target, detail)| {
-                        Json::obj(vec![
+                    .map(|((kind, target, detail), definition)| {
+                        let mut edge = vec![
                             ("kind", Json::Str(kind.into())),
                             (
                                 "target",
@@ -315,7 +334,11 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
                                 },
                             ),
                             ("detail", Json::Str(detail)),
-                        ])
+                        ];
+                        if let ("function-item", Some(def)) = (kind, definition) {
+                            edge.extend(boundaries::callable(tcx, def));
+                        }
+                        Json::obj(edge)
                     })
                     .collect(),
             ),
@@ -401,10 +424,17 @@ pub(super) fn collect(tcx: TyCtxt<'_>) -> Json {
             definitions.push(definition(tcx, local));
         }
     }
-    // Partitioning can consume unoptimized MIR, so force it only after recording all bodies.
+    // Clone while the generic MIR is available. Partitioning can consume it.
+    let dispatch = if env::var_os("CPP_CONTRACTS_RUST_DISPATCH").is_some() {
+        dispatch::collect(tcx)
+    } else {
+        Json::Null
+    };
     Json::obj(vec![
+        ("unsafe_impls", boundaries::unsafe_impls(tcx)),
         ("definitions", Json::Arr(definitions)),
         ("reexports", Json::Arr(exports)),
         ("instances", instances(tcx)),
+        ("dispatch", dispatch),
     ])
 }
