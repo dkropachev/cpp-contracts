@@ -57,6 +57,7 @@ class Clang:
         self.lib = C.CDLL(library)
         self._unit_epochs = {}
         self._translation_units = {}
+        self._kind_spellings = {}
         self._bind("getCString", C.c_char_p, String)
         self._bind("disposeString", None, String)
         self._bind("getClangVersion", String)
@@ -159,7 +160,10 @@ class Clang:
             self.disposeString(value)
 
     def kind(self, cursor):
-        return self.string(self.getCursorKindSpelling(cursor.kind))
+        kind = cursor.kind
+        if kind not in self._kind_spellings:
+            self._kind_spellings[kind] = self.string(self.getCursorKindSpelling(kind))
+        return self._kind_spellings[kind]
 
     def children(self, cursor):
         children = []
