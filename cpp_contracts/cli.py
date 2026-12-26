@@ -15,7 +15,7 @@ def parser():
     result = argparse.ArgumentParser(description=__doc__)
     commands = result.add_subparsers(dest="command", required=True)
     for command in ("inventory", "check", "verify"):
-        sub = commands.add_parser(command)
+        sub = commands.add_parser(command, aliases=("coverage-check",)) if command == "check" else commands.add_parser(command)
         for name in ("source-root", "profiles", "toolchain-lock", "output-directory"):
             sub.add_argument("--" + name, type=Path, required=True)
         if command == "verify":
@@ -110,6 +110,10 @@ def parser():
     sub = commands.add_parser("report")
     sub.add_argument("--run", type=Path, required=True)
     sub.add_argument("--format", choices=("text", "json"), default="text")
+    sub.add_argument("--require-completed", action="store_true",
+                     help="fail closed with exit 2 if the run is running, interrupted, or errored")
+    sub.add_argument("--require-success", action="store_true",
+                     help="fail closed with exit 2 unless the run completed with exit code 0")
     return result
 
 
@@ -689,7 +693,8 @@ def main(argv=None):
     try:
         if options.command == "report":
             from .reports import render_text, summarize
-            result = summarize(options.run)
+            result = summarize(options.run, require_completed=options.require_completed,
+                               require_success=options.require_success)
             print(json.dumps(result, indent=2, sort_keys=True) if options.format == "json" else render_text(result), end="\n" if options.format == "json" else "")
             return result["run"].get("exit_code", 2)
         original = None
@@ -710,7 +715,7 @@ def main(argv=None):
         else:
             root = options.source_root
         run = Run(options.output_directory, root, options.command)
-        if options.command in {"inventory", "check"}:
+        if options.command in {"inventory", "check", "coverage-check"}:
             code = run_source(options, run)
         elif options.command == "verify":
             code = run_verify(options, run)

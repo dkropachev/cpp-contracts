@@ -2,17 +2,35 @@
 
 import re
 
-from .runs import RunError, load_run
+from .runs import RunError, fingerprint, load_run, require_completed_run
 
 
 OUTCOMES = ("proved", "conditional", "violated", "unproved", "unsupported", "tool-error")
 PROFILE_STATES = {"inventoried", "extracted", "checked", "unexamined", "unsupported", "tool-error"}
-KINDS = {"source-inventory", "contract-scaffold", "contract-lint", "annotation-coverage",
-         "checked-verification", "source-contract-assessment", "verification-ir", "ci-baseline", "ci-test-execution",
-         "source-suite-plan", "source-proof-suite", "proof-resource-preflight", "durable-inventory-reference",
-         "shared-verification-input", "shared-verification-report", "incremental-verification-index"}
+WAVE1_ASSESSMENT_KINDS = {
+    "async-entry-assessment",
+    "async-suite-assessment",
+    "preservation-evidence-summary",
+    "preservation-to-codegen-bridge",
+    "abi-linking-boundary-assessment",
+}
+KINDS = {
+    "source-inventory", "contract-scaffold", "contract-lint", "annotation-coverage",
+    "checked-verification", "source-contract-assessment", "verification-ir", "ci-baseline", "ci-test-execution",
+    "source-suite-plan", "source-proof-suite", "proof-resource-preflight", "durable-inventory-reference",
+    "shared-verification-input", "shared-verification-report", "incremental-verification-index",
+} | WAVE1_ASSESSMENT_KINDS
 PROOF_KINDS = {"checked-verification", "source-contract-assessment", "source-proof-suite", "shared-verification-report"}
-INCOMPLETE_OMITTED_KINDS = PROOF_KINDS | {"incremental-verification-index"}
+INCOMPLETE_OMITTED_KINDS = PROOF_KINDS | {"incremental-verification-index"} | WAVE1_ASSESSMENT_KINDS
+
+_OUTCOME_RANK = {
+    "tool-error": 0,
+    "violated": 1,
+    "unsupported": 2,
+    "unproved": 3,
+    "conditional": 4,
+    "proved": 5,
+}
 
 
 def _is_hex64(value):
@@ -23,6 +41,86 @@ def objects(value, field):
     if not isinstance(value, list) or any(not isinstance(row, dict) for row in value):
         raise RunError(field + " must be an array of objects")
     return value
+
+
+def _string_list(value, field):
+    if not isinstance(value, list) or any(not isinstance(item, str) or not item for item in value):
+        raise RunError(field + " must be an array of nonempty strings")
+    return list(value)
+
+
+def _profile_partition(profiles, *, coverage_mode=False):
+    declared = [p["id"] for p in profiles]
+    if coverage_mode:
+        examined = [p["id"] for p in profiles if p["status"] == "inventoried"]
+        unexamined = [p["id"] for p in profiles if p["status"] != "inventoried"]
+    else:
+        examined = [p["id"] for p in profiles if p["status"] in {"inventoried", "extracted", "checked"}]
+        unexamined = [p["id"] for p in profiles if p["status"] == "unexamined"]
+    return {
+        "declared_profiles": declared,
+        "examined_profiles": examined,
+        "unexamined_profiles": unexamined,
+    }
+
+
+def _validate_codegen_bridge(report):
+    allowed = {"unproved", "unsupported", "tool-error"}
+    if report.get("outcome") not in allowed:
+        raise RunError("preservation-to-codegen bridge cannot claim proved or unknown outcome")
+    expected_fp = fingerprint({k: v for k, v in report.items() if k != "bridge_fingerprint"})
+    if report.get("bridge_fingerprint") != expected_fp:
+        raise RunError("preservation-to-codegen bridge fingerprint mismatch")
+
+
+def _validate_abi_boundaries(report):
+    if report.get("outcome") not in {"conditional", "unproved", "unsupported", "tool-error"}:
+        raise RunError("ABI/linking boundary assessment cannot claim proved or unknown outcome")
+    if report.get("unconditional_proved") is not False:
+        raise RunError("ABI/linking boundary assessment cannot claim unconditional proof")
+    manifest = report.get("manifest")
+    if not isinstance(manifest, dict):
+        raise RunError("ABI/linking boundary assessment requires a manifest object")
+    if report.get("manifest_fingerprint") != fingerprint(manifest):
+        raise RunError("ABI/linking boundary manifest fingerprint mismatch")
+    core_keys = (
+        "manifest", "boundaries", "call_edges", "elf_observations",
+        "composition_status", "outcome", "applicability", "unconditional_proved", "blocking_reasons",
+    )
+    if any(k not in report for k in core_keys):
+        raise RunError("ABI/linking boundary assessment is missing required core fields")
+    core_payload = {k: report[k] for k in core_keys}
+    if report.get("report_fingerprint") != fingerprint(core_payload):
+        raise RunError("ABI/linking boundary report fingerprint mismatch")
+
+
+def _function_obligation_locations(profile_id, function):
+    locations = []
+    source = function.get("source") if isinstance(function.get("source"), dict) else None
+    obligations = function.get("obligations")
+    if isinstance(obligations, dict):
+        for name, path in sorted(obligations.items()):
+            if path:
+                locations.append({
+                    "profile_id": profile_id,
+                    "target_id": function.get("target_id"),
+                    "qualified_name": function.get("qualified_name"),
+                    "obligation": name,
+                    "path": path,
+                    "source": source,
+                })
+    elif isinstance(obligations, list):
+        for item in obligations:
+            if isinstance(item, dict):
+                locations.append({
+                    "profile_id": profile_id,
+                    "target_id": function.get("target_id"),
+                    "qualified_name": function.get("qualified_name"),
+                    "obligation": item.get("kind", "obligation"),
+                    "path": item.get("path"),
+                    "source": item.get("source") or source,
+                })
+    return locations
 
 
 def overview(report, ir=None, shared_input=None):
@@ -45,10 +143,102 @@ def overview(report, ir=None, shared_input=None):
     result = {"kind": kind, "status": report.get("status"), "profiles": []}
     if kind == "durable-inventory-reference":
         summary = report["summary"]
-        result.update(source_revision=summary["source_revision"], source_dirty=summary["source_dirty"],
-                      scope=summary["scope"], profiles=summary["profiles"], location=report["location"],
-                      manifest_fingerprint=report["manifest_fingerprint"],
-                      logical_report_sha256=report["logical_report_sha256"], proof_status="unproved")
+        profiles = summary["profiles"]
+        result.update(
+            source_revision=summary["source_revision"],
+            source_dirty=summary["source_dirty"],
+            scope=summary["scope"],
+            profiles=profiles,
+            **_profile_partition(profiles),
+            location=report["location"],
+            manifest_fingerprint=report["manifest_fingerprint"],
+            logical_report_sha256=report["logical_report_sha256"],
+            proof_status="unproved",
+        )
+        return result
+    if kind in {"async-entry-assessment", "async-suite-assessment"}:
+        from .asynchronous.assessment import validate_async_assessment
+        try:
+            validate_async_assessment(report)
+        except Exception as error:
+            raise RunError(str(error)) from error
+        result["profile"] = report["profile"]
+        result["source_revision"] = report["source_revision"]
+        if kind == "async-entry-assessment":
+            result["status"] = report["safety"]["status"]
+            result["function"] = report["function"]
+            result["qualified_name"] = report["qualified_name"]
+            result["safety"] = report["safety"]
+            result["progress"] = report["progress"]
+            result["shard_audit"] = report["shard_audit"]
+            result["dependency_propagation"] = report["dependency_propagation"]
+            result["trace_audit"] = report["trace_audit"]
+        else:
+            result["status"] = "assessed"
+            result["summary"] = report["summary"]
+            result["progress"] = {
+                "status": "unproved",
+                "discharged_by_safety": False,
+                "progress_statuses": dict(report["summary"]["progress_statuses"]),
+            }
+            result["trace_supplement"] = report["trace_supplement"]
+            result["entry_count"] = report["summary"]["entry_count"]
+        return result
+    if kind == "preservation-evidence-summary":
+        from .preservation.check import verify_preservation_summary
+        try:
+            verify_preservation_summary(report)
+        except Exception as error:
+            raise RunError(str(error)) from error
+        compiler_profiles = report["compiler_inputs"]["profiles"]
+        profile_rows = [
+            {"id": p["id"], "status": p["status"], "reason": None}
+            for p in compiler_profiles
+        ]
+        result.update(
+            status=report["outcome"],
+            semantics=report["semantics"],
+            counts=report["counts"],
+            assumptions=report["assumptions"],
+            unsupported_constructs=report["unsupported_constructs"],
+            trusted_bridges=report["trusted_bridges"],
+            propagates_unsupported=report["propagates_unsupported"],
+            profiles=profile_rows,
+            **_profile_partition(profile_rows),
+        )
+        return result
+    if kind == "preservation-to-codegen-bridge":
+        _validate_codegen_bridge(report)
+        pres = report.get("preservation") or {}
+        result.update(
+            status=report["outcome"],
+            profile=report.get("profile_id"),
+            target_id=report.get("target_id"),
+            correspondence_status=report.get("correspondence_status"),
+            source_revision=pres.get("source_revision"),
+            source_dirty=pres.get("source_dirty"),
+            trusted_backend_components=list(report.get("trusted_backend_components", ())),
+            conditional_assumptions=list(report.get("conditional_assumptions", ())),
+            unsupported_observed=list(report.get("unsupported_observed", ())),
+        )
+        return result
+    if kind == "abi-linking-boundary-assessment":
+        _validate_abi_boundaries(report)
+        manifest = report["manifest"]
+        trusted_externals = [
+            item.get("component", item.get("name", str(item))) if isinstance(item, dict) else str(item)
+            for item in manifest.get("trusted_external_components", [])
+        ]
+        result.update(
+            status=report["outcome"],
+            composition_status=report["composition_status"],
+            applicability=report["applicability"],
+            unconditional_proved=False,
+            blocking_reasons=list(report["blocking_reasons"]),
+            boundaries=report["boundaries"],
+            manifest_fingerprint=report["manifest_fingerprint"],
+            trusted_external_components=trusted_externals,
+        )
         return result
     for key in ("schema_version", "semantics", "language", "guarantee_level", "source_to_model",
                 "source_revision", "source_dirty", "proof_scope", "external_assumptions",
@@ -58,6 +248,9 @@ def overview(report, ir=None, shared_input=None):
             result[key] = report[key]
     if "progress" in result and not isinstance(result["progress"], (str, dict)):
         raise RunError("unknown progress record")
+    if isinstance(result.get("progress"), dict):
+        if result["progress"].get("discharged_by_safety_suite") is True or result["progress"].get("discharged_by_safety") is True:
+            raise RunError("safety verification cannot discharge progress")
     if kind == "source-suite-plan":
         if not isinstance(report.get("suite"), dict):
             raise RunError("suite plan requires its declarative suite")
@@ -110,11 +303,15 @@ def overview(report, ir=None, shared_input=None):
             for pid, p in sorted(profiles_map.items())
             if isinstance(p, dict)
         ]
+        result.update(_profile_partition(result["profiles"]))
         result["global_env_fingerprint"] = report.get("global_env_fingerprint")
         return result
     if kind == "contract-scaffold":
         result["created"] = report.get("created", [])
-        result["proof_status"] = report.get("proof_status", "unproved")
+        proof_status = report.get("proof_status", "unproved")
+        if proof_status != "unproved":
+            raise RunError("contract scaffold cannot claim proved status")
+        result["proof_status"] = proof_status
         return result
     if kind == "ci-baseline":
         for key in ("revision", "path", "sha256"):
@@ -132,6 +329,8 @@ def overview(report, ir=None, shared_input=None):
     profiles = objects(report.get("profiles"), "profiles")
     if not profiles or len({p.get("id") for p in profiles if isinstance(p.get("id"), str)}) != len(profiles):
         raise RunError("profiles require distinct string IDs")
+    stage_obligation_locations = []
+    stage_assumptions = set(report.get("external_assumptions") or ())
     for profile in profiles:
         if profile.get("status") not in PROFILE_STATES:
             raise RunError("unknown profile status")
@@ -166,9 +365,18 @@ def overview(report, ir=None, shared_input=None):
                     if "reused" in function:
                         detail["reused"] = function.get("reused")
                     binding = function["binding"]
-                    detail.update(source_revision=binding.get("source_revision"), source_dirty=binding.get("source_dirty"),
-                                  external_assumptions=binding.get("external_assumptions", []),
-                                  checks={key: value.get("status") for key, value in function.get("checks", {}).items()})
+                    fn_assumptions = list(binding.get("external_assumptions", []))
+                    stage_assumptions.update(fn_assumptions)
+                    fn_obligations = _function_obligation_locations(profile["id"], function)
+                    stage_obligation_locations.extend(fn_obligations)
+                    detail.update(
+                        source_revision=binding.get("source_revision"),
+                        source_dirty=binding.get("source_dirty"),
+                        external_assumptions=fn_assumptions,
+                        trusted_assumptions=fn_assumptions,
+                        obligation_locations=fn_obligations,
+                        checks={key: value.get("status") for key, value in function.get("checks", {}).items()},
+                    )
                     if "evidence_stages" in function:
                         detail["evidence_stages"] = function["evidence_stages"]
                     if kind == "shared-verification-report":
@@ -208,6 +416,14 @@ def overview(report, ir=None, shared_input=None):
                             detail.update(dependency_status="not-recorded", dependencies=[])
                     row["functions"].append(detail)
         result["profiles"].append(row)
+    partition = _profile_partition(result["profiles"], coverage_mode=(kind == "annotation-coverage"))
+    result.update(partition)
+    if kind in PROOF_KINDS:
+        result["trusted_assumptions"] = {
+            "trusted_components": list(report.get("trusted_components") or ()),
+            "external_assumptions": sorted(stage_assumptions),
+        }
+        result["obligation_locations"] = stage_obligation_locations
     if kind == "contract-lint":
         contracts = objects(report.get("contracts"), "contracts")
         by_profile = {p["id"]: p for p in result["profiles"]}
@@ -216,19 +432,321 @@ def overview(report, ir=None, shared_input=None):
         for contract in contracts:
             if contract.get("profile_id") not in by_profile or contract.get("status") not in {"pending", "ready"}:
                 raise RunError("contract has unknown profile or annotation state")
+            if contract.get("proof_status", "unproved") != "unproved":
+                raise RunError("contract lint cannot claim proved status")
             by_profile[contract["profile_id"]]["annotations"][contract["status"]] += 1
     if kind == "annotation-coverage":
+        proof_status = report.get("proof_status", "unproved")
+        if proof_status != "unproved":
+            raise RunError("annotation coverage cannot claim proved status")
+        for key in ("declared_profiles", "examined_profiles", "unexamined_profiles"):
+            if key in report:
+                supplied = _string_list(report[key], key)
+                if supplied != partition[key]:
+                    raise RunError(f"annotation coverage {key} differs from profile statuses")
         result["annotation_completeness"] = report.get("annotation_completeness")
         result["counts"] = report.get("counts")
         result["whole_library_status"] = report.get("whole_library_status")
-        result["proof_status"] = report.get("proof_status", "unproved")
+        result["proof_status"] = proof_status
     if "diagnostics" in report:
         result["diagnostics"] = objects(report["diagnostics"], "diagnostics")
     return result
 
 
-def summarize(directory):
-    manifest, artifacts = load_run(directory)
+def _collect_provenance(stages):
+    revisions = []
+    dirty = None
+    declared, examined, unexamined = [], [], []
+    trusted_components = set()
+    external_assumptions = set()
+    obligation_locations = []
+    dep_statuses = {}
+    for stage in stages:
+        rev = stage.get("source_revision")
+        if isinstance(rev, str) and rev and rev not in revisions:
+            revisions.append(rev)
+        if stage.get("source_dirty") is True:
+            dirty = True
+        elif stage.get("source_dirty") is False and dirty is None:
+            dirty = False
+        for pid in stage.get("declared_profiles", ()):
+            if pid not in declared:
+                declared.append(pid)
+        for pid in stage.get("examined_profiles", ()):
+            if pid not in examined:
+                examined.append(pid)
+        for pid in stage.get("unexamined_profiles", ()):
+            if pid not in unexamined:
+                unexamined.append(pid)
+        for comp in stage.get("trusted_components", ()):
+            trusted_components.add(str(comp))
+        for comp in stage.get("trusted_backend_components", ()):
+            trusted_components.add(str(comp))
+        for comp in stage.get("trusted_bridges", ()):
+            trusted_components.add(str(comp))
+        for comp in stage.get("trusted_external_components", ()):
+            trusted_components.add(str(comp))
+        for assumption in stage.get("external_assumptions", ()):
+            external_assumptions.add(str(assumption))
+        for assumption in stage.get("conditional_assumptions", ()):
+            external_assumptions.add(str(assumption))
+        if isinstance(stage.get("assumptions"), dict):
+            for assumption in stage["assumptions"].get("external_assumptions", ()):
+                external_assumptions.add(str(assumption))
+        if isinstance(stage.get("trusted_assumptions"), dict):
+            for comp in stage["trusted_assumptions"].get("trusted_components", ()):
+                trusted_components.add(str(comp))
+            for assumption in stage["trusted_assumptions"].get("external_assumptions", ()):
+                external_assumptions.add(str(assumption))
+        obligation_locations.extend(stage.get("obligation_locations", ()))
+        for prof in stage.get("profiles", ()):
+            for fn in prof.get("functions", ()):
+                frev = fn.get("source_revision")
+                if isinstance(frev, str) and frev and frev not in revisions:
+                    revisions.append(frev)
+                if fn.get("source_dirty") is True:
+                    dirty = True
+                elif fn.get("source_dirty") is False and dirty is None:
+                    dirty = False
+                key = f"{prof['id']}:{fn.get('target_id')}"
+                dep_statuses[key] = fn.get("dependency_status", "not-recorded")
+    unexamined = [pid for pid in unexamined if pid not in examined]
+    if not dep_statuses:
+        dep_overall = "not-recorded"
+    elif any(v in {"unsupported", "incomplete"} for v in dep_statuses.values()):
+        dep_overall = "incomplete"
+    elif all(v == "extracted" for v in dep_statuses.values()):
+        dep_overall = "extracted"
+    else:
+        dep_overall = "not-recorded"
+    return {
+        "source_revision": revisions[0] if len(revisions) == 1 else (revisions if revisions else None),
+        "source_dirty": dirty,
+        "declared_profiles": declared,
+        "examined_profiles": examined,
+        "unexamined_profiles": unexamined,
+        "trusted_assumptions": {
+            "trusted_components": sorted(trusted_components),
+            "external_assumptions": sorted(external_assumptions),
+        },
+        "obligation_locations": obligation_locations,
+        "dependency_status": {
+            "overall": dep_overall,
+            "functions": dep_statuses,
+        },
+    }
+
+
+def combine_reports(
+    *,
+    coverage=None,
+    verification=None,
+    ir=None,
+    shared_input=None,
+    async_assessment=None,
+    preservation_summary=None,
+    codegen_bridge=None,
+    abi_boundaries=None,
+    profile=None,
+):
+    """Combine validated component reports without promoting coverage or safety claims."""
+    if all(item is None for item in (coverage, verification, async_assessment,
+                                      preservation_summary, codegen_bridge, abi_boundaries)):
+        raise RunError("combine_reports requires at least one report component")
+
+    stages = []
+    coverage_view = None
+    if coverage is not None:
+        if coverage.get("kind") != "annotation-coverage":
+            raise RunError("coverage argument must be an annotation-coverage report")
+        coverage_view = overview(coverage)
+        stages.append(coverage_view)
+
+    verification_view = None
+    if verification is not None:
+        if verification.get("kind") not in PROOF_KINDS:
+            raise RunError("verification argument must be a proof report kind")
+        verification_view = overview(verification, ir=ir, shared_input=shared_input)
+        stages.append(verification_view)
+
+    async_view = None
+    if async_assessment is not None:
+        if async_assessment.get("kind") not in {"async-entry-assessment", "async-suite-assessment"}:
+            raise RunError("async_assessment must be an async-entry-assessment or async-suite-assessment")
+        async_view = overview(async_assessment)
+        stages.append(async_view)
+
+    preservation_view = None
+    if preservation_summary is not None:
+        if preservation_summary.get("kind") != "preservation-evidence-summary":
+            raise RunError("preservation_summary must be a preservation-evidence-summary")
+        preservation_view = overview(preservation_summary)
+        stages.append(preservation_view)
+
+    bridge_view = None
+    if codegen_bridge is not None:
+        if codegen_bridge.get("kind") != "preservation-to-codegen-bridge":
+            raise RunError("codegen_bridge must be a preservation-to-codegen-bridge")
+        bridge_view = overview(codegen_bridge)
+        stages.append(bridge_view)
+
+    abi_view = None
+    if abi_boundaries is not None:
+        if abi_boundaries.get("kind") != "abi-linking-boundary-assessment":
+            raise RunError("abi_boundaries must be an abi-linking-boundary-assessment")
+        abi_view = overview(abi_boundaries)
+        stages.append(abi_view)
+
+    # Check source_revision consistency across supplied stages (ignore None).
+    explicit_revs = []
+    for stage in stages:
+        rev = stage.get("source_revision")
+        if isinstance(rev, str) and rev:
+            explicit_revs.append(rev)
+        for prof in stage.get("profiles", ()):
+            for fn in prof.get("functions", ()):
+                frev = fn.get("source_revision")
+                if isinstance(frev, str) and frev:
+                    explicit_revs.append(frev)
+    unique_revs = sorted(set(explicit_revs))
+    if len(unique_revs) > 1:
+        raise RunError("combined reports disagree on source_revision: " + ", ".join(unique_revs))
+
+    provenance = _collect_provenance(stages)
+    selected_profile = profile
+    if selected_profile is None:
+        if len(provenance["examined_profiles"]) == 1:
+            selected_profile = provenance["examined_profiles"][0]
+        elif async_view is not None:
+            selected_profile = async_view.get("profile")
+        elif bridge_view is not None:
+            selected_profile = bridge_view.get("profile")
+
+    # Never promote ready/coverage or supplementary assessments to proved.
+    proof_status = "unproved"
+    if verification_view is not None:
+        raw_status = verification_view.get("status")
+        proof_status = raw_status if raw_status in OUTCOMES else "unproved"
+
+    # Conservative downgrade if any attached assessment has a stronger failure/blocking outcome.
+    def _downgrade(current, candidate):
+        if candidate not in _OUTCOME_RANK:
+            return current
+        return candidate if _OUTCOME_RANK[candidate] < _OUTCOME_RANK[current] else current
+
+    if preservation_view is not None:
+        if preservation_view["status"] == "tool-error":
+            proof_status = _downgrade(proof_status, "tool-error")
+        elif preservation_view["propagates_unsupported"]:
+            proof_status = _downgrade(proof_status, "unsupported")
+        else:
+            proof_status = _downgrade(proof_status, "unproved")
+    if bridge_view is not None:
+        proof_status = _downgrade(proof_status, bridge_view["status"])
+    if abi_view is not None:
+        proof_status = _downgrade(proof_status, abi_view["status"])
+    if async_view is not None:
+        if async_view["kind"] == "async-entry-assessment":
+            if async_view["shard_audit"].get("has_violations"):
+                proof_status = _downgrade(proof_status, "violated" if async_view["status"] == "violated" else "unproved")
+            elif async_view["status"] in {"unsupported", "unproved", "violated", "tool-error", "conditional"}:
+                proof_status = _downgrade(proof_status, async_view["status"])
+            elif async_view["status"] == "incomplete":
+                proof_status = _downgrade(proof_status, "unproved")
+        else:
+            summary = async_view["summary"]
+            if summary.get("shard_violation_entries", 0) > 0:
+                proof_status = _downgrade(proof_status, "unproved")
+            if summary.get("propagated_unsupported_entries", 0) > 0:
+                proof_status = _downgrade(proof_status, "unsupported")
+            elif summary.get("propagated_incomplete_entries", 0) > 0:
+                proof_status = _downgrade(proof_status, "unproved")
+
+    premises = []
+    if verification_view is not None and isinstance(verification_view.get("progress"), dict):
+        premises.extend(verification_view["progress"].get("premises", ()))
+    if async_view is not None and isinstance(async_view.get("progress"), dict):
+        premises.extend(async_view["progress"].get("premises", ()))
+
+    proof_outcomes_total = {outcome: 0 for outcome in OUTCOMES}
+    annotations_total = {"pending": 0, "ready": 0}
+    if verification_view is not None:
+        for prof in verification_view["profiles"]:
+            for outcome, count in prof.get("proof_outcomes", {}).items():
+                proof_outcomes_total[outcome] += count
+            for state, count in prof.get("annotations", {}).items():
+                annotations_total[state] += count
+
+    dep_status = dict(provenance["dependency_status"])
+    incomplete_deps = []
+    if async_view is not None and async_view["kind"] == "async-entry-assessment":
+        eff = async_view["dependency_propagation"].get("effective_closure_status")
+        if eff in {"unsupported", "incomplete"}:
+            incomplete_deps.append({"source": "async-entry-assessment", "status": eff})
+    if preservation_view is not None and preservation_view["unsupported_constructs"]:
+        incomplete_deps.append({
+            "source": "preservation-evidence-summary",
+            "count": len(preservation_view["unsupported_constructs"]),
+        })
+    if incomplete_deps:
+        dep_status["overall"] = "incomplete"
+        dep_status["incomplete_or_unsupported"] = incomplete_deps
+
+    return {
+        "schema_version": 1,
+        "kind": "combined-contract-report",
+        "source_revision": unique_revs[0] if unique_revs else None,
+        "source_dirty": provenance["source_dirty"],
+        "profile": selected_profile,
+        "declared_profiles": provenance["declared_profiles"],
+        "examined_profiles": provenance["examined_profiles"],
+        "unexamined_profiles": provenance["unexamined_profiles"],
+        "coverage": (
+            {
+                "status": coverage_view["status"],
+                "annotation_completeness": coverage_view["annotation_completeness"],
+                "counts": coverage_view.get("counts"),
+                "whole_library_status": coverage_view.get("whole_library_status"),
+                "declared_profiles": coverage_view["declared_profiles"],
+                "examined_profiles": coverage_view["examined_profiles"],
+                "unexamined_profiles": coverage_view["unexamined_profiles"],
+                "proof_status": "unproved",
+            }
+            if coverage_view is not None
+            else None
+        ),
+        "proof": {
+            "status": proof_status,
+            "proof_outcomes": proof_outcomes_total,
+            "annotations": annotations_total,
+            "profiles": verification_view["profiles"] if verification_view is not None else [],
+        },
+        "progress": {
+            "status": "unproved",
+            "discharged_by_safety": False,
+            "premises": sorted(set(str(p) for p in premises)),
+        },
+        "trusted_assumptions": provenance["trusted_assumptions"],
+        "obligation_locations": provenance["obligation_locations"],
+        "dependency_status": dep_status,
+        "async_assessment": async_view,
+        "preservation_summary": preservation_view,
+        "codegen_bridge": bridge_view,
+        "abi_boundaries": abi_view,
+        "limits": [
+            "annotation readiness and coverage are strictly separate from proof outcomes",
+            "safety verification does not discharge progress or termination",
+            "unexamined profiles have no completeness or proof claim",
+            "combining historical reports does not revalidate current source",
+        ],
+    }
+
+
+def summarize(directory, *, require_completed=False, require_success=False):
+    if require_completed or require_success:
+        manifest, artifacts = require_completed_run(directory, require_success=require_success)
+    else:
+        manifest, artifacts = load_run(directory)
     omitted = [name for name, report in artifacts.items()
                if manifest["state"] != "completed" and report.get("kind") in INCOMPLETE_OMITTED_KINDS]
     artifacts = {name: report for name, report in artifacts.items() if name not in omitted}
@@ -239,6 +757,7 @@ def summarize(directory):
     return {"schema_version": 1, "kind": "contract-work-report", "run": manifest,
             "evidence_state": "recorded-not-revalidated" if manifest["state"] == "completed" else "incomplete-run",
             "current_source_status": "not-revalidated", "current_proof_status": "unproved",
+            "provenance": _collect_provenance(stages),
             "limits": ["reading a report does not rerun extraction or proof checking",
                        "digests detect artifact changes; they do not prove semantic correctness or authenticity",
                        "annotation readiness and coverage are separate from proof outcomes",
@@ -272,6 +791,35 @@ def render_text(report):
                          + ", proof_status=" + str(stage.get("proof_status", "unproved")))
             if isinstance(stage.get("counts"), dict):
                 lines.append("  coverage counts: " + ", ".join(f"{k}={v}" for k, v in stage["counts"].items()))
+            lines.append("  declared profiles: " + ", ".join(stage.get("declared_profiles", [])))
+            lines.append("  examined profiles: " + ", ".join(stage.get("examined_profiles", [])))
+            lines.append("  unexamined profiles: " + ", ".join(stage.get("unexamined_profiles", [])))
+        if stage["kind"] in {"async-entry-assessment", "async-suite-assessment"}:
+            lines.append("  profile: " + str(stage.get("profile")))
+            if stage["kind"] == "async-suite-assessment":
+                summary = stage.get("summary", {})
+                lines.append(
+                    f"  async entries: {summary.get('entry_count', 0)}, "
+                    f"shard_violations={summary.get('shard_violation_entries', 0)}, "
+                    f"trace_mismatches={summary.get('trace_mismatch_count', 0)}"
+                )
+        if stage["kind"] == "preservation-evidence-summary":
+            counts = stage.get("counts", {})
+            lines.append(
+                f"  preservation: semantics={stage.get('semantics')}, "
+                f"functions={counts.get('total_functions', 0)}, "
+                f"unsupported={len(stage.get('unsupported_constructs', []))}"
+            )
+        if stage["kind"] == "preservation-to-codegen-bridge":
+            lines.append(
+                f"  codegen bridge: profile={stage.get('profile')}, target={stage.get('target_id')}, "
+                f"correspondence={stage.get('correspondence_status')}"
+            )
+        if stage["kind"] == "abi-linking-boundary-assessment":
+            lines.append(
+                f"  abi boundaries: composition={stage.get('composition_status')}, "
+                f"applicability={stage.get('applicability')}, unconditional_proved=False"
+            )
         if stage["kind"] == "ci-test-execution":
             suite_label = str(stage.get("suite"))
             if stage.get("proof_selection"):
