@@ -120,7 +120,7 @@ def check_scalar_body(unit):
     _check_scalar_boundary(unit)
     for output in [None, *_mutable_inputs(unit)]:
         SharedSerialize(unit, output).code(unit["body"])
-        SharedEmit(unit, output).code(unit["body"])
+        SharedEmit(unit, output).function_body(unit["body"])
 
 
 def check_unit_supported(unit, *, callee_proofs=None):
@@ -333,6 +333,16 @@ class SharedEmit:
     def __init__(self, unit, output=None):
         self.output = output
         self.parameters = {p["id"]: "p" + str(i) for i, p in enumerate(unit["parameters"])}
+        self.shifts = {}
+
+    def function_body(self, body):
+        # Reuse a single case split when a signed shift feeds several MIR
+        # expressions. Only a total, constant-count shift of an immutable
+        # input is eligible. Guards still execute in the original order.
+        stmt = body["statements"][0] if body["op"] == "scope" else body
+        code = self.code(stmt)
+        declarations = "".join(f"let {name} = {expr};\n" for expr, name in self.shifts.items())
+        return "{\n" + declarations + code + "\n}"
 
     def expr(self, node):
         op = node["op"]
@@ -402,8 +412,11 @@ class SharedEmit:
                     suffix = rattle_type(node["type"])
                     mask = f"{(1 << width) - 1}{suffix}"
                     sign = f"{1 << (width - 1)}{suffix}"
-                    return (f"(if {left} < {sign} {{ {left} >> {count} }} "
-                            f"else {{ {mask} ^ (({mask} ^ {left}) >> {count}) }})")
+                    shift = (f"(if {left} < {sign} {{ {left} >> {count} }} "
+                             f"else {{ {mask} ^ (({mask} ^ {left}) >> {count}) }})")
+                    if node["left"]["op"] == "parameter" and node["right"]["op"] == "literal":
+                        return self.shifts.setdefault(shift, f"shift_{len(self.shifts)}")
+                    return shift
                 return f"({left} {operator} {count})"
             if operator in {"<", "<=", ">", ">="} and node["left"]["type"].get("signed"):
                 ty = node["left"]["type"]
@@ -666,7 +679,7 @@ def generate_from_unit(unit, directory, rattle_root, antt_root, *, callee_proofs
     """Write a fresh Rattle + AnTT project for a validated shared VerificationUnit."""
     check_unit_supported(unit, callee_proofs=callee_proofs)
     serialized = SharedSerialize(unit).code(unit["body"])
-    executable = SharedEmit(unit).code(unit["body"])
+    executable = SharedEmit(unit).function_body(unit["body"])
     names = {p["name"]: "p" + str(i) for i, p in enumerate(unit["parameters"])}
     parameters = list(names.values())
     arguments = " ".join(parameters)
@@ -705,14 +718,14 @@ from std.Path use ◌≡◌
     states = []
     for i, parameter in enumerate(_mutable_inputs(unit)):
         state = SharedSerialize(unit, parameter).code(unit["body"])
-        states.append((parameter, SharedEmit(unit, parameter).code(unit["body"])))
+        states.append((parameter, SharedEmit(unit, parameter).function_body(unit["body"])))
         specs += f"abbrev pub state_program_{i} : Code\nstate_program_{i} = {state}\n"
         specs += f"abbrev pub state_{i} : {'ℕ → ' * len(parameters)}ℕ\n"
         specs += f"state_{i} {arguments} = run state_program_{i} (λ index. {environment})\n"
         serialized += state
     needs_bit_laws = any(token in serialized for token in ("(mask ", "(union_bits ", "(xor_bits ", "(arithmetic_right "))
     needs_bit_laws |= "bit_" in pre or "bit_" in post
-    absorption = ("(union_bits " in serialized or "bit_or" in post) and "bit_and" in post
+    absorption = "(bit_and (bit_or " in post or ("(union_bits " in serialized and "(bit_and (state_" in post)
     obligations = imports
     if absorption:
         obligations += "from native.Bits use eq_of_test_bit-eq, digit_laws\n"

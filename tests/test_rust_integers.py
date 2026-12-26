@@ -32,6 +32,23 @@ pub fn wrap_{kind}(x: {kind}) -> {kind} {{
 
 
 class RustIntegerTests(unittest.TestCase):
+    def test_signed_shift_is_shared_across_multiple_uses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = make_workspace(root)
+            (root / "src/lib.rs").write_text("""
+use cpp_contracts_macros::contract;
+#[contract(ensures(result == 0))]
+pub fn twice(x: i64) -> i64 { let sign = x >> 63; sign ^ sign }
+""")
+            bundle = extract_rust_shared_input(manifest, package="machine_widths")
+            unit, = bundle["profiles"][0]["units"]
+            generate_from_unit(unit, root / "p", root, root)
+            code = (root / "p/src/main.rt").read_text()
+            self.assertEqual(code.count("if p0 <"), 1)
+            self.assertIn("return (shift_0 ^ shift_0)", code)
+            self.assertIn("63u32 < 64u32", code)
+
     def test_machine_literal_ranges_and_target_width(self):
         for width in (8, 16, 32, 64, 128):
             for signed in (True, False):
