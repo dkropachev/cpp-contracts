@@ -6,8 +6,13 @@ from pathlib import Path
 
 from cpp_contracts.inventory.extract import digest
 from cpp_contracts.verification.check import invoke, snapshot
-from cpp_contracts.verification.backend import BackendConfig, validate_verdict_action_graph
+from cpp_contracts.verification.backend import BackendConfig, backend_identity, validate_verdict_action_graph
 
+from .bridge import (
+    BACKEND_ASSUMPTIONS, CONDITIONAL_ASSUMPTIONS, REQUIRED_PENDING,
+    SUPPORTED_TRANSFORMATIONS, TRUSTED_BACKEND_COMPONENTS, UNSUPPORTED_TRANSFORMATIONS,
+    connect_preservation_to_codegen, extract_optimization_flags,
+)
 from .observation import check_observation, require_current_observation
 from .theorem import verdict_mir
 from .program import check_program, require_current_program
@@ -153,16 +158,12 @@ def assess(source_root, compilation_database, profiles, toolchain_lock, output_d
               "source_inputs": {"source_root": str(Path(source_root).resolve()),
                   "compilation_database": str(Path(compilation_database).resolve()),
                   "profiles": str(Path(profiles).resolve()), "toolchain_lock": str(Path(toolchain_lock).resolve())},
-              "required_pending": ["checked source/AST-to-compiler-MIR composition",
-                  "inspectable build-theorem instantiation for emitted bytes",
-                  "nontrivial entry/process claim reaching the selected source target",
-                  "ABI/link/runtime/process composition", "accepted toolchain and dependency integration"],
-              "trusted_components": ["Clang/extraction and declared semantics", "pinned Rattle driver/frontend/backend implementation",
-                  "AnTT elaborator/kernels/native nat, list, char and string", "Bazel action graph, filesystem publication and digest implementation"],
-              "backend_assumptions": [
-                  "dev and o3 presets select pinned compiler policy with whole-build fallback disabled",
-                  "function-level generator declines remain possible; actual --notes replay diagnostics are retained separately",
-                  "pinned target is x86-64/Linux; artifact-specific backend refinement remains unproved"],
+              "supported_transformations": [dict(item) for item in SUPPORTED_TRANSFORMATIONS],
+              "unsupported_transformations": [dict(item) for item in UNSUPPORTED_TRANSFORMATIONS],
+              "required_pending": list(REQUIRED_PENDING),
+              "trusted_components": list(TRUSTED_BACKEND_COMPONENTS),
+              "backend_assumptions": list(BACKEND_ASSUMPTIONS),
+              "conditional_assumptions": list(CONDITIONAL_ASSUMPTIONS),
               "progress": "no source termination or async completion claim"}
     lock = json.loads(Path(toolchain_lock).read_text())
     try:
@@ -177,6 +178,7 @@ def assess(source_root, compilation_database, profiles, toolchain_lock, output_d
                             source_directory, selected_tools, strategy=strategy, **options)
             report["source_examination"] = "see per-configuration profile states"
             configuration = {"preset": preset, "outcome": "unproved",
+                             "optimization_policy": {**identity["backend"], "target_architecture": "x86_64-linux"},
                              "source_report": str(source_directory / "report.json"),
                              "source_report_sha256": sha256(source_directory / "report.json"),
                              "input_ir_sha256": sha256(source_directory / "input-ir.json"),
@@ -209,6 +211,14 @@ def assess(source_root, compilation_database, profiles, toolchain_lock, output_d
                         checked = backend["artifacts"]["checked"]
                         if checked["sha256"] != function["checks"]["ir_to_rattle_mir"]["artifacts"]["bazel-bin/checked"]:
                             raise BackendError("executable changed after shared verification")
+                        backend["optimization_flags"] = extract_optimization_flags(backend["action"], preset)
+                        if "verified_mir" in backend["artifacts"]:
+                            theorems = backend["artifacts"]["verified_mir"]["layer_match"]["theorems"]
+                            backend["compiler_version"] = theorems[0]["compiler"]
+                        backend["artifact_digests"] = {
+                            name: item["sha256"] for name, item in sorted(backend["artifacts"].items())
+                            if isinstance(item, dict) and "sha256" in item
+                        }
                         backend["observation"] = check_observation(
                             project, checked["file"], strategy.entry, selected_tools, capture / "observation")
         ast_tools = AnTTTools(tools.antt_root, tools.antt, tools.antt_core, tools.timeout)
@@ -232,6 +242,17 @@ def assess(source_root, compilation_database, profiles, toolchain_lock, output_d
         if implementation_identity() != report["implementation"]:
             raise BackendError("codegen implementation changed")
         require_current_artifacts(report)
+        bridges = []
+        if report["configurations"]:
+            for profile in report["configurations"][0]["profiles"]:
+                if profile["status"] == "unexamined":
+                    continue
+                for function in profile["functions"]:
+                    bridges.append(connect_preservation_to_codegen(
+                        preservation, report, profile_id=profile["id"], target_id=function["target_id"],
+                        expected_presets=("dev", "o3"),
+                    ))
+        report["preservation_bridges"] = bridges
     except (OSError, ValueError, KeyError, TypeError) as error:
         report.update(outcome="tool-error", reason=type(error).__name__ + ": " + str(error))
     (directory / "report.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -245,11 +266,17 @@ def require_current_artifacts(report):
     if implementation_identity() != report["implementation"]:
         raise BackendError("codegen implementation changed")
     dev_programs = {}
+    seen_presets = set()
     seen_ir_hashes, seen_contract_hashes = set(), set()
     for configuration in report["configurations"]:
         preset = configuration["preset"]
         if preset not in {"dev", "o3"}:
             raise BackendError("unsupported backend preset in report")
+        if preset in seen_presets:
+            raise BackendError("duplicate backend preset in report: " + preset)
+        seen_presets.add(preset)
+        if configuration.get("outcome", "unproved") not in {"unproved", "tool-error"}:
+            raise BackendError("configuration cannot assert a proved or invalid outcome")
         tools = configuration.get("tools")
         if tools is not None:
             backend_cfg = tools.get("backend", {})
@@ -257,6 +284,10 @@ def require_current_artifacts(report):
                     or backend_cfg.get("whole_program") is not (preset == "o3")
                     or backend_cfg.get("fallback") is not False):
                 raise BackendError("retained tool backend policy differs from configuration preset")
+            if "protocol_version" in backend_cfg:
+                expected_cfg = backend_identity(BackendConfig(preset=preset, whole_program=preset == "o3", fallback=False))
+                if backend_cfg != expected_cfg:
+                    raise BackendError("retained tool backend policy differs from canonical BackendConfig")
             for binary in tools.get("binaries", {}).values():
                 if sha256(binary["file"]) != binary["sha256"]:
                     raise BackendError("retained proof tool binary changed")
@@ -274,9 +305,13 @@ def require_current_artifacts(report):
                 seen_contract_hashes.add(configuration["input_contracts_sha256"])
         for profile in configuration["profiles"]:
             for function in profile["functions"]:
+                if function.get("outcome", "unproved") not in {"unproved", "unsupported", "tool-error"}:
+                    raise BackendError("function cannot assert a proved or invalid outcome")
                 backend = function.get("backend")
                 if not backend:
                     continue
+                if backend.get("outcome", "unproved") not in {"unproved", "unsupported", "tool-error"}:
+                    raise BackendError("backend record cannot assert a proved or invalid outcome")
                 if "backend_inputs" not in backend:
                     if any(key in backend for key in ("artifacts", "program", "observation", "action",
                                                       "compiler", "generated_inputs", "backend_notes")):
@@ -304,9 +339,23 @@ def require_current_artifacts(report):
                         or input_snapshot(backend["execution_root"], backend["action"]) != backend["backend_inputs"]
                         or sha256(backend["compiler"]["file"]) != backend["compiler"]["sha256"]):
                     raise BackendError("retained backend input changed")
-                for artifact in backend["artifacts"].values():
+                for name, artifact in backend["artifacts"].items():
                     if sha256(artifact["file"]) != artifact["sha256"]:
                         raise BackendError("generated executable or MIR bytes changed")
+                    if name in {"checked", "checked.verdict", "noted_executable"}:
+                        with Path(artifact["file"]).open("rb") as stream:
+                            if stream.read(4) != b"\x7fELF":
+                                raise BackendError("generated executable artifact is not ELF: " + name)
+                if "optimization_flags" in backend:
+                    if backend["optimization_flags"] != extract_optimization_flags(action, preset):
+                        raise BackendError("retained optimization flags differ from captured verdict action")
+                if "artifact_digests" in backend:
+                    expected_digests = {
+                        name: item["sha256"] for name, item in sorted(backend["artifacts"].items())
+                        if isinstance(item, dict) and "sha256" in item
+                    }
+                    if backend["artifact_digests"] != expected_digests:
+                        raise BackendError("retained artifact digest map differs from captured artifacts")
                 if ("checked" in backend["artifacts"] and "checked.verdict" in backend["artifacts"]
                         and backend["artifacts"]["checked"]["sha256"] != backend["artifacts"]["checked.verdict"]["sha256"]):
                     raise BackendError("verdict executable differs from published checked executable")
@@ -326,6 +375,9 @@ def require_current_artifacts(report):
                             and mir["layer_match"]["theorems"][-1]["sha256"]
                             != backend["artifacts"]["checked.theorem"]["sha256"]):
                         raise BackendError("checked.theorem differs from MIR verdict layer match")
+                    if ("compiler_version" in backend
+                            and backend["compiler_version"] != mir["layer_match"]["theorems"][0]["compiler"]):
+                        raise BackendError("retained compiler version differs from MIR verdict theorem")
                     core = configuration["tools"]["binaries"]["antt-core"]
                     key = (profile["id"], function["target_id"], core["sha256"])
                     dev = dev_programs.get(key) if preset == "o3" else None
@@ -358,18 +410,35 @@ def require_current_artifacts(report):
                             and (type(check["exit_code"]) is not int or check["exit_code"] != 0)):
                         raise BackendError("retained backend check status contradicts exit code")
     preservation = report.get("source_preservation")
-    if isinstance(preservation, dict) and "file" in preservation:
-        pres_file = Path(preservation["file"])
-        if "file_sha256" in preservation and sha256(pres_file) != preservation["file_sha256"]:
-            raise BackendError("retained source preservation report changed")
-        if "input_ir_sha256" in preservation:
-            if sha256(pres_file.parent / "input-ir.json") != preservation["input_ir_sha256"]:
-                raise BackendError("retained preservation input IR changed")
-            seen_ir_hashes.add(preservation["input_ir_sha256"])
-        if "input_contracts_sha256" in preservation:
-            if sha256(pres_file.parent / "input-contracts.json") != preservation["input_contracts_sha256"]:
-                raise BackendError("retained preservation input contracts changed")
-            seen_contract_hashes.add(preservation["input_contracts_sha256"])
+    if isinstance(preservation, dict):
+        if "outcome" in preservation and preservation["outcome"] not in {"unproved", "tool-error"}:
+            raise BackendError("source preservation metadata cannot assert a proved or invalid outcome")
+        if "file" in preservation:
+            pres_file = Path(preservation["file"])
+            if "file_sha256" in preservation and sha256(pres_file) != preservation["file_sha256"]:
+                raise BackendError("retained source preservation report changed")
+            if "input_ir_sha256" in preservation:
+                if sha256(pres_file.parent / "input-ir.json") != preservation["input_ir_sha256"]:
+                    raise BackendError("retained preservation input IR changed")
+                seen_ir_hashes.add(preservation["input_ir_sha256"])
+            if "input_contracts_sha256" in preservation:
+                if sha256(pres_file.parent / "input-contracts.json") != preservation["input_contracts_sha256"]:
+                    raise BackendError("retained preservation input contracts changed")
+                seen_contract_hashes.add(preservation["input_contracts_sha256"])
     if len(seen_ir_hashes) > 1 or len(seen_contract_hashes) > 1:
         raise BackendError("source/IR/contracts differ across preservation boundaries")
+    if "preservation_bridges" in report:
+        bridges = report["preservation_bridges"]
+        if not isinstance(bridges, list):
+            raise BackendError("malformed preservation_bridges table")
+        for bridge in bridges:
+            if (not isinstance(bridge, dict)
+                    or bridge.get("kind") != "preservation-to-codegen-bridge"
+                    or bridge.get("outcome") not in {"unproved", "unsupported", "tool-error"}):
+                raise BackendError("invalid or promoted preservation-to-codegen bridge entry")
+            expected_fp = digest({k: v for k, v in bridge.items() if k != "bridge_fingerprint"})
+            if bridge.get("bridge_fingerprint") != expected_fp:
+                raise BackendError("tampered preservation-to-codegen bridge fingerprint")
+            if bridge.get("implementation") != report["implementation"]:
+                raise BackendError("preservation-to-codegen bridge implementation differs")
     return True

@@ -34,6 +34,8 @@ def action_graph(text):
 _FORBIDDEN_VERDICT_FLAGS = (
     "--unproved", "--unproved-module", "--image", "--axiom",
     "--trial", "--only", "--sliced", "--baseline", "--mir", "--fallback",
+    "--opt-level", "--passes", "--pass", "-mllvm",
+    "-O0", "-O1", "-O2", "-Os", "-Oz", "-Ofast",
 )
 
 

@@ -5,9 +5,13 @@ import json
 import os
 from pathlib import Path
 import struct
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
+
+if str(Path(__file__).resolve().parent) not in sys.path:
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from cpp_contracts.executable.codegen import (
     EntryConfig, kernel_cache_closure, prepare_compilation_certificate,

@@ -240,8 +240,17 @@ def require_current_certificate(result):
         raise BackendError("mathematical compiler model changed")
     for key, copy_name in (("mir", "input.mir"), ("elf", "output.elf")):
         item = result["artifacts"][key]
-        if sha256(item["file"]) != item["sha256"] or sha256(directory / copy_name) != item["sha256"]:
+        orig_path = Path(item["file"])
+        copy_path = directory / copy_name
+        if sha256(orig_path) != item["sha256"] or sha256(copy_path) != item["sha256"]:
             raise BackendError("retained certificate MIR or ELF bytes changed")
+        if "bytes" in item and (orig_path.stat().st_size != item["bytes"] or copy_path.stat().st_size != item["bytes"]):
+            raise BackendError("retained certificate MIR or ELF size changed")
+        if key == "elf":
+            for path in (orig_path, copy_path):
+                with path.open("rb") as stream:
+                    if stream.read(4) != b"\x7fELF":
+                        raise BackendError("retained certificate ELF artifact is not ELF")
     if "tools" in result:
         for binary in result["tools"].get("binaries", {}).values():
             if sha256(binary["file"]) != binary["sha256"]:
