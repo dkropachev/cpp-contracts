@@ -38,6 +38,10 @@ class RustExtractionError(ValueError):
     """Driver, toolchain, selection, metadata, or warm-cache extraction failure."""
 
 
+class RustToolError(RustExtractionError):
+    """A compiler, build or repository command failed during extraction."""
+
+
 def _file_sha256(path):
     with Path(path).open("rb", buffering=0) as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
@@ -47,6 +51,10 @@ def rust_frontend_identity(driver_path=None):
     here = Path(__file__).parent
     files = {
         "rust_frontend/coverage.py": _file_sha256(here / "coverage.py"),
+        "rust_frontend/dispatch.py": _file_sha256(here / "dispatch.py"),
+        "driver/src/dispatch.rs": _file_sha256(REPO_ROOT / "rust/driver/src/dispatch.rs"),
+        "rust_frontend/boundaries.py": _file_sha256(here / "boundaries.py"),
+        "driver/src/boundaries.rs": _file_sha256(REPO_ROOT / "rust/driver/src/boundaries.rs"),
         "driver/src/coverage.rs": _file_sha256(REPO_ROOT / "rust/driver/src/coverage.rs"),
         "rust_frontend/suspension.py": _file_sha256(here / "suspension.py"),
         "rust_frontend/progress.py": _file_sha256(here / "progress.py"),
@@ -61,6 +69,7 @@ def rust_frontend_identity(driver_path=None):
         "driver/src/take.rs": _file_sha256(REPO_ROOT / "rust/driver/src/take.rs"),
         "driver/src/reader.rs": _file_sha256(REPO_ROOT / "rust/driver/src/reader.rs"),
         "driver/src/effects.rs": _file_sha256(REPO_ROOT / "rust/driver/src/effects.rs"),
+        "rust_frontend/collections.py": _file_sha256(here / "collections.py"),
         "rust_frontend/effects.py": _file_sha256(here / "effects.py"),
         "rust_frontend/synchronization.py": _file_sha256(here / "synchronization.py"),
         "driver/src/ownership.rs": _file_sha256(REPO_ROOT / "rust/driver/src/ownership.rs"),
@@ -95,7 +104,7 @@ def _toolchain_info(toolchain=PINNED_NIGHTLY):
         text=True,
     )
     if ver.returncode != 0:
-        raise RustExtractionError(
+        raise RustToolError(
             f"pinned Rust toolchain `{toolchain}` is unavailable: {ver.stderr.strip() or ver.stdout.strip()}"
         )
     sysroot_proc = subprocess.run(
@@ -107,7 +116,7 @@ def _toolchain_info(toolchain=PINNED_NIGHTLY):
     sysroot = Path(sysroot_proc.stdout.strip())
     lib_dir = sysroot / "lib"
     if not any(lib_dir.glob("librustc_driver*.so")):
-        raise RustExtractionError(
+        raise RustToolError(
             f"pinned toolchain `{toolchain}` lacks `rustc-dev` (librustc_driver*.so not found in {lib_dir})"
         )
     parsed = {}
@@ -147,7 +156,7 @@ def ensure_driver_built(*, toolchain=PINNED_NIGHTLY, driver_manifest=DRIVER_MANI
     ]
     res = subprocess.run(cmd, capture_output=True, text=True)
     if res.returncode != 0 or not binary.is_file():
-        raise RustExtractionError(
+        raise RustToolError(
             f"failed to build rustc_driver helper under `{toolchain}`:\n{res.stderr.strip()}"
         )
     # Record exact toolchain pin alongside the driver binary to catch mismatches.
@@ -175,7 +184,7 @@ def _verify_driver_toolchain_match(driver_binary, toolchain_info):
     env["LD_LIBRARY_PATH"] = f"{toolchain_info['lib_dir']}:{ld}" if ld else toolchain_info["lib_dir"]
     probe = subprocess.run([str(binary), "rustc", "-vV"], capture_output=True, text=True, env=env)
     if probe.returncode != 0:
-        raise RustExtractionError(
+        raise RustToolError(
             f"driver/toolchain mismatch: `{binary}` failed under `{toolchain_info['toolchain']}`: "
             f"{probe.stderr.strip()}"
         )
@@ -198,7 +207,7 @@ def _cargo_metadata(manifest_path, toolchain):
         text=True,
     )
     if res.returncode != 0:
-        raise RustExtractionError(f"cargo metadata failed: {res.stderr.strip()}")
+        raise RustToolError(f"cargo metadata failed: {res.stderr.strip()}")
     return json.loads(res.stdout)
 
 
@@ -209,7 +218,7 @@ def _git_state(root):
         return None, None
     dirty = subprocess.run([*git, "status", "--porcelain"], capture_output=True, text=True)
     if dirty.returncode != 0:
-        raise RustExtractionError("cannot determine source tree status: " + dirty.stderr.strip())
+        raise RustToolError("cannot determine source tree status: " + dirty.stderr.strip())
     return rev.stdout.strip(), bool(dirty.stdout.strip())
 
 
@@ -326,7 +335,7 @@ def extract_rust_shared_input(
                 clean_cmd.append("--release")
             clean = subprocess.run(clean_cmd, capture_output=True, text=True, env=run_env)
             if clean.returncode:
-                raise RustExtractionError(f"could not refresh Cargo package {package!r}: {clean.stderr.strip()}")
+                raise RustToolError(f"could not refresh Cargo package {package!r}: {clean.stderr.strip()}")
 
         cargo_cmd = [
             "cargo",
@@ -358,7 +367,7 @@ def extract_rust_shared_input(
         }
         proc = subprocess.run(cargo_cmd, capture_output=True, text=True, env=wrapper_env)
         if proc.returncode != 0:
-            raise RustExtractionError(
+            raise RustToolError(
                 f"Cargo extraction failed for package {package!r} (profile={profile}):\n{proc.stderr.strip()}"
             )
         if not extract_out.is_file():
@@ -621,6 +630,7 @@ def _scalar_units(raw, *, package, profile, profile_id, include_uncontracted,
                 "guarded_take": fn["guarded_take"],
                 "reader_paths": fn["reader_paths"],
                 "effects": fn["effects"],
+                "is_async": fn["is_async"],
                 "mutable_parameters": fn["mutable_parameters"],
                 "atomic_event": fn["atomic_event"],
                 "cursor_split": fn["cursor_split"],
