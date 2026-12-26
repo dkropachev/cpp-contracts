@@ -443,6 +443,23 @@ def validate(report, *, semantics=SEMANTICS, schema_version=SCHEMA_VERSION, node
     if schema_version == SCHEMA_VERSION:
         rules[CONVERSION] = NodeRule(CONVERSION, frozenset({"variable", "projection"}), {},
                                      frozenset({"expression"}), validate_conversion)
+        from .templates import OPERATION as TEMPLATE_SPEC, validate_node as validate_template_spec
+        from .subobjects import SUBOBJECT_NODE_RULES
+        from .intrusive import INTRUSIVE_NODE_RULES
+        from .dispatch import DISPATCH_NODE_RULES
+        from .unwinding import UNWINDING_NODE_RULE
+        extended = (
+            NodeRule(TEMPLATE_SPEC, frozenset({"body", "receipt"}), {"body": "statement"},
+                     frozenset({"statement"}), validate_template_spec),
+            *SUBOBJECT_NODE_RULES,
+            *INTRUSIVE_NODE_RULES,
+            *DISPATCH_NODE_RULES,
+            UNWINDING_NODE_RULE,
+        )
+        for ext_rule in extended:
+            if ext_rule.operation in rules:
+                raise IRError("extended lifetime rule cannot be overridden: " + ext_rule.operation)
+            rules[ext_rule.operation] = ext_rule
     from .native import validate_native_body
     native_rule=NodeRule('native-lifecycle-body',frozenset({'body','definition_id','definition_fingerprint'}),
         {'body':'statement'},frozenset({'statement'}),validate_native_body)
@@ -485,6 +502,9 @@ def validate(report, *, semantics=SEMANTICS, schema_version=SCHEMA_VERSION, node
             for key in ('parameters','result_type','body'):native_records(function[key])
             if function["extraction_status"] == "extracted":
                 _roles(function["body"], set(), function=function, node_rules=rules)
+                if schema_version == SCHEMA_VERSION:
+                    from .subobjects import validate_function_subobjects
+                    validate_function_subobjects(function["body"])
                 from cpp_contracts.ir.schema import walk_nodes
                 for node in walk_nodes(function['body']):
                     if node['op']==ENTRY_BOUNDARY:

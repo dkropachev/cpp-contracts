@@ -28,5 +28,44 @@ def extract_lifetime(*arguments, builtin_targets=(), builtin_receipts=None, **op
 
 
 from .execute import execute
+from .templates import (
+    capture_specialization_receipt,
+    capture_template_specializations,
+    build_specialization_receipt,
+    validate_specialization_receipt,
+)
+from .subobjects import capture_subobject_layout
+from .intrusive import capture_intrusive_ownership
+from .dispatch import (
+    build_virtual_contract,
+    build_callback_contract,
+    validate_dispatch_contract,
+    assess_dispatch_obligations,
+    capture_dispatch_sites,
+)
+from .unwinding import (
+    extract_unwinding_graph,
+    validate_unwinding_graph,
+    check_unwinding_obligations,
+    capture_exception_boundaries,
+)
 
-__all__ = ["extract_lifetime", "execute"]
+__all__ = [
+    "extract_lifetime",
+    "execute",
+    "capture_specialization_receipt",
+    "capture_template_specializations",
+    "build_specialization_receipt",
+    "validate_specialization_receipt",
+    "capture_subobject_layout",
+    "capture_intrusive_ownership",
+    "build_virtual_contract",
+    "build_callback_contract",
+    "validate_dispatch_contract",
+    "assess_dispatch_obligations",
+    "capture_dispatch_sites",
+    "extract_unwinding_graph",
+    "validate_unwinding_graph",
+    "check_unwinding_obligations",
+    "capture_exception_boundaries",
+]

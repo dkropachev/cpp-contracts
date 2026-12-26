@@ -752,14 +752,20 @@ def _extract_ir(linted, /, source_root, compilation_database, profiles, toolchai
                     if any(observation != selected for _, observation in items[1:]):
                         selected = {"parameters": [], "result_type": None, "body": None, "extraction_status": "unsupported",
                                     "unsupported": [{"reason": "definition semantics differ across compilation contexts", "source": entry["declarations"][0]["extent"]}]}
+                is_noexcept = (
+                    entry["qualifiers"]["exception_specification"] in {1, 4, 9}
+                    or (entry["qualifiers"]["exception_specification"] == 5
+                        and (entry["canonical_signature"].endswith(" noexcept")
+                             or entry["canonical_signature"].endswith(" noexcept(true)")))
+                )
                 function = {"id": identity, "usr": entry["usr"], "qualified_name": entry["qualified_name"],
                             "canonical_signature": entry["canonical_signature"], "owner": entry["owner"],
                             "source_fingerprint": entry["source_fingerprint"], "dependency_fingerprint": entry["dependency_fingerprint"],
                             "source_references": entry["references"], "observing_contexts": sorted(context for context, _ in items),
                             "observable_outcomes": ["normal", "terminate", "undefined", "incomplete"]
-                                + ([] if entry["qualifiers"]["exception_specification"] in {1, 4, 9} else ["exception"])
+                                + ([] if is_noexcept else ["exception"])
                                 + (["erroneous"] if profile["id"].startswith("c++26-") else []),
-                            "noexcept": entry["qualifiers"]["exception_specification"] in {1, 4, 9},
+                            "noexcept": is_noexcept,
                             **copy.deepcopy(selected)}
                 function["obligations"] = [{"kind": "source-correspondence", "status": "unproved", "source": declaration["extent"]}
                                            for declaration in entry["declarations"] if declaration["is_definition"]]

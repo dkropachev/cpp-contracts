@@ -544,6 +544,15 @@ class Reify:
             return seq(pre, code("require", equal(cell(record.address),lit(2))), write(record.address,lit(3)),
                        write(record.address+1,lit(0)),
                        code("cleanup", invocation, end_fields)), lit(0)
+        from .subobjects import SUBOBJECT_OPS, reify_expression as reify_subobject_expr
+        if op in SUBOBJECT_OPS:
+            return reify_subobject_expr(self, node)
+        from .intrusive import INTRUSIVE_OPS, reify_expression as reify_intrusive_expr
+        if op in INTRUSIVE_OPS:
+            return reify_intrusive_expr(self, node)
+        from .dispatch import DISPATCH_OPS, reify_expression as reify_dispatch_expr
+        if op in DISPATCH_OPS:
+            return reify_dispatch_expr(self, node)
         raise Unsupported("no lifetime algebra expression rule for " + op)
 
     def statement(self, node):
@@ -563,7 +572,7 @@ class Reify:
             action,_=self.expression(node['copy']);record=self.result_destination
             return seq(action,write(record.address,lit(2)),write(record.address+1,lit(1)),
                 write(record.address+2,lit(1)),code('checkpoint'),code('finish',1,lit(0),lit(0)))
-        if op in {'defaulted-body','native-lifecycle-body','borrowed-entry-boundary'}:return self.statement(node['body'])
+        if op in {'defaulted-body','native-lifecycle-body','borrowed-entry-boundary','template-specialization-boundary','unwinding-boundary'}:return self.statement(node['body'])
         if op == 'full-expression':
             previous = self.temporary_active
             self.temporary_active = []
@@ -712,6 +721,12 @@ class Reify:
                 condition=lit(1) if clause["exception_type"] is None else equal(cell(3),lit(self.type_tag(clause["exception_type"])))
                 handler=code("branch",condition,selected,handler)
             return code("recover",body,handler)
+        from .subobjects import SUBOBJECT_OPS, reify_statement as reify_subobject_stmt
+        if op in SUBOBJECT_OPS:
+            return reify_subobject_stmt(self, node)
+        from .intrusive import INTRUSIVE_OPS, reify_statement as reify_intrusive_stmt
+        if op in INTRUSIVE_OPS:
+            return reify_intrusive_stmt(self, node)
         if op == "nop":
             return code("skip")
         raise Unsupported("no finite lifetime algebra statement rule for " + op)
@@ -757,9 +772,13 @@ class Reify:
         previous_result=self.result_destination
         previous_result_cleanup=self.result_cleanup_node
         previous_nrvo=self.nrvo
+        previous_subobject_slots=self.__dict__.get('_subobject_slots')
+        previous_intrusive_state=self.__dict__.get('_intrusive_state')
         self.nrvo=None
         self.result_destination=result_destination
         self.result_cleanup_node=None
+        self._subobject_slots={}
+        self._intrusive_state={'lists':{},'hooks':{}}
         if function['result_type']['kind']=='record' and (result_destination is None or result_destination.type!=function['result_type']):
             raise Unsupported('record callee requires an exact caller-owned result destination')
         if result_destination is not None:
@@ -811,6 +830,10 @@ class Reify:
                     'type_id':result_destination.type['id'],'call_node':node['id']}
             if identity == self.root["id"]:
                 self.root_bindings = dict(self.environment)
+            from .subobjects import preallocate_placement_reify
+            placement_init=preallocate_placement_reify(self,function["body"])
+            if placement_init != code("skip"):
+                prefix.append(placement_init)
             body=self.statement(function["body"])
             if function["result_type"]["kind"] != "void":
                 body=seq(body,code("require",lit(0)))
@@ -821,6 +844,14 @@ class Reify:
             self.result_destination=previous_result
             self.result_cleanup_node=previous_result_cleanup
             self.nrvo=previous_nrvo
+            if previous_subobject_slots is None:
+                self.__dict__.pop('_subobject_slots',None)
+            else:
+                self._subobject_slots=previous_subobject_slots
+            if previous_intrusive_state is None:
+                self.__dict__.pop('_intrusive_state',None)
+            else:
+                self._intrusive_state=previous_intrusive_state
             self.call_stack.pop()
             self.call_sites.pop()
 
