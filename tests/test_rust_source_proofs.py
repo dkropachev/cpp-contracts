@@ -1,0 +1,97 @@
+"""Kernel checks for Rust state and arithmetic. Full Rattle suites run separately."""
+
+from pathlib import Path
+import tempfile
+import unittest
+
+from cpp_contracts.rust_frontend import extract_rust_shared_input
+from cpp_contracts.shared.scalar import generate_counterexample_from_unit, generate_from_unit
+from cpp_contracts.verification import ProofTools
+from tests.test_rust_integers import make_workspace
+
+ROOT = Path(__file__).resolve().parents[1]
+TOOLS = ProofTools(Path("/opt/rattle/rattle"), Path("/usr/local/bin/antt"),
+                   Path("/usr/local/bin/antt-core"), Path("/usr/local/bin/bazel"))
+
+SOURCE = """
+use cpp_contracts_macros::contract;
+
+#[contract(requires(x >= -64 && x < 64), ensures(result == x * 2))]
+pub fn twice(x: i8) -> i8 { x * 2 }
+
+#[contract(requires(d != 0 && (x != -128 || d != -1)), ensures(result == x / d))]
+pub fn divide(x: i8, d: i8) -> i8 { x / d }
+
+#[contract(ensures(result == 0))]
+pub fn discarded(x: i8, d: i8) -> i8 { let _ = x % d; 0 }
+
+#[contract(ensures(result == if v.tag == 0 { 0 } else { v.Some }))]
+pub fn optional(v: Option<u16>) -> u16 {
+    match v { None => 0, Some(x) => x }
+}
+
+#[contract(ensures(result == if v.tag == 0 { 0 } else { v.Some }))]
+pub fn wrong_variant(v: Option<u16>) -> u16 {
+    match v { None => 1, Some(x) => x }
+}
+
+#[contract(ensures(result == if bytes.len == 0 { 0 } else { bytes[0] }))]
+pub fn first(bytes: &[u8]) -> u8 { if bytes.len() == 0 { 0 } else { bytes[0] } }
+
+#[contract(ensures(result == 0))]
+pub fn out_of_bounds(bytes: &[u8]) -> u8 { let _ = bytes[0]; 0 }
+
+#[contract(ensures(result == a[0].wrapping_add(a[1]).wrapping_add(a[2])))]
+pub fn sum(a: &[u8; 3]) -> u8 {
+    let mut s = 0u8;
+    let mut i = 0;
+    while i < 3 { s = s.wrapping_add(a[i]); i += 1; }
+    s
+}
+
+#[contract(modifies(x), modifies(y), ensures(x == old(y) && y == old(x) && result == 0))]
+pub fn exchange(x: &mut u16, y: &mut u16) -> u8 {
+    let tmp = *x;
+    *x = *y;
+    *y = tmp;
+    0
+}
+
+#[contract(modifies(x), modifies(y), ensures(x == old(y) && y == old(x) && result == 0))]
+pub fn lost_update(x: &mut u16, y: &mut u16) -> u8 { *x = *y; 0 }
+"""
+
+WITNESSES = {
+    "discarded": [-128, -1],
+    "wrong_variant": [0, 0],
+    "out_of_bounds": [0, 0],
+    "lost_update": [1, 2],
+}
+
+
+@unittest.skipUnless(TOOLS.antt.is_file() and TOOLS.antt_core.is_file(), "requires pinned proof image")
+class RustSourceProofTests(unittest.TestCase):
+    def test_positive_theorems_and_negative_witnesses(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = make_workspace(root)
+            (root / "src/lib.rs").write_text(SOURCE)
+            bundle = extract_rust_shared_input(
+                manifest, package="machine_widths", target_dir=root / "target",
+                driver_binary=ROOT / "rust/driver/target/debug/cpp-contracts-rustc-driver",
+            )
+            units = bundle["profiles"][0]["units"]
+            self.assertEqual(len(units), 10)
+            for unit in units:
+                name = unit["qualified_name"].split("::")[-1]
+                with self.subTest(name=name):
+                    project = root / name
+                    generate_from_unit(unit, project, TOOLS.rattle_root, TOOLS.antt_root)
+                    if name in WITNESSES:
+                        generate_counterexample_from_unit(unit, project, WITNESSES[name], TOOLS.antt_root)
+                        check = TOOLS.check_counterexample(project / "counterexample")
+                        self.assertEqual(check["status"], "checked", check)
+                    else:
+                        checks = TOOLS.check(project, proof_scope="source-contracts")["checks"]
+                        for stage in ("source_contract", "source_contract_kernel"):
+                            self.assertEqual(checks[stage]["status"], "checked", checks[stage])

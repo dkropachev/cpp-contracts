@@ -584,7 +584,12 @@ def _contract_boolean(unit, kind, names, result):
     for projection in unit["source_receipt"].get("parameter_projections", []):
         bindings = projection["bindings"]
         for index, byte in zip(projection["slice_offsets"] or [], bindings[1:]):
-            observations[byte["name"]] = (bindings[0]["name"], index)
+            observations[byte["name"]] = f"(ltb {index} {names[bindings[0]['name']]})"
+        for variant in projection["variants"]:
+            index = variant["payload_index"]
+            if index is not None:
+                name = bindings[index]["name"]
+                observations[name] = f"(eqb {names[bindings[0]['name']]} {variant['tag']})"
 
     def require_defined(test, path):
         for condition in reversed(path):
@@ -595,9 +600,8 @@ def _contract_boolean(unit, kind, names, result):
         op = node["op"]
         if op == "symbol" and node["name"].removeprefix("@entry.") in observations:
             if kind == "requires":
-                raise SharedUnsupported("slice indexing in requires needs a separate bounds proof")
-            length, index = observations[node["name"].removeprefix("@entry.")]
-            require_defined(f"(ltb {index} {names[length]})", path)
+                raise SharedUnsupported("slice or variant access in requires needs a separate validity proof")
+            require_defined(observations[node["name"].removeprefix("@entry.")], path)
         if op in {"/", "%"}:
             divisor = node["right"]
             if divisor["op"] != "literal" or divisor["value"] <= 0:

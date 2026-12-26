@@ -16,6 +16,7 @@ on:
       - "tests/test_rust_extractor.py"
       - "tests/test_rust_integers.py"
       - "tests/test_rust_data.py"
+      - "tests/test_rust_source_proofs.py"
       - "tests/test_rust_suites.py"
       - "tests/test_cross_language_verification.py"
       - "tests/test_incremental_verification.py"
@@ -43,6 +44,7 @@ on:
       - "tests/test_rust_extractor.py"
       - "tests/test_rust_integers.py"
       - "tests/test_rust_data.py"
+      - "tests/test_rust_source_proofs.py"
       - "tests/test_rust_suites.py"
       - "tests/test_cross_language_verification.py"
       - "tests/test_incremental_verification.py"
@@ -129,6 +131,22 @@ jobs:
             echo "The pulled image config differs from the accepted local image."
             exit 1
           fi
+      - name: Check Rust arithmetic, state and bounds fixtures in both kernels
+        env:
+          PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}
+        run: |
+          timeout --kill-after=30s 300s docker run --rm \
+            --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/workspace:ro" -w /workspace \
+            -v "$HOME/.rustup:/host-rustup:ro" \
+            -v "$HOME/.cargo:/host-cargo:ro" \
+            -e RUSTUP_HOME=/host-rustup \
+            -e CARGO_HOME=/host-cargo \
+            -e CARGO_NET_OFFLINE=true \
+            -e PATH="/host-cargo/bin:/usr/local/bin:/usr/bin:/bin" \
+            -e PYTHONDONTWRITEBYTECODE=1 \
+            "$PROOF_IMAGE" \
+            sh -ec 'test -x /usr/local/bin/antt && test -x /usr/local/bin/antt-core && python3 -m unittest tests.test_rust_source_proofs -v'
       - name: Run bounded Rust proof path without Clang or C++ extraction
         env:
           PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}
