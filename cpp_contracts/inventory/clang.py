@@ -176,23 +176,26 @@ class Clang:
         self.visitChildren(cursor, visitor, None)
         return children
 
-    def location(self, location, spelling=False):
+    def file_name(self, file):
+        return self.string(self.getFileName(file))
+
+    def location(self, location, spelling=False, *, file_name=None):
         file, line, column, offset = C.c_void_p(), C.c_uint(), C.c_uint(), C.c_uint()
         getter = self.getSpellingLocation if spelling else self.getExpansionLocation
         getter(location, C.byref(file), C.byref(line), C.byref(column), C.byref(offset))
-        return {"file": self.string(self.getFileName(file)) if file else None,
+        return {"file": (file_name or self.file_name)(file.value) if file else None,
                 "line": line.value, "column": column.value, "offset": offset.value}
 
     def parse(self, path, arguments):
         return TranslationUnit(self, path, arguments)
 
-    def skipped_ranges(self, tu):
+    def skipped_ranges(self, tu, *, file_name=None):
         ranges = self.getAllSkippedRanges(tu.handle)
         if not ranges:
             raise RuntimeError("Clang did not expose preprocessing branch evidence")
         try:
-            return [{"begin": self.location(self.getRangeStart(ranges.contents.ranges[index])),
-                     "end": self.location(self.getRangeEnd(ranges.contents.ranges[index]))}
+            return [{"begin": self.location(self.getRangeStart(ranges.contents.ranges[index]), file_name=file_name),
+                     "end": self.location(self.getRangeEnd(ranges.contents.ranges[index]), file_name=file_name)}
                     for index in range(ranges.contents.count)]
         finally:
             self.disposeSourceRangeList(ranges)
