@@ -170,3 +170,14 @@ share a temporary Bazel cache only within this invocation.
 A passing suite can contain expected checked violations. It establishes the
 declared safety cases only. The shared verification report preserves the
 violations, and unexamined profiles and progress obligations remain open.
+
+### Rust suite workspaces
+
+For each fresh Rust suite the verifier constructs a temporary Bazel workspace
+and puts each generated project in a package named by its full proof binding
+fingerprint. Only dependencies in the same invocation can share build
+outputs. Input snapshots cover the original project and the workspace copy.
+The action graph must select exactly the verdict and output path for that
+package. The executable, theorem and verdict are copied out and hashed
+before the workspace is removed. Standalone checks still select the root
+package. A source-only check never supplies a full suite verdict.

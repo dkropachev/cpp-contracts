@@ -6,6 +6,7 @@ optimizations succeeded. Function-level generator fallback remains possible.
 
 from dataclasses import asdict, dataclass
 import json
+import re
 from pathlib import Path
 
 from cpp_contracts.inventory.extract import digest
@@ -58,18 +59,22 @@ LEGACY_BUILD_FILE = ('load("@rattle//bazel:rules.bzl", "rattle_binary")\n'
                      'rattle_binary(name = "checked", deps = ["@rattle//library/std"])\n')
 
 
-def validate_verdict_action_graph(path, config):
+def validate_verdict_action_graph(path, config, *, package=""):
     """Check selected options in the actual retained Bazel action graph.
 
     This validates capture association; it is not a theorem or build verdict.
     The full graph is retained for downstream input/runtime composition work.
     """
     backend_identity(config)
+    if package and not re.fullmatch(r"[a-f0-9]{64}", package):
+        raise ValueError("expected the exact proof binding as the Bazel package")
+    label = f"//{package}:checked"
+    output_suffix = "/bin/" + (package + "/" if package else "") + "checked.verdict"
     graph = json.loads(Path(path).read_text())
     targets = {str(target["id"]): target["label"] for target in graph.get("targets", [])}
     actions = [action for action in graph.get("actions", [])
                if action.get("mnemonic") == "RattleVerdict"
-               and targets.get(str(action.get("targetId"))) == "//:checked"]
+               and targets.get(str(action.get("targetId"))) == label]
     if len(actions) != 1:
         raise ValueError("action graph must contain exactly the selected checked verdict")
     action = actions[0]
@@ -86,9 +91,9 @@ def validate_verdict_action_graph(path, config):
     if arguments.count("--output") != 1:
         raise ValueError("verdict must identify its executable output")
     index = arguments.index("--output") + 1
-    if index == len(arguments) or not arguments[index].startswith("bazel-out/") or not arguments[index].endswith("/bin/checked.verdict"):
+    if index == len(arguments) or not arguments[index].startswith("bazel-out/") or not arguments[index].endswith(output_suffix):
         raise ValueError("verdict output does not match the selected checked artifact")
-    return {"target": "//:checked", "mnemonic": "RattleVerdict", "arguments": arguments,
+    return {"target": label, "mnemonic": "RattleVerdict", "arguments": arguments,
             "environment_variables": action.get("environmentVariables", []),
             "output": arguments[index], "configuration_id": action.get("configurationId"),
             "action_key": action.get("actionKey")}

@@ -14,7 +14,11 @@ from cpp_contracts.rust_frontend import ensure_driver_built, extract_rust_shared
 from cpp_contracts.suites import Case, Suite, SuiteError
 from cpp_contracts.suites.rust import _check_case, run_rust_suite
 from cpp_contracts.verification import ProofTools
-from cpp_contracts.verification.check import _fresh_preset_cache, _preset_arguments
+from cpp_contracts.verification.check import (
+    _bazel_project, _check_bazel_inputs, _fresh_preset_cache, _preset_arguments,
+    snapshot, VerificationError,
+)
+from cpp_contracts.verification.backend import validate_verdict_action_graph
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -123,6 +127,54 @@ pub fn pending(a: u32) -> u32 { a }
             args = _preset_arguments(root / "first", self.tools.backend)
             self.assertEqual(args, _preset_arguments(root / "second", self.tools.backend))
             self.assertEqual([], _preset_arguments(root.parent / "other", self.tools.backend))
-            cache = Path(args[0].removeprefix("--disk_cache="))
+            cache = Path(args[0].removeprefix("--repository_cache=")).parent
             self.assertTrue(cache.is_dir())
         self.assertFalse(cache.exists())
+
+    def test_suite_builds_distinct_packages_and_checks_both_input_copies(self):
+        root = self.root / "workspace-root"
+        with _fresh_preset_cache(root, suite=True):
+            workspace = None
+            for digit in ("1", "2"):
+                project = root / (digit * 64)
+                (project / "src").mkdir(parents=True)
+                (project / "antt").mkdir()
+                (project / "antt/antt-project.json").write_text("{}")
+                (project / "MODULE.bazel").write_text("module()")
+                (project / "BUILD.bazel").write_text("test")
+                (project / "src/main.rt").write_text(digit)
+                inputs = snapshot(project)
+                directory, output, package = _bazel_project(project, inputs)
+                self.assertEqual(package, project.name)
+                if workspace is not None:
+                    self.assertEqual(workspace, directory)
+                    self.assertEqual(output_root, output)
+                workspace, output_root = directory, output
+                self.assertEqual(snapshot(directory / package), inputs)
+            self.assertEqual((directory / ("1" * 64) / "src/main.rt").read_text(), "1")
+            (directory / package / "src/main.rt").write_text("changed")
+            with self.assertRaisesRegex(VerificationError, "inputs differ"):
+                _check_bazel_inputs(directory, package, inputs)
+            (directory / package / "src/main.rt").write_text("2")
+            (directory / "MODULE.bazel").write_text("different")
+            with self.assertRaisesRegex(VerificationError, "inputs differ"):
+                _check_bazel_inputs(directory, package, inputs)
+        self.assertFalse(workspace.exists())
+        self.assertEqual(_bazel_project(project, inputs), (project, project / "bazel-output", ""))
+
+    def test_suite_rejects_a_sibling_verdict_or_output(self):
+        package = "a" * 64
+        graph = self.root / "actions.json"
+        args = ["rattle", "verdict", "--no-fallback", "--output",
+                "bazel-out/k8-fastbuild/bin/" + package + "/checked.verdict"]
+        data = {"targets": [{"id": 1, "label": "//" + package + ":checked"}],
+                "actions": [{"targetId": 1, "mnemonic": "RattleVerdict", "arguments": args}]}
+        graph.write_text(json.dumps(data))
+        check = lambda name: validate_verdict_action_graph(graph, self.tools.backend, package=name)
+        self.assertEqual(check(package)["target"], "//" + package + ":checked")
+        with self.assertRaises(ValueError):
+            check("b" * 64)
+        args[-1] = args[-1].replace(package, "b" * 64)
+        graph.write_text(json.dumps(data))
+        with self.assertRaises(ValueError):
+            check(package)
