@@ -7,8 +7,15 @@ from pathlib import Path
 from cpp_contracts.inventory.extract import digest
 from cpp_contracts.ir.schema import IRError
 
+from .assessment import (
+    assess_async_entry,
+    assess_async_suite,
+    assess_profile_entry,
+    inspect_async_sidecar,
+    validate_async_assessment,
+)
 from .capture import coroutine_body, snapshot
-from .dependencies import classify_closure_propagation
+from .dependencies import classify_closure_propagation, propagate_async_statuses
 from .frames import frame_plan
 from .progress import (
     ProgressSpecification,
@@ -19,11 +26,16 @@ from .progress import (
 from .shards import (
     ShardAccessViolation,
     ShardModel,
+    audit_shard_violations,
     enforce_shard_transfer_soundness,
 )
 from .traces import (
     CompiledTraceObservation,
+    SUPPLEMENTAL_TRACE_ROLE,
+    compile_async_fixture,
     enforce_supplement_cannot_certify,
+    parse_structured_trace_output,
+    run_compiled_trace_driver,
     supplemental_trace_evidence,
     validate_trace_supplement,
 )
@@ -224,20 +236,31 @@ def execute(analysis, profile_id, function_id, arguments, **options):
 __all__ = [
     "CompiledTraceObservation",
     "ProgressSpecification",
+    "SUPPLEMENTAL_TRACE_ROLE",
     "SchedulingPremise",
     "ShardAccessViolation",
     "ShardModel",
+    "assess_async_entry",
+    "assess_async_suite",
+    "assess_profile_entry",
+    "audit_shard_violations",
     "classify_closure_propagation",
+    "compile_async_fixture",
     "current_implementation",
     "enforce_shard_transfer_soundness",
     "enforce_supplement_cannot_certify",
     "execute",
     "extension",
     "extract_async",
+    "inspect_async_sidecar",
     "inspect_entry",
+    "parse_structured_trace_output",
     "progress_report",
+    "propagate_async_statuses",
+    "run_compiled_trace_driver",
     "supplemental_trace_evidence",
     "validate",
+    "validate_async_assessment",
     "validate_safety_progress_separation",
     "validate_trace_supplement",
 ]

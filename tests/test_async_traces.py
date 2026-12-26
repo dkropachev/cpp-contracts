@@ -53,6 +53,7 @@ class AsyncCompiledTraceSupplementTests(unittest.TestCase):
             source_artifact="a" * 64,
             source_revision="2" * 40,
         )
+        self.assertEqual(artifact["role"], "supplemental-trace")
         self.assertEqual(artifact["evidence_role"], "supplemental-differential-only")
         self.assertFalse(artifact["certifies_correspondence"])
         self.assertEqual(artifact["proof_status"], "unproved")
@@ -76,6 +77,7 @@ class AsyncCompiledTraceSupplementTests(unittest.TestCase):
         validate_trace_supplement(artifact)
 
         for field, bad_value in (
+            ("role", "proof-verdict"),
             ("certifies_correspondence", True),
             ("proof_status", "proved"),
             ("evidence_role", "checked-correspondence"),

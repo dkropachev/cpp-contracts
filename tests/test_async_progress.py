@@ -80,6 +80,7 @@ class AsyncProgressSeparationTests(unittest.TestCase):
                 prog = progress_report(safety_status, progress_spec=spec)
                 self.assertEqual(prog["status"], "unproved")
                 self.assertFalse(prog["checked"])
+                self.assertFalse(prog["discharged_by_safety"])
                 self.assertFalse(prog["inferred_from_safety"])
                 self.assertFalse(prog["safety_upgraded_by_progress_assumptions"])
                 self.assertEqual(prog["missing_premise_categories"], [])
@@ -137,6 +138,12 @@ class AsyncProgressSeparationTests(unittest.TestCase):
             ),
         }
         validate_safety_progress_separation(base)
+
+        # Discharging progress from safety alone
+        discharged = copy.deepcopy(base)
+        discharged["progress"]["discharged_by_safety"] = True
+        with self.assertRaisesRegex(IRError, "discharged_by_safety=False"):
+            validate_safety_progress_separation(discharged)
 
         # Inferring eventual completion from safety alone
         inferred = copy.deepcopy(base)

@@ -19,6 +19,8 @@ INCOMPLETE_DEPENDENCY_STATUSES = frozenset({
 })
 UNSUPPORTED_DEPENDENCY_STATUSES = frozenset({
     "unsupported",
+    "unsupported-scheduling",
+    "unsupported-runtime",
 })
 
 
@@ -53,11 +55,26 @@ def classify_closure_propagation(profile, function_id, *, coroutine_evidence=())
 
     incomplete = {}
     unsupported = {}
+    unsupported_scheduling = {}
     visited = {function_id}
     queue = deque([(function_id, [function_id])])
 
-    if root.get("extraction_status") == "unsupported" or function_id in unsupported_coroutines:
-        unsupported[function_id] = [function_id]
+    def _record_scheduling(node_id, node, node_path):
+        constructs = node.get("unsupported_scheduling", ()) if isinstance(node, dict) else ()
+        if not isinstance(constructs, (list, tuple)):
+            raise IRError("unsupported_scheduling must be a list or tuple of nonempty strings")
+        cleaned = []
+        for item in constructs:
+            if type(item) is not str or not item.strip():
+                raise IRError("unsupported_scheduling entries must be nonempty strings")
+            cleaned.append(item.strip())
+        if cleaned:
+            unsupported_scheduling.setdefault(node_id, {"constructs": cleaned, "path": node_path})
+            unsupported.setdefault(node_id, node_path)
+
+    _record_scheduling(function_id, root, [function_id])
+    if root.get("extraction_status") in UNSUPPORTED_DEPENDENCY_STATUSES or function_id in unsupported_coroutines:
+        unsupported.setdefault(function_id, [function_id])
     elif root.get("extraction_status") == "incomplete":
         incomplete[function_id] = [function_id]
 
@@ -82,12 +99,26 @@ def classify_closure_propagation(profile, function_id, *, coroutine_evidence=())
             dep_status = dep.get("status")
             target = by_id.get(target_id)
 
+            if target is not None:
+                _record_scheduling(target_id, target, next_path)
+            dep_constructs = dep.get("unsupported_scheduling", ())
+            if dep_constructs:
+                if not isinstance(dep_constructs, (list, tuple)) or any(
+                    type(item) is not str or not item.strip() for item in dep_constructs
+                ):
+                    raise IRError("dependency unsupported_scheduling must be nonempty strings")
+                unsupported_scheduling.setdefault(
+                    target_id,
+                    {"constructs": [item.strip() for item in dep_constructs], "path": next_path},
+                )
+
             if (
                 dep_status in UNSUPPORTED_DEPENDENCY_STATUSES
                 or target_id in unsupported_coroutines
+                or target_id in unsupported_scheduling
                 or (target is not None and (
-                    target.get("extraction_status") == "unsupported"
-                    or target.get("closure_status") == "unsupported"
+                    target.get("extraction_status") in UNSUPPORTED_DEPENDENCY_STATUSES
+                    or target.get("closure_status") in UNSUPPORTED_DEPENDENCY_STATUSES
                 ))
             ):
                 unsupported.setdefault(target_id, next_path)
@@ -127,6 +158,9 @@ def classify_closure_propagation(profile, function_id, *, coroutine_evidence=())
         "declared_closure_status": declared,
         "incomplete_dependencies": sorted(incomplete),
         "unsupported_dependencies": sorted(unsupported),
+        "unsupported_scheduling": {
+            key: unsupported_scheduling[key] for key in sorted(unsupported_scheduling)
+        },
         "propagation_paths": {
             "incomplete": {key: incomplete[key] for key in sorted(incomplete)},
             "unsupported": {key: unsupported[key] for key in sorted(unsupported)},
@@ -135,8 +169,22 @@ def classify_closure_propagation(profile, function_id, *, coroutine_evidence=())
     }
 
 
+def propagate_async_statuses(profile, *, coroutine_evidence=()):
+    """Audit transitive dependency propagation for every function in ``profile``."""
+    if not isinstance(profile, dict) or not isinstance(profile.get("functions"), list):
+        raise IRError("propagate_async_statuses requires an extracted profile")
+    results = {}
+    for function in profile["functions"]:
+        fn_id = function["id"]
+        results[fn_id] = classify_closure_propagation(
+            profile, fn_id, coroutine_evidence=coroutine_evidence
+        )
+    return results
+
+
 __all__ = [
     "INCOMPLETE_DEPENDENCY_STATUSES",
     "UNSUPPORTED_DEPENDENCY_STATUSES",
     "classify_closure_propagation",
+    "propagate_async_statuses",
 ]

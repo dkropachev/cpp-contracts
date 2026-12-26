@@ -11,6 +11,7 @@ from unittest.mock import patch
 from cpp_contracts.asynchronous import (
     ShardAccessViolation,
     ShardModel,
+    audit_shard_violations,
     enforce_shard_transfer_soundness,
 )
 from cpp_contracts.inventory.extract import digest
@@ -197,6 +198,23 @@ class ShardNegativeEnforcementTests(unittest.TestCase):
         }
         with self.assertRaisesRegex(IRError, "axiom dependency"):
             enforce_shard_transfer_soundness(axiom_report, shard_error_targets=classifications)
+
+    def test_audit_shard_violations_downgrades_proved_and_records_diagnostics(self):
+        model = ShardModel()
+        model.allocate_resource("res", owner_shard=0)
+        with self.assertRaises(ShardAccessViolation):
+            model.enqueue_message("slot", active_shard=0, owner_shard=0, destination_shard=1,
+                                  resource_id="res", transfer=False)
+        audited = audit_shard_violations("proved", shard_model=model)
+        self.assertTrue(audited["has_violations"])
+        self.assertEqual(audited["effective_outcome"], "unproved")
+        self.assertEqual(audited["downgraded_from"], "proved")
+        self.assertEqual(audited["violation_kinds"], ["missing-ownership-transfer"])
+        self.assertTrue(any(d["code"] == "shard-violation-refused-proved" for d in audited["diagnostics"]))
+
+        checked = audit_shard_violations("proved", shard_model=model, counterevidence={"status": "checked"})
+        self.assertEqual(checked["effective_outcome"], "violated")
+        self.assertEqual(checked["downgraded_from"], "proved")
 
 
 if __name__ == "__main__":
