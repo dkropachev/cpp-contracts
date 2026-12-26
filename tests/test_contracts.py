@@ -21,20 +21,33 @@ ENVIRONMENT = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", Path(__file__).pa
 
 
 class ContractTests(unittest.TestCase):
-    def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
-        shutil.copytree(Path(__file__).parent / "fixtures/contracts", self.root, dirs_exist_ok=True)
-        self.database = self.root / "compile_commands.json"
-        self.database.write_text(json.dumps([{"directory": str(self.root), "file": "api.cc", "arguments": ["clang++", "-I.", "-c", "api.cc"]}]))
-        self.report = self.inventory()
-        self.entries = self.report["profiles"][0]["functions"]
-        self.assertEqual(self.report["profiles"][0]["status"], "inventoried", self.report)
-        scaffold(self.report)
+    @classmethod
+    def setUpClass(cls):
+        # The inventory and compile commands bind absolute paths. Build once at
+        # the path each test will use, then put the pristine tree out of reach
+        # of source mutations and generated CLI outputs.
+        directory = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        cls.root = directory / "source"
+        shutil.copytree(Path(__file__).parent / "fixtures/contracts", cls.root)
+        cls.database = cls.root / "compile_commands.json"
+        cls.database.write_text(json.dumps([{"directory": str(cls.root), "file": "api.cc",
+                                             "arguments": ["clang++", "-I.", "-c", "api.cc"]}]))
+        report = cls.inventory()
+        if report["profiles"][0]["status"] != "inventoried":
+            raise AssertionError(report)
+        scaffold(report)
+        cls._initial_report = json.dumps(report)
+        cls._template = cls.root.rename(directory / "template")
 
-    def inventory(self):
-        return inventory(self.root, self.database, ENVIRONMENT / "profiles.json", ENVIRONMENT / "toolchain.lock.json", selected_profiles=["c++23-dev"])
+    def setUp(self):
+        shutil.copytree(self._template, self.root)
+        self.addCleanup(shutil.rmtree, self.root)
+        self.report = json.loads(self._initial_report)
+        self.entries = self.report["profiles"][0]["functions"]
+
+    @classmethod
+    def inventory(cls):
+        return inventory(cls.root, cls.database, ENVIRONMENT / "profiles.json", ENVIRONMENT / "toolchain.lock.json", selected_profiles=["c++23-dev"])
 
     def entry(self, name):
         return next(e for e in self.entries if e["qualified_name"] == name)
