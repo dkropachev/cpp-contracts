@@ -92,6 +92,43 @@ class RetainedRunnerTests(unittest.TestCase):
             self.assertEqual(len(retained), 3)
             self.assertEqual({(directory / path).read_text() for path in retained}, {cls.__name__ for cls in classes})
 
+    def test_retention_prunes_private_trees_and_keeps_only_ordered_regular_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            origin = directory / 'proof-evidence'
+            root = origin / 'class-0000'
+            private = (root / '.git', root / 'build/bazel-output')
+            for path in private:
+                path.mkdir(parents=True)
+                (path / 'private').write_text('excluded')
+            (root / '.gitignore').write_bytes(b'')
+            (root / 'bazel-log').write_text('excluded')
+            (root / 'build/checked.theorem').write_bytes(b'proof' * 100000)
+            (root / 'summary').write_text('passed')
+            (root / 'alias').symlink_to(root / 'summary')
+            (root / 'indirect').symlink_to(root / 'build', target_is_directory=True)
+            os.mkfifo(root / 'pipe')
+
+            scan = os.scandir
+
+            def checked_scan(path):
+                self.assertNotIn(Path(path), private)
+                return scan(path)
+
+            with patch.object(os, 'scandir', checked_scan):
+                evidence = retained_proof_evidence(Mock(directory=directory))
+            names = ['.gitignore', 'build/checked.theorem', 'summary']
+            expected = {'retained/proof-evidence/class-0000/' + name:
+                        hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names}
+            self.assertEqual(list(evidence.items()), list(expected.items()))
+            for path, digest in evidence.items():
+                self.assertEqual(hashlib.sha256((directory / path).read_bytes()).hexdigest(), digest)
+
+            indirect = directory / 'other-run'
+            indirect.mkdir()
+            (indirect / 'proof-evidence').symlink_to(origin, target_is_directory=True)
+            self.assertEqual(retained_proof_evidence(Mock(directory=indirect)), {})
+
     def test_setup_and_teardown_failures_restore_environment_after_class_cleanup(self):
         for failure in ('setup', 'teardown'):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary:
