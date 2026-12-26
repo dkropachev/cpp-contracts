@@ -87,3 +87,31 @@ pub async fn run(x: bool) {
             self.assertEqual(passed["status"], "checked", passed)
             self.assertEqual(len(passed["uses"]), 2)
             self.assertEqual(check("consume();")["status"], "unreserved")
+
+    def test_pending_result_must_reenter_and_cancel_the_saved_future(self):
+        from cpp_contracts.rust_frontend.suspension import check_await_paths
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = make_workspace(root)
+            (root / "src/lib.rs").write_text("""
+pub async fn run(job: std::pin::Pin<Box<dyn std::future::Future<Output=u64>>>) -> u64 {
+    job.await
+}
+""")
+            data = extract_rust_shared_input(manifest, package="machine_widths",
+                                             include_uncontracted=True, target_dir=root / "target")
+            frame, = data["profiles"][0]["units"][0]["source_receipt"]["coroutines"]
+            report = check_await_paths(frame)
+            self.assertEqual(report["status"], "checked", report)
+            state, = report["states"]
+            for graph, block, key, wrong in [
+                ("poll_blocks", "pending_return", "saved_variant", 1),
+                ("poll_blocks", "pending_return", "result_variant", "Ready"),
+                ("drop_blocks", "drop", "drop_type", "other"),
+                ("drop_blocks", "drop", "variant", 2),
+                ("blocks", "poll", "poll_cases", {}),
+            ]:
+                changed = deepcopy(frame)
+                changed[graph][state[block]][key] = wrong
+                self.assertEqual(check_await_paths(changed)["status"], "unsupported")

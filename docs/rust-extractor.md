@@ -282,3 +282,16 @@ includes nested loops, indexing operands and the success edges of
 assertions. Conditions for normal assertion returns remain explicit.
 Casts and pointer metadata remain symbolic. This mode checks the first
 traversal only and gives no termination or memory safety verdict.
+
+### Direct await paths
+
+`check_await_paths` follows a suspension's resume edge to the next poll.
+It checks that the discriminant of this poll's result branches to the
+same yield on Pending. It also follows generated poll dispatch to a
+Pending return that saves the selected coroutine variant. The first
+cancellation drop must match the awaited type in each compiler stage and
+the generated drop must select the corresponding coroutine variant.
+An opaque future can acquire a different displayed type during lowering.
+Branches before a required event, unrelated earlier drops and missing
+saved types remain unsupported. These are structural observations. They
+cannot determine whether an executor delivers a wake or runs the task.

@@ -87,6 +87,65 @@ fn bool_edges<'tcx>(
     })
 }
 
+// A callee name by itself does not connect a poll to a suspension.
+// Follow the immediate discriminant test of this poll's return local.
+fn poll_edges<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    dest: Place<'tcx>,
+    target: BasicBlock,
+) -> Option<Json> {
+    let TyKind::Adt(def, _) = dest.ty(body, tcx).ty.kind() else {
+        return None;
+    };
+    if !def.is_enum() || dest.as_local().is_none() {
+        return None;
+    }
+    let data = &body.basic_blocks[target];
+    let TerminatorKind::SwitchInt {
+        discr: Operand::Copy(test) | Operand::Move(test),
+        targets,
+    } = &data.terminator().kind
+    else {
+        return None;
+    };
+    let mut found = false;
+    for stmt in &data.statements {
+        match &stmt.kind {
+            StatementKind::Assign(a)
+                if !found && a.0 == *test && matches!(a.1, Rvalue::Discriminant(p) if p==dest) =>
+            {
+                found = true
+            }
+            StatementKind::StorageLive(_)
+            | StatementKind::StorageDead(_)
+            | StatementKind::Nop
+            | StatementKind::PlaceMention(_) => (),
+            _ => return None,
+        }
+    }
+    if !found {
+        return None;
+    }
+    let mut variants = Vec::new();
+    for (v, variant) in def.variants().iter_enumerated() {
+        let tag = def.discriminant_for_variant(tcx, v).val;
+        let name = match variant.name.as_str() {
+            "Pending" => "pending",
+            "Ready" => "ready",
+            _ => return None,
+        };
+        variants.push((
+            name,
+            Json::obj(vec![
+                ("tag", Json::Uint(tag)),
+                ("target", block(targets.target_for_value(tag))),
+            ]),
+        ));
+    }
+    Some(Json::obj(variants))
+}
+
 fn block(bb: BasicBlock) -> Json {
     Json::Uint(bb.index() as u128)
 }
@@ -122,6 +181,13 @@ pub(super) fn flow<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Json {
             TerminatorKind::CoroutineDrop => "cancelled",
             TerminatorKind::Drop { place, target, .. } => {
                 fields.push(("local", Json::Uint(place.local.index() as u128)));
+                fields.push(("drop_type", Json::Str(place.ty(body, tcx).ty.to_string())));
+                if let [mir::ProjectionElem::Deref, mir::ProjectionElem::Downcast(_, variant), mir::ProjectionElem::Field(field, _)] =
+                    place.projection.as_ref()
+                {
+                    fields.push(("variant", Json::Uint(variant.index() as u128)));
+                    fields.push(("field", Json::Uint(field.index() as u128)));
+                }
                 fields.push(("normal", block(*target)));
                 "drop"
             }
@@ -135,13 +201,22 @@ pub(super) fn flow<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Json {
                 if let Some(test) = target.and_then(|bb| bool_edges(tcx, body, *destination, bb)) {
                     fields.push(("tested_result", test));
                 }
-                if let TyKind::FnDef(id, _) = *func.ty(body, tcx).kind() {
+                if let TyKind::FnDef(id, args) = *func.ty(body, tcx).kind() {
                     fields.push(("callee", Json::Str(tcx.def_path_str(id))));
                     fields.push((
                         "def_hash",
                         Json::Str(format!("{}", tcx.def_path_hash(id).0)),
                     ));
                     if tcx.lang_items().future_poll_fn() == Some(id) {
+                        fields.push((
+                            "future_type",
+                            Json::Str(args.skip_binder().type_at(0).to_string()),
+                        ));
+                        if let Some(test) =
+                            target.and_then(|bb| poll_edges(tcx, body, *destination, bb))
+                        {
+                            fields.push(("poll_cases", test));
+                        }
                         "poll"
                     } else {
                         "call"
@@ -150,7 +225,38 @@ pub(super) fn flow<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Json {
                     "indirect"
                 }
             }
-            TerminatorKind::Return => "return",
+            TerminatorKind::Return => {
+                if tcx.is_coroutine(body.source.def_id()) {
+                    for stmt in &data.statements {
+                        if let StatementKind::SetDiscriminant {
+                            place,
+                            variant_index,
+                        } = &stmt.kind
+                        {
+                            if matches!(place.ty(body,tcx).ty.kind(),TyKind::Coroutine(id,_) if *id == body.source.def_id())
+                            {
+                                fields.push((
+                                    "saved_variant",
+                                    Json::Uint(variant_index.index() as u128),
+                                ));
+                            }
+                        }
+                        if let StatementKind::Assign(a) = &stmt.kind {
+                            if a.0.as_local() == Some(mir::RETURN_PLACE) {
+                                if let Rvalue::Aggregate(kind, _) = &a.1 {
+                                    if let mir::AggregateKind::Adt(id, v, ..) = **kind {
+                                        fields.push((
+                                            "result_variant",
+                                            Json::Str(tcx.adt_def(id).variant(v).name.to_string()),
+                                        ));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "return"
+            }
             TerminatorKind::SwitchInt { targets, .. } => {
                 fields.push((
                     "cases",
@@ -165,6 +271,11 @@ pub(super) fn flow<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Json {
                 ));
                 fields.push(("otherwise", block(targets.otherwise())));
                 "switch"
+            }
+            TerminatorKind::FalseEdge { real_target, .. }
+            | TerminatorKind::FalseUnwind { real_target, .. } => {
+                fields.push(("normal", block(*real_target)));
+                "imaginary"
             }
             TerminatorKind::Goto { .. } => "goto",
             TerminatorKind::Unreachable => "unreachable",

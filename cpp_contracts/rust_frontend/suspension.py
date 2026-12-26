@@ -113,3 +113,81 @@ def check_reservations(frame, reserve_hash, consume_hash, *, initial=0):
     if not grants or not uses:
         return result("missing", "no reachable reservation or use")
     return result("checked")
+
+
+def check_await_paths(frame):
+    """Link each await to its pending return, repoll, and cancellation drop.
+
+    Only direct, unbranched paths are supported. The compiler can reveal
+    an opaque type during lowering, so compare types within each stage.
+    """
+    from ..shared.schema import canonical_digest
+
+    def first(graph, start, end):
+        seen = set()
+        index = start
+        while index not in seen and index is not None:
+            seen.add(index)
+            block = graph[index]
+            if block["cleanup"]:
+                break
+            if block["kind"] in end:
+                return block
+            if block["kind"] == "goto":
+                index, = block["successors"]
+            elif block["kind"] in ("call", "imaginary", "drop"):
+                index = block["normal"]
+            else:
+                break
+        raise ValueError("no direct path to " + "/".join(sorted(end)))
+
+    def pending(graph, poll):
+        switch = graph[poll["normal"]]
+        if switch["kind"] != "switch" or poll["normal"] not in poll["successors"]:
+            raise ValueError("poll has no immediate result switch")
+        arms = {case["value"]: case["target"] for case in switch["cases"]}
+        cases = poll["poll_cases"]
+        wait, done = cases["pending"], cases["ready"]
+        if wait["target"] == done["target"] or wait["tag"] == done["tag"]:
+            raise ValueError("pending and ready paths coincide")
+        for case in (wait, done):
+            if arms.get(case["tag"], switch["otherwise"]) != case["target"]:
+                raise ValueError("poll variant differs from result switch")
+        return wait["target"]
+
+    report = {"status": "unsupported", "states": [], "frame_fingerprint": canonical_digest(frame)}
+    try:
+        links = link_states(frame)
+        if links["status"] != "linked" or not links["states"]:
+            raise ValueError("no linked suspensions")
+        promoted, lowered = frame["blocks"], frame["poll_blocks"]
+        saved = {s["index"]: s["type"] for s in frame["saved"]}
+        observations = []
+        for state in links["states"]:
+            poll = first(promoted, state["resume"], {"poll"})
+            suspend = first(promoted, pending(promoted, poll), {"suspend"})
+            if suspend["block"] != state["suspend"]:
+                raise ValueError("repoll yields a different state")
+            original = poll["future_type"]
+            if original not in (saved[s] for s in state["saved"]):
+                raise ValueError("polled type is absent from saved fields")
+            cancel = first(promoted, state["cancel"], {"drop"})
+            if cancel["drop_type"] != original:
+                raise ValueError("cancellation drops a different type")
+
+            repoll = first(lowered, state["poll_entry"], {"poll"})
+            returned = first(lowered, pending(lowered, repoll), {"return"})
+            if (returned["result_variant"] != "Pending" or returned["saved_variant"] != state["variant"]
+                    or poll["source"] != repoll["source"] or poll["def_hash"] != repoll["def_hash"]):
+                raise ValueError("generated poll does not restore its suspension")
+            drop = first(frame["drop_blocks"], state["drop_entry"], {"drop"})
+            if drop["variant"] != state["variant"] or drop["drop_type"] != repoll["future_type"]:
+                raise ValueError("generated cancellation drops a different field type or variant")
+            observations.append({
+                "variant": state["variant"], "poll": poll["block"], "repoll": repoll["block"],
+                "future_type": original, "lowered_type": repoll["future_type"],
+                "pending_return": returned["block"], "drop": drop["block"], "field": drop["field"],
+            })
+    except (IndexError, KeyError, TypeError, ValueError) as error:
+        return dict(report, reason=str(error))
+    return dict(report, status="checked", states=observations)
