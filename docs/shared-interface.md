@@ -75,7 +75,10 @@ The shared scalar generator (`cpp_contracts.shared.scalar`) accepts:
 - Explicit wrapping `+`, `-`, `*` (`overflow: "modulo-2^bits"`).
 - Integer conversions (`nonzero`, `congruent-modulo-destination-width`).
 - Contracts with `status: "ready"`, `outcomes: {"throws": [false], "panics": "forbidden"}`,
-  `modifies: [empty-footprint]`, and `models: {}`.
+  an empty footprint or explicit Rust `exclusive-input` footprints, and
+  `models: {}`. Exclusive inputs require typed final values at each return
+  and separate Rattle functions for the state outputs. Entry snapshots
+  always refer to the initial argument bindings.
 
 Any construct outside this fragment (unguarded abnormal outcomes,
 calls/dependencies, `unsafe`, loops, heap,

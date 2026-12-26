@@ -474,6 +474,7 @@ def extract_rust_shared_input(
                 "def_path": fn["def_path"],
                 "def_hash": fn["def_hash"],
                 "parameter_projections": fn["projections"],
+                "mutable_parameters": fn["mutable_parameters"],
                 "mir_stage": raw["mir_stage"],
                 "target_triple": raw["target_triple"],
                 "pointer_width": raw["pointer_width"],

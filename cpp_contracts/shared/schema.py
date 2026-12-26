@@ -252,8 +252,14 @@ def _validate_body_node(node, seen, param_ids, role="statement", label="body"):
             _validate_body_node(node["then"], seen, param_ids, role="statement", label=f"{label}.then")
             return
         if op == "return":
-            if set(node) != {"id", "op", "source", "type", "value"}:
+            fields = {"id", "op", "source", "type", "value"}
+            if set(node) not in (fields, fields | {"state"}):
                 raise SharedSchemaError(f"{label} return has invalid fields")
+            state = node.get("state", {})
+            if type(state) is not dict or not state.keys() <= param_ids:
+                raise SharedSchemaError(f"{label} invalid returned state")
+            for pid, value in state.items():
+                _validate_body_node(value, seen, param_ids, role="expression", label=f"{label}.state.{pid}")
             if node["value"] is None:
                 raise SharedSchemaError(f"{label} return requires a value in the scalar subset")
             _validate_body_node(node["value"], seen, param_ids, role="expression", label=f"{label}.value")
@@ -526,6 +532,20 @@ def unit_fingerprint(unit):
     return canonical_digest(payload)
 
 
+def _validate_return_state(node, expected, label):
+    if node["op"] == "return":
+        state = node.get("state", {})
+        if {pid: expr["type"] for pid, expr in state.items()} != expected:
+            raise SharedSchemaError(f"{label} final state must match all exclusive inputs")
+    elif node["op"] == "scope":
+        for stmt in node["statements"]:
+            _validate_return_state(stmt, expected, label)
+    else:
+        _validate_return_state(node["then"], expected, label)
+        if node["op"] == "if":
+            _validate_return_state(node["else"], expected, label)
+
+
 def _validate_projections(receipt, params, label):
     projections = receipt.get("parameter_projections", [])
     if not isinstance(projections, list):
@@ -687,6 +707,12 @@ def validate_unit(unit, *, expected_language=None, expected_profile=None, label=
         for key in ("crate_name", "def_path", "mir_stage", "target_triple", "profile_name", "macro_version"):
             _require_nonempty_str(receipt.get(key), f"{label}.source_receipt.{key}")
 
+    mutable = receipt.get("mutable_parameters", [])
+    if (type(mutable) is not list or any(type(pid) is not str or pid not in param_ids for pid in mutable)
+            or len(set(mutable)) != len(mutable) or (mutable and language != "rust")):
+        raise SharedSchemaError(f"{label} invalid exclusive input receipt")
+    if unit["extraction_status"] == "extracted":
+        _validate_return_state(unit["body"], {p["id"]: p["type"] for p in params if p["id"] in mutable}, label)
     expected_fp = unit_fingerprint(unit)
     if unit["unit_fingerprint"] != expected_fp:
         raise SharedSchemaError(f"{label}.unit_fingerprint does not match canonical unit digest")

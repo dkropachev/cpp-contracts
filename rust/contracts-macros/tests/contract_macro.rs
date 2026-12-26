@@ -128,7 +128,7 @@ fn rejects_malformed_clauses_duplicate_annotations_and_unsupported_positions() {
         ),
         (
             "unknown_clause",
-            "use cpp_contracts_macros::contract;\n#[contract(modifies(x))]\npub fn f(x: u32) -> u32 { x }\n",
+            "use cpp_contracts_macros::contract;\n#[contract(unknown(x))]\npub fn f(x: u32) -> u32 { x }\n",
             "unknown contract clause",
         ),
         (

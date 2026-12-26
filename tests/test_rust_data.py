@@ -64,7 +64,7 @@ pub fn larger(mut pair: Pair) -> u32 {
 pub struct Owner { pub value: u32 }
 impl Drop for Owner { fn drop(&mut self) {} }
 pub fn consume(owner: Owner) -> u32 { owner.value }
-pub fn store(x: &mut u32) -> u32 { *x = 7; *x }
+pub fn store(x: &mut Owner) -> u32 { x.value = 7; x.value }
 """)
             for name in ("consume", "store"):
                 self.assertEqual(units[name]["extraction_status"], "unsupported")
@@ -125,3 +125,56 @@ pub fn retry(v: Decision) -> u8 {
                 invalid = [len(variants)] + [0] * (len(unit["parameters"]) - 1)
                 with self.assertRaisesRegex(ValueError, "enum"):
                     generate_counterexample_from_unit(unit, project, invalid, root / "antt")
+
+    def test_exclusive_integer_write_has_independent_state_and_entry_terms(self):
+        from cpp_contracts.shared.scalar import SharedUnsupported, generate_counterexample_from_unit
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            units = self.extract(root, """
+#[contract(modifies(x), ensures(result == old(x) && x == old(x).wrapping_add(1)))]
+pub fn advance(x: &mut u32) -> u32 {
+    let before = *x;
+    *x = before.wrapping_add(1);
+    before
+}
+#[contract(modifies(x), ensures(result == old(x) && x == old(x).wrapping_add(1)))]
+pub fn lost_store(x: &mut u32) -> u32 { *x }
+#[contract(ensures(result == 0))]
+pub fn missing_footprint(x: &mut u32) -> u32 { *x = 1; 0 }
+""")
+            for name in ("advance", "lost_store"):
+                unit = units[name]
+                project = root / name
+                generate_from_unit(unit, project, root / "rattle", root / "antt")
+                self.assertEqual(unit["source_receipt"]["mutable_parameters"], ["p0"])
+                program = (project / "src/main.rt").read_text()
+                self.assertIn("pub fn verified_state_0", program)
+                self.assertIn("result ≡ specs.state_0 p0", program)
+                theorem = (project / "antt/src/Lib.antt").read_text()
+                self.assertIn("(eqb result p0)", theorem)
+                self.assertIn("(eqb (state_0 p0) ((p0 + 1) % 4294967296))", theorem)
+                if name == "lost_store":
+                    generate_counterexample_from_unit(unit, project, [0], root / "antt")
+                    witness = (project / "counterexample/src/Lib.antt").read_text()
+                    self.assertIn("(state_0 0)", witness)
+            with self.assertRaisesRegex(SharedUnsupported, "modifies"):
+                generate_from_unit(units["missing_footprint"], root / "missing", root / "rattle", root / "antt")
+
+    def test_updates_to_two_exclusive_inputs_keep_distinct_snapshots(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            unit = self.extract(root, """
+#[contract(modifies(x), modifies(y), ensures(x == old(y) && y == old(x) && result == 0))]
+pub fn exchange(x: &mut u16, y: &mut u16) -> u8 {
+    let tmp = *x;
+    *x = *y;
+    *y = tmp;
+    0
+}
+""")["exchange"]
+            project = root / "exchange"
+            generate_from_unit(unit, project, root / "rattle", root / "antt")
+            theorem = (project / "antt/src/Lib.antt").read_text()
+            self.assertIn("(eqb (state_0 p0 p1) p1)", theorem)
+            self.assertIn("(eqb (state_1 p0 p1) p0)", theorem)

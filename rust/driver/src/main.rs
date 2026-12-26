@@ -220,6 +220,7 @@ fn signed_value(tcx: TyCtxt<'_>, kind: IntTy, bits: u128) -> i128 {
 #[derive(Debug, Clone)]
 enum SymVal {
     Expr(Json),
+    Mutable { parameter: String, value: Json },
     // A non-escaping parameter. Only integer fields and shared reads are
     // permitted. Replacing a field updates the path-local symbolic store.
     Projected { shared: bool, record: bool, values: Vec<Json> },
@@ -259,6 +260,12 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
     }
 
     fn eval_place(&mut self, place: &Place<'tcx>, env: &HashMap<Local, SymVal>, span: Span) -> Result<Json, String> {
+        if let Some(SymVal::Mutable { value, .. }) = env.get(&place.local) {
+            if matches!(place.projection.as_ref(), [mir::ProjectionElem::Deref]) {
+                return Ok(value.clone());
+            }
+            return Err("moving or reborrowing an exclusive reference requires a lifetime proof".into());
+        }
         if let Some(SymVal::Enum { payloads, active, .. }) = env.get(&place.local) {
             if let [mir::ProjectionElem::Downcast(_, variant), mir::ProjectionElem::Field(field, _)] = place.projection.as_ref() {
                 if *active == Some(variant.index()) && field.index() == 0 {
@@ -316,7 +323,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             match sym {
                 SymVal::Expr(e) => return Ok(e.clone()),
                 SymVal::Discriminant { tag, .. } => return Ok(tag.clone()),
-                SymVal::Projected { .. } | SymVal::Enum { .. } => unreachable!(),
+                SymVal::Projected { .. } | SymVal::Enum { .. } | SymVal::Mutable { .. } => unreachable!(),
                 SymVal::CheckedTuple { .. } => return Err("unexpected direct read of checked-overflow tuple".into()),
             }
         }
@@ -606,6 +613,18 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 | StatementKind::ConstEvalCounter => {}
                 StatementKind::Assign(assign) => {
                     let (place, rvalue) = assign.as_ref();
+                    if let Some(SymVal::Mutable { .. }) = local_env.get(&place.local) {
+                        if !matches!(place.projection.as_ref(), [mir::ProjectionElem::Deref]) {
+                            return Err("exclusive input may only be written through its dereference".into());
+                        }
+                        let ty = place.ty(self.body, self.tcx).ty;
+                        let SymVal::Expr(new_value) = self.eval_rvalue(rvalue, ty, &local_env, stmt.source_info.span)? else {
+                            return Err("exclusive write requires an integer".into());
+                        };
+                        let Some(SymVal::Mutable { value, .. }) = local_env.get_mut(&place.local) else { unreachable!() };
+                        *value = new_value;
+                        continue;
+                    }
                     if let [mir::ProjectionElem::Field(field, ty)] = place.projection.as_ref() {
                         let SymVal::Expr(value) = self.eval_rvalue(rvalue, *ty, &local_env, stmt.source_info.span)? else {
                             return Err("field update must store an integer".into());
@@ -649,13 +668,21 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             TerminatorKind::Return => {
                 let ret_place = Place::from(Local::from_usize(0));
                 let ret_val = self.eval_place(&ret_place, &local_env, term.source_info.span)?;
-                Ok(Json::obj(vec![
+                let mut result = vec![
                     ("id", Json::Str(self.fresh_id())),
                     ("op", Json::Str("return".into())),
                     ("source", span_to_json(self.tcx, term.source_info.span)),
                     ("type", ty_to_json(self.tcx, self.body.return_ty())),
                     ("value", ret_val),
-                ]))
+                ];
+                let state: BTreeMap<_, _> = local_env.values().filter_map(|sym| match sym {
+                    SymVal::Mutable { parameter, value } => Some((parameter.clone(), value.clone())),
+                    _ => None,
+                }).collect();
+                if !state.is_empty() {
+                    result.push(("state", Json::Obj(state)));
+                }
+                Ok(Json::obj(result))
             }
             TerminatorKind::SwitchInt { discr, targets } => {
                 let discr_ty = discr.ty(self.body, self.tcx);
@@ -1085,6 +1112,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
     let mut param_map = HashMap::new();
     let mut entry = HashMap::new();
     let mut projections = Vec::new();
+    let mut mutable = Vec::new();
     for (idx, (ty, ident_opt)) in sig.inputs().iter().zip(arg_idents.iter()).enumerate() {
         let name = ident_opt.map(|id| id.name.to_string()).unwrap_or_default();
         let local = Local::from_usize(idx + 1);
@@ -1143,8 +1171,27 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
             }
         }
         let pid = format!("p{idx}");
-        let ty_j = ty_to_json(tcx, *ty);
-        param_map.insert(local, (pid.clone(), ty_j.clone()));
+        let ty_j = match ty.kind() {
+            TyKind::Ref(_, inner, mode) if mode.is_mut() && matches!(inner.kind(), TyKind::Int(_) | TyKind::Uint(_)) => {
+                let ty = ty_to_json(tcx, *inner);
+                mutable.push(Json::Str(pid.clone()));
+                let value = Json::obj(vec![
+                    ("id", Json::Str(String::new())),
+                    ("op", Json::Str("parameter".into())),
+                    ("source", span_to_json(tcx, pspan)),
+                    ("type", ty.clone()),
+                    ("parameter", Json::Str(pid.clone())),
+                    ("requires", Json::Arr(vec![Json::Str("object-alive".into()), Json::Str("initialized".into())])),
+                ]);
+                entry.insert(local, SymVal::Mutable { parameter: pid.clone(), value });
+                ty
+            }
+            _ => {
+                let ty = ty_to_json(tcx, *ty);
+                param_map.insert(local, (pid.clone(), ty.clone()));
+                ty
+            }
+        };
         params_json.push(Json::obj(vec![
             ("id", Json::Str(pid)),
             ("name", Json::Str(name)),
@@ -1222,6 +1269,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         ("contract_docs", Json::Arr(contracts.into_iter().map(Json::Str).collect())),
         ("parameters", Json::Arr(params_json)),
         ("projections", Json::Arr(projections)),
+        ("mutable_parameters", Json::Arr(mutable)),
         ("result_type", ret_ty_json),
         ("extraction_status", Json::Str(extraction_status.into())),
         (

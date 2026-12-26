@@ -95,6 +95,10 @@ def decode_contract_metadata(doc_strings):
         clauses = payload.get(field)
         if type(clauses) is not list or any(type(c) is not str or not c.strip() for c in clauses):
             raise RustContractError(f"Rust contract metadata field {field!r} must be a list of nonempty strings")
+    modifies = payload.get("modifies", [])
+    if (type(modifies) is not list or any(type(s) is not str or not s for s in modifies)
+            or len(set(modifies)) != len(modifies)):
+        raise RustContractError("modifies requires distinct parameter names")
     if not payload["requires"] and not payload["ensures"]:
         raise RustContractError("Rust contract metadata must include at least one requires or ensures clause")
     return {
@@ -102,6 +106,7 @@ def decode_contract_metadata(doc_strings):
         "macro_version": macro_version,
         "requires": list(payload["requires"]),
         "ensures": list(payload["ensures"]),
+        "modifies": modifies,
         "raw_metadata": raw,
         "metadata_sha256": canonical_digest(raw),
     }
@@ -431,17 +436,20 @@ def typecheck_rust_contract(decoded_meta, parameters, result_type, source_span, 
             "throws": [{"op": "literal", "type": BOOL, "value": False}],
             "panics": "forbidden",
         },
-        "modifies": [{"op": "empty-footprint"}],
+        "modifies": [{"op": "exclusive-input", "name": name} for name in decoded_meta.get("modifies", [])]
+                    or [{"op": "empty-footprint"}],
         "models": {},
         "proof": None,
         "annotation_source": source_span["begin"],
         "contract_fingerprint": canonical_digest({
             "schema_version": decoded_meta["schema_version"],
             "macro_version": decoded_meta["macro_version"],
+            "modifies": decoded_meta.get("modifies", []),
             "requires": decoded_meta["requires"],
             "ensures": decoded_meta["ensures"],
         }),
         "raw_clauses": {
+            "modifies": decoded_meta.get("modifies", []),
             "requires": decoded_meta["requires"],
             "ensures": decoded_meta["ensures"],
         },

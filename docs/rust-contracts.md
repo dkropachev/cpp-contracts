@@ -28,6 +28,22 @@ pub fn min_u32(a: u32, b: u32) -> u32 {
   multiple postconditions with `&&`). At least one of `requires` or `ensures`
   must be present.
 
+- `modifies(x)` declares the caller-visible integer behind `x: &mut T`.
+  Repeat the clause once per exclusive integer input. In a postcondition
+  `x` denotes its final value, and `old(x)` denotes its entry value.
+
+```rust
+#[contract(
+    modifies(x),
+    ensures(result == old(x) && x == old(x).wrapping_add(1))
+)]
+pub fn advance(x: &mut u32) -> u32 {
+    let before = *x;
+    *x = before.wrapping_add(1);
+    before
+}
+```
+
 ### Supported Expression Grammar
 
 - Return value: `result` (valid only inside `ensures(...)` outside `old(...)`).
@@ -92,6 +108,7 @@ The decoded JSON object has fields:
 - `macro_version`: crate version string (e.g. `"0.1.0"`)
 - `requires`: array of normalized precondition expression strings
 - `ensures`: array of normalized postcondition expression strings
+- `modifies` lists exclusive input names when present
 
 The Rust verification frontend (`rust/driver`) reads this attribute directly
 from `rustc` HIR/TyCtxt on the compiler-selected `DefId`, checks the schema

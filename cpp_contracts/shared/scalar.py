@@ -91,11 +91,17 @@ def _check_scalar_boundary(unit):
         raise SharedUnsupported("unnamed parameters need an explicit contract-symbol binding")
 
 
+def _mutable_inputs(unit):
+    mutable = unit["source_receipt"].get("mutable_parameters", [])
+    return [p for p in unit["parameters"] if p["id"] in mutable]
+
+
 def check_scalar_body(unit):
     """Exercise both lowering paths without inventing a contract for pending bodies."""
     _check_scalar_boundary(unit)
-    SharedSerialize(unit).code(unit["body"])
-    SharedEmit(unit).code(unit["body"])
+    for output in [None, *_mutable_inputs(unit)]:
+        SharedSerialize(unit, output).code(unit["body"])
+        SharedEmit(unit, output).code(unit["body"])
 
 
 def check_unit_supported(unit):
@@ -106,7 +112,13 @@ def check_unit_supported(unit):
         raise SharedUnsupported("contract is pending")
     if contract["models"]:
         raise SharedUnsupported("model/ghost obligations require an extended semantics")
-    if any(item.get("op") != "empty-footprint" for item in contract["modifies"]):
+    mutable = _mutable_inputs(unit)
+    if mutable:
+        declared = contract["modifies"]
+        if (any(item.get("op") != "exclusive-input" for item in declared)
+                or sorted(item["name"] for item in declared) != sorted(p["name"] for p in mutable)):
+            raise SharedUnsupported("modifies must name exactly the exclusive integer inputs")
+    elif any(item.get("op") != "empty-footprint" for item in contract["modifies"]):
         raise SharedUnsupported("nonempty modification footprint requires a checked state model")
     outcomes = contract["outcomes"]
     if outcomes["panics"] != "forbidden":
@@ -119,7 +131,8 @@ def check_unit_supported(unit):
 class SharedSerialize:
     """Serialize a validated shared scalar body into Scalar.antt Expr/Code."""
 
-    def __init__(self, unit):
+    def __init__(self, unit, output=None):
+        self.output = output
         self.parameters = {p["id"]: i for i, p in enumerate(unit["parameters"])}
         self.nonzero = []
         self.division_safe = []
@@ -228,7 +241,8 @@ class SharedSerialize:
                 raise SharedUnsupported("scope requires a single terminal return or branch")
             return f"(scope {self.code(node['statements'][0])})"
         if op == "return":
-            return f"(returns {self.expr(node['value'])})"
+            expr = node["value"] if self.output is None else node["state"][self.output["id"]]
+            return f"(returns {self.expr(expr)})"
         if op == "assert":
             condition = self.expr(node["condition"])
             test = node["condition"]
@@ -289,7 +303,8 @@ def _signed_operation(operator, left, right, ty):
 class SharedEmit:
     """Emit executable Rattle directly from a shared scalar unit, independently of SharedSerialize."""
 
-    def __init__(self, unit):
+    def __init__(self, unit, output=None):
+        self.output = output
         self.parameters = {p["id"]: "p" + str(i) for i, p in enumerate(unit["parameters"])}
 
     def expr(self, node):
@@ -385,10 +400,11 @@ class SharedEmit:
         if op == "scope":
             return "{\n" + self.code(node["statements"][0]) + "\n}"
         if op == "return":
-            return "return " + self.expr(node["value"]) + ";"
+            expr = node["value"] if self.output is None else node["state"][self.output["id"]]
+            return "return " + self.expr(expr) + ";"
         if op == "assert":
             return ("if " + self.expr(node["condition"]) + " {\n" + self.code(node["then"])
-                    + "\n} else { return 0" + rattle_type(node["type"]) + "; }")
+                    + "\n} else { return 0" + rattle_type((self.output or node)["type"]) + "; }")
         if op == "if":
             then_code = self.code(node["then"])
             else_code = self.code(node["else"])
@@ -461,7 +477,7 @@ def shared_contract_expression(node, names, result):
             raise SharedUnsupported("unknown source parameter in contract: " + node["name"])
         return names[node["name"]]
     if op in {"to-math", "old"}:
-        # Pure scalar subset has no stores/aliases/calls; parameters retain entry values.
+        # Entry snapshots have already been bound by _contract_boolean.
         return shared_contract_expression(node["value"], names, result)
     if op == "conditional":
         return "(cond " + " ".join(
@@ -525,7 +541,24 @@ def shared_contract_expression(node, names, result):
     raise SharedUnsupported("contract expression needs a checked rule: " + op)
 
 
-def _contract_boolean(contract, kind, names, result):
+def _entry_symbols(node, entry=False):
+    """Resolve old() before translating mathematical or machine terms."""
+    if not isinstance(node, dict) or "op" not in node:
+        return node
+    if node["op"] == "old":
+        return _entry_symbols(node["value"], True)
+    if entry and node["op"] == "symbol":
+        return {**node, "name": "@entry." + node["name"]}
+    return {k: _entry_symbols(v, entry) for k, v in node.items()}
+
+
+def _contract_boolean(unit, kind, names, result):
+    contract = unit["contract"]
+    if kind == "ensures":
+        arguments = " ".join(names.values())
+        names = {**names, **{"@entry." + key: value for key, value in names.items()}}
+        for i, parameter in enumerate(_mutable_inputs(unit)):
+            names[parameter["name"]] = f"(state_{i} {arguments})"
     # Division in an assertion must be defined. Never let a partial
     # precondition silently shrink the domain of a proof.
     clauses = []
@@ -557,6 +590,7 @@ def _contract_boolean(contract, kind, names, result):
                     visit(child, path)
 
     for clause in contract[kind]:
+        clause = _entry_symbols(clause)
         visit(clause)
         clauses.append(shared_contract_expression(clause, names, result))
     return " && ".join(clauses) or "true"
@@ -586,10 +620,9 @@ def generate_from_unit(unit, directory, rattle_root, antt_root):
     for i, name in reversed(list(enumerate(parameters))):
         environment = f"cond (eqb index {i}) {name} ({environment})"
     application = "source " + arguments if arguments else "source"
-    contract = unit["contract"]
 
     def boolean(kind, result):
-        return _contract_boolean(contract, kind, names, result)
+        return _contract_boolean(unit, kind, names, result)
 
     pre = boolean("requires", "0")
     post = boolean("ensures", "result")
@@ -614,12 +647,21 @@ from std.Path use ◌≡◌
         specs += f" {arguments}"
     specs += f" = succeeds program (λ index. {environment})\n"
     safety = "safe " + arguments if arguments else "safe"
+    states = []
+    for i, parameter in enumerate(_mutable_inputs(unit)):
+        state = SharedSerialize(unit, parameter).code(unit["body"])
+        states.append((parameter, SharedEmit(unit, parameter).code(unit["body"])))
+        specs += f"abbrev pub state_program_{i} : Code\nstate_program_{i} = {state}\n"
+        specs += f"abbrev pub state_{i} : {'ℕ → ' * len(parameters)}ℕ\n"
+        specs += f"state_{i} {arguments} = run state_program_{i} (λ index. {environment})\n"
+        serialized += state
     needs_bit_laws = any(token in serialized for token in ("(mask ", "(union_bits ", "(xor_bits ", "(arithmetic_right "))
     needs_bit_laws |= "bit_" in pre or "bit_" in post
     obligations = imports
     if needs_bit_laws:
         obligations += "from native.Bits use bit_laws\n"
-    obligations += "from cpp_contracts_checked use source, safe\n\n"
+    outputs = "".join(f", state_{i}" for i in range(len(states)))
+    obligations += f"from cpp_contracts_checked use source, safe{outputs}\n\n"
     quantification = binders + " → " if binders else ""
     obligations += f"source_contract : {quantification}{assumptions} → (let result : ℕ = {application} in ({safety}) && ({post})) ≡ true\n"
     lhs = f"source_contract {arguments} {hypotheses}".strip()
@@ -628,7 +670,11 @@ from std.Path use ◌≡◌
 
     params_rt = ", ".join(name + ": " + rattle_type(p["type"]) for name, p in zip(parameters, unit["parameters"]))
     program = '#![targets("x86_64-linux")]\n\n#[total]\npub fn verified(' + params_rt + ") -> " + rattle_type(unit["result_type"]) + "\n"
-    program += f"    ensures {{ result ≡ specs.{application} }}\n{executable}\n\n#[total]\nfn main() {{}}\n"
+    program += f"    ensures {{ result ≡ specs.{application} }}\n{executable}\n\n"
+    for i, (parameter, body) in enumerate(states):
+        program += f"#[total]\npub fn verified_state_{i}({params_rt}) -> {rattle_type(parameter['type'])}\n"
+        program += f"    ensures {{ result ≡ specs.state_{i} {arguments} }}\n{body}\n\n"
+    program += "#[total]\nfn main() {}\n"
 
     from cpp_contracts.verification.backend import RATTLE_BUILD_FILE, rattle_module_file
     scalar_antt = SCALAR_ANTT_PATH.read_text()
@@ -676,10 +722,9 @@ def generate_counterexample_from_unit(unit, project, arguments, antt_root):
         raise ValueError("counterexample arity must match the source parameters")
     arguments = [machine_bits(v, p["type"]) for v, p in zip(arguments, unit["parameters"])]
     names = {p["name"]: str(value) for p, value in zip(unit["parameters"], arguments)}
-    contract = unit["contract"]
 
     def boolean(kind):
-        return _contract_boolean(contract, kind, names, "result")
+        return _contract_boolean(unit, kind, names, "result")
 
     source = "source" + (" " + " ".join(map(str, arguments)) if arguments else "")
     safety = "safe" + (" " + " ".join(map(str, arguments)) if arguments else "")
@@ -694,9 +739,8 @@ def generate_counterexample_from_unit(unit, project, arguments, antt_root):
 from native.Bool use eqb, leb, ltb
 from std.Bool use true, false, cond, not, beq, ◌&&◌, ◌||◌
 from std.Path use ◌≡◌
-from cpp_contracts_checked use source, safe
-
-"""
+from cpp_contracts_checked use source, safe"""
+    imports += "".join(f", state_{i}" for i in range(len(_mutable_inputs(unit)))) + "\n\n"
     directory = Path(project) / "counterexample"
     if directory.exists():
         raise ValueError("counterexample project must be fresh")

@@ -455,6 +455,7 @@ impl<'a> ExprParser<'a> {
 struct ParsedClauses {
     requires: Vec<String>,
     ensures: Vec<String>,
+    modifies: Vec<String>,
 }
 
 fn parse_clauses(attr: TokenStream) -> Result<ParsedClauses, Error> {
@@ -467,6 +468,7 @@ fn parse_clauses(attr: TokenStream) -> Result<ParsedClauses, Error> {
     }
     let mut requires = Vec::new();
     let mut ensures = Vec::new();
+    let mut modifies = Vec::new();
     let mut seen_requires = false;
     let mut seen_ensures = false;
     let mut i = 0;
@@ -501,6 +503,16 @@ fn parse_clauses(attr: TokenStream) -> Result<ParsedClauses, Error> {
         i += 1;
 
         match clause_name.as_str() {
+            "modifies" => {
+                let tokens = tokenize(group.stream())?;
+                let [Tok { kind: TokKind::Ident(name), .. }] = tokens.as_slice() else {
+                    return Err(Error::new(group.span(), "modifies requires one parameter name"));
+                };
+                if modifies.contains(name) {
+                    return Err(Error::new(group.span(), "duplicate modifies parameter"));
+                }
+                modifies.push(name.clone());
+            }
             "requires" => {
                 if seen_requires {
                     return Err(Error::new(
@@ -528,7 +540,7 @@ fn parse_clauses(attr: TokenStream) -> Result<ParsedClauses, Error> {
             other => {
                 return Err(Error::new(
                     clause_span,
-                    format!("unknown contract clause `{other}` (expected `requires` or `ensures`)"),
+                    format!("unknown contract clause `{other}` (expected `requires`, `modifies` or `ensures`)"),
                 ));
             }
         }
@@ -555,7 +567,7 @@ fn parse_clauses(attr: TokenStream) -> Result<ParsedClauses, Error> {
         ));
     }
 
-    Ok(ParsedClauses { requires, ensures })
+    Ok(ParsedClauses { requires, ensures, modifies })
 }
 
 fn is_contract_attr(group: &Group) -> bool {
@@ -720,8 +732,9 @@ fn encode_metadata(clauses: &ParsedClauses) -> String {
         .map(|s| json_escape(s))
         .collect::<Vec<_>>()
         .join(",");
+    let mods = clauses.modifies.iter().map(|s| json_escape(s)).collect::<Vec<_>>().join(",");
     let payload = format!(
-        "{{\"ensures\":[{enss}],\"macro_version\":{},\"requires\":[{reqs}],\"schema_version\":1}}",
+        "{{\"ensures\":[{enss}],\"macro_version\":{},\"modifies\":[{mods}],\"requires\":[{reqs}],\"schema_version\":1}}",
         json_escape(MACRO_VERSION)
     );
     format!("{METADATA_PREFIX}{}", encode_base64(payload.as_bytes()))
