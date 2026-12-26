@@ -25,7 +25,7 @@ def parser():
             databases.add_argument("--compilation-database", type=Path)
             databases.add_argument("--configuration", action="append", help="repeat PROFILE=actual-compilation-database")
             sub.add_argument("--durable", action="store_true",
-                             help="retain a complete disk-backed inventory; requires one compilation database")
+                             help="retain complete disk-backed inventory store(s); supports --compilation-database or --configuration")
         sub.add_argument("--profile", dest="selected_profiles", action="append", required=True)
         sub.add_argument("--include-prefix", action="append", default=[])
         sub.add_argument("--exclude-prefix", action="append", default=[])
@@ -74,6 +74,8 @@ def parser():
         inputs.add_argument("--inventory", type=Path)
         inputs.add_argument("--inventory-directory", type=Path,
                             help="explicit complete durable inventory directory; never loads its full JSON archive")
+        inputs.add_argument("--configuration-directory", action="append", metavar="PROFILE=DIRECTORY",
+                            help="repeat PROFILE=durable-inventory-directory to combine per-profile durable inventories")
         sub.add_argument("--output-directory", type=Path, required=True)
         sub.add_argument("--libclang", dest="library")
     coverage = commands.add_parser("coverage-rust", help="inventory public roots in dev and release")
@@ -188,6 +190,18 @@ def trusted_baseline(source_root, revision, path):
     return value, evidence
 
 
+def _parse_profile_paths(items, *, label, selected_profiles=None):
+    result = {}
+    for item in items:
+        identifier, separator, filename = item.partition("=")
+        if not separator or not identifier or not filename or identifier in result:
+            raise RunError(f"{label} require distinct PROFILE=path pairs")
+        result[identifier] = Path(filename)
+    if selected_profiles is not None and set(result) != set(selected_profiles):
+        raise RunError("configuration IDs must exactly match the explicitly selected profiles")
+    return result
+
+
 def run_source(options, run):
     if getattr(options, "durable", False):
         return run_durable_source(options, run)
@@ -195,14 +209,8 @@ def run_source(options, run):
     values = inventory_options(options)
     if options.configuration:
         from .coverage import combine
-        configurations = {}
-        for item in options.configuration:
-            identifier, separator, filename = item.partition("=")
-            if not separator or not filename or identifier in configurations:
-                raise RunError("configurations require distinct PROFILE=compilation-database pairs")
-            configurations[identifier] = Path(filename)
-        if set(configurations) != set(options.selected_profiles):
-            raise RunError("configuration IDs must exactly match the explicitly selected profiles")
+        configurations = _parse_profile_paths(options.configuration, label="configurations",
+                                              selected_profiles=options.selected_profiles)
         reports = {}
         for index, (identifier, database) in enumerate(sorted(configurations.items())):
             reports[identifier] = inventory(options.source_root, database, options.profiles, options.toolchain_lock,
@@ -242,13 +250,43 @@ def run_source(options, run):
 
 
 def run_durable_source(options, run):
-    from .inventory.durable import inventory_durable, open_inventory
+    from .inventory.durable import inventory_durable, open_inventories, open_inventory
     from .durable_runs import retain_inventory
+    values = inventory_options(options)
+    if options.configuration:
+        configurations = _parse_profile_paths(options.configuration, label="configurations",
+                                              selected_profiles=options.selected_profiles)
+        ordered = sorted(configurations.items())
+        profile_dirs = {identifier: run.directory / f"inventory-profile-{index}"
+                        for index, (identifier, _) in enumerate(ordered)}
+        run.manifest["durable_inventory_request"] = {
+            "kind": "owned-multi",
+            "profiles": {identifier: directory.name for identifier, directory in profile_dirs.items()},
+        }
+        run.save()
+        for identifier, database in ordered:
+            inventory_durable(profile_dirs[identifier], options.source_root, database,
+                              options.profiles, options.toolchain_lock,
+                              **{**values, "selected_profiles": [identifier]})
+        with open_inventories(profile_dirs) as stored:
+            code = inventory_exit(stored.report, options.selected_profiles)
+            for index, (identifier, _) in enumerate(ordered):
+                retain_inventory(run, profile_dirs[identifier], owned=True,
+                                 artifact_name=f"durable-inventory-profile-{index}.json")
+            if options.command == "inventory" or code:
+                return code
+            from .coverage import check
+            baseline, evidence = trusted_baseline(Path(options.source_root).resolve(), options.base_revision, options.baseline_path)
+            run.add("baseline.json", evidence)
+            with stored._dispatch_report() as report:
+                covered = check(report, baseline, library=options.library)
+            run.add("coverage.json", covered)
+            return lint_exit(covered)
     directory = run.directory / "inventory"
     run.manifest["durable_inventory_request"] = {"kind": "owned", "path": "inventory"}
     run.save()
     inventory_durable(directory, options.source_root, options.compilation_database,
-                      options.profiles, options.toolchain_lock, **inventory_options(options))
+                      options.profiles, options.toolchain_lock, **values)
     with open_inventory(directory) as stored:
         code = inventory_exit(stored.report, options.selected_profiles)
         retain_inventory(run, directory, owned=True)
@@ -268,7 +306,33 @@ def run_durable_source(options, run):
 def run_durable_contracts(options, run):
     from .contracts import lint, scaffold
     from .durable_runs import absolute_directory, retain_inventory
-    from .inventory.durable import open_inventory
+    from .inventory.durable import open_inventories, open_inventory
+    if getattr(options, "configuration_directory", None):
+        directories = _parse_profile_paths(options.configuration_directory, label="configuration directories")
+        ordered = sorted(directories.items())
+        run.manifest["durable_inventory_request"] = {
+            "kind": "external-multi",
+            "profiles": {identifier: str(absolute_directory(directory)) for identifier, directory in ordered},
+        }
+        run.save()
+        with open_inventories(dict(ordered)) as stored:
+            code = contract_inventory_exit(stored.report, run)
+            for index, (_, directory) in enumerate(ordered):
+                retain_inventory(run, directory, owned=False,
+                                 artifact_name=f"durable-inventory-profile-{index}.json")
+            if code is not None:
+                return code
+            with stored._dispatch_report() as report:
+                if options.command == "scaffold":
+                    created = scaffold(report, library=options.library)
+                    result = {"schema_version": 1, "kind": "contract-scaffold", "source_root": run.manifest["source_root"],
+                              "created": created, "proof_status": "unproved"}
+                    code = 0
+                else:
+                    result = lint(report, library=options.library)
+                    code = lint_exit(result)
+            run.add(options.command + ".json", result)
+            return code
     run.manifest["durable_inventory_request"] = {"kind": "external", "path": str(absolute_directory(options.inventory_directory))}
     run.save()
     # Hold the original reader's seal through dispatch and final output. Its
@@ -729,13 +793,18 @@ def main(argv=None):
             print(json.dumps(result, indent=2, sort_keys=True) if options.format == "json" else render_text(result), end="\n" if options.format == "json" else "")
             return result["run"].get("exit_code", 2)
         original = None
-        if getattr(options, "durable", False) and options.configuration:
-            raise RunError("durable mode requires one compilation database; configuration combination remains JSON-only")
         if options.command in {"lint", "scaffold"}:
             if options.inventory_directory:
                 from .durable_runs import inventory_metadata
                 original = inventory_metadata(options.inventory_directory)["report"]
                 root = original["source_root"]
+            elif options.configuration_directory:
+                from .durable_runs import inventory_metadata
+                directories = _parse_profile_paths(options.configuration_directory, label="configuration directories")
+                roots = {inventory_metadata(directory)["report"]["source_root"] for directory in directories.values()}
+                if len(roots) != 1:
+                    raise RunError("durable configuration inventories belong to different source roots")
+                root = next(iter(roots))
             else:
                 original = read_json(options.inventory)
                 if original.get("schema_version") != 1 or original.get("kind") != "source-inventory":
@@ -771,7 +840,7 @@ def main(argv=None):
             code = 0
         elif options.command == "verify-rust":
             code = run_verify_rust(options, run)
-        elif options.inventory_directory:
+        elif options.inventory_directory or getattr(options, "configuration_directory", None):
             code = run_durable_contracts(options, run)
         else:
             run.add("inventory.json", original)

@@ -73,7 +73,23 @@ Annotation lines form one group attached to the immediately following generated
 declaration. Blank lines are allowed. A continuation line starts with
 `//@` and four spaces. Intervening statements, other comments, changed stubs,
 function bodies and missing declarations do not detach annotations silently:
-the linter rejects the block. A canonical ID cannot have duplicate blocks.
+the linter rejects the block. When a canonical ID has identical binding, stub
+and selector across all observed profiles, a single combined block binds all
+observed profiles. When conditional compilation changes a canonical function's
+owner file/line/column/offset, ownership (`definition` vs `declaration`),
+signature, qualifiers or stub across profiles, `scaffold` emits and `lint`
+validates **disjoint profile-scoped blocks**, each placed in its own
+`owner["file"] + ".contracts.hpp"` sidecar and carrying its exact profile
+subset in `//@ bind`. Across all blocks for a canonical ID, the `profiles`
+subsets must be strictly pairwise disjoint (any overlap fails with `duplicate`),
+their union must equal the exact set of observed profiles (any missing profile
+fails with `missing`), and every profile in a block must match that block's
+binding, adjacent file, stub and exact source/dependency/input/toolchain
+fingerprints. `//@ pure` permissions apply strictly to the profile subset bound
+by that block and never leak across disjoint blocks. Defining-type blocks
+(`//@ type`) similarly stay combined when their location matches across
+profiles and carry an explicit `"profiles"` list when a record's defining
+location differs across profiles.
 Full original signatures, source ownership and fingerprints are checked again
 when lint runs. The original source is reparsed with the exact inventoried
 commands, and parsed dependency bytes must still match the inventory.

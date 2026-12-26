@@ -636,5 +636,460 @@ inline const Counter& acquire_const(const Counter& value) { return value; }
         self.assertTrue(link.is_symlink())
 
 
+class MultiProfileSidecarTests(unittest.TestCase):
+    """Profile-dependent owners/ownership use disjoint profile-scoped sidecar blocks."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name) / "source"
+        self.root.mkdir()
+        (self.root / "gate.hh").write_text("""#pragma once
+namespace seastar {
+#ifdef SEASTAR_GATE_HOLDER_DEBUG
+struct ModeLayout {
+    int count;
+    int debug_tag;
+};
+struct DebugOnlyRecord {
+    int marker;
+};
+#else
+struct ModeLayout {
+    int count;
+};
+#endif
+
+struct GateHolder {
+    int count = 0;
+    int get_count() const noexcept { return count; }
+#ifdef SEASTAR_GATE_HOLDER_DEBUG
+    void debug_hold_gate() noexcept { count += 1; }
+    int mode_tag() const noexcept { return count + 1; }
+#else
+    void debug_hold_gate() noexcept { }
+    int mode_tag() const noexcept { return count; }
+#endif
+};
+
+inline int stable_value(int x) noexcept { return x + 1; }
+}
+""")
+        (self.root / "future.hh").write_text("""#pragma once
+namespace seastar {
+#ifdef SEASTAR_DEBUG_PROMISE
+void report_failed_future(int code) noexcept;
+#else
+inline void report_failed_future(int code) noexcept { (void)code; }
+#endif
+}
+""")
+        (self.root / "future.cc").write_text("""#include "future.hh"
+#include "gate.hh"
+namespace seastar {
+#ifdef SEASTAR_DEBUG_PROMISE
+void report_failed_future(int code) noexcept { (void)code; }
+#endif
+int use_gate(GateHolder& holder, ModeLayout& layout) noexcept {
+    holder.debug_hold_gate();
+    report_failed_future(layout.count);
+    return stable_value(holder.get_count());
+}
+}
+""")
+        (self.root / "memory_diagnostics.hh").write_text("""#pragma once
+namespace seastar {
+void dump_memory_diagnostics(int level) noexcept;
+}
+""")
+        (self.root / "memory.cc").write_text("""#include "memory_diagnostics.hh"
+namespace seastar {
+#ifndef SEASTAR_DEFAULT_ALLOCATOR
+void dump_memory_diagnostics(int level) noexcept { (void)level; }
+#endif
+void trigger_diagnostics(int level) noexcept { dump_memory_diagnostics(level); }
+}
+""")
+        self.dev_db = self.root / "dev_compile_commands.json"
+        self.debug_db = self.root / "debug_compile_commands.json"
+        self.dev_db.write_text(json.dumps([
+            {"directory": str(self.root), "file": name, "arguments": ["clang++", "-I.", "-c", name]}
+            for name in ("future.cc", "memory.cc")
+        ]))
+        self.debug_db.write_text(json.dumps([
+            {"directory": str(self.root), "file": name,
+             "arguments": ["clang++", "-I.", "-DSEASTAR_GATE_HOLDER_DEBUG",
+                           "-DSEASTAR_DEBUG_PROMISE", "-DSEASTAR_DEFAULT_ALLOCATOR", "-c", name]}
+            for name in ("future.cc", "memory.cc")
+        ]))
+
+    def combined_inventory(self):
+        from cpp_contracts.coverage import combine
+        dev = inventory(self.root, self.dev_db, ENVIRONMENT / "profiles.json",
+                        ENVIRONMENT / "toolchain.lock.json", selected_profiles=["c++23-dev"])
+        debug = inventory(self.root, self.debug_db, ENVIRONMENT / "profiles.json",
+                          ENVIRONMENT / "toolchain.lock.json", selected_profiles=["c++23-debug"])
+        release = inventory(self.root, self.dev_db, ENVIRONMENT / "profiles.json",
+                            ENVIRONMENT / "toolchain.lock.json", selected_profiles=["c++23-release"])
+        return combine({"c++23-dev": dev, "c++23-debug": debug, "c++23-release": release})
+
+    def _entry_by_name(self, report, profile_id, qualified_name):
+        profile = next(p for p in report["profiles"] if p["id"] == profile_id)
+        return next(f for f in profile["functions"] if f["qualified_name"] == qualified_name)
+
+    def _blocks_for_id(self, target_id):
+        from cpp_contracts.contracts.sidecars import blocks
+        found = []
+        for path in sorted(self.root.glob("*.contracts.hpp")):
+            for block in blocks(path):
+                for ann in block["annotations"]:
+                    if ann["text"].startswith("bind "):
+                        payload = json.loads(ann["text"].removeprefix("bind "))
+                        if payload.get("id") == target_id:
+                            found.append((path.name, payload, block))
+        return found
+
+    def test_same_file_and_cross_file_profile_scoped_blocks_scaffold_and_lint(self):
+        report = self.combined_inventory()
+        created = scaffold(report)
+        self.assertCountEqual(created, [
+            "future.cc.contracts.hpp",
+            "future.hh.contracts.hpp",
+            "gate.hh.contracts.hpp",
+            "memory.cc.contracts.hpp",
+            "memory_diagnostics.hh.contracts.hpp",
+        ])
+        for filename in created:
+            compiled = subprocess.run(
+                ["clang++", "-std=c++23", "-fsyntax-only", "-x", "c++", str(self.root / filename)],
+                capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(compiled.returncode, 0, compiled.stderr)
+
+        # Profile-invariant function stays a single combined block across all 3 profiles.
+        stable_id = self._entry_by_name(report, "c++23-dev", "seastar::stable_value")["id"]
+        stable_blocks = self._blocks_for_id(stable_id)
+        self.assertEqual(len(stable_blocks), 1)
+        self.assertEqual(set(stable_blocks[0][1]["profiles"]), {"c++23-dev", "c++23-debug", "c++23-release"})
+
+        # Same-file profile-dependent owner (gate.hh) produces 2 disjoint blocks in gate.hh.contracts.hpp.
+        gate_id = self._entry_by_name(report, "c++23-dev", "seastar::GateHolder::debug_hold_gate")["id"]
+        self.assertEqual(gate_id, self._entry_by_name(report, "c++23-debug", "seastar::GateHolder::debug_hold_gate")["id"])
+        gate_blocks = self._blocks_for_id(gate_id)
+        self.assertEqual(len(gate_blocks), 2)
+        self.assertEqual([f for f, _, _ in gate_blocks], ["gate.hh.contracts.hpp", "gate.hh.contracts.hpp"])
+        self.assertCountEqual([set(p["profiles"]) for _, p, _ in gate_blocks],
+                              [{"c++23-dev", "c++23-release"}, {"c++23-debug"}])
+
+        # Cross-file owner (future.hh vs future.cc) produces 2 disjoint blocks in separate sidecars.
+        future_id = self._entry_by_name(report, "c++23-dev", "seastar::report_failed_future")["id"]
+        self.assertEqual(future_id, self._entry_by_name(report, "c++23-debug", "seastar::report_failed_future")["id"])
+        future_blocks = self._blocks_for_id(future_id)
+        self.assertEqual({f: set(p["profiles"]) for f, p, _ in future_blocks}, {
+            "future.hh.contracts.hpp": {"c++23-dev", "c++23-release"},
+            "future.cc.contracts.hpp": {"c++23-debug"},
+        })
+
+        # Cross-file owner + ownership change (memory.cc definition vs memory_diagnostics.hh declaration).
+        mem_id = self._entry_by_name(report, "c++23-dev", "seastar::dump_memory_diagnostics")["id"]
+        self.assertEqual(mem_id, self._entry_by_name(report, "c++23-debug", "seastar::dump_memory_diagnostics")["id"])
+        mem_blocks = self._blocks_for_id(mem_id)
+        self.assertEqual({f: (p["ownership"], set(p["profiles"])) for f, p, _ in mem_blocks}, {
+            "memory.cc.contracts.hpp": ("definition", {"c++23-dev", "c++23-release"}),
+            "memory_diagnostics.hh.contracts.hpp": ("declaration", {"c++23-debug"}),
+        })
+
+        result = lint(report)
+        self.assertEqual(result["status"], "passed", result["diagnostics"])
+        # Verify each profile gets its own contract with its exact owner & sidecar location.
+        future_contracts = {c["profile_id"]: c for c in result["contracts"] if c["target_id"] == future_id}
+        self.assertEqual(set(future_contracts), {"c++23-dev", "c++23-debug", "c++23-release"})
+        self.assertEqual(future_contracts["c++23-dev"]["source"]["file"], "future.hh")
+        self.assertEqual(future_contracts["c++23-dev"]["annotation_source"]["file"], "future.hh.contracts.hpp")
+        self.assertEqual(future_contracts["c++23-debug"]["source"]["file"], "future.cc")
+        self.assertEqual(future_contracts["c++23-debug"]["annotation_source"]["file"], "future.cc.contracts.hpp")
+        self.assertTrue(all(c["proof_status"] == "unproved" for c in result["contracts"]))
+
+    def test_scaffold_preserves_existing_ready_annotations_on_unchanged_sidecars(self):
+        dev_only = inventory(self.root, self.dev_db, ENVIRONMENT / "profiles.json",
+                             ENVIRONMENT / "toolchain.lock.json", selected_profiles=["c++23-dev"])
+        debug_only = inventory(self.root, self.debug_db, ENVIRONMENT / "profiles.json",
+                               ENVIRONMENT / "toolchain.lock.json", selected_profiles=["c++23-debug"])
+        from cpp_contracts.coverage import combine
+        # First scaffold only dev: future.hh.contracts.hpp is created; future.cc.contracts.hpp has use_gate.
+        scaffold(dev_only)
+        future_hh = self.root / "future.hh.contracts.hpp"
+        future_hh.write_text(future_hh.read_text().replace(
+            "//@ status pending",
+            "//@ status ready\n//@ requires true\n//@ ensures true\n//@ throws false\n//@ modifies nothing",
+        ))
+        before_future_hh = future_hh.read_text()
+        # memory_diagnostics.hh.contracts.hpp does not exist in dev_only (definition is in memory.cc).
+        self.assertFalse((self.root / "memory_diagnostics.hh.contracts.hpp").exists())
+
+        combined = combine({"c++23-dev": dev_only, "c++23-debug": debug_only})
+        created = scaffold(combined)
+        self.assertEqual(created, ["memory_diagnostics.hh.contracts.hpp"])
+        # Existing ready sidecar is completely preserved!
+        self.assertEqual(future_hh.read_text(), before_future_hh)
+
+    def test_profile_scoped_pure_marker_does_not_leak_across_profiles(self):
+        report = self.combined_inventory()
+        scaffold(report)
+        # Mark GateHolder::mode_tag pure ONLY in the debug block (not dev/release).
+        mode_id = self._entry_by_name(report, "c++23-dev", "seastar::GateHolder::mode_tag")["id"]
+        gate_path = self.root / "gate.hh.contracts.hpp"
+
+        def mark_pure(target_id, required_profile):
+            lines = gate_path.read_text().splitlines()
+            out = []
+            last_bind = None
+            for line in lines:
+                if line.startswith("//@ bind "):
+                    last_bind = json.loads(line.removeprefix("//@ bind "))
+                if (line == "//@ status pending" and last_bind
+                        and last_bind["id"] == target_id and required_profile in last_bind["profiles"]):
+                    out.append(line)
+                    out.append("//@ pure")
+                    last_bind = None
+                    continue
+                out.append(line)
+            gate_path.write_text("\n".join(out) + "\n")
+
+        mark_pure(mode_id, "c++23-debug")
+        result = lint(report)
+        self.assertEqual(result["status"], "passed", result["diagnostics"])
+        by_profile = {c["profile_id"]: c for c in result["contracts"] if c["target_id"] == mode_id}
+        self.assertTrue(by_profile["c++23-debug"]["pure"])
+        self.assertFalse(by_profile["c++23-dev"]["pure"])
+        self.assertFalse(by_profile["c++23-release"]["pure"])
+
+        # Calling the debug-only pure method from the shared combined use_gate block
+        # must fail closed on c++23-dev/c++23-release rather than leaking purity.
+        use_gate_id = self._entry_by_name(report, "c++23-dev", "seastar::use_gate")["id"]
+        future_cc = self.root / "future.cc.contracts.hpp"
+        future_lines = future_cc.read_text().splitlines()
+        updated = []
+        last_bind = None
+        for line in future_lines:
+            if line.startswith("//@ bind "):
+                last_bind = json.loads(line.removeprefix("//@ bind "))
+            if line == "//@ status pending" and last_bind and last_bind["id"] == use_gate_id:
+                updated.extend([
+                    "//@ status ready",
+                    "//@ requires true",
+                    "//@ ensures holder.mode_tag() >= 0",
+                    "//@ throws false",
+                    "//@ modifies nothing",
+                ])
+                last_bind = None
+                continue
+            updated.append(line)
+        future_cc.write_text("\n".join(updated) + "\n")
+        leaked = lint(report)
+        self.assertEqual(leaked["status"], "failed")
+        self.assertTrue(any(d["code"] == "invalid-predicate" and d["target_id"] == use_gate_id
+                            for d in leaked["diagnostics"]))
+
+        # Once dev/release also explicitly mark mode_tag pure, all 3 profiles pass.
+        mark_pure(mode_id, "c++23-dev")
+        passed = lint(report)
+        self.assertEqual(passed["status"], "passed", passed["diagnostics"])
+
+    def test_profile_scoped_type_blocks_positive_and_negative_controls(self):
+        report = self.combined_inventory()
+        scaffold(report)
+        gate_path = self.root / "gate.hh.contracts.hpp"
+        original = gate_path.read_text()
+
+        # Verify scaffold emitted disjoint profile-scoped //@ type blocks for ModeLayout.
+        type_payloads = [
+            json.loads(line.removeprefix("//@ type "))
+            for line in original.splitlines() if line.startswith("//@ type ")
+        ]
+        mode_types = [p for p in type_payloads if p["cpp"] == "seastar::ModeLayout"]
+        self.assertEqual(len(mode_types), 2)
+        self.assertCountEqual([set(p["profiles"]) for p in mode_types],
+                              [{"c++23-debug"}, {"c++23-dev", "c++23-release"}])
+        debug_only = next(p for p in type_payloads if p["cpp"] == "seastar::DebugOnlyRecord")
+        self.assertNotIn("profiles", debug_only)
+
+        # Positive (d): debug-only field invariant on debug ModeLayout block passes.
+        lines = original.splitlines()
+        for idx, line in enumerate(lines):
+            if line.startswith("//@ type "):
+                payload = json.loads(line.removeprefix("//@ type "))
+                if payload["cpp"] == "seastar::ModeLayout" and payload.get("profiles") == ["c++23-debug"]:
+                    lines[idx] = line + "\n//@ invariant self.debug_tag >= 0"
+        gate_path.write_text("\n".join(lines) + "\n")
+        passed = lint(report)
+        self.assertEqual(passed["status"], "passed", passed["diagnostics"])
+        debug_type = next(t for t in passed["types"]
+                          if t["profile_id"] == "c++23-debug" and t["predicates"]["invariant"])
+        self.assertEqual(debug_type["proof_status"], "unproved")
+
+        # Negative (d): debug-only field invariant on dev/release ModeLayout block fails closed.
+        lines = original.splitlines()
+        for idx, line in enumerate(lines):
+            if line.startswith("//@ type "):
+                payload = json.loads(line.removeprefix("//@ type "))
+                if payload["cpp"] == "seastar::ModeLayout" and "c++23-dev" in payload.get("profiles", []):
+                    lines[idx] = line + "\n//@ invariant self.debug_tag >= 0"
+        gate_path.write_text("\n".join(lines) + "\n")
+        self.assertIn("invalid-predicate", {d["code"] for d in lint(report)["diagnostics"]})
+
+        # Negative (a): duplicate/overlapping //@ type blocks on the same (profile_id, type_id).
+        debug_mode = next(p for p in mode_types if p["profiles"] == ["c++23-debug"])
+        duplicate_type = (
+            "//@ type " + json.dumps(debug_mode, sort_keys=True)
+            + "\nstruct record_" + debug_mode["id"][:20] + ";"
+        )
+        gate_path.write_text(original.replace("\n}\n", "\n\n" + duplicate_type + "\n}\n"))
+        dup_result = lint(report)
+        self.assertEqual(dup_result["status"], "failed")
+        self.assertTrue(any(d["code"] == "invalid-predicate" and "duplicate canonical type contract" in d["message"]
+                            for d in dup_result["diagnostics"]))
+
+        # Negative (b): unscoped //@ type when record locations differ across profiles.
+        lines = original.splitlines()
+        for idx, line in enumerate(lines):
+            if line.startswith("//@ type "):
+                payload = json.loads(line.removeprefix("//@ type "))
+                if payload["cpp"] == "seastar::ModeLayout" and payload.get("profiles") == ["c++23-debug"]:
+                    unscoped = {k: v for k, v in payload.items() if k != "profiles"}
+                    lines[idx] = "//@ type " + json.dumps(unscoped, sort_keys=True)
+        gate_path.write_text("\n".join(lines) + "\n")
+        unscoped_result = lint(report)
+        self.assertEqual(unscoped_result["status"], "failed")
+        self.assertTrue(any(d["code"] == "invalid-predicate" and "stale or misplaced defining-type annotation" in d["message"]
+                            for d in unscoped_result["diagnostics"]))
+
+        # Negative (c): //@ type "profiles" referencing unexamined profile, duplicate profile,
+        # or a profile where the record is absent (DebugOnlyRecord in c++23-dev).
+        for case, target_cpp, bad_profiles in (
+            ("unexamined", "seastar::ModeLayout", ["c++23-debug", "c++26-dev"]),
+            ("duplicate-profile", "seastar::ModeLayout", ["c++23-debug", "c++23-debug"]),
+            ("absent-record", "seastar::DebugOnlyRecord", ["c++23-debug", "c++23-dev"]),
+        ):
+            with self.subTest(case=case):
+                lines = original.splitlines()
+                for idx, line in enumerate(lines):
+                    if line.startswith("//@ type "):
+                        payload = json.loads(line.removeprefix("//@ type "))
+                        if payload["cpp"] == target_cpp and (
+                            target_cpp == "seastar::DebugOnlyRecord" or payload.get("profiles") == ["c++23-debug"]
+                        ):
+                            mutated = {**payload, "profiles": bad_profiles}
+                            lines[idx] = "//@ type " + json.dumps(mutated, sort_keys=True)
+                gate_path.write_text("\n".join(lines) + "\n")
+                bad = lint(report)
+                self.assertEqual(bad["status"], "failed")
+                self.assertTrue(any(d["code"] == "invalid-predicate" for d in bad["diagnostics"]))
+
+    def test_negative_controls_fail_closed_for_disjoint_profile_bindings(self):
+        report = self.combined_inventory()
+        scaffold(report)
+        self.assertEqual(lint(report)["status"], "passed")
+        snapshot_files = {p: p.read_text() for p in self.root.glob("*.contracts.hpp")}
+
+        def restore():
+            for p, content in snapshot_files.items():
+                p.write_text(content)
+
+        # 1. Overlapping profiles between two blocks for the same canonical ID -> duplicate.
+        gate_id = self._entry_by_name(report, "c++23-dev", "seastar::GateHolder::debug_hold_gate")["id"]
+        gate_path = self.root / "gate.hh.contracts.hpp"
+        gate_text = gate_path.read_text()
+        _, dev_payload, dev_block = next(
+            item for item in self._blocks_for_id(gate_id) if "c++23-dev" in item[1]["profiles"]
+        )
+        overlap_payload = {**dev_payload, "profiles": {"c++23-dev": dev_payload["profiles"]["c++23-dev"]}}
+        duplicate_block = "\n".join([
+            "//@ target " + next(a["text"].removeprefix("target ") for a in dev_block["annotations"] if a["text"].startswith("target ")),
+            "//@ bind " + json.dumps(overlap_payload, sort_keys=True),
+            "//@ status pending",
+            dev_block["declaration"],
+        ])
+        gate_path.write_text(gate_text.replace("\n}\n", "\n\n" + duplicate_block + "\n}\n"))
+        result = lint(report)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("duplicate", {d["code"] for d in result["diagnostics"]})
+        restore()
+
+        # 2. Missing one profile from the partition for an ID -> missing.
+        future_cc = self.root / "future.cc.contracts.hpp"
+        future_id = self._entry_by_name(report, "c++23-debug", "seastar::report_failed_future")["id"]
+        future_cc_blocks = future_cc.read_text().split("\n\n")
+        future_cc.write_text("\n\n".join(b for b in future_cc_blocks if future_id not in b))
+        result = lint(report)
+        self.assertEqual(result["status"], "failed")
+        missing = [d for d in result["diagnostics"] if d["code"] == "missing" and d["target_id"] == future_id]
+        self.assertEqual(len(missing), 1)
+        self.assertEqual(missing[0]["source"]["file"], "future.cc")
+        self.assertIn("c++23-debug", missing[0]["message"])
+        restore()
+
+        # 3. Stale source_fingerprint in ONLY ONE profile while other profile is fresh -> stale + missing.
+        mem_diag = self.root / "memory_diagnostics.hh.contracts.hpp"
+        mem_id = self._entry_by_name(report, "c++23-debug", "seastar::dump_memory_diagnostics")["id"]
+        lines = mem_diag.read_text().splitlines()
+        for idx, line in enumerate(lines):
+            if line.startswith("//@ bind ") and mem_id in line:
+                payload = json.loads(line.removeprefix("//@ bind "))
+                payload["profiles"]["c++23-debug"]["source_fingerprint"] = "0" * 64
+                lines[idx] = "//@ bind " + json.dumps(payload, sort_keys=True)
+        mem_diag.write_text("\n".join(lines) + "\n")
+        result = lint(report)
+        self.assertEqual(result["status"], "failed")
+        codes = {d["code"] for d in result["diagnostics"]}
+        self.assertTrue({"stale", "missing"} <= codes)
+        restore()
+
+        # 4. Block placed in the wrong sidecar file for its profile's owner["file"] -> stale + missing.
+        _, debug_payload, debug_block = next(
+            item for item in self._blocks_for_id(future_id) if "c++23-debug" in item[1]["profiles"]
+        )
+        debug_text = "\n".join([
+            "//@ target " + next(a["text"].removeprefix("target ") for a in debug_block["annotations"] if a["text"].startswith("target ")),
+            "//@ bind " + json.dumps(debug_payload, sort_keys=True),
+            "//@ status pending",
+            debug_block["declaration"],
+        ])
+        future_cc_blocks = future_cc.read_text().split("\n\n")
+        future_cc.write_text("\n\n".join(b for b in future_cc_blocks if future_id not in b))
+        future_hh = self.root / "future.hh.contracts.hpp"
+        future_hh.write_text(future_hh.read_text().replace("\n}\n", "\n\n" + debug_text + "\n}\n"))
+        result = lint(report)
+        self.assertEqual(result["status"], "failed")
+        self.assertTrue(any(d["code"] == "stale" and "adjacent" in d["message"] for d in result["diagnostics"]))
+        self.assertIn("missing", {d["code"] for d in result["diagnostics"]})
+        restore()
+
+        # 5. Combining two profiles with different bindings into a single block -> stale.
+        lines = future_hh.read_text().splitlines()
+        for idx, line in enumerate(lines):
+            if line.startswith("//@ bind ") and future_id in line:
+                payload = json.loads(line.removeprefix("//@ bind "))
+                payload["profiles"]["c++23-debug"] = debug_payload["profiles"]["c++23-debug"]
+                lines[idx] = "//@ bind " + json.dumps(payload, sort_keys=True)
+        future_hh.write_text("\n".join(lines) + "\n")
+        result = lint(report)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("stale", {d["code"] for d in result["diagnostics"]})
+        restore()
+
+        # 6. Extra/unobserved profile listed in payload["profiles"] -> stale.
+        lines = future_hh.read_text().splitlines()
+        for idx, line in enumerate(lines):
+            if line.startswith("//@ bind ") and future_id in line:
+                payload = json.loads(line.removeprefix("//@ bind "))
+                payload["profiles"]["c++26-dev"] = payload["profiles"]["c++23-dev"]
+                lines[idx] = "//@ bind " + json.dumps(payload, sort_keys=True)
+        future_hh.write_text("\n".join(lines) + "\n")
+        result = lint(report)
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("stale", {d["code"] for d in result["diagnostics"]})
+
+
 if __name__ == "__main__":
     unittest.main()

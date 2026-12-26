@@ -401,5 +401,166 @@ class AnnotationSessionTests(unittest.TestCase):
             adapter.validate_session_receipt(self.base / 'session')
 
 
+class MultiProfileAnnotationSessionTests(unittest.TestCase):
+    """Multi-profile AnnotationSession over per-profile durable inventories."""
+
+    def setUp(self):
+        import subprocess
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name)
+        self.root = self.base / 'source'
+        self.root.mkdir()
+        (self.root / 'gate.hh').write_text("""#pragma once
+namespace seastar {
+struct Gate {
+    int count = 0;
+#ifdef SEASTAR_GATE_HOLDER_DEBUG
+    void debug_hold() noexcept { count += 1; }
+#else
+    void debug_hold() noexcept { }
+#endif
+};
+}
+""")
+        (self.root / 'future.hh').write_text("""#pragma once
+namespace seastar {
+#ifdef SEASTAR_DEBUG_PROMISE
+int report_failed(int code) noexcept;
+#else
+inline int report_failed(int code) noexcept { return code; }
+#endif
+}
+""")
+        (self.root / 'future.cc').write_text("""#include "future.hh"
+#include "gate.hh"
+namespace seastar {
+#ifdef SEASTAR_DEBUG_PROMISE
+int report_failed(int code) noexcept { return code + 1; }
+#endif
+int run_entry(Gate& g, int code) noexcept {
+    g.debug_hold();
+    return report_failed(code);
+}
+}
+""")
+        self.dev_db = self.root / 'dev_commands.json'
+        self.debug_db = self.root / 'debug_commands.json'
+        self.dev_db.write_text(json.dumps([
+            {'directory': str(self.root), 'file': 'future.cc',
+             'arguments': ['clang++', '-I.', '-c', 'future.cc']}
+        ]))
+        self.debug_db.write_text(json.dumps([
+            {'directory': str(self.root), 'file': 'future.cc',
+             'arguments': ['clang++', '-I.', '-DSEASTAR_GATE_HOLDER_DEBUG',
+                           '-DSEASTAR_DEBUG_PROMISE', '-c', 'future.cc']}
+        ]))
+        git = lambda *args: subprocess.check_output(
+            ['git', '-c', 'commit.gpgsign=false', '-c', 'user.name=Fixture',
+             '-c', 'user.email=fixture@example.invalid', '-C', str(self.root), *args],
+            text=True, stderr=subprocess.STDOUT, timeout=30,
+        )
+        git('init', '-q')
+        git('add', '.')
+        git('commit', '-qm', 'Multi-profile session fixture')
+        revision = git('rev-parse', 'HEAD').strip()
+        self.sync = {
+            'baseline': {'repository': 'fixture/seastar', 'sha': revision},
+            'upstream': {'sha': revision},
+            'synchronization': {'method': 'fast-forward'},
+        }
+        self.dev_dir = self.base / 'durable-dev'
+        self.debug_dir = self.base / 'durable-debug'
+        fixtures.inventory_durable(
+            self.dev_dir, self.root, self.dev_db,
+            fixtures.ENVIRONMENT / 'profiles.json', fixtures.ENVIRONMENT / 'toolchain.lock.json',
+            selected_profiles=['c++23-dev'],
+        )
+        fixtures.inventory_durable(
+            self.debug_dir, self.root, self.debug_db,
+            fixtures.ENVIRONMENT / 'profiles.json', fixtures.ENVIRONMENT / 'toolchain.lock.json',
+            selected_profiles=['c++23-debug'],
+        )
+        self.stores = {'c++23-dev': self.dev_dir, 'c++23-debug': self.debug_dir}
+
+    def test_multi_profile_session_agrees_identically_with_json_combine_and_recovers_once(self):
+        from cpp_contracts.coverage import combine
+        with gzip.open(self.dev_dir / 'inventory.json.gz', 'rt') as s:
+            dev_json = json.load(s)
+        with gzip.open(self.debug_dir / 'inventory.json.gz', 'rt') as s:
+            debug_json = json.load(s)
+        combined_json = combine({'c++23-dev': dev_json, 'c++23-debug': debug_json})
+
+        session_dir = self.base / 'multi-session'
+        with patch.object(source_module, 'canonical_identity', wraps=source_module.canonical_identity) as canonical:
+            with adapter.AnnotationSession(self.stores, session_dir) as session:
+                actual_baseline, created = session.bootstrap(self.sync)
+                first_count = canonical.call_count
+                self.assertGreater(first_count, 0)
+                actual_lint = session.lint()
+                actual_check = session.check(actual_baseline)
+                self.assertEqual(canonical.call_count, first_count)
+                self.assertEqual(len(session._contexts), 2)
+
+        self.assertCountEqual(created, [
+            'future.cc.contracts.hpp',
+            'future.hh.contracts.hpp',
+            'gate.hh.contracts.hpp',
+        ])
+        expected_baseline, expected_created = bootstrap(combined_json, self.sync)
+        self.assertEqual(expected_created, [])
+        self.assertEqual(actual_baseline, expected_baseline)
+        self.assertEqual(actual_lint, lint(combined_json))
+        self.assertEqual(actual_check, check(combined_json, expected_baseline))
+        self.assertEqual(actual_check['status'], 'passed')
+        self.assertEqual(actual_check['examined_profiles'], ['c++23-dev', 'c++23-debug'])
+        self.assertEqual(actual_check['unexamined_profiles'],
+                         ['c++23-release', 'c++26-dev', 'c++26-debug', 'c++26-release'])
+        self.assertEqual(actual_check['proof_status'], 'unproved')
+
+        receipt = adapter.validate_session_receipt(session_dir)
+        self.assertEqual([r['operation'] for r in receipt['operations']], ['bootstrap', 'lint', 'check'])
+        self.assertEqual(receipt['metadata_recoveries'], 1)
+        self.assertIsInstance(receipt['artifact'], dict)
+        self.assertEqual(set(receipt['artifact']), {'c++23-dev', 'c++23-debug'})
+
+        # Corrupting receipt artifact identity fails receipt validation.
+        tx_path = session_dir / 'transaction.json'
+        tx = json.loads(tx_path.read_text())
+        tx['artifact'] = {}
+        tx['fingerprint'] = adapter.stream_digest({k: v for k, v in tx.items() if k != 'fingerprint'})
+        tx_path.write_text(json.dumps(tx))
+        with self.assertRaisesRegex(adapter.AnnotationSessionError, 'artifact identity'):
+            adapter.validate_session_receipt(session_dir)
+
+    def test_multi_profile_session_negative_controls_fail_closed(self):
+        # 1. Mutating ONLY the second profile's compile_commands.json fails closed.
+        with self.assertRaisesRegex(adapter.AnnotationSessionError, 'input changed'):
+            with adapter.AnnotationSession(self.stores, self.base / 'neg-db-drift') as session:
+                session.scaffold()
+                commands = json.loads(self.debug_db.read_text())
+                commands[0]['arguments'].append('-DEXTRA_DEBUG_FLAG=1')
+                self.debug_db.write_text(json.dumps(commands))
+                session.lint()
+
+        # 2. Failed (unsupported) profile in one durable store fails immediately on session enter.
+        bad_cc = self.root / 'bad.cc'
+        bad_cc.write_text('not_valid_cpp;\n')
+        bad_db = self.root / 'bad_commands.json'
+        bad_db.write_text(json.dumps([
+            {'directory': str(self.root), 'file': 'bad.cc', 'arguments': ['clang++', '-c', 'bad.cc']}
+        ]))
+        bad_dir = self.base / 'durable-bad'
+        fixtures.inventory_durable(
+            bad_dir, self.root, bad_db,
+            fixtures.ENVIRONMENT / 'profiles.json', fixtures.ENVIRONMENT / 'toolchain.lock.json',
+            selected_profiles=['c++23-release'],
+        )
+        with self.assertRaisesRegex(adapter.AnnotationSessionError, 'failed source inventory'):
+            with adapter.AnnotationSession({'c++23-dev': self.dev_dir, 'c++23-release': bad_dir},
+                                           self.base / 'neg-failed-profile'):
+                pass
+
+
 if __name__ == '__main__':
     unittest.main()

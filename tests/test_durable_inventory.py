@@ -571,5 +571,228 @@ class DurableProfileValidationTests(unittest.TestCase):
                         stored._validate_profiles()
 
 
+class MultiProfileDurableInventoryTests(unittest.TestCase):
+    """Multi-profile durable inventories agree identically with JSON combine() without loading full archives."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.base = Path(temporary.name)
+        self.root = self.base / 'source'
+        self.root.mkdir()
+        (self.root / 'gate.hh').write_text("""#pragma once
+namespace seastar {
+struct Gate {
+    int count = 0;
+#ifdef SEASTAR_GATE_HOLDER_DEBUG
+    void debug_hold() noexcept { count += 1; }
+#else
+    void debug_hold() noexcept { }
+#endif
+};
+}
+""")
+        (self.root / 'future.hh').write_text("""#pragma once
+namespace seastar {
+#ifdef SEASTAR_DEBUG_PROMISE
+int report_failed(int code) noexcept;
+#else
+inline int report_failed(int code) noexcept { return code; }
+#endif
+}
+""")
+        (self.root / 'future.cc').write_text("""#include "future.hh"
+#include "gate.hh"
+namespace seastar {
+#ifdef SEASTAR_DEBUG_PROMISE
+int report_failed(int code) noexcept { return code + 1; }
+#endif
+int run_entry(Gate& g, int code) noexcept {
+    g.debug_hold();
+    return report_failed(code);
+}
+}
+""")
+        self.dev_db = self.root / 'dev_commands.json'
+        self.debug_db = self.root / 'debug_commands.json'
+        self.dev_db.write_text(json.dumps([
+            {'directory': str(self.root), 'file': 'future.cc',
+             'arguments': ['clang++', '-I.', '-c', 'future.cc']}
+        ]))
+        self.debug_db.write_text(json.dumps([
+            {'directory': str(self.root), 'file': 'future.cc',
+             'arguments': ['clang++', '-I.', '-DSEASTAR_GATE_HOLDER_DEBUG',
+                           '-DSEASTAR_DEBUG_PROMISE', '-c', 'future.cc']}
+        ]))
+        git = lambda *args: subprocess.check_output(
+            ['git', '-c', 'commit.gpgsign=false', '-c', 'user.name=Fixture',
+             '-c', 'user.email=fixture@example.invalid', '-C', str(self.root), *args],
+            text=True, stderr=subprocess.STDOUT, timeout=30,
+        )
+        git('init', '-q')
+        git('add', '.')
+        git('commit', '-qm', 'Multi-profile durable fixture')
+        self.revision = git('rev-parse', 'HEAD').strip()
+        self.sync = {
+            'baseline': {'repository': 'fixture/seastar', 'sha': self.revision},
+            'upstream': {'sha': self.revision},
+            'synchronization': {'method': 'fast-forward'},
+        }
+
+    def test_multi_profile_durable_matches_json_combine_and_cli_roundtrip(self):
+        from cpp_contracts.coverage import combine
+        from cpp_contracts.inventory.durable import open_inventories
+        from cpp_contracts.reports import summarize
+
+        dev_dir = self.base / 'durable-dev'
+        debug_dir = self.base / 'durable-debug'
+        inventory_durable(dev_dir, self.root, self.dev_db, ENVIRONMENT / 'profiles.json',
+                          ENVIRONMENT / 'toolchain.lock.json', selected_profiles=['c++23-dev'])
+        inventory_durable(debug_dir, self.root, self.debug_db, ENVIRONMENT / 'profiles.json',
+                          ENVIRONMENT / 'toolchain.lock.json', selected_profiles=['c++23-debug'])
+        stores = {'c++23-dev': dev_dir, 'c++23-debug': debug_dir}
+
+        with gzip.open(dev_dir / 'inventory.json.gz', 'rt') as s:
+            dev_json = json.load(s)
+        with gzip.open(debug_dir / 'inventory.json.gz', 'rt') as s:
+            debug_json = json.load(s)
+        combined_json = combine({'c++23-dev': dev_json, 'c++23-debug': debug_json})
+
+        with open_inventories(stores) as stored, stored.consumer_report() as projected:
+            self.assertEqual(projected['configuration_reports'], combined_json['configuration_reports'])
+            self.assertEqual([p['status'] for p in projected['profiles']],
+                             [p['status'] for p in combined_json['profiles']])
+            for proj_p, json_p in zip(projected['profiles'], combined_json['profiles'], strict=True):
+                self.assertEqual([f['profile_visibility'] for f in proj_p['functions']],
+                                 [f['profile_visibility'] for f in json_p['functions']])
+
+        created = scaffold_durable(stores)
+        self.assertCountEqual(created, [
+            'future.cc.contracts.hpp',
+            'future.hh.contracts.hpp',
+            'gate.hh.contracts.hpp',
+        ])
+        self.assertEqual(scaffold(combined_json), [])
+        self.assertEqual(lint_durable(stores), lint(combined_json))
+        self.assertEqual(lint_durable(stores)['status'], 'passed')
+        durable_baseline, again = bootstrap_durable(stores, self.sync)
+        json_baseline, _ = bootstrap(combined_json, self.sync)
+        self.assertEqual(again, [])
+        self.assertEqual(durable_baseline, json_baseline)
+        self.assertEqual(check_durable(stores, durable_baseline), check(combined_json, json_baseline))
+        self.assertEqual(check_durable(stores, durable_baseline)['status'], 'passed')
+
+        # Commit baseline and run real CLI end-to-end with --durable --configuration and --configuration-directory.
+        baseline_file = self.root / 'initial-backlog.json'
+        baseline_file.write_text(json.dumps(durable_baseline))
+        subprocess.check_output(
+            ['git', '-c', 'commit.gpgsign=false', '-c', 'user.name=Fixture',
+             '-c', 'user.email=fixture@example.invalid', '-C', str(self.root), 'add', 'initial-backlog.json'],
+            stderr=subprocess.STDOUT, timeout=30,
+        )
+        subprocess.check_output(
+            ['git', '-c', 'commit.gpgsign=false', '-c', 'user.name=Fixture',
+             '-c', 'user.email=fixture@example.invalid', '-C', str(self.root), 'commit', '-qm', 'Commit baseline'],
+            stderr=subprocess.STDOUT, timeout=30,
+        )
+        base_sha = subprocess.check_output(['git', '-C', str(self.root), 'rev-parse', 'HEAD'], text=True).strip()
+
+        inv_out = self.root / 'build/cli-multi-inv'
+        self.assertEqual(cli.main([
+            'inventory', '--durable', '--source-root', str(self.root),
+            '--configuration', f'c++23-dev={self.dev_db}',
+            '--configuration', f'c++23-debug={self.debug_db}',
+            '--profiles', str(ENVIRONMENT / 'profiles.json'),
+            '--toolchain-lock', str(ENVIRONMENT / 'toolchain.lock.json'),
+            '--profile', 'c++23-dev', '--profile', 'c++23-debug',
+            '--output-directory', str(inv_out),
+        ]), 0)
+        summary = summarize(inv_out)
+        self.assertEqual(summary['provenance']['examined_profiles'], ['c++23-debug', 'c++23-dev'])
+        self.assertEqual(summary['provenance']['unexamined_profiles'],
+                         ['c++23-release', 'c++26-dev', 'c++26-debug', 'c++26-release'])
+
+        lint_out = self.root / 'build/cli-multi-lint'
+        self.assertEqual(cli.main([
+            'lint',
+            '--configuration-directory', f'c++23-dev={inv_out / "inventory-profile-1"}',
+            '--configuration-directory', f'c++23-debug={inv_out / "inventory-profile-0"}',
+            '--output-directory', str(lint_out),
+        ]), 0)
+        self.assertEqual(json.loads((lint_out / 'lint.json').read_text())['status'], 'passed')
+
+        check_out = self.root / 'build/cli-multi-check'
+        self.assertEqual(cli.main([
+            'check', '--durable', '--source-root', str(self.root),
+            '--configuration', f'c++23-dev={self.dev_db}',
+            '--configuration', f'c++23-debug={self.debug_db}',
+            '--profiles', str(ENVIRONMENT / 'profiles.json'),
+            '--toolchain-lock', str(ENVIRONMENT / 'toolchain.lock.json'),
+            '--profile', 'c++23-dev', '--profile', 'c++23-debug',
+            '--base-revision', base_sha, '--baseline-path', 'initial-backlog.json',
+            '--output-directory', str(check_out),
+        ]), 0)
+        cov = json.loads((check_out / 'coverage.json').read_text())
+        self.assertEqual(cov['status'], 'passed')
+        self.assertEqual(cov['proof_status'], 'unproved')
+
+    def test_multi_profile_durable_negative_controls_fail_closed(self):
+        from cpp_contracts.inventory.durable import open_inventories
+
+        dev_dir = self.base / 'neg-dev'
+        debug_dir = self.base / 'neg-debug'
+        scoped_dir = self.base / 'neg-scoped'
+        both_dir = self.base / 'neg-both'
+        inventory_durable(dev_dir, self.root, self.dev_db, ENVIRONMENT / 'profiles.json',
+                          ENVIRONMENT / 'toolchain.lock.json', selected_profiles=['c++23-dev'])
+        inventory_durable(debug_dir, self.root, self.debug_db, ENVIRONMENT / 'profiles.json',
+                          ENVIRONMENT / 'toolchain.lock.json', selected_profiles=['c++23-debug'])
+        inventory_durable(scoped_dir, self.root, self.debug_db, ENVIRONMENT / 'profiles.json',
+                          ENVIRONMENT / 'toolchain.lock.json', selected_profiles=['c++23-debug'],
+                          include_prefixes=('future.cc',))
+        inventory_durable(both_dir, self.root, self.dev_db, ENVIRONMENT / 'profiles.json',
+                          ENVIRONMENT / 'toolchain.lock.json', selected_profiles=['c++23-dev', 'c++23-release'])
+
+        with self.assertRaisesRegex(DurableError, 'differ in source, toolchain, profiles or scope'):
+            open_inventories({'c++23-dev': dev_dir, 'c++23-debug': scoped_dir})
+        with self.assertRaisesRegex(DurableError, 'examine only its named profile'):
+            open_inventories({'c++23-dev': both_dir, 'c++23-debug': debug_dir})
+        with self.assertRaisesRegex(DurableError, 'duplicate durable inventory directory'):
+            open_inventories({'c++23-dev': dev_dir, 'c++23-debug': dev_dir})
+        with self.assertRaisesRegex(DurableError, 'non-empty mapping'):
+            open_inventories({})
+
+        # Excluded-only extra selected profile has status=="unexamined" with a live
+        # SQLite _DiskList for translation_units; open_inventories must fail closed
+        # with DurableError rather than crashing deepcopy on the SQLite journal.
+        excl_dev = self.base / 'excl-dev'
+        excl_debug = self.base / 'excl-debug'
+        excl_extra = self.base / 'excl-extra'
+        inventory_durable(excl_dev, self.root, self.dev_db, ENVIRONMENT / 'profiles.json',
+                          ENVIRONMENT / 'toolchain.lock.json', selected_profiles=['c++23-dev'],
+                          include_prefixes=('unobserved-library',))
+        inventory_durable(excl_debug, self.root, self.debug_db, ENVIRONMENT / 'profiles.json',
+                          ENVIRONMENT / 'toolchain.lock.json', selected_profiles=['c++23-debug'],
+                          include_prefixes=('unobserved-library',))
+        inventory_durable(excl_extra, self.root, self.dev_db, ENVIRONMENT / 'profiles.json',
+                          ENVIRONMENT / 'toolchain.lock.json', selected_profiles=['c++23-dev', 'c++23-release'],
+                          include_prefixes=('unobserved-library',))
+        with open_inventories({'c++23-dev': excl_dev, 'c++23-debug': excl_debug}) as stored:
+            by_id = {p['id']: p for p in stored.report['profiles']}
+            self.assertEqual(by_id['c++23-dev']['reason'], 'no in-scope translation units')
+            self.assertEqual(by_id['c++23-debug']['reason'], 'no in-scope translation units')
+            self.assertEqual(by_id['c++23-release']['reason'], 'not selected')
+        with self.assertRaisesRegex(DurableError, 'examine only its named profile'):
+            open_inventories({'c++23-dev': excl_extra})
+        with self.assertRaisesRegex(DurableError, 'examine only its named profile'):
+            open_inventories({'c++23-dev': excl_extra, 'c++23-debug': excl_debug})
+
+        # Tampering with the second store fails closed.
+        with (debug_dir / 'records.sqlite').open('ab') as s:
+            s.write(b'corrupt')
+        with self.assertRaisesRegex(DurableError, 'changed'):
+            open_inventories({'c++23-dev': dev_dir, 'c++23-debug': debug_dir})
+
+
 if __name__ == '__main__':
     unittest.main()

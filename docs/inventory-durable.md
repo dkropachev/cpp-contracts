@@ -60,6 +60,17 @@ baseline, created = bootstrap_durable('/output/new-inventory', synchronization)
 coverage = check_durable('/output/new-inventory', baseline)
 ```
 
+For multi-profile configurations with separate per-profile compilation databases,
+pass a `{profile_id: inventory_directory}` mapping to `open_inventories()`,
+`open_durable()`, `scaffold_durable()`, `lint_durable()`, `bootstrap_durable()`
+or `check_durable()`. Each store must examine only its named profile and agree
+on source root, revision, toolchain, profile definitions and scope. The combined
+view (`CombinedDurableInventory`) keeps every profile's SQLite TU journal on
+disk, computes `profile_visibility` and `configuration_reports` identically to
+`cpp_contracts.coverage.combine()`, and never loads full `inventory.json.gz`
+archives into memory. Unexamined profiles remain explicit and `proof_status`
+remains `unproved`.
+
 Each consumer first validates the complete unprojected database/archive and full
 profile fingerprints. Its explicit working index retains all function fields
 used by binding, stub generation, original type recovery, predicate checking and
