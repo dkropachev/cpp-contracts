@@ -311,3 +311,12 @@ a write therefore produces a different trace. Const arguments remain
 on the call blocks. This covers the order of these operations only.
 Checking an assembled word still requires the byte and slice semantics
 of the observed callees.
+
+`check_leads_to` uses a closed, total finite state graph to check
+eventuality under named justice conditions. A condition is a predicate
+on edges that must hold infinitely often. To express weak fairness for a
+transition, accept an edge if the transition is disabled at its source
+or that edge takes it. The check rejects unreachable triggers and states
+with no fair continuation. A violation records a prefix leading to the
+trigger, a target-free path and a repeatable cycle containing a witness
+for each justice condition. This establishes a model property only.
