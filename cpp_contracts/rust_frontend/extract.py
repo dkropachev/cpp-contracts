@@ -23,6 +23,7 @@ from cpp_contracts.shared.schema import (
     validate_shared_input,
 )
 
+from .composition import expand_local_calls
 from .contracts import RustContractError, decode_contract_metadata, typecheck_rust_contract
 
 RUST_FRONTEND_VERSION = "1.0.0"
@@ -43,6 +44,7 @@ def _file_sha256(path):
 def rust_frontend_identity(driver_path=None):
     here = Path(__file__).parent
     files = {
+        "rust_frontend/composition.py": _file_sha256(here / "composition.py"),
         "rust_frontend/contracts.py": _file_sha256(here / "contracts.py"),
         "rust_frontend/extract.py": _file_sha256(here / "extract.py"),
         "driver/src/main.rs": _file_sha256(REPO_ROOT / "rust/driver/src/main.rs"),
@@ -521,6 +523,7 @@ def extract_rust_shared_input(
         unit["unit_fingerprint"] = unit_fingerprint(unit)
         units.append(unit)
 
+    expand_local_calls(units)
     units.sort(key=lambda u: (u["qualified_name"], u["target_id"]))
     profiles_out = [{
         "id": profile_id,

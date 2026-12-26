@@ -93,10 +93,16 @@ the extractor uses a dedicated `cpp-contracts-target` child for its builds.
   budget of eight expanded backedges across all paths. Reaching the limit
   before an exit or encountering a symbolic loop condition reports
   `unsupported`. The source receipt records the actual expansion count.
+- A direct call to a local, monomorphic scalar leaf can be checked when the
+  leaf has a ready contract, unconditional entry, no dependencies, no
+  projections and an empty footprint. The frontend substitutes actual
+  arguments into the leaf body and continues each return path separately.
+  It keeps assertions even for discarded results. Each expanded path records
+  the call span, argument digest and the identity and fingerprints of the
+  callee. The statement budget is 4096 per expanded caller.
 - Explicitly reported `unsupported`: `unsafe fn`, `unsafe { ... }` blocks,
   `async fn`, generics, reborrows, escaping references, destructors, nested records,
-  loops requiring induction,
-  and function calls (recording callees in `dependencies` with
+  loops requiring induction and other function calls (recording callees in `dependencies` with
   `used_as_axiom: false`).
 
 ## Function inventory

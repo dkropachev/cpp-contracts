@@ -78,8 +78,11 @@ def run_rust_suite(suite, manifest_path, toolchain_lock, output_directory, tools
         bundle["metadata"]["inventory_digest"] = canonical_digest(inventory)
         found = set()
         for profile in bundle["profiles"]:
-            profile["units"] = [u for u in profile["units"] if (profile["id"], u["target_id"]) in expected]
-            found.update((profile["id"], u["target_id"]) for u in profile["units"])
+            selected = [u for u in profile["units"] if (profile["id"], u["target_id"]) in expected]
+            found.update((profile["id"], u["target_id"]) for u in selected)
+            dependencies = {site["target_id"] for u in selected for site in u["source_receipt"].get("expanded_calls", ())}
+            profile["units"] = [u for u in profile["units"] if u["target_id"] in dependencies
+                                or (profile["id"], u["target_id"]) in expected]
         if found != expected:
             raise SuiteError(f"missing selected Rust definitions: {sorted(expected - found)}")
         return bundle

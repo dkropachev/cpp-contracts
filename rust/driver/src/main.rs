@@ -1088,6 +1088,39 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                                 self.lower_block(next_bb, &local_env, visiting)
                             }
                         }
+                    } else if callee_def_id.as_local().is_some_and(|local| {
+                        self.tcx.generics_of(*callee_def_id).count() == 0
+                            && !extract_doc_contracts(self.tcx, local).is_empty()
+                    }) {
+                        let Some(next) = *target else {
+                            return Err("non-returning call requires an outcome proof".into());
+                        };
+                        if !destination.projection.is_empty() || matches!(local_env.get(&destination.local),
+                            Some(SymVal::Mutable { .. })) {
+                            return Err("projected call result requires an effect model".into());
+                        }
+                        let span = term.source_info.span;
+                        let slot = self.fresh_id();
+                        let ty = ty_to_json(self.tcx, self.body.local_decls[destination.local].ty);
+                        let values = args.iter().map(|arg|
+                            self.eval_operand(&arg.node, &local_env, arg.span)
+                        ).collect::<Result<Vec<_>, _>>()?;
+                        local_env.insert(destination.local, SymVal::Expr(Json::obj(vec![
+                            ("op", Json::Str("call-result".into())),
+                            ("slot", Json::Str(slot.clone())),
+                            ("type", ty.clone()),
+                        ])));
+                        // Retain even a call whose result is discarded. Its
+                        // preconditions and panic paths still apply.
+                        Ok(Json::obj(vec![
+                            ("op", Json::Str("invoke".into())),
+                            ("callee", Json::Str(format!("{}", self.tcx.def_path_hash(*callee_def_id).0))),
+                            ("slot", Json::Str(slot)),
+                            ("arguments", Json::Arr(values)),
+                            ("source", span_to_json(self.tcx, span)),
+                            ("type", ty),
+                            ("then", self.lower_block(next, &local_env, visiting)?),
+                        ]))
                     } else {
                         let dep_kind = if callee_def_id.is_local() { "internal" } else { "external" };
                         let def_hash = format!("{}", self.tcx.def_path_hash(*callee_def_id).0);

@@ -6,6 +6,8 @@ import unittest
 
 from cpp_contracts.rust_frontend import extract_rust_shared_input
 from cpp_contracts.shared.scalar import generate_counterexample_from_unit, generate_from_unit
+from cpp_contracts.shared.verify import assess_shared_source
+from tests.test_rust_composition import SOURCE as CALLS
 from cpp_contracts.verification import ProofTools
 from tests.test_rust_integers import make_workspace
 
@@ -71,6 +73,33 @@ WITNESSES = {
 
 @unittest.skipUnless(TOOLS.antt.is_file() and TOOLS.antt_core.is_file(), "requires pinned proof image")
 class RustSourceProofTests(unittest.TestCase):
+    def test_checked_leaf_required_even_for_discarded_results(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = make_workspace(root)
+            (root / "src/lib.rs").write_text(CALLS)
+
+            def extract():
+                return extract_rust_shared_input(
+                    manifest, package="machine_widths", target_dir=root / "target",
+                    driver_binary=ROOT / "rust/driver/target/debug/cpp-contracts-rustc-driver",
+                )
+
+            report = assess_shared_source(extract, ROOT / "environment/toolchain.lock.json",
+                                          root / "assessment", TOOLS)
+            functions = {item["qualified_name"].split("::")[-1]: item
+                         for item in report["profiles"][0]["functions"]}
+            caller = functions["caller"]
+            leaf = functions["floor"]
+            self.assertEqual(caller["evidence_stages"]["source_contract"]["status"],
+                             "checked", caller.get("reason", caller["checks"]))
+            proof = caller["binding"]["callee_proofs"][leaf["target_id"]]
+            self.assertEqual(proof["binding_fingerprint"], leaf["binding"]["fingerprint"])
+            self.assertEqual(proof["evidence_stages"], leaf["evidence_stages"])
+            self.assertEqual(caller["outcome"], "unproved")
+            self.assertEqual(functions["discarded"]["outcome"], "unsupported")
+            self.assertEqual(functions["unchecked"]["outcome"], "unsupported")
+
     def test_positive_theorems_and_negative_witnesses(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

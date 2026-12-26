@@ -83,8 +83,17 @@ The shared scalar generator (`cpp_contracts.shared.scalar`) accepts:
   and separate Rattle functions for the state outputs. Entry snapshots
   always refer to the initial argument bindings.
 
+Rust verification checks expanded local calls after checking the leaf
+definitions in the same profile and run. The caller binding includes the
+callee binding digest and its proof stages. For a full proof, each leaf
+requires checked source kernels, Rattle correspondence and a retained
+verdict. A source-only assessment can use a leaf checked by both source
+kernels and remains incomplete. Missing, changed or unsuccessful leaf
+evidence leaves the caller unsupported. Standalone generation and
+incremental checking without these receipts also reject dependent units.
+
 Any construct outside this fragment (unguarded abnormal outcomes,
-calls/dependencies, `unsafe`, loops, heap,
+unresolved dependencies, `unsafe`, loops requiring induction, heap,
 ownership, async, external assumptions) fails closed as `unsupported`.
 
 ## Shared Report Composition

@@ -610,6 +610,35 @@ def _validate_projections(receipt, params, label):
             raise SharedSchemaError(f"{label} unmatched enum payload")
 
 
+def _validate_expanded_calls(receipt, deps, label):
+    calls = receipt.get("expanded_calls", [])
+    if type(calls) is not list:
+        raise SharedSchemaError(f"{label} invalid Rust call receipts")
+    expected = {}
+    for dep in deps:
+        if dep["status"] == "extracted":
+            _require_hex64(dep.get("dependency_fingerprint"), f"{label}.dependency_fingerprint")
+            if dep["kind"] != "internal" or dep["target_id"] in expected:
+                raise SharedSchemaError(f"{label} invalid expanded dependency")
+            expected[dep["target_id"]] = dep["dependency_fingerprint"]
+    seen = {}
+    for call in calls:
+        if type(call) is not dict or set(call) != {
+            "target_id", "unit_fingerprint", "contract_fingerprint", "arguments", "source"
+        }:
+            raise SharedSchemaError(f"{label} invalid expanded call")
+        target = call["target_id"]
+        _require_nonempty_str(target, f"{label}.expanded_calls.target_id")
+        for key in ("unit_fingerprint", "contract_fingerprint", "arguments"):
+            _require_hex64(call[key], f"{label}.expanded_calls.{key}")
+        validate_span(call["source"], f"{label}.expanded_calls.source")
+        if (expected.get(target) != call["unit_fingerprint"]
+                or seen.setdefault(target, call["contract_fingerprint"]) != call["contract_fingerprint"]):
+            raise SharedSchemaError(f"{label} inconsistent expanded call")
+    if seen.keys() != expected.keys() or (calls and len(expected) != len(deps)):
+        raise SharedSchemaError(f"{label} incomplete expanded call receipts")
+
+
 def validate_unit(unit, *, expected_language=None, expected_profile=None, label="unit"):
     required = {
         "target_id",
@@ -716,6 +745,7 @@ def validate_unit(unit, *, expected_language=None, expected_profile=None, label=
             raise SharedSchemaError(f"{label}.source_receipt for cpp requires canonical_signature and sidecar_file")
     elif language == "rust":
         _validate_projections(receipt, params, label)
+        _validate_expanded_calls(receipt, deps, label)
         for key in ("crate_name", "def_path", "mir_stage", "target_triple", "profile_name", "macro_version"):
             _require_nonempty_str(receipt.get(key), f"{label}.source_receipt.{key}")
 

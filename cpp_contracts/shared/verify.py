@@ -155,6 +155,37 @@ def _shared_status(report, bundle, checked_target_set, proof_scope):
     return status if proof_scope == "full" else "unproved"
 
 
+def _local_call_proofs(unit, completed, proof_scope):
+    """Use only checked leaves from this extraction and this proof run."""
+    proofs = {}
+    for site in unit["source_receipt"].get("expanded_calls", ()):
+        target = site["target_id"]
+        leaf = completed.get(target)
+        if leaf is None:
+            return {}
+        binding = leaf["binding"]
+        stages = leaf["evidence_stages"]
+        source = stages["source_contract"]
+        mir = stages["ir_to_rattle_mir"]
+        if (binding["unit_fingerprint"] != site["unit_fingerprint"]
+                or binding["contract"]["contract_fingerprint"] != site["contract_fingerprint"]
+                or binding["external_assumptions"] or binding.get("callee_proofs")
+                or source["status"] != "checked" or not source["kernel_log_sha256"]
+                or stages["source_to_model"]["status"] != "checked"
+                or (proof_scope == "full" and (
+                    leaf["outcome"] != "proved" or mir["status"] != "checked"
+                    or not mir["selected_verdict"] or not mir["retained_artifacts"]))):
+            return {}
+        proofs[target] = {
+            "unit_fingerprint": binding["unit_fingerprint"],
+            "contract_fingerprint": site["contract_fingerprint"],
+            "binding_fingerprint": binding["fingerprint"],
+            "proof_scope": proof_scope,
+            "evidence_stages": stages,
+        }
+    return proofs
+
+
 def verify_shared_source(
     extract_fn,
     toolchain_lock,
@@ -254,8 +285,15 @@ def verify_shared_source(
             "functions": [],
         }
         report["profiles"].append(p_result)
-        for unit in profile["units"]:
+        completed = {}
+        ordered = sorted(profile["units"], key=lambda u: bool(u["source_receipt"].get("expanded_calls")))
+        for unit in ordered:
             binding = _provenance(bundle, profile, unit, tool_identity, verifier_before, checked_targets)
+            callee_proofs = _local_call_proofs(unit, completed, proof_scope)
+            if callee_proofs:
+                binding.pop("fingerprint")
+                binding["callee_proofs"] = callee_proofs
+                binding["fingerprint"] = canonical_digest(binding)
             item = {
                 "target_id": unit["target_id"],
                 "qualified_name": unit["qualified_name"],
@@ -290,7 +328,7 @@ def verify_shared_source(
 
             project = directory / binding["fingerprint"]
             try:
-                generate_from_unit(unit, project, tools.rattle_root, tools.antt_root)
+                generate_from_unit(unit, project, tools.rattle_root, tools.antt_root, callee_proofs=callee_proofs)
                 (project / "BUILD.bazel").write_text(rattle_build_file(tools.backend))
             except SharedUnsupported as error:
                 item.update(outcome="unsupported", reason=str(error))
@@ -317,6 +355,7 @@ def verify_shared_source(
                     item["outcome"] = "violated"
 
             item["evidence_stages"] = _stage_summary(unit, item["checks"], proof_scope)
+            completed[unit["target_id"]] = item
             item["obligations"] = {
                 "source_contract": str(project / "antt/src/Lib.antt"),
                 "ir_to_rattle_mir": str(project / "src/main.rt") if (project / "src/main.rt").is_file() else None,

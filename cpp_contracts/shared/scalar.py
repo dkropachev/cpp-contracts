@@ -79,7 +79,7 @@ def shared_scalar_identity():
     return {**value, "fingerprint": canonical_digest(value)}
 
 
-def _check_scalar_boundary(unit):
+def _check_scalar_boundary(unit, callee_proofs=None):
     """Check the definition independently of contract readiness."""
     try:
         validate_unit(unit)
@@ -89,9 +89,14 @@ def _check_scalar_boundary(unit):
         raise SharedUnsupported(unit["unsupported_reason"] or "function body was not extracted")
     if unit["closure_status"] != "extracted":
         raise SharedUnsupported("dependency closure is " + unit["closure_status"])
-    if unit["dependencies"]:
+    if unit["dependencies"] and not callee_proofs:
         names = ", ".join(dep["qualified_name"] for dep in unit["dependencies"])
         raise SharedUnsupported("calls/dependencies need checked callee correspondence; no axioms introduced: " + names)
+    for dep in unit["dependencies"]:
+        proof = callee_proofs.get(dep["target_id"])
+        if (unit["language"] != "rust" or dep["kind"] != "internal" or dep["status"] != "extracted"
+                or not proof or proof["unit_fingerprint"] != dep.get("dependency_fingerprint")):
+            raise SharedUnsupported("missing checked local call dependency")
     if unit["assumptions"]:
         raise SharedUnsupported("external assumptions have no validated boundary in this scalar backend")
     def supported(ty):
@@ -118,9 +123,9 @@ def check_scalar_body(unit):
         SharedEmit(unit, output).code(unit["body"])
 
 
-def check_unit_supported(unit):
+def check_unit_supported(unit, *, callee_proofs=None):
     """Fail closed if the unit falls outside the checked wrapping scalar subset."""
-    _check_scalar_boundary(unit)
+    _check_scalar_boundary(unit, callee_proofs)
     contract = unit["contract"]
     if contract["status"] != "ready":
         raise SharedUnsupported("contract is pending")
@@ -644,9 +649,9 @@ def _parameter_limits(unit):
     return [limits[p["id"]] for p in unit["parameters"]]
 
 
-def generate_from_unit(unit, directory, rattle_root, antt_root):
+def generate_from_unit(unit, directory, rattle_root, antt_root, *, callee_proofs=None):
     """Write a fresh Rattle + AnTT project for a validated shared VerificationUnit."""
-    check_unit_supported(unit)
+    check_unit_supported(unit, callee_proofs=callee_proofs)
     serialized = SharedSerialize(unit).code(unit["body"])
     executable = SharedEmit(unit).code(unit["body"])
     names = {p["name"]: "p" + str(i) for i, p in enumerate(unit["parameters"])}
