@@ -43,6 +43,8 @@ class AstModel:
 
     @staticmethod
     def convert(term, source, destination):
+        if source.get("volatile") or destination.get("volatile"):
+            raise Unsupported("volatile AST conversion needs a checked semantic rule")
         if source == destination:
             return term
         if destination["clang_kind"] == 3 and scalar(source):
@@ -56,11 +58,11 @@ class AstModel:
     def expression(self, node):
         kind, children, type_ = node["kind"], node["children"], node["type"]
         if kind in {"IntegerLiteral", "CXXBoolLiteralExpr"}:
-            if children or node["literal"] < 0 or type_["volatile"]:
+            if children or not isinstance(node.get("literal"), int) or int(node["literal"]) < 0 or type_["volatile"]:
                 raise Unsupported("nonnegative integral literal required")
             if not scalar(type_) and type_["clang_kind"] != 17:
                 raise Unsupported("literal target type lacks AST rules")
-            return f"(constant {node['literal']})"
+            return f"(constant {int(node['literal'])})"
         if kind == "DeclRefExpr":
             if children or not scalar(type_) or node["declaration_kind"] != "ParmDecl":
                 raise Unsupported("only pure initialized scalar parameter reads have AST rules")

@@ -153,6 +153,21 @@ class SoundnessGuardTests(unittest.TestCase):
              "restricted-cpp-ast-state-model-v5", "restricted-cpp-ast-loop-model-v1"],
         )
 
+    def test_volatile_signed_literal_and_conversion_rejected_in_scalar_and_state(self):
+        vol_s32 = {**S32, "volatile": True}
+        bad_lit = lit(1, vol_s32)
+        cast = {"kind": "CStyleCastExpr", "source": SRC, "type": U32, "tokens": [], "children": [bad_lit]}
+        ret = {"kind": "ReturnStmt", "source": SRC, "type": U32, "tokens": [], "children": [cast]}
+        obs = function_observation([ret])
+        with self.assertRaises(Unsupported):
+            AstModel(obs).statement(AstModel(obs).body)
+        with self.assertRaises(Unsupported):
+            AstState(obs)
+        with self.assertRaises(Unsupported):
+            AstModel.convert("(constant 1)", vol_s32, U32)
+        with self.assertRaises(Unsupported):
+            AstState.convert(("number", 1), vol_s32, U32)
+
 
 class FreshnessAndReceiptGuardTests(unittest.TestCase):
     def setUp(self):
@@ -240,6 +255,11 @@ class FreshnessAndReceiptGuardTests(unittest.TestCase):
                 ("tampered-binding", lambda r: r["profiles"][0]["functions"][0]["binding"].__setitem__("ast_observations", "0" * 64)),
                 ("proved-function", lambda r: r["profiles"][0]["functions"][0].__setitem__("outcome", "proved")),
                 ("dropped-context", lambda r: r["profiles"][0]["functions"][0]["relations"].clear()),
+                ("unsupported-without-reason", lambda r: r["profiles"][0]["functions"][0].update(outcome="unsupported", reason="", relations=[])),
+                ("hidden-tool-error", lambda r: r["profiles"][0]["functions"][0].__setitem__("outcome", "tool-error")),
+                ("empty-relation-checks", lambda r: r["profiles"][0]["functions"][0]["relations"][0]["checks"].clear()),
+                ("invalid-relation-status", lambda r: r["profiles"][0]["functions"][0]["relations"][0].__setitem__("status", "proved")),
+                ("hidden-relation-tool-error", lambda r: r["profiles"][0]["functions"][0]["relations"][0].__setitem__("status", "tool-error")),
             ]
             for label, mutate in mutations:
                 tampered = copy.deepcopy(report)
