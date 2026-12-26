@@ -1,5 +1,6 @@
 """Compiler-selected Rust definitions, scalar body support and annotation backlog."""
 
+from ..shared.schema import canonical_digest
 from ..shared.scalar import SharedUnsupported, check_scalar_body
 from .extract import RustExtractionError, extract_rust_shared_input
 
@@ -20,6 +21,9 @@ def _definition(unit):
         "body_support": support,
         "reason": reason,
         "annotation": unit["contract"]["status"],
+        "profile_id": unit["profile_id"],
+        "freshness": unit["freshness"],
+        "receipt_sha256": canonical_digest(unit["source_receipt"]),
         "unit_fingerprint": unit["unit_fingerprint"],
     }
 

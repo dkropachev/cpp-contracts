@@ -48,6 +48,7 @@ def rust_frontend_identity(driver_path=None):
     files = {
         "rust_frontend/suspension.py": _file_sha256(here / "suspension.py"),
         "rust_frontend/progress.py": _file_sha256(here / "progress.py"),
+        "rust_frontend/refinement.py": _file_sha256(here / "refinement.py"),
         "rust_frontend/inventory.py": _file_sha256(here / "inventory.py"),
         "verification/finite.py": _file_sha256(here.parent / "verification/finite.py"),
         "rust_frontend/composition.py": _file_sha256(here / "composition.py"),
