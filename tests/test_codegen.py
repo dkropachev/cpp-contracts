@@ -24,28 +24,28 @@ from cpp_contracts.executable.codegen.mir import mir_envelope, mir_interface_goa
 class PresetCacheTests(unittest.TestCase):
     def test_cache_is_new_private_and_discarded_on_failure(self):
         from cpp_contracts.verification.backend import BackendConfig
-        from cpp_contracts.verification.check import _fresh_preset_cache, _preset_arguments
+        from cpp_contracts.verification.check import _fresh_dependency_cache, _dependency_arguments
 
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary).resolve() / "presets"
             dev = BackendConfig()
             o3 = BackendConfig(preset="o3", whole_program=True)
             project = root / "dev" / "target"
-            self.assertEqual(_preset_arguments(project, dev), [])
+            self.assertEqual(_dependency_arguments(project, dev), [])
             with self.assertRaisesRegex(RuntimeError, "interrupted"):
-                with _fresh_preset_cache(root):
-                    args = _preset_arguments(project, dev)
+                with _fresh_dependency_cache(root, by_preset=True):
+                    args = _dependency_arguments(project, dev)
                     self.assertIn("--remote_download_outputs=all", args)
-                    self.assertEqual(args, _preset_arguments(root / "o3" / "target", o3))
-                    self.assertEqual(_preset_arguments(project, o3), [])
-                    self.assertEqual(_preset_arguments(root.parent / "dev" / "target", dev), [])
+                    self.assertEqual(args, _dependency_arguments(root / "o3" / "target", o3))
+                    self.assertEqual(_dependency_arguments(project, o3), [])
+                    self.assertEqual(_dependency_arguments(root.parent / "dev" / "target", dev), [])
                     cache = Path(args[0].removeprefix("--disk_cache="))
                     (cache / "sentinel").touch()
                     raise RuntimeError("interrupted")
             self.assertFalse(cache.exists())
-            self.assertEqual(_preset_arguments(project, dev), [])
-            with _fresh_preset_cache(root):
-                self.assertNotEqual(_preset_arguments(project, dev), args)
+            self.assertEqual(_dependency_arguments(project, dev), [])
+            with _fresh_dependency_cache(root, by_preset=True):
+                self.assertNotEqual(_dependency_arguments(project, dev), args)
 
 
 class ProgramContextTests(unittest.TestCase):

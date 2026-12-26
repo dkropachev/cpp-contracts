@@ -1,9 +1,11 @@
 """Unit tests for the shared C++ and Rust scalar verification interface (#43)."""
 
 import copy
+import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from cpp_contracts.shared import (
     INPUT_KIND,
@@ -255,6 +257,75 @@ def make_bundle(unit):
             }
         ],
     }
+
+
+class SharedProofCacheTests(unittest.TestCase):
+    def test_only_sibling_builds_share_dependencies_and_each_failure_is_visible(self):
+        from cpp_contracts.shared import verify_shared_source
+        from cpp_contracts.verification import ProofTools
+
+        bundle = make_bundle(make_min_unit("rust"))
+        add = make_add_unit("rust")
+        add["target_id"] = "rustc:" + hex64("rust:add")
+        add["unit_fingerprint"] = unit_fingerprint(add)
+        bundle["profiles"][0]["units"].append(add)
+        # Exercise real command construction without accepting any proof.
+        refuse = Path("/bin/false")
+        tools = ProofTools(Path("/opt/rattle/rattle"), refuse, refuse, refuse)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(ProofTools, "identity", return_value={}):
+            root = Path(tmp).resolve()
+            lock = root / "lock.json"
+            lock.write_text("{}")
+
+            def extract():
+                self.assertEqual(list(root.glob("bazel-deps-*")), [])
+                return bundle
+
+            caches = []
+            for run in ("first", "second"):
+                report = verify_shared_source(extract, lock, root / run, tools)
+                self.assertEqual(report["status"], "incomplete")
+                first, second = report["profiles"][0]["functions"]
+                commands = []
+                for item in (first, second):
+                    self.assertEqual(item["outcome"], "unproved")
+                    command = item["checks"]["ir_to_rattle_mir"]["command"]
+                    project = root / run / item["binding"]["fingerprint"]
+                    self.assertIn("--output_user_root=" + str(project / "bazel-output"), command)
+                    self.assertIn('tags = ["no-cache"]', (project / "BUILD.bazel").read_text())
+                    commands.append(command)
+                self.assertNotEqual(first["binding"]["fingerprint"], second["binding"]["fingerprint"])
+                cache, = [arg for arg in commands[0] if arg.startswith("--disk_cache=")]
+                self.assertIn(cache, commands[1])
+                self.assertFalse(Path(cache.split("=", 1)[1]).exists())
+                caches.append(cache)
+            self.assertNotEqual(*caches)
+
+            selected = [("rust-dev", add["target_id"])]
+            report = verify_shared_source(extract, lock, root / "single", tools, checked_targets=selected)
+            command = report["profiles"][0]["functions"][1]["checks"]["ir_to_rattle_mir"]["command"]
+            self.assertFalse(any(arg.startswith("--disk_cache=") for arg in command))
+
+    def test_cached_build_requires_no_cache_on_each_checked_rattle_action(self):
+        from cpp_contracts.verification.backend import BackendConfig, validate_verdict_action_graph
+
+        graph = {
+            "targets": [{"id": 1, "label": "//:checked"}, {"id": 2, "label": "@rattle//library/std"}],
+            "actions": [
+                {"targetId": 2, "mnemonic": "RattleTheorem"},
+                {"targetId": 1, "mnemonic": "RattleTheorem", "executionInfo": [{"key": "no-cache"}]},
+                {"targetId": 1, "mnemonic": "RattleVerdict", "executionInfo": [{"key": "no-cache"}],
+                 "arguments": ["rattle", "verdict", "--no-fallback", "--output", "bazel-out/dev/bin/checked.verdict"]},
+            ],
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "actions.json"
+            path.write_text(json.dumps(graph))
+            validate_verdict_action_graph(path, BackendConfig(), require_no_cache=True)
+            del graph["actions"][1]["executionInfo"]
+            path.write_text(json.dumps(graph))
+            with self.assertRaisesRegex(ValueError, "no-cache: RattleTheorem"):
+                validate_verdict_action_graph(path, BackendConfig(), require_no_cache=True)
 
 
 class SharedInterfaceSchemaTests(unittest.TestCase):

@@ -6,6 +6,7 @@ validates before/after input freshness, and never promotes source-level checks
 to an ordinary Clang or Cargo executable guarantee.
 """
 
+from contextlib import nullcontext
 import hashlib
 import json
 from pathlib import Path
@@ -170,8 +171,8 @@ def verify_shared_source(
     extract_fn() must freshly extract and return a validated shared-verification-input
     bundle. It is called both before and after proof execution to reject stale inputs.
     """
-    from cpp_contracts.verification.backend import backend_identity, rattle_build_file
-    from cpp_contracts.verification.check import ProofTools, snapshot
+    from cpp_contracts.verification.backend import backend_identity
+    from cpp_contracts.verification.check import ProofTools, _fresh_dependency_cache
     if proof_scope not in {"full", "source-contracts"}:
         raise SharedVerificationError("unknown proof_scope: " + str(proof_scope))
     if type(tools) is not ProofTools or tools.timeout < 1:
@@ -245,6 +246,36 @@ def verify_shared_source(
     if checked_targets is not None:
         report["checked_targets"] = [list(pair) for pair in checked_targets]
 
+    target_count = len(checked_targets) if checked_targets else sum(len(p["units"]) for p in bundle["profiles"])
+    share_dependencies = proof_scope == "full" and not tool_error and target_count > 1
+    with _fresh_dependency_cache(directory) if share_dependencies else nullcontext():
+        _check_profiles(report, bundle, directory, tools, checked_target_set, counterexamples)
+
+    if not tool_error:
+        current_bundle = validate_shared_input(extract_fn())
+        current_tool_identity, current_tool_error = _extract_tool_identity(tools, lock, proof_scope)
+        if (
+            current_tool_error is not None
+            or canonical_digest(current_bundle) != inputs_fingerprint
+            or current_tool_identity != tool_identity
+            or shared_verifier_identity() != verifier_before
+        ):
+            raise SharedVerificationError(
+                "source, contract, dependency, profile, compiler, or proof tool changed during verification"
+            )
+
+    report["status"] = _shared_status(report, bundle, checked_target_set, proof_scope)
+    validate_shared_report(report)
+    (directory / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    return report
+
+
+def _check_profiles(report, bundle, directory, tools, checked_target_set, counterexamples):
+    from cpp_contracts.verification.backend import rattle_build_file
+    from cpp_contracts.verification.check import snapshot
+
+    proof_scope = report["proof_scope"]
+    tool_error = report.get("tool_error")
     for profile in bundle["profiles"]:
         p_result = {
             "id": profile["id"],
@@ -255,7 +286,8 @@ def verify_shared_source(
         }
         report["profiles"].append(p_result)
         for unit in profile["units"]:
-            binding = _provenance(bundle, profile, unit, tool_identity, verifier_before, checked_targets)
+            binding = _provenance(bundle, profile, unit, report["tools"], report["verifier"],
+                                  report.get("checked_targets"))
             item = {
                 "target_id": unit["target_id"],
                 "qualified_name": unit["qualified_name"],
@@ -322,24 +354,6 @@ def verify_shared_source(
                 "ir_to_rattle_mir": str(project / "src/main.rt") if (project / "src/main.rt").is_file() else None,
             }
             (project / "result.json").write_text(json.dumps(item, indent=2) + "\n")
-
-    if not tool_error:
-        current_bundle = validate_shared_input(extract_fn())
-        current_tool_identity, current_tool_error = _extract_tool_identity(tools, lock, proof_scope)
-        if (
-            current_tool_error is not None
-            or canonical_digest(current_bundle) != inputs_fingerprint
-            or current_tool_identity != tool_identity
-            or shared_verifier_identity() != verifier_before
-        ):
-            raise SharedVerificationError(
-                "source, contract, dependency, profile, compiler, or proof tool changed during verification"
-            )
-
-    report["status"] = _shared_status(report, bundle, checked_target_set, proof_scope)
-    validate_shared_report(report)
-    (directory / "report.json").write_text(json.dumps(report, indent=2) + "\n")
-    return report
 
 
 def assess_shared_source(*arguments, **options):

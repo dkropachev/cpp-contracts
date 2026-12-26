@@ -35,28 +35,31 @@ class VerificationError(ValueError):
     pass
 
 
-_preset_cache = ContextVar("preset_cache", default=None)
+_dependency_cache = ContextVar("dependency_cache", default=None)
 
 
 @contextmanager
-def _fresh_preset_cache(directory):
-    """Share Bazel dependencies only between sibling dev and O3 builds."""
+def _fresh_dependency_cache(directory, *, by_preset=False):
+    """Share Bazel dependencies only between projects in this verification."""
     root = Path(directory).resolve()
     with TemporaryDirectory(prefix="bazel-deps-", dir=root.parent) as cache:
-        token = _preset_cache.set((root, cache))
+        token = _dependency_cache.set((root, cache, by_preset))
         try:
             yield
         finally:
-            _preset_cache.reset(token)
+            _dependency_cache.reset(token)
 
 
-def _preset_arguments(project, backend):
-    scope = _preset_cache.get()
-    if scope is None or project.parent != scope[0] / backend.preset:
+def _dependency_arguments(project, backend):
+    scope = _dependency_cache.get()
+    if scope is None:
+        return []
+    root, cache, by_preset = scope
+    if project.parent != (root / backend.preset if by_preset else root):
         return []
     # The separate kernel check reads intermediate proof directories that
     # Bazel's default top-level download policy can leave unmaterialized.
-    return ["--disk_cache=" + scope[1], "--remote_download_outputs=all"]
+    return ["--disk_cache=" + cache, "--remote_download_outputs=all"]
 
 
 def file_hash(path):
@@ -235,10 +238,11 @@ class ProofTools:
         # The Rattle function's contract is the IR interpreter equality. A
         # successful standalone source contract cannot replace this MIR proof.
         if proof_scope == "full":
+            cache_args = _dependency_arguments(project, self.backend)
             checks["ir_to_rattle_mir"] = invoke(
                 [self.bazel, "--batch", "--ignore_all_rc_files", "--output_user_root=" + str(project / "bazel-output"),
                  "build", "--repo_contents_cache=", "--define=checked=off",
-                 *_preset_arguments(project, self.backend), *build_resource_arguments(self.build_resources), "//:checked"],
+                 *cache_args, *build_resource_arguments(self.build_resources), "//:checked"],
                 project, project / "rattle.log", timeout=self.timeout)
         else:
             checks["ir_to_rattle_mir"] = {"status": "unproved", "reason": "source-contract assessment only; MIR was not checked"}
@@ -263,7 +267,8 @@ class ProofTools:
             checks["backend_action_graph"] = capture
             if capture["status"] == "checked":
                 try:
-                    capture["selected_verdict"] = validate_verdict_action_graph(graph, self.backend)
+                    capture["selected_verdict"] = validate_verdict_action_graph(
+                        graph, self.backend, require_no_cache=bool(cache_args))
                 except ValueError as error:
                     capture.update(status="tool-error", reason=str(error))
             if before != snapshot(project, proof_scope=proof_scope):
