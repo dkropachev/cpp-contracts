@@ -12,8 +12,8 @@ lower supported scalar functions into a common, versioned
 
 - Compiler-selected canonical identity (`clang:<sha256>` or `rustc:<sha256>`),
   qualified name, language, and profile ID.
-- Typed parameter and result descriptors (`u32`, `u64`, `bool` in the proved
-  subset; other types may be retained for explicit unsupported diagnostics).
+- Typed parameter and result descriptors for the selected target. The
+  interface can retain unsupported types for diagnostics.
 - Exact source spans (`begin`/`end` with `file`, `line`, `column`, `offset`).
 - Explicit dependency lists with `used_as_axiom: false` enforced by schema
   validation. Internal unproved callees never become axioms.
@@ -48,7 +48,13 @@ on arithmetic operators) is rejected by `validate_shared_input`.
 
 The shared scalar generator (`cpp_contracts.shared.scalar`) accepts:
 
-- Unsigned 32-bit and 64-bit integer parameters and results.
+- Unsigned 8-, 16-, 32-, 64- and 128-bit integer parameters and results.
+- Bitwise `&`, `|` and `^` on equal unsigned machine types.
+- Rust `assert` statements with a boolean condition and a panic edge. A
+  `fits` expression checks the exact sum, difference or product against the
+  destination range. The source theorem requires both successful execution
+  and the postcondition. Returning zero on a failed guard in the total
+  correspondence model cannot discharge the separate success obligation.
 - Comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`), boolean operations
   (`&&`, `||`, `!`), conditional expressions, and terminal `scope`/`if`/`return`
   control flow.
@@ -57,7 +63,7 @@ The shared scalar generator (`cpp_contracts.shared.scalar`) accepts:
 - Contracts with `status: "ready"`, `outcomes: {"throws": [false], "panics": "forbidden"}`,
   `modifies: [empty-footprint]`, and `models: {}`.
 
-Any construct outside this fragment (overflow-checked arithmetic, signed
+Any construct outside this fragment (unguarded abnormal outcomes, signed
 arithmetic, division/remainder, calls/dependencies, `unsafe`, loops, heap,
 ownership, async, external assumptions) fails closed as `unsupported`.
 

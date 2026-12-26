@@ -32,6 +32,7 @@ enum Json {
     Null,
     Bool(bool),
     Int(i128),
+    Uint(u128),
     Str(String),
     Arr(Vec<Json>),
     Obj(BTreeMap<String, Json>),
@@ -46,6 +47,24 @@ impl Json {
         Json::Obj(map)
     }
 
+    // Substituting a MIR local can duplicate an expression on different paths.
+    // Give every occurrence a distinct ID in the exported tree.
+    fn number_nodes(&mut self, next: &mut usize) {
+        match self {
+            Json::Obj(map) => {
+                if map.contains_key("op") && map.contains_key("id") {
+                    map.insert("id".into(), Json::Str(format!("m{next}")));
+                    *next += 1;
+                }
+                for value in map.values_mut() { value.number_nodes(next); }
+            }
+            Json::Arr(values) => {
+                for value in values { value.number_nodes(next); }
+            }
+            _ => {}
+        }
+    }
+
     fn to_string(&self) -> String {
         let mut out = String::new();
         self.write_to(&mut out);
@@ -57,6 +76,7 @@ impl Json {
             Json::Null => out.push_str("null"),
             Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
             Json::Int(n) => out.push_str(&n.to_string()),
+            Json::Uint(n) => out.push_str(&n.to_string()),
             Json::Str(s) => {
                 out.push('"');
                 for ch in s.chars() {
@@ -200,6 +220,7 @@ enum SymVal {
         right: Json,
         ty: Json,
         span: Span,
+        guarded: bool,
     },
 }
 
@@ -231,8 +252,8 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
         if !place.projection.is_empty() {
             if place.projection.len() == 1 {
                 if let mir::ProjectionElem::Field(field_idx, _) = place.projection[0] {
-                    if let Some(SymVal::CheckedTuple { op, left, right, ty, span: tspan }) = env.get(&place.local) {
-                        if field_idx.index() == 0 {
+                    if let Some(SymVal::CheckedTuple { op, left, right, ty, span: tspan, guarded }) = env.get(&place.local) {
+                        if field_idx.index() == 0 && *guarded {
                             return Ok(Json::obj(vec![
                                 ("id", Json::Str(self.fresh_id())),
                                 ("op", Json::Str("binary".into())),
@@ -246,11 +267,11 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                                     Json::obj(vec![
                                         ("arithmetic", Json::Str("machine".into())),
                                         ("type", ty.clone()),
-                                        ("overflow", Json::Str("panic-on-overflow".into())),
+                                        ("overflow", Json::Str("modulo-2^bits".into())),
                                     ]),
                                 ),
-                                ("requires", Json::Arr(vec![Json::Str("no-unsigned-overflow".into())])),
-                                ("outcomes", Json::Arr(vec![Json::Str("normal".into()), Json::Str("panic".into())])),
+                                ("requires", Json::Arr(vec![])),
+                                ("outcomes", Json::Arr(vec![Json::Str("normal".into())])),
                             ]));
                         }
                     }
@@ -300,7 +321,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 ("op", Json::Str("literal".into())),
                 ("source", span_to_json(self.tcx, span)),
                 ("type", ty_to_json(self.tcx, ty)),
-                ("value", Json::Int(bits as i128)),
+                ("value", Json::Uint(bits)),
             ])),
             _ => Err(format!("unsupported constant `{c}` of type `{ty}`")),
         }
@@ -349,7 +370,9 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             _ => unreachable!(),
                         };
                         let elem_ty = match target_ty.kind() {
-                            TyKind::Tuple(elems) if !elems.is_empty() => ty_to_json(self.tcx, elems[0]),
+                            TyKind::Tuple(elems) if elems.len() == 2 && matches!(elems[0].kind(), TyKind::Uint(_)) => {
+                                ty_to_json(self.tcx, elems[0])
+                            }
                             _ => return Err("unexpected type for *WithOverflow".into()),
                         };
                         Ok(SymVal::CheckedTuple {
@@ -358,6 +381,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             right: rhs,
                             ty: elem_ty,
                             span,
+                            guarded: false,
                         })
                     }
                     BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::AddUnchecked | BinOp::SubUnchecked | BinOp::MulUnchecked => {
@@ -403,8 +427,16 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             ("outcomes", Json::Arr(outcomes)),
                         ])))
                     }
-                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor
+                    | BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                        let bitwise = matches!(binop, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor);
+                        if bitwise && !matches!(target_ty.kind(), TyKind::Uint(_)) {
+                            return Err(format!("bitwise operator on `{target_ty}` needs a checked representation"));
+                        }
                         let op_str = match binop {
+                            BinOp::BitAnd => "&",
+                            BinOp::BitOr => "|",
+                            BinOp::BitXor => "^",
                             BinOp::Eq => "==",
                             BinOp::Ne => "!=",
                             BinOp::Lt => "<",
@@ -425,7 +457,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             (
                                 "domain",
                                 Json::obj(vec![
-                                    ("arithmetic", Json::Str("non-arithmetic".into())),
+                                    ("arithmetic", Json::Str(if bitwise { "machine" } else { "non-arithmetic" }.into())),
                                     ("type", ty_j),
                                     ("overflow", Json::Str("not-applicable".into())),
                                 ]),
@@ -548,14 +580,45 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     ]))
                 }
             }
-            TerminatorKind::Assert { cond: _, expected: _, msg, target, .. } => {
-                // Overflow assert in checked profile: preserve the CheckedTuple so the
-                // resulting binary node explicitly records overflow="panic-on-overflow"
-                // and outcomes=["normal", "panic"]!
-                match &**msg {
-                    AssertKind::Overflow(..) => self.lower_block(*target, &local_env, visiting),
-                    other => Err(format!("abnormal runtime assert `{other:?}` is outside the scalar subset")),
-                }
+            TerminatorKind::Assert { cond, expected, msg, target, .. } => {
+                // Preserve the assertion independently of subsequent reads of
+                // the result. Even a discarded addition can panic.
+                let condition = match &**msg {
+                    AssertKind::Overflow(BinOp::Add | BinOp::Sub | BinOp::Mul, ..) if !*expected => {
+                        let (Operand::Copy(place) | Operand::Move(place)) = cond else {
+                            return Err("overflow assert requires a checked MIR tuple".into());
+                        };
+                        if !matches!(place.projection.as_ref(), [mir::ProjectionElem::Field(f, _)] if f.index() == 1) {
+                            return Err("overflow assert does not read the overflow flag".into());
+                        }
+                        let Some(SymVal::CheckedTuple { op, left, right, ty, guarded, .. }) =
+                            local_env.get_mut(&place.local) else {
+                            return Err("missing checked arithmetic for overflow assertion".into());
+                        };
+                        *guarded = true;
+                        Json::obj(vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("fits".into())),
+                            ("type", ty_to_json(self.tcx, self.tcx.types.bool)),
+                            ("source", span_to_json(self.tcx, term.source_info.span)),
+                            ("machine", ty.clone()),
+                            ("operator", Json::Str((*op).into())),
+                            ("left", left.clone()),
+                            ("right", right.clone()),
+                        ])
+                    }
+                    other => return Err(format!("abnormal runtime assert `{other:?}` is outside the scalar subset")),
+                };
+                let next = self.lower_block(*target, &local_env, visiting)?;
+                Ok(Json::obj(vec![
+                    ("id", Json::Str(self.fresh_id())),
+                    ("op", Json::Str("assert".into())),
+                    ("source", span_to_json(self.tcx, term.source_info.span)),
+                    ("type", ty_to_json(self.tcx, self.body.return_ty())),
+                    ("condition", condition),
+                    ("failure", Json::Str("panic".into())),
+                    ("then", next),
+                ]))
             }
             TerminatorKind::Call { func, args, destination, target, .. } => {
                 let func_ty = func.ty(self.body, self.tcx);
@@ -828,6 +891,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         }
     }
 
+    body_json.number_nodes(&mut 0);
     Some(Json::obj(vec![
         ("crate_name", Json::Str(crate_name)),
         ("def_path", Json::Str(def_path)),
@@ -917,6 +981,7 @@ impl Callbacks for ExtractCallbacks {
             ("debug_assertions", Json::Bool(debug_assertions)),
             ("features", Json::Arr(features.into_iter().map(Json::Str).collect())),
             ("source_files", Json::Arr(source_files.into_iter().map(Json::Str).collect())),
+            ("pointer_width", Json::Uint(tcx.data_layout.pointer_size().bits() as u128)),
             ("rustc_args", Json::Arr(self.rustc_args.iter().cloned().map(Json::Str).collect())),
             ("functions", Json::Arr(functions)),
         ]);

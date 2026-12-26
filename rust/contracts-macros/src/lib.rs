@@ -161,7 +161,7 @@ fn tokenize(stream: TokenStream) -> Result<Vec<Tok>, Error> {
                         }
                     }
                 }
-                if matches!(ch, '+' | '-' | '*' | '/' | '%' | '<' | '>' | '!') {
+                if matches!(ch, '+' | '-' | '*' | '/' | '%' | '<' | '>' | '!' | '&' | '^' | '|') {
                     out.push(Tok { kind: TokKind::Op(ch.to_string()), span: sp });
                     i += 1;
                     continue;
@@ -177,15 +177,11 @@ fn tokenize(stream: TokenStream) -> Result<Vec<Tok>, Error> {
 }
 
 fn is_valid_int_literal(raw: &str) -> bool {
-    let trimmed = raw
-        .strip_suffix("u32")
-        .or_else(|| raw.strip_suffix("u64"))
-        .or_else(|| raw.strip_suffix("usize"))
-        .or_else(|| raw.strip_suffix("u16"))
-        .or_else(|| raw.strip_suffix("u8"))
-        .or_else(|| raw.strip_suffix("i32"))
-        .or_else(|| raw.strip_suffix("i64"))
-        .unwrap_or(raw);
+    let suffixes = [
+        "u8", "u16", "u32", "u64", "u128", "usize",
+        "i8", "i16", "i32", "i64", "i128", "isize",
+    ];
+    let trimmed = suffixes.iter().find_map(|s| raw.strip_suffix(s)).unwrap_or(raw);
     if trimmed.is_empty() {
         return false;
     }
@@ -247,8 +243,11 @@ impl<'a> ExprParser<'a> {
             "&&" => Some((3, false)),
             "==" | "!=" => Some((4, false)),
             "<" | "<=" | ">" | ">=" => Some((5, false)),
-            "+" | "-" => Some((6, false)),
-            "*" | "/" | "%" => Some((7, false)),
+            "|" => Some((6, false)),
+            "^" => Some((7, false)),
+            "&" => Some((8, false)),
+            "+" | "-" => Some((10, false)),
+            "*" | "/" | "%" => Some((11, false)),
             _ => None,
         }
     }

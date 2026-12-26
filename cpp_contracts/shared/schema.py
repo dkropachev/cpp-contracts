@@ -41,7 +41,8 @@ TARGET_ID_PATTERNS = {
 ARITHMETIC_OPERATORS = frozenset({"+", "-", "*", "/", "%"})
 COMPARISON_OPERATORS = frozenset({"==", "!=", "<", "<=", ">", ">="})
 LOGICAL_OPERATORS = frozenset({"&&", "||"})
-BINARY_OPERATORS = ARITHMETIC_OPERATORS | COMPARISON_OPERATORS | LOGICAL_OPERATORS
+BITWISE_OPERATORS = frozenset({"&", "|", "^"})
+BINARY_OPERATORS = ARITHMETIC_OPERATORS | BITWISE_OPERATORS | COMPARISON_OPERATORS | LOGICAL_OPERATORS
 UNARY_OPERATORS = frozenset({"!", "-", "+", "~"})
 CONVERT_RULES = frozenset({
     "nonzero",
@@ -50,8 +51,8 @@ CONVERT_RULES = frozenset({
     "saturating-cast",
 })
 
-BODY_STATEMENTS = frozenset({"scope", "if", "return"})
-BODY_EXPRESSIONS = frozenset({"literal", "parameter", "convert", "binary", "unary", "conditional"})
+BODY_STATEMENTS = frozenset({"scope", "if", "return", "assert"})
+BODY_EXPRESSIONS = frozenset({"fits", "literal", "parameter", "convert", "binary", "unary", "conditional"})
 
 LEGACY_COMPATIBLE_RECORDS = {
     "verification-ir": {1, 2, 4, 5, 6},
@@ -139,6 +140,13 @@ def validate_machine_type(value, *, allow_math=False, label="type"):
     raise SharedSchemaError(f"{label} has unknown type kind {kind!r}")
 
 
+def _validate_bitwise(node, label):
+    ty = node["type"]
+    if (ty["kind"] != "integer" or ty["signed"]
+            or any(node[side]["type"] != ty for side in ("left", "right"))):
+        raise SharedSchemaError(f"{label} bitwise operands require the same unsigned machine type")
+
+
 def _validate_domain(domain, *, operator, result_type, requires, outcomes, label):
     if type(domain) is not dict or set(domain) != {"arithmetic", "type", "overflow"}:
         raise SharedSchemaError(f"{label}.domain must specify arithmetic, type, and overflow explicitly")
@@ -170,6 +178,10 @@ def _validate_domain(domain, *, operator, result_type, requires, outcomes, label
                 raise SharedSchemaError(
                     f"{label} non-wrapping arithmetic ({overflow}) must declare an abnormal outcome or guard"
                 )
+    elif operator in BITWISE_OPERATORS:
+        if (arithmetic != "machine" or overflow != "not-applicable" or domain["type"] != result_type
+                or requires or outcomes != ["normal"]):
+            raise SharedSchemaError(f"{label} bitwise operator has invalid domain or outcomes")
     elif operator in COMPARISON_OPERATORS | LOGICAL_OPERATORS:
         if arithmetic != "non-arithmetic" or overflow != "not-applicable":
             raise SharedSchemaError(f"{label} non-arithmetic operator {operator!r} must use non-arithmetic/not-applicable")
@@ -215,6 +227,14 @@ def _validate_body_node(node, seen, param_ids, role="statement", label="body"):
             for idx, stmt in enumerate(statements):
                 _validate_body_node(stmt, seen, param_ids, role="statement", label=f"{label}.statements[{idx}]")
             return
+        if op == "assert":
+            if set(node) != {"id", "op", "source", "type", "condition", "failure", "then"} or node["failure"] != "panic":
+                raise SharedSchemaError(f"{label} invalid assertion")
+            _validate_body_node(node["condition"], seen, param_ids, role="expression", label=f"{label}.condition")
+            if node["condition"]["type"]["kind"] != "bool":
+                raise SharedSchemaError(f"{label} assertion requires a boolean condition")
+            _validate_body_node(node["then"], seen, param_ids, role="statement", label=f"{label}.then")
+            return
         if op == "return":
             if set(node) != {"id", "op", "source", "type", "value"}:
                 raise SharedSchemaError(f"{label} return has invalid fields")
@@ -235,6 +255,19 @@ def _validate_body_node(node, seen, param_ids, role="statement", label="body"):
     if role == "expression":
         if op not in BODY_EXPRESSIONS:
             raise SharedSchemaError(f"{label} has unsupported expression op {op!r}")
+        if op == "fits":
+            if set(node) != {"id", "op", "source", "type", "machine", "operator", "left", "right"}:
+                raise SharedSchemaError(f"{label} invalid overflow test")
+            validate_machine_type(node["machine"], label=f"{label}.machine")
+            ty = node["machine"]
+            if (node["operator"] not in {"+", "-", "*"} or node["type"]["kind"] != "bool"
+                    or ty["kind"] != "integer" or ty["signed"]):
+                raise SharedSchemaError(f"{label} invalid unsigned overflow test")
+            for side in ("left", "right"):
+                _validate_body_node(node[side], seen, param_ids, role="expression", label=f"{label}.{side}")
+                if node[side]["type"] != ty:
+                    raise SharedSchemaError(f"{label} expected matching unsigned operands")
+            return
         if op == "literal":
             if set(node) != {"id", "op", "source", "type", "value"}:
                 raise SharedSchemaError(f"{label} literal has invalid fields")
@@ -283,6 +316,8 @@ def _validate_body_node(node, seen, param_ids, role="statement", label="body"):
             )
             _validate_body_node(node["left"], seen, param_ids, role="expression", label=f"{label}.left")
             _validate_body_node(node["right"], seen, param_ids, role="expression", label=f"{label}.right")
+            if operator in BITWISE_OPERATORS:
+                _validate_bitwise(node, label)
             return
         if op == "unary":
             if set(node) != {"id", "op", "source", "type", "operator", "operand", "domain", "requires", "outcomes"}:
@@ -360,6 +395,13 @@ def validate_contract_expression(node, param_names, *, phase="ensures", in_old=F
         validate_contract_expression(node.get("condition"), param_names, phase=phase, in_old=in_old, label=f"{label}.condition")
         validate_contract_expression(node.get("then"), param_names, phase=phase, in_old=in_old, label=f"{label}.then")
         validate_contract_expression(node.get("otherwise"), param_names, phase=phase, in_old=in_old, label=f"{label}.otherwise")
+        return
+    if op in BITWISE_OPERATORS:
+        if node.get("domain") != "machine" or node.get("overflow") != "not-applicable":
+            raise SharedSchemaError(f"{label} bitwise contract must specify machine semantics")
+        for side in ("left", "right"):
+            validate_contract_expression(node.get(side), param_names, phase=phase, in_old=in_old, label=f"{label}.{side}")
+        _validate_bitwise(node, label)
         return
     if op in ARITHMETIC_OPERATORS:
         domain = node.get("domain")

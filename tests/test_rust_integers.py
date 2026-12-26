@@ -1,0 +1,107 @@
+"""Rust machine widths and representation boundaries on compiler-selected definitions."""
+
+from pathlib import Path
+import tempfile
+import unittest
+
+from cpp_contracts.rust_frontend import (
+    RustContractError, extract_rust_shared_input, parse_rust_contract_expr,
+)
+from cpp_contracts.shared.scalar import generate_from_unit
+
+MACROS = Path(__file__).resolve().parents[1] / "rust/contracts-macros"
+
+
+def make_workspace(root):
+    manifest = root / "Cargo.toml"
+    manifest.write_text(
+        '[package]\nname="machine_widths"\nversion="0.1.0"\nedition="2021"\n'
+        f'[dependencies]\ncpp-contracts-macros={{path="{MACROS}"}}\n'
+    )
+    (root / "src").mkdir()
+    body = ["use cpp_contracts_macros::contract;"]
+    for kind in ("u8", "u16", "u32", "u64", "u128", "usize"):
+        bound = str((1 << int(kind[1:])) - 1) if kind != "usize" else "1"
+        body.append(f"""
+#[contract(ensures(result == x.wrapping_add({bound}{kind})))]
+pub fn wrap_{kind}(x: {kind}) -> {kind} {{
+    x.wrapping_add({bound}{kind})
+}}""")
+    (root / "src/lib.rs").write_text("\n".join(body))
+    return manifest
+
+
+class RustIntegerTests(unittest.TestCase):
+    def test_machine_literal_ranges_and_target_width(self):
+        for width in (8, 16, 32, 64, 128):
+            for signed in (True, False):
+                suffix = ("i" if signed else "u") + str(width)
+                limit = 1 << (width - int(signed))
+                minimum = -limit if signed else 0
+                for n in (minimum, limit - 1):
+                    self.assertEqual(parse_rust_contract_expr(f"{n}{suffix}", {})["value"], n)
+                for n in (minimum - 1, limit):
+                    with self.assertRaises(RustContractError):
+                        parse_rust_contract_expr(f"{n}{suffix}", {})
+        for width in (16, 32, 64):
+            literal = parse_rust_contract_expr("1usize", {}, pointer_width=width)
+            self.assertEqual(literal["type"]["bits"], width)
+        with self.assertRaisesRegex(RustContractError, "pointer width"):
+            parse_rust_contract_expr("1usize", {})
+
+    def test_full_width_mir_constants_and_wrapping_projects(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            bundle = extract_rust_shared_input(make_workspace(root), package="machine_widths")
+            profile = bundle["profiles"][0]
+            self.assertEqual(len(profile["units"]), 6)
+            for unit in profile["units"]:
+                kind = unit["result_type"]["source_type"]
+                width = unit["result_type"]["bits"]
+                self.assertEqual(unit["source_receipt"]["pointer_width"], profile["configuration"]["pointer_width"])
+                if kind == "usize":
+                    self.assertEqual(width, profile["configuration"]["pointer_width"])
+                value = 1 if kind == "usize" else (1 << width) - 1
+                expression = unit["body"]["statements"][0]["value"]
+                self.assertEqual(expression["right"]["value"], value)
+                project = root / kind
+                generate_from_unit(unit, project, root / "rattle", root / "antt")
+                self.assertIn(f"{value}u{width}", (project / "src/main.rt").read_text())
+                self.assertIn(f"(add {1 << width} ", (project / "specs/Lib.antt").read_text())
+
+    def test_masks_and_xor_lower_to_independent_scalar_and_rattle_terms(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = make_workspace(root)
+            (root / "src/lib.rs").write_text("""
+use cpp_contracts_macros::contract;
+#[contract(ensures(result == ((x & 255u64) | 256u64) ^ y))]
+pub fn bits(x: u64, y: u64) -> u64 { ((x & 255) | 256) ^ y }
+""")
+            bundle = extract_rust_shared_input(manifest, package="machine_widths")
+            unit, = bundle["profiles"][0]["units"]
+            project = root / "bitwise"
+            generate_from_unit(unit, project, root / "rattle", root / "antt")
+            self.assertIn("(((p0 & 255u64) | 256u64) ^ p1)", (project / "src/main.rt").read_text())
+            self.assertIn("(xor_bits (union_bits (mask", (project / "specs/Lib.antt").read_text())
+            self.assertIn("(bit_xor (bit_or (bit_and", (project / "antt/src/Lib.antt").read_text())
+
+    def test_discarded_checked_operation_still_obliges_the_caller(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = make_workspace(root)
+            (root / "src/lib.rs").write_text("""
+use cpp_contracts_macros::contract;
+#[contract(ensures(result == 0))]
+pub fn discarded(x: u32) -> u32 { let _ = x + 1; 0 }
+""")
+            for profile in ("dev", "release"):
+                bundle = extract_rust_shared_input(manifest, package="machine_widths", profile=profile)
+                unit, = bundle["profiles"][0]["units"]
+                statement = unit["body"]["statements"][0]
+                if profile == "dev":
+                    self.assertEqual(statement["op"], "assert")
+                    self.assertEqual(statement["condition"]["operator"], "+")
+                    self.assertEqual(statement["then"]["value"]["value"], 0)
+                else:
+                    self.assertEqual(statement["op"], "return")

@@ -18,7 +18,7 @@ TOKEN_RE = re.compile(
     r"(0[xX][0-9a-fA-F_]+(?:u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize)?|"
     r"[0-9][0-9_]*(?:u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize)?)"
     r"|([A-Za-z_][A-Za-z0-9_]*)"
-    r"|(==>|&&|\|\||==|!=|<=|>=|[()\{\}.,+*/%<!>\-])"
+    r"|(==>|&&|\|\||==|!=|<=|>=|[()\{\}.,+*/%&|^<!>\-])"
     r")"
 )
 
@@ -32,11 +32,14 @@ PRECEDENCE = {
     "<=": (5, False),
     ">": (5, False),
     ">=": (5, False),
-    "+": (6, False),
-    "-": (6, False),
-    "*": (7, False),
-    "/": (7, False),
-    "%": (7, False),
+    "|": (6, False),
+    "^": (7, False),
+    "&": (8, False),
+    "+": (10, False),
+    "-": (10, False),
+    "*": (11, False),
+    "/": (11, False),
+    "%": (11, False),
 }
 
 INT_SUFFIX_TYPES = {
@@ -108,11 +111,19 @@ def _same_type(left, right):
     return norm(left) == norm(right)
 
 
-def _parse_int_literal(token):
-    for suffix, ty in INT_SUFFIX_TYPES.items():
+def _parse_int_literal(token, pointer_width):
+    types = dict(INT_SUFFIX_TYPES)
+    for name in ("usize", "isize"):
+        if token.endswith(name):
+            if pointer_width not in (16, 32, 64):
+                raise RustContractError(f"{name} requires a compiler-selected target pointer width")
+            types[name] = {"kind": "integer", "bits": pointer_width, "signed": name == "isize", "source_type": name}
+    for suffix, ty in types.items():
         if token.endswith(suffix):
             body = token[: -len(suffix)].replace("_", "")
             val = int(body, 16) if body.lower().startswith("0x") else int(body, 10)
+            if val >= 1 << ty["bits"]:
+                raise RustContractError("literal exceeds its machine integer width")
             return val, ty
     body = token.replace("_", "")
     val = int(body, 16) if body.lower().startswith("0x") else int(body, 10)
@@ -120,8 +131,9 @@ def _parse_int_literal(token):
 
 
 class _RustExprParser:
-    def __init__(self, text, symbols, *, phase="ensures", domain="mathematical"):
+    def __init__(self, text, symbols, *, phase="ensures", domain="mathematical", pointer_width=None):
         self.text = text
+        self.pointer_width = pointer_width
         self.symbols = symbols
         self.phase = phase
         self.domain = domain
@@ -183,7 +195,18 @@ class _RustExprParser:
         node = self.parse_expr(0)
         if self.peek()[0] != "EOF":
             raise RustContractError(f"unexpected trailing token {self.peek()[1]!r}")
+        self._validate_literals(node)
         return node
+
+    def _validate_literals(self, node):
+        if node["op"] == "literal" and node["type"]["kind"] == "integer":
+            ty = node["type"]
+            limit = 1 << (ty["bits"] - int(ty["signed"]))
+            if not -(limit if ty["signed"] else 0) <= node["value"] < limit:
+                raise RustContractError("literal is outside machine integer range")
+        for child in node.values():
+            if isinstance(child, dict) and "op" in child:
+                self._validate_literals(child)
 
     def parse_expr(self, min_prec):
         left = self.parse_prefix()
@@ -198,6 +221,12 @@ class _RustExprParser:
                 if left["type"]["kind"] != "bool" or right["type"]["kind"] != "bool":
                     raise RustContractError(f"logical operator {op!r} requires boolean operands")
                 left = {"op": op, "type": BOOL, "left": left, "right": right}
+            elif op in {"&", "|", "^"}:
+                left, right = self._machine_pair(left, right)
+                if left["type"]["signed"]:
+                    raise RustContractError("bitwise terms currently require unsigned machine integers")
+                left = {"op": op, "type": left["type"], "domain": "machine",
+                        "overflow": "not-applicable", "left": left, "right": right}
             elif op in {"==", "!=", "<", "<=", ">", ">="}:
                 if left["type"]["kind"] in {"integer", "mathematical-integer"} or right["type"]["kind"] in {
                     "integer",
@@ -256,7 +285,7 @@ class _RustExprParser:
             self.take("OP", ")")
         elif kind == "NUM":
             self.take("NUM")
-            int_val, int_ty = _parse_int_literal(val)
+            int_val, int_ty = _parse_int_literal(val, self.pointer_width)
             node = {"op": "literal", "type": int_ty, "value": int_val}
         elif kind == "IDENT" and val in {"true", "false"}:
             self.take("IDENT")
@@ -357,11 +386,11 @@ class _RustExprParser:
         return inner
 
 
-def parse_rust_contract_expr(text, symbols, *, phase="ensures"):
-    return _RustExprParser(text, symbols, phase=phase).parse()
+def parse_rust_contract_expr(text, symbols, *, phase="ensures", pointer_width=None):
+    return _RustExprParser(text, symbols, phase=phase, pointer_width=pointer_width).parse()
 
 
-def typecheck_rust_contract(decoded_meta, parameters, result_type, source_span):
+def typecheck_rust_contract(decoded_meta, parameters, result_type, source_span, *, pointer_width=None):
     """Type-check decoded inline contract clauses against the compiler-resolved Rust signature."""
     symbols = {p["name"]: p["type"] for p in parameters if p["name"]}
     symbols["result"] = result_type
@@ -373,14 +402,14 @@ def typecheck_rust_contract(decoded_meta, parameters, result_type, source_span):
 
     typed_requires = []
     for clause in req_clauses:
-        expr = parse_rust_contract_expr(clause, {k: v for k, v in symbols.items() if k != "result"}, phase="requires")
+        expr = parse_rust_contract_expr(clause, {k: v for k, v in symbols.items() if k != "result"}, phase="requires", pointer_width=pointer_width)
         if expr["type"]["kind"] != "bool":
             raise RustContractError(f"requires clause must have boolean type: {clause!r}")
         typed_requires.append(expr)
 
     typed_ensures = []
     for clause in ens_clauses:
-        expr = parse_rust_contract_expr(clause, symbols, phase="ensures")
+        expr = parse_rust_contract_expr(clause, symbols, phase="ensures", pointer_width=pointer_width)
         if expr["type"]["kind"] != "bool":
             raise RustContractError(f"ensures clause must have boolean type: {clause!r}")
         typed_ensures.append(expr)

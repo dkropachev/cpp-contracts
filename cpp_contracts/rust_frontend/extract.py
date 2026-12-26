@@ -346,6 +346,7 @@ def extract_rust_shared_input(
         "crate_name": raw["crate_name"],
         "profile_name": profile,
         "target_triple": raw["target_triple"],
+        "pointer_width": raw["pointer_width"],
         "opt_level": raw["opt_level"],
         "overflow_checks": raw["overflow_checks"],
         "debug_assertions": raw["debug_assertions"],
@@ -362,6 +363,7 @@ def extract_rust_shared_input(
         "rustc": tc_info["raw_version"],
         "driver_sha256": _file_sha256(driver_bin),
         "target_triple": raw["target_triple"],
+        "pointer_width": raw["pointer_width"],
         "opt_level": raw["opt_level"],
         "overflow_checks": raw["overflow_checks"],
         "features": raw["features"],
@@ -394,7 +396,8 @@ def extract_rust_shared_input(
             macro_version = decoded["macro_version"]
             macro_versions.add(macro_version)
             metadata_sha = decoded["metadata_sha256"]
-            contract = typecheck_rust_contract(decoded, fn["parameters"], fn["result_type"], fn["source"])
+            contract = typecheck_rust_contract(decoded, fn["parameters"], fn["result_type"], fn["source"],
+                                               pointer_width=raw["pointer_width"])
 
         target_id = "rustc:" + canonical_digest({
             "crate_name": fn["crate_name"],
@@ -472,6 +475,7 @@ def extract_rust_shared_input(
                 "def_hash": fn["def_hash"],
                 "mir_stage": raw["mir_stage"],
                 "target_triple": raw["target_triple"],
+                "pointer_width": raw["pointer_width"],
                 "profile_name": profile,
                 "opt_level": raw["opt_level"],
                 "overflow_checks": raw["overflow_checks"],

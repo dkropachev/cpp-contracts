@@ -11,8 +11,8 @@ Clang or any C++ tooling.
 - Selected MIR stage: `mir_drops_elaborated_and_const_checked`.
   At this stage, checked arithmetic in debug/overflow-checked profiles appears
   explicitly as `*WithOverflow` + `Assert(AssertKind::Overflow(..))`, while
-  explicit `u32`/`u64::wrapping_{add,sub,mul}` calls resolve to canonical
-  `core::num::<impl u32|u64>::wrapping_*` `DefId`s.
+  explicit unsigned `wrapping_{add,sub,mul}` calls resolve to the corresponding
+  `core` definitions.
 
 ## Cargo Integration and Warm-Cache Safety
 
@@ -33,14 +33,15 @@ Clang or any C++ tooling.
 
 ## Supported Subset and Explicit Refusals
 
-- Supported for shared scalar proofs: `u32`/`u64`/`bool` parameters and results,
-  comparisons, boolean logic, branches (`SwitchInt`), returns, unsigned
-  `IntToInt` conversions, and explicit `wrapping_add` / `wrapping_sub` /
-  `wrapping_mul` (plus release-mode unsigned wrapping arithmetic when
-  `overflow_checks == false`).
-- Explicitly preserved and refused by the wrapping scalar prover: plain `+`,
-  `-`, `*` under `overflow_checks == true` (`overflow: "panic-on-overflow"`,
-  `outcomes: ["normal", "panic"]`, `requires: ["no-unsigned-overflow"]`).
+- The scalar backend accepts unsigned parameters and results from `u8` through
+  `u128` and `usize`. The compiler target determines the pointer width. Bodies
+  may use boolean expressions, comparisons, branches, unsigned casts, bitwise
+  `&`, `|`, `^` and explicit wrapping addition, subtraction and multiplication.
+- When rustc emits checked unsigned arithmetic, the extractor binds the
+  overflow flag to its tuple and preserves the assertion as a control-flow
+  guard. Every path allowed by the precondition must complete without panic,
+  even when the program discards the computed value. For plain unchecked
+  profile arithmetic the MIR carries the wrapping result directly.
 - Explicitly reported `unsupported`: `unsafe fn`, `unsafe { ... }` blocks,
   `async fn`, generics, non-scalar/reference/struct types, loops (CFG cycles),
   and function calls (recording callees in `dependencies` with

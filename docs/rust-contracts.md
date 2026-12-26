@@ -37,10 +37,11 @@ pub fn min_u32(a: u32, b: u32) -> u32 {
   - `machine(<expr>)`: source machine integer arithmetic.
   - Explicit wrapping method calls: `a.wrapping_add(b)`, `a.wrapping_sub(b)`,
     `a.wrapping_mul(b)`.
-- Literals: unsigned integer literals (`0`, `42`, `0xff`, optional suffix) and
-  booleans (`true`, `false`).
+- Decimal and hexadecimal integer literals accept Rust integer suffixes
+  through 128 bits. The extractor range-checks typed literals using the
+  compiler target for `usize` and `isize`. The grammar also accepts booleans.
 - Unary operators: `!`, `-`, `+`.
-- Binary operators: `*`, `/`, `%`, `+`, `-`, `==`, `!=`, `<`, `<=`, `>`, `>=`,
+- Binary operators: `*`, `/`, `%`, `+`, `-`, `&`, `^`, `|`, `==`, `!=`, `<`, `<=`, `>`, `>=`,
   `&&`, `||`, `==>` (implication).
 - Conditionals: `if <cond> { <then> } else { <else> }`.
 

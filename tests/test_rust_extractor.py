@@ -94,23 +94,23 @@ class RustExtractorTests(unittest.TestCase):
                 self.assertIn("src/main.rt", files)
                 self.assertIn("antt/src/Lib.antt", files)
 
-            # Wrapping add uses modulo-2^bits; plain checked add preserves panic-on-overflow and is refused!
+            # Wrapping add uses modulo-2^bits; checked add proves a separate assertion before the wrapped result.
             wrap_expr = units["member_a::wrap_add_u32"]["body"]["statements"][0]["value"]
             self.assertEqual(wrap_expr["domain"]["overflow"], "modulo-2^bits")
             self.assertEqual(wrap_expr["outcomes"], ["normal"])
             self.assertEqual(wrap_expr["requires"], [])
 
-            checked_expr = units["member_a::checked_add_u32"]["body"]["statements"][0]["value"]
-            self.assertEqual(checked_expr["domain"]["overflow"], "panic-on-overflow")
-            self.assertIn("panic", checked_expr["outcomes"])
-            self.assertIn("no-unsigned-overflow", checked_expr["requires"])
-            with self.assertRaisesRegex(SharedUnsupported, "overflow-checked"):
-                generate_from_unit(
-                    units["member_a::checked_add_u32"],
-                    Path(tmp) / "gen-checked",
-                    Path("/opt/rattle/rattle"),
-                    Path("/opt/rattle/antt"),
-                )
+            checked = units["member_a::checked_add_u32"]
+            assertion = checked["body"]["statements"][0]
+            self.assertEqual(assertion["op"], "assert")
+            self.assertEqual(assertion["failure"], "panic")
+            self.assertEqual(assertion["condition"]["op"], "fits")
+            self.assertEqual(assertion["condition"]["operator"], "+")
+            self.assertEqual(assertion["then"]["value"]["domain"]["overflow"], "modulo-2^bits")
+            project = Path(tmp) / "gen-checked"
+            generate_from_unit(checked, project, Path("/opt/rattle/rattle"), Path("/opt/rattle/antt"))
+            self.assertIn("(guard (fits_add", (project / "specs/Lib.antt").read_text())
+            self.assertIn("(safe p0 p1) &&", (project / "antt/src/Lib.antt").read_text())
 
             # Unsupported constructs fail closed explicitly
             self.assertEqual(units["member_a::unsafe_id"]["extraction_status"], "unsupported")
@@ -179,14 +179,14 @@ class RustExtractorTests(unittest.TestCase):
             self.assertIsNone(other["counts"])
             rows = {row["qualified_name"]: row for row in selected["definitions"]}
             self.assertEqual(selected["counts"], {
-                "definitions": 11, "supported": 6, "unsupported": 5, "pending": 1, "ready": 10,
+                "definitions": 11, "supported": 7, "unsupported": 4, "pending": 1, "ready": 10,
             })
             self.assertEqual(len(rows), inventory["invocation"]["definition_count"])
             self.assertIn("--crate-name", inventory["invocation"]["rustc_args"])
             self.assertEqual(rows["member_a::helper"]["annotation"], "pending")
             self.assertEqual(rows["member_a::helper"]["body_support"], "supported")
-            self.assertEqual(rows["member_a::checked_add_u32"]["body_support"], "unsupported")
-            self.assertIn("overflow", rows["member_a::checked_add_u32"]["reason"])
+            self.assertEqual(rows["member_a::checked_add_u32"]["body_support"], "supported")
+            self.assertIsNone(rows["member_a::checked_add_u32"]["reason"])
             self.assertEqual(rows["member_a::calls_helper"]["dependencies"][0]["target_id"],
                              rows["member_a::helper"]["target_id"])
             self.assertNotEqual(rows["member_a::alpha::pick"]["target_id"],

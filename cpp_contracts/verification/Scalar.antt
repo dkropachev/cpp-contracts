@@ -1,8 +1,8 @@
 -- Scalar correspondence semantics for cpp-contracts verification IR v1.
 -- Values are target unsigned integers or boolean bits (0 and 1).
-from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌%◌
+from Prim.Native.Nat use ℕ, bit_and, bit_or, bit_xor, ◌+◌, ◌-◌, ◌*◌, ◌%◌
 from native.Bool use eqb, leb, ltb
-from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+from std.Bool use Bool, true, cond, not, ◌&&◌, ◌||◌
 
 pub data Expr : Type 0 where
   literal : ℕ → Expr
@@ -10,6 +10,8 @@ pub data Expr : Type 0 where
   convert : ℕ → Expr → Expr
   nonzero : Expr → Expr
   add subtract multiply : ℕ → Expr → Expr → Expr
+  mask union_bits xor_bits : Expr → Expr → Expr
+  fits_add fits_mul : ℕ → Expr → Expr → Expr
   equal less less_equal : Expr → Expr → Expr
   negate : Expr → Expr
   both either : Expr → Expr → Expr
@@ -32,6 +34,11 @@ eval (nonzero value) environment = bit (truth (eval value environment))
 eval (add modulus left right) environment = (eval left environment + eval right environment) % modulus
 eval (subtract modulus left right) environment = (eval left environment + modulus - eval right environment) % modulus
 eval (multiply modulus left right) environment = (eval left environment * eval right environment) % modulus
+eval (mask left right) environment = bit_and (eval left environment) (eval right environment)
+eval (union_bits left right) environment = bit_or (eval left environment) (eval right environment)
+eval (xor_bits left right) environment = bit_xor (eval left environment) (eval right environment)
+eval (fits_add modulus left right) environment = bit (ltb (eval left environment + eval right environment) modulus)
+eval (fits_mul modulus left right) environment = bit (ltb (eval left environment * eval right environment) modulus)
 eval (equal left right) environment = bit (eqb (eval left environment) (eval right environment))
 eval (less left right) environment = bit (ltb (eval left environment) (eval right environment))
 eval (less_equal left right) environment = bit (leb (eval left environment) (eval right environment))
@@ -44,6 +51,7 @@ pub data Code : Type 0 where
   scope : Code → Code
   returns : Expr → Code
   branch : Expr → Code → Code → Code
+  guard : Expr → Code → Code
 
 -- No address escapes, stores, allocations, calls, exceptions or loops occur
 -- in this subset. Scope cleanup ends only the inaccessible scalar parameters.
@@ -51,3 +59,12 @@ abbrev pub run : Code → (ℕ → ℕ) → ℕ
 run (scope body) environment = run body environment
 run (returns value) environment = eval value environment
 run (branch condition consequent alternative) environment = cond (truth (eval condition environment)) (run consequent environment) (run alternative environment)
+-- The total result on a failing path is irrelevant. The source obligation
+-- independently requires successful completion under the precondition.
+run (guard condition body) environment = cond (truth (eval condition environment)) (run body environment) 0
+
+abbrev pub succeeds : Code → (ℕ → ℕ) → Bool
+succeeds (scope body) environment = succeeds body environment
+succeeds (returns value) environment = true
+succeeds (branch condition consequent alternative) environment = cond (truth (eval condition environment)) (succeeds consequent environment) (succeeds alternative environment)
+succeeds (guard condition body) environment = truth (eval condition environment) && succeeds body environment
