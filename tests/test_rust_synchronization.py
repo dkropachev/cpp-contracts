@@ -23,6 +23,31 @@ pub fn notify(closed: &OnceLock<bool>, value: &Mutex<bool>, wake: Waker) {
 
 
 class SynchronizationTests(unittest.TestCase):
+    def test_retry_bitmap_keeps_previous_atomic_result(self):
+        from cpp_contracts.rust_frontend.effects import at, result, trace_effects
+        from cpp_contracts.rust_frontend.memory import ATOMIC, ORDER
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = make_workspace(root)
+            (root / "src/lib.rs").write_text("""
+use std::sync::atomic::{AtomicU64, Ordering};
+pub fn retry(word: &AtomicU64, mut used: u64, bit: u64) -> u64 {
+    let previous = word.fetch_or(bit, Ordering::Acquire);
+    used |= previous;
+    used
+}
+""")
+            data = extract_rust_shared_input(manifest, package="machine_widths",
+                                             include_uncontracted=True, target_dir=root / "target")
+            unit, = data["profiles"][0]["units"]
+            path, = trace_effects(unit["source_receipt"]["effects"])["paths"]
+            self.assertEqual(path["events"], (
+                ("call", "core", ATOMIC + "fetch_or", ("ref", at(("arg", 1), "*")), ("arg", 3),
+                 ("construct", ORDER, "Acquire")),
+                ("return", ("BitOr", ("arg", 2), result(0))),
+            ))
+
     def test_normal_paths_keep_lock_and_fence_order(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
