@@ -58,6 +58,15 @@ def stub(entry):
     return f"{result} {name}({', '.join(parameters)}){exception};", aliases
 
 
+def _variant_key(entry):
+    return digest({
+        "binding": binding(entry),
+        "qualified_name": entry["qualified_name"],
+        "parameter_types": [p["canonical_type"] for p in entry["parameters"]],
+        "stub": stub(entry)[0],
+    })
+
+
 def entries_by_id(report):
     if not isinstance(report, dict) or report.get("schema_version") != 1 or report.get("kind") != "source-inventory":
         raise ContractError("requires schema-1 source-inventory report")
@@ -67,19 +76,34 @@ def entries_by_id(report):
         raise ContractError("inventory requires source_root, scope and toolchain metadata")
     if any(p["status"] in {"unsupported", "tool-error"} for p in report["profiles"]):
         raise ContractError("cannot bind a failed source inventory")
+    seen_profile_ids = set()
     entries = {}
     for profile in report["profiles"]:
+        profile_id = profile["id"]
+        if profile_id in seen_profile_ids:
+            raise ContractError("duplicate inventory profile: " + str(profile_id))
+        seen_profile_ids.add(profile_id)
         if profile["status"] != "inventoried":
             continue
         for entry in profile["functions"]:
-            previous = entries.setdefault(entry["id"], {"entry": entry, "profiles": {}})
-            if binding(previous["entry"]) != binding(entry) or stub(previous["entry"])[0] != stub(entry)[0]:
-                raise ContractError("profile-dependent declaration requires separate source configurations: " + entry["qualified_name"])
-            previous["profiles"][profile["id"]] = {key: entry[key] for key in ("source_fingerprint", "dependency_fingerprint")}
-            previous["profiles"][profile["id"]]["input_fingerprint"] = profile["input_fingerprint"]
+            identifier = entry["id"]
+            item = entries.setdefault(identifier, {"variants": [], "by_key": {}, "profiles": {}})
+            if profile_id in item["profiles"]:
+                raise ContractError("duplicate canonical function in profile: " + identifier)
+            vkey = _variant_key(entry)
+            variant = item["by_key"].get(vkey)
+            if variant is None:
+                variant = {"key": vkey, "entry": entry, "profiles": {}}
+                item["by_key"][vkey] = variant
+                item["variants"].append(variant)
+            variant["profiles"][profile_id] = {
+                **{key: entry[key] for key in ("source_fingerprint", "dependency_fingerprint")},
+                "input_fingerprint": profile["input_fingerprint"],
+            }
+            item["profiles"][profile_id] = variant
     if not entries:
         raise ContractError("no inventoried functions to bind")
-    return entries
+    return {identifier: {"variants": item["variants"], "profiles": item["profiles"]} for identifier, item in entries.items()}
 
 
 def scaffold(report, *, library=None):
@@ -89,27 +113,37 @@ def scaffold(report, *, library=None):
     root = Path(report["source_root"]).resolve()
     files = {}
     for item in entries.values():
-        entry = item["entry"]
-        filename = entry["owner"]["file"] + ".contracts.hpp"
-        declaration, aliases = stub(entry)
-        payload = {**binding(entry), "profiles": item["profiles"], "toolchain": report["toolchain"]["lock_fingerprint"]}
-        group = files.setdefault(filename, {"aliases": {}, "blocks": []})
-        group["aliases"].update(aliases)
-        group["blocks"].append("\n".join(["//@ target " + selector(entry), "//@ bind " + json.dumps(payload, sort_keys=True),
-                                            "//@ status pending", declaration]))
-    records = {}
+        for variant in item["variants"]:
+            entry = variant["entry"]
+            filename = entry["owner"]["file"] + ".contracts.hpp"
+            declaration, aliases = stub(entry)
+            payload = {**binding(entry), "profiles": variant["profiles"], "toolchain": report["toolchain"]["lock_fingerprint"]}
+            group = files.setdefault(filename, {"aliases": {}, "blocks": []})
+            group["aliases"].update(aliases)
+            group["blocks"].append("\n".join(["//@ target " + selector(entry), "//@ bind " + json.dumps(payload, sort_keys=True),
+                                                "//@ status pending", declaration]))
+    record_variants = {}
     source = SourceContext(root, report["scope"]["include_prefixes"], exclude_prefixes=report["scope"].get("exclude_prefixes", ()))
-    for profile in metadata.values():
-        records.update(profile["records"])
-    for record in records.values():
-        location = record["location"]
-        if not location["file"] or source.exclusion(location["file"]):
-            continue
-        filename = location["file"] + ".contracts.hpp"
-        files.setdefault(filename, {"aliases": {}, "blocks": []})
-        name = "record_" + record["id"][:20]
-        payload = {"id": record["id"], "cpp": record["cpp"], "location": location}
-        files[filename]["blocks"].insert(0, "//@ type " + json.dumps(payload, sort_keys=True) + "\nstruct " + name + ";")
+    for profile_id, profile in metadata.items():
+        for record_id, record in profile["records"].items():
+            key = digest({k: record[k] for k in ("id", "cpp", "location")})
+            by_record = record_variants.setdefault(record_id, {})
+            entry = by_record.setdefault(key, {"record": record, "profiles": []})
+            entry["profiles"].append(profile_id)
+    for by_record in record_variants.values():
+        multi_variant = len(by_record) > 1
+        for variant in by_record.values():
+            record = variant["record"]
+            location = record["location"]
+            if not location["file"] or source.exclusion(location["file"]):
+                continue
+            filename = location["file"] + ".contracts.hpp"
+            files.setdefault(filename, {"aliases": {}, "blocks": []})
+            name = "record_" + record["id"][:20]
+            payload = {"id": record["id"], "cpp": record["cpp"], "location": location}
+            if multi_variant:
+                payload["profiles"] = sorted(variant["profiles"])
+            files[filename]["blocks"].insert(0, "//@ type " + json.dumps(payload, sort_keys=True) + "\nstruct " + name + ";")
     created = []
     for filename, group in sorted(files.items()):
         path = root / filename
@@ -158,7 +192,7 @@ def blocks(path):
 def lint(report, *, library=None):
     entries = entries_by_id(report)
     root = Path(report["source_root"]).resolve()
-    diagnostics, contracts, type_contracts, parsed, seen = [], [], [], [], set()
+    diagnostics, contracts, type_contracts, parsed, seen_profiles = [], [], [], [], {}
     common = {"schema_version": 1, "kind": "contract-lint", "source_root": str(root),
               "toolchain_fingerprint": report["toolchain"]["lock_fingerprint"],
               "profiles": [{"id": p["id"], "status": p["status"], "input_fingerprint": p.get("input_fingerprint")} for p in report["profiles"]]}
@@ -173,7 +207,7 @@ def lint(report, *, library=None):
         return {**common, "status": "failed", "diagnostics": diagnostics, "contracts": [], "types": []}
     scope = SourceContext(root, report["scope"]["include_prefixes"], exclude_prefixes=report["scope"].get("exclude_prefixes", ()))
     files = {path for path in root.rglob("*.contracts.hpp") if not scope.exclusion(str(path)[:-len(".contracts.hpp")])}
-    selectors = None
+    variant_selectors = None
     selector_counts = None
     for path in sorted(files):
         relative = path.relative_to(root).as_posix()
@@ -184,18 +218,24 @@ def lint(report, *, library=None):
                 annotations.setdefault(key, []).append((value, annotation["line"]))
             location = {"file": relative, "line": block["line"], "column": 1}
             if "type" in annotations:
-                parsed.append(("type", annotations, block, location))
+                parsed.append(("type", None, None, annotations, block, location))
                 continue
             if "target" not in annotations or len(annotations["target"]) != 1:
                 error("detached", "annotation group requires exactly one target followed by its declaration", relative, block["line"])
                 continue
             target = annotations["target"][0][0]
             # Keep malformed inventory errors outside the binding diagnostic handler.
-            if selectors is None:
-                selectors = {identifier: selector(item["entry"]) for identifier, item in entries.items()}
+            if variant_selectors is None:
+                variant_selectors = {
+                    (identifier, variant["key"]): selector(variant["entry"])
+                    for identifier, item in entries.items()
+                    for variant in item["variants"]
+                }
             if "bind" not in annotations:
                 if selector_counts is None:
-                    selector_counts = Counter(selectors.values())
+                    selector_counts = Counter(
+                        sel for _, sel in {(identifier, sel) for (identifier, _), sel in variant_selectors.items()}
+                    )
                 matches = selector_counts[target]
                 if matches != 1:
                     error("ambiguous" if matches > 1 else "stale", "target does not identify exactly one full signature/template context", relative, block["line"])
@@ -204,39 +244,65 @@ def lint(report, *, library=None):
                 if len(annotations.get("bind", [])) != 1:
                     raise ContractError("one generated canonical binding is required")
                 payload = json.loads(annotations["bind"][0][0])
-                item = entries[payload["id"]]
-                entry = item["entry"]
-                if selectors[entry["id"]] != target or any(payload.get(k) != v for k, v in binding(entry).items()):
+                if not isinstance(payload, dict):
+                    raise ContractError("one generated canonical binding is required")
+                payload_id = payload["id"]
+                item = entries[payload_id]
+                block_profiles = payload.get("profiles")
+                if not isinstance(block_profiles, dict) or not block_profiles or any(pid not in item["profiles"] for pid in block_profiles):
+                    raise ContractError("source, dependencies, profiles or toolchain changed; review and refresh the binding")
+                matched_variants = {item["profiles"][pid]["key"]: item["profiles"][pid] for pid in block_profiles}
+                if len(matched_variants) != 1:
                     raise ContractError("full signature, template context, qualifiers or canonical owner changed")
-                if payload.get("profiles") != item["profiles"] or payload.get("toolchain") != report["toolchain"]["lock_fingerprint"]:
+                variant = next(iter(matched_variants.values()))
+                entry = variant["entry"]
+                expected_binding = binding(entry)
+                if variant_selectors[(payload_id, variant["key"])] != target or any(payload.get(k) != v for k, v in expected_binding.items()):
+                    raise ContractError("full signature, template context, qualifiers or canonical owner changed")
+                if (set(payload.keys()) != set(expected_binding.keys()) | {"profiles", "toolchain"}
+                        or payload.get("toolchain") != report["toolchain"]["lock_fingerprint"]
+                        or any(block_profiles[pid] != variant["profiles"][pid] for pid in block_profiles)):
                     raise ContractError("source, dependencies, profiles or toolchain changed; review and refresh the binding")
                 if relative != entry["owner"]["file"] + ".contracts.hpp":
                     raise ContractError("contract must be adjacent to its canonical definition/declaration owner")
                 if block["declaration"] != stub(entry)[0]:
                     raise ContractError("annotation is detached from its generated declaration-only stub")
-                if entry["id"] in seen:
-                    error("duplicate", "canonical function has more than one contract", relative, block["line"], entry["id"])
+                covered = seen_profiles.setdefault(payload_id, set())
+                overlap = covered.intersection(block_profiles)
+                if overlap:
+                    error("duplicate", "canonical function has overlapping contract bindings for profiles: " + ", ".join(sorted(overlap)), relative, block["line"], payload_id)
                     continue
-                seen.add(entry["id"])
-                parsed.append((entry["id"], annotations, block, location))
+                covered.update(block_profiles)
+                ordered_profiles = tuple(pid for pid in variant["profiles"] if pid in block_profiles)
+                parsed.append((payload_id, ordered_profiles, variant, annotations, block, location))
             except (KeyError, TypeError, ValueError) as exception:
                 error("stale", str(exception), relative, block["line"])
     for identifier, item in entries.items():
-        if identifier not in seen:
-            owner = item["entry"]["owner"]
-            target = selectors[identifier] if selectors is not None else selector(item["entry"])
-            error("missing", "missing adjacent canonical contract: " + target, owner["file"], owner["line"], identifier)
+        covered = seen_profiles.get(identifier, set())
+        for variant in item["variants"]:
+            missing_profiles = [pid for pid in variant["profiles"] if pid not in covered]
+            if missing_profiles:
+                owner = variant["entry"]["owner"]
+                target = (variant_selectors[(identifier, variant["key"])]
+                          if variant_selectors is not None else selector(variant["entry"]))
+                suffix = "" if len(item["variants"]) == 1 and not covered else " (profiles: " + ", ".join(missing_profiles) + ")"
+                error("missing", "missing adjacent canonical contract: " + target + suffix, owner["file"], owner["line"], identifier)
 
     # Source methods become callable specifications only through an explicit
     # pure marker. This is a typing permission, never a proof/trust assertion.
-    pure = {identifier for identifier, annotations, _, _ in parsed if identifier != "type" and "pure" in annotations}
-    for profile in metadata.values():
+    pure = {
+        (profile_id, identifier)
+        for identifier, block_profiles, _, annotations, _, _ in parsed
+        if identifier != "type" and "pure" in annotations
+        for profile_id in block_profiles
+    }
+    for profile_id, profile in metadata.items():
         for record in profile["records"].values():
             for methods in record["methods"].values():
                 for method in methods:
-                    method["pure"] = method["target_id"] in pure
+                    method["pure"] = (profile_id, method["target_id"]) in pure
     seen_types = set()
-    for identifier, annotations, block, location in parsed:
+    for identifier, _, _, annotations, block, location in parsed:
         if identifier != "type":
             continue
         try:
@@ -250,16 +316,15 @@ def lint(report, *, library=None):
         except (ContractError, ExpressionError, KeyError, TypeError, ValueError, OSError) as exception:
             position = getattr(exception, "source", None) or location
             error("invalid-predicate", str(exception), position["file"], position["line"])
-    for identifier, annotations, block, location in parsed:
+    for identifier, block_profiles, variant, annotations, block, location in parsed:
         try:
             if identifier != "type":
-                item = entries[identifier]
-                for profile_id in item["profiles"]:
+                for profile_id in block_profiles:
                     type_models = {}
                     self_ = metadata[profile_id]["functions"][identifier]["self"]
                     if self_:
                         type_models = next((t["models"] for t in type_contracts if t["profile_id"] == profile_id and t["type_id"] == self_.get("id")), {})
-                    contracts.append(check_function(identifier, annotations, location, item, metadata[profile_id], profile_id, type_models))
+                    contracts.append(check_function(identifier, annotations, location, variant, metadata[profile_id], profile_id, type_models))
         except (ContractError, ExpressionError, KeyError, TypeError, ValueError, OSError) as exception:
             position = getattr(exception, "source", None) or location
             error("invalid-predicate", str(exception), position["file"], position["line"], identifier)
@@ -297,6 +362,20 @@ def models_for(annotations, symbols, records, location, existing=None, *, readon
             model["definition"] = expression
         models[name] = model
     return models
+
+
+def _profile_annotations(annotations, profile_id):
+    """Scope the bind payload to one profile so unrelated profile refreshes do not invalidate it."""
+    bind_entries = annotations.get("bind")
+    if not bind_entries or len(bind_entries) != 1:
+        return annotations
+    raw_bind, bind_line = bind_entries[0]
+    payload = json.loads(raw_bind)
+    profiles = payload.get("profiles")
+    if not isinstance(profiles, dict) or len(profiles) <= 1 or profile_id not in profiles:
+        return annotations
+    scoped = {**payload, "profiles": {profile_id: profiles[profile_id]}}
+    return {**annotations, "bind": [(json.dumps(scoped, sort_keys=True), bind_line)]}
 
 
 def check_function(identifier, annotations, location, item, metadata, profile_id, type_models):
@@ -358,7 +437,7 @@ def check_function(identifier, annotations, location, item, metadata, profile_id
     return {"target_id": identifier, "profile_id": profile_id, "status": status, "source": item["entry"]["owner"],
             **item["profiles"][profile_id], "annotation_source": location, "predicates": predicates, "models": models,
             "pure": "pure" in annotations, "proof": proof_path(single(annotations, "proof"), location, metadata["source_root"]),
-            "contract_fingerprint": digest(annotations), "proof_status": "unproved"}
+            "contract_fingerprint": digest(_profile_annotations(annotations, profile_id)), "proof_status": "unproved"}
 
 
 def proof_path(path, location, root):
@@ -380,12 +459,30 @@ def check_type(annotations, block, location, metadata):
     if annotations.keys() - {"type", "invariant", "ghost", "model", "antt", "proof"}:
         raise ContractError("invalid type annotation")
     payload = json.loads(single(annotations, "type"))
+    if not isinstance(payload, dict):
+        raise ContractError("stale or misplaced defining-type annotation")
+    allowed_keys = {"id", "cpp", "location"}
+    scoped_profiles = payload.get("profiles")
+    if scoped_profiles is not None:
+        allowed_keys = allowed_keys | {"profiles"}
+        if (not isinstance(scoped_profiles, list) or not scoped_profiles
+                or any(not isinstance(pid, str) or pid not in metadata for pid in scoped_profiles)
+                or len(set(scoped_profiles)) != len(scoped_profiles)):
+            raise ContractError("stale or misplaced defining-type annotation")
+        target_profiles = [(pid, metadata[pid]) for pid in scoped_profiles]
+    else:
+        target_profiles = list(metadata.items())
+    if set(payload.keys()) != allowed_keys:
+        raise ContractError("stale or misplaced defining-type annotation")
+    expected_identity = {k: payload[k] for k in ("id", "cpp", "location")}
     results = []
-    for profile_id, profile in metadata.items():
+    for profile_id, profile in target_profiles:
         record = profile["records"].get(payload["id"])
         if record is None:
+            if scoped_profiles is not None:
+                raise ContractError("stale or misplaced defining-type annotation")
             continue
-        if payload != {k: record[k] for k in ("id", "cpp", "location")} or location["file"] != record["location"]["file"] + ".contracts.hpp":
+        if expected_identity != {k: record[k] for k in ("id", "cpp", "location")} or location["file"] != record["location"]["file"] + ".contracts.hpp":
             raise ContractError("stale or misplaced defining-type annotation")
         if block["declaration"] != "struct record_" + record["id"][:20] + ";":
             raise ContractError("type annotations must immediately precede their generated symbolic declaration")
