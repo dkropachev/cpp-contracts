@@ -34,6 +34,7 @@ on:
       - "tests/test_rust_refinement.py"
       - "tests/test_rust_synchronization.py"
       - "tests/test_rust_interference.py"
+      - "tests/test_rust_nested.py"
       - "tests/test_rust_concurrent.py"
       - "tests/fixtures/concurrency/**"
       - "tests/test_rust_collections.py"
@@ -86,6 +87,7 @@ on:
       - "tests/test_rust_refinement.py"
       - "tests/test_rust_synchronization.py"
       - "tests/test_rust_interference.py"
+      - "tests/test_rust_nested.py"
       - "tests/test_rust_concurrent.py"
       - "tests/fixtures/concurrency/**"
       - "tests/test_rust_collections.py"
@@ -225,7 +227,7 @@ jobs:
             -e PATH="/host-cargo/bin:/usr/local/bin:/usr/bin:/bin" \
             -e PYTHONDONTWRITEBYTECODE=1 \
             "$PROOF_IMAGE" \
-            sh -ec 'test -x /usr/local/bin/antt && test -x /usr/local/bin/antt-core && python3 -m unittest tests.test_rust_source_proofs tests.test_rust_dispatch tests.test_temporal_models tests.test_rust_transfer tests.test_rust_frame tests.test_rust_concurrent tests.test_rust_interference tests.test_rust_collections tests.test_rust_waker tests.test_rust_boundaries tests.test_rust_exits -v'
+            sh -ec 'test -x /usr/local/bin/antt && test -x /usr/local/bin/antt-core && python3 -m unittest tests.test_rust_source_proofs tests.test_rust_dispatch tests.test_temporal_models tests.test_rust_transfer tests.test_rust_frame tests.test_rust_concurrent tests.test_rust_interference tests.test_rust_nested tests.test_rust_collections tests.test_rust_waker tests.test_rust_boundaries tests.test_rust_exits -v'
       - name: Run bounded Rust proof path without Clang or C++ extraction
         env:
           PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}

@@ -141,7 +141,7 @@ def _call(key, block, policy, internal):
     return dict(kind=block.get("event", "call"), callee=key, identity=identity, targets=targets)
 
 
-def _async(role, receipt, policy, internal):
+def async_constructor(receipt):
     # A synchronous body can create and discard an async block.
     # Its effects cannot be replaced with the nested frame's effects.
     ctor, frames = receipt["effects"], receipt["coroutines"]
@@ -156,6 +156,12 @@ def _async(role, receipt, policy, internal):
              and len(value["captures"]) == ctor["arguments"]
              and all(arg in ({"move": [i]}, {"copy": [i]}) for i, arg in enumerate(value["captures"], 1)),
              "unexpected async captures")
+    return outer
+
+
+def _async(role, receipt, policy, internal):
+    async_constructor(receipt)
+    frames = receipt["coroutines"]
     # Model each promoted call / suspension as a possible dependency.
     # These frames may not directly acquire or retain a mutex. Helper
     # calls release their guards before returning, including on backedges.
