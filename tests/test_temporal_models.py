@@ -1,0 +1,45 @@
+"""Monitor proof scope, negative scenarios and missing named theorems."""
+
+from pathlib import Path
+import tempfile
+import unittest
+
+from cpp_contracts.verification.temporal import ProgressClaim, verify_progress_model, VerificationError
+from tests.test_rust_source_proofs import ROOT, TOOLS
+
+
+class TemporalModelTests(unittest.TestCase):
+    def test_countermodels_reference_explicit_premises(self):
+        for names in ({}, {"unknown": "stalled"}, {"fair": "other.library"}):
+            with self.assertRaises(VerificationError):
+                ProgressClaim("example", "eventually polled", {"fair": "task is polled"}, names).validate()
+
+    @unittest.skipUnless(TOOLS.antt.is_file() and TOOLS.antt_core.is_file(), "requires pinned proof image")
+    def test_named_kernels_and_missing_theorem(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            model = root / "Example.antt"
+            model.write_text("""pub mod Temporal
+from progress.Temporal use Leads, Eventually, compose, absent
+from Prim.Native.Nat use ℕ, zero
+from std.Bool use false, true
+from std.Path use ◌≡◌
+
+pub polled : {P Q R : ℕ → Type 0} → Leads P Q → Leads Q R → Leads P R
+polled ready fair = compose ready fair
+
+pub starved : Eventually (λ t. false ≡ true) zero → false ≡ true
+starved = absent (λ t p. p) zero
+""")
+            claims = [
+                ProgressClaim(name, "eventually polled", {"ready": "becomes ready", "fair": "polling is fair"},
+                              {"fair": "starved"}) for name in ("polled", "missing")
+            ]
+            report = verify_progress_model(model, claims, ROOT / "environment/toolchain.lock.json",
+                                           root / "proofs", TOOLS)
+            self.assertFalse(report["passed"])
+            self.assertEqual(report["guarantee_level"], "model-only")
+            checked, missing = report["claims"]
+            self.assertEqual(checked["model_status"], "conditional")
+            self.assertEqual(checked["source_correspondence"], "unproved")
+            self.assertNotEqual(missing["model_status"], "conditional")
