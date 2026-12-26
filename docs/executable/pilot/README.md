@@ -70,19 +70,33 @@ fields. The source component must still pass its public freshness check under
 its actual dependency installation.
 
 `compose_evidence_chain`, `validate_evidence_chain`, and
-`invalidated_chain_reasons` join and cross-check all retained pilot stages
-(`pilot-component-assessment`, #16 `codegen-development-assessment` via
-`require_current_artifacts`, #16 `literal-artifact-compilation-certificate` via
-`require_current_certificate`, #17 composition reports and live revalidators,
-and live ELF executable bytes on disk) into one fingerprinted provenance
-envelope. Every cross-stage source, contract, type-contract, dependency, IR,
-profile, toolchain, AnTT binary/library, backend preset/flag, compiler/Rattle/
-external model, ABI, ordered link-input, and ELF byte digest is verified. Any
-mutation (including a 1-byte flip in an unexecuted ELF tail, a symlinked
-binary, a dirty tree under `require_clean_revision=True`, or a rehashed claim
-promoting `outcome` or discharging `progress`) is rejected. The chain outcome
-is strictly unpromotable (`unproved`, `unsupported`, or `tool-error`) while
-required executable preservation witnesses remain pending.
+`invalidated_chain_reasons` (together with the 4-stage Seastar pilot APIs
+`compose_seastar_pilot_chain` and `revalidate_seastar_pilot_chain`) join and
+cross-check all retained pilot stages:
+1. Stage 1: source-level contract verification (`pilot-component-assessment` /
+   `source_evidence`),
+2. Stage 2: compiler-IR preservation (#15 `preservation_summary` via
+   `verify_preservation_summary` and `propagate_to_claim`),
+3. Stage 3: optimization & codegen preservation (#16 `dev` and `O3` whole-program
+   `preservation-to-codegen-bridge`, literal compilation certificate, and
+   axiom-clean dual-kernel `Program.theorem` checked via constructive `seplogic`
+   cache isolation with exit `0` and zero `--allow-axioms`),
+4. Stage 4: ABI, linking, and external runtime boundary composition (#17
+   `abi-linking-boundary-assessment` and live ELF boundary inspection).
+
+Every cross-stage source, contract, type-contract, dependency, IR, profile,
+toolchain, AnTT binary/library, backend preset/flag, compiler/Rattle/external/
+constructive-isolation model, ABI, build/link input, and ELF byte digest is
+verified. Automated 10-axis invalidation covers: (1) source, (2) contract,
+(3) dependency, (4) profile, (5) model (including constructive `seplogic`
+isolation overlay), (6) toolchain, (7) build inputs, (8) link inputs, (9) ELF
+digest, and (10) single-byte ELF flip (including header/middle/tail bit flips
+and symlinked binaries) — every mutation fails closed with exact axis
+attribution. Explicit C++ unwinding, foreign code/FFI, and user-assembly
+boundaries remain non-silent and unpromotable (`unsupported` when present),
+and `progress` stays strictly separate (`discharged_by_safety: false`,
+`outcome: "unproved"`). The chain outcome is never promoted to unconditional
+`proved` while required executable preservation witnesses remain pending.
 
 The current API does not generate an executable, a whole-program verdict or a
 process contract. Required next integrations are the full IR/MIR relation,

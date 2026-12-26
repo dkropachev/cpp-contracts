@@ -1051,6 +1051,7 @@ def _validate_stage3_codegen_bridge(
     generated_inputs_map = {}
     tool_binaries_map = {}
     cert_models_map = {}
+    constructive_isolation_map = {}
     preset_summaries = {}
     has_tool_error = codegen_bridge["outcome"] == "tool-error"
     unsupported_observed = list(codegen_bridge.get("unsupported_observed") or ())
@@ -1127,6 +1128,16 @@ def _validate_stage3_codegen_bridge(
             if notes.get("matches_checked_executable") is False:
                 has_unsupported = True
 
+        prog_summary = pinfo.get("program")
+        if isinstance(prog_summary, dict):
+            iso_fp = prog_summary.get("constructive_isolation_fingerprint")
+            if iso_fp is not None:
+                if prog_summary.get("kernel_exit") != 0 or prog_summary.get("global_rejection"):
+                    raise VerificationError(
+                        f"stage 3 preset '{preset_name}' constructive-isolated Program check failed global axiom guard"
+                    )
+                constructive_isolation_map[preset_name] = iso_fp
+
         preset_summaries[preset_name] = {
             "preset": preset_name,
             "source_outcome": pinfo.get("source_outcome"),
@@ -1138,6 +1149,7 @@ def _validate_stage3_codegen_bridge(
             "theorem_sha256": theorem_digests.get(preset_name),
             "has_certificate": cert is not None,
             "backend_notes": notes,
+            "program": prog_summary,
         }
 
     return {
@@ -1155,6 +1167,7 @@ def _validate_stage3_codegen_bridge(
         "generated_inputs": generated_inputs_map,
         "tool_binaries": tool_binaries_map,
         "certificate_models": cert_models_map,
+        "constructive_isolation": constructive_isolation_map,
         "supported_transformations": list(codegen_bridge.get("supported_transformations") or SUPPORTED_TRANSFORMATIONS),
         "unsupported_transformations": list(codegen_bridge.get("unsupported_transformations") or UNSUPPORTED_TRANSFORMATIONS),
         "unsupported_observed": unsupported_observed,
@@ -1586,6 +1599,11 @@ def compose_seastar_pilot_chain(
         "certificate_models_fingerprint": (
             digest(stage3["certificate_models"]) if stage3 is not None and stage3["certificate_models"] else None
         ),
+        "constructive_isolation_fingerprint": (
+            digest(stage3["constructive_isolation"])
+            if stage3 is not None and stage3["constructive_isolation"]
+            else None
+        ),
         "preservation_semantics": stage2["semantics"] if stage2 is not None else None,
         "construct_coverage_fingerprint": (
             digest(stage2["construct_coverage"]) if stage2 is not None else None
@@ -1778,6 +1796,7 @@ _SEASTAR_PROVENANCE_AXIS_MAP = (
     # models
     ("external_models_fingerprint", "models"),
     ("certificate_models_fingerprint", "models"),
+    ("constructive_isolation_fingerprint", "models"),
     ("preservation_semantics", "models"),
     ("construct_coverage_fingerprint", "models"),
     # toolchain

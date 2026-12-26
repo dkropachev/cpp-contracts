@@ -403,13 +403,33 @@ It builds main, bridge and the generated leaf. CI retains the compiler hash,
 seven library theorems, leaf and bridge typing files, main theorem, verdict,
 ELF and MIR replay. Neither the verdict nor the baseline ELF runs.
 
-Both kernels recheck all 23 producer caches. The printed x86-64 Program
-must match the MIR main and its 16 layers in order. Each quoted library
-must export one public code definition. Heap exports it from a numbered
-piece. CI retains the transcript, exit and cache hashes before and after.
-The 15 selected statements must have empty axiom lists. Global rejection
-for `Prim.Axiom.ac` and `Prim.Axiom.lem` remains a failure. Other failures
-also fail this regression. Quoted code equality and the build remain open.
+Both kernels recheck all 23 producer caches using constructive `seplogic`
+isolation (`cpp_contracts.executable.constructive_logic.prepare_constructive_caches`).
+Upstream `checked_linux_logic` bundles all of `seplogic`, including three
+separation-logic modules that declare unused classical lemmas
+(`Ra/IProd.antt` `Prim.Axiom.ac` in `le_iff`/`LocalUpd-pointwise`,
+`Ra/Constructions/Opt.antt` `Prim.Axiom.lem` in `inst_ra`/`inst_ura`, and
+`Ra/Share/Defs/PosShare.antt` `Prim.Axiom.lem` in `le_iff_le`). None of the
+Rattle standard library or executable-pilot proofs depend on those classical
+lemmas, yet `antt-core` enforces its global axiom guard over every loaded
+`.oantt` module in every input directory. Without weakening global axiom
+checking or passing `--allow-axioms`, `prepare_constructive_caches` derives
+verbatim constructive subsets of those three pinned upstream modules, compiles
+and verifies them with `antt` and `antt-core --kernel both` (exit 0, `passed`,
+zero allowed axioms), and materializes a read-only transitive-closure cache
+view of `checked_linux_logic` while leaving all downstream crate/verdict
+caches and the pinned container image byte-for-byte unmodified.
+
+The printed x86-64 Program must match the MIR main and its 16 layers in order.
+Each quoted library must export one public code definition. Heap exports it
+from a numbered piece. CI retains the transcript, constructive isolation
+manifest, exit code (`0`, `passed`), and cache hashes before and after. Both
+kernels complete with the full global axiom guard enabled, zero `--allow-axioms`
+flags, empty axiom lists on all 15 selected statements, and exit code `0`.
+Historical retained captures parsed by read-only consumers still preserve their
+original exit-1 global-guard diagnostics separately without hiding them. Any
+non-zero exit or global rejection fails the fresh regression. Quoted code
+equality and the build remain open.
 
 ### Separate baseline link
 

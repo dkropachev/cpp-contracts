@@ -250,6 +250,7 @@ def _build_four_stage_workspace(
     include_foreign_object=False,
     runtime_version="2.39",
     link_order_reversed=False,
+    build_input_bytes=b"std-rattle-body-v1",
 ):
     """Build a completely consistent 4-stage Seastar gate pilot workspace on disk."""
     root.mkdir(parents=True, exist_ok=True)
@@ -426,7 +427,7 @@ def _build_four_stage_workspace(
         compiler_copy = exec_root / "bin/rattle"
         compiler_copy.write_bytes(rattle_bin.read_bytes())
         dep_rtb = exec_root / "inputs/std.rtb"
-        dep_rtb.write_bytes(b"std-rattle-body-v1")
+        dep_rtb.write_bytes(build_input_bytes)
 
         preset_elf_src = (elf_by_preset or {}).get(preset, elf_path)
         verdict_elf = project / "bazel-bin/checked.verdict"
@@ -1061,6 +1062,7 @@ class MultiAxisMutationInvalidationTests(unittest.TestCase):
                 ("profile", {"profile_definitions": {"c++23-dev": ["-std=c++23", "-O3"]}}),
                 ("optimization_flags", {"presets": ("dev",)}),
                 ("optimization_flags", {"pres_compiler_flags": {"ctx0": ["-std=c++23", "-O0"]}}),
+                ("build_link_inputs", {"build_input_bytes": b"std-rattle-body-v2-mutated"}),
                 ("build_link_inputs", {"link_order_reversed": True}),
                 ("runtime_abi", {"abi": LINUX_X86_64_SYSV_NO_RED_ZONE_ABI}),
                 ("runtime_abi", {"runtime_version": "2.40"}),
@@ -1135,6 +1137,76 @@ class MultiAxisMutationInvalidationTests(unittest.TestCase):
                 self.assertIn("toolchain", tool_res["invalidated_axes"])
             finally:
                 rattle_copy.write_bytes(orig_rattle)
+
+            # Mutating constructive seplogic isolation fingerprint invalidates with "models" axis,
+            # and a global_rejection on a constructive-isolated Program check fails closed.
+            def _bridge_with_iso(bridge, iso_fp, *, kernel_exit=0, global_rejection=False):
+                updated = copy.deepcopy(bridge)
+                for pinfo in updated["presets"].values():
+                    pinfo["program"] = {
+                        "reused_from": None,
+                        "kernel_exit": kernel_exit,
+                        "global_rejection": global_rejection,
+                        "checked_items": 46461,
+                        "inputs_fingerprint": FP_SRC,
+                        "raw_log_sha256": FP_SRC,
+                        "constructive_isolation_fingerprint": iso_fp,
+                    }
+                updated["bridge_fingerprint"] = digest({k: v for k, v in updated.items() if k != "bridge_fingerprint"})
+                return updated
+
+            iso_bridge1 = _bridge_with_iso(base_ws["codegen_bridge"], FP_SRC)
+            iso_chain = compose_seastar_pilot_chain(
+                target=base_ws["target"],
+                source_evidence=base_ws["source_evidence"],
+                preservation_summary=base_ws["preservation_summary"],
+                codegen_bridge=iso_bridge1,
+                boundary_report=base_ws["boundary_report"],
+                executable_path=shared_elf,
+            )
+            iso_bridge2 = _bridge_with_iso(base_ws["codegen_bridge"], FP_ALT)
+            iso_res = revalidate_seastar_pilot_chain(
+                iso_chain,
+                target=base_ws["target"],
+                source_evidence=base_ws["source_evidence"],
+                preservation_summary=base_ws["preservation_summary"],
+                codegen_bridge=iso_bridge2,
+                boundary_report=base_ws["boundary_report"],
+                executable_path=shared_elf,
+            )
+            self.assertFalse(iso_res["valid"])
+            self.assertIn("models", iso_res["invalidated_axes"])
+
+            bad_iso_bridge = _bridge_with_iso(base_ws["codegen_bridge"], FP_SRC, kernel_exit=1, global_rejection=True)
+            with self.assertRaisesRegex(VerificationError, "failed global axiom guard"):
+                compose_seastar_pilot_chain(
+                    target=base_ws["target"],
+                    source_evidence=base_ws["source_evidence"],
+                    preservation_summary=base_ws["preservation_summary"],
+                    codegen_bridge=bad_iso_bridge,
+                    boundary_report=base_ws["boundary_report"],
+                    executable_path=shared_elf,
+                )
+
+            # User assembly boundary explicitly marked unsupported propagates to chain outcome.
+            asm_bounds = _conditional_four_boundaries()
+            asm_bounds["assembly"] = BoundaryClassification(
+                category="assembly",
+                status="unsupported",
+                treatment="user inline assembly unsupported in closed generated-Rattle route",
+                reason="unmodeled user inline assembly in pilot binary",
+            )
+            asm_ws = _build_four_stage_workspace(root / "asm_unsup", elf_path=shared_elf, boundaries=asm_bounds)
+            asm_chain = compose_seastar_pilot_chain(
+                target=asm_ws["target"],
+                source_evidence=asm_ws["source_evidence"],
+                preservation_summary=asm_ws["preservation_summary"],
+                codegen_bridge=asm_ws["codegen_bridge"],
+                boundary_report=asm_ws["boundary_report"],
+                executable_path=shared_elf,
+            )
+            self.assertEqual(asm_chain["executable_outcome"], "unsupported")
+            self.assertIn("abi_linking_unsupported_boundaries", asm_chain["unsupported_boundaries"])
 
 
 class NegativeFixtureAndNonPromotionTests(unittest.TestCase):
