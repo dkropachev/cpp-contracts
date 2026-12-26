@@ -344,6 +344,12 @@ Origins denote places and producers. A mutable call can change the value
 at a place. Reasoning across a second poll or loop iteration requires
 separate invariants and the semantics of the called functions.
 
+### Async source refinement
+
+The [Rust async refinement format](rust-async-refinement.md) records
+separate safety and progress proof obligations, source identities,
+per-claim premises and the boundary of a conditional verdict.
+
 ### Finite protocol checks
 
 `verification.finite.check_invariant` computes the reachable closure of
