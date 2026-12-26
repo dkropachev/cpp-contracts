@@ -295,3 +295,12 @@ An opaque future can acquire a different displayed type during lowering.
 Branches before a required event, unrelated earlier drops and missing
 saved types remain unsupported. These are structural observations. They
 cannot determine whether an executor delivers a wake or runs the task.
+
+### Finite protocol checks
+
+`verification.finite.check_invariant` computes the reachable closure of
+an explicit finite transition system. It returns the complete graph, a
+shortest violating trace, or an unsupported result on exhaustion of the
+state budget. This is a safety check of the supplied Python model. The
+caller must record its assumptions and any connection to compiler paths
+separately. It cannot discharge a progress obligation.

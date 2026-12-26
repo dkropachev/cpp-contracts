@@ -43,3 +43,20 @@ starved = absent (λ t p. p) zero
             self.assertEqual(checked["model_status"], "conditional")
             self.assertEqual(checked["source_correspondence"], "unproved")
             self.assertNotEqual(missing["model_status"], "conditional")
+
+
+class FiniteSafetyTests(unittest.TestCase):
+    def test_reachable_closure_and_shortest_failure(self):
+        from cpp_contracts.verification.finite import check_invariant
+
+        def successors(state):
+            yield "step", (state + 1) % 5
+            yield "skip", (state + 2) % 5
+
+        proof = check_invariant(0, successors, lambda s: None, limit=5)
+        self.assertEqual(proof["status"], "closed")
+        self.assertEqual(len(proof["transitions"]), 10)
+        self.assertEqual(set(proof["states"]), set(range(5)))
+        self.assertEqual(check_invariant(0, successors, lambda s: None, limit=4)["status"], "unsupported")
+        bad = check_invariant(0, successors, lambda s: "bad" if s == 4 else None, limit=5)
+        self.assertEqual(bad["trace"], [(0, "skip", 2), (2, "skip", 4)])
