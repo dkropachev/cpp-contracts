@@ -43,13 +43,15 @@ class NativeQuerySessionTests(unittest.TestCase):
                 if name == "second.hh":
                     header.unlink()
                     header.symlink_to(name)
-                with patch.object(self.source, "path", wraps=self.source.path) as resolve:
+                with (patch.object(self.source, "path", wraps=self.source.path) as resolve,
+                      patch.object(self.clang, "getFileName", wraps=self.clang.getFileName) as lookup):
                     record = native_roles.replay._preprocessing(self.clang, tu, self.source)
                 locations = [item["location"] for item in record["macro_expansions"]]
                 self.assertEqual([point["file"] for point in locations], [name, name])
                 self.assertNotEqual(locations[0]["offset"], locations[1]["offset"])
                 extent, = record["skipped_ranges"]
                 self.assertEqual([extent[side]["file"] for side in ("begin", "end")], [name, name])
+                lookup.assert_called_once()
                 resolve.assert_called_once_with(str(header))
 
     def test_one_immutable_preparation_but_every_query_revalidates(self):
