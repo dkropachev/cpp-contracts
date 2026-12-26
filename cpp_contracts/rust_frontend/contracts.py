@@ -95,6 +95,9 @@ def decode_contract_metadata(doc_strings):
         clauses = payload.get(field)
         if type(clauses) is not list or any(type(c) is not str or not c.strip() for c in clauses):
             raise RustContractError(f"Rust contract metadata field {field!r} must be a list of nonempty strings")
+    ordering = payload.get("ordering")
+    if ordering is not None and ordering not in ("Relaxed", "Release", "Acquire", "AcqRel", "SeqCst"):
+        raise RustContractError("invalid atomic ordering")
     modifies = payload.get("modifies", [])
     if (type(modifies) is not list or any(type(s) is not str or not s for s in modifies)
             or len(set(modifies)) != len(modifies)):
@@ -107,6 +110,7 @@ def decode_contract_metadata(doc_strings):
         "requires": list(payload["requires"]),
         "ensures": list(payload["ensures"]),
         "modifies": modifies,
+        "ordering": ordering,
         "raw_metadata": raw,
         "metadata_sha256": canonical_digest(raw),
     }
@@ -409,7 +413,7 @@ def parse_rust_contract_expr(text, symbols, *, phase="ensures", pointer_width=No
     return _RustExprParser(text, symbols, phase=phase, pointer_width=pointer_width).parse()
 
 
-def typecheck_rust_contract(decoded_meta, parameters, result_type, source_span, *, pointer_width=None):
+def typecheck_rust_contract(decoded_meta, parameters, result_type, source_span, *, pointer_width=None, atomic_event=None):
     """Type-check decoded inline contract clauses against the compiler-resolved Rust signature."""
     symbols = {p["name"]: p["type"] for p in parameters if p["name"]}
     symbols["result"] = result_type
@@ -433,6 +437,9 @@ def typecheck_rust_contract(decoded_meta, parameters, result_type, source_span, 
             raise RustContractError(f"ensures clause must have boolean type: {clause!r}")
         typed_ensures.append(expr)
 
+    order = decoded_meta.get("ordering")
+    models = {"atomic_ordering": order} if order else {}
+    footprint = "atomic-input" if atomic_event else "exclusive-input"
     return {
         "status": "ready",
         "requires": typed_requires,
@@ -441,19 +448,21 @@ def typecheck_rust_contract(decoded_meta, parameters, result_type, source_span, 
             "throws": [{"op": "literal", "type": BOOL, "value": False}],
             "panics": "forbidden",
         },
-        "modifies": [{"op": "exclusive-input", "name": name} for name in decoded_meta.get("modifies", [])]
+        "modifies": [{"op": footprint, "name": name} for name in decoded_meta.get("modifies", [])]
                     or [{"op": "empty-footprint"}],
-        "models": {},
+        "models": models,
         "proof": None,
         "annotation_source": source_span["begin"],
         "contract_fingerprint": canonical_digest({
             "schema_version": decoded_meta["schema_version"],
             "macro_version": decoded_meta["macro_version"],
+            **models,
             "modifies": decoded_meta.get("modifies", []),
             "requires": decoded_meta["requires"],
             "ensures": decoded_meta["ensures"],
         }),
         "raw_clauses": {
+            **models,
             "modifies": decoded_meta.get("modifies", []),
             "requires": decoded_meta["requires"],
             "ensures": decoded_meta["ensures"],

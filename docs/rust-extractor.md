@@ -129,3 +129,14 @@ unsupported. Support requires both the AnTT and executable Rattle scalar
 translations. The independent annotation counts partition them into ready and
 pending. Neither dimension establishes a checked proof. Unexamined profiles
 have null counts. Missing fresh compiler output fails the run.
+
+## Atomic word observations
+
+For an unsigned atomic word the compiler adapter accepts one direct
+`load`, `fetch_or`, `fetch_and` or `fetch_xor` followed by a return of the
+observed word. The receiver must be a shared reference to the core atomic
+type. The mask must be the second parameter for an update. The compiler
+receipt identifies the method, ordering variant, parameter, span and
+definition hash. A load with release semantics, a computed ordering or
+another operation in the wrapper is unsupported. The atomic input is a
+single observation and cannot serve as a pure leaf in call composition.

@@ -7,6 +7,7 @@ import unittest
 from cpp_contracts.rust_frontend import extract_rust_shared_input
 from cpp_contracts.shared.scalar import generate_counterexample_from_unit, generate_from_unit
 from cpp_contracts.shared.verify import assess_shared_source
+from tests.test_rust_atomics import SOURCE as ATOMICS
 from tests.test_rust_composition import SOURCE as CALLS
 from cpp_contracts.verification import ProofTools
 from tests.test_rust_integers import make_workspace
@@ -64,6 +65,8 @@ pub fn lost_update(x: &mut u16, y: &mut u16) -> u8 { *x = *y; 0 }
 """
 
 WITNESSES = {
+    "relaxed": [0, 1],
+    "toggle": [0, 1],
     "discarded": [-128, -1],
     "wrong_variant": [0, 0],
     "out_of_bounds": [0, 0],
@@ -109,13 +112,13 @@ class RustSourceProofTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             manifest = make_workspace(root)
-            (root / "src/lib.rs").write_text(SOURCE)
+            (root / "src/lib.rs").write_text(SOURCE + ATOMICS.replace("use cpp_contracts_macros::contract;", ""))
             bundle = extract_rust_shared_input(
                 manifest, package="machine_widths", target_dir=root / "target",
                 driver_binary=ROOT / "rust/driver/target/debug/cpp-contracts-rustc-driver",
             )
             units = bundle["profiles"][0]["units"]
-            self.assertEqual(len(units), 10)
+            self.assertEqual(len(units), 15)
             for unit in units:
                 name = unit["qualified_name"].split("::")[-1]
                 with self.subTest(name=name):

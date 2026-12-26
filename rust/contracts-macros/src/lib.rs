@@ -462,6 +462,7 @@ struct ParsedClauses {
     requires: Vec<String>,
     ensures: Vec<String>,
     modifies: Vec<String>,
+    ordering: Option<String>,
 }
 
 fn parse_clauses(attr: TokenStream) -> Result<ParsedClauses, Error> {
@@ -475,6 +476,7 @@ fn parse_clauses(attr: TokenStream) -> Result<ParsedClauses, Error> {
     let mut requires = Vec::new();
     let mut ensures = Vec::new();
     let mut modifies = Vec::new();
+    let mut ordering = None;
     let mut seen_requires = false;
     let mut seen_ensures = false;
     let mut i = 0;
@@ -509,6 +511,18 @@ fn parse_clauses(attr: TokenStream) -> Result<ParsedClauses, Error> {
         i += 1;
 
         match clause_name.as_str() {
+            "ordering" => {
+                let tokens = tokenize(group.stream())?;
+                let [Tok { kind: TokKind::Ident(name), .. }] = tokens.as_slice() else {
+                    return Err(Error::new(group.span(), "ordering requires one atomic ordering"));
+                };
+                if !matches!(name.as_str(), "Relaxed" | "Acquire" | "Release" | "AcqRel" | "SeqCst") {
+                    return Err(Error::new(group.span(), "unknown atomic ordering"));
+                }
+                if ordering.replace(name.clone()).is_some() {
+                    return Err(Error::new(group.span(), "duplicate ordering clause"));
+                }
+            }
             "modifies" => {
                 let tokens = tokenize(group.stream())?;
                 let [Tok { kind: TokKind::Ident(name), .. }] = tokens.as_slice() else {
@@ -546,7 +560,7 @@ fn parse_clauses(attr: TokenStream) -> Result<ParsedClauses, Error> {
             other => {
                 return Err(Error::new(
                     clause_span,
-                    format!("unknown contract clause `{other}` (expected `requires`, `modifies` or `ensures`)"),
+                    format!("unknown contract clause `{other}` (expected `requires`, `modifies`, `ordering` or `ensures`)"),
                 ));
             }
         }
@@ -573,7 +587,7 @@ fn parse_clauses(attr: TokenStream) -> Result<ParsedClauses, Error> {
         ));
     }
 
-    Ok(ParsedClauses { requires, ensures, modifies })
+    Ok(ParsedClauses { requires, ensures, modifies, ordering })
 }
 
 fn is_contract_attr(group: &Group) -> bool {
@@ -739,8 +753,11 @@ fn encode_metadata(clauses: &ParsedClauses) -> String {
         .collect::<Vec<_>>()
         .join(",");
     let mods = clauses.modifies.iter().map(|s| json_escape(s)).collect::<Vec<_>>().join(",");
+    let ordering = clauses.ordering.as_ref()
+        .map(|s| format!(r#""ordering":{},"#, json_escape(s)))
+        .unwrap_or_default();
     let payload = format!(
-        "{{\"ensures\":[{enss}],\"macro_version\":{},\"modifies\":[{mods}],\"requires\":[{reqs}],\"schema_version\":1}}",
+        "{{\"ensures\":[{enss}],\"macro_version\":{},\"modifies\":[{mods}],{ordering}\"requires\":[{reqs}],\"schema_version\":1}}",
         json_escape(MACRO_VERSION)
     );
     format!("{METADATA_PREFIX}{}", encode_base64(payload.as_bytes()))

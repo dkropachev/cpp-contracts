@@ -127,6 +127,16 @@ fn rejects_malformed_clauses_duplicate_annotations_and_unsupported_positions() {
             "empty #[contract(...)]",
         ),
         (
+            "invalid_order",
+            "use cpp_contracts_macros::contract;\n#[contract(ordering(Weak), ensures(result == x))]\npub fn f(x: u32) -> u32 { x }\n",
+            "unknown atomic ordering",
+        ),
+        (
+            "duplicate_order",
+            "use cpp_contracts_macros::contract;\n#[contract(ordering(Acquire), ordering(Relaxed), ensures(result == x))]\npub fn f(x: u32) -> u32 { x }\n",
+            "duplicate ordering clause",
+        ),
+        (
             "unknown_clause",
             "use cpp_contracts_macros::contract;\n#[contract(unknown(x))]\npub fn f(x: u32) -> u32 { x }\n",
             "unknown contract clause",

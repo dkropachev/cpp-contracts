@@ -27,7 +27,8 @@ def _check_leaf(unit):
     if (unit["dependencies"] or unit["assumptions"] or unit["extraction_status"] != "extracted"
             or unit["contract"]["status"] != "ready"):
         raise _Unresolved("callee requires an extracted, annotated leaf definition")
-    if (unit["source_receipt"]["mutable_parameters"] or unit["source_receipt"]["parameter_projections"]
+    if (unit["source_receipt"].get("atomic_event") or unit["contract"]["models"]
+            or unit["source_receipt"]["mutable_parameters"] or unit["source_receipt"]["parameter_projections"]
             or unit["contract"]["modifies"] != [{"op": "empty-footprint"}]
             or any(p["type"]["kind"] not in ("integer", "bool") for p in unit["parameters"])
             or unit["result_type"]["kind"] not in ("integer", "bool")):

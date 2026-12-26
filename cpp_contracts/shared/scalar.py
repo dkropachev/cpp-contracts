@@ -129,14 +129,21 @@ def check_unit_supported(unit, *, callee_proofs=None):
     contract = unit["contract"]
     if contract["status"] != "ready":
         raise SharedUnsupported("contract is pending")
-    if contract["models"]:
+    event = unit["source_receipt"].get("atomic_event")
+    if event:
+        from .schema import ATOMIC_ORDERS
+        if (set(contract["models"]) != {"atomic_ordering"}
+                or contract["models"]["atomic_ordering"] not in ATOMIC_ORDERS):
+            raise SharedUnsupported("single atomic operation needs an explicit ordering clause")
+    elif contract["models"]:
         raise SharedUnsupported("model/ghost obligations require an extended semantics")
     mutable = _mutable_inputs(unit)
     if mutable:
         declared = contract["modifies"]
-        if (any(item.get("op") != "exclusive-input" for item in declared)
+        footprint = "atomic-input" if event else "exclusive-input"
+        if (any(item.get("op") != footprint for item in declared)
                 or sorted(item["name"] for item in declared) != sorted(p["name"] for p in mutable)):
-            raise SharedUnsupported("modifies must name exactly the exclusive integer inputs")
+            raise SharedUnsupported("modifies must name exactly the updated inputs")
     elif any(item.get("op") != "empty-footprint" for item in contract["modifies"]):
         raise SharedUnsupported("nonempty modification footprint requires a checked state model")
     outcomes = contract["outcomes"]
@@ -585,6 +592,12 @@ def _contract_boolean(unit, kind, names, result):
     # Division in an assertion must be defined. Never let a partial
     # precondition silently shrink the domain of a proof.
     clauses = []
+    event = unit["source_receipt"].get("atomic_event")
+    if kind == "ensures" and event:
+        from .schema import ATOMIC_ORDERS
+        actual = ATOMIC_ORDERS.index(event["ordering"])
+        required = ATOMIC_ORDERS.index(contract["models"]["atomic_ordering"])
+        clauses.append(f"(eqb {actual} {required})")
     observations = {}
     for projection in unit["source_receipt"].get("parameter_projections", []):
         bindings = projection["bindings"]

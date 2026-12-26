@@ -47,6 +47,7 @@ def rust_frontend_identity(driver_path=None):
         "rust_frontend/composition.py": _file_sha256(here / "composition.py"),
         "rust_frontend/contracts.py": _file_sha256(here / "contracts.py"),
         "rust_frontend/extract.py": _file_sha256(here / "extract.py"),
+        "driver/src/atomic.rs": _file_sha256(REPO_ROOT / "rust/driver/src/atomic.rs"),
         "driver/src/main.rs": _file_sha256(REPO_ROOT / "rust/driver/src/main.rs"),
         "driver/Cargo.toml": _file_sha256(DRIVER_MANIFEST),
         "driver/rust-toolchain.toml": _file_sha256(REPO_ROOT / "rust/driver/rust-toolchain.toml"),
@@ -432,7 +433,7 @@ def extract_rust_shared_input(
             macro_versions.add(macro_version)
             metadata_sha = decoded["metadata_sha256"]
             contract = typecheck_rust_contract(decoded, fn["parameters"], fn["result_type"], fn["source"],
-                                               pointer_width=raw["pointer_width"])
+                                               pointer_width=raw["pointer_width"], atomic_event=fn["atomic_event"])
 
         target_id = "rustc:" + canonical_digest({
             "crate_name": fn["crate_name"],
@@ -506,6 +507,7 @@ def extract_rust_shared_input(
                 "def_hash": fn["def_hash"],
                 "parameter_projections": fn["projections"],
                 "mutable_parameters": fn["mutable_parameters"],
+                "atomic_event": fn["atomic_event"],
                 "unrolled_backedges": fn["unrolled_backedges"],
                 "rustc_args_sha256": args_hash,
                 "mir_stage": raw["mir_stage"],
@@ -580,6 +582,10 @@ def extract_rust_shared_input(
         ],
         "profiles": profiles_out,
     }
+    if any(u["source_receipt"]["atomic_event"] for u in units):
+        bundle["trusted_components"].append(
+            "Rust core atomic word semantics at one linearization point, without cross-thread ordering guarantees"
+        )
     if include_uncontracted:
         bundle["metadata"] = {
             "selection": "all-function-bodies",

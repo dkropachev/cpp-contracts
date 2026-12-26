@@ -610,6 +610,44 @@ def _validate_projections(receipt, params, label):
             raise SharedSchemaError(f"{label} unmatched enum payload")
 
 
+ATOMIC_ORDERS = ("Relaxed", "Acquire", "Release", "AcqRel", "SeqCst")
+
+
+def _validate_atomic_event(unit, event, label):
+    if type(event) is not dict or set(event) != {"operation", "parameter", "ordering", "source", "def_hash"}:
+        raise SharedSchemaError(f"{label} invalid atomic receipt")
+    _require_nonempty_str(event["def_hash"], f"{label}.atomic_event.def_hash")
+    validate_span(event["source"], f"{label}.atomic_event.source")
+    load = event["operation"] == "load"
+    params = unit["parameters"]
+    if (unit["language"] != "rust" or unit["dependencies"]
+            or event["operation"] not in ("load", "fetch_or", "fetch_and", "fetch_xor")
+            or event["ordering"] not in ATOMIC_ORDERS
+            or (load and event["ordering"] in ("Release", "AcqRel"))
+            or len(params) != (1 if load else 2) or event["parameter"] != params[0]["id"]
+            or unit["source_receipt"]["mutable_parameters"] != ([] if load else [event["parameter"]])
+            or unit["result_type"]["kind"] != "integer" or unit["result_type"]["signed"]
+            or any(p["type"] != unit["result_type"] for p in params)):
+        raise SharedSchemaError(f"{label} inconsistent atomic operation")
+    body = unit["body"]
+    if not body or body["op"] != "scope" or len(body["statements"]) != 1:
+        raise SharedSchemaError(f"{label} atomic operation requires a single return")
+    ret = body["statements"][0]
+
+    def reads(expr, index):
+        return (expr.get("op") == "parameter" and expr["parameter"] == params[index]["id"]
+                and expr["type"] == params[index]["type"])
+
+    if ret["op"] != "return" or not reads(ret["value"], 0):
+        raise SharedSchemaError(f"{label} atomic return must be the observed value")
+    if not load:
+        state = ret.get("state", {}).get(event["parameter"], {})
+        op = {"fetch_or": "|", "fetch_and": "&", "fetch_xor": "^"}[event["operation"]]
+        if (state.get("op") != "binary" or state["operator"] != op
+                or not reads(state["left"], 0) or not reads(state["right"], 1)):
+            raise SharedSchemaError(f"{label} atomic update differs from the observed operation")
+
+
 def _validate_expanded_calls(receipt, deps, label):
     calls = receipt.get("expanded_calls", [])
     if type(calls) is not list:
@@ -753,6 +791,8 @@ def validate_unit(unit, *, expected_language=None, expected_profile=None, label=
     if (type(mutable) is not list or any(type(pid) is not str or pid not in param_ids for pid in mutable)
             or len(set(mutable)) != len(mutable) or (mutable and language != "rust")):
         raise SharedSchemaError(f"{label} invalid exclusive input receipt")
+    if receipt.get("atomic_event") is not None:
+        _validate_atomic_event(unit, receipt["atomic_event"], label)
     if unit["extraction_status"] == "extracted":
         _validate_return_state(unit["body"], {p["id"]: p["type"] for p in params if p["id"] in mutable}, label)
     expected_fp = unit_fingerprint(unit)

@@ -123,3 +123,29 @@ The Rust verification frontend (`rust/driver`) reads this attribute directly
 from `rustc` HIR/TyCtxt on the compiler-selected `DefId`, checks the schema
 version explicitly (rejecting missing or unsupported versions), and type-checks
 every clause against the compiler-resolved function signature.
+
+## Single atomic events
+
+Use an explicit ordering for a direct call to an unsigned atomic word.
+
+```rust
+#[contract(
+    ordering(Acquire), modifies(word),
+    ensures(result == old(word) && word == (old(word) | mask))
+)]
+fn claim(word: &AtomicU64, mask: u64) -> u64 {
+    word.fetch_or(mask, Ordering::Acquire)
+}
+```
+
+Here `old(word)` denotes the value observed by the operation at its
+linearization point. The postcondition describes the value written by this
+event. Another thread may already have changed it when the function returns.
+A load has an observation only and takes no `modifies` clause.
+
+The order must match the compiler-resolved constant exactly. The source
+obligation checks the equality of the declared and extracted order alongside
+the scalar result and any update. This check alone establishes no
+happens-before relationship between threads. The atomic operation semantics
+are trusted at the Rust library boundary. Rattle checks the scalar transition
+over arbitrary old values. It does not execute a concurrent memory model.

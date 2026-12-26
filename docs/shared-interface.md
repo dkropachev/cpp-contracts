@@ -79,7 +79,9 @@ The shared scalar generator (`cpp_contracts.shared.scalar`) accepts:
 - Integer conversions (`nonzero`, `congruent-modulo-destination-width`).
 - Contracts with `status: "ready"`, `outcomes: {"throws": [false], "panics": "forbidden"}`,
   an empty footprint or explicit Rust `exclusive-input` footprints, and
-  `models: {}`. Exclusive inputs require typed final values at each return
+  `models: {}`. A single Rust atomic event instead requires an explicit
+  `atomic_ordering` model and an `atomic-input` footprint for an update.
+  Exclusive inputs require typed final values at each return
   and separate Rattle functions for the state outputs. Entry snapshots
   always refer to the initial argument bindings.
 

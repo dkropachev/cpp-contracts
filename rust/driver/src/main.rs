@@ -1,5 +1,7 @@
 #![feature(rustc_private)]
 
+mod atomic;
+
 extern crate rustc_driver;
 extern crate rustc_hir;
 extern crate rustc_interface;
@@ -1340,12 +1342,23 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
     let mut params_json = Vec::new();
     let mut param_map = HashMap::new();
     let mut entry = HashMap::new();
+    let atomic_word = sig.inputs().first().and_then(|t| atomic::word_type(tcx, *t));
+    let mut atomic_event = Json::Null;
     let mut projections = Vec::new();
     let mut mutable = Vec::new();
     for (idx, (ty, ident_opt)) in sig.inputs().iter().zip(arg_idents.iter()).enumerate() {
         let name = ident_opt.map(|id| id.name.to_string()).unwrap_or_default();
         let local = Local::from_usize(idx + 1);
         let pspan = ident_opt.map(|id| id.span).unwrap_or(span);
+        if let (0, Some(word)) = (idx, atomic_word) {
+            params_json.push(Json::obj(vec![
+                ("id", Json::Str("p0".into())),
+                ("name", Json::Str(name)),
+                ("type", ty_to_json(tcx, word)),
+                ("source", span_to_json(tcx, pspan)),
+            ]));
+            continue;
+        }
         if !is_generic && !name.is_empty() {
             let mut observations = None;
             let shape = match ty.kind() {
@@ -1460,7 +1473,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
     let mut unrolled = 0;
     // Record direct call edges even when scalar lowering refuses the signature.
     // An async constructor alone does not describe calls in the future's poll body.
-    let deps_json = collect_all_callees(tcx, &body);
+    let mut deps_json = collect_all_callees(tcx, &body);
 
     if is_async {
         extraction_status = "unsupported";
@@ -1486,7 +1499,17 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
                 unrolled: 0,
             };
             let mut visiting = HashSet::new();
-            match lowerer.lower_block(BasicBlock::from_usize(0), &entry, &mut visiting) {
+            let lowered = if let Some(word) = atomic_word {
+                atomic::lower(tcx, &body, word).map(|(stmt, event, writes)| {
+                    atomic_event = event;
+                    if writes { mutable.push(Json::Str("p0".into())); }
+                    deps_json.clear();
+                    stmt
+                })
+            } else {
+                lowerer.lower_block(BasicBlock::from_usize(0), &entry, &mut visiting)
+            };
+            match lowered {
                 Ok(stmt) => {
                     unrolled = lowerer.unrolled;
                     body_json = Json::obj(vec![
@@ -1524,6 +1547,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         ("parameters", Json::Arr(params_json)),
         ("projections", Json::Arr(projections)),
         ("mutable_parameters", Json::Arr(mutable)),
+        ("atomic_event", atomic_event),
         ("unrolled_backedges", Json::Uint(unrolled as u128)),
         ("result_type", ret_ty_json),
         ("extraction_status", Json::Str(extraction_status.into())),
