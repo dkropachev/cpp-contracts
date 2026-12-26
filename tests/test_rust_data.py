@@ -64,9 +64,11 @@ pub fn larger(mut pair: Pair) -> u32 {
 pub struct Owner { pub value: u32 }
 impl Drop for Owner { fn drop(&mut self) {} }
 pub fn consume(owner: Owner) -> u32 { owner.value }
+pub fn discard(_owner: Owner) -> u32 { 0 }
 pub fn store(x: &mut Owner) -> u32 { x.value = 7; x.value }
 """)
-            for name in ("consume", "store"):
+            self.assertIn("cleanup model", units["discard"]["unsupported_reason"])
+            for name in ("consume", "store", "discard"):
                 self.assertEqual(units[name]["extraction_status"], "unsupported")
                 self.assertEqual(units[name]["source_receipt"]["parameter_projections"], [])
 

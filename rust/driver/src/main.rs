@@ -995,8 +995,12 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     Err("indirect function call is outside the scalar fragment".into())
                 }
             }
-            TerminatorKind::Drop { target, .. } => {
-                // Scalar types have no nontrivial Drop; check if drop is actually needed.
+            TerminatorKind::Drop { place, target, .. } => {
+                let ty = place.ty(self.body, self.tcx).ty;
+                let typing_env = ty::TypingEnv::post_analysis(self.tcx, self.body.source.def_id());
+                if ty.needs_drop(self.tcx, typing_env) {
+                    return Err(format!("destruction of `{ty}` requires a checked cleanup model"));
+                }
                 self.lower_block(*target, &local_env, visiting)
             }
             other => Err(format!("unsupported MIR terminator `{other:?}`")),
