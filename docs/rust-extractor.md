@@ -331,3 +331,18 @@ or that edge takes it. The check rejects unreachable triggers and states
 with no fair continuation. A violation records a prefix leading to the
 trigger, a target-free path and a repeatable cycle containing a witness
 for each justice condition. This establishes a model property only.
+
+### Paired publications
+
+`publication_pair` checks a restricted two-location model. Each caller
+identifies one publication and the observation of the opposite location.
+The compiler graph must order a single known fence between them.
+Under the listed coherence and SC order premises a missed observation
+orders the observing side's fence first, so two SC fences rule out a
+joint miss. With an acquire, release or acquire-release fence on either
+side the model admits a joint miss. The result records the permitted
+and excluded combinations, both graph digests, the ordering on each
+side and any counterexample. Unknown orderings are unsupported. The
+caller must separately establish object identity, one-way publication,
+normal completion and any lock semantics. This model covers one pair of
+observations, without modeling general Rust weak memory.

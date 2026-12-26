@@ -56,9 +56,15 @@ pub(super) fn event<'tcx>(
                     if a.0 == *p && p.projection.is_empty() {
                         if let Rvalue::Aggregate(kind, _) = &a.1 {
                             if let mir::AggregateKind::Adt(def, variant, ..) = **kind {
-                                if tcx.adt_def(def).variant(variant).name.as_str() == "SeqCst" {
-                                    return Some("fence-seqcst");
-                                }
+                                return Some(
+                                    match tcx.adt_def(def).variant(variant).name.as_str() {
+                                        "SeqCst" => "fence-seqcst",
+                                        "AcqRel" => "fence-acqrel",
+                                        "Acquire" => "fence-acquire",
+                                        "Release" => "fence-release",
+                                        _ => "fence-other",
+                                    },
+                                );
                             }
                         }
                     }

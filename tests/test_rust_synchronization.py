@@ -171,3 +171,44 @@ pub fn advance(p: &mut u64, mut current: u64, next: u64) -> Option<u64> {
             self.assertEqual(loop["restart"], 0)
             self.assertEqual(loop["changed"], ((("arg", 2), ("arg", 3)),))
             self.assertEqual(loop["events"][-1], ("write", ("at", ("arg", 1), "*"), ("arg", 2)))
+
+    def test_paired_publication_requires_two_sc_fences(self):
+        from cpp_contracts.rust_frontend.synchronization import publication_pair
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = make_workspace(root)
+            (root / "src/lib.rs").write_text("""
+use std::sync::{OnceLock, atomic::{Ordering, fence}};
+pub fn publish(a: &OnceLock<bool>, b: &OnceLock<bool>) -> bool {
+    a.get_or_init(|| true);
+    fence(Ordering::SeqCst);
+    b.get().is_some()
+}
+pub fn weak(a: &OnceLock<bool>, b: &OnceLock<bool>) -> bool {
+    b.get_or_init(|| true);
+    fence(Ordering::AcqRel);
+    a.get().is_some()
+}
+pub fn late(a: &OnceLock<bool>, b: &OnceLock<bool>) -> bool {
+    b.get_or_init(|| true);
+    let got = a.get().is_some();
+    fence(Ordering::SeqCst);
+    got
+}
+""")
+            data = extract_rust_shared_input(manifest, package="machine_widths",
+                                             include_uncontracted=True, target_dir=root / "target")
+            sides = {u["source_receipt"]["def_path"]: (u["source_receipt"]["synchronization"], "once-init", "once-read")
+                     for u in data["profiles"][0]["units"]}
+            sc = sides["publish"]
+            positive = publication_pair(sc, sc)
+            self.assertEqual(positive["status"], "conditional", positive)
+            self.assertEqual(len(positive["permitted"]), 4)
+            self.assertFalse(positive["counterexample"])
+            for pair in ((sides["weak"], sc), (sc, sides["weak"])):
+                negative = publication_pair(*pair)
+                self.assertEqual(negative["status"], "violated")
+                self.assertEqual(negative["counterexample"], {
+                    "first_fence": None, "left_observes": False, "right_observes": False})
+            self.assertEqual(publication_pair(sc, sides["late"])["status"], "unsupported")

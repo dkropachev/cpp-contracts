@@ -70,3 +70,48 @@ def check_order(blocks, sequence, *, persistent=False):
     if not observed:
         return result("missing", "no reachable " + sequence[-1])
     return result("checked")
+
+
+def publication_pair(left, right):
+    """Check the two-location publication idiom under explicit fence rules.
+
+    Each side supplies (compiler graph, publish event, observe event).
+    Analyze one traversal per side, starting with both locations empty.
+    A stale read of the opposite location is coherence-ordered before
+    that location's publication. With SC fences bracketing these events
+    this forces the reader's fence before the publisher's fence.
+    """
+    from itertools import product
+
+    report = {
+        "scope": "two one-way publications and observations on separate locations",
+        "source_correspondence": "unproved", "status": "unsupported", "sides": [],
+        "premises": [
+            "Each publication initializes a different empty location once and is never reset.",
+            "Each observation reads the opposite location after its own publication and fence.",
+            "A miss precedes the opposite publication in coherence order.",
+            "Sequentially consistent fences have a common order respecting these coherence edges.",
+            "No additional synchronization is assumed between the participants.",
+        ],
+    }
+    for graph, publish, observe in (left, right):
+        fences = [b for b in graph or () if not b["cleanup"] and b.get("event", "").startswith("fence-")]
+        if len(fences) != 1 or fences[0]["event"] not in {
+                "fence-seqcst", "fence-acqrel", "fence-acquire", "fence-release"}:
+            return dict(report, reason="expected a single known fence per participant")
+        fence = fences[0]
+        order = check_order(graph, (publish, fence["event"], observe))
+        report["sides"].append(dict(order, fence=fence["block"], ordering=fence["event"]))
+        if order["status"] != "checked":
+            return dict(report, reason="could not order publication, fence and observation")
+    sc = all(s["ordering"] == "fence-seqcst" for s in report["sides"])
+    permitted, rejected = [], []
+    for first, left_sees, right_sees in product(("left", "right") if sc else (None,), (False, True), (False, True)):
+        outcome = {"first_fence": first, "left_observes": left_sees, "right_observes": right_sees}
+        if (first == "left" and not right_sees) or (first == "right" and not left_sees):
+            rejected.append(outcome)
+        else:
+            permitted.append(outcome)
+    missed = next((p for p in permitted if not p["left_observes"] and not p["right_observes"]), None)
+    return dict(report, status="violated" if missed else "conditional", permitted=permitted,
+                rejected=rejected, counterexample=missed)
