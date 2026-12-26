@@ -22,10 +22,12 @@ redirect through a symlink. Generated JSON is published atomically.
 
 `run.json` records `running`, `completed`, `interrupted` or `tool-error`, the
 command, timestamps, original source root and each retained JSON artifact's
-SHA256. A killed process leaves an incomplete run. It cannot inherit a previous
-run's success. Argument-parser failures occur before a run is created; existing
-historical directories remain untouched. An accepted invocation publishes only
-into its own new directory.
+SHA256. Completed runs additionally record an atomic `terminal_seal` binding
+the command, source root, timestamps, `completed` state and `exit_code`.
+A killed or failed process leaves an unsealed incomplete run; it cannot inherit
+a previous run's success or be promoted to `completed`. Argument-parser failures
+occur before a run is created; existing historical directories remain untouched.
+An accepted invocation publishes only into its own new directory.
 
 | Exit | Meaning |
 | --- | --- |
@@ -139,17 +141,18 @@ and combines them using the coverage module's provenance checks. This example
 examines two profiles and leaves four unexamined; it does not establish six-profile
 or whole-library coverage.
 
-## PR completion gate
+## PR completion gate (`check` / `coverage-check`)
 
-`check` performs current inventory, original-source contract lint and the
-[coverage policy](coverage.md). It reads the persisted annotation baseline from
-an immutable ancestor commit using Git, rather than from mutable PR-head bytes.
+`check` (also available via the `coverage-check` alias) performs current
+inventory, original-source contract lint and the [coverage policy](coverage.md).
+It reads the persisted annotation baseline from an immutable ancestor commit
+using Git, rather than from mutable PR-head bytes.
 The caller must select the trusted PR base. In GitHub PR checks, obtain that
 exact SHA from the event's `pull_request.base.sha`; never infer it from a PR
 body, comment, proposed branch name or head-supplied baseline reset.
 
 ```sh
-python3 -m cpp_contracts check \
+python3 -m cpp_contracts coverage-check \
   --source-root /work/seastar \
   --compilation-database /work/seastar/build/dev/compile_commands.json \
   --profiles environment/profiles.json --toolchain-lock environment/toolchain.lock.json \
@@ -158,6 +161,10 @@ python3 -m cpp_contracts check \
   --baseline-path contracts/coverage/initial.json \
   --output-directory /work/seastar/build/contracts/pr-check-001
 ```
+
+Coverage reports carry explicit `declared_profiles`, `examined_profiles` and
+`unexamined_profiles` lists and keep `annotation_completeness` strictly
+separate from `proof_status` (always `unproved`).
 
 `PR_BASE_SHA` must be a complete 40-character commit identity already available
 in the source history. Fetch enough fork history to prove ancestry. The baseline
@@ -212,7 +219,10 @@ python3 -m cpp_contracts verify \
 
 The actual backend subset and trust boundary are defined in
 [verification](verification/README.md). `--strategy` selects only installed
-`scalar` (default), `lifetime`, `async` or `state-preservation` integrations.
+`scalar` (default), `shared`, `lifetime`, `async` or `state-preservation`
+integrations. `--strategy shared` routes C++ scalar extraction through the
+language-neutral shared verification input and backend pipeline (producing
+`shared-input.json` and `shared-verification-report`).
 The lifetime integration uses the accepted record-lifetime v4 subset and its
 documented assumptions. The async and independent AST-state integrations remain
 development snapshots. An
@@ -271,8 +281,8 @@ AnTT theorem alone is insufficient for a source-linked proved outcome. Without
 
 ### Incremental verification and checked evidence reuse
 
-Both `verify` (with `--strategy scalar`) and `verify-rust` accept opt-in
-incremental verification flags:
+Both `verify` (with `--strategy scalar` or `--strategy shared`) and `verify-rust`
+accept opt-in incremental verification flags:
 
 ```sh
 python3 -m cpp_contracts verify \
@@ -291,8 +301,9 @@ python3 -m cpp_contracts verify \
 
 - `--evidence-store PATH` selects a separate immutable checked-evidence directory.
   It must not be a symlink and must not overlap `--output-directory` or a Rust
-  `--target-dir`. In C++ `verify`, it currently requires `--strategy scalar` and
-  cannot be combined with `--suite`, `--checked-target` or `--selected-definition`.
+  `--target-dir`. In C++ `verify`, it currently requires `--strategy scalar` or
+  `--strategy shared` and cannot be combined with `--suite`, `--checked-target`
+  or `--selected-definition`.
 - `--previous-index PATH` supplies a prior run's `index.json` (`incremental-verification-index`)
   for conservative affected-contract selection across callers and callees. It
   requires `--evidence-store`. Corrupt or missing index files fall back
@@ -345,24 +356,37 @@ python3 -m cpp_contracts report \
   --run /work/seastar/build/contracts/verification-001
 python3 -m cpp_contracts report \
   --run /work/seastar/build/contracts/verification-001 --format json
+python3 -m cpp_contracts report \
+  --run /work/seastar/build/contracts/verification-001 --require-completed --require-success
 ```
 
-`report` checks the run's JSON artifact digests and structural states. It displays
-**historical evidence**, explicitly `recorded-not-revalidated`, with current
-source status `not-revalidated` and current proof status `unproved`. It never
-reruns extraction or a kernel, authenticates an untrusted report producer, or
-certifies current source. Use a new checking invocation for current results.
+`report` checks the run's JSON artifact digests, atomic `terminal_seal` and
+structural states. It displays **historical evidence**, explicitly
+`recorded-not-revalidated`, with current source status `not-revalidated` and
+current proof status `unproved`. It never reruns extraction or a kernel,
+authenticates an untrusted report producer, or certifies current source. Use a
+new checking invocation for current results.
+Pass `--require-completed` to fail closed (exit 2, no report output) if the run
+is `running`, `interrupted` or `tool-error`, or `--require-success` to fail
+closed unless the run completed with exit code `0`.
 An unfinished, interrupted or tool-error run remains incomplete and omits any
-retained partial proof or incremental-index artifacts (`checked-verification`,
-`source-contract-assessment`, `source-proof-suite`, `shared-verification-report`,
-`incremental-verification-index`) from display; changed/missing registered
-artifacts fail report loading.
-Running manifests cannot carry an exit code. Interrupted and tool-error
-manifests must retain exits 130 and 2 respectively; inconsistent state/code
-records are malformed input and return exit 2.
+retained partial proof, incremental-index or Wave 1 assessment artifacts
+(`checked-verification`, `source-contract-assessment`, `source-proof-suite`,
+`shared-verification-report`, `incremental-verification-index`,
+`async-entry-assessment`, `async-suite-assessment`,
+`preservation-evidence-summary`, `preservation-to-codegen-bridge`,
+`abi-linking-boundary-assessment`) from display; changed/missing registered
+artifacts or tampered completion seals fail report loading.
+Running manifests cannot carry an exit code, finish timestamp or terminal seal.
+Interrupted and tool-error manifests must retain exits 130 and 2 respectively
+without a terminal seal; inconsistent state/code records are malformed input and
+return exit 2.
 The reader supports historical scalar/record IR versions 1/2 and the installed
 record-lifetime v4/v5/v6 dialects, as well as `shared-verification-input`,
-`shared-verification-report` and `incremental-verification-index`. Versions
+`shared-verification-report`, `incremental-verification-index`,
+`async-entry-assessment`, `async-suite-assessment`,
+`preservation-evidence-summary`, `preservation-to-codegen-bridge` and
+`abi-linking-boundary-assessment`. Versions
 4/5/6 are checked by their installed structural validator, including the exact
 semantics identity. Historical versions 1/2 have metadata and identity checks,
 not complete validation of every legacy node rule. Unknown versions, missing
@@ -370,11 +394,16 @@ function identities and malformed v4/v5/v6 IR return exit 2.
 These checks do not establish source correspondence or authenticate the historical
 producer.
 
-The JSON report preserves the component artifacts rather than flattening away
-meaning. Source revisions/dirty state, exact profiles and toolchain, typed
-contracts, source-located diagnostics/obligations, internal dependency states,
-trusted components and external assumptions remain in the original artifact
-fields. Text output shows separate annotation/proof counts and explicit profile statuses,
+The JSON report (`summarize`) and unified combiner (`combine_reports`) preserve
+component provenance rather than flattening away meaning: `source_revision`,
+`source_dirty`, `profile`, `declared_profiles`, `examined_profiles`,
+`unexamined_profiles`, `trusted_assumptions` (`trusted_components` and
+`external_assumptions`), `obligation_locations`, `dependency_status`, and
+optional `async_assessment`, `preservation_summary`, `codegen_bridge` and
+`abi_boundaries`. Annotation readiness (`pending`/`ready`) and coverage
+(`proof_status: "unproved"`) never promote to `proved`, and safety verification
+never discharges progress (`progress.discharged_by_safety: false`). Text output
+shows separate annotation/proof counts and explicit profile statuses,
 coverage/baseline summaries, incremental cache/metrics counts when present,
 then each target's source/revision, outcome, assumptions, dependency closure,
 check statuses and generated obligation paths. The JSON preserves the complete

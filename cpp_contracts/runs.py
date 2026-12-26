@@ -43,6 +43,17 @@ def write_json(path, value):
             temporary.unlink(missing_ok=True)
 
 
+def _terminal_seal(manifest):
+    return fingerprint({
+        "command": manifest.get("command"),
+        "source_root": manifest.get("source_root"),
+        "started": manifest.get("started"),
+        "state": manifest.get("state"),
+        "exit_code": manifest.get("exit_code"),
+        "finished": manifest.get("finished"),
+    })
+
+
 class Run:
     """A fresh directory is required even when an earlier attempt failed.
 
@@ -69,6 +80,8 @@ class Run:
         write_json(self.directory / "run.json", self.manifest)
 
     def add(self, name, value):
+        if self.manifest.get("state") != "running":
+            raise RunError("cannot add artifacts after run termination")
         if Path(name).name != name or not name.endswith(".json") or name == "run.json":
             raise RunError("artifact must be a local JSON filename")
         path = self.directory / name
@@ -79,12 +92,16 @@ class Run:
         self.save()
 
     def finish(self, code):
+        if self.manifest.get("state") != "running":
+            raise RunError("cannot complete a run that is no longer running")
         if type(code) is not int or code not in {0, 1, 2}:
             raise RunError("invalid completed run exit code")
         self.manifest.update(state="completed", exit_code=code, finished=now())
+        self.manifest["terminal_seal"] = _terminal_seal(self.manifest)
         self.save()
 
     def fail(self, message, *, interrupted=False):
+        self.manifest.pop("terminal_seal", None)
         self.manifest.update(state="interrupted" if interrupted else "tool-error", exit_code=130 if interrupted else 2,
                              diagnostic=message, finished=now())
         self.save()
@@ -92,22 +109,37 @@ class Run:
 
 def load_run(directory):
     directory = Path(directory).resolve(strict=True)
-    manifest = read_json(directory / "run.json")
+    manifest_path = directory / "run.json"
+    if manifest_path.is_symlink():
+        raise RunError("run manifest must not be a symlink")
+    manifest = read_json(manifest_path)
     if type(manifest.get("schema_version")) is not int or manifest["schema_version"] != 1 or manifest.get("kind") != "contract-run":
         raise RunError("requires a schema-1 contract-run manifest")
     if manifest.get("state") not in {"running", "completed", "interrupted", "tool-error"}:
         raise RunError("unknown run state")
     if not isinstance(manifest.get("artifacts"), dict):
         raise RunError("run artifacts must be a filename-to-SHA256 object")
-    if manifest["state"] == "completed" and (type(manifest.get("exit_code")) is not int or manifest["exit_code"] not in {0, 1, 2}):
-        raise RunError("completed run has an invalid exit code")
-    if manifest["state"] == "running" and "exit_code" in manifest:
-        raise RunError("running run must not contain a completed exit code")
+    if manifest["state"] == "completed":
+        if type(manifest.get("exit_code")) is not int or manifest["exit_code"] not in {0, 1, 2}:
+            raise RunError("completed run has an invalid exit code")
+        if not isinstance(manifest.get("finished"), str) or not manifest["finished"]:
+            raise RunError("completed run lacks a completion timestamp")
+        if manifest.get("terminal_seal") != _terminal_seal(manifest):
+            raise RunError("completed run lacks a valid terminal seal")
+    if manifest["state"] == "running":
+        if "exit_code" in manifest:
+            raise RunError("running run must not contain a completed exit code")
+        if "finished" in manifest or "terminal_seal" in manifest:
+            raise RunError("running run must not contain terminal completion metadata")
     incomplete_codes = {"interrupted": 130, "tool-error": 2}
-    if manifest["state"] in incomplete_codes and (
-            type(manifest.get("exit_code")) is not int
-            or manifest["exit_code"] != incomplete_codes[manifest["state"]]):
-        raise RunError("incomplete run has an exit code inconsistent with its state")
+    if manifest["state"] in incomplete_codes:
+        if (type(manifest.get("exit_code")) is not int
+                or manifest["exit_code"] != incomplete_codes[manifest["state"]]):
+            raise RunError("incomplete run has an exit code inconsistent with its state")
+        if "terminal_seal" in manifest:
+            raise RunError("incomplete run must not carry a completed terminal seal")
+        if not isinstance(manifest.get("finished"), str) or not manifest["finished"]:
+            raise RunError("incomplete run lacks a termination timestamp")
     artifacts = {}
     for name, expected in manifest["artifacts"].items():
         if not isinstance(name, str) or Path(name).name != name or name == "run.json" or not name.endswith(".json"):
@@ -121,4 +153,14 @@ def load_run(directory):
             validate_reference(artifacts[name], directory)
     if manifest["state"] == "completed" and not artifacts:
         raise RunError("completed run contains no result artifact")
+    return manifest, artifacts
+
+
+def require_completed_run(directory, *, require_success=False):
+    """Fail closed if a run is incomplete, interrupted, errored, or failed."""
+    manifest, artifacts = load_run(directory)
+    if manifest["state"] != "completed":
+        raise RunError(f"incomplete run ({manifest['state']}) cannot be presented as a completed report")
+    if require_success and manifest["exit_code"] != 0:
+        raise RunError(f"failed run (exit {manifest['exit_code']}) cannot be presented as a successful report")
     return manifest, artifacts

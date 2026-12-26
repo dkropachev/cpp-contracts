@@ -33,6 +33,8 @@ SOURCE_FILES = ("test_inventory_instantiated.py", "test_inventory.py", "test_con
     "test_cli.py", "test_cli_options.py", "test_cli_suites.py", "test_cli_durable.py", "test_suites.py",
     "test_borrowed_paths.py", "test_borrowed_updates.py", "test_member.py", "test_automatic.py", "test_local_memory.py", "test_base_order.py", "test_lifetime_entry.py", "test_lifetime_admissibility.py",
     "test_shared_interface.py", "test_shared_cpp_adapter.py", "test_incremental_verification.py",
+    "test_coverage_policy_complete.py", "test_async_end_to_end.py", "test_preservation_complete.py",
+    "test_codegen_complete.py", "test_composition_complete.py", "test_cli_reports_ci_complete.py",
     "test_reports.py", "test_proof_resources.py", "test_cli_process.py", "test_ci_runner.py", "test_cli_proof_auxiliary.py")
 FULL_PROOF_FILES = ("test_getter_proof.py", "test_composition_native.py", "test_pilot.py", "test_verification.py", "test_verification_resources.py", "test_verification_selection.py",
     "test_verification_evidence.py", "test_cli_proof.py", "test_native_capture.py", "test_native_query.py",
@@ -86,7 +88,10 @@ SUITES = {"source": SOURCE_FILES, "proof": ("test_cli_proof.py", "test_verificat
 SUPPORT = {"source": ("contract_fixture.py", "cli_process.py", "isolated_case.py", "test_cli_proof.py",
                "fixtures/coverage/api.cc", "fixtures/coverage/api.hh", "fixtures/contracts/api.cc", "fixtures/contracts/api.hh",
                "fixtures/verification/driver.cc", "fixtures/verification/src/cases.cc",
-               "fixtures/lifetime-borrowed/src/cases.cc", "fixtures/reports/lifetime-v4.json.gz"),
+               "fixtures/lifetime-borrowed/src/cases.cc", "fixtures/reports/lifetime-v4.json.gz",
+               "fixtures/asynchronous/e2e/async_scenarios.cc", "fixtures/asynchronous/e2e/async_scenarios.cc.contracts.hpp",
+               "fixtures/asynchronous/e2e/async_scenarios.hh", "fixtures/asynchronous/e2e/trace_driver.cc",
+               "fixtures/asynchronous/e2e/unsupported_scheduling.cc", "fixtures/asynchronous/e2e/unsupported_scheduling.cc.contracts.hpp"),
            "proof": ("cli_process.py", "test_composition_native.py", "test_codegen_native.py", "fixtures/codegen/observable.cc"), "full": ("cli_process.py", "test_getter_mir.py")}
 
 
