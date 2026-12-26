@@ -56,3 +56,41 @@ class CursorTests(unittest.TestCase):
             bad["unit_fingerprint"] = unit_fingerprint(bad)
             with self.assertRaisesRegex(SharedSchemaError, "prefix or suffix"):
                 validate_unit(bad)
+
+    def test_reader_paths_keep_branches_arguments_and_return_origins(self):
+        source = """
+pub fn take<const N: usize>(buf: &mut &[u8]) -> Result<[u8; N], Error> {
+    let (a, b) = buf.split_first_chunk().ok_or(Error::Short)?;
+    *buf = b;
+    Ok(*a)
+}
+pub fn number(buf: &mut &[u8]) -> Result<i32, Error> {
+    take(buf).map(i32::from_be_bytes)
+}
+pub fn stale<'a>(buf: &mut &'a [u8]) -> &'a [u8] {
+    let (_, b) = buf.split_first_chunk::<1>().unwrap();
+    *buf = b;
+    *buf
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            manifest = make_workspace(root)
+            (root / "src/lib.rs").write_text("pub enum Error { Short }\n" + source)
+            data = extract_rust_shared_input(manifest, package="machine_widths", include_uncontracted=True,
+                                             target_dir=root / "target")
+            receipts = {u["qualified_name"].split("::")[-1]: u["source_receipt"]
+                        for u in data["profiles"][0]["units"]}
+            success, failure = receipts["take"]["reader_paths"]
+            self.assertEqual(success["events"][0]["constants"], ["N"])
+            self.assertEqual(success["events"][-1]["advance"]["index"], 1)
+            self.assertEqual(success["return"]["fields"][0]["copy"]["index"], 0)
+            self.assertEqual(failure["events"][-2], {"match": 2, "variant": "Break"})
+            self.assertFalse(any("advance" in event for event in failure["events"]))
+            number, = receipts["number"]["reader_paths"]
+            call, convert = number["events"]
+            self.assertEqual(call["def_hash"], receipts["take"]["def_hash"])
+            self.assertEqual(call["constants"], ["4"])
+            self.assertEqual(convert["args"][0], 0)
+            self.assertTrue(convert["args"][1]["function"].endswith("::from_be_bytes"))
+            self.assertIsNone(receipts["stale"]["reader_paths"])

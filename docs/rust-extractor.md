@@ -247,3 +247,15 @@ origins and more than 4096 block visits disable this observation. It covers
 normal successors only and does not prove what other calls do, what the
 new variant contains, or how the mutex orders separate threads. Paths are
 bound to the compiler receipt and do not confer a scalar proof verdict.
+
+### Byte reader paths
+
+For an acyclic function taking one mutable reference to a shared byte
+slice, the optional `reader_paths` observation enumerates normal returns.
+Each path records calls with compiler identities, const arguments and
+operands, discriminant choices, explicit cursor writes and the returned
+expression. Integer references point to earlier call events by zero-based
+index. An input dereference after a cursor call or write, an unsupported
+statement, a cycle or exhaustion of the 256-block exploration budget
+discards the entire observation. Calls remain symbolic. Matching a path
+does not prove the library semantics, panic freedom or a scalar contract.
