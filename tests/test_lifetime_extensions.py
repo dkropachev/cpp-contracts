@@ -357,6 +357,25 @@ class TemplateSpecializationTests(unittest.TestCase):
                     arguments=[{"index": 0, "kind": bad_kind, "canonical_type": "int"}],
                     location=LOC, extent=SOURCE, buffer={"path": "src/unit.cc", "sha256": BUF_HASH},
                 )
+        # Member function template specialization with empty arguments must fail closed.
+        with self.assertRaises(IRError):
+            build_specialization_receipt(
+                specialization_kind="class-template-member-specialization",
+                canonical_id="clang:sharded_invoke",
+                specialization_usr="c:@S@sharded>#$@S@Svc@F@invoke_on#",
+                qualified_name="seastar::sharded::invoke_on",
+                primary_template={"id": "clang:ft", "usr": "c:@FT@invoke_on", "qualified_name": "invoke_on",
+                                  "kind": "FunctionTemplate", "location": LOC, "extent": SOURCE},
+                owner_specialization={
+                    "id": "rec:sharded", "usr": "c:@S@sharded>#$@S@Svc", "cpp": "sharded<Svc>",
+                    "primary_template_usr": "c:@ST@sharded",
+                    "arguments": [{"index": 0, "kind": "type", "canonical_type": "Svc",
+                                   "type_kind": 105, "declaration_usr": "c:@S@Svc", "size_bytes": 8, "align_bytes": 8}],
+                    "location": LOC, "extent": SOURCE,
+                },
+                arguments=[],
+                location=LOC, extent=SOURCE, buffer={"path": "src/unit.cc", "sha256": BUF_HASH},
+            )
 
 
 class SubobjectLifetimeTests(unittest.TestCase):
@@ -1253,6 +1272,147 @@ class UnwindingBoundaryTests(unittest.TestCase):
             _, _, mem = _check_correspondence(self, report, "ne_term", input_values=[choice])
             self.assertEqual(mem[0], 3)
         self.assertEqual(execute_source(report, "c++23-dev", "ne_term", [])["outcome"]["kind"], "terminate")
+
+    def test_mixed_caught_and_uncaught_throws_with_inner_and_outer_guards(self):
+        rec = self._record_type()
+        b = _Builder("mixed_try")
+
+        def make_construct(var_name):
+            var = {"id": f"mixed_try/{var_name}", "name": var_name, "type": rec, "source": SOURCE}
+            ref_ctor = b.node("record-reference", type_=rec, variable=var["id"])
+            ref_dtor_recv = b.node("record-reference", type_=rec, variable=var["id"])
+            ref_dtor_arg = b.node("record-reference", type_=rec, variable=var["id"])
+            inv = b.node("call", type_=VOID, target="clang:Guard_ctor", arguments=[ref_ctor],
+                         outcomes=["normal"], evaluation="pure-arguments")
+            dtor_call = b.node("call", type_=VOID, target="clang:Guard_dtor", arguments=[ref_dtor_arg],
+                               outcomes=["normal"], evaluation="pure-arguments")
+            cleanup = b.node("destroy", type_=VOID, receiver=ref_dtor_recv, invocation=dtor_call,
+                             requires=["record-alive", "destructor-not-already-started"])
+            return b.node("construct", variable=var, invocation=inv, cleanup=cleanup,
+                          partial_construction="recursive-completed-subobjects")
+
+        c_outer = make_construct("g_outer")
+        c_inner = make_construct("g_inner")
+        thr_caught = b.node("throw", value=b.lit(1, U32), exception_type=U32,
+                            outcomes=["exception", "terminate-on-exception-storage-failure"],
+                            lifetime={"begin": "after-payload-evaluation", "end": "after-last-handler", "representation": "scalar-payload"})
+        thr_uncaught = b.node("throw", value=b.lit(2, U64), exception_type=U64,
+                              outcomes=["exception", "terminate-on-exception-storage-failure"],
+                              lifetime={"begin": "after-payload-evaluation", "end": "after-last-handler", "representation": "scalar-payload"})
+        h_u32 = b.node("catch", variable={"id": "mixed_try/e", "name": "e", "type": U32, "source": SOURCE},
+                       exception_type=U32, body=b.scope(b.ret(b.lit(10))))
+        fn = {
+            "id": "mixed_try", "parameters": [], "result_type": U64, "noexcept": False,
+            "body": b.scope(
+                c_outer,
+                b.node("try",
+                       body=b.scope(
+                           c_inner,
+                           b.node("if", condition=b.lit(1, BOOL),
+                                  then=b.scope(b.node("evaluate", expression=thr_caught)),
+                                  **{"else": b.scope(b.node("evaluate", expression=thr_uncaught))}),
+                       ),
+                       handlers=[h_u32]),
+                b.ret(b.lit(0)),
+            ),
+        }
+        fns = {"clang:Guard_ctor": {"id": "clang:Guard_ctor", "noexcept": True, "body": None},
+               "clang:Guard_dtor": {"id": "clang:Guard_dtor", "noexcept": True, "body": None}}
+        graph = extract_unwinding_graph(fn, functions_by_id=fns)
+        # Caught throw only requires inner cleanup; uncaught throw requires inner then outer cleanup.
+        self.assertEqual([c["cleanup_node"] for c in graph["required_cleanups_by_site"][thr_caught["id"]]],
+                         [c_inner["cleanup"]["id"]])
+        self.assertEqual([c["cleanup_node"] for c in graph["required_cleanups_by_site"][thr_uncaught["id"]]],
+                         [c_inner["cleanup"]["id"], c_outer["cleanup"]["id"]])
+        res = check_unwinding_obligations(fn, functions_by_id=fns, graph=graph)
+        self.assertEqual(res["status"], "checked")
+        self.assertEqual(res["violations"], [])
+
+        # Negative control: injecting a spurious cleanup-unwind edge fails closed!
+        spurious = copy.deepcopy(graph)
+        spurious["edges"].append({
+            "id": "mixed_try/edge/spurious", "kind": "cleanup-unwind",
+            "from": thr_caught["id"], "to": c_outer["cleanup"]["id"],
+            "source": SOURCE, "reason": "spurious", "cleanup": None,
+        })
+        spurious["fingerprint"] = digest({k: v for k, v in spurious.items() if k != "fingerprint"})
+        res_spurious = check_unwinding_obligations(fn, functions_by_id=fns, graph=spurious)
+        self.assertEqual(res_spurious["status"], "violated")
+        self.assertIn("unexpected-cleanup-on-unwind", {v["kind"] for v in res_spurious["violations"]})
+
+    def test_try_thrown_hooks_and_while_loop_three_hook_move_chain(self):
+        # 1. Hook linked before a throw and unlinked later on the normal path of a try body MUST be flagged
+        #    on throws inside catch AND after try/catch!
+        b = _Builder("try_hook_leak")
+        call_may_throw = b.node("evaluate", expression=b.node(
+            "call", type_=VOID, target="clang:may_throw", arguments=[],
+            outcomes=["normal", "exception"], evaluation="pure-arguments",
+        ))
+        thr_in_catch = b.node("throw", value=b.lit(1, U32), exception_type=U32,
+                              outcomes=["exception", "terminate-on-exception-storage-failure"],
+                              lifetime={"begin": "after-payload-evaluation", "end": "after-last-handler", "representation": "scalar-payload"})
+        thr_after = b.node("throw", value=b.lit(2, U32), exception_type=U32,
+                           outcomes=["exception", "terminate-on-exception-storage-failure"],
+                           lifetime={"begin": "after-payload-evaluation", "end": "after-last-handler", "representation": "scalar-payload"})
+        catch_all = b.node("catch", variable=None, exception_type=None,
+                           body=b.scope(
+                               b.node("if", condition=b.lit(1, BOOL),
+                                      then=b.scope(b.node("evaluate", expression=thr_in_catch)),
+                                      **{"else": None}),
+                           ))
+        fn = {
+            "id": "try_hook_leak", "parameters": [], "result_type": U64, "noexcept": False,
+            "body": b.scope(
+                b.node("intrusive-list-init", list="q"),
+                b.node("intrusive-hook-init", hook="h1", link_mode="safe-link"),
+                b.node("try",
+                       body=b.scope(
+                           b.node("intrusive-link", list="q", hook="h1", requires=["list-alive", "hook-alive", "hook-unlinked"]),
+                           call_may_throw,
+                           b.node("intrusive-unlink", list="q", hook="h1", requires=["list-alive", "hook-alive", "hook-linked-to-list"]),
+                       ),
+                       handlers=[catch_all]),
+                b.node("evaluate", expression=thr_after),
+                b.ret(b.lit(0)),
+            ),
+        }
+        res = check_unwinding_obligations(fn)
+        self.assertEqual(res["status"], "violated")
+        flagged_by_site = {v["throwing_node"]: v["hooks"] for v in res["violations"]
+                           if v["kind"] == "dangling-intrusive-hook-on-unwind"}
+        self.assertIn(thr_in_catch["id"], flagged_by_site)
+        self.assertEqual(flagged_by_site[thr_in_catch["id"]], ["h1"])
+        self.assertIn(thr_after["id"], flagged_by_site)
+        self.assertEqual(flagged_by_site[thr_after["id"]], ["h1"])
+
+        # 2. 3-hook while-loop move chain (h3 <- h2; h2 <- h1; link h1) requires >2 iterations to converge!
+        b2 = _Builder("while_3hook")
+        thr_post = b2.node("throw", value=b2.lit(5, U32), exception_type=U32,
+                           outcomes=["exception", "terminate-on-exception-storage-failure"],
+                           lifetime={"begin": "after-payload-evaluation", "end": "after-last-handler", "representation": "scalar-payload"})
+        fn2 = {
+            "id": "while_3hook", "parameters": [], "result_type": U64, "noexcept": False,
+            "body": b2.scope(
+                b2.node("intrusive-list-init", list="q"),
+                b2.node("intrusive-hook-init", hook="h1", link_mode="safe-link"),
+                b2.node("intrusive-hook-init", hook="h2", link_mode="safe-link"),
+                b2.node("intrusive-hook-init", hook="h3", link_mode="safe-link"),
+                b2.node("while", condition=b2.lit(1, BOOL),
+                        body=b2.scope(
+                            b2.node("intrusive-hook-move", dst="h3", src="h2", requires=["src-alive", "dst-alive", "dst-unlinked"]),
+                            b2.node("intrusive-hook-move", dst="h2", src="h1", requires=["src-alive", "dst-alive", "dst-unlinked"]),
+                            b2.node("intrusive-link", list="q", hook="h1", requires=["list-alive", "hook-alive", "hook-unlinked"]),
+                        )),
+                b2.node("evaluate", expression=thr_post),
+                b2.ret(b2.lit(0)),
+            ),
+        }
+        res2 = check_unwinding_obligations(fn2)
+        self.assertEqual(res2["status"], "violated")
+        post_v = [v for v in res2["violations"]
+                  if v["kind"] == "dangling-intrusive-hook-on-unwind" and v["throwing_node"] == thr_post["id"]]
+        self.assertEqual(len(post_v), 1)
+        self.assertEqual(post_v[0]["hooks"], ["h1", "h2", "h3"])
 
 
 if __name__ == "__main__":

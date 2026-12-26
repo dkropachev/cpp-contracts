@@ -88,10 +88,10 @@ jobs:
           import unittest
           suite = unittest.TestLoader().loadTestsFromName('test_lifetime_extensions')
           count = suite.countTestCases()
-          if count != 23:
-              raise ValueError(f'expected 23 pure extension tests, found {count}')
+          if count != 25:
+              raise ValueError(f'expected 25 pure extension tests, found {count}')
           result = unittest.TextTestRunner(verbosity=2).run(suite)
-          if not (result.wasSuccessful() and result.testsRun == 23 and not result.skipped
+          if not (result.wasSuccessful() and result.testsRun == 25 and not result.skipped
                   and not result.expectedFailures and not result.unexpectedSuccesses):
               raise SystemExit(1)
           PY

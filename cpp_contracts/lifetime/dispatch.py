@@ -301,10 +301,11 @@ def assess_dispatch_obligations(function):
     """Audit every virtual/callback dispatch in a function without introducing silent axioms.
 
     Returns an inspectable report distinguishing:
-    - `checked-closed`: every dispatch has a closed proved override/implementation binding.
+    - `no-dispatch`: function contains no contract-abstracted virtual/callback dispatch.
     - `conditional`: every dispatch has a valid contract and satisfies frame/reentrancy guards,
       but relies on explicit unresolved assumptions (`used_as_axiom=False`).
-    - `rejected`: a contract is missing/withdrawn or reentrancy/frame-aliasing fails closed.
+    - `rejected`: a contract is missing/withdrawn, has a nonempty modifies footprint, or
+      reentrancy/frame-aliasing fails closed.
     """
     body = function.get("body")
     dispatches = [node for node in walk_nodes(body) if node["op"] in DISPATCH_OPS] if body else []

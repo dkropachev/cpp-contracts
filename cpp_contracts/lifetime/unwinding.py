@@ -174,12 +174,14 @@ def extract_unwinding_graph(function, *, functions_by_id=None):
                     # catch(...) definitely catches any exception.
                     add_edge("catch-handle", current, handler["id"],
                              source=handler["source"], reason=reason)
+                    try_entry["thrown_hooks"].update(linked_hooks)
                     definitely_caught = True
                     break
                 if thrown_type is not None:
                     if h_type == thrown_type:
                         add_edge("catch-handle", current, handler["id"],
                                  source=handler["source"], reason=reason)
+                        try_entry["thrown_hooks"].update(linked_hooks)
                         definitely_caught = True
                         break
                     # Known thrown type does not match this typed handler; try next handler.
@@ -187,6 +189,7 @@ def extract_unwinding_graph(function, *, functions_by_id=None):
                 # Unknown/polymorphic thrown type: handler may catch, but cannot definitely stop unwinding.
                 add_edge("catch-handle", current, handler["id"],
                          source=handler["source"], reason=reason)
+                try_entry["thrown_hooks"].update(linked_hooks)
             if definitely_caught:
                 break
 
@@ -278,15 +281,18 @@ def extract_unwinding_graph(function, *, functions_by_id=None):
         if op == "try":
             handlers = node.get("handlers", [])
             entry_hooks = set(linked_hooks)
+            try_entry = None
             if handlers:
-                handler_stack.append({
+                try_entry = {
                     "handlers": [
                         {"id": h["id"], "exception_type": copy.deepcopy(h.get("exception_type")),
                          "source": h["source"]}
                         for h in handlers
                     ],
                     "scope_depth": len(scope_stack),
-                })
+                    "thrown_hooks": set(),
+                }
+                handler_stack.append(try_entry)
             try:
                 body_hooks = set(entry_hooks)
                 scan_statement(node["body"], scope_stack, handler_stack, body_hooks)
@@ -294,8 +300,10 @@ def extract_unwinding_graph(function, *, functions_by_id=None):
                 if handlers:
                     handler_stack.pop()
             merged_hooks = set(body_hooks)
-            # Handlers may be entered from any point in the try body (conservatively entry_hooks | body_hooks).
-            handler_entry = entry_hooks | body_hooks
+            # Handlers may be entered from any throwing point inside the try body (including hooks
+            # linked before a throw and unlinked later on the normal path).
+            thrown_hooks = try_entry["thrown_hooks"] if try_entry is not None else set()
+            handler_entry = entry_hooks | body_hooks | thrown_hooks
             for handler in handlers:
                 h_hooks = set(handler_entry)
                 scan_statement(handler["body"], scope_stack, handler_stack, h_hooks)
@@ -315,16 +323,20 @@ def extract_unwinding_graph(function, *, functions_by_id=None):
             linked_hooks.update(then_hooks | else_hooks)
             return
         if op == "while":
-            # Monotone fixed-point over may-linked hooks across loop iterations.
-            scan_expression(node["condition"], scope_stack, handler_stack, linked_hooks)
-            after_first = set(linked_hooks)
-            scan_statement(node["body"], scope_stack, handler_stack, after_first)
-            if not after_first <= linked_hooks:
-                linked_hooks.update(after_first)
+            # True monotone fixed point over may-linked hooks across arbitrary loop iterations.
+            while True:
+                before = set(linked_hooks)
                 scan_expression(node["condition"], scope_stack, handler_stack, linked_hooks)
-                after_second = set(linked_hooks)
-                scan_statement(node["body"], scope_stack, handler_stack, after_second)
-                linked_hooks.update(after_second)
+                iter_hooks = set(linked_hooks)
+                loop_frame = {"kind": "loop-iteration", "cleanups": []}
+                scope_stack.append(loop_frame)
+                try:
+                    scan_statement(node["body"], scope_stack, handler_stack, iter_hooks)
+                finally:
+                    scope_stack.pop()
+                linked_hooks.update(iter_hooks)
+                if linked_hooks == before:
+                    break
             return
         if op == "construct":
             scan_expression(node["invocation"], scope_stack, handler_stack, linked_hooks)
@@ -444,38 +456,35 @@ def check_unwinding_obligations(function, *, functions_by_id=None, graph=None, c
     actual = expected if graph is None else validate_unwinding_graph(graph, function=function)
     violations = []
 
-    actual_edges_by_from = {}
-    actual_edge_keys = set()
-    for edge in actual["edges"]:
-        actual_edges_by_from.setdefault(edge["from"], []).append(edge)
-        actual_edge_keys.add((edge["kind"], edge["from"], edge["to"]))
+    actual_edge_keys = {(edge["kind"], edge["from"], edge["to"]) for edge in actual["edges"]}
+    expected_edge_keys = {(edge["kind"], edge["from"], edge["to"]) for edge in expected["edges"]}
 
-    # 1. Verify every throwing site has every required cleanup edge in exact reverse order.
+    # 1. Verify every throwing site's required cleanup chain edge-by-edge (without greedy traversal
+    #    that could cross into a different throwing site's outer cleanup chain).
     for site in expected["throwing_sites"]:
         site_id = site["node"]
         required_cleanups = expected["required_cleanups_by_site"].get(site_id, [])
         observed_cleanups = []
-        current = site_id
-        visited = set()
-        while current not in visited:
-            visited.add(current)
-            next_cleanup = [e for e in actual_edges_by_from.get(current, [])
-                            if e["kind"] in {"cleanup-unwind", "partial-construct-rollback"}]
-            if not next_cleanup:
-                break
-            edge = next_cleanup[0]
-            observed_cleanups.append(edge["to"])
-            current = edge["to"]
+        missing_cleanups = []
+        prev = site_id
+        for cleanup in required_cleanups:
+            exp_kind = ("partial-construct-rollback" if cleanup["kind"] == "constructor-subobject"
+                        else "cleanup-unwind")
+            cid = cleanup["cleanup_node"]
+            if (exp_kind, prev, cid) in actual_edge_keys:
+                observed_cleanups.append(cid)
+            else:
+                missing_cleanups.append(cid)
+            prev = cid
         expected_ids = [c["cleanup_node"] for c in required_cleanups]
-        if observed_cleanups != expected_ids:
-            missing = [cid for cid in expected_ids if cid not in observed_cleanups]
+        if missing_cleanups:
             violations.append({
                 "kind": "dropped-cleanup-on-unwind",
                 "throwing_node": site_id,
                 "source": site["source"],
                 "expected_cleanups": expected_ids,
                 "observed_cleanups": observed_cleanups,
-                "missing_cleanups": missing,
+                "missing_cleanups": missing_cleanups,
                 "reason": "required destructor/rollback cleanup missing or reordered on throwing path",
             })
 
@@ -490,6 +499,20 @@ def check_unwinding_obligations(function, *, functions_by_id=None, graph=None, c
                     "source": site["source"],
                     "hooks": uncleaned_hooks,
                     "reason": "linked safe-link intrusive hook lacks unlink cleanup along throwing path",
+                })
+
+    # Reject any unexpected/spurious cleanup edges in actual not present in expected.
+    for edge in actual["edges"]:
+        if edge["kind"] in {"cleanup-unwind", "partial-construct-rollback"}:
+            key = (edge["kind"], edge["from"], edge["to"])
+            if key not in expected_edge_keys:
+                violations.append({
+                    "kind": "unexpected-cleanup-on-unwind",
+                    "edge": edge["id"],
+                    "from": edge["from"],
+                    "to": edge["to"],
+                    "source": edge["source"],
+                    "reason": "unexpected or reordered cleanup edge in unwinding graph",
                 })
 
     # 3. Verify EVERY required non-normal unwinding/termination/handler edge in expected exists in actual.

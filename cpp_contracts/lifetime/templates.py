@@ -291,6 +291,8 @@ def validate_specialization_receipt(receipt, *, expected_arguments=None, expecte
         if receipt["owner_specialization"] is None:
             raise IRError("class template member specialization requires owner specialization")
         _validate_owner_specialization(receipt["owner_specialization"])
+        if receipt["primary_template"]["kind"] == "FunctionTemplate" and not receipt["arguments"]:
+            raise IRError("member function template specialization requires concrete arguments")
     else:
         if receipt["owner_specialization"] is not None:
             raise IRError("non-member specialization must not carry owner specialization")
