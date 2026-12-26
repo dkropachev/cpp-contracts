@@ -581,8 +581,34 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         ("requires", Json::Arr(vec![])),
                         ("outcomes", Json::Arr(vec![Json::Str("normal".into())])),
                     ])))
+                } else if let TyKind::Uint(kind) = target_ty.kind() {
+                    let width = kind.bit_width().unwrap_or(self.tcx.data_layout.pointer_size().bits());
+                    let source = span_to_json(self.tcx, span);
+                    let mask = Json::obj(vec![
+                        ("id", Json::Str(self.fresh_id())),
+                        ("op", Json::Str("literal".into())),
+                        ("source", source.clone()),
+                        ("type", ty_j.clone()),
+                        ("value", Json::Uint(u128::MAX >> (128 - width))),
+                    ]);
+                    Ok(SymVal::Expr(Json::obj(vec![
+                        ("id", Json::Str(self.fresh_id())),
+                        ("op", Json::Str("binary".into())),
+                        ("source", source),
+                        ("type", ty_j.clone()),
+                        ("operator", Json::Str("^".into())),
+                        ("left", operand),
+                        ("right", mask),
+                        ("domain", Json::obj(vec![
+                            ("arithmetic", Json::Str("machine".into())),
+                            ("type", ty_j),
+                            ("overflow", Json::Str("not-applicable".into())),
+                        ])),
+                        ("requires", Json::Arr(vec![])),
+                        ("outcomes", Json::Arr(vec![Json::Str("normal".into())])),
+                    ])))
                 } else {
-                    Err(format!("bitwise not on non-bool type `{target_ty}` is unsupported"))
+                    Err(format!("bitwise not on `{target_ty}` is unsupported"))
                 }
             }
             Rvalue::UnaryOp(UnOp::Neg, op) if matches!(target_ty.kind(), TyKind::Int(_)) => {

@@ -777,8 +777,9 @@ from std.Path use ◌≡◌
     needs_bit_laws = any(token in serialized for token in ("(mask ", "(union_bits ", "(xor_bits ", "(arithmetic_right "))
     needs_bit_laws |= "bit_" in pre or "bit_" in post
     absorption = "(bit_and (bit_or " in post or ("(union_bits " in serialized and "(bit_and (state_" in post)
+    clearing = "(mask (union_bits " in serialized and "(xor_bits " in serialized
     obligations = imports
-    if absorption:
+    if absorption or clearing:
         obligations += "from native.Bits use eq_of_test_bit-eq, digit_laws\n"
     if needs_bit_laws:
         obligations += "from native.Bits use bit_laws\n"
@@ -787,6 +788,12 @@ from std.Path use ◌≡◌
     if absorption:
         obligations += """absorption : (x y : ℕ) → bit_and (bit_or x y) y ≡ y
 absorption x y = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
+
+"""
+    if clearing:
+        obligations += """clear_flags : (x y m : ℕ) → bit_and (bit_or x y) (bit_xor y m) ≡
+  bit_or (bit_xor (bit_and x m) (bit_and (bit_and x y) m)) (bit_xor y (bit_and y m))
+clear_flags x y m = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
 
 """
     quantification = binders + " → " if binders else ""
@@ -798,8 +805,9 @@ absorption x y = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
     obligations += f"source_contract : {quantification}{assumptions} → {conclusion}\n"
     lhs = f"source_contract {arguments} {hypotheses}".strip()
     tactic = "grind bit_laws" if needs_bit_laws else "grind"
-    if absorption:
-        tactic = "grind (bit_laws, absorption)"
+    if absorption or clearing:
+        laws = ["bit_laws"] + (["absorption"] if absorption else []) + (["clear_flags"] if clearing else [])
+        tactic = "grind (" + ", ".join(laws) + ")"
     if count:
         tactic = f"({count[1]}, {tactic})"
     obligations += f"{lhs} = {tactic}\n"

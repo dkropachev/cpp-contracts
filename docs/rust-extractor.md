@@ -45,7 +45,9 @@ the extractor uses a dedicated `cpp-contracts-target` child for its builds.
 - The scalar backend accepts signed and unsigned integer parameters and results
   from 8 through 128 bits, including `isize` and `usize`. The compiler target determines the pointer width. Bodies
   may use boolean expressions, comparisons, branches, integer casts, bitwise
-  `&`, `|`, `^` and explicit wrapping addition, subtraction and multiplication.
+  `&`, `|`, `^`, unsigned complement and explicit wrapping addition,
+  subtraction and multiplication. Complement uses a mask with one bit set
+  for every bit in the target width.
 - When rustc emits checked arithmetic, the extractor binds the
   overflow flag to its tuple and preserves the assertion as a control-flow
   guard. Every path allowed by the precondition must complete without panic,

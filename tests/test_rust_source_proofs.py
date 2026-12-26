@@ -35,6 +35,9 @@ pub fn wrong_count(n: u32) -> u32 {
     i
 }
 
+#[contract(requires((word & tag) == 0), ensures(result == word))]
+pub fn preserve_word(word: u64, tag: u64) -> u64 { (word | tag) & !tag }
+
 pub struct Config { count: std::num::NonZeroU16 }
 
 #[contract(ensures(result == x.cast_unsigned() % config.count && result < config.count))]
@@ -187,7 +190,7 @@ class RustSourceProofTests(unittest.TestCase):
                 driver_binary=ROOT / "rust/driver/target/debug/cpp-contracts-rustc-driver",
             )
             units = bundle["profiles"][0]["units"]
-            self.assertEqual(len(units), 26)
+            self.assertEqual(len(units), 27)
             for unit in units:
                 name = unit["qualified_name"].split("::")[-1]
                 with self.subTest(name=name):
