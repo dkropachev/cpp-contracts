@@ -442,7 +442,7 @@ def extract_rust_shared_input(
             metadata_sha = decoded["metadata_sha256"]
             contract = typecheck_rust_contract(decoded, fn["parameters"], fn["result_type"], fn["source"],
                                                pointer_width=raw["pointer_width"], atomic_event=fn["atomic_event"],
-                                               cursor_split=fn["cursor_split"])
+                                               cursor_split=fn["cursor_split"], projections=fn["projections"])
 
         target_id = "rustc:" + canonical_digest({
             "crate_name": fn["crate_name"],

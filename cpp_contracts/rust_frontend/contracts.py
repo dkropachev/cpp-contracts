@@ -413,10 +413,11 @@ def parse_rust_contract_expr(text, symbols, *, phase="ensures", pointer_width=No
     return _RustExprParser(text, symbols, phase=phase, pointer_width=pointer_width).parse()
 
 
-def typecheck_rust_contract(decoded_meta, parameters, result_type, source_span, *, pointer_width=None, atomic_event=None, cursor_split=None):
+def typecheck_rust_contract(decoded_meta, parameters, result_type, source_span, *, pointer_width=None, atomic_event=None, cursor_split=None, projections=()):
     """Type-check decoded inline contract clauses against the compiler-resolved Rust signature."""
     symbols = {p["name"]: p["type"] for p in parameters if p["name"]}
-    symbols["result"] = result_type
+    if result_type["kind"] != "unit":
+        symbols["result"] = result_type
 
     req_clauses = decoded_meta["requires"] or ["true"]
     ens_clauses = decoded_meta["ensures"]
@@ -440,8 +441,11 @@ def typecheck_rust_contract(decoded_meta, parameters, result_type, source_span, 
     order = decoded_meta.get("ordering")
     models = {"atomic_ordering": order} if order else {}
     footprint = "atomic-input" if atomic_event else "exclusive-input"
-    def modified_name(name):
-        return name + ".len" if cursor_split else name
+
+    records = {p["bindings"][0]["name"].split(".")[0]: [b["name"] for b in p["bindings"]]
+               for p in projections if p["exclusive"]}
+    updates = [field for name in decoded_meta.get("modifies", [])
+               for field in records.get(name, [name + ".len" if cursor_split else name])]
 
     return {
         "status": "ready",
@@ -451,7 +455,7 @@ def typecheck_rust_contract(decoded_meta, parameters, result_type, source_span, 
             "throws": [{"op": "literal", "type": BOOL, "value": False}],
             "panics": "forbidden",
         },
-        "modifies": [{"op": footprint, "name": modified_name(name)} for name in decoded_meta.get("modifies", [])]
+        "modifies": [{"op": footprint, "name": field} for field in updates]
                     or [{"op": "empty-footprint"}],
         "models": models,
         "proof": None,

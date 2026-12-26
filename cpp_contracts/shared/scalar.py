@@ -60,7 +60,7 @@ def rattle_type(type_):
 def _boundary_type(ty):
     # Booleans are represented by bits in the interpreter. Use byte arguments
     # with explicit normalization in Rattle so the model equality is total.
-    return "u8" if ty["kind"] == "bool" else rattle_type(ty)
+    return "u8" if ty["kind"] in ("bool", "unit") else rattle_type(ty)
 
 
 def shared_scalar_identity():
@@ -104,7 +104,9 @@ def _check_scalar_boundary(unit, callee_proofs=None):
             return is_machine_scalar(ty) or ty["kind"] == "bool"
         return is_unsigned_scalar(ty)
 
-    if not supported(unit["result_type"]) or any(not supported(p["type"]) for p in unit["parameters"]):
+    state_only = (unit["language"] == "rust" and unit["result_type"]["kind"] == "unit"
+                  and bool(_mutable_inputs(unit)))
+    if (not state_only and not supported(unit["result_type"])) or any(not supported(p["type"]) for p in unit["parameters"]):
         raise SharedUnsupported("function boundary requires supported 8-, 16-, 32-, 64- or 128-bit values")
     if any(not p["name"] for p in unit["parameters"]):
         raise SharedUnsupported("unnamed parameters need an explicit contract-symbol binding")

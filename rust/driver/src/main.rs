@@ -276,7 +276,7 @@ enum SymVal {
     ByteSlice { length: Json, bytes: BTreeMap<u128, Json> },
     // A non-escaping parameter. Only integer fields and shared reads are
     // permitted. Replacing a field updates the path-local symbolic store.
-    Projected { shared: bool, record: bool, values: Vec<Json> },
+    Projected { shared: bool, record: bool, exclusive: Vec<String>, values: Vec<Json> },
     Enum { tag: Json, payloads: Vec<Option<Json>>, active: Option<usize> },
     Discriminant { source: Local, tag: Json },
     CheckedTuple {
@@ -398,9 +398,9 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             }
             return Err("payload access requires a matching discriminant branch".into());
         }
-        if let Some(SymVal::Projected { shared, record, values }) = env.get(&place.local) {
+        if let Some(SymVal::Projected { shared, record, exclusive, values }) = env.get(&place.local) {
             use mir::ProjectionElem::{Deref, Field};
-            let index = match (*shared, *record, place.projection.as_ref()) {
+            let index = match (*shared || !exclusive.is_empty(), *record, place.projection.as_ref()) {
                 (true, false, [Deref]) => 0,
                 (true, true, [Deref, Field(field, _)]) | (false, true, [Field(field, _)]) => field.index(),
                 _ => return Err("projected input may only be read as a scalar".into()),
@@ -789,11 +789,25 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         *value = new_value;
                         continue;
                     }
+                    if let Some(SymVal::Projected { exclusive, .. }) = local_env.get(&place.local) {
+                        if !exclusive.is_empty() {
+                            let [mir::ProjectionElem::Deref, mir::ProjectionElem::Field(field, ty)] =
+                                place.projection.as_ref() else {
+                                return Err("exclusive record requires a direct field update".into());
+                            };
+                            let SymVal::Expr(value) = self.eval_rvalue(rvalue, *ty, &local_env, stmt.source_info.span)? else {
+                                return Err("record update requires a scalar value".into());
+                            };
+                            let Some(SymVal::Projected { values, .. }) = local_env.get_mut(&place.local) else { unreachable!() };
+                            *values.get_mut(field.index()).ok_or("unknown exclusive field")? = value;
+                            continue;
+                        }
+                    }
                     if let [mir::ProjectionElem::Field(field, ty)] = place.projection.as_ref() {
                         let SymVal::Expr(value) = self.eval_rvalue(rvalue, *ty, &local_env, stmt.source_info.span)? else {
                             return Err("field update must store an integer".into());
                         };
-                        let Some(SymVal::Projected { shared: false, record: true, values }) = local_env.get_mut(&place.local) else {
+                        let Some(SymVal::Projected { shared: false, record: true, values, .. }) = local_env.get_mut(&place.local) else {
                             return Err("field update requires an owned scalar record".into());
                         };
                         *values.get_mut(field.index()).ok_or("unknown field in assignment")? = value;
@@ -804,6 +818,17 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         return Err("assignment to projected place (field/deref/index) is outside the scalar fragment".into());
                     }
                     let target_ty = self.body.local_decls[place.local].ty;
+                    if *place == Place::from(mir::RETURN_PLACE) && target_ty.is_unit()
+                        && matches!(rvalue, Rvalue::Use(Operand::Constant(_), _)) {
+                        local_env.insert(place.local, SymVal::Expr(Json::obj(vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("literal".into())),
+                            ("source", span_to_json(self.tcx, stmt.source_info.span)),
+                            ("type", ty_to_json(self.tcx, self.tcx.types.u8)),
+                            ("value", Json::Uint(0)),
+                        ])));
+                        continue;
+                    }
                     // Rust assigns () to a temporary at the end of a branch
                     // used as a statement. It cannot carry scalar state.
                     if target_ty.is_unit() && place.local != mir::RETURN_PLACE
@@ -850,10 +875,18 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     ("type", ty_to_json(self.tcx, self.body.return_ty())),
                     ("value", ret_val),
                 ];
-                let state: BTreeMap<_, _> = local_env.values().filter_map(|sym| match sym {
-                    SymVal::Mutable { parameter, value } => Some((parameter.clone(), value.clone())),
-                    _ => None,
-                }).collect();
+                let mut state = BTreeMap::new();
+                for sym in local_env.values() {
+                    match sym {
+                        SymVal::Mutable { parameter, value } => {
+                            state.insert(parameter.clone(), value.clone());
+                        }
+                        SymVal::Projected { exclusive, values, .. } => {
+                            state.extend(exclusive.iter().cloned().zip(values.iter().cloned()));
+                        }
+                        _ => {}
+                    }
+                }
                 if !state.is_empty() {
                     result.push(("state", Json::Obj(state)));
                 }
@@ -1240,6 +1273,7 @@ fn projected_inputs<'tcx>(
 ) -> Option<Projection<'tcx>> {
     let (shared, inner) = match ty.kind() {
         TyKind::Ref(_, pointee, mutability) if !mutability.is_mut() => (true, *pointee),
+        TyKind::Ref(_, pointee, _) if matches!(pointee.kind(), TyKind::Adt(def, _) if def.is_struct()) => (false, *pointee),
         _ => (false, ty),
     };
     match inner.kind() {
@@ -1378,8 +1412,13 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
             if let Some(Projection { shared, record, fields, variants }) = shape {
                 let mut values = Vec::new();
                 let mut bindings = Vec::new();
+                let mut exclusive = Vec::new();
                 for (index, (field, field_ty)) in fields.into_iter().enumerate() {
                     let pid = format!("p{idx}_{index}");
+                    if matches!(ty.kind(), TyKind::Ref(_, _, mode) if mode.is_mut()) {
+                        exclusive.push(pid.clone());
+                        mutable.push(Json::Str(pid.clone()));
+                    }
                     let field_type = ty_to_json(tcx, field_ty);
                     bindings.push(Json::obj(vec![
                         ("parameter", Json::Str(pid.clone())),
@@ -1416,6 +1455,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
                     ("argument", Json::Uint(idx as u128)),
                     ("source_type", Json::Str(ty.to_string())),
                     ("shared", Json::Bool(shared)),
+                    ("exclusive", Json::Bool(!exclusive.is_empty())),
                     ("record", Json::Bool(record)),
                     ("bindings", Json::Arr(bindings)),
                 ]));
@@ -1430,7 +1470,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
                 } else if matches!(projected_ty.kind(), TyKind::Array(..)) {
                     SymVal::Array { shared, elements: values }
                 } else if variants.is_empty() {
-                    SymVal::Projected { shared, record, values }
+                    SymVal::Projected { shared, record, exclusive, values }
                 } else {
                     let payloads = variants.into_iter().map(|(_, i)| i.map(|n| values[n].clone())).collect();
                     SymVal::Enum { tag: values[0].clone(), payloads, active: None }

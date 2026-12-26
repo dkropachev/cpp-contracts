@@ -170,3 +170,14 @@ The entry length ranges from zero through the target's `isize::MAX`. The count
 ranges over all `usize` values. A separate guard checks every executed split.
 Error payload fields and the contents of individual bytes are outside this
 logical signature.
+
+## Exclusive record updates
+
+For a flat record of integers and booleans with no destructor,
+`modifies(self)` or `modifies(record)` expands to all the fields of the
+exclusive input. Direct writes through that reference affect the named field
+on the current path. A return supplies every field, including those left
+unchanged. Each final field has a separate Rattle correspondence obligation.
+For a method returning `()` the contract refers only to parameters and
+state. Its generated scalar return is the constant zero and there is no
+contract symbol named `result`.

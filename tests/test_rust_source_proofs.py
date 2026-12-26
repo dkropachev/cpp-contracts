@@ -21,6 +21,16 @@ TOOLS = ProofTools(Path("/opt/rattle/rattle"), Path("/usr/local/bin/antt"),
 SOURCE = """
 use cpp_contracts_macros::contract;
 
+pub struct State { first: bool, second: bool }
+
+impl State {
+    #[contract(modifies(self), ensures(!self.first && !self.second))]
+    pub fn reset(&mut self) { self.first = false; self.second = false; }
+
+    #[contract(modifies(self), ensures(!self.first && !self.second))]
+    pub fn partial(&mut self) { self.first = false; }
+}
+
 #[contract(requires(x >= -64 && x < 64), ensures(result == x * 2))]
 pub fn twice(x: i8) -> i8 { x * 2 }
 
@@ -67,6 +77,7 @@ pub fn lost_update(x: &mut u16, y: &mut u16) -> u8 { *x = *y; 0 }
 """
 
 WITNESSES = {
+    "partial": [False, True],
     "relaxed": [0, 1],
     "toggle": [0, 1],
     "skipped": [1, 2],
@@ -153,7 +164,7 @@ class RustSourceProofTests(unittest.TestCase):
                 driver_binary=ROOT / "rust/driver/target/debug/cpp-contracts-rustc-driver",
             )
             units = bundle["profiles"][0]["units"]
-            self.assertEqual(len(units), 18)
+            self.assertEqual(len(units), 20)
             for unit in units:
                 name = unit["qualified_name"].split("::")[-1]
                 with self.subTest(name=name):

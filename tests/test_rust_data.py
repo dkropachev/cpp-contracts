@@ -38,6 +38,30 @@ pub fn read(pair: &Pair, delta: &u32) -> u32 {
             generate_from_unit(unit, project, root / "rattle", root / "antt")
             self.assertIn("(p1).wrapping_add(p2)", (project / "src/main.rt").read_text())
 
+    def test_exclusive_record_fields_and_unit_result(self):
+        from cpp_contracts.shared.scalar import SharedUnsupported
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            units = self.extract(root, """
+pub struct Pair { pub left: u32, pub right: u32 }
+#[contract(modifies(pair), ensures(pair.left == old(pair.right) && pair.right == old(pair.right)))]
+pub fn copy(pair: &mut Pair) { pair.left = pair.right; }
+
+#[contract(ensures(pair.left == 0))]
+pub fn undeclared(pair: &mut Pair) { pair.left = 0; }
+""")
+            unit = units["copy"]
+            projection, = unit["source_receipt"]["parameter_projections"]
+            self.assertTrue(projection["exclusive"])
+            self.assertFalse(projection["shared"])
+            self.assertEqual([f["name"] for f in unit["contract"]["modifies"]], ["pair.left", "pair.right"])
+            self.assertEqual(unit["result_type"]["kind"], "unit")
+            generate_from_unit(unit, root / "copy", root, root)
+            self.assertEqual((root / "copy/src/main.rt").read_text().count("return p1;"), 2)
+            with self.assertRaisesRegex(SharedUnsupported, "modifies"):
+                generate_from_unit(units["undeclared"], root / "undeclared", root, root)
+
     def test_owned_field_update_is_path_local_and_preserves_old(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

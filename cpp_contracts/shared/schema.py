@@ -554,7 +554,7 @@ def _validate_projections(receipt, params, label):
     seen = set()
     for projection in projections:
         if not isinstance(projection, dict) or set(projection) != {
-            "argument", "source_type", "shared", "record", "bindings", "variants", "slice_offsets",
+            "argument", "source_type", "shared", "exclusive", "record", "bindings", "variants", "slice_offsets",
         }:
             raise SharedSchemaError(f"{label} invalid parameter projection")
         index = projection["argument"]
@@ -563,6 +563,9 @@ def _validate_projections(receipt, params, label):
         seen.add(index)
         _require_nonempty_str(projection["source_type"], f"{label} projection type")
         _require_bool(projection["shared"], f"{label} projection borrow")
+        _require_bool(projection["exclusive"], f"{label} exclusive projection")
+        if projection["exclusive"] and (projection["shared"] or not projection["record"]):
+            raise SharedSchemaError(f"{label} only a scalar record supports exclusive field bindings")
         _require_bool(projection["record"], f"{label} projection record")
         bindings = projection["bindings"]
         if type(bindings) is not list or not bindings:
@@ -572,6 +575,9 @@ def _validate_projections(receipt, params, label):
             param = parameters.get(pid)
             if not param or binding != {"parameter": pid, "name": param["name"], "index": i, "type": param["type"]}:
                 raise SharedSchemaError(f"{label} field binding differs from parameter")
+        if any((b["parameter"] in receipt.get("mutable_parameters", [])) != projection["exclusive"]
+               for b in bindings):
+            raise SharedSchemaError(f"{label} exclusive projection must return every field")
         offsets = projection["slice_offsets"]
         if offsets is not None:
             length = bindings[0]
