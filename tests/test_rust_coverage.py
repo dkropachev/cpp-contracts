@@ -5,8 +5,11 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from cpp_contracts.reports import overview
+from cpp_contracts.rust_frontend import coverage, extract
+from cpp_contracts.shared.schema import canonical_digest
 from cpp_contracts.rust_frontend.coverage import (
     DependencyGraph, PINNED_NIGHTLY, RustExtractionError, inventory_workspace, validate_coverage,
 )
@@ -143,6 +146,31 @@ class WorkspaceCoverageTests(unittest.TestCase):
             self.assertIsNone(cursor["annotation"])
             self.assertIsNone(cursor["lowering_error"])
             self.assertEqual(cursor["outcome"], "unproved")
+
+    def test_missing_source_snippet_uses_compiler_file_digests(self):
+        # A remapped or expanded span can lack a compiler source snippet.
+        # Exercise both callers with real Cargo input sets and a missing span.
+        lower = extract._scalar_units
+        checked = []
+
+        def omit_snippet(raw, **options):
+            for fn in raw["functions"]:
+                if fn["qualified_name"] == "dep::inside":
+                    fn["source_text"] = None
+            units, versions = lower(raw, **options)
+            for unit in units:
+                if unit["qualified_name"] == "dep::inside":
+                    inputs = options["source_file_digests"]
+                    self.assertTrue(any(path.endswith("dep/src/lib.rs") for path in inputs))
+                    self.assertEqual(unit["freshness"]["source_fingerprint"], canonical_digest(inputs))
+                    checked.append(options["profile"])
+            return units, versions
+
+        with patch.object(extract, "_scalar_units", omit_snippet):
+            extract.extract_rust_shared_input(self.manifest, package="dep", include_uncontracted=True)
+        with patch.object(coverage, "_scalar_units", omit_snippet):
+            inventory_workspace(self.manifest, packages=["dep"])
+        self.assertEqual(checked, ["dev", "dev", "release"])
 
     def test_feature_selection_and_clean_replay(self):
         replay = inventory_workspace(self.manifest, packages=self.packages)

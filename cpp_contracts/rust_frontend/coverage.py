@@ -30,7 +30,8 @@ def _classify(raw, invocation, package, profile, info, frontend):
         raw, package=package, profile=profile, profile_id="rust-" + profile,
         include_uncontracted=True, profile_input_fp=canonical_digest(invocation),
         compiler_fp=canonical_digest([info["raw_version"], args_hash, frontend["fingerprint"]]),
-        dep_digests=invocation["imports"], frontend_id=frontend, args_hash=args_hash,
+        source_file_digests=invocation["inputs"], dep_digests=invocation["imports"],
+        frontend_id=frontend, args_hash=args_hash,
     )
     by_id = {unit["source_receipt"]["def_hash"]: unit for unit in units}
     for row in rows:

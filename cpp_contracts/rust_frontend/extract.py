@@ -432,7 +432,8 @@ def extract_rust_shared_input(
     units, macro_versions = _scalar_units(
         raw, package=package, profile=profile, profile_id=profile_id,
         include_uncontracted=include_uncontracted, profile_input_fp=profile_input_fp,
-        compiler_fp=compiler_fp, dep_digests=dep_digests, frontend_id=frontend_id, args_hash=args_hash,
+        compiler_fp=compiler_fp, source_file_digests=source_file_digests, dep_digests=dep_digests,
+        frontend_id=frontend_id, args_hash=args_hash,
     )
     profiles_out = [{
         "id": profile_id,
@@ -508,7 +509,7 @@ def extract_rust_shared_input(
 
 
 def _scalar_units(raw, *, package, profile, profile_id, include_uncontracted,
-                  profile_input_fp, compiler_fp, dep_digests, frontend_id, args_hash):
+                  profile_input_fp, compiler_fp, source_file_digests, dep_digests, frontend_id, args_hash):
     """Use identical projection, contract and call lowering for both inventories."""
     units = []
     macro_versions = set()
