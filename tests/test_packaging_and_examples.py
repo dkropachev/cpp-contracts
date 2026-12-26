@@ -71,6 +71,8 @@ class PackagingAndExamplesTests(unittest.TestCase):
         self.assertIn("cpp_contracts*", pyproject["tool"]["setuptools"]["packages"]["find"]["include"])
         pkg_data = pyproject["tool"]["setuptools"]["package-data"]["cpp_contracts"]
         self.assertIn("**/*.antt", pkg_data)
+        packaged = {p.name for glob in pkg_data for p in (ROOT / "cpp_contracts").glob(glob)}
+        self.assertTrue({"Transfer.antt", "Temporal.antt"} <= packaged)
         self.assertIn("**/*.json", pkg_data)
 
         from cpp_contracts import cli
