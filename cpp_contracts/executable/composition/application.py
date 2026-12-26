@@ -3,7 +3,12 @@
 from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
-from .capture import CompositionError, _implementation
+from .boundaries import (
+    AbiProfile,
+    RATTLE_X86_64_LINUX_ABI,
+    normalize_boundary_status_map,
+)
+from .capture import CompositionError, _digest, _encoded, _implementation
 from .evidence import _kernel_invocation
 from .interfaces import CORE_SHA256, IMAGE, _expect_file, _require
 from .selected import _file, _read
@@ -96,3 +101,33 @@ def application_inputs(program, providers, helper):
     return {"kind": "application-inputs", "outcome": "unproved", "implementation": _implementation(),
             "reviewed_plans": pins, "ordered_inputs": merged, "files": sum(map(len, inventory.values())),
             "reader_views": len(views), "modules": len(modules)}
+
+
+def application_boundary_manifest(app_inputs, *, runtime_identities=(), abi=RATTLE_X86_64_LINUX_ABI):
+    """Wrap ``application_inputs`` into a manifest recording inputs, runtimes, and boundaries."""
+    _require(isinstance(app_inputs, dict) and app_inputs.get("kind") == "application-inputs",
+             "expected application-inputs record")
+    _require(app_inputs.get("outcome") == "unproved", "application inputs cannot claim proved")
+    _require(isinstance(abi, AbiProfile), "application_boundary_manifest requires an AbiProfile")
+    manifest = {
+        "kind": "application-boundary-manifest",
+        "outcome": "unproved",
+        "applicability": "conditional",
+        "unconditional_proved": False,
+        "abi_configuration": abi.to_dict(),
+        "abi_fingerprint": abi.fingerprint(),
+        "reviewed_plans": list(app_inputs["reviewed_plans"]),
+        "ordered_inputs": list(app_inputs["ordered_inputs"]),
+        "runtime_identities": list(runtime_identities),
+        "unresolved_dependencies": [
+            "runtime and loader",
+            "target placement and reachability",
+            "kernel decoder and ABI correspondence",
+            "closed executable link witness",
+        ],
+        "trusted_external_components": [],
+        "boundaries": normalize_boundary_status_map(),
+        "implementation": _implementation(),
+    }
+    manifest["manifest_fingerprint"] = _digest(_encoded(manifest))
+    return manifest

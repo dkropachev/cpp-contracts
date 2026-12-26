@@ -9,6 +9,15 @@ import hashlib
 import json
 from pathlib import Path
 
+from .boundaries import (
+    AbiMismatchError,
+    AbiProfile,
+    CallSignature,
+    RATTLE_X86_64_LINUX_ABI,
+    U8_TYPE,
+    U32_TYPE,
+    lower_call_signature,
+)
 from .capture import CompositionError
 
 
@@ -100,3 +109,32 @@ def materialize_closed_calls(source_project, directory, *, wrong_leaf=False):
             raise CompositionError("source-derived call inputs changed during materialization")
     (directory / "materialization.json").write_text(json.dumps(report, sort_keys=True, indent=2) + "\n")
     return report
+
+
+def call_chain_abi_contract(abi: AbiProfile = RATTLE_X86_64_LINUX_ABI) -> dict:
+    """Return the explicit ABI contract and call-edge lowerings for the 3-crate call chain.
+
+    Validates that ``main -> bridge::forward -> leaf::verified`` satisfy the
+    supplied x86-64 ABI contract without promoting materialization to proof.
+    """
+    if not isinstance(abi, AbiProfile):
+        raise AbiMismatchError("call_chain_abi_contract requires an AbiProfile")
+    if abi.target != "x86_64-linux" or abi.word_bits != 64 or abi.endianness != "little":
+        raise AbiMismatchError("call chain requires little-endian 64-bit x86_64-linux ABI")
+    signatures = {
+        "main": CallSignature(parameters=(), return_type=U8_TYPE, variadic=False, noexcept=True),
+        "bridge::forward": CallSignature(parameters=(U32_TYPE,), return_type=U32_TYPE, variadic=False, noexcept=True),
+        "leaf::verified": CallSignature(parameters=(U32_TYPE,), return_type=U32_TYPE, variadic=False, noexcept=True),
+    }
+    lowerings = {name: lower_call_signature(sig, abi) for name, sig in signatures.items()}
+    if lowerings["bridge::forward"] != lowerings["leaf::verified"]:
+        raise AbiMismatchError("bridge::forward and leaf::verified ABI lowerings disagree")
+    return {
+        "kind": "call-chain-abi-contract",
+        "outcome": "unproved",
+        "abi": abi.to_dict(),
+        "abi_fingerprint": abi.fingerprint(),
+        "call_chain": ["main", "bridge::forward", "leaf::verified"],
+        "signatures": {name: sig.to_dict() for name, sig in signatures.items()},
+        "lowerings": lowerings,
+    }

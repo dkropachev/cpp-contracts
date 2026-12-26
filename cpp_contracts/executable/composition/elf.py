@@ -131,3 +131,57 @@ def rattle_load_layout(data):
             "entry": elf["entry"], "text": text, "variables": variables, "zeros": zeros, "end": end,
             "relative_pointer_count": size // 24, "pointer_table_sha256": hashlib.sha256(pointers).hexdigest(),
             "scope": "linker layout only, symbol targets and WhenLoaded remain unchecked"}
+
+
+_PT_GNU_EH_FRAME = 0x6474E550
+_PT_GNU_STACK = 0x6474E551
+_DYNAMIC_EXTERNAL_TAGS = frozenset({1, 12, 13, 15, 25, 26, 29, 32, 0x7FFFFFFD, 0x7FFFFFFF})
+
+
+def inspect_elf_boundaries(data):
+    """Extract ABI/loader/unwinding boundary signals from an ELF64 x86-64 binary.
+
+    Like ``inspect_elf``, this reads static headers without executing the file
+    and never establishes loader or machine-code soundness.
+    """
+    elf = inspect_elf(data)
+    segments = elf["segments"]
+    dynamic_tags = sorted({entry["tag"]
+                           for table in elf["dynamic_tables"]
+                           for entry in table["entries"]
+                           if entry["tag"] != 0})
+    has_dynamic_dependencies = bool(
+        elf["interpreters"] or any(tag in _DYNAMIC_EXTERNAL_TAGS for tag in dynamic_tags)
+    )
+    has_eh_frame = any(segment["type"] == _PT_GNU_EH_FRAME for segment in segments)
+    stack_segments = [segment for segment in segments if segment["type"] == _PT_GNU_STACK]
+    executable_stack = any(bool(segment["flags"] & 1) for segment in stack_segments)
+    try:
+        rattle_layout = rattle_load_layout(data)
+        rattle_static_pie = True
+        rattle_layout_error = None
+    except ELFError as exc:
+        rattle_layout = None
+        rattle_static_pie = False
+        rattle_layout_error = str(exc)
+    return {
+        "kind": "elf-boundary-observations",
+        "sha256": hashlib.sha256(data).hexdigest(),
+        "size": len(data),
+        "machine": elf["machine"],
+        "elf_class": elf["elf_class"],
+        "endianness": elf["endianness"],
+        "file_type": elf["file_type"],
+        "entry": elf["entry"],
+        "entry_in_executable_segment": elf["entry_in_executable_segment"],
+        "interpreters": list(elf["interpreters"]),
+        "dynamic_tags": dynamic_tags,
+        "has_dynamic_dependencies": has_dynamic_dependencies,
+        "has_eh_frame": has_eh_frame,
+        "has_gnu_stack": bool(stack_segments),
+        "executable_stack": executable_stack,
+        "rattle_static_pie": rattle_static_pie,
+        "rattle_load_layout": rattle_layout,
+        "rattle_layout_error": rattle_layout_error,
+        "machine_code_or_loader_correspondence": "unproved",
+    }

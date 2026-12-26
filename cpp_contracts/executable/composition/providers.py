@@ -8,6 +8,10 @@ No code from the packet is loaded or executed.
 import json
 from pathlib import Path
 
+from .boundaries import (
+    RATTLE_X86_64_LINUX_ABI,
+    normalize_boundary_status_map,
+)
 from .capture import CompositionError, _implementation
 from .checked_interfaces import _PREFIX, _source_views_current
 from .evidence import _inventory_current
@@ -180,3 +184,24 @@ def _revalidate(reader, report, plan_path, reviewed_sha256):
     except (CompositionError, OSError, ValueError, KeyError, TypeError, IndexError):
         current = False
     return {"current": current, "outcome": "unproved"}
+
+
+def provider_boundary_summary(report):
+    """Expose explicit pending obligations and 4-category boundaries for a provider replay."""
+    _require(isinstance(report, dict)
+             and report.get("kind") in ("conditional-function-providers", "conditional-additional-helper")
+             and report.get("schema_version") == 1, "unknown provider assessment report")
+    _require(report.get("outcome") == "unproved", "provider assessment cannot claim proved")
+    return {
+        "kind": "provider-boundary-summary",
+        "source_kind": report["kind"],
+        "outcome": "unproved",
+        "applicability": "conditional",
+        "unconditional_proved": False,
+        "abi_fingerprint": RATTLE_X86_64_LINUX_ABI.fingerprint(),
+        "reviewed_plan": report["reviewed_plan"],
+        "selected_roles": sorted(report.get("selected", {}).keys()),
+        "unresolved_dependencies": list(report.get("pending", [])),
+        "trusted_external_components": [],
+        "boundaries": normalize_boundary_status_map(),
+    }
