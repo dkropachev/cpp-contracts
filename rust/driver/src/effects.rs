@@ -144,6 +144,7 @@ fn value<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, expr: &Rvalue<'tcx>) -> Opt
             op @ (BinOp::Eq
             | BinOp::Ne
             | BinOp::Lt
+            | BinOp::Gt
             | BinOp::Div
             | BinOp::Rem
             | BinOp::SubWithOverflow),

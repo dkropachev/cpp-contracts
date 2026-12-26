@@ -9,6 +9,17 @@ from tests.test_rust_source_proofs import ROOT, TOOLS
 
 
 class TemporalModelTests(unittest.TestCase):
+    def test_safety_claim_cannot_discharge_progress(self):
+        from cpp_contracts.verification.temporal import ModelClaim, verify_safety_model
+
+        claim = ModelClaim("simple", "safety", {"bound": "in range"}, {})
+        claim.validate()
+        with self.assertRaises(VerificationError):
+            verify_progress_model(None, [claim], None, None, TOOLS)
+        with self.assertRaises(VerificationError):
+            verify_safety_model(None, [ProgressClaim("goal", "progress", {"fair": "fair"}, {"fair": "stall"})],
+                                None, None, TOOLS)
+
     def test_countermodels_reference_explicit_premises(self):
         for names in ({}, {"unknown": "stalled"}, {"fair": "other.library"}):
             with self.assertRaises(VerificationError):
