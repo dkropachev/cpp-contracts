@@ -288,13 +288,32 @@ traversal only and gives no termination or memory safety verdict.
 `check_await_paths` follows a suspension's resume edge to the next poll.
 It checks that the discriminant of this poll's result branches to the
 same yield on Pending. It also follows generated poll dispatch to a
-Pending return that saves the selected coroutine variant. The first
-cancellation drop must match the awaited type in each compiler stage and
-the generated drop must select the corresponding coroutine variant.
-An opaque future can acquire a different displayed type during lowering.
-Branches before a required event, unrelated earlier drops and missing
-saved types remain unsupported. These are structural observations. They
-cannot determine whether an executor delivers a wake or runs the task.
+Pending return that saves the selected coroutine variant. The generated pin must borrow a field
+of that suspension from the coroutine argument. The same pin must reach
+the language item's poll call on a direct path. Field indices come from
+the post-transformation layout, which can differ from the earlier witness.
+On normal cancellation, follow all drops to return. Check that the pinned
+field is dropped once if it needs destruction, and distinguish captured
+arguments from saved locals even when their indices coincide. Unsupported
+layouts, branches and cleanup paths remain explicit.
+
+`progress.check_poll_progress` checks conditional liveness for an
+uncancelled invocation. It compares all normal stretches from entry or
+a poll result to the next poll, suspension or return across both MIR
+stages. The projection retains call identities and distinguishable branch
+labels. It erases context conversion, storage operations and drops,
+assuming normal termination and valid enum discriminants. Cycles inside
+a stretch are unsupported. The finite graph permits spurious repolls,
+delays before wake issuance, delayed delivery and scheduler starvation.
+Each await needs its own external resolution premise. A resolution must
+remain observable and a pending poll must maintain a valid registration.
+
+The fair-path check retains a starvation cycle for each omitted premise,
+the complete transition graph and the path witnesses. The fingerprint
+includes the frame, goal and assumptions. In one-step mode the goal
+permits another poll boundary after Ready. A loop needs an additional
+termination argument. Neither mode establishes the behavior of external
+futures, the scheduler, captured data or unwind handlers.
 
 `trace_poll_paths` traces local origins in promoted coroutine MIR from
 entry until a return, suspension or first backedge. A nested coroutine

@@ -115,6 +115,70 @@ def check_reservations(frame, reserve_hash, consume_hash, *, initial=0):
     return result("checked")
 
 
+def _pin_path(graph, state, repoll):
+    """The Pin entering this poll comes from this suspension's saved field."""
+    pc = state["poll_entry"]
+    seen = set()
+    while graph[pc]["kind"] == "goto" and pc not in seen:
+        seen.add(pc)
+        pc, = graph[pc]["successors"]
+    block = graph[pc]
+    pin = block.get("saved_pin")
+    if (not pin or block["kind"] != "call" or block["cleanup"]
+            or pin["variant"] != state["variant"] or pin["type"] != repoll["future_type"]
+            or block["normal"] not in block["successors"]
+            or not pin["path"] or pin["path"][-1] != repoll["block"]
+            or type(pin["needs_drop"]) is not bool):
+        raise ValueError("poll does not pin the selected saved field")
+    target = block["normal"]
+    for step in pin["path"]:
+        if step != target or graph[step]["cleanup"]:
+            raise ValueError("invalid saved pin path")
+        if step != repoll["block"]:
+            if graph[step]["kind"] != "goto":
+                raise ValueError("intervening operation before poll")
+            target, = graph[step]["successors"]
+    return dict(pin, block=pc)
+
+
+def _drop_path(graph, state, pin):
+    """Check all normal field drops through cancellation return."""
+    pc = state["drop_entry"]
+    seen, fields, drops = set(), set(), []
+    while pc not in seen:
+        seen.add(pc)
+        block = graph[pc]
+        if block["cleanup"]:
+            break
+        if block["kind"] == "goto":
+            pc, = block["successors"]
+        elif block["kind"] == "drop":
+            # Captures and variant fields have independent index spaces.
+            key = "capture" if "capture" in block else "field"
+            if key not in block:
+                raise ValueError("cancellation drops an unrecognized place")
+            index = block[key]
+            if (block["local"] != 1 or (key, index) in fields
+                    or (key == "field" and block["variant"] != state["variant"])
+                    or (key == "capture" and ("variant" in block or "field" in block))
+                    or block.get("normal") not in block["successors"]):
+                raise ValueError("unknown or repeated cancellation field")
+            fields.add((key, index))
+            drops.append({key: index, "type": block["drop_type"], "block": pc})
+            pc = block["normal"]
+        elif block["kind"] == "return":
+            selected = [d for d in drops if d.get("field") == pin["field"]]
+            if pin["needs_drop"]:
+                if len(selected) != 1 or selected[0]["type"] != pin["type"]:
+                    raise ValueError("cancellation must drop the pinned future exactly once")
+            elif selected:
+                raise ValueError("unexpected destructor for the pinned future")
+            return drops
+        else:
+            break
+    raise ValueError("no direct cancellation return")
+
+
 def check_await_paths(frame):
     """Link each await to its pending return, repoll, and cancellation drop.
 
@@ -171,22 +235,23 @@ def check_await_paths(frame):
             original = poll["future_type"]
             if original not in (saved[s] for s in state["saved"]):
                 raise ValueError("polled type is absent from saved fields")
-            cancel = first(promoted, state["cancel"], {"drop"})
-            if cancel["drop_type"] != original:
-                raise ValueError("cancellation drops a different type")
-
             repoll = first(lowered, state["poll_entry"], {"poll"})
+            pin = _pin_path(lowered, state, repoll)
+            if pin["needs_drop"]:
+                cancel = first(promoted, state["cancel"], {"drop"})
+                if cancel["drop_type"] != original:
+                    raise ValueError("cancellation drops a different type")
             returned = first(lowered, pending(lowered, repoll), {"return"})
             if (returned["result_variant"] != "Pending" or returned["saved_variant"] != state["variant"]
                     or poll["source"] != repoll["source"] or poll["def_hash"] != repoll["def_hash"]):
                 raise ValueError("generated poll does not restore its suspension")
-            drop = first(frame["drop_blocks"], state["drop_entry"], {"drop"})
-            if drop["variant"] != state["variant"] or drop["drop_type"] != repoll["future_type"]:
-                raise ValueError("generated cancellation drops a different field type or variant")
+            drops = _drop_path(frame["drop_blocks"], state, pin)
+            drop = next((d["block"] for d in drops if d.get("field") == pin["field"]), None)
             observations.append({
                 "variant": state["variant"], "poll": poll["block"], "repoll": repoll["block"],
                 "future_type": original, "lowered_type": repoll["future_type"],
-                "pending_return": returned["block"], "drop": drop["block"], "field": drop["field"],
+                "pending_return": returned["block"], "drop": drop, "field": pin["field"],
+                "pin": pin, "cancellation": drops,
             })
     except (IndexError, KeyError, TypeError, ValueError) as error:
         return dict(report, reason=str(error))

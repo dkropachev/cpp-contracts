@@ -160,6 +160,115 @@ fn poll_edges<'tcx>(
     Some(Json::obj(variants))
 }
 
+// After StateTransform the self pointer is copied from the Pin argument.
+// Follow only rustc's direct mutable reborrow of one saved frame field.
+fn saved_pin<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, bb: BasicBlock) -> Option<Json> {
+    use mir::ProjectionElem::{Deref, Downcast, Field};
+    let data = &body.basic_blocks[bb];
+    let TerminatorKind::Call {
+        args,
+        destination,
+        target: Some(mut next),
+        ..
+    } = &data.terminator().kind
+    else {
+        return None;
+    };
+    let pinned = destination.as_local()?;
+    let [arg] = args.as_ref() else { return None };
+    let Operand::Move(borrow) = arg.node else {
+        return None;
+    };
+    let mut origin = borrow.as_local()?;
+    let mut source = None;
+    for stmt in data.statements.iter().rev() {
+        match &stmt.kind {
+            StatementKind::Assign(a) if a.0.as_local() == Some(origin) => {
+                let Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, p) = a.1 else {
+                    return None;
+                };
+                match p.projection.as_ref() {
+                    [Deref] => origin = p.local,
+                    [Deref, Downcast(_, variant), Field(field, _)] => {
+                        source = Some((p.local, *variant, *field));
+                        break;
+                    }
+                    _ => return None,
+                }
+            }
+            StatementKind::Nop => (),
+            _ => return None,
+        }
+    }
+    let (frame, variant, field) = source?;
+    let layout = body.coroutine_layout_raw()?;
+    let saved = *layout.variant_fields.get(variant)?.get(field)?;
+    let actual = layout.field_tys[saved].ty;
+    let entry = &body.basic_blocks[mir::START_BLOCK];
+    if !entry.statements.iter().any(|stmt| {
+        matches!(&stmt.kind,
+        StatementKind::Assign(a) if a.0.as_local() == Some(frame) && matches!(a.1,
+        Rvalue::Use(Operand::Copy(p), _) if p.local.index() == 1 &&
+        matches!(p.projection.as_ref(), [Field(i, _)] if i.index()==0)))
+    }) {
+        return None;
+    }
+    let TyKind::Ref(_, ty, _) = body.local_decls[frame].ty.kind() else {
+        return None;
+    };
+    if !matches!(ty.kind(), TyKind::Coroutine(id, _) if *id == body.source.def_id()) {
+        return None;
+    }
+    // Follow the unique normal path to poll. No other call, branch,
+    // reassignment or lifetime end of the pin is allowed in between.
+    let mut path = Vec::new();
+    let mut visited = HashSet::new();
+    while visited.insert(next) {
+        let step = &body.basic_blocks[next];
+        if step.is_cleanup
+            || step.statements.iter().any(|stmt| match &stmt.kind {
+                StatementKind::Assign(a) => a.0.local == pinned || a.0.local == frame,
+                StatementKind::StorageLive(l) | StatementKind::StorageDead(l) => {
+                    *l == pinned || *l == frame
+                }
+                StatementKind::Nop => false,
+                _ => true,
+            })
+        {
+            return None;
+        }
+        path.push(block(next));
+        match &step.terminator().kind {
+            TerminatorKind::Goto { target } => next = *target,
+            TerminatorKind::Call { func, args, .. } => {
+                let TyKind::FnDef(id, _) = *func.ty(body, tcx).kind() else {
+                    return None;
+                };
+                if tcx.lang_items().future_poll_fn() != Some(id)
+                    || !matches!(args.first()?.node, Operand::Move(p) if p.as_local()==Some(pinned))
+                {
+                    return None;
+                }
+                return Some(Json::obj(vec![
+                    ("variant", Json::Uint(variant.index() as u128)),
+                    ("field", Json::Uint(field.index() as u128)),
+                    ("saved", Json::Uint(saved.index() as u128)),
+                    ("type", Json::Str(actual.to_string())),
+                    (
+                        "needs_drop",
+                        Json::Bool(actual.needs_drop(tcx, body.typing_env(tcx))),
+                    ),
+                    ("local", Json::Uint(pinned.index() as u128)),
+                    ("frame", Json::Uint(frame.index() as u128)),
+                    ("path", Json::Arr(path)),
+                ]));
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 fn block(bb: BasicBlock) -> Json {
     Json::Uint(bb.index() as u128)
 }
@@ -201,6 +310,14 @@ pub(super) fn flow<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Json {
                 {
                     fields.push(("variant", Json::Uint(variant.index() as u128)));
                     fields.push(("field", Json::Uint(field.index() as u128)));
+                } else if let [mir::ProjectionElem::Deref, mir::ProjectionElem::Field(field, _)] =
+                    place.projection.as_ref()
+                {
+                    let root = body.local_decls[place.local].ty;
+                    if matches!(root.kind(), TyKind::Ref(_, ty, _) if matches!(ty.kind(), TyKind::Coroutine(..)))
+                    {
+                        fields.push(("capture", Json::Uint(field.index() as u128)));
+                    }
                 }
                 fields.push(("normal", block(*target)));
                 "drop"
@@ -221,6 +338,13 @@ pub(super) fn flow<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Json {
                         "def_hash",
                         Json::Str(format!("{}", tcx.def_path_hash(id).0)),
                     ));
+                    if tcx.crate_name(id.krate).as_str() == "core"
+                        && tcx.def_path_str(id) == "std::pin::Pin::<Ptr>::new_unchecked"
+                    {
+                        if let Some(pin) = saved_pin(tcx, body, bb) {
+                            fields.push(("saved_pin", pin));
+                        }
+                    }
                     if tcx.lang_items().future_poll_fn() == Some(id) {
                         fields.push((
                             "future_type",
