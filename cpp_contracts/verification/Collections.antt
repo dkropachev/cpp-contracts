@@ -1,0 +1,155 @@
+-- A finite trace of one Vec<Arc<T>>. Each handle has a fresh serial
+-- number and names its original payload. Handle 0 denotes None.
+from Prim.Native.Nat use ℕ, suc, zero, ◌-◌
+from native.Bool use eqb, ltb
+from std.Bool use Bool, So, true, false, cond, not, beq, false≢true, ◌&&◌, ◌||◌
+from std.Path use refl
+
+pub data Links : Type 0 where
+  nil : Links
+  link : ℕ → ℕ → Links → Links
+
+abbrev pub has : Links → ℕ → ℕ → Bool
+has nil h p = false
+has (link k v xs) h p = (eqb h k && eqb p v) || has xs h p
+
+abbrev pub alive : Links → ℕ → Bool
+alive nil p = false
+alive (link h v xs) p = eqb p v || alive xs p
+
+abbrev pub erase : Links → ℕ → Links
+erase nil h = nil
+erase (link k v xs) h = cond (eqb h k) xs (link k v (erase xs h))
+
+abbrev pub append_cell : Links → ℕ → ℕ → Links
+append_cell nil h p = link h p nil
+append_cell (link k v xs) h p = link k v (append_cell xs h p)
+
+abbrev pub at_index : Links → ℕ → ℕ → ℕ → Bool
+at_index nil i h p = false
+at_index (link k v xs) i h p =
+  cond (eqb i 0) (eqb h k && eqb p v) (at_index xs (i - 1) h p)
+
+abbrev pub empty : Links → Bool
+empty nil = true
+empty (link h p xs) = false
+
+pub record Heap : Type 0 where
+  pub raw : Links
+  pub strong : Links
+  pub weak : Links
+  pub serial : ℕ
+  pub cells : Links
+  pub phase : ℕ
+  pub epoch : ℕ
+  pub len : ℕ
+  pub cap : ℕ
+  pub expected : Links
+  pub returning : Bool
+
+-- Until return, strong and weak are precisely the sets of outstanding
+-- handles. The cells list is the ordered subset owned by Vec or IntoIter.
+abbrev pub outside : Heap → ℕ → ℕ → Bool
+outside s h p = has s.strong h p && not (has s.cells h p)
+
+abbrev pub current : Heap → ℕ → ℕ → ℕ → ℕ → Bool
+current s e i h p = eqb s.phase 1 && eqb e s.epoch && ltb i s.len &&
+  at_index s.cells i h p && has s.strong h p
+
+pub data Op : Type 0 where
+  allocate : ℕ → Op
+  create : ℕ → Op
+  duplicate weaken acquire expired unweak retain : ℕ → ℕ → Op
+  release drain : ℕ → ℕ → Bool → Op
+  push : ℕ → ℕ → ℕ → Op
+  index clone_at : ℕ → ℕ → ℕ → ℕ → Op
+  take : ℕ → ℕ → Op
+  into_iter exhausted close absent park : Op
+
+-- Capacity is a guaranteed lower bound. Growth need not relocate the
+-- allocation. Every exclusive mutation ends the old shared epoch.
+abbrev pub allowed : Op → Heap → Bool
+allowed (allocate n) s = eqb s.phase 0
+allowed (create p) s = has s.raw p p
+allowed (duplicate h p) s = outside s h p
+allowed (weaken h p) s = outside s h p
+allowed (acquire h p) s = has s.weak h p && alive s.strong p
+allowed (expired h p) s = has s.weak h p && not (alive s.strong p)
+allowed (unweak h p) s = has s.weak h p
+allowed (release h p last) s = outside s h p &&
+  beq last (not (alive (erase s.strong h) p))
+allowed (push h p n) s = eqb s.phase 1 && outside s h p &&
+  eqb n (cond (eqb s.len s.cap) (suc s.cap) s.cap) && ltb s.len n
+allowed (index e i h p) s = current s e i h p
+allowed (clone_at e i h p) s = current s e i h p
+allowed into_iter s = eqb s.phase 1
+allowed (take h p) s = eqb s.phase 2 && at_index s.cells 0 h p
+allowed exhausted s = eqb s.phase 2 && empty s.cells
+allowed (drain h p last) s = has s.cells h p && has s.strong h p &&
+  beq last (not (alive (erase s.strong h) p))
+allowed close s = (eqb s.phase 1 || eqb s.phase 2) && empty s.cells && eqb s.len 0
+allowed (retain h p) s = eqb s.phase 3 && outside s h p && at_index s.expected 0 p p
+allowed absent s = eqb s.phase 3 && at_index s.expected 0 0 0
+allowed park s = eqb s.phase 1 || eqb s.phase 2
+
+abbrev pub mint : Heap → ℕ → Heap
+mint s p = record s { serial = suc s.serial; strong = link s.serial p s.strong }
+
+abbrev pub advance : Op → Heap → Heap
+advance (allocate n) s = record s { cap = n; phase = 1 }
+advance (create p) s = record (mint s p) { raw = erase s.raw p }
+advance (duplicate h p) s = mint s p
+advance (weaken h p) s = record s { serial = suc s.serial; weak = link s.serial p s.weak }
+advance (acquire h p) s = mint s p
+advance (expired h p) s = s
+advance (unweak h p) s = record s { weak = erase s.weak h }
+advance (release h p last) s = record s { strong = erase s.strong h }
+advance (push h p n) s = record s {
+  cells = append_cell s.cells h p; len = suc s.len; cap = n; epoch = suc s.epoch }
+advance (index e i h p) s = s
+advance (clone_at e i h p) s = mint s p
+advance into_iter s = record s { phase = 2; epoch = suc s.epoch }
+advance (take h p) s = record s { cells = erase s.cells h; len = s.len - 1 }
+advance exhausted s = s
+advance (drain h p last) s = record s {
+  cells = erase s.cells h; len = s.len - 1; strong = erase s.strong h }
+advance close s = record s { phase = 3 }
+advance (retain h p) s = record s {
+  strong = erase s.strong h; expected = erase s.expected p; returning = true }
+advance absent s = record s { expected = erase s.expected 0; returning = true }
+advance park s = s
+
+pub data Trace : Type 0 where
+  end : Trace
+  step : Op → Trace → Trace
+
+abbrev pub output : Op → Bool
+output (retain h p) = true
+output absent = true
+output op = false
+
+abbrev pub run : Trace → Heap → Bool
+run end s = eqb s.phase 3 && empty s.raw && empty s.strong && empty s.weak && empty s.expected
+run (step op rest) s = (not s.returning || output op) && allowed op s && run rest (advance op s)
+
+abbrev pub checked : Links → Links → Trace → Bool
+checked inputs expected events = run events (record {
+  raw = inputs; strong = nil; weak = nil; serial = 1; cells = nil; phase = 0;
+  epoch = 0; len = 0; cap = 0; expected = expected; returning = false })
+
+-- Each additional Pending poll must preserve the same heap before the
+-- continuation, whether it completes or cancels. No fairness premise.
+abbrev pub pauses : ℕ → Trace → Trace
+pauses zero rest = step park rest
+pauses (suc n) rest = step park (pauses n rest)
+
+prefix_again : (a b c : Bool) → So (a && b) → So c → So (a && c)
+prefix_again false b c p q = absurd (false≢true p)
+prefix_again true b c p q = q
+
+pub repeat_pending : (n : ℕ) → (s : Heap) → (rest : Trace) →
+  So (run (step park rest) s) → So (run (pauses n rest) s)
+repeat_pending zero s rest p = p
+repeat_pending (suc n) s rest p =
+  prefix_again ((not s.returning || output park) && allowed park s)
+    (run rest s) (run (pauses n rest) s) p (repeat_pending n s rest p)

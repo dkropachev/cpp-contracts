@@ -31,6 +31,8 @@ on:
       - "tests/test_rust_synchronization.py"
       - "tests/test_rust_concurrent.py"
       - "tests/fixtures/concurrency/**"
+      - "tests/test_rust_collections.py"
+      - "tests/fixtures/collections/**"
       - "tests/test_rust_atomics.py"
       - "tests/test_rust_composition.py"
       - "tests/test_rust_source_proofs.py"
@@ -76,6 +78,8 @@ on:
       - "tests/test_rust_synchronization.py"
       - "tests/test_rust_concurrent.py"
       - "tests/fixtures/concurrency/**"
+      - "tests/test_rust_collections.py"
+      - "tests/fixtures/collections/**"
       - "tests/test_rust_atomics.py"
       - "tests/test_rust_composition.py"
       - "tests/test_rust_source_proofs.py"
@@ -127,6 +131,11 @@ jobs:
         run: |
           rustup component add miri --toolchain nightly-2026-08-20
           cargo +nightly-2026-08-20 miri test --manifest-path tests/fixtures/concurrency/Cargo.toml
+      - name: Check collection ownership and cancellation on stable and Miri
+        run: |
+          cargo +stable test --manifest-path tests/fixtures/collections/Cargo.toml
+          cargo +nightly-2026-08-20 miri test --manifest-path tests/fixtures/collections/Cargo.toml
+          python3 -m unittest tests.test_rust_collections -v
       - name: Build pinned rustc_driver helper
         run: cargo +nightly-2026-08-20 build --manifest-path rust/driver/Cargo.toml
       - name: Run Rust MIR extraction test in clean interpreter (no Clang or C++ inventory import)
@@ -192,7 +201,7 @@ jobs:
             -e PATH="/host-cargo/bin:/usr/local/bin:/usr/bin:/bin" \
             -e PYTHONDONTWRITEBYTECODE=1 \
             "$PROOF_IMAGE" \
-            sh -ec 'test -x /usr/local/bin/antt && test -x /usr/local/bin/antt-core && python3 -m unittest tests.test_rust_source_proofs tests.test_rust_dispatch tests.test_temporal_models tests.test_rust_transfer tests.test_rust_frame tests.test_rust_concurrent tests.test_rust_waker -v'
+            sh -ec 'test -x /usr/local/bin/antt && test -x /usr/local/bin/antt-core && python3 -m unittest tests.test_rust_source_proofs tests.test_rust_dispatch tests.test_temporal_models tests.test_rust_transfer tests.test_rust_frame tests.test_rust_concurrent tests.test_rust_collections tests.test_rust_waker -v'
       - name: Run bounded Rust proof path without Clang or C++ extraction
         env:
           PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}

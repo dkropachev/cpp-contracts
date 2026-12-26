@@ -67,6 +67,7 @@ def rust_frontend_identity(driver_path=None):
         "driver/src/take.rs": _file_sha256(REPO_ROOT / "rust/driver/src/take.rs"),
         "driver/src/reader.rs": _file_sha256(REPO_ROOT / "rust/driver/src/reader.rs"),
         "driver/src/effects.rs": _file_sha256(REPO_ROOT / "rust/driver/src/effects.rs"),
+        "rust_frontend/collections.py": _file_sha256(here / "collections.py"),
         "rust_frontend/effects.py": _file_sha256(here / "effects.py"),
         "rust_frontend/synchronization.py": _file_sha256(here / "synchronization.py"),
         "driver/src/ownership.rs": _file_sha256(REPO_ROOT / "rust/driver/src/ownership.rs"),
