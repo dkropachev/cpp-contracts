@@ -3,6 +3,7 @@
 mod atomic;
 mod cursor;
 mod suspension;
+mod ownership;
 
 extern crate rustc_driver;
 extern crate rustc_hir;
@@ -272,6 +273,8 @@ fn signed_value(tcx: TyCtxt<'_>, kind: IntTy, bits: u128) -> i128 {
 enum SymVal {
     Expr(Json),
     Mutable { parameter: String, value: Json },
+    Guard(ownership::Guard),
+    Loan(Local),
     Array { shared: bool, elements: Vec<Json> },
     ByteSlice { length: Json, bytes: BTreeMap<u128, Json> },
     // A non-escaping parameter. Only integer fields and shared reads are
@@ -296,6 +299,7 @@ struct MirLowerer<'a, 'tcx> {
     next_id: usize,
     deps: Vec<Json>,
     unrolled: usize,
+    cleanups: Vec<Json>,
 }
 
 impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
@@ -447,6 +451,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             match sym {
                 SymVal::Expr(e) => return Ok(e.clone()),
                 SymVal::Discriminant { tag, .. } => return Ok(tag.clone()),
+                SymVal::Loan(_) | SymVal::Guard(_) => return Err("guard or loan cannot be copied as a scalar".into()),
                 SymVal::ByteSlice { .. } | SymVal::Array { .. } | SymVal::Projected { .. } | SymVal::Enum { .. } | SymVal::Mutable { .. } => unreachable!(),
                 SymVal::CheckedTuple { .. } => return Err("unexpected direct read of checked-overflow tuple".into()),
             }
@@ -766,6 +771,9 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 | StatementKind::ConstEvalCounter => {}
                 StatementKind::Assign(assign) => {
                     let (place, rvalue) = assign.as_ref();
+                    if ownership::assignment(self.tcx, self.body, *place, rvalue, &mut local_env, stmt.source_info.span)? {
+                        continue;
+                    }
                     if let [mir::ProjectionElem::Index(i)] = place.projection.as_ref() {
                         let span = stmt.source_info.span;
                         let index = self.eval_place(&Place::from(*i), &local_env, span)?;
@@ -870,6 +878,9 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
         let result = match &term.kind {
             TerminatorKind::Goto { target } => self.lower_block(*target, &local_env, visiting),
             TerminatorKind::Return => {
+                if local_env.values().any(|value| matches!(value, SymVal::Loan(_) | SymVal::Guard(_))) {
+                    return Err("a live loan or guard escaped cleanup".into());
+                }
                 let ret_place = Place::from(Local::from_usize(0));
                 let ret_val = self.eval_place(&ret_place, &local_env, term.source_info.span)?;
                 let mut result = vec![
@@ -1088,7 +1099,22 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     } else {
                         None
                     };
-                    if Some(*callee_def_id) == self.tcx.lang_items().slice_len_fn() {
+                    if self.tcx.is_diagnostic_item(rustc_span::sym::mem_drop, *callee_def_id) {
+                        let Some(Operand::Move(arg)) = args.first().map(|a| &a.node) else {
+                            return Err("explicit drop must consume one owner".into());
+                        };
+                        let owner = arg.as_local().ok_or("explicit drop requires a local")?;
+                        self.cleanups.push(ownership::destroy(self.tcx, &mut local_env, owner, term.source_info.span, true)?);
+                        if !destination.projection.is_empty() { return Err("projected drop destination".into()); }
+                        local_env.insert(destination.local, SymVal::Expr(Json::obj(vec![
+                            ("id", Json::Str(self.fresh_id())),
+                            ("op", Json::Str("literal".into())),
+                            ("source", span_to_json(self.tcx, term.source_info.span)),
+                            ("type", ty_to_json(self.tcx, self.tcx.types.u8)),
+                            ("value", Json::Uint(0)),
+                        ])));
+                        self.lower_block(target.ok_or("missing drop continuation")?, &local_env, visiting)
+                    } else if Some(*callee_def_id) == self.tcx.lang_items().slice_len_fn() {
                         if args.len() != 1 || !destination.projection.is_empty() {
                             return Err("unexpected slice length call".into());
                         }
@@ -1180,7 +1206,9 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             TerminatorKind::Drop { place, target, .. } => {
                 let ty = place.ty(self.body, self.tcx).ty;
                 let typing_env = ty::TypingEnv::post_analysis(self.tcx, self.body.source.def_id());
-                if ty.needs_drop(self.tcx, typing_env) {
+                if place.projection.is_empty() && matches!(local_env.get(&place.local), Some(SymVal::Guard(_))) {
+                    self.cleanups.push(ownership::destroy(self.tcx, &mut local_env, place.local, term.source_info.span, false)?);
+                } else if ty.needs_drop(self.tcx, typing_env) {
                     return Err(format!("destruction of `{ty}` requires a checked cleanup model"));
                 }
                 self.lower_block(*target, &local_env, visiting)
@@ -1403,6 +1431,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
     let atomic_word = sig.inputs().first().and_then(|t| atomic::word_type(tcx, *t));
     let mut atomic_event = Json::Null;
     let mut cursor_split = Json::Null;
+    let mut cleanups = Vec::new();
     let mut projections = Vec::new();
     let mut mutable = Vec::new();
     for (idx, (ty, ident_opt)) in sig.inputs().iter().zip(arg_idents.iter()).enumerate() {
@@ -1563,6 +1592,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
                 next_id: 1,
                 deps: Vec::new(),
                 unrolled: 0,
+                cleanups: Vec::new(),
             };
             let mut visiting = HashSet::new();
             let lowered = if let Some(word) = atomic_word {
@@ -1578,6 +1608,14 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
             match lowered {
                 Ok(stmt) => {
                     unrolled = lowerer.unrolled;
+                    cleanups = lowerer.cleanups;
+                    if !cleanups.is_empty() {
+                        if let Some(drop) = tcx.get_diagnostic_item(rustc_span::sym::mem_drop) {
+                            let hash = format!("{}", tcx.def_path_hash(drop).0);
+                            deps_json.retain(|dep| !matches!(dep, Json::Obj(fields)
+                                if matches!(fields.get("def_hash"), Some(Json::Str(h)) if *h == hash)));
+                        }
+                    }
                     body_json = Json::obj(vec![
                         ("id", Json::Str("m0".into())),
                         ("op", Json::Str("scope".into())),
@@ -1615,6 +1653,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         ("mutable_parameters", Json::Arr(mutable)),
         ("atomic_event", atomic_event),
         ("cursor_split", cursor_split),
+        ("cleanups", Json::Arr(cleanups)),
         ("unrolled_backedges", Json::Uint(unrolled as u128)),
         ("result_type", ret_ty_json),
         ("extraction_status", Json::Str(extraction_status.into())),

@@ -50,6 +50,7 @@ def rust_frontend_identity(driver_path=None):
         "rust_frontend/composition.py": _file_sha256(here / "composition.py"),
         "rust_frontend/contracts.py": _file_sha256(here / "contracts.py"),
         "rust_frontend/extract.py": _file_sha256(here / "extract.py"),
+        "driver/src/ownership.rs": _file_sha256(REPO_ROOT / "rust/driver/src/ownership.rs"),
         "driver/src/cursor.rs": _file_sha256(REPO_ROOT / "rust/driver/src/cursor.rs"),
         "rust_frontend/cursor.py": _file_sha256(here / "cursor.py"),
         "driver/src/atomic.rs": _file_sha256(REPO_ROOT / "rust/driver/src/atomic.rs"),
@@ -497,7 +498,7 @@ def extract_rust_shared_input(
             "contract": contract,
             "freshness": {
                 "source_fingerprint": src_fp,
-                "dependency_fingerprint": canonical_digest({"dep_files": dep_digests, "callees": deps}),
+                "dependency_fingerprint": canonical_digest({"dep_files": dep_digests, "callees": deps, "cleanups": fn["cleanups"]}),
                 "ir_fingerprint": canonical_digest({
                     "extraction_status": ext_status,
                     "body": body,
@@ -518,6 +519,7 @@ def extract_rust_shared_input(
                 "mutable_parameters": fn["mutable_parameters"],
                 "atomic_event": fn["atomic_event"],
                 "cursor_split": fn["cursor_split"],
+                "cleanups": fn["cleanups"],
                 "coroutines": [{**frame, "dispatch": link_states(frame)} for frame in fn["coroutines"]],
                 "unrolled_backedges": fn["unrolled_backedges"],
                 "rustc_args_sha256": args_hash,

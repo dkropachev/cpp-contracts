@@ -9,6 +9,7 @@ from cpp_contracts.rust_frontend import extract_rust_shared_input
 from cpp_contracts.shared.scalar import generate_counterexample_from_unit, generate_from_unit
 from cpp_contracts.shared.verify import assess_shared_source
 from tests.test_rust_atomics import SOURCE as ATOMICS
+from tests.test_rust_ownership import GUARDS
 from tests.test_rust_cursor import SOURCE as CURSORS
 from tests.test_rust_composition import SOURCE as CALLS
 from cpp_contracts.verification import ProofTools
@@ -80,6 +81,7 @@ WITNESSES = {
     "partial": [False, True],
     "relaxed": [0, 1],
     "toggle": [0, 1],
+    "broken_cleanup": [False],
     "skipped": [1, 2],
     "exact": [0, 0],
     "discarded": [-128, -1],
@@ -158,13 +160,13 @@ class RustSourceProofTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             manifest = make_workspace(root)
-            (root / "src/lib.rs").write_text(SOURCE + CURSORS + ATOMICS.replace("use cpp_contracts_macros::contract;", ""))
+            (root / "src/lib.rs").write_text(SOURCE + GUARDS + CURSORS + ATOMICS.replace("use cpp_contracts_macros::contract;", ""))
             bundle = extract_rust_shared_input(
                 manifest, package="machine_widths", target_dir=root / "target",
                 driver_binary=ROOT / "rust/driver/target/debug/cpp-contracts-rustc-driver",
             )
             units = bundle["profiles"][0]["units"]
-            self.assertEqual(len(units), 20)
+            self.assertEqual(len(units), 23)
             for unit in units:
                 name = unit["qualified_name"].split("::")[-1]
                 with self.subTest(name=name):

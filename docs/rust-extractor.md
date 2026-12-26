@@ -104,7 +104,7 @@ the extractor uses a dedicated `cpp-contracts-target` child for its builds.
   the call span, argument digest and the identity and fingerprints of the
   callee. The statement budget is 4096 per expanded caller.
 - Explicitly reported `unsupported`: `unsafe fn`, `unsafe { ... }` blocks,
-  `async fn`, generics, reborrows, escaping references, destructors, nested records,
+  `async fn`, generics, reborrows, escaping references, other destructors, nested records,
   loops requiring induction and other function calls (recording callees in `dependencies` with
   `used_as_axiom: false`).
 
@@ -172,3 +172,18 @@ discriminant even when an owned payload would need destruction. Each
 variant must have its zero-based index as its discriminant and the compiler
 must accept every field as inhabited. The adapter rejects payload reads
 in this fragment. The caller continues to own the enum and its payload.
+
+## Guard ownership
+
+The ownership adapter follows reborrowing an exclusive boolean into a
+single-field local guard. A MIR move transfers the owner and removes the
+old binding. Each path must consume the current owner with an elaborated
+drop or the compiler-identified `mem::drop`. Returning while the loan is
+live, copying the owner and forgetting it are unsupported.
+
+For this rule the local destructor must have one straight-line block,
+store one boolean constant through its reference field and return normally.
+The reference has no further drop glue. The receipt binds the destructor
+identity, body text, write span, move chain and drop site. The verifier
+checks the state after destruction even on early returns. Destructors with
+calls, branches or potential unwinding require separate cleanup rules.
