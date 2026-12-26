@@ -9,6 +9,10 @@ the installed checkers remain trusted, as in the existing component APIs.
 import json
 from pathlib import Path
 
+from .boundaries import (
+    RATTLE_X86_64_LINUX_ABI,
+    normalize_boundary_status_map,
+)
 from .capture import CompositionError, _implementation
 from .evidence import _inventory_current
 from .interfaces import (
@@ -323,3 +327,43 @@ def revalidate_checked_interface_composition(report, *, bridge_plan, bridge_run,
             "checked_bridge_roots": list(BRIDGE_ROOTS) if matches else [],
             "reason": "scoped checked8 and retained inputs current; origin/link/runtime remain conditional" if matches else
                       "source/Program/Object/interface/runtime/link/ABI/model/proof/implementation inputs changed"}
+
+
+def checked_interface_boundary_summary(report):
+    """Build a fail-closed boundary & trust summary from a checked-interfaces report."""
+    _require(isinstance(report, dict) and report.get("kind") == "selected-checked-native-interfaces"
+             and report.get("schema_version") == 1, "unknown checked-interface report")
+    _require(report.get("outcome") == "unproved", "checked-interface report cannot claim proved")
+    inputs = report["inputs"]
+    matrix = report["boundary_matrix"]
+    unresolved = []
+    unproved_internal = []
+    for row in matrix.get("imports", []):
+        if row.get("provider") is not None:
+            continue
+        decl = row["declaration"]
+        entry = {
+            "consumer": row["object"],
+            "symbol": bytes(decl["name"]).decode("utf-8", errors="replace"),
+            "raw_symbol": decl["symbol"],
+            "treatment": row["treatment"],
+        }
+        if "missing internal native body" in row["treatment"]:
+            unproved_internal.append(entry)
+        else:
+            unresolved.append(entry)
+    return {
+        "kind": "checked-interface-boundary-summary",
+        "outcome": "unproved",
+        "applicability": "conditional",
+        "unconditional_proved": False,
+        "abi_fingerprint": RATTLE_X86_64_LINUX_ABI.fingerprint(),
+        "link_inputs": list(inputs.get("ordered_object_files", [])),
+        "runtime_identities": list(inputs.get("runtime_inputs", [])),
+        "external_models": dict(inputs.get("selected", {}).get("external_models", {})),
+        "checked_bridge_roots": list(report.get("checked_bridge_roots", [])),
+        "unresolved_dependencies": unresolved,
+        "unproved_internal_functions": unproved_internal,
+        "trusted_external_components": [],
+        "boundaries": normalize_boundary_status_map(),
+    }

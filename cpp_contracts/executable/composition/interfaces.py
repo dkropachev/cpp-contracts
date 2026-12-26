@@ -10,6 +10,11 @@ import json
 from pathlib import Path
 import re
 
+from .boundaries import (
+    RATTLE_X86_64_LINUX_ABI,
+    abi_profile_from_selected,
+    normalize_boundary_status_map,
+)
 from .capture import CompositionError, _implementation
 from .evidence import MODEL_ROOTS, SOURCE_ROOTS, _inventory_current, _kernel_invocation, _kernel_run, _parse_kernel_log
 from .layout import Layout, require_declarations
@@ -597,3 +602,50 @@ def revalidate_interface_composition(report, **arguments):
     return {"current": matches, "outcome": "unproved", "applicability": "conditional", "checked_bridge_roots": [],
             "reason": "retained scoped components and host inputs current; new bridge unchecked" if matches else
                       "source/Program/Object/runtime/link/ABI/model/proof/implementation inputs changed"}
+
+
+def boundary_summary_from_object_matrix(matrix, *, selected_abi=None):
+    """Translate ``object_boundary_matrix`` into explicit 4-category boundaries and trust lists.
+
+    Unresolved imports and missing internal native bodies remain explicitly
+    recorded and are never placed into ``trusted_external_components``.
+    """
+    _require(isinstance(matrix, dict) and "imports" in matrix and "ordered_objects" in matrix,
+             "expected object_boundary_matrix dictionary")
+    abi_profile = RATTLE_X86_64_LINUX_ABI if selected_abi is None else abi_profile_from_selected(selected_abi)
+    unresolved_dependencies = []
+    unproved_internal_functions = []
+    for row in matrix["imports"]:
+        if row.get("provider") is not None:
+            continue
+        declaration = row["declaration"]
+        symbol_name = bytes(declaration["name"]).decode("utf-8", errors="replace")
+        entry = {
+            "consumer": row["object"],
+            "symbol": symbol_name,
+            "raw_symbol": declaration["symbol"],
+            "treatment": row["treatment"],
+        }
+        if "missing internal native body" in row["treatment"]:
+            unproved_internal_functions.append(entry)
+        else:
+            unresolved_dependencies.append(entry)
+    unresolved_targets = [
+        {"object": target["object"], "kind": target["kind"], "target": target["target"],
+         "treatment": target["treatment"]}
+        for target in matrix.get("targets", []) if not target.get("definition_present", False)
+    ]
+    return {
+        "kind": "object-matrix-boundary-summary",
+        "outcome": "unproved",
+        "applicability": "conditional",
+        "unconditional_proved": False,
+        "abi_fingerprint": abi_profile.fingerprint(),
+        "ordered_objects": list(matrix["ordered_objects"]),
+        "runtime_start_defined": bool(matrix.get("runtime_start_defined", False)),
+        "unresolved_dependencies": unresolved_dependencies,
+        "unresolved_targets": unresolved_targets,
+        "unproved_internal_functions": unproved_internal_functions,
+        "trusted_external_components": [],
+        "boundaries": normalize_boundary_status_map(),
+    }
