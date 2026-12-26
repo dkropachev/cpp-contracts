@@ -92,7 +92,8 @@ The source graph covers MIR keys, callable declarations and macros. It visits
 unoptimized calls, function operands, nested closures and coroutines, static
 and constant references, promoted bodies, cleanup and coroutine drop paths.
 Expansion traces retain compiler macro identities and call sites. We include
-all known implementations of a referenced trait item as candidates. The
+all known overrides at a trait method root and at each call site. Default
+methods retain an open-dispatch boundary even without a known override. The
 instance graph follows rustc's used codegen items, including instantiated
 shims, vtable dependencies and drop glue. Traversal unions the two graphs.
 This can include infeasible paths and several substitutions of one definition.
@@ -108,7 +109,9 @@ Counts distinguish function bodies (the earlier inventory denominator), all
 definition rows, compiler expansions, instances and effective public roots.
 `ready` counts successfully type-checked annotations, independently of body
 support. `unsupported` records scalar frontend refusals and rows outside that
-extractor. Other rows remain `unproved`. Every `proved` count is zero.
+extractor. The same signature checks, byte cursor projection, serializer and
+emitter as the single-package inventory apply to pending and annotated
+functions. Other rows remain `unproved`. Every `proved` count is zero.
 
 ## Driver inventory for [#154](https://github.com/dkropachev/cpp-contracts/issues/154)
 
@@ -123,28 +126,31 @@ commands with `--package scylla --package scylla-cql --package scylla-cql-core -
 
 | Build unit | Function bodies | Ready | All rows | Expanded | Public | Reachable | Unsupported | Unproved | Instances | Drop glue |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| dev scylla | 1900 | 19 | 3940 | 1558 | 1460 | 3628 | 3862 | 78 | 19260 | 2020 |
-| dev scylla-cql | 252 | 0 | 488 | 68 | 282 | 453 | 481 | 7 | 1740 | 120 |
-| dev scylla-cql-core | 1190 | 9 | 2912 | 1872 | 1446 | 2766 | 2871 | 41 | 3109 | 144 |
-| dev scylla-macros | 104 | 0 | 345 | 98 | 12 | 246 | 344 | 1 | 2061 | 217 |
-| release scylla | 1900 | 19 | 3940 | 1558 | 1460 | 3628 | 3862 | 78 | 13401 | 2199 |
-| release scylla-cql | 252 | 0 | 488 | 68 | 282 | 453 | 481 | 7 | 1307 | 176 |
-| release scylla-cql-core | 1190 | 9 | 2912 | 1872 | 1446 | 2766 | 2871 | 41 | 1685 | 160 |
-| release scylla-macros library | 104 | 0 | 345 | 98 | 12 | 246 | 344 | 1 | 2736 | 709 |
-| release scylla-macros host dependency | 104 | 0 | 345 | 98 | 12 | 246 | 344 | 1 | 2047 | 217 |
+| dev scylla | 1900 | 19 | 3940 | 1558 | 1460 | 3629 | 3921 | 19 | 19260 | 2020 |
+| dev scylla-cql | 252 | 0 | 488 | 68 | 282 | 453 | 484 | 4 | 1740 | 120 |
+| dev scylla-cql-core | 1190 | 9 | 2912 | 1872 | 1446 | 2766 | 2899 | 13 | 3109 | 144 |
+| dev scylla-macros | 104 | 0 | 345 | 98 | 12 | 246 | 345 | 0 | 2061 | 217 |
+| release scylla | 1900 | 19 | 3940 | 1558 | 1460 | 3629 | 3921 | 19 | 13401 | 2199 |
+| release scylla-cql | 252 | 0 | 488 | 68 | 282 | 453 | 484 | 4 | 1307 | 176 |
+| release scylla-cql-core | 1190 | 9 | 2912 | 1872 | 1446 | 2766 | 2899 | 13 | 1685 | 160 |
+| release scylla-macros library | 104 | 0 | 345 | 98 | 12 | 246 | 345 | 0 | 2736 | 709 |
+| release scylla-macros host dependency | 104 | 0 | 345 | 98 | 12 | 246 | 345 | 0 | 2047 | 217 |
 
 The original three crates account for 3,342 function bodies and 28 ready
 annotations. The proc macro adds 104 bodies. Cargo builds it twice in release,
 once as an optimized library and once as an unoptimized host dependency. Both
-invocations have distinct compiler identities. The dev graph has 230,124
-edges and 64,047 reachable boundary records. Release has 230,825 edges and
-64,176 such records. A boundary count counts each distinct obligation once
-per originating node.
+invocations have distinct compiler identities. The dev graph has 230,613
+edges and 64,134 reachable boundary records. Release has 231,328 edges and
+64,272 such records. A boundary count counts each distinct obligation once
+per originating node. Each profile has 59 public trait method roots, of which
+52 have known overrides. All of those overrides are directly reachable from
+the corresponding method. Both profiles match the earlier dev inventory on
+scalar support and diagnostic reason for each of the 3,342 function bodies.
 
 With dependencies cached, `CARGO_NET_OFFLINE=true`, `CARGO_BUILD_JOBS=5`
-and `/usr/bin/time -v`, extraction took 29.70 seconds with peak RSS 795,912 KiB.
-The second clean extraction including comparison took 28.77 seconds with
-peak RSS 792,592 KiB. Both coverage files were byte-identical. Times and
+and `/usr/bin/time -v`, extraction took 28.22 seconds with peak RSS 778,016 KiB.
+The second clean extraction including comparison took 27.36 seconds with
+peak RSS 783,032 KiB. Both coverage files were byte-identical. Times and
 memory describe these local runs. The verifier runs only during the build.
 
 Run `python3 -m unittest tests.test_rust_coverage` for the generated impl,

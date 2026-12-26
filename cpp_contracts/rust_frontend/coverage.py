@@ -13,29 +13,36 @@ import subprocess
 import shutil
 
 from ..shared.schema import canonical_digest
-from .contracts import decode_contract_metadata, typecheck_rust_contract
-from .cursor import lower_cursor
+from .inventory import _definition
 from .extract import (
     PINNED_NIGHTLY, RustExtractionError, _cargo_metadata, _compiler_inputs,
-    _file_sha256, _git_state, _verify_driver_toolchain_match, ensure_driver_built,
+    _file_sha256, _git_state, _scalar_units, _verify_driver_toolchain_match, ensure_driver_built,
     rust_frontend_identity,
 )
 
 
-def _annotation(row, pointer_width):
-    fn = row.pop("contract")
-    if not fn:
-        return None
-    if fn["cursor_split"]:
-        lower_cursor(fn)
-        row["lowering_error"] = None
-    decoded = decode_contract_metadata(fn["contract_docs"])
-    contract = typecheck_rust_contract(
-        decoded, fn["parameters"], fn["result_type"], fn["source"],
-        pointer_width=pointer_width, atomic_event=fn["atomic_event"],
-        cursor_split=fn["cursor_split"], projections=fn["projections"],
+def _classify(raw, invocation, package, profile, info, frontend):
+    """Only publish scalar support after the same two translations as inventory."""
+    rows = raw["coverage"]["definitions"]
+    raw["functions"] = [fn for row in rows if (fn := row.pop("scalar")) is not None]
+    args_hash = canonical_digest(invocation["rustc_args"])
+    units, _ = _scalar_units(
+        raw, package=package, profile=profile, profile_id="rust-" + profile,
+        include_uncontracted=True, profile_input_fp=canonical_digest(invocation),
+        compiler_fp=canonical_digest([info["raw_version"], args_hash, frontend["fingerprint"]]),
+        dep_digests=invocation["imports"], frontend_id=frontend, args_hash=args_hash,
     )
-    return contract["contract_fingerprint"]
+    by_id = {unit["source_receipt"]["def_hash"]: unit for unit in units}
+    for row in rows:
+        row["annotation"] = None
+        if unit := by_id.get(row["id"]):
+            result = _definition(unit)
+            row["lowering_error"] = result["reason"]
+            if result["annotation"] == "ready":
+                row["annotation"] = unit["contract"]["contract_fingerprint"]
+        elif not row["lowering_error"]:
+            raise RustExtractionError("missing scalar candidate")
+        row["outcome"] = "unsupported" if row["lowering_error"] else "unproved"
 
 
 def _targets(metadata, packages):
@@ -88,7 +95,7 @@ def _capture(raw, root, target, info):
     }
 
 
-def _build(root, manifest, targets, profile, features, defaults, env, info, work):
+def _build(root, manifest, targets, profile, features, defaults, env, info, frontend, work):
     target = work / "target"
     command = [
         "cargo", "+" + PINNED_NIGHTLY, "build", "--locked", "--lib",
@@ -146,6 +153,7 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, work
         selected[crate].remove(raw["features"])
         unit = path.stem
         invocations[unit] = _capture(raw, root, target, info)
+        _classify(raw, invocations[unit], targets[crate]["package"], profile, info, frontend)
         graph = raw["coverage"]
         exports.extend(graph["reexports"])
         for row in graph["definitions"]:
@@ -153,8 +161,6 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, work
             if key in definitions:
                 raise RustExtractionError(f"duplicate definition {key}")
             row["unit"] = unit
-            row["annotation"] = _annotation(row, raw["pointer_width"])
-            row["outcome"] = "unsupported" if row["lowering_error"] else "unproved"
             definitions[key] = row
         # The same symbol may be emitted by several crates. Keep all copies.
         for symbol, row in graph["instances"].items():
@@ -196,6 +202,9 @@ class DependencyGraph:
                 impls[row["implements"]].add(key)
             if row["visibility"]:
                 self.roots.add(key)
+        for trait_item, overrides in impls.items():
+            if trait_item in definitions:
+                self.edges[trait_item].update(overrides)
         for export in profile["reexports"]:
             key = export["target"]
             self.roots.add(key)
@@ -285,6 +294,7 @@ def inventory_workspace(manifest_path, *, packages, features=(), no_default_feat
     lock = root / "Cargo.lock"
     inputs = {Path(t["manifest"]) for t in targets.values()} | {root / "Cargo.toml", lock}
     digests = {str(f.relative_to(root)): _file_sha256(f) for f in inputs}
+    frontend = rust_frontend_identity(binary)
     profiles = []
     # Some rmeta files embed build paths. Use a stable path and insist on a
     # fresh directory we created ourselves, even for sequential clean replay.
@@ -296,7 +306,7 @@ def inventory_workspace(manifest_path, *, packages, features=(), no_default_feat
         work.mkdir(parents=True)
         try:
             profiles.append(_build(root, manifest, targets, profile, features,
-                                   not no_default_features, env, info, work))
+                                   not no_default_features, env, info, frontend, work))
         finally:
             shutil.rmtree(work)
     if (revision, dirty) != _git_state(root) or any(
@@ -307,7 +317,7 @@ def inventory_workspace(manifest_path, *, packages, features=(), no_default_feat
     result = {
         "kind": "rust-workspace-coverage", "schema_version": 1,
         "source_revision": revision, "source_dirty": dirty, "cargo_inputs": digests,
-        "compiler": info["raw_version"], "frontend": rust_frontend_identity(binary),
+        "compiler": info["raw_version"], "frontend": frontend,
         "packages": targets, "profiles": profiles, "whole_driver": "unproved",
         "unexamined": {
             "features": {

@@ -429,6 +429,87 @@ def extract_rust_shared_input(
         "features": raw["features"],
     })
 
+    units, macro_versions = _scalar_units(
+        raw, package=package, profile=profile, profile_id=profile_id,
+        include_uncontracted=include_uncontracted, profile_input_fp=profile_input_fp,
+        compiler_fp=compiler_fp, dep_digests=dep_digests, frontend_id=frontend_id, args_hash=args_hash,
+    )
+    profiles_out = [{
+        "id": profile_id,
+        "status": "extracted",
+        "reason": None,
+        "input_fingerprint": profile_input_fp,
+        "configuration": profile_config,
+        "units": units,
+    }]
+    for extra_profile in declared_profiles or ():
+        if extra_profile != profile_id:
+            profiles_out.append({
+                "id": extra_profile,
+                "status": "unexamined",
+                "reason": "profile not selected for this Cargo extraction",
+                "input_fingerprint": None,
+                "configuration": {"profile_id": extra_profile},
+                "units": [],
+            })
+
+    revision, dirty = _git_state(workspace_root)
+    bundle = {
+        "schema_version": SCHEMA_VERSION,
+        "kind": INPUT_KIND,
+        "semantics": SEMANTICS,
+        "language": "rust",
+        "frontend": {
+            "name": "rust-rustc-mir",
+            "version": RUST_FRONTEND_VERSION,
+            "stage": raw["mir_stage"],
+            "implementation_fingerprint": frontend_id["fingerprint"],
+            "compiler_identity": {
+                "rustc": tc_info["raw_version"],
+                "toolchain": toolchain,
+                "driver_version": raw["driver_version"],
+                "driver_sha256": _file_sha256(driver_bin),
+                "target_triple": raw["target_triple"],
+                "macro_versions": sorted(macro_versions),
+            },
+        },
+        "source_root": str(workspace_root),
+        "source_revision": revision,
+        "source_dirty": dirty,
+        "toolchain": {
+            "rustc_toolchain": toolchain,
+            "rustc_version": tc_info["raw_version"],
+            "driver_sha256": _file_sha256(driver_bin),
+            "dependency_digests": dep_digests,
+        },
+        "trusted_components": [
+            f"pinned Rust nightly ({toolchain}) and rustc HIR/MIR extraction at {raw['mir_stage']}",
+            "cpp-contracts-macros inert HIR metadata encoding",
+            "cpp_contracts.rust_frontend contract type-checking and MIR lowering",
+        ],
+        "profiles": profiles_out,
+    }
+    if any(u["source_receipt"]["cursor_split"] for u in units):
+        bundle["trusted_components"].append(
+            "Rust slice len and split_at semantics, typed shared prefix and exclusive cursor update"
+        )
+    if any(u["source_receipt"]["atomic_event"] for u in units):
+        bundle["trusted_components"].append(
+            "Rust core atomic word semantics at one linearization point, without cross-thread ordering guarantees"
+        )
+    if include_uncontracted:
+        bundle["metadata"] = {
+            "selection": "all-function-bodies",
+            "definition_count": len(raw["functions"]),
+            "cargo_command": cargo_cmd,
+            "rustc_args": raw["rustc_args"],
+        }
+    return validate_shared_input(bundle)
+
+
+def _scalar_units(raw, *, package, profile, profile_id, include_uncontracted,
+                  profile_input_fp, compiler_fp, dep_digests, frontend_id, args_hash):
+    """Use identical projection, contract and call lowering for both inventories."""
     units = []
     macro_versions = set()
     for fn in raw.get("functions", []):
@@ -564,74 +645,4 @@ def extract_rust_shared_input(
 
     expand_local_calls(units)
     units.sort(key=lambda u: (u["qualified_name"], u["target_id"]))
-    profiles_out = [{
-        "id": profile_id,
-        "status": "extracted",
-        "reason": None,
-        "input_fingerprint": profile_input_fp,
-        "configuration": profile_config,
-        "units": units,
-    }]
-    for extra_profile in declared_profiles or ():
-        if extra_profile != profile_id:
-            profiles_out.append({
-                "id": extra_profile,
-                "status": "unexamined",
-                "reason": "profile not selected for this Cargo extraction",
-                "input_fingerprint": None,
-                "configuration": {"profile_id": extra_profile},
-                "units": [],
-            })
-
-    revision, dirty = _git_state(workspace_root)
-    bundle = {
-        "schema_version": SCHEMA_VERSION,
-        "kind": INPUT_KIND,
-        "semantics": SEMANTICS,
-        "language": "rust",
-        "frontend": {
-            "name": "rust-rustc-mir",
-            "version": RUST_FRONTEND_VERSION,
-            "stage": raw["mir_stage"],
-            "implementation_fingerprint": frontend_id["fingerprint"],
-            "compiler_identity": {
-                "rustc": tc_info["raw_version"],
-                "toolchain": toolchain,
-                "driver_version": raw["driver_version"],
-                "driver_sha256": _file_sha256(driver_bin),
-                "target_triple": raw["target_triple"],
-                "macro_versions": sorted(macro_versions),
-            },
-        },
-        "source_root": str(workspace_root),
-        "source_revision": revision,
-        "source_dirty": dirty,
-        "toolchain": {
-            "rustc_toolchain": toolchain,
-            "rustc_version": tc_info["raw_version"],
-            "driver_sha256": _file_sha256(driver_bin),
-            "dependency_digests": dep_digests,
-        },
-        "trusted_components": [
-            f"pinned Rust nightly ({toolchain}) and rustc HIR/MIR extraction at {raw['mir_stage']}",
-            "cpp-contracts-macros inert HIR metadata encoding",
-            "cpp_contracts.rust_frontend contract type-checking and MIR lowering",
-        ],
-        "profiles": profiles_out,
-    }
-    if any(u["source_receipt"]["cursor_split"] for u in units):
-        bundle["trusted_components"].append(
-            "Rust slice len and split_at semantics, typed shared prefix and exclusive cursor update"
-        )
-    if any(u["source_receipt"]["atomic_event"] for u in units):
-        bundle["trusted_components"].append(
-            "Rust core atomic word semantics at one linearization point, without cross-thread ordering guarantees"
-        )
-    if include_uncontracted:
-        bundle["metadata"] = {
-            "selection": "all-function-bodies",
-            "definition_count": len(raw["functions"]),
-            "cargo_command": cargo_cmd,
-            "rustc_args": raw["rustc_args"],
-        }
-    return validate_shared_input(bundle)
+    return units, macro_versions

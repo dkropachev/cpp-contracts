@@ -216,7 +216,7 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
         .collect();
     let visibility = tcx.effective_visibilities(()).public_at_level(local);
     let lowering_error;
-    let contract = if function
+    let scalar = if function
         && !tcx
             .mir_drops_elaborated_and_const_checked(local)
             .is_stolen()
@@ -226,19 +226,15 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
             unreachable!()
         };
         lowering_error = receipt.remove("unsupported_reason").unwrap();
-        if matches!(&receipt["contract_docs"], Json::Arr(docs) if !docs.is_empty()) {
-            receipt.retain(|key, _| {
-                matches!(
-                    key.as_str(),
-                    "contract_docs"
-                        | "parameters"
-                        | "result_type"
-                        | "source"
-                        | "cursor_split"
-                        | "atomic_event"
-                        | "projections"
-                )
-            });
+        // Keep candidate MIR through the shared signature and translation
+        // checks. Cursor projections can recover a rejected Rust lowering,
+        // even when the original function carries no inline annotation.
+        if matches!(lowering_error, Json::Null)
+            || !matches!(receipt["cursor_split"], Json::Null)
+            || matches!(&receipt["contract_docs"], Json::Arr(docs) if !docs.is_empty())
+        {
+            receipt.insert("unsupported_reason".into(), lowering_error.clone());
+            receipt.insert("coroutines".into(), Json::Arr(vec![]));
             Json::Obj(receipt)
         } else {
             Json::Null
@@ -253,6 +249,11 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
         lowering_error = Json::Str("outside the scalar function extractor".into());
         Json::Null
     };
+    // Trait items are public entry points in their own right. A default
+    // body does not exclude overrides in an unknown downstream crate.
+    if matches!(kind, DefKind::AssocFn) && tcx.trait_of_assoc(def).is_some() {
+        edges.boundary("trait-dispatch", name(tcx, def));
+    }
     let method = if matches!(kind, DefKind::AssocFn) {
         tcx.trait_item_of(def)
     } else {
@@ -294,7 +295,7 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
             "implements",
             method.map_or(Json::Null, |m| Json::Str(id(tcx, m))),
         ),
-        ("contract", contract),
+        ("scalar", scalar),
         ("lowering_error", lowering_error),
         (
             "uses",

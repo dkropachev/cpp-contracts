@@ -46,7 +46,22 @@ class WorkspaceCoverageTests(unittest.TestCase):
                 #[derive(Example)]
                 pub struct Generated;
                 fn private() -> u32 { dep::value() }
+                pub trait Defaults {
+                    fn overridden(&self) -> u32 { 1 }
+                    fn inherited(&self) -> u32 { 2 }
+                }
                 pub struct Other;
+                impl Defaults for Other {
+                    fn overridden(&self) -> u32 { private() }
+                }
+                pub fn non_scalar(_input: &str) -> u32 { 0 }
+                pub struct Short(pub usize, pub usize);
+                pub fn prefix<'a>(count: usize, buf: &mut &'a [u8]) -> Result<&'a [u8], Short> {
+                    if buf.len() < count { return Err(Short(count, buf.len())); }
+                    let (head, tail) = buf.split_at(count);
+                    *buf = tail;
+                    Ok(head)
+                }
                 impl Other { pub fn same(&self) -> u32 { 0 } }
                 struct Guard;
                 impl Drop for Guard { fn drop(&mut self) { private(); } }
@@ -104,6 +119,30 @@ class WorkspaceCoverageTests(unittest.TestCase):
             self.assertTrue(read["return_error"]["non_exhaustive"])
             self.assertIn(names["api::private"], graph.closure([names["api::read"]]))
             self.assertNotIn("api::helper", names)
+
+    def test_trait_roots_and_scalar_boundary(self):
+        for profile in self.report["profiles"]:
+            graph = DependencyGraph(profile)
+            defs = profile["definitions"]
+            names = {row["name"]: key for key, row in defs.items()}
+            for name, count in (("Method::same", 1), ("Defaults::overridden", 1),
+                                ("Defaults::inherited", 0)):
+                key = names["api::" + name]
+                known = {k for k, row in defs.items() if row["implements"] == key}
+                self.assertEqual(len(known), count)
+                self.assertIn(("trait-dispatch", "api::" + name), graph.boundaries[key])
+                reached = graph.closure([key])
+                self.assertTrue(known <= reached)
+                if count:
+                    self.assertIn(names["api::private"], reached)
+            # A literal body can lower even when the parameter cannot.
+            rejected = defs[names["api::non_scalar"]]
+            self.assertEqual(rejected["outcome"], "unsupported")
+            self.assertIn("function boundary", rejected["lowering_error"])
+            cursor = defs[names["api::prefix"]]
+            self.assertIsNone(cursor["annotation"])
+            self.assertIsNone(cursor["lowering_error"])
+            self.assertEqual(cursor["outcome"], "unproved")
 
     def test_feature_selection_and_clean_replay(self):
         replay = inventory_workspace(self.manifest, packages=self.packages)
