@@ -67,7 +67,12 @@ These theorems are conditional on the stated Rust and library semantics.
 
 ## Source and proof boundary
 
-Use `derive_concurrency(bundle, units, tools)` with a single extracted Rust
+For a conditional source verdict use
+`verify_concurrency(manifest, toolchain_lock, output, tools, package="reservation")`.
+This wrapper re-extracts the named Rust functions before and after checking
+the transfer. It records the selected Rust compiler and adapter file hashes.
+
+The lower-level `derive_concurrency(bundle, units, tools)` takes one extracted Rust
 profile and a role-to-unit mapping for `claim`, `install`, `cancel`, `complete`,
 `take`, `release` and `scan`. The fixture defines the supported field layout
 and signatures. The adapter binds the atomic mask and decision, guard
