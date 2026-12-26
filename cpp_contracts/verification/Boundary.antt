@@ -1,0 +1,86 @@
+-- A unique loan covers the spare bytes after the initialized prefix.
+-- The trusted provider can store one byte at the cursor and advance.
+-- It cannot read, free, retain or unwind with the borrowed pointer.
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌≤◌
+from std.Path use ◌≡◌, refl
+
+pub data Reply : Type 0 where
+  success : ℕ → Reply
+  error : Reply
+
+abbrev pub publish : ℕ → Reply → ℕ
+publish base (success written) = base + written
+publish base error = base
+
+-- The same allocation, epoch and thread own the returned buffer. Success
+-- reports exactly the new prefix. An error can follow any number of stores.
+pub data Loan (capacity : ℕ) : ℕ → ℕ → Reply → Type 0 where
+  done : (cursor : ℕ) → Loan capacity cursor cursor (success 0)
+  fail : (cursor : ℕ) → Loan capacity cursor cursor error
+  store : (cursor last n : ℕ) → suc cursor ≤ capacity →
+    Loan capacity (suc cursor) last (success n) →
+    Loan capacity cursor last (success (suc n))
+  abort_after_store : (cursor last : ℕ) → suc cursor ≤ capacity →
+    Loan capacity (suc cursor) last error →
+    Loan capacity cursor last error
+  forward : (cursor last : ℕ) → (reply : Reply) →
+    Loan capacity cursor last reply → Loan capacity cursor last reply
+
+pub data Valid (base capacity last exposed : ℕ) : Type 0 where
+  prefix : base ≤ exposed → exposed ≤ last → last ≤ capacity →
+    Valid base capacity last exposed
+
+keep_success : (c b l n : ℕ) → Valid (suc b) c l (suc b + n) →
+  Valid b c l (b + suc n)
+keep_success c b l n (prefix lo hi cap) = prefix omega omega cap
+
+keep_error : (c b l : ℕ) → Valid (suc b) c l (suc b) → Valid b c l b
+keep_error c b l (prefix lo hi cap) = prefix omega omega cap
+
+-- Prove both upper bounds separately. A count within capacity can still
+-- expose an unwritten byte, and a failed call can have touched many bytes.
+pub preserves : (capacity base last : ℕ) → (reply : Reply) →
+  base ≤ capacity → Loan capacity base last reply →
+  Valid base capacity last (publish base reply)
+preserves c b _ _ h (done _) = prefix omega omega h
+preserves c b _ _ h (fail _) = prefix omega omega h
+preserves c b l _ h (store _ _ n room run) =
+  keep_success c b l n (preserves c (suc b) l (success n) room run)
+preserves c b l _ h (abort_after_store _ _ room run) =
+  keep_error c b l (preserves c (suc b) l error room run)
+preserves c b l r h (forward _ _ _ run) = preserves c b l r h run
+
+pub cleanup : (base : ℕ) → publish base error ≡ base
+cleanup base = refl
+
+pub overstate : (base last cap : ℕ) →
+  Valid base cap last (suc last) → ⊥
+overstate b l c (prefix h over bound) = omega
+
+-- Pointers and lengths are reconstructed from the same loan. Alignment
+-- of MaybeUninit<u8> is one. Non-nullness, uniqueness and provenance are
+-- Rust entry premises, also for the empty slice.
+pub data Borrow : Type 0 where
+  owned lent : ℕ → ℕ → ℕ → ℕ → Borrow
+
+abbrev pub finish : Borrow → Reply → Borrow
+finish (lent a e t b) r = owned a e t (publish b r)
+finish (owned a e t b) r = owned a e t b
+
+pub data Returned (a e t c b : ℕ) : Borrow → Type 0 where
+  restored : (last n : ℕ) → Valid b c last n → Returned a e t c b (owned a e t n)
+
+pub returns_owner : (a e t c b last : ℕ) → (r : Reply) →
+  b ≤ c → Loan c b last r → Returned a e t c b (finish (lent a e t b) r)
+returns_owner a e t c b last r h run =
+  restored last (publish b r) (preserves c b last r h run)
+
+pub data MissingRelease (a e t b : ℕ) : Borrow → Type 0 where
+  held : MissingRelease a e t b (lent a e t b)
+
+pub retained : (a e t c b : ℕ) → (s : Borrow) →
+  Returned a e t c b s → MissingRelease a e t b s → ⊥
+retained a e t c b _ (restored l n ok) proof = elim proof [ ]
+
+pub error_growth : (base : ℕ) → suc base ≤ publish base error → ⊥
+error_growth base increased = omega
