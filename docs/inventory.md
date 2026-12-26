@@ -304,6 +304,9 @@ Functions are inventoried only when visible in the supplied translation units
 and their included headers. A partial compilation database does not establish
 whole-library completeness; `scope.whole_library_status` keeps that limit
 explicit. Standalone header scans do not establish a full Seastar build profile.
+Distinct per-profile compilation databases can be extracted into separate
+disk-backed stores and combined through [durable inventory](inventory-durable.md)
+without loading all full JSON archives into memory at once.
 
 Redeclarations and repeated header inclusion converge on canonical entries.
 Source hashes cover entire files containing their declarations/definitions;

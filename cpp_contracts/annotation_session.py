@@ -20,7 +20,7 @@ from cpp_contracts.contracts import sidecars, source as source_module
 from cpp_contracts.coverage import policy
 from cpp_contracts.inventory import SourceContext, driver_identity
 from cpp_contracts.inventory import native_roles
-from cpp_contracts.inventory.durable import _regular, canonical_chunks, implementation_identity, open_inventory, stream_digest
+from cpp_contracts.inventory.durable import _regular, canonical_chunks, implementation_identity, open_durable, stream_digest
 from cpp_contracts.inventory.extract import digest as command_digest
 
 
@@ -255,8 +255,10 @@ class AnnotationSession:
             if _ORIGINALS is not None or (sidecars.source_types, source_module.Clang, native_roles._capture_query) != (_BASE_TYPES, _BASE_CLANG, _BASE_QUERY):
                 raise AnnotationSessionError("annotation source entry point differs")
             self.output.mkdir(mode=0o700)
-            self._stored = self._stack.enter_context(open_inventory(self.inventory_directory))
+            self._stored = self._stack.enter_context(open_durable(self.inventory_directory))
             self._report = self._stack.enter_context(self._stored.consumer_report())
+            if any(p["status"] in {"unsupported", "tool-error"} for p in self._report["profiles"]):
+                raise AnnotationSessionError("cannot open annotation session on failed source inventory")
             self._tu_arrays = tuple(p["translation_units"] for p in self._report["profiles"])
             # Keep only positions and seals. Each durable read decodes a fresh
             # full record, including the native receipt and source buffers.
@@ -276,7 +278,7 @@ class AnnotationSession:
             self._hold_file(Path(__file__).resolve(), self._identity["adapter_sha256"])
             for item in self._identity["dependencies"]["modules"]:
                 self._hold_file(Path(__file__).parent / item["module"], item["sha256"])
-            for item in self._stored.manifest["input_files"].values():
+            for item in self._stored.input_file_records():
                 self._hold_file(item["path"], item["sha256"])
             self._report_hash = self._report_identity()
             self._owner = threading.get_ident()
@@ -295,7 +297,7 @@ class AnnotationSession:
             if profile["translation_units"] is not self._tu_arrays[index]:
                 raise AnnotationSessionError("original TU journal was replaced")
             value["profiles"].append({k: v for k, v in profile.items() if k != "translation_units"})
-        return _receipt_digest({"artifact": self._stored.manifest_hash, "working_report": value,
+        return _receipt_digest({"artifact": self._stored.artifact_identity, "working_report": value,
                                 "parsed_commands": self._locators})
 
     def _check(self):
@@ -556,7 +558,7 @@ class AnnotationSession:
 
     def _receipt(self, status, error=None):
         receipt = {"kind": "annotation-source-session", "schema_version": 1, "status": status,
-                   "implementation": self._identity, "artifact": self._stored.manifest_hash,
+                   "implementation": self._identity, "artifact": self._stored.artifact_identity,
                    "working_report_fingerprint": self._report_hash, "metadata_fingerprint": getattr(self, "_metadata_hash", None),
                    "source_contexts_fingerprint": getattr(self, "_contexts_hash", None),
                    "metadata_recoveries": int(self._metadata is not None),
@@ -715,6 +717,11 @@ def validate_session_receipt(directory):
     if (type(receipt["metadata_recoveries"]) is not int or receipt["metadata_recoveries"] not in {0, 1}
             or (receipt["operations"] and receipt["metadata_recoveries"] != 1)):
         raise AnnotationSessionError("session has no complete source recovery")
+    is_hex64 = lambda v: isinstance(v, str) and len(v) == 64 and all(c in "0123456789abcdef" for c in v)
+    artifact = receipt["artifact"]
+    if not (is_hex64(artifact) or (isinstance(artifact, dict) and artifact
+            and all(isinstance(k, str) and k and is_hex64(v) for k, v in artifact.items()))):
+        raise AnnotationSessionError("session receipt artifact identity is malformed")
     names = {"transaction.json"}
     for index, record in enumerate(receipt["captures"], 1):
         expected = {suffix: f"{index:06d}.{suffix}" for suffix in ("raw.gz", "receipt.json.gz")}

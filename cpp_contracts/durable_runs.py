@@ -180,19 +180,22 @@ def _capture(directory):
     return files, manifest, summary
 
 
-def retain_inventory(run, directory, *, owned):
+_OWNED_NAME = re.compile(r"inventory(?:-profile-[0-9]+)?")
+
+
+def retain_inventory(run, directory, *, owned, artifact_name="durable-inventory.json"):
     """Record an already validated current operation's complete raw store."""
     directory = absolute_directory(directory)
-    if owned and directory != run.directory / "inventory":
+    if owned and (directory.parent != run.directory or _OWNED_NAME.fullmatch(directory.name) is None):
         raise RunError("owned durable inventory must be the run's inventory child")
     files, manifest, summary = _capture(directory)
     if summary["source_root"] != run.manifest["source_root"]:
         raise RunError("durable inventory belongs to a different source root")
     reference = {"schema_version": 1, "kind": "durable-inventory-reference",
-                 "location": {"kind": "owned" if owned else "external", "path": "inventory" if owned else str(directory)},
+                 "location": {"kind": "owned" if owned else "external", "path": directory.name if owned else str(directory)},
                  "manifest_fingerprint": manifest["fingerprint"], "logical_report_sha256": manifest["logical_report_sha256"],
                  "files": files, "summary": summary, "proof_status": "unproved"}
-    run.add("durable-inventory.json", reference)
+    run.add(artifact_name, reference)
     return reference
 
 
@@ -208,8 +211,8 @@ def validate_reference(reference, run_directory):
     _keys(location, {"kind", "path"}, "durable location")
     if not isinstance(location["path"], str):
         raise RunError("durable location must be a path string")
-    if location["kind"] == "owned" and location["path"] == "inventory":
-        directory = Path(run_directory) / "inventory"
+    if location["kind"] == "owned" and _OWNED_NAME.fullmatch(location["path"]) is not None:
+        directory = Path(run_directory) / location["path"]
     elif location["kind"] == "external":
         directory = Path(location["path"])
         if not directory.is_absolute() or str(directory) != location["path"]:
