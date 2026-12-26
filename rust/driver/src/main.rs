@@ -277,7 +277,7 @@ enum SymVal {
     // A non-escaping parameter. Only integer fields and shared reads are
     // permitted. Replacing a field updates the path-local symbolic store.
     Projected { shared: bool, record: bool, exclusive: Vec<String>, values: Vec<Json> },
-    Enum { tag: Json, payloads: Vec<Option<Json>>, active: Option<usize> },
+    Enum { shared: bool, tag: Json, payloads: Vec<Option<Json>>, active: Option<usize> },
     Discriminant { source: Local, tag: Json },
     CheckedTuple {
         op: &'static str,
@@ -526,10 +526,14 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             Rvalue::UnaryOp(UnOp::PtrMetadata, op) => {
                 Ok(SymVal::Expr(Self::slice_length(op, env)?))
             }
-            Rvalue::Discriminant(place) if place.projection.is_empty() => {
-                let Some(SymVal::Enum { tag, .. }) = env.get(&place.local) else {
+            Rvalue::Discriminant(place) => {
+                let Some(SymVal::Enum { shared, tag, .. }) = env.get(&place.local) else {
                     return Err("discriminant requires a supported enum input".into());
                 };
+                if !matches!((*shared, place.projection.as_ref()),
+                    (false, []) | (true, [mir::ProjectionElem::Deref])) {
+                    return Err("enum discriminant must refer to the original input".into());
+                }
                 Ok(SymVal::Discriminant { source: place.local, tag: tag.clone() })
             }
             Rvalue::Use(op, _) => Ok(SymVal::Expr(self.eval_operand(op, env, span)?)),
@@ -1288,6 +1292,24 @@ fn projected_inputs<'tcx>(
             let fields = (0..length).map(|i| (format!("{name}[{i}]"), *element)).collect();
             Some(Projection { shared, record: false, fields, variants: vec![] })
         }
+        // A discriminant observation through a shared borrow does not
+        // transfer, inspect, or destroy the payload. Reject unknown or
+        // impossible payloads so a concrete tag witness is meaningful.
+        TyKind::Adt(def, args) if shared && def.is_enum() && def.did().is_local() && args.is_empty() => {
+            let mut variants = Vec::new();
+            for (index, variant) in def.variants().iter_enumerated() {
+                if def.discriminant_for_variant(tcx, index).val != index.index() as u128 ||
+                    variant.fields.iter().any(|f| !f.ty(tcx, args).skip_norm_wip()
+                        .is_opsem_inhabited(tcx, ty::TypingEnv::fully_monomorphized())) {
+                    return None;
+                }
+                variants.push((variant.name.to_string(), None));
+            }
+            (!variants.is_empty()).then_some(Projection {
+                shared, record: false,
+                fields: vec![(format!("{name}.tag"), inner.discriminant_ty(tcx))], variants,
+            })
+        }
         TyKind::Adt(def, args) if !shared && def.is_enum() && !def.has_dtor(tcx) => {
             let mut fields = vec![(format!("{name}.tag"), inner.discriminant_ty(tcx))];
             let mut variants = Vec::new();
@@ -1473,7 +1495,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
                     SymVal::Projected { shared, record, exclusive, values }
                 } else {
                     let payloads = variants.into_iter().map(|(_, i)| i.map(|n| values[n].clone())).collect();
-                    SymVal::Enum { tag: values[0].clone(), payloads, active: None }
+                    SymVal::Enum { shared, tag: values[0].clone(), payloads, active: None }
                 };
                 entry.insert(local, input);
                 continue;

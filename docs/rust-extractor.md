@@ -166,3 +166,9 @@ entry length unchanged, so the postcondition can reject it. Extra calls,
 additional splits, escaping aliases and unrecognized cleanup paths fall
 outside this fragment. A recognized reader records both paths in
 `cursor_split` and uses separate Rattle outputs for success and length.
+
+An immutable borrow of a local enum can expose only its logical
+discriminant even when an owned payload would need destruction. Each
+variant must have its zero-based index as its discriminant and the compiler
+must accept every field as inhabited. The adapter rejects payload reads
+in this fragment. The caller continues to own the enum and its payload.

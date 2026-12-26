@@ -120,6 +120,29 @@ pub fn classify(n: i32) -> u8 {
             self.assertIn("p0 == 4294967294u32", source)
             self.assertIn("p0 == 4294967295u32", source)
 
+    def test_shared_enum_observes_only_the_live_tag(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            units = self.extract(root, """
+pub enum Event { Empty, Message(String), Done(u64) }
+#[contract(ensures(result == (event.tag == 1)))]
+pub fn waiting(event: &Event) -> bool { matches!(event, Event::Message(_)) }
+pub fn payload(event: &Event) -> u64 {
+    match event { Event::Done(x) => *x, _ => 0 }
+}
+pub enum Never {}
+pub enum Impossible { Absent, Bad(Never) }
+pub fn invalid(event: &Impossible) -> bool { matches!(event, Impossible::Bad(_)) }
+""")
+            unit = units["waiting"]
+            projection, = unit["source_receipt"]["parameter_projections"]
+            self.assertTrue(projection["shared"])
+            self.assertEqual([b["name"] for b in projection["bindings"]], ["event.tag"])
+            self.assertTrue(all(v["payload_index"] is None for v in projection["variants"]))
+            self.assertEqual(units["payload"]["extraction_status"], "unsupported")
+            self.assertEqual(units["invalid"]["extraction_status"], "unsupported")
+            generate_from_unit(unit, root / "waiting", root, root)
+
     def test_option_result_and_enum_switches_refine_payloads(self):
         from cpp_contracts.shared.scalar import generate_counterexample_from_unit
 

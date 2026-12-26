@@ -597,7 +597,7 @@ def _validate_projections(receipt, params, label):
             continue
         tag = bindings[0]
         ty = tag["type"]
-        if (projection["shared"] or projection["record"] or not tag["name"].endswith(".tag")
+        if (projection["record"] or not tag["name"].endswith(".tag")
                 or ty["kind"] != "integer" or len(variants) > 1 << (ty["bits"] - int(ty["signed"]))):
             raise SharedSchemaError(f"{label} invalid enum discriminant")
         next_payload = 1
@@ -608,7 +608,7 @@ def _validate_projections(receipt, params, label):
             _require_nonempty_str(variant["name"], f"{label} variant name")
             payload = variant["payload_index"]
             if payload is not None:
-                if (type(payload) is not int or payload != next_payload or payload >= len(bindings)
+                if (projection["shared"] or type(payload) is not int or payload != next_payload or payload >= len(bindings)
                         or bindings[payload]["name"] != tag["name"][:-3] + variant["name"]):
                     raise SharedSchemaError(f"{label} invalid enum payload")
                 next_payload += 1
