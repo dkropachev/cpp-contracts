@@ -48,29 +48,37 @@ class Graph:
         return "x link" + "".join(f" f{i}" for i in range(len(self.justice)))
 
 
+def _fair_paths(graph, spec, trigger, target, omitted=()):
+    # None is reserved for the implicit terminal self-loop in reported traces.
+    edges = [(s, k if type(k) is str else None, t) for k, (s, _, t) in graph.edges.items()]
+    closure = dict(status="closed", states=list(graph.states), initial=spec["concrete"]["initial"],
+                   transitions=edges)
+    justice = {name: lambda s, e, t, fair=fair: e is None or e in fair
+               for name, fair in graph.justice.items() if name not in omitted}
+    return check_leads_to(closure, trigger, target, justice)
+
+
+def check_concrete_progress(spec, claim, *, omit=()):
+    """Search the concrete graph for a fair violating lasso, optionally dropping justice sets.
+
+    This diagnostic does not establish simulation or source correspondence.
+    """
+    graph = Graph.total("c", spec["concrete"])
+    goal = spec["claims"][claim]
+    if goal["kind"] != "progress" or not set(omit) <= graph.justice.keys():
+        raise ValueError("expected a progress claim and known concrete fairness names")
+    alpha = spec["abstraction"]
+    return _fair_paths(graph, spec, lambda s: alpha[s] in goal["trigger"],
+                       lambda s: alpha[s] in goal["outcome"], omit)
+
+
 def _check_feasibility(graph, spec):
     """Check viability independently of proof search, including after any prefix."""
-    entries = {s: [] for s in graph.states}
-    for k, (src, _, dst) in graph.edges.items():
-        entries[src].append((src, k, dst))
-    initial = spec["concrete"]["initial"]
-    seen = {initial}
-    todo = [initial]
-    while todo:
-        for _, _, dst in entries[todo.pop()]:
-            if dst not in seen:
-                todo.append(dst)
-                seen.add(dst)
-    if seen != graph.states.keys():
-        raise TransferFailure("reachability", "unreachable concrete states", sorted(graph.states.keys() - seen))
-    justice = {name: lambda s, e, t, fair=fair: e in fair for name, fair in graph.justice.items()}
-    closure = dict(status="closed", states=list(entries), initial=initial,
-                   transitions=[edge for outgoing in entries.values() for edge in outgoing])
-    check = check_leads_to(closure, lambda s: True, lambda s: True, justice)
+    check = _fair_paths(graph, spec, lambda s: True, lambda s: True)
     if check["status"] != "checked":
         raise TransferFailure("fair-continuation", check["reason"])
     for name, claim in spec["claims"].items():
-        if not any(spec["abstraction"][s] in claim["trigger"] for s in seen):
+        if not any(spec["abstraction"][s] in claim["trigger"] for s in graph.states):
             raise TransferFailure("reachability", "unreachable trigger", name)
 
 
@@ -146,6 +154,8 @@ from transfer.Transfer use Linked, Often, Exit, arrived, advance, remain, grow""
                            f"  certify : {types} → Certificate",
                            f"pub {theorem} : Certificate",
                            f"{theorem} = certify " + " ".join(self.results)))
+        for kernel in ("new", "proved"):
+            self.lines.extend((f"pub {theorem}_{kernel} : Certificate", f"{theorem}_{kernel} = {theorem}"))
         return "\n".join(self.lines) + "\n"
 
     def table(self, name, domain, codomain, labels, value):

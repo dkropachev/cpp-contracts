@@ -1,6 +1,8 @@
 """Check fresh Rust refinement plans with both AnTT kernels."""
 
+import inspect
 import json
+import subprocess
 from pathlib import Path
 
 from ..rust_frontend import refinement
@@ -8,6 +10,15 @@ from ..shared.schema import canonical_digest
 from . import finite, trace
 from .check import ProofTools, VerificationError, file_hash, invoke
 from .temporal import RULES
+
+
+def _identity(lock, tools):
+    if type(tools) is not ProofTools or tools.timeout < 1:
+        raise VerificationError("transfer requires concrete proof tools")
+    try:
+        return tools.identity(json.loads(lock.read_text()), proof_scope="source-contracts")
+    except (KeyError, TypeError, ValueError) as exc:
+        raise VerificationError(f"invalid proof toolchain: {exc}") from exc
 
 
 def _binding(spec, derive, lock, tools):
@@ -20,10 +31,14 @@ def _binding(spec, derive, lock, tools):
         raise trace.TransferFailure("correspondence", "plan differs from independently derived relation")
     files = [Path(__file__), Path(trace.__file__), Path(finite.__file__),
              Path(__file__).with_name("check.py"), Path(__file__).with_name("Transfer.antt"), RULES]
+    adapter = inspect.getsourcefile(derive)
+    if not adapter or not Path(adapter).is_file():
+        raise ValueError("expected a file-backed transfer adapter")
     return {
+        "adapter": file_hash(adapter), "sources": canonical_digest(spec["sources"]),
         "plan": plan["fingerprint"], "lock": file_hash(lock),
         "implementation": {p.name: file_hash(p) for p in files},
-        "tools": tools.identity(json.loads(lock.read_text()), proof_scope="source-contracts"),
+        "tools": _identity(lock, tools),
     }
 
 
@@ -47,19 +62,25 @@ def _check(report, root, tools, theorem, source):
     cache.mkdir()
     report["elaboration"] = invoke([tools.antt, "check", "src"], root, root / "antt.log",
                                    timeout=tools.timeout, environment={"ANTT_CACHE_DIR": str(cache)})
+    if report["elaboration"]["status"] == "tool-error":
+        raise VerificationError("AnTT elaborator failed")
     if report["elaboration"]["status"] != "checked":
         raise trace.TransferFailure("elaboration", "AnTT did not elaborate the transfer")
     for kernel in ("new", "proved"):
         log = root / f"{kernel}.log"
+        name = f"transfer.{theorem}_{kernel}"
         receipt = invoke([tools.antt_core, "--kernel", kernel, "--allow-native-ext", "nat",
-                          "--show", "transfer." + theorem, cache], root, log, timeout=tools.timeout)
+                          "--show", name, cache], root, log, timeout=tools.timeout)
         report["kernels"][kernel] = receipt
+        receipt["theorem"] = name
+        if receipt["status"] == "tool-error":
+            raise VerificationError(f"{kernel} kernel failed")
         if receipt["status"] != "checked":
             raise trace.TransferFailure("kernels", f"{kernel} kernel did not check the transfer")
         output = log.read_text()
-        if (f'"transfer.{theorem}" : "transfer.Certificate"' not in output.splitlines()
+        if (f'"{name}" : "transfer.Certificate"' not in output.splitlines()
                 or "axioms: none" not in output or not output.rstrip().endswith("passed")):
-            raise trace.TransferFailure("kernels", f"missing or substituted {kernel} receipt")
+            raise VerificationError(f"missing or substituted {kernel} receipt")
 
 
 def verify_transfer(spec, toolchain_lock, output, tools, *, derive):
@@ -70,8 +91,6 @@ def verify_transfer(spec, toolchain_lock, output, tools, *, derive):
     arbitrary Python implements compiler semantics. Only a source adapter
     can issue a conditional source verdict for its supported fragment.
     """
-    if type(tools) is not ProofTools or tools.timeout < 1:
-        raise VerificationError("transfer requires concrete proof tools")
     root = Path(output).resolve()
     root.mkdir(parents=True, exist_ok=False)
     report = {
@@ -79,8 +98,8 @@ def verify_transfer(spec, toolchain_lock, output, tools, *, derive):
         "passed": False, "guarantee_level": "relation-only", "source_correspondence": "unproved",
         "rattle_correspondence": "not-run", "kernels": {},
     }
-    lock = Path(toolchain_lock)
     try:
+        lock = Path(toolchain_lock)
         digest = canonical_digest(spec)
         binding = _binding(spec, derive, lock, tools)
         fingerprint = canonical_digest(binding)
@@ -101,7 +120,9 @@ def verify_transfer(spec, toolchain_lock, output, tools, *, derive):
         })
     except trace.TransferFailure as exc:
         report.update(status="unproved", stage=exc.stage, reason=str(exc), witness=exc.witness)
-    except (KeyError, TypeError, ValueError, OSError, RecursionError) as exc:
+    except (VerificationError, OSError, subprocess.SubprocessError) as exc:
+        report.update(status="tool-error", reason=str(exc))
+    except (KeyError, TypeError, ValueError, RecursionError) as exc:
         report.update(reason=str(exc))
     (root / "report.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
