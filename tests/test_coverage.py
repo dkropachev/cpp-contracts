@@ -4,48 +4,20 @@ import contextlib
 import copy
 import io
 import json
-import os
-from pathlib import Path
-import shutil
-import subprocess
-import tempfile
 from unittest.mock import patch
 import unittest
 
 from cpp_contracts.contracts import lint, scaffold
-from cpp_contracts.contracts.sidecars import stub
-from contract_fixture import refresh_bindings
 from cpp_contracts.coverage import CoverageError, bootstrap, check, combine
 from cpp_contracts.coverage.policy import digest, snapshot, source_files
-from cpp_contracts.inventory import inventory
 
-ENVIRONMENT = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", Path(__file__).parents[1] / "environment"))
+if __package__:
+    from .contract_fixture import CoverageFixture, refresh_bindings
+else:
+    from contract_fixture import CoverageFixture, refresh_bindings
 
 
-class CoverageTests(unittest.TestCase):
-    def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
-        shutil.copytree(Path(__file__).parent / "fixtures/coverage", self.root, dirs_exist_ok=True)
-        self.git("init", "-q")
-        self.git("add", ".")
-        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Initial source")
-        self.revision = self.git("rev-parse", "HEAD").strip()
-        self.database = self.root / "compile_commands.json"
-        self.database.write_text(json.dumps([{"directory": str(self.root), "file": "api.cc", "arguments": ["clang++", "-I.", "-c", "api.cc"]}]))
-        self.synchronization = {"baseline": {"repository": "fixture/library", "sha": self.revision},
-                                "upstream": {"sha": self.revision}, "synchronization": {"method": "fast-forward"}}
-        self.report = self.inventory()
-        self.baseline, self.created = bootstrap(self.report, self.synchronization)
-
-    def git(self, *args):
-        return subprocess.check_output(["git", "-C", str(self.root), *args], text=True)
-
-    def inventory(self, **options):
-        return inventory(self.root, self.database, ENVIRONMENT / "profiles.json", ENVIRONMENT / "toolchain.lock.json",
-                         selected_profiles=["c++23-dev"], **options)
-
+class CoverageTests(CoverageFixture):
     def refresh(self, report, ready=False):
         refresh_bindings(self.root, report, ready=ready)
 
@@ -148,8 +120,7 @@ class CoverageTests(unittest.TestCase):
         self.assertIn("profile-unexamined", {d["code"] for d in check(self.report, baseline)["diagnostics"]})
 
     def test_distinct_actual_configuration_reports_join_without_hiding_status(self):
-        other = inventory(self.root, self.database, ENVIRONMENT / "profiles.json", ENVIRONMENT / "toolchain.lock.json",
-                          selected_profiles=["c++26-release"])
+        other = self.inventory(selected_profiles=["c++26-release"])
         result = combine({"c++23-dev": self.report, "c++26-release": other})
         self.assertEqual(sum(p["status"] == "inventoried" for p in result["profiles"]), 2)
         self.assertEqual(len(result["configuration_reports"]), 2)

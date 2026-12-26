@@ -92,18 +92,21 @@ def _preprocessing(clang, tu, source):
     # once per scan, independently for the original TU, replay and recheck.
     path = cache(source.path)
 
-    def location(point):
-        return {**point, "file": path(point["file"]) if point["file"] else None}
+    # CXFile handles are specific to the current parse. Discard this lookup
+    # even when the next scan uses the same translation unit handle.
+    @cache
+    def file_name(handle):
+        spelling = clang.file_name(handle)
+        return path(spelling) if spelling else None
 
-    branches = [{side: location(point) for side, point in extent.items()}
-                for extent in clang.skipped_ranges(tu)]
+    branches = clang.skipped_ranges(tu, file_name=file_name)
     expansions = []
     for cursor in clang.children(clang.getTranslationUnitCursor(tu.handle)):
         if clang.kind(cursor) == "macro expansion":
             name = clang.string(clang.getCursorSpelling(cursor))
             if name in {"__DATE__", "__TIME__", "__TIMESTAMP__"}:
                 raise NativeReplayError("native AST capture cannot replay active volatile preprocessing builtin " + name)
-            expansions.append({"name": name, "location": location(clang.location(clang.getCursorLocation(cursor)))})
+            expansions.append({"name": name, "location": clang.location(clang.getCursorLocation(cursor), file_name=file_name)})
     # has_include/has_embed are conditional-directive operators. Changing their
     # result changes skipped ranges; embedded file reads must also be present in
     # the driver's dependency closure. No arbitrary filesystem-probe equivalence

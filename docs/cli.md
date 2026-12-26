@@ -493,10 +493,14 @@ relabelled reports. `source-freshness` checks a source change while
 the exact owned Bazel build invocation is held and checks missing-tool classification.
 The `codegen` job runs a nonempty scalar entry through both dev and whole-program O3,
 compares the source and MIR layers, and rechecks artifact identities.
-On four CPUs this job allows two concurrent Bazel actions within an 8192 MB
-scheduling budget. The large library theorem reserves more than that budget
-and runs alone. Smaller runners and other selections keep one Bazel job.
-Both presets still run in sequence inside the same 12 GiB container.
+Both presets run in sequence inside the same 12 GiB container.
+
+On four CPUs, `codegen`, `cli-positive`, `cli-violation`, `source-freshness`
+and `tool-freshness` allow two concurrent Bazel actions within an 8192 MB
+scheduling budget. The core and std library theorems each reserve 10665 MB
+and run alone. Smaller runners and the `closed-calls`, `bounded` and
+`preservation-exceptional` selections keep one Bazel job.
+
 The `proof-regressions` job requires success from all five jobs. The race uses
 a PID file descriptor to hold that build parent across the mutation; it does
 not attest that a Rattle or kernel child is live. This entails six fresh MIR traversals

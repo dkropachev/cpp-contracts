@@ -64,5 +64,6 @@ jobs:
             build/ci/proof-preflight.json
             build/ci/proof-control
             build/ci/proof/retained
+          compression-level: 5
           retention-days: 14
           if-no-files-found: warn

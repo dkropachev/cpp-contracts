@@ -59,7 +59,7 @@ LEGACY_BUILD_FILE = ('load("@rattle//bazel:rules.bzl", "rattle_binary")\n'
                      'rattle_binary(name = "checked", deps = ["@rattle//library/std"])\n')
 
 
-def validate_verdict_action_graph(path, config, *, package=""):
+def validate_verdict_action_graph(path, config, *, package="", require_no_cache=False):
     """Check selected options in the actual retained Bazel action graph.
 
     This validates capture association; it is not a theorem or build verdict.
@@ -72,9 +72,14 @@ def validate_verdict_action_graph(path, config, *, package=""):
     output_suffix = "/bin/" + (package + "/" if package else "") + "checked.verdict"
     graph = json.loads(Path(path).read_text())
     targets = {str(target["id"]): target["label"] for target in graph.get("targets", [])}
-    actions = [action for action in graph.get("actions", [])
-               if action.get("mnemonic") == "RattleVerdict"
-               and targets.get(str(action.get("targetId"))) == label]
+    checked = [action for action in graph.get("actions", [])
+               if targets.get(str(action.get("targetId"))) == label]
+    if require_no_cache:
+        for action in checked:
+            if action.get("mnemonic", "").startswith("Rattle") and not any(
+                    item.get("key") == "no-cache" for item in action.get("executionInfo", [])):
+                raise ValueError("checked Rattle action lacks no-cache: " + action["mnemonic"])
+    actions = [action for action in checked if action.get("mnemonic") == "RattleVerdict"]
     if len(actions) != 1:
         raise ValueError("action graph must contain exactly the selected checked verdict")
     action = actions[0]

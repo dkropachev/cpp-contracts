@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import subprocess
 import tempfile
 import unittest
 
@@ -16,9 +15,13 @@ from cpp_contracts.contracts.sidecars import binding
 from cpp_contracts.coverage import CoverageError, bootstrap, check, combine
 from cpp_contracts.coverage.durable import bootstrap_durable, check_durable
 from cpp_contracts.coverage.policy import digest, snapshot, source_files
-from cpp_contracts.inventory import inventory
 from cpp_contracts.inventory.durable import inventory_durable, stream_digest
 from cpp_contracts.inventory.extract import EXCLUDED_PARTS
+
+if __package__:
+    from .contract_fixture import CoverageFixture
+else:
+    from contract_fixture import CoverageFixture
 
 
 ENVIRONMENT = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", Path(__file__).parents[1] / "environment"))
@@ -63,16 +66,13 @@ def _refresh_bindings(root, report, *, ready=False, target_names=None):
         path.write_text("\n".join(out) + "\n")
 
 
-class CoveragePolicyEndToEndTests(unittest.TestCase):
+class CoveragePolicyEndToEndTests(CoverageFixture):
     """Real Clang + sidecar lint + durable + AnnotationSession tests for Issue #7."""
 
-    def setUp(self):
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.base = Path(temporary.name)
-        self.root = self.base / "repo"
-        self.root.mkdir()
-        (self.root / "api.hh").write_text(
+    @classmethod
+    def prepare_sources(cls):
+        cls.root.mkdir(parents=True)
+        (cls.root / "api.hh").write_text(
             "#pragma once\n"
             "struct Counter {\n"
             "    int count;\n"
@@ -84,37 +84,9 @@ class CoveragePolicyEndToEndTests(unittest.TestCase):
             "int external_hook(int x);\n"
             "void forbidden(double) = delete;\n"
         )
-        (self.root / "api.cc").write_text(
+        (cls.root / "api.cc").write_text(
             '#include "api.hh"\n'
             "int increment(int value) { return value + 1; }\n"
-        )
-        self.git("init", "-q")
-        self.git("add", ".")
-        self.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "Initial")
-        self.revision = self.git("rev-parse", "HEAD").strip()
-        self.database = self.root / "compile_commands.json"
-        self.database.write_text(
-            json.dumps([{"directory": str(self.root), "file": "api.cc", "arguments": ["clang++", "-I.", "-c", "api.cc"]}])
-        )
-        self.synchronization = {
-            "baseline": {"repository": "fixture/library", "sha": self.revision},
-            "upstream": {"sha": self.revision},
-            "synchronization": {"method": "fast-forward"},
-        }
-        self.report = self.inventory()
-        self.baseline, self.created = bootstrap(self.report, self.synchronization)
-
-    def git(self, *args):
-        return subprocess.check_output(["git", "-C", str(self.root), *args], text=True)
-
-    def inventory(self, *, selected_profiles=("c++23-dev",), **options):
-        return inventory(
-            self.root,
-            self.database,
-            ENVIRONMENT / "profiles.json",
-            ENVIRONMENT / "toolchain.lock.json",
-            selected_profiles=list(selected_profiles),
-            **options,
         )
 
     def test_unchanged_initial_pending_backlog_accepted_and_visible(self):
@@ -284,7 +256,7 @@ class CoveragePolicyEndToEndTests(unittest.TestCase):
         self.assertIn("unobserved files and unexamined configurations remain outside any completeness claim", result["limits"])
 
         # Durable bootstrap/check produce identical baseline and coverage results.
-        durable_dir = self.base / "durable-inventory"
+        durable_dir = self.workspace / "durable-inventory"
         inventory_durable(
             durable_dir,
             self.root,
@@ -356,7 +328,7 @@ class CoveragePolicyEndToEndTests(unittest.TestCase):
         # Reset sidecars so AnnotationSession performs bootstrap + lint + check cleanly.
         for sidecar in self.root.glob("*.contracts.hpp"):
             sidecar.unlink()
-        durable_dir = self.base / "durable-session"
+        durable_dir = self.workspace / "durable-session"
         inventory_durable(
             durable_dir,
             self.root,
@@ -365,7 +337,7 @@ class CoveragePolicyEndToEndTests(unittest.TestCase):
             ENVIRONMENT / "toolchain.lock.json",
             selected_profiles=["c++23-dev"],
         )
-        session_dir = self.base / "session-out"
+        session_dir = self.workspace / "session-out"
         with annotation_session.AnnotationSession(durable_dir, session_dir) as sess:
             sess_baseline, _ = sess.bootstrap(self.synchronization)
             sess_lint = sess.lint()
@@ -385,7 +357,7 @@ class CoveragePolicyEndToEndTests(unittest.TestCase):
         self.assertEqual(len(receipt["captures"]), 7)
 
         # Mutate + restore a held source header mid-session must fail and leave receipt incomplete.
-        tampered_session_dir = self.base / "session-tampered"
+        tampered_session_dir = self.workspace / "session-tampered"
         with self.assertRaisesRegex(annotation_session.AnnotationSessionError, "mutate/restore"):
             with annotation_session.AnnotationSession(durable_dir, tampered_session_dir) as sess:
                 sess.lint()

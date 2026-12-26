@@ -57,6 +57,7 @@ class Clang:
         self.lib = C.CDLL(library)
         self._unit_epochs = {}
         self._translation_units = {}
+        self._kind_spellings = {}
         self._bind("getCString", C.c_char_p, String)
         self._bind("disposeString", None, String)
         self._bind("getClangVersion", String)
@@ -159,7 +160,10 @@ class Clang:
             self.disposeString(value)
 
     def kind(self, cursor):
-        return self.string(self.getCursorKindSpelling(cursor.kind))
+        kind = cursor.kind
+        if kind not in self._kind_spellings:
+            self._kind_spellings[kind] = self.string(self.getCursorKindSpelling(kind))
+        return self._kind_spellings[kind]
 
     def children(self, cursor):
         children = []
@@ -172,23 +176,26 @@ class Clang:
         self.visitChildren(cursor, visitor, None)
         return children
 
-    def location(self, location, spelling=False):
+    def file_name(self, file):
+        return self.string(self.getFileName(file))
+
+    def location(self, location, spelling=False, *, file_name=None):
         file, line, column, offset = C.c_void_p(), C.c_uint(), C.c_uint(), C.c_uint()
         getter = self.getSpellingLocation if spelling else self.getExpansionLocation
         getter(location, C.byref(file), C.byref(line), C.byref(column), C.byref(offset))
-        return {"file": self.string(self.getFileName(file)) if file else None,
+        return {"file": (file_name or self.file_name)(file.value) if file else None,
                 "line": line.value, "column": column.value, "offset": offset.value}
 
     def parse(self, path, arguments):
         return TranslationUnit(self, path, arguments)
 
-    def skipped_ranges(self, tu):
+    def skipped_ranges(self, tu, *, file_name=None):
         ranges = self.getAllSkippedRanges(tu.handle)
         if not ranges:
             raise RuntimeError("Clang did not expose preprocessing branch evidence")
         try:
-            return [{"begin": self.location(self.getRangeStart(ranges.contents.ranges[index])),
-                     "end": self.location(self.getRangeEnd(ranges.contents.ranges[index]))}
+            return [{"begin": self.location(self.getRangeStart(ranges.contents.ranges[index]), file_name=file_name),
+                     "end": self.location(self.getRangeEnd(ranges.contents.ranges[index]), file_name=file_name)}
                     for index in range(ranges.contents.count)]
         finally:
             self.disposeSourceRangeList(ranges)
@@ -213,7 +220,7 @@ class Clang:
         finally:
             self.disposeTokens(tu, tokens, count)
 
-    def embed_candidates(self, tu, filename, size):
+    def embed_candidates(self, tu, filename, data):
         """Find raw native lexer #/embed pairs, including skipped source.
 
         These are candidates only: native raw-token StartOfLine evidence
@@ -222,8 +229,19 @@ class Clang:
         file = self.getFile(tu.handle, os.fsencode(filename))
         if not file:
             raise RuntimeError("native lexer cannot resolve the original parsed file")
+        size = C.c_size_t()
+        buffer = self.getFileContents(tu.handle, file, C.byref(size))
+        if not buffer or size.value != len(data) or C.string_at(buffer, size.value) != data:
+            raise RuntimeError("native lexer file differs from its parsed buffer")
+        # Exclude only buffers that cannot spell the identifier. In plain
+        # ASCII, a splice inside 'embed' must follow e, m or b. Send all
+        # possible splices, trigraphs and universal escapes (including a
+        # spliced escape) to Clang, regardless of where they occur.
+        if data.isascii() and not any(marker in data for marker in (
+                b"embed", b"\0", b"??/", b"e\\", b"m\\", b"b\\", b"\\u", b"\\U", b"\\N", b"\\\\")):
+            return []
         extent = self.getRange(self.getLocationForOffset(tu.handle, file, 0),
-                               self.getLocationForOffset(tu.handle, file, size))
+                               self.getLocationForOffset(tu.handle, file, len(data)))
         tokens, count = C.POINTER(Token)(), C.c_uint()
         self.tokenize(tu.handle, extent, C.byref(tokens), C.byref(count))
         candidates, previous = [], None

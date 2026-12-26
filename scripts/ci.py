@@ -210,19 +210,37 @@ class RetainedTestSuite(unittest.TestSuite):
                 os.environ["CPP_CONTRACTS_TEST_ARTIFACTS"] = previous
 
 
+def _proof_files(origin):
+    def keep(name):
+        return name != ".git" and not name.startswith("bazel-")
+
+    if origin.is_symlink():
+        return
+    for directory, children, files in origin.walk():
+        # Prune private trees before descent. Path.walk lists directory
+        # symlinks among the files when following links is disabled.
+        children[:] = [name for name in children if keep(name)]
+        for name in files:
+            if keep(name):
+                yield directory / name
+
+
+def _proof_digest(path):
+    with path.open("rb", buffering=0) as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
 def retained_proof_evidence(run):
     """Preserve actual inputs/logs/checked artifacts without copying Bazel caches."""
     evidence = {}
-    origin = run.directory / "proof-evidence"
-    for path in sorted(origin.rglob("*")):
-        relative = path.relative_to(run.directory)
-        if (not path.is_file() or path.is_symlink() or ".git" in relative.parts
-                or any(part.startswith("bazel-") for part in relative.parts)):
+    for path in sorted(_proof_files(run.directory / "proof-evidence")):
+        if path.is_symlink() or not path.is_file():
             continue
+        relative = path.relative_to(run.directory)
         destination = run.directory / "retained" / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(path, destination)
-        evidence[destination.relative_to(run.directory).as_posix()] = hashlib.sha256(destination.read_bytes()).hexdigest()
+        evidence[destination.relative_to(run.directory).as_posix()] = _proof_digest(destination)
     return evidence
 
 
@@ -257,7 +275,7 @@ def retain_cleaned_positive(directory, control):
         for name, expected in evidence.items():
             path = directory / name
             if (path.is_symlink() or not path.resolve().is_relative_to(directory)
-                    or hashlib.sha256(path.read_bytes()).hexdigest() != expected):
+                    or _proof_digest(path) != expected):
                 raise ValueError("previously retained positive artifact changed")
         mode = "validated existing inside-CI retention"
     else:

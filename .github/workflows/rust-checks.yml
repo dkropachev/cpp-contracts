@@ -124,15 +124,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install pinned nightly toolchain with rustc-dev (no Clang)
-        run: |
-          rustup toolchain install nightly-2026-08-20 --profile minimal \
-            --component rustc-dev --component llvm-tools-preview --component rust-src
-      - name: Build Rust driver and cargo-contracts CLI
-        run: |
-          cargo +nightly-2026-08-20 build --manifest-path rust/driver/Cargo.toml
-          cargo +stable build --manifest-path rust/cargo-contracts/Cargo.toml
-      - name: Require the accepted immutable proof image
+      - name: Prepare the pinned Rust tools and accepted proof image in parallel
+        shell: bash
         env:
           PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}
         run: |
@@ -144,7 +137,19 @@ jobs:
             echo "The configured image differs from the reviewed accepted publication."
             exit 1
           fi
-          timeout --kill-after=30s 1200s docker pull "$PROOF_IMAGE"
+
+          # Stop and reap the pull if Rust setup fails. Both must succeed
+          # before checking the image ID and launching the proof.
+          timeout --kill-after=30s 1200s docker pull "$PROOF_IMAGE" &
+          pull_pid=$!
+          trap 'kill "$pull_pid" 2>/dev/null || :; wait "$pull_pid" 2>/dev/null || :' EXIT
+          rustup toolchain install nightly-2026-08-20 --profile minimal \
+            --component rustc-dev --component llvm-tools-preview --component rust-src
+          cargo +nightly-2026-08-20 build --manifest-path rust/driver/Cargo.toml
+          cargo +stable build --manifest-path rust/cargo-contracts/Cargo.toml
+          wait "$pull_pid"
+          trap - EXIT
+
           if [[ "$(docker image inspect "$PROOF_IMAGE" --format '{{.Id}}')" != 'sha256:7702c5d1fda92a5c02e6f19d70c5f1f631a4b0a5e52f6f3b3fbdd5c6d4d0b04d' ]]; then
             echo "The pulled image config differs from the accepted local image."
             exit 1
@@ -203,5 +208,6 @@ jobs:
           path: |
             examples/downstream-rust/build/ci/rust-bounded-proof
             !examples/downstream-rust/build/ci/rust-bounded-proof/**/bazel-output/**
+            !examples/downstream-rust/build/ci/rust-bounded-proof/bazel-deps-*/**
           retention-days: 14
           if-no-files-found: warn

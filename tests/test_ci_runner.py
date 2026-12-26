@@ -92,6 +92,43 @@ class RetainedRunnerTests(unittest.TestCase):
             self.assertEqual(len(retained), 3)
             self.assertEqual({(directory / path).read_text() for path in retained}, {cls.__name__ for cls in classes})
 
+    def test_retention_prunes_private_trees_and_keeps_only_ordered_regular_files(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            directory = Path(temporary)
+            origin = directory / 'proof-evidence'
+            root = origin / 'class-0000'
+            private = (root / '.git', root / 'build/bazel-output')
+            for path in private:
+                path.mkdir(parents=True)
+                (path / 'private').write_text('excluded')
+            (root / '.gitignore').write_bytes(b'')
+            (root / 'bazel-log').write_text('excluded')
+            (root / 'build/checked.theorem').write_bytes(b'proof' * 100000)
+            (root / 'summary').write_text('passed')
+            (root / 'alias').symlink_to(root / 'summary')
+            (root / 'indirect').symlink_to(root / 'build', target_is_directory=True)
+            os.mkfifo(root / 'pipe')
+
+            scan = os.scandir
+
+            def checked_scan(path):
+                self.assertNotIn(Path(path), private)
+                return scan(path)
+
+            with patch.object(os, 'scandir', checked_scan):
+                evidence = retained_proof_evidence(Mock(directory=directory))
+            names = ['.gitignore', 'build/checked.theorem', 'summary']
+            expected = {'retained/proof-evidence/class-0000/' + name:
+                        hashlib.sha256((root / name).read_bytes()).hexdigest() for name in names}
+            self.assertEqual(list(evidence.items()), list(expected.items()))
+            for path, digest in evidence.items():
+                self.assertEqual(hashlib.sha256((directory / path).read_bytes()).hexdigest(), digest)
+
+            indirect = directory / 'other-run'
+            indirect.mkdir()
+            (indirect / 'proof-evidence').symlink_to(origin, target_is_directory=True)
+            self.assertEqual(retained_proof_evidence(Mock(directory=indirect)), {})
+
     def test_setup_and_teardown_failures_restore_environment_after_class_cleanup(self):
         for failure in ('setup', 'teardown'):
             with self.subTest(failure=failure), tempfile.TemporaryDirectory() as temporary:
@@ -446,9 +483,13 @@ class ProofSelectionTests(unittest.TestCase):
             self.assertFalse(control.exists())
 
     def test_production_runner_forwards_only_finite_choice_and_preserves_caps_and_cleanup(self):
-        cases = ((None, 4, '4'), ('cli-positive', 4, '4'), ('tool-freshness', 2.5, '2'),
-                 ('preservation-exceptional', 8, '4'), ('codegen', 4, '4'), ('codegen', 3.5, '3'))
-        for selection, host_cpus, expected_cpus in cases:
+        cases = ((None, 4, '4', 1, 12000), ('closed-calls', 4, '4', 1, 12000),
+                 ('preservation-exceptional', 8, '4', 1, 12000), ('codegen', 3.5, '3', 1, 12000),
+                 ('tool-freshness', 2.5, '2', 1, 12000), ('cli-positive', 3.9, '3', 1, 12000),
+                 ('cli-positive', 4, '4', 2, 8192), ('cli-violation', 4, '4', 2, 8192),
+                 ('source-freshness', 4, '4', 2, 8192), ('tool-freshness', 8, '4', 2, 8192),
+                 ('codegen', 4, '4', 2, 8192))
+        for selection, host_cpus, expected_cpus, jobs, memory in cases:
             with self.subTest(selection=selection, host_cpus=host_cpus), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
                 control, output = root / 'control', root / 'output'
@@ -489,7 +530,6 @@ class ProofSelectionTests(unittest.TestCase):
                 self.assertEqual(arguments[-4], 'mkdir -p "$HOME"; exec python3 scripts/ci.py proof --proof-selection "$2" --output-directory "$1"')
                 for option, value in (('--cpus', expected_cpus), ('--memory', '12g'), ('--memory-swap', '12g'), ('--pids-limit', '1024')):
                     self.assertEqual(arguments[arguments.index(option) + 1], value)
-                jobs, memory = (2, 8192) if (selection, expected_cpus) == ('codegen', '4') else (1, 12000)
                 self.assertIn(f'CPP_CONTRACTS_TEST_BUILD_JOBS={jobs}', arguments)
                 self.assertIn(f'CPP_CONTRACTS_TEST_BUILD_MEMORY_MB={memory}', arguments)
                 client.wait.assert_called_once_with(timeout=5400)
