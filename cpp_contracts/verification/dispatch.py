@@ -103,11 +103,9 @@ def verify_dispatch(manifest_path, toolchain_lock, output, tools, *, expected=No
         transfer.check_certificate(report, root, tools, theorem, source, project="dispatch",
                                    modules=[scalar.SCALAR_ANTT_PATH])
         replay = derive_dispatch(manifest_path, **selection)
-        if (canonical_digest(_binding(replay, lock, tools)) != fingerprint
-                or report["generated"] != transfer._snapshot(root)
-                or any(file_hash(c["log"]) != c["log_sha256"]
-                       for c in [report["elaboration"], *report["kernels"].values()])):
-            raise trace.TransferFailure("freshness", "source, tools or proof receipts changed")
+        if canonical_digest(_binding(replay, lock, tools)) != fingerprint:
+            raise trace.TransferFailure("freshness", "source or tools changed")
+        transfer.check_certificate_freshness(report, root)
         report.update(
             status="conditional" if spec["external"] else "checked", passed=not spec["external"],
             source_correspondence="replayed",

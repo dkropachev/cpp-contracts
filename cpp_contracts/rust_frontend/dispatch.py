@@ -108,6 +108,79 @@ def _site(coverage, profile, unit, caller, row, call, law, external):
     return site
 
 
+def _potential_callers(profile, contracts, found):
+    """Find callers transitively, before specialization or inlining."""
+    selected = set().union(*found.values())
+    reverse = defaultdict(set)
+    for key, definition in profile["definitions"].items():
+        if definition["name"] in contracts:
+            selected.add(key)
+        if definition["implements"]:
+            # A call to a trait item can reach an override's body.
+            reverse[key].add(definition["implements"])
+        for edge in definition["uses"]:
+            if edge["kind"] in {"call", "function-item", "nested-body"}:
+                reverse[edge["target"]].add(key)
+                if edge["detail"] in contracts:
+                    selected.add(edge["target"])
+    selected.update(key for key, row in profile["definitions"].items() if row["implements"] in selected)
+    pending = list(selected)
+    callers = set()
+    while pending:
+        new = reverse[pending.pop()] - callers
+        callers.update(new)
+        pending.extend(new)
+    return callers
+
+
+def _missing_bodies(profile):
+    """Cross-check actual emissions and pre-inline callees against captured MIR.
+
+    A workspace generic may be defined in one crate but instantiated in
+    another. Neither a matching definition nor a different monomorphization
+    is a substitute for the body at the concrete substitution.
+    """
+    tables = profile["dispatch"]
+    expected = {}
+    for row in profile["instances"].values():
+        if row["kind"] == "function" and row["definition"] in profile["definitions"]:
+            expected[row["unit"], row["symbol"]] = row
+    for unit, instances in tables.items():
+        for symbol, row in instances.items():
+            expected.setdefault((unit, symbol), row)
+            for call in row.get("calls", []):
+                for target in call["targets"]:
+                    if "symbol" in target and target["definition"] in profile["definitions"]:
+                        expected.setdefault((unit, target["symbol"]), target)
+
+    # A nested body or reified function can disappear entirely during
+    # optimization. Keep its unresolved source edge even without a symbol.
+    known = {row["definition"] for row in expected.values()}
+    for unit, instances in tables.items():
+        for definition in sorted({row["definition"] for row in instances.values()}):
+            source = profile["definitions"].get(definition)
+            if not source:
+                continue
+            called = {e["target"] for e in source["uses"] if e["kind"] == "call"}
+            for edge in source["uses"]:
+                key = edge["target"]
+                if (edge["kind"] in {"nested-body", "function-item"} and key not in called
+                        and key not in known and key in profile["definitions"]):
+                    target = profile["definitions"][key]
+                    yield unit, key, {"definition": key, "name": target["name"], "args": ""}, (
+                        f"unmaterialized {edge['kind']} from {source['name']}")
+
+    for (unit, symbol), instance in sorted(expected.items()):
+        row = tables[unit].get(symbol)
+        if row and all(instance[key] == row[key] for key in ("definition", "args")):
+            if "calls" in row:
+                continue
+            reason = row["unsupported"]
+        else:
+            reason = "missing specialized MIR"
+        yield unit, symbol, instance, reason
+
+
 def derive_dispatch(manifest_path, *, contracts, external=None, **selection):
     """Capture source evidence without assigning any proof outcomes."""
     if type(contracts) is not dict or not contracts:
@@ -124,14 +197,6 @@ def derive_dispatch(manifest_path, *, contracts, external=None, **selection):
         found = defaultdict(set)
         for unit, instances in sorted(profile["dispatch"].items()):
             for symbol, row in sorted(instances.items()):
-                if "calls" not in row:
-                    unexamined.append([profile["id"], unit, symbol, row["unsupported"]])
-                    # A known specialization whose MIR could not be materialized
-                    # cannot silently remove a selected call from the proof.
-                    source = profile["definitions"].get(row["definition"])
-                    if source and any(edge["kind"] == "call" and edge["detail"] in contracts
-                                      for edge in source["uses"]):
-                        blockers.append(f"{profile['id']}: missing calls from {symbol}")
                 for call in row.get("calls", []):
                     name = call.get("name")
                     if name not in contracts:
@@ -140,6 +205,12 @@ def derive_dispatch(manifest_path, *, contracts, external=None, **selection):
                         continue
                     found[name].add(call["item"])
                     sites.append(_site(coverage, profile, unit, symbol, row, call, contracts[name], external))
+        callers = _potential_callers(profile, contracts, found)
+        for unit, symbol, instance, reason in _missing_bodies(profile):
+            unexamined.append([profile["id"], unit, symbol, reason])
+            if instance["definition"] in callers:
+                blockers.append(f"{profile['id']}: {reason} for possible caller "
+                                f"{instance['name']}{instance['args']} in {unit} ({symbol})")
         for name in contracts:
             if len(found[name]) != 1:
                 blockers.append(f"{profile['id']}: missing or ambiguous calls to {name}")

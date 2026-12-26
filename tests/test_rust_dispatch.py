@@ -160,6 +160,54 @@ class DispatchTests(Fixture):
         self.assertTrue(all(s["blockers"] for s in reads))
         self.assertEqual(self.verify("blocked")["status"], "unsupported")
 
+    def test_imported_generic_cannot_hide_a_bad_override(self):
+        self.manifest.write_text('[workspace]\nmembers=["api", "demo"]\nresolver="2"\n')
+        api = self.root / "api"
+        (api / "src").mkdir(parents=True)
+        (api / "Cargo.toml").write_text('[package]\nname="api"\nversion="1.0.0"\nedition="2021"\n')
+        (self.source.parents[1] / "Cargo.toml").write_text(
+            '[package]\nname="demo"\nversion="1.0.0"\nedition="2021"\n'
+            '[dependencies]\napi={path="../api"}\n')
+        (api / "src/lib.rs").write_text("""
+            pub trait Choose { fn choose(&self) -> u8; }
+            #[inline(never)]
+            pub fn relay<T: Choose>(t: &T) -> u8 { t.choose() }
+            #[inline(always)]
+            fn inner<T: Choose>(t: &T) -> u8 { t.choose() }
+            #[inline(always)]
+            pub fn outer<T: Choose>(t: &T) -> u8 { inner(t) }
+        """)
+        source = """
+            use api::Choose;
+            pub struct Good;
+            impl Choose for Good { fn choose(&self) -> u8 { 42 } }
+            pub struct Bad;
+            impl Choose for Bad { fn choose(&self) -> u8 { 1 } }
+            pub fn direct() -> u8 { Good.choose() }
+        """
+        subprocess.run(["cargo", "+stable", "generate-lockfile", "--offline"], cwd=self.root, check=True)
+        selection = dict(packages=["api", "demo"], contracts={"api::Choose::choose": {"ensures": ["result == 42"]}})
+        # Direct cross-crate call, emission without a direct call edge, and
+        # a transitive import that release optimization can inline entirely.
+        for index, (name, body) in enumerate((
+            ("relay", "pub fn via() -> u8 { api::relay(&Bad) }"),
+            ("relay", "#[inline(never)] pub fn pointer() -> fn(&Bad) -> u8 { api::relay::<Bad> }"),
+            ("outer", "pub fn via() -> u8 { api::outer(&Bad) }"),
+            ("relay", "pub fn pointer() -> fn(&Bad) -> u8 { api::relay::<Bad> }"),
+        )):
+            with self.subTest(body=body):
+                self.source.write_text(source + body)
+                output = self.root / f"cross-{index}"
+                result = verify_dispatch(self.manifest, LOCK, output, TOOLS, **selection)
+                self.assertEqual(result["status"], "unsupported")
+                spec = json.loads((output / "spec.json").read_text())
+                self.assertEqual({s["caller_name"] for s in spec["sites"]}, {"demo::direct"})
+                for profile in ("dev", "release"):
+                    self.assertTrue(any(b.startswith(profile) and f"api::{name}" in b
+                                        and ("[Bad]" in b or "unmaterialized function-item" in b)
+                                        for b in spec["blockers"]), spec["blockers"])
+                    self.assertTrue(any(gap[0] == profile for gap in spec["unexamined"]))
+
     def test_failed_compilation_is_a_tool_error(self):
         self.source.write_text('compile_error!("dispatch build failed");')
         result = self.verify("broken")

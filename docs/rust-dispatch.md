@@ -65,6 +65,15 @@ without selecting laws.
   instances from additional source specializations, including inlined calls.
   Expansion stops after 32 layers of additional discovery to bound dead
   polymorphic recursion. Unavailable bodies remain visible.
+* An independent check compares rustc's emitted workspace functions and
+  pre-inline call targets with the evidence for the same compiler unit,
+  symbol, definition and arguments. A missing specialization can occur
+  when one selected library defines a generic and another instantiates
+  it. The checker follows source dependencies back from each selected
+  item and blocks missing callers, including transitive callers. A direct
+  call on one implementation cannot cover a generic caller with different
+  substitutions. Unmaterialized nested bodies and function references
+  also remain visible.
 * Each call retains the caller symbol, basic block, source span, substitutions,
   instantiated predicates, associated type projections, target definitions
   and symbols. Rustc checks the type bounds. An associated type needing
@@ -102,7 +111,9 @@ type with one constructor per target and a function from that type to the
 specialized scalar program. The theorem universally quantifies the target
 and the scalar inputs. It requires the shared interpreter to succeed and the
 result to satisfy the selected postconditions. A failing branch prevents
-issuance of the entire certificate. The checker requests the named theorem
+issuance of the entire certificate. A compiler or build command failure
+produces a retained `tool-error` report. Missing evidence for a possible
+caller produces `unsupported`. The checker requests the named theorem
 from both `new` and `proved` kernels and requires axiom-free receipts.
 
 Source correspondence relies on trusted Cargo, rustc and MIR extraction.

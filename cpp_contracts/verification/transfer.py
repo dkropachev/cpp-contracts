@@ -83,6 +83,13 @@ def check_certificate(report, root, tools, theorem, source, *, project, modules)
             raise VerificationError(f"missing or substituted {kernel} receipt")
 
 
+def check_certificate_freshness(report, root):
+    receipts = [report["elaboration"], *report["kernels"].values()]
+    if (report["generated"] != _snapshot(root)
+            or any(file_hash(c["log"]) != c["log_sha256"] for c in receipts)):
+        raise trace.TransferFailure("freshness", "generated files or proof receipts changed")
+
+
 def verify_transfer(spec, toolchain_lock, output, tools, *, derive):
     """Prove claims for a finite relation, re-deriving the entire plan twice.
 
@@ -110,10 +117,9 @@ def verify_transfer(spec, toolchain_lock, output, tools, *, derive):
         check_certificate(report, root, tools, theorem, source, project="transfer",
                           modules=[RULES, Path(__file__).with_name("Transfer.antt")])
         if (fingerprint != canonical_digest(_binding(spec, derive, lock, tools))
-                or digest != canonical_digest(spec) or report["generated"] != _snapshot(root)
-                or any(file_hash(c["log"]) != c["log_sha256"]
-                       for c in [report["elaboration"], *report["kernels"].values()])):
-            raise trace.TransferFailure("freshness", "transfer inputs or receipts changed")
+                or digest != canonical_digest(spec)):
+            raise trace.TransferFailure("freshness", "transfer inputs changed")
+        check_certificate_freshness(report, root)
         report.update(status="checked", passed=True, claims={
             name: {"theorem": "transfer." + ("conclusion" if row["kind"] == "progress" else "invariant") + str(i),
                    "kind": row["kind"], "premises": row["allowed_premises"]}
