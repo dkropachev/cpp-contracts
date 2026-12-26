@@ -10,10 +10,14 @@ import hashlib
 import json
 from pathlib import Path
 
+from cpp_contracts.asynchronous.progress import PREMISE_CATEGORIES, SchedulingPremise
 from cpp_contracts.inventory.extract import digest
+from cpp_contracts.ir.schema import IRError
 from cpp_contracts.verification import verify
 
 from .provenance import (
+    assert_build_directory_path,
+    assert_no_stale_reuse as _assert_no_stale_reuse,
     extract_case_provenance,
     invalidated_cases as _invalidated_cases,
     is_canonical_id,
@@ -44,6 +48,15 @@ PROGRESS_OBLIGATIONS = (
     "continuation-dispatch",
 )
 
+SAFETY_OUTCOMES = (
+    "proved",
+    "conditional",
+    "violated",
+    "unproved",
+    "unsupported",
+    "tool-error",
+)
+
 _NON_EXTRACTED_DEPENDENCY_STATUSES = frozenset({
     "incomplete",
     "missing",
@@ -61,6 +74,7 @@ class Case:
     areas: tuple[str, ...]
     expected_outcome: str = "proved"
     external_assumptions: tuple[str, ...] = ()
+    expected_failed_obligation: str | None = None
 
 
 @dataclass(frozen=True)
@@ -70,6 +84,7 @@ class Suite:
     cases: tuple[Case, ...]
     progress_premises: tuple[str, ...] = ()
     require_negative_per_area: bool = False
+    scheduling_premises: tuple[SchedulingPremise, ...] = ()
 
     def validate(self):
         def strings(values):
@@ -81,8 +96,10 @@ class Suite:
             or type(self.cases) is not tuple
             or not strings(self.progress_premises)
             or type(self.require_negative_per_area) is not bool
+            or type(self.scheduling_premises) is not tuple
+            or any(type(item) is not SchedulingPremise for item in self.scheduling_premises)
         ):
-            raise SuiteError("suite collections must be immutable tuples of nonempty strings")
+            raise SuiteError("suite collections must be immutable tuples of valid entries")
         if not self.required_areas or not self.cases:
             raise SuiteError("a suite needs a name, required semantic areas and cases")
         if len(set(self.required_areas)) != len(self.required_areas):
@@ -90,6 +107,16 @@ class Suite:
         normalized_premises = [premise.strip() for premise in self.progress_premises]
         if len(set(normalized_premises)) != len(normalized_premises):
             raise SuiteError("duplicate progress premise")
+        seen_scheduling = set()
+        for premise in self.scheduling_premises:
+            key = (premise.category, premise.statement.strip(), premise.scope.strip())
+            if key in seen_scheduling:
+                raise SuiteError("duplicate scheduling premise")
+            seen_scheduling.add(key)
+
+        all_progress_statements = set(normalized_premises) | {
+            item.statement.strip() for item in self.scheduling_premises
+        }
 
         names, targets, positive_areas, negative_areas = set(), set(), set(), set()
         for case in self.cases:
@@ -101,6 +128,8 @@ class Suite:
                 or not strings(case.external_assumptions)
             ):
                 raise SuiteError("each case needs a name, canonical target, profile and semantic areas")
+            if case.expected_failed_obligation is not None and not is_nonempty_text(case.expected_failed_obligation):
+                raise SuiteError("expected_failed_obligation must be None or a nonempty string")
             if not is_canonical_id(case.target_id):
                 raise SuiteError("suite case target_id must be a canonical C++ identity (clang:<64-hex>)")
             key = (case.profile_id, case.target_id)
@@ -116,8 +145,16 @@ class Suite:
                 raise SuiteError("a conditional case must name its external assumptions")
             if case.expected_outcome == "proved" and case.external_assumptions:
                 raise SuiteError("a proved positive case cannot declare external assumptions")
+            if case.expected_failed_obligation is not None and case.expected_outcome != "violated":
+                raise SuiteError("only negative (violated) cases can declare expected_failed_obligation")
             if len(set(case.external_assumptions)) != len(case.external_assumptions):
                 raise SuiteError("duplicate external assumption")
+            leaked = all_progress_statements & {item.strip() for item in case.external_assumptions}
+            if leaked:
+                raise SuiteError(
+                    "progress premises cannot leak into case safety external_assumptions: "
+                    + ", ".join(sorted(leaked))
+                )
             if case.expected_outcome == "violated":
                 negative_areas.update(case.areas)
             else:
@@ -162,6 +199,12 @@ def validate_suite_provenance(report):
 
 def invalidated_cases(previous_report, current_report):
     return _invalidated_cases(previous_report, current_report, error_cls=SuiteError)
+
+
+def assert_no_stale_reuse(previous_report, current_report, *, case_name=None):
+    return _assert_no_stale_reuse(
+        previous_report, current_report, case_name=case_name, error_cls=SuiteError
+    )
 
 
 def _transitive_dependency_audit(ir_profile, function_id):
@@ -248,7 +291,7 @@ def _transitive_dependency_audit(ir_profile, function_id):
     }
 
 
-def _validate_differential_traces(differential_traces):
+def _validate_differential_traces(differential_traces, *, cases_by_key=None):
     """Validate optional supplemental differential traces; they never certify proofs."""
     if differential_traces is None:
         return {
@@ -257,7 +300,13 @@ def _validate_differential_traces(differential_traces):
             "proof_status": "unproved",
             "supplement_count": 0,
             "observation_count": 0,
+            "positive_observation_count": 0,
+            "negative_observation_count": 0,
             "mismatch_count": 0,
+            "sanitizer_clean_count": 0,
+            "sanitizer_failure_count": 0,
+            "observed_cases": [],
+            "observed_areas": [],
             "discrepancies": [],
             "supplements": [],
         }
@@ -267,7 +316,15 @@ def _validate_differential_traces(differential_traces):
     supplements = []
     discrepancies = []
     total_observations = 0
+    positive_observations = 0
+    negative_observations = 0
     total_mismatches = 0
+    sanitizer_clean_count = 0
+    sanitizer_failure_count = 0
+    observed_cases = set()
+    observed_areas = set()
+    case_map = cases_by_key or {}
+
     for artifact in differential_traces:
         if not isinstance(artifact, dict):
             raise SuiteError("each differential trace supplement must be a dict")
@@ -295,6 +352,23 @@ def _validate_differential_traces(differential_traces):
             if len(expected_mismatches) != len(artifact["discrepancies"]):
                 raise SuiteError("differential trace supplement discrepancy count mismatch")
 
+        for row in artifact["observations"]:
+            if not isinstance(row, dict):
+                continue
+            if row.get("sanitizer_clean") is True:
+                sanitizer_clean_count += 1
+            elif row.get("sanitizer_clean") is False:
+                sanitizer_failure_count += 1
+            key = (row.get("profile_id"), row.get("function_id"))
+            case = case_map.get(key)
+            if case is not None:
+                observed_cases.add(case.name)
+                observed_areas.update(case.areas)
+                if case.expected_outcome == "violated":
+                    negative_observations += 1
+                else:
+                    positive_observations += 1
+
         obs_count = len(artifact["observations"])
         mismatch_count = len(artifact["discrepancies"])
         total_observations += obs_count
@@ -311,16 +385,96 @@ def _validate_differential_traces(differential_traces):
             "proof_status": "unproved",
         })
 
+    if sanitizer_failure_count > 0:
+        status = "sanitizer-failure"
+    elif total_mismatches > 0:
+        status = "discrepancies-detected"
+    else:
+        status = "matched"
+
     return {
-        "status": "matched" if total_mismatches == 0 else "discrepancies-detected",
+        "status": status,
         "certifies_correspondence": False,
         "proof_status": "unproved",
         "supplement_count": len(supplements),
         "observation_count": total_observations,
+        "positive_observation_count": positive_observations,
+        "negative_observation_count": negative_observations,
         "mismatch_count": total_mismatches,
+        "sanitizer_clean_count": sanitizer_clean_count,
+        "sanitizer_failure_count": sanitizer_failure_count,
+        "observed_cases": sorted(observed_cases),
+        "observed_areas": sorted(observed_areas),
         "discrepancies": discrepancies,
         "supplements": supplements,
     }
+
+
+def _validate_async_assessment_binding(async_assessment):
+    """Validate optional async assessment artifact(s) and index entries by (profile, function)."""
+    if async_assessment is None:
+        return None, {}
+    from cpp_contracts.asynchronous.assessment import validate_async_assessment
+
+    entries_by_key = {}
+    summary_reports = []
+    items = (
+        list(async_assessment)
+        if isinstance(async_assessment, (list, tuple))
+        else [async_assessment]
+    )
+    if not items:
+        raise SuiteError("async_assessment must be a validated assessment report or nonempty sequence")
+    for report in items:
+        try:
+            validate_async_assessment(report)
+        except IRError as error:
+            raise SuiteError(f"invalid async assessment: {error}") from error
+        kind = report["kind"]
+        if kind == "async-entry-assessment":
+            key = (report["profile"], report["function"])
+            if key in entries_by_key:
+                raise SuiteError(f"duplicate async assessment entry for {key}")
+            entries_by_key[key] = report
+            summary_reports.append({
+                "kind": kind,
+                "profile": report["profile"],
+                "fingerprint": report["fingerprint"],
+                "entry_count": 1,
+                "shard_violation_entries": 1 if report["shard_audit"]["has_violations"] else 0,
+            })
+        else:
+            for entry in report["entries"]:
+                key = (entry["profile"], entry["function"])
+                if key in entries_by_key:
+                    raise SuiteError(f"duplicate async assessment entry for {key}")
+                entries_by_key[key] = entry
+            summary_reports.append({
+                "kind": kind,
+                "profile": report["profile"],
+                "fingerprint": report["fingerprint"],
+                "entry_count": len(report["entries"]),
+                "shard_violation_entries": report["summary"]["shard_violation_entries"],
+            })
+    summary = {
+        "status": "validated",
+        "report_count": len(summary_reports),
+        "entry_count": len(entries_by_key),
+        "shard_violation_entries": sum(
+            1 for entry in entries_by_key.values() if entry["shard_audit"]["has_violations"]
+        ),
+        "propagated_incomplete_entries": sum(
+            1 for entry in entries_by_key.values()
+            if entry["dependency_propagation"]["effective_closure_status"] == "incomplete"
+        ),
+        "propagated_unsupported_entries": sum(
+            1 for entry in entries_by_key.values()
+            if entry["dependency_propagation"]["effective_closure_status"] == "unsupported"
+        ),
+        "any_progress_discharged_by_safety": False,
+        "reports": summary_reports,
+    }
+    return summary, entries_by_key
 
 
 def _check_positive(checks, witness):
@@ -328,7 +482,10 @@ def _check_positive(checks, witness):
         return False, "positive fixture is missing checker receipts"
     if any(not isinstance(check, dict) or check.get("status") == "tool-error" for check in checks.values()):
         return False, "checker reported a tool error"
-    if checks.get("ir_to_rattle_mir", {}).get("status") != "checked":
+    mir = checks.get("ir_to_rattle_mir", {})
+    if mir.get("source") == "compiled-trace-supplement":
+        return False, "supplemental differential traces cannot certify IR-to-Rattle MIR correspondence"
+    if mir.get("status") != "checked":
         return False, "positive fixture requires checked IR-to-Rattle MIR correspondence"
     if checks.get("backend_action_graph", {}).get("status") != "checked":
         return False, "positive fixture requires a checked backend verdict action graph"
@@ -343,12 +500,27 @@ def _check_positive(checks, witness):
     return True, None
 
 
-def _check_negative(checks, witness):
+def _obligation_identifiers(obligations):
+    ids = set()
+    for item in obligations or ():
+        if not isinstance(item, dict):
+            continue
+        if is_nonempty_text(item.get("id")):
+            ids.add(item["id"])
+        if is_nonempty_text(item.get("kind")):
+            ids.add(item["kind"])
+    return ids
+
+
+def _check_negative(checks, witness, *, expected_failed_obligation=None, obligations=None):
     if not isinstance(checks, dict) or not checks:
         return False, "negative fixture is missing checker receipts"
     if any(not isinstance(check, dict) or check.get("status") == "tool-error" for check in checks.values()):
         return False, "checker tool error cannot satisfy a negative fixture"
-    if checks.get("ir_to_rattle_mir", {}).get("status") != "checked":
+    mir = checks.get("ir_to_rattle_mir", {})
+    if mir.get("source") == "compiled-trace-supplement":
+        return False, "supplemental differential traces cannot certify IR-to-Rattle MIR correspondence"
+    if mir.get("status") != "checked":
         return False, "negative fixture requires checked IR-to-Rattle MIR correspondence"
     if checks.get("backend_action_graph", {}).get("status") != "checked":
         return False, "negative fixture requires a checked backend verdict action graph"
@@ -372,15 +544,49 @@ def _check_negative(checks, witness):
         or witness_checks.get("kernels", {}).get("status") != "checked"
     ):
         return False, "negative fixture counterevidence requires checked AnTT elaboration and both-kernel receipts"
+
+    known_obligations = _obligation_identifiers(obligations)
+    reported_obligation = witness.get("violated_obligation") or witness.get("obligation")
+    if reported_obligation is not None:
+        if not is_nonempty_text(reported_obligation):
+            return False, "negative fixture counterevidence has malformed violated_obligation"
+        if known_obligations and reported_obligation not in known_obligations:
+            return False, (
+                f"negative fixture counterevidence references undeclared obligation {reported_obligation!r}"
+            )
+
+    if expected_failed_obligation is not None:
+        if expected_failed_obligation not in known_obligations:
+            return False, (
+                f"negative fixture lacks designated obligation {expected_failed_obligation!r} in IR obligations"
+            )
+        if reported_obligation is not None and reported_obligation != expected_failed_obligation:
+            return False, (
+                f"negative fixture failed at {reported_obligation!r} instead of designated obligation "
+                f"{expected_failed_obligation!r}"
+            )
+        kernel_key = f"kernel:{expected_failed_obligation}"
+        matched_check = (
+            checks.get(kernel_key, {}).get("status") == "unproved"
+            or checks.get(expected_failed_obligation, {}).get("status") == "unproved"
+            or reported_obligation == expected_failed_obligation
+        )
+        if not matched_check:
+            return False, (
+                f"negative fixture did not establish failure at designated obligation "
+                f"{expected_failed_obligation!r}"
+            )
     return True, None
 
 
-def _select(suite, verification, ir, *, contracts=None, differential_traces=None):
+def _select(suite, verification, ir, *, contracts=None, differential_traces=None, async_assessment=None):
     """Selection policy only; callers must first perform fresh verification."""
     if type(suite) is not Suite:
         raise SuiteError("a concrete Suite is required")
     suite.validate()
-    trace_summary = _validate_differential_traces(differential_traces)
+    cases_by_key = {(case.profile_id, case.target_id): case for case in suite.cases}
+    trace_summary = _validate_differential_traces(differential_traces, cases_by_key=cases_by_key)
+    async_summary, async_entries = _validate_async_assessment_binding(async_assessment)
 
     if contracts is not None:
         expected_inputs = digest({"ir": ir, "contracts": contracts})
@@ -446,6 +652,16 @@ def _select(suite, verification, ir, *, contracts=None, differential_traces=None
             source_obligations=definition.get("obligations", []),
         )
 
+        async_entry = async_entries.get(key)
+        if async_entry is not None:
+            result["async_assessment"] = {
+                "fingerprint": async_entry["fingerprint"],
+                "safety_status": async_entry["safety"]["status"],
+                "progress_status": async_entry["progress"]["status"],
+                "effective_closure_status": async_entry["dependency_propagation"]["effective_closure_status"],
+                "shard_violations": list(async_entry["shard_audit"]["violation_kinds"]),
+            }
+
         if not full:
             result["reason"] = "suite acceptance requires full checked verification (assessments cannot pass)"
             continue
@@ -485,6 +701,18 @@ def _select(suite, verification, ir, *, contracts=None, differential_traces=None
         if not dep_audit["complete"]:
             result["reason"] = "transitive dependency closure contains incomplete or unsupported dependencies"
             continue
+        if async_entry is not None and case.expected_outcome != "violated":
+            if async_entry["shard_audit"]["has_violations"]:
+                result["reason"] = (
+                    "async shard audit reported ownership/transfer violation; cannot pass as proved"
+                )
+                continue
+            eff_closure = async_entry["dependency_propagation"]["effective_closure_status"]
+            if eff_closure in {"incomplete", "unsupported"}:
+                result["reason"] = (
+                    f"async dependency propagation reported {eff_closure} closure; cannot pass as proved"
+                )
+                continue
         if sorted(prov["external_assumptions"]) != sorted(case.external_assumptions):
             result["reason"] = "actual external assumptions differ from the declared case boundary"
             continue
@@ -497,7 +725,12 @@ def _select(suite, verification, ir, *, contracts=None, differential_traces=None
         checks = function.get("checks")
         witness = function.get("counterevidence")
         if case.expected_outcome == "violated":
-            accepted, failure = _check_negative(checks, witness)
+            accepted, failure = _check_negative(
+                checks,
+                witness,
+                expected_failed_obligation=case.expected_failed_obligation,
+                obligations=definition.get("obligations"),
+            )
         else:
             accepted, failure = _check_positive(checks, witness)
 
@@ -505,6 +738,32 @@ def _select(suite, verification, ir, *, contracts=None, differential_traces=None
             result.update(status="passed", reason="fresh checked result matches the declared case")
         else:
             result["reason"] = failure
+
+    # Post-selection enforcement: ensure no trace supplement ever certified a passed case.
+    if differential_traces:
+        from cpp_contracts.asynchronous.traces import enforce_supplement_cannot_certify
+
+        effective_profiles = {}
+        for entry in cases:
+            case_info = entry["case"]
+            pid = case_info["profile_id"]
+            fn_view = {
+                "target_id": case_info["target_id"],
+                "outcome": case_info["expected_outcome"] if entry["status"] == "passed" else "unproved",
+                "checks": (entry.get("verification") or {}).get("checks", {}),
+            }
+            effective_profiles.setdefault(pid, []).append(fn_view)
+        effective_view = {
+            "profiles": [
+                {"id": pid, "functions": fns} for pid, fns in effective_profiles.items()
+            ]
+        }
+        for artifact in differential_traces:
+            if artifact.get("kind") == "async-compiled-trace-supplement":
+                try:
+                    enforce_supplement_cannot_certify(artifact, effective_view)
+                except IRError as error:
+                    raise SuiteError(str(error)) from error
 
     area_coverage = {}
     for area in suite.required_areas:
@@ -553,6 +812,7 @@ def _select(suite, verification, ir, *, contracts=None, differential_traces=None
     unsupported_closures = 0
     axiom_dependency_count = 0
     all_proved_or_conditional = True
+    outcome_counts = {outcome: 0 for outcome in SAFETY_OUTCOMES}
 
     for profile in verification["profiles"]:
         profile_id = profile["id"]
@@ -561,6 +821,8 @@ def _select(suite, verification, ir, *, contracts=None, differential_traces=None
             total_functions += 1
             annotation_status = function.get("annotation_status")
             outcome = function.get("outcome")
+            if outcome in outcome_counts:
+                outcome_counts[outcome] += 1
             if annotation_status == "ready":
                 ready_count += 1
             else:
@@ -643,7 +905,32 @@ def _select(suite, verification, ir, *, contracts=None, differential_traces=None
         "complete": suite_passed and not missing_core_positive and not missing_core_negative,
     }
 
-    return {
+    neg_cases = [c for c in cases if c["case"]["expected_outcome"] == "violated"]
+    negative_regression_summary = {
+        "total": len(neg_cases),
+        "passed": sum(1 for c in neg_cases if c["status"] == "passed"),
+        "incomplete": sum(1 for c in neg_cases if c["status"] != "passed"),
+        "designated_obligations_checked": sum(
+            1
+            for c in neg_cases
+            if c["status"] == "passed" and c["case"].get("expected_failed_obligation") is not None
+        ),
+        "areas_covered": sorted({
+            area
+            for c in neg_cases
+            if c["status"] == "passed"
+            for area in c["case"]["areas"]
+        }),
+    }
+
+    covered_categories = sorted({item.category for item in suite.scheduling_premises})
+    missing_categories = sorted(PREMISE_CATEGORIES - set(covered_categories))
+    combined_premises = list(suite.progress_premises)
+    for item in suite.scheduling_premises:
+        if item.statement not in combined_premises:
+            combined_premises.append(item.statement)
+
+    report = {
         "schema_version": 1,
         "kind": "source-proof-suite",
         "suite": asdict(suite),
@@ -652,6 +939,11 @@ def _select(suite, verification, ir, *, contracts=None, differential_traces=None
         "cases": cases,
         "area_coverage": area_coverage,
         "core_seastar_coverage": core_seastar_coverage,
+        "negative_regression_summary": negative_regression_summary,
+        "safety_summary": {
+            "total_functions": total_functions,
+            "outcomes": outcome_counts,
+        },
         "annotation_backlog": backlog,
         "backlog_summary": {
             "total_functions": total_functions,
@@ -677,13 +969,21 @@ def _select(suite, verification, ir, *, contracts=None, differential_traces=None
         "external_assumptions": verification["external_assumptions"],
         "progress": {
             "status": "unproved",
+            "discharged_by_safety": False,
             "discharged_by_safety_suite": False,
+            "inferred_from_safety": False,
             "obligations": list(PROGRESS_OBLIGATIONS),
-            "premises": list(suite.progress_premises),
+            "premises": combined_premises,
+            "scheduling_premises": [item.to_dict() for item in suite.scheduling_premises],
+            "covered_premise_categories": covered_categories,
+            "missing_premise_categories": missing_categories,
             "reason": "safety suite results do not establish eventual completion, cancellation termination, or continuation dispatch",
         },
         "differential_traces": trace_summary,
     }
+    if async_summary is not None:
+        report["async_assessment"] = async_summary
+    return report
 
 
 def run_suite(
@@ -696,6 +996,7 @@ def run_suite(
     tools,
     *,
     differential_traces=None,
+    async_assessment=None,
     **options,
 ):
     """Run the shared full verifier once, retain its complete report, select cases.
@@ -708,14 +1009,13 @@ def run_suite(
         raise SuiteError("a concrete Suite is required")
     suite.validate()
     _validate_differential_traces(differential_traces)
+    _validate_async_assessment_binding(async_assessment)
     if "proof_scope" in options:
         raise SuiteError("suite acceptance always requires full verification")
     root = Path(source_root).resolve(strict=True)
-    output = Path(output_directory).resolve()
-    if not output.is_relative_to(root / "build") or output == root / "build":
-        raise SuiteError("suite output must be inside the original source build directory")
-    if output.exists():
-        raise SuiteError("suite output must be fresh")
+    output = assert_build_directory_path(
+        root, output_directory, require_fresh=True, error_cls=SuiteError
+    )
     output.mkdir(parents=True)
     implementation = {
         path.name: hashlib.sha256(path.read_bytes()).hexdigest()
@@ -745,9 +1045,17 @@ def run_suite(
     contracts_path = output / "verification/input-contracts.json"
     ir = json.loads(ir_path.read_text())
     contracts = json.loads(contracts_path.read_text())
-    report = _select(suite, verification, ir, contracts=contracts, differential_traces=differential_traces)
+    report = _select(
+        suite,
+        verification,
+        ir,
+        contracts=contracts,
+        differential_traces=differential_traces,
+        async_assessment=async_assessment,
+    )
     report["suite_fingerprint"] = digest(plan)
     report["suite_implementation"] = implementation
+    report["artifact_root"] = output.relative_to(root).as_posix()
     report["verification_artifacts"] = {
         path.relative_to(output).as_posix(): hashlib.sha256(path.read_bytes()).hexdigest()
         for path in (ir_path, contracts_path, output / "verification/report.json")
