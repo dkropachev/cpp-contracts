@@ -65,6 +65,12 @@ Clang or any C++ tooling.
   alias-producing operations. The source checker proves the return and
   all post-state clauses together. Every output has its own generated
   Rattle correspondence function.
+- Owned and shared fixed arrays of 1 to 64 integer elements are expanded
+  in index order. Dynamic reads select the matching element. An owned
+  indexed write updates exactly that element on the current path. MIR
+  bounds assertions remain mandatory even when the element is discarded.
+  Larger arrays require a different representation to keep the generated
+  conditional expressions bounded.
 - Explicitly reported `unsupported`: `unsafe fn`, `unsafe { ... }` blocks,
   `async fn`, generics, reborrows, escaping references, destructors, nested records,
   loops (CFG cycles),

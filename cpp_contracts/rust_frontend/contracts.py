@@ -18,7 +18,7 @@ TOKEN_RE = re.compile(
     r"(0[xX][0-9a-fA-F_]+(?:u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize)?|"
     r"[0-9][0-9_]*(?:u8|u16|u32|u64|u128|usize|i8|i16|i32|i64|i128|isize)?)"
     r"|([A-Za-z_][A-Za-z0-9_]*)"
-    r"|(==>|&&|\|\||==|!=|<=|>=|<<|>>|[()\{\}.,+*/%&|^<!>\-])"
+    r"|(==>|&&|\|\||==|!=|<=|>=|<<|>>|[\[\]()\{\}.,+*/%&|^<!>\-])"
     r")"
 )
 
@@ -335,7 +335,12 @@ class _RustExprParser:
             else:
                 if val == "result" and (self.phase != "ensures" or self.in_old):
                     raise RustContractError("`result` exists only in ensures outside old()")
-                if self.peek() == ("OP", ".") and self.tokens[self.pos + 1][0] == "IDENT" and self.tokens[self.pos + 2] != ("OP", "("):
+                if self.peek() == ("OP", "["):
+                    self.take("OP", "[")
+                    _, index = self.take("NUM")
+                    self.take("OP", "]")
+                    val += f"[{index}]"
+                elif self.peek() == ("OP", ".") and self.tokens[self.pos + 1][0] == "IDENT" and self.tokens[self.pos + 2] != ("OP", "("):
                     self.take("OP", ".")
                     val += "." + self.take("IDENT")[1]
                 if val not in self.symbols:

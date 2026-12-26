@@ -51,6 +51,7 @@ impl Error {
 enum TokKind {
     Ident(String),
     IntLit(String),
+    Index(usize),
     BoolLit(bool),
     Op(String),
     Dot,
@@ -110,10 +111,11 @@ fn tokenize(stream: TokenStream) -> Result<Vec<Tok>, Error> {
                         out.extend(inner);
                     }
                     Delimiter::Bracket => {
-                        return Err(Error::new(
-                            g.span(),
-                            "bracket indexing `[...]` is not supported in the scalar contract grammar",
-                        ));
+                        let [Tok { kind: TokKind::IntLit(value), .. }] = inner.as_slice() else {
+                            return Err(Error::new(g.span(), "contract index must be a decimal constant"));
+                        };
+                        let index = value.parse().map_err(|_| Error::new(g.span(), "invalid array index"))?;
+                        out.push(Tok { kind: TokKind::Index(index), span: g.span() });
                     }
                 }
                 i += 1;
@@ -343,6 +345,10 @@ impl<'a> ExprParser<'a> {
             }
         };
 
+        if let Some(Tok { kind: TokKind::Index(index), .. }) = self.peek() {
+            expr = format!("{expr}[{index}]");
+            self.pos += 1;
+        }
         // Named scalar fields and explicit wrapping methods.
         while let Some(Tok { kind: TokKind::Dot, span: dot_span }) = self.peek() {
             let dot_sp = *dot_span;

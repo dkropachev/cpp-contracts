@@ -178,3 +178,27 @@ pub fn exchange(x: &mut u16, y: &mut u16) -> u8 {
             theorem = (project / "antt/src/Lib.antt").read_text()
             self.assertIn("(eqb (state_0 p0 p1) p1)", theorem)
             self.assertIn("(eqb (state_1 p0 p1) p0)", theorem)
+
+    def test_indexing_and_owned_array_updates_keep_bounds_assertions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            units = self.extract(root, """
+#[contract(requires(i < 2), ensures(result == if i == 0 { bytes[0] } else { bytes[1] }))]
+pub fn byte(bytes: &[u8; 2], i: usize) -> u8 { bytes[i] }
+#[contract(requires(i < 2), ensures(result == if i == 0 { x } else { old(a[0]) }))]
+pub fn set(mut a: [u16; 2], i: usize, x: u16) -> u16 { a[i] = x; a[0] }
+#[contract(ensures(result == 0))]
+pub fn discarded(bytes: &[u8; 2], i: usize) -> u8 { let _ = bytes[i]; 0 }
+""")
+            for name, unit in units.items():
+                project = root / name
+                generate_from_unit(unit, project, root / "rattle", root / "antt")
+                source = (project / "src/main.rt").read_text()
+                self.assertIn("if (p2 < 2u", source)
+                self.assertEqual(unit["body"]["statements"][0]["failure"], "panic")
+                if name == "byte":
+                    self.assertIn("{ p0 } else { p1 }", source)
+                elif name == "set":
+                    self.assertIn("{ p3 } else { p0 }", source)
+                else:
+                    self.assertIn("return 0u8", source)

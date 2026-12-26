@@ -221,6 +221,7 @@ fn signed_value(tcx: TyCtxt<'_>, kind: IntTy, bits: u128) -> i128 {
 enum SymVal {
     Expr(Json),
     Mutable { parameter: String, value: Json },
+    Array { shared: bool, elements: Vec<Json> },
     // A non-escaping parameter. Only integer fields and shared reads are
     // permitted. Replacing a field updates the path-local symbolic store.
     Projected { shared: bool, record: bool, values: Vec<Json> },
@@ -259,7 +260,66 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
         }
     }
 
+    fn select_element(&mut self, index: &Json, position: usize, yes: Json, no: Json, span: Span) -> Json {
+        let bool_ty = ty_to_json(self.tcx, self.tcx.types.bool);
+        let Json::Obj(ref node) = yes else { unreachable!() };
+        let ty = node["type"].clone();
+        let condition = Json::obj(vec![
+            ("id", Json::Str(self.fresh_id())),
+            ("op", Json::Str("binary".into())),
+            ("source", span_to_json(self.tcx, span)),
+            ("type", bool_ty.clone()),
+            ("operator", Json::Str("==".into())),
+            ("left", index.clone()),
+            ("right", Json::obj(vec![
+                ("id", Json::Str(self.fresh_id())),
+                ("op", Json::Str("literal".into())),
+                ("type", ty_to_json(self.tcx, self.tcx.types.usize)),
+                ("source", span_to_json(self.tcx, span)),
+                ("value", Json::Uint(position as u128)),
+            ])),
+            ("domain", Json::obj(vec![
+                ("arithmetic", Json::Str("non-arithmetic".into())),
+                ("type", bool_ty),
+                ("overflow", Json::Str("not-applicable".into())),
+            ])),
+            ("requires", Json::Arr(vec![])),
+            ("outcomes", Json::Arr(vec![Json::Str("normal".into())])),
+        ]);
+        Json::obj(vec![
+            ("id", Json::Str(self.fresh_id())),
+            ("op", Json::Str("conditional".into())),
+            ("type", ty),
+            ("source", span_to_json(self.tcx, span)),
+            ("condition", condition),
+            ("then", yes),
+            ("else", no),
+        ])
+    }
+
     fn eval_place(&mut self, place: &Place<'tcx>, env: &HashMap<Local, SymVal>, span: Span) -> Result<Json, String> {
+        if let Some(SymVal::Array { shared, elements }) = env.get(&place.local) {
+            use mir::ProjectionElem::{Deref, Index};
+            let index = match (*shared, place.projection.as_ref()) {
+                (false, [Index(i)]) | (true, [Deref, Index(i)]) => self.eval_place(&Place::from(*i), env, span)?,
+                _ => return Err("array parameter requires a direct element read".into()),
+            };
+            // The dominating bounds assertion is retained even for constant
+            // indices. Its failure makes the returned expression irrelevant.
+            if let Json::Obj(node) = &index {
+                if let Some(Json::Uint(i)) = node.get("value") {
+                    if let Some(value) = elements.get(*i as usize) {
+                        return Ok(value.clone());
+                    }
+                }
+            }
+            let (last, rest) = elements.split_last().ok_or("empty array")?;
+            let mut value = last.clone();
+            for (i, element) in rest.iter().enumerate().rev() {
+                value = self.select_element(&index, i, element.clone(), value, span);
+            }
+            return Ok(value);
+        }
         if let Some(SymVal::Mutable { value, .. }) = env.get(&place.local) {
             if matches!(place.projection.as_ref(), [mir::ProjectionElem::Deref]) {
                 return Ok(value.clone());
@@ -323,7 +383,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             match sym {
                 SymVal::Expr(e) => return Ok(e.clone()),
                 SymVal::Discriminant { tag, .. } => return Ok(tag.clone()),
-                SymVal::Projected { .. } | SymVal::Enum { .. } | SymVal::Mutable { .. } => unreachable!(),
+                SymVal::Array { .. } | SymVal::Projected { .. } | SymVal::Enum { .. } | SymVal::Mutable { .. } => unreachable!(),
                 SymVal::CheckedTuple { .. } => return Err("unexpected direct read of checked-overflow tuple".into()),
             }
         }
@@ -613,6 +673,21 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 | StatementKind::ConstEvalCounter => {}
                 StatementKind::Assign(assign) => {
                     let (place, rvalue) = assign.as_ref();
+                    if let [mir::ProjectionElem::Index(i)] = place.projection.as_ref() {
+                        let span = stmt.source_info.span;
+                        let index = self.eval_place(&Place::from(*i), &local_env, span)?;
+                        let ty = place.ty(self.body, self.tcx).ty;
+                        let SymVal::Expr(value) = self.eval_rvalue(rvalue, ty, &local_env, span)? else {
+                            return Err("array update requires an integer".into());
+                        };
+                        let Some(SymVal::Array { shared: false, elements }) = local_env.get_mut(&place.local) else {
+                            return Err("array update requires an owned input".into());
+                        };
+                        for (n, element) in elements.iter_mut().enumerate() {
+                            *element = self.select_element(&index, n, value.clone(), element.clone(), span);
+                        }
+                        continue;
+                    }
                     if let Some(SymVal::Mutable { .. }) = local_env.get(&place.local) {
                         if !matches!(place.projection.as_ref(), [mir::ProjectionElem::Deref]) {
                             return Err("exclusive input may only be written through its dereference".into());
@@ -817,7 +892,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             ("right", right.clone()),
                         ])
                     }
-                    AssertKind::Overflow(BinOp::Shl | BinOp::Shr, ..) if *expected => {
+                    AssertKind::BoundsCheck { .. } | AssertKind::Overflow(BinOp::Shl | BinOp::Shr, ..) if *expected => {
                         self.eval_operand(cond, &local_env, term.source_info.span)?
                     }
                     AssertKind::DivisionByZero(_) | AssertKind::RemainderByZero(_) | AssertKind::OverflowNeg(_)
@@ -1046,6 +1121,14 @@ fn projected_inputs<'tcx>(
         TyKind::Int(_) | TyKind::Uint(_) if shared => Some(Projection {
             shared, record: false, fields: vec![(name.into(), inner)], variants: vec![],
         }),
+        TyKind::Array(element, count) if matches!(element.kind(), TyKind::Int(_) | TyKind::Uint(_)) => {
+            let length = count.try_to_target_usize(tcx)?;
+            // A flat proof binds one argument per element and expands dynamic
+            // indices into a chain of conditionals. Bound the expansion.
+            if !(1..=64).contains(&length) { return None; }
+            let fields = (0..length).map(|i| (format!("{name}[{i}]"), *element)).collect();
+            Some(Projection { shared, record: false, fields, variants: vec![] })
+        }
         TyKind::Adt(def, args) if !shared && def.is_enum() && !def.has_dtor(tcx) => {
             let mut fields = vec![(format!("{name}.tag"), inner.discriminant_ty(tcx))];
             let mut variants = Vec::new();
@@ -1160,7 +1243,13 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
                     ("record", Json::Bool(record)),
                     ("bindings", Json::Arr(bindings)),
                 ]));
-                let input = if variants.is_empty() {
+                let projected_ty = match ty.kind() {
+                    TyKind::Ref(_, inner, _) => *inner,
+                    _ => *ty,
+                };
+                let input = if matches!(projected_ty.kind(), TyKind::Array(..)) {
+                    SymVal::Array { shared, elements: values }
+                } else if variants.is_empty() {
                     SymVal::Projected { shared, record, values }
                 } else {
                     let payloads = variants.into_iter().map(|(_, i)| i.map(|n| values[n].clone())).collect();
