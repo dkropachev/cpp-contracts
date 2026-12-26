@@ -1,0 +1,107 @@
+"""Check fresh Rust refinement plans with both AnTT kernels."""
+
+import json
+from pathlib import Path
+
+from ..rust_frontend import refinement
+from ..shared.schema import canonical_digest
+from . import finite, trace
+from .check import ProofTools, VerificationError, file_hash, invoke
+from .temporal import RULES
+
+
+def _binding(spec, derive, lock, tools):
+    selected = derive()
+    plan = refinement.check_obligations(spec, **{k: selected[k] for k in (
+        "sources", "operations", "claims", "premises")})
+    if plan["status"] != "complete":
+        raise trace.TransferFailure("obligations", plan["reason"])
+    if canonical_digest(spec) != canonical_digest(refinement.make_obligations(**selected)):
+        raise trace.TransferFailure("correspondence", "plan differs from independently derived relation")
+    files = [Path(__file__), Path(trace.__file__), Path(finite.__file__),
+             Path(__file__).with_name("check.py"), Path(__file__).with_name("Transfer.antt"), RULES]
+    return {
+        "plan": plan["fingerprint"], "lock": file_hash(lock),
+        "implementation": {p.name: file_hash(p) for p in files},
+        "tools": tools.identity(json.loads(lock.read_text()), proof_scope="source-contracts"),
+    }
+
+
+def _snapshot(root):
+    return {str(p.relative_to(root)): file_hash(p) for p in
+            (root / "antt-project.json", root / "spec.json", *(root / "src").iterdir())}
+
+
+def _check(report, root, tools, theorem, source):
+    src = root / "src"
+    src.mkdir()
+    (src / "Lib.antt").write_text(source)
+    (src / "Temporal.antt").write_bytes(RULES.read_bytes())
+    (src / "Transfer.antt").write_bytes(Path(__file__).with_name("Transfer.antt").read_bytes())
+    (root / "antt-project.json").write_text(json.dumps({
+        "name": "transfer", "native-extensions": ["nat"],
+        "mounts": {"std": str(tools.antt_root / "lib"), "native": str(tools.antt_root / "lib/native")},
+    }) + "\n")
+    report["generated"] = _snapshot(root)
+    cache = root / "proof-cache"
+    cache.mkdir()
+    report["elaboration"] = invoke([tools.antt, "check", "src"], root, root / "antt.log",
+                                   timeout=tools.timeout, environment={"ANTT_CACHE_DIR": str(cache)})
+    if report["elaboration"]["status"] != "checked":
+        raise trace.TransferFailure("elaboration", "AnTT did not elaborate the transfer")
+    for kernel in ("new", "proved"):
+        log = root / f"{kernel}.log"
+        receipt = invoke([tools.antt_core, "--kernel", kernel, "--allow-native-ext", "nat",
+                          "--show", "transfer." + theorem, cache], root, log, timeout=tools.timeout)
+        report["kernels"][kernel] = receipt
+        if receipt["status"] != "checked":
+            raise trace.TransferFailure("kernels", f"{kernel} kernel did not check the transfer")
+        output = log.read_text()
+        if (f'"transfer.{theorem}" : "transfer.Certificate"' not in output.splitlines()
+                or "axioms: none" not in output or not output.rstrip().endswith("passed")):
+            raise trace.TransferFailure("kernels", f"missing or substituted {kernel} receipt")
+
+
+def verify_transfer(spec, toolchain_lock, output, tools, *, derive):
+    """Prove claims for a finite relation, re-deriving the entire plan twice.
+
+    The caller must supply an independent adapter returning the keyword
+    arguments of make_obligations. The generic checker cannot certify that
+    arbitrary Python implements compiler semantics. Only a source adapter
+    can issue a conditional source verdict for its supported fragment.
+    """
+    if type(tools) is not ProofTools or tools.timeout < 1:
+        raise VerificationError("transfer requires concrete proof tools")
+    root = Path(output).resolve()
+    root.mkdir(parents=True, exist_ok=False)
+    report = {
+        "kind": "rust-async-transfer", "schema_version": 1, "status": "unsupported",
+        "passed": False, "guarantee_level": "relation-only", "source_correspondence": "unproved",
+        "rattle_correspondence": "not-run", "kernels": {},
+    }
+    lock = Path(toolchain_lock)
+    try:
+        digest = canonical_digest(spec)
+        binding = _binding(spec, derive, lock, tools)
+        fingerprint = canonical_digest(binding)
+        theorem = "checked_" + fingerprint
+        report.update(fingerprint=fingerprint, binding=binding, theorem="transfer." + theorem)
+        (root / "spec.json").write_text(json.dumps(spec, indent=2) + "\n")
+        source = trace.generate_transfer(spec, theorem)
+        _check(report, root, tools, theorem, source)
+        if (fingerprint != canonical_digest(_binding(spec, derive, lock, tools))
+                or digest != canonical_digest(spec) or report["generated"] != _snapshot(root)
+                or any(file_hash(c["log"]) != c["log_sha256"]
+                       for c in [report["elaboration"], *report["kernels"].values()])):
+            raise trace.TransferFailure("freshness", "transfer inputs or receipts changed")
+        report.update(status="checked", passed=True, claims={
+            name: {"theorem": "transfer." + ("conclusion" if row["kind"] == "progress" else "invariant") + str(i),
+                   "kind": row["kind"], "premises": row["allowed_premises"]}
+            for i, (name, row) in enumerate(sorted(spec["claims"].items()))
+        })
+    except trace.TransferFailure as exc:
+        report.update(status="unproved", stage=exc.stage, reason=str(exc), witness=exc.witness)
+    except (KeyError, TypeError, ValueError, OSError, RecursionError) as exc:
+        report.update(reason=str(exc))
+    (root / "report.json").write_text(json.dumps(report, indent=2) + "\n")
+    return report
