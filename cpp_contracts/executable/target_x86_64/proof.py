@@ -398,12 +398,12 @@ def generate_x86_antt_obligations(
         assert facts.llvm_call0_arg_antt is not None and facts.x86_call0_arg_antt is not None
         assert facts.llvm_call1_arg_antt is not None and facts.x86_call1_arg_antt is not None
         lines.extend([
-            "abbrev pub mk_env : ℕ → ℕ → ℕ → ℕ → (ℕ → ℕ) → MEnv",
+            "abbrev pub mk_env : ℕ → ℕ → ℕ → ℕ → (ℕ → ℕ → ℕ) → MEnv",
             "mk_env p0 p1 p2 p_extra sink_fn = record {",
             "  param_val = λ i. cond (eqb i 0) p0 (cond (eqb i 1) p1 (cond (eqb i 2) p2 p_extra));",
             "  field_val = λ _ _. p_extra;",
             "  mem_val = λ _ _. p_extra;",
-            "  call_val = λ _ arg0. sink_fn arg0;",
+            "  call_val = λ cid arg0. sink_fn cid arg0;",
             "}",
             "",
             "abbrev pub extracted_llvm_call0 : MExpr",
@@ -418,15 +418,15 @@ def generate_x86_antt_obligations(
             "abbrev pub extracted_x86_call1 : MExpr",
             f"extracted_x86_call1 = {facts.x86_call1_arg_antt}",
             "",
-            "pub call0_arg_refinement : (p0 p1 p2 p_extra : ℕ) (sink_fn : ℕ → ℕ) → p0 < U64_MOD → p1 < U64_MOD → p2 < U64_MOD → "
+            "pub call0_arg_refinement : (p0 p1 p2 p_extra : ℕ) (sink_fn : ℕ → ℕ → ℕ) → p0 < U64_MOD → p1 < U64_MOD → p2 < U64_MOD → "
             "eval_mexpr extracted_x86_call0 (mk_env p0 p1 p2 p_extra sink_fn) ≡ eval_mexpr extracted_llvm_call0 (mk_env p0 p1 p2 p_extra sink_fn)",
             "call0_arg_refinement p0 p1 p2 p_extra sink_fn h0 h1 h2 = grind_qf",
             "",
-            "pub call1_arg_refinement : (p0 p1 p2 p_extra : ℕ) (sink_fn : ℕ → ℕ) → p0 < U64_MOD → p1 < U64_MOD → p2 < U64_MOD → "
+            "pub call1_arg_refinement : (p0 p1 p2 p_extra : ℕ) (sink_fn : ℕ → ℕ → ℕ) → p0 < U64_MOD → p1 < U64_MOD → p2 < U64_MOD → "
             "eval_mexpr extracted_x86_call1 (mk_env p0 p1 p2 p_extra sink_fn) ≡ eval_mexpr extracted_llvm_call1 (mk_env p0 p1 p2 p_extra sink_fn)",
             "call1_arg_refinement p0 p1 p2 p_extra sink_fn h0 h1 h2 = grind_qf",
             "",
-            "pub return_refinement : (p0 p1 p2 p_extra : ℕ) (sink_fn : ℕ → ℕ) → p0 < U64_MOD → p1 < U64_MOD → p2 < U64_MOD → "
+            "pub return_refinement : (p0 p1 p2 p_extra : ℕ) (sink_fn : ℕ → ℕ → ℕ) → p0 < U64_MOD → p1 < U64_MOD → p2 < U64_MOD → "
             "eval_mexpr extracted_x86_ret (mk_env p0 p1 p2 p_extra sink_fn) ≡ eval_mexpr extracted_llvm_ret (mk_env p0 p1 p2 p_extra sink_fn)",
             "return_refinement p0 p1 p2 p_extra sink_fn h0 h1 h2 = grind_qf",
             "",

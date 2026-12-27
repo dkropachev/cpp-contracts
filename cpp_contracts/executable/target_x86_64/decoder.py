@@ -523,10 +523,15 @@ def _decode_one(cur: _ByteCursor) -> DecodedInstruction:
         reg = (op - 0x58) | (rex_b << 3)
         return finish("pop", (_reg_op(reg, 64, has_rex),), 64)
 
-    # movsxd r64/r32, r/m32
+    # movsxd r64, r/m32 (require REX.W=1 and reject 0x66 override)
     if op == 0x63:
+        if has_66 or not rex_w:
+            raise DecodeError(
+                f"movsxd (0x63) requires REX.W=1 without 0x66 prefix at 0x{start:x}",
+                offset=start,
+            )
         reg_idx, rm_op = _decode_modrm(cur, rex_r=rex_r, rex_x=rex_x, rex_b=rex_b, has_rex=has_rex, rm_bits=32)
-        return finish("movsxd", (_reg_op(reg_idx, op_bits, has_rex), rm_op), op_bits)
+        return finish("movsxd", (_reg_op(reg_idx, 64, has_rex), rm_op), 64)
 
     # push imm32 / push imm8
     if op == 0x68:
