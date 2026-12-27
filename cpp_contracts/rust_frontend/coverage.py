@@ -13,7 +13,7 @@ import subprocess
 import shutil
 
 from ..shared.schema import canonical_digest
-from .features import _normalize_path, check_artifacts, library_command, resolve_units
+from .features import _normalize_package_id, _normalize_path, check_artifacts, library_command, resolve_units
 from .inventory import _definition
 from .extract import (
     PINNED_NIGHTLY, RustExtractionError, RustToolError, _cargo_metadata, _compiler_inputs,
@@ -151,7 +151,7 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, fron
         kind = event["target"]["kind"]
         artifacts.append({
             "selected": bool(crate and kind == targets[crate]["kind"]),
-            "package_id": event["package_id"].replace(root.as_uri(), "<workspace>"),
+            "package_id": _normalize_package_id(event["package_id"], root),
             "crate": event["target"]["name"], "kind": kind,
             "features": sorted(event["features"]), "profile": event["profile"],
         })
