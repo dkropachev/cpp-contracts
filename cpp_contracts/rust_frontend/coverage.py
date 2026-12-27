@@ -15,6 +15,7 @@ import shutil
 from ..shared.schema import canonical_digest
 from .features import _normalize_package_id, _normalize_path, check_artifacts, library_command, resolve_units
 from .inventory import _definition
+from .rlib import workspace_archive_digest
 from .extract import (
     PINNED_NIGHTLY, RustExtractionError, RustToolError, _cargo_metadata, _compiler_inputs,
     _file_sha256, _git_state, _scalar_units, _verify_driver_toolchain_match, ensure_driver_built,
@@ -122,6 +123,7 @@ def _external_providers(records, artifacts, info, digests):
     for key, record in records.items():
         paths = [Path(p) for p in record.pop("paths")]
         source = dict(package_id=None, features=None)
+        archives = {}
         candidates = {artifacts[p] for p in paths if p in artifacts}
         if len(candidates) == 1:
             event, manifest, outputs = candidates.pop()
@@ -133,6 +135,12 @@ def _external_providers(records, artifacts, info, digests):
             # Rustc can consume just the metadata. Bind the archive in the
             # same Cargo event as well, never a library with a similar name.
             paths.extend(outputs)
+            if artifact["selected"]:
+                for archive in outputs:
+                    if archive.suffix == ".rlib":
+                        archives[archive] = workspace_archive_digest(archive.read_bytes())
+                if archives:
+                    source["workspace_archives"] = sorted(p.name for p in archives)
             if source["package_id"].startswith("registry+"):
                 root = manifest.parent
                 sources = [manifest, *(root / "src").rglob("*.rs")]
@@ -142,7 +150,8 @@ def _external_providers(records, artifacts, info, digests):
                     {str(p.relative_to(root)): digest(p) for p in sources})
         elif paths and all(p.is_relative_to(info["sysroot"]) for p in paths):
             source = dict(package_id="sysroot:" + info["raw_version"], features=None)
-        providers[key] = dict(**record, **source, files={p.name: digest(p) for p in set(paths)})
+        providers[key] = dict(**record, **source, files={
+            p.name: archives[p] if p in archives else digest(p) for p in set(paths)})
     return providers
 
 

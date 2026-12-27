@@ -7,7 +7,7 @@ import re
 from ..executable.target_x86_64 import X86_64_BASELINE_FEATURES, parse_elf64_object_bytes
 
 
-def members(data):
+def members(data, *, name_offsets=None):
     """Read regular GNU ar. Reject thin archives, aliases and malformed offsets."""
     if not data.startswith(b"!<arch>\n"):
         raise ValueError("expected an ordinary rustc rlib")
@@ -30,6 +30,8 @@ def members(data):
                 raise ValueError("duplicate rlib string table")
             for m in re.finditer(rb"([^/\n]+)/\n", data[start:end]):
                 names[m.start()] = m.group(1)
+                if name_offsets is not None:
+                    name_offsets[m.group(1)] = start + m.start()
             continue
         if name.startswith(b"/"):
             name = names[int(name[1:])]
@@ -40,6 +42,37 @@ def members(data):
             raise ValueError("unsupported or duplicate rlib member")
         files[key] = (start, end)
     return files
+
+
+def workspace_archive_digest(data):
+    """Bind all bytes except rustc's per-build suffix on paired codegen-unit names."""
+    names = {}
+    files = members(data, name_offsets=names)
+    if "lib.rmeta-link" not in files:
+        return sha256(data).hexdigest()
+    start, end = files["lib.rmeta-link"]
+    edits = []
+    suffixes = set()
+    for name, position in names.items():
+        match = re.fullmatch(rb"[A-Za-z0-9_]+-[0-9a-f]{16}[.][a-z0-9]{25}[.]([a-z0-9]{7})[.]rcgu[.]o", name)
+        if not match or name.decode("ascii") not in files:
+            continue
+        # Only pair a complete GNU long name with its length-prefixed
+        # metadata entry. Never rewrite text in an ELF object or an index.
+        if len(name) > 127:
+            continue
+        reference = bytes([len(name)]) + name
+        offset = data.find(reference, start, end)
+        if offset < 0 or data.find(reference, offset + 1, end) >= 0:
+            continue
+        suffixes.add(match.group(1))
+        edits.extend((position + match.start(1), offset + 1 + match.start(1)))
+    if len(suffixes) != 1:
+        return sha256(data).hexdigest()
+    result = bytearray(data)
+    for offset in edits:
+        result[offset:offset+7] = b"_______"
+    return sha256(result).hexdigest()
 
 
 def _target(emitted, obj):

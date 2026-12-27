@@ -329,6 +329,15 @@ certify arbitrary build scripts or generated inputs. Sysroot providers
 carry the rustc version and imported file digests. A missing mapping
 cannot authorize a provider rule.
 
+For selected workspace libraries, `workspace_archives` identifies the
+provider digests that account for rustc's temporary object names. Rustc
+can pick a new seven-character suffix on every incremental build. Compare
+the entire archive after replacing only that suffix in a GNU long name
+and the matching length-prefixed name in `lib.rmeta-link`. Keep codegen
+unit names, member order, symbol index, object bytes and all other bytes.
+External archives keep their literal SHA-256. The loaded client also
+retains the literal linker inputs in `link.tar`.
+
 A nonnegative position indexes `boundaries.calls`. A literal callee
 accounts for the call and the corresponding function item. A negative
 position `p` indexes `boundaries.references[-1-p]`, an independent use
