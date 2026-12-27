@@ -297,7 +297,7 @@ def trace_poll_paths(frame, *, budget=4096):
                 args = [origin(arg, "argument", i) for i, arg in enumerate(facts["args"])]
                 block.update(dest=dest, args=args, crate=facts["crate"])
             elif kind == "switch":
-                block.update(discr=facts["discr"], boolean=facts["boolean"])
+                block.update(discr=facts["discr"], boolean=facts["boolean"], integer=facts.get("integer"))
             elif kind == "imaginary":
                 block.update(kind="goto", successors=[block["normal"]])
             elif kind == "drop":
