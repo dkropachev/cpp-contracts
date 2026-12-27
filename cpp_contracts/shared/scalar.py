@@ -728,6 +728,14 @@ def _counted_proof(unit, args, application):
             f"induction ({n} - {i}) {modulus} {n} {i} ({application}) omega omega omega grind")
 
 
+SCALAR_IMPORTS = """from Prim.Native.Nat use ℕ, bit_and, bit_or, bit_xor, ◌+◌, ◌-◌, ◌*◌, ◌%◌, ◌/◌, ◌^◌, ◌<◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, beq, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌
+"""
+SCALAR_RULES = "from Scalar use Expr, literal, parameter, convert, extend, nonzero, add, subtract, multiply, shift_left, shift_right, arithmetic_right, divide, modulo, signed_div, signed_rem, signed_add_ok, signed_sub_ok, signed_mul_ok, mask, union_bits, xor_bits, fits_add, fits_mul, equal, less, less_equal, negate, both, either, select, Code, scope, returns, branch, guard, run, succeeds\n\n"
+
+
 def generate_from_unit(unit, directory, rattle_root, antt_root, *, callee_proofs=None):
     """Write a fresh Rattle + AnTT project for a validated shared VerificationUnit."""
     check_unit_supported(unit, callee_proofs=callee_proofs)
@@ -752,15 +760,8 @@ def generate_from_unit(unit, directory, rattle_root, antt_root, *, callee_proofs
     ranges.extend(f"0 < {name}" for name, p in zip(parameters, unit["parameters"]) if p["id"] in nonzero)
     assumptions = " → ".join(ranges + [f"({pre}) ≡ true"])
     hypotheses = " ".join("h" + str(i) for i in range(len(ranges) + 1))
-    imports = """from Prim.Native.Nat use ℕ, bit_and, bit_or, bit_xor, ◌+◌, ◌-◌, ◌*◌, ◌%◌, ◌/◌, ◌^◌, ◌<◌
-from native.Bool use eqb, leb, ltb
-from std.Bool use Bool, true, false, cond, not, beq, ◌&&◌, ◌||◌
-from std.Path use ◌≡◌
-"""
-    specs = (
-        imports
-        + "from Scalar use Expr, literal, parameter, convert, extend, nonzero, add, subtract, multiply, shift_left, shift_right, arithmetic_right, divide, modulo, signed_div, signed_rem, signed_add_ok, signed_sub_ok, signed_mul_ok, mask, union_bits, xor_bits, fits_add, fits_mul, equal, less, less_equal, negate, both, either, select, Code, scope, returns, branch, guard, run, succeeds\n\n"
-    )
+    imports = SCALAR_IMPORTS
+    specs = imports + SCALAR_RULES
     specs += f"abbrev pub program : Code\nprogram = {serialized}\n\nabbrev pub source : {'ℕ → ' * len(parameters)}ℕ\nsource"
     if arguments:
         specs += f" {arguments}"

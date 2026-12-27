@@ -33,11 +33,11 @@ pub(super) fn install(config: &mut interface::Config) {
     });
 }
 
-fn id(tcx: TyCtxt<'_>, def: DefId) -> String {
+pub(super) fn id(tcx: TyCtxt<'_>, def: DefId) -> String {
     tcx.def_path_hash(def).0.to_string()
 }
 
-fn name(tcx: TyCtxt<'_>, def: DefId) -> String {
+pub(super) fn name(tcx: TyCtxt<'_>, def: DefId) -> String {
     let path = tcx.def_path_str(def);
     if def.is_local() {
         format!("{}::{path}", tcx.crate_name(def.krate))
@@ -401,10 +401,16 @@ pub(super) fn collect(tcx: TyCtxt<'_>) -> Json {
             definitions.push(definition(tcx, local));
         }
     }
-    // Partitioning can consume unoptimized MIR, so force it only after recording all bodies.
+    // Clone while the generic MIR is available. Partitioning can consume it.
+    let dispatch = if env::var_os("CPP_CONTRACTS_RUST_DISPATCH").is_some() {
+        dispatch::collect(tcx)
+    } else {
+        Json::Null
+    };
     Json::obj(vec![
         ("definitions", Json::Arr(definitions)),
         ("reexports", Json::Arr(exports)),
         ("instances", instances(tcx)),
+        ("dispatch", dispatch),
     ])
 }

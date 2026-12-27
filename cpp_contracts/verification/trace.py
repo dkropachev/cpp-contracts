@@ -133,6 +133,17 @@ def _layers(g, goal, required, stage, *, unconditional=False):
             raise TransferFailure(stage, "no progress certificate", sorted(required - previous))
 
 
+def render_certificate(lines, results, theorem):
+    types = " →\n    ".join(f"({sig})" for sig in results.values())
+    lines.extend(("pub data Certificate : Type 0 where",
+                  f"  certify : {types} → Certificate",
+                  f"pub {theorem} : Certificate",
+                  f"{theorem} = certify " + " ".join(results)))
+    for kernel in ("new", "proved"):
+        lines.extend((f"pub {theorem}_{kernel} : Certificate", f"{theorem}_{kernel} = {theorem}"))
+    return "\n".join(lines) + "\n"
+
+
 class _Proof:
     def __init__(self):
         self.lines = ["""pub mod Temporal
@@ -147,16 +158,6 @@ from transfer.Transfer use Linked, Often, Exit, arrived, advance, remain, grow""
     def result(self, name, signature, body):
         self.results[name] = signature
         self.lines.extend((f"pub {name} : {signature}", body))
-
-    def render(self, theorem):
-        types = " →\n    ".join(f"({sig})" for sig in self.results.values())
-        self.lines.extend(("pub data Certificate : Type 0 where",
-                           f"  certify : {types} → Certificate",
-                           f"pub {theorem} : Certificate",
-                           f"{theorem} = certify " + " ".join(self.results)))
-        for kernel in ("new", "proved"):
-            self.lines.extend((f"pub {theorem}_{kernel} : Certificate", f"{theorem}_{kernel} = {theorem}"))
-        return "\n".join(self.lines) + "\n"
 
     def table(self, name, domain, codomain, labels, value):
         self.lines.append(f"abbrev pub {name} : {domain} → {codomain}")
@@ -300,4 +301,4 @@ def generate_transfer(spec, theorem):
     passed = proof.fairness(c, ce, a, projected)
     for i, (_, claim) in enumerate(sorted(spec["claims"].items())):
         proof.claim(i, claim, c, a, ae, spec["abstraction"], passed)
-    return proof.render(theorem)
+    return render_certificate(proof.lines, proof.results, theorem)

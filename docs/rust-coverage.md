@@ -4,6 +4,8 @@
 dependencies. A successful command means that extraction and inventory checks
 completed. The whole-driver result is always **unproved**. No proof verdict is
 imported, even if another run proved a contract with the same name.
+See [checking concrete Rust call targets](rust-dispatch.md) for separate
+proofs of selected generic, trait and generated implementations.
 
 ## Reproduce an inventory
 
