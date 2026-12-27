@@ -238,6 +238,7 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
         // checks. Cursor projections can recover a rejected Rust lowering,
         // even when the original function carries no inline annotation.
         if matches!(lowering_error, Json::Null)
+            || !matches!(receipt["exits"], Json::Null)
             || !matches!(receipt["cursor_split"], Json::Null)
             || matches!(&receipt["contract_docs"], Json::Arr(docs) if !docs.is_empty())
         {

@@ -317,7 +317,7 @@ def _derive(graph, width, law):
             "library": list(paths.summaries.values()), "program": program, "contract": clauses, "mode": mode, "witness": witness}
 
 
-def derive_exits(manifest_path, *, package, contracts, profile="dev", panic="unwind", target_dir=None):
+def _validate_contracts(contracts, panic):
     if type(contracts) is not dict or not contracts or panic not in ("abort", "unwind"):
         raise ValueError("expected selected exits and a panic strategy")
     for name, law in contracts.items():
@@ -327,6 +327,10 @@ def derive_exits(manifest_path, *, package, contracts, profile="dev", panic="unw
                 or type(law.get("requires", "true")) is not str
                 or type(law.get("witness", [])) is not list):
             raise ValueError("expected a named exit contract with string clauses and a witness list")
+
+
+def derive_exits(manifest_path, *, package, contracts, profile="dev", panic="unwind", target_dir=None):
+    _validate_contracts(contracts, panic)
     bundle = extract_rust_shared_input(
         manifest_path, package=package, profile=profile, include_uncontracted=True,
         panic=panic, exit_roots=contracts, target_dir=target_dir,

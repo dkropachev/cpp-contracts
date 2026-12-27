@@ -1825,6 +1825,10 @@ impl Callbacks for ExtractCallbacks {
         let overflow_checks = tcx.sess.overflow_checks();
         let debug_assertions = tcx.sess.opts.debug_assertions;
 
+        let mut cfg: Vec<_> = tcx.sess.config.iter().map(|(name, value)| {
+            (name.to_string(), value.map(|symbol| symbol.to_string()))
+        }).collect();
+        cfg.sort();
         let mut features = Vec::new();
         let mut i = 0;
         while i < self.rustc_args.len() {
@@ -1880,6 +1884,10 @@ impl Callbacks for ExtractCallbacks {
             ("crate_name", Json::Str(crate_name)),
             ("target_triple", Json::Str(target_triple)),
             ("opt_level", Json::Str(opt_level)),
+            ("panic", Json::Str(if tcx.sess.panic_strategy().unwinds() { "unwind" } else { "abort" }.into())),
+            ("cfg", Json::Arr(cfg.into_iter().map(|(key, value)| {
+                Json::Arr(vec![Json::Str(key), value.map_or(Json::Null, Json::Str)])
+            }).collect())),
             ("overflow_checks", Json::Bool(overflow_checks)),
             ("debug_assertions", Json::Bool(debug_assertions)),
             ("features", Json::Arr(features.into_iter().map(Json::Str).collect())),
