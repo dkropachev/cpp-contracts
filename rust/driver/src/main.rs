@@ -12,8 +12,11 @@ mod sync;
 mod take;
 mod reader;
 mod effects;
+mod preservation;
+mod lowering;
 mod ownership;
 
+extern crate rustc_ast;
 extern crate rustc_driver;
 extern crate rustc_hir;
 extern crate rustc_interface;
@@ -1523,6 +1526,8 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
     let exits = env::var("CPP_CONTRACTS_RUST_EXIT_ROOTS")
         .is_ok_and(|names| names.lines().any(|name| name == qualified_name));
 
+    let preserve = env::var("CPP_CONTRACTS_RUST_PRESERVATION_ROOTS")
+        .is_ok_and(|names| names.lines().any(|name| name == qualified_name));
     let generics = tcx.generics_of(def_id);
     let is_generic = generics.count() > 0;
     let is_async = tcx.asyncness(def_id).is_async();
@@ -1781,6 +1786,14 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         ("guarded_take", take::inspect(tcx, &body).unwrap_or(Json::Null)),
         ("reader_paths", reader::inspect(tcx, sig, &body).unwrap_or(Json::Null)),
         ("effects", effects::inspect(tcx, &body).unwrap_or(Json::Null)),
+        ("preservation", if preserve && !is_unsafe && !is_generic && !is_async && !body_contains_unsafe(tcx, local_def_id) {
+            Json::obj(vec![
+                ("source", preservation::capture(tcx, local_def_id).unwrap_or(Json::Null)),
+                ("mir", lowering::stage(tcx, &body, MIR_STAGE).unwrap_or(Json::Null)),
+            ])
+        } else {
+            Json::Null
+        }),
         ("exits", if exits && !is_unsafe && !is_generic && !is_async && !body_contains_unsafe(tcx, local_def_id) {
             effects::exits(tcx, &body).unwrap_or(Json::Null)
         } else {
@@ -1864,13 +1877,22 @@ impl Callbacks for ExtractCallbacks {
         } else {
             let mut coroutines = suspension::collect(tcx);
             let mut functions = Vec::new();
+            let mut selected = Vec::new();
             for local_def_id in tcx.hir_body_owners() {
                 if let Some(mut fn_json) = extract_function(tcx, local_def_id) {
                     if let Json::Obj(fields) = &mut fn_json {
+                        if matches!(fields.get("preservation"), Some(Json::Obj(_))) {
+                            selected.push((local_def_id, functions.len()));
+                        }
                         fields.insert("coroutines".into(), Json::Arr(coroutines.remove(&local_def_id).unwrap_or_default()));
                     }
                     functions.push(fn_json);
                 }
+            }
+            // Collect every drop-elaborated graph before rustc steals any of
+            // them to optimize and inline local callees.
+            if env::var_os("CPP_CONTRACTS_RUST_CODEGEN").is_some() {
+                lowering::capture(tcx, selected, &mut functions);
             }
             ("functions", Json::Arr(functions))
         };

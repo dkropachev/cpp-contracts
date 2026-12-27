@@ -1,0 +1,406 @@
+//! Observe both ends of rustc's optimization pipeline. All selected input
+//! bodies must already have been read before collecting codegen partitions.
+use super::*;
+use rustc_middle::mono::MonoItem;
+
+fn num(n: usize) -> Json {
+    Json::Uint(n as u128)
+}
+
+fn layout<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Json> {
+    let data = tcx
+        .layout_of(ty::TypingEnv::fully_monomorphized().as_query_input(ty))
+        .ok()?;
+    let offsets = match ty.kind() {
+        TyKind::Tuple(fields) => (0..fields.len())
+            .map(|i| Json::Uint(data.fields.offset(i).bytes().into()))
+            .collect(),
+        _ => Vec::new(),
+    };
+    Some(Json::obj(vec![
+        ("size", Json::Uint(data.size.bytes().into())),
+        ("align", Json::Uint(data.align.abi.bytes().into())),
+        ("offsets", Json::Arr(offsets)),
+    ]))
+}
+
+pub(super) fn stage<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, query: &str) -> Option<Json> {
+    let Json::Obj(mut graph) = effects::preservation(tcx, body)? else {
+        return None;
+    };
+    graph.insert("query".into(), Json::Str(query.into()));
+    graph.insert("phase".into(), Json::Str(format!("{:?}", body.phase)));
+    graph.insert("passes_in_phase".into(), num(body.pass_count));
+    graph.insert(
+        "def_hash".into(),
+        Json::Str(tcx.def_path_hash(body.source.def_id()).0.to_string()),
+    );
+    graph.insert(
+        "layouts".into(),
+        Json::Arr(
+            body.local_decls
+                .iter()
+                .map(|d| layout(tcx, d.ty))
+                .collect::<Option<_>>()?,
+        ),
+    );
+    graph.insert(
+        "inlined".into(),
+        Json::Arr(
+            body.source_scopes
+                .iter()
+                .filter_map(|scope| {
+                    let (callee, _) = scope.inlined?;
+                    Some(Json::Str(tcx.def_path_hash(callee.def_id()).0.to_string()))
+                })
+                .collect(),
+        ),
+    );
+    Some(Json::Obj(graph))
+}
+
+fn settings(tcx: TyCtxt<'_>) -> Json {
+    let opts = &tcx.sess.opts;
+    let z = &opts.unstable_opts;
+    Json::obj(vec![
+        ("mir_opt_level", num(tcx.sess.mir_opt_level())),
+        (
+            "mir_enable_passes",
+            Json::Arr(
+                z.mir_enable_passes
+                    .iter()
+                    .map(|(name, enabled)| {
+                        Json::Arr(vec![Json::Str(name.clone()), Json::Bool(*enabled)])
+                    })
+                    .collect(),
+            ),
+        ),
+        ("inline_mir", z.inline_mir.map_or(Json::Null, Json::Bool)),
+        (
+            "target_layout",
+            Json::Str(tcx.sess.target.data_layout.to_string()),
+        ),
+        (
+            "panic",
+            Json::Str(
+                if tcx.sess.panic_strategy().unwinds() {
+                    "unwind"
+                } else {
+                    "abort"
+                }
+                .into(),
+            ),
+        ),
+        ("opt_level", Json::Str(format!("{:?}", opts.optimize))),
+        ("overflow_checks", Json::Bool(tcx.sess.overflow_checks())),
+        ("debug_assertions", Json::Bool(opts.debug_assertions)),
+    ])
+}
+
+pub(super) fn capture<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    selected: Vec<(LocalDefId, usize)>,
+    functions: &mut [Json],
+) {
+    if selected.is_empty()
+        || !tcx
+            .sess
+            .opts
+            .output_types
+            .contains_key(&rustc_session::config::OutputType::Exe)
+        || tcx.sess.opts.unstable_opts.no_codegen
+        || tcx.features().ergonomic_clones()
+    {
+        return;
+    }
+    let units = tcx.collect_and_partition_mono_items(()).codegen_units;
+    for (id, index) in selected {
+        let Json::Obj(fields) = &mut functions[index] else {
+            unreachable!()
+        };
+        let Some(Json::Obj(pair)) = fields.get_mut("preservation") else {
+            unreachable!()
+        };
+        let instance = ty::Instance::mono(tcx, id.to_def_id());
+        let body = tcx.instance_mir(instance.def);
+        if !std::ptr::eq(body, tcx.optimized_mir(id)) {
+            continue;
+        }
+        let mut owners: Vec<_> = units
+            .iter()
+            .filter(|unit| unit.items().contains_key(&MonoItem::Fn(instance)))
+            .map(|unit| unit.name().to_string())
+            .collect();
+        owners.sort();
+        if owners.is_empty() {
+            let (inventory, sites) = inline_sites(tcx, instance);
+            pair.insert("inventory".into(), inventory);
+            pair.insert("sites".into(), sites);
+        }
+        pair.insert("settings".into(), settings(tcx));
+        pair.insert(
+            "optimized".into(),
+            stage(tcx, body, "instance_mir").unwrap_or(Json::Null),
+        );
+        pair.insert(
+            "units".into(),
+            Json::Arr(owners.into_iter().map(Json::Str).collect()),
+        );
+    }
+}
+
+// Follow the parent's first reference to a scalar on each normal edge of
+// the join. A storage marker, overwrite, reborrow or terminator argument
+// must not count as handing the output to an aggregate field.
+fn continuation<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, local: Local) -> Json {
+    use mir::visit::{VisitPlacesWith, Visitor};
+    let mut entries = Vec::new();
+    for (bb, data) in body.basic_blocks.iter_enumerated() {
+        let mut seen = false;
+        let mut consumer = None;
+        let mut position = mir::Location {
+            block: bb,
+            statement_index: 0,
+        };
+        for stmt in &data.statements {
+            VisitPlacesWith(|p: Place<'tcx>, _| seen |= p.local == local)
+                .visit_statement(stmt, position);
+            if seen {
+                if let StatementKind::Assign(value) = &stmt.kind {
+                    if value.0.local != local {
+                        consumer = effects::exit_value(tcx, body, &value.1, true);
+                    }
+                }
+                break;
+            }
+            position.statement_index += 1;
+        }
+        let term = data.terminator();
+        if !seen {
+            VisitPlacesWith(|p: Place<'tcx>, _| seen |= p.local == local)
+                .visit_terminator(term, position);
+        }
+        let edges = match &term.kind {
+            TerminatorKind::SwitchInt { targets, .. } => targets.all_targets().to_vec(),
+            TerminatorKind::Goto { target }
+            | TerminatorKind::Call {
+                target: Some(target),
+                ..
+            } => vec![*target],
+            _ => vec![],
+        };
+        entries.push(Json::obj(vec![
+            ("first", num(position.statement_index)),
+            ("touches", Json::Bool(seen)),
+            ("consumer", consumer.unwrap_or(Json::Null)),
+            (
+                "unreachable",
+                Json::Bool(matches!(term.kind, TerminatorKind::Unreachable)),
+            ),
+            (
+                "normal",
+                Json::Arr(edges.into_iter().map(|b| num(b.index())).collect()),
+            ),
+            (
+                "predecessors",
+                Json::Arr(
+                    body.basic_blocks.predecessors()[bb]
+                        .iter()
+                        .map(|b| num(b.index()))
+                        .collect(),
+                ),
+            ),
+        ]));
+    }
+    Json::Arr(entries)
+}
+
+// An inline-only instance has no standalone codegen unit. Retain every
+// instruction in its scope (including nested inlined scopes), the exact
+// enclosing mono item, incoming control and the surrounding definitions.
+// A missing or unrepresentable instruction invalidates the whole site.
+fn site<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, root: mir::SourceScope) -> Option<Json> {
+    let inside = |mut scope: mir::SourceScope| loop {
+        if scope == root {
+            break true;
+        }
+        let Some(parent) = body.source_scopes[scope].parent_scope else {
+            break false;
+        };
+        scope = parent;
+    };
+    let assignment = |stmt: &mir::Statement<'tcx>| {
+        let StatementKind::Assign(a) = &stmt.kind else {
+            return None;
+        };
+        Some(Json::obj(vec![
+            ("dest", Json::Arr(vec![num(a.0.as_local()?.index())])),
+            ("value", effects::exit_value(tcx, body, &a.1, true)?),
+        ]))
+    };
+    let mut blocks = Vec::new();
+    let mut flow = Json::Null;
+    for (bb, data) in body.basic_blocks.iter_enumerated() {
+        let terminator = data.terminator();
+        let in_term = inside(terminator.source_info.scope);
+        let mut first = data.statements.len();
+        let mut statements = Vec::new();
+        for (i, stmt) in data.statements.iter().enumerate() {
+            if inside(stmt.source_info.scope) {
+                if statements.is_empty() {
+                    first = i;
+                }
+                if first + statements.len() != i {
+                    return None;
+                }
+                statements.push(assignment(stmt)?);
+            }
+        }
+        if statements.is_empty() && !in_term {
+            continue;
+        }
+        if data.is_cleanup || (in_term && first + statements.len() != data.statements.len()) {
+            return None;
+        }
+        let previous = data.statements[..first]
+            .iter()
+            .rev()
+            .find(|s| {
+                !matches!(
+                    s.kind,
+                    StatementKind::StorageLive(_)
+                        | StatementKind::StorageDead(_)
+                        | StatementKind::Nop
+                )
+            })
+            .and_then(assignment);
+        let mut fields = vec![
+            ("block", num(bb.index())),
+            ("index", num(first)),
+            ("previous", previous.unwrap_or(Json::Null)),
+            ("statements", Json::Arr(statements)),
+            (
+                "predecessors",
+                Json::Arr(
+                    body.basic_blocks.predecessors()[bb]
+                        .iter()
+                        .map(|b| num(b.index()))
+                        .collect(),
+                ),
+            ),
+        ];
+        if !in_term {
+            // Bind the destination independently to its first consumer.
+            let next = data.statements[first + 1..]
+                .iter()
+                .find(|s| !matches!(s.kind, StatementKind::StorageDead(_) | StatementKind::Nop))?;
+            fields.push(("next", assignment(next)?));
+            fields.push(("kind", Json::Str("fallthrough".into())));
+        } else {
+            match &terminator.kind {
+                TerminatorKind::Goto { target } => {
+                    fields.push(("kind", Json::Str("goto".into())));
+                    fields.push(("target", num(target.index())));
+                }
+                TerminatorKind::SwitchInt { discr, targets } => {
+                    let Operand::Copy(place) = discr else {
+                        return None;
+                    };
+                    flow = continuation(tcx, body, place.as_local()?);
+                    fields.push(("kind", Json::Str("switch".into())));
+                    fields.push(("discr", effects::exit_operand(tcx, body, discr, true)?));
+                    fields.push((
+                        "cases",
+                        Json::Arr(
+                            targets
+                                .iter()
+                                .map(|(v, dest)| {
+                                    Json::obj(vec![
+                                        ("value", Json::Uint(v)),
+                                        ("target", num(dest.index())),
+                                    ])
+                                })
+                                .collect(),
+                        ),
+                    ));
+                    fields.push(("otherwise", num(targets.otherwise().index())));
+                }
+                _ => return None,
+            }
+        }
+        blocks.push(Json::obj(fields));
+    }
+    Some(Json::obj(vec![
+        ("blocks", Json::Arr(blocks)),
+        ("continuation", flow),
+        (
+            "types",
+            Json::Arr(
+                body.local_decls
+                    .iter()
+                    .map(|d| Json::Str(d.ty.to_string()))
+                    .collect(),
+            ),
+        ),
+    ]))
+}
+
+fn inline_sites<'tcx>(tcx: TyCtxt<'tcx>, selected: ty::Instance<'tcx>) -> (Json, Json) {
+    let mut sites = Vec::new();
+    let mut inventory = Vec::new();
+    for unit in tcx.collect_and_partition_mono_items(()).codegen_units {
+        for item in unit.items().keys() {
+            let MonoItem::Fn(owner) = *item else {
+                continue;
+            };
+            // Only Item and Shim have instance MIR. Include every function
+            // partition and reject an unsupported owner of a matching site.
+            if !matches!(
+                owner.def,
+                ty::InstanceKind::Item(_) | ty::InstanceKind::Shim(_)
+            ) {
+                return (Json::Null, Json::Null);
+            }
+            let id = owner.def_id();
+            let body = tcx.instance_mir(owner.def);
+            for (root, scope) in body.source_scopes.iter_enumerated() {
+                let Some((instance, call)) = scope.inlined else {
+                    continue;
+                };
+                if instance.def_id() != selected.def_id() {
+                    continue;
+                }
+                inventory.push(Json::Arr(vec![
+                    Json::Str(unit.name().to_string()),
+                    Json::Str(tcx.def_path_hash(id).0.to_string()),
+                    Json::Str(owner.to_string()),
+                    num(root.index()),
+                ]));
+                let region = if instance == selected
+                    && matches!(owner.def, ty::InstanceKind::Item(_))
+                    && id.is_local()
+                {
+                    site(tcx, body, root)
+                } else {
+                    None
+                };
+                sites.push(Json::obj(vec![
+                    ("unit", Json::Str(unit.name().to_string())),
+                    ("owner", Json::Str(owner.to_string())),
+                    ("owner_hash", Json::Str(tcx.def_path_hash(id).0.to_string())),
+                    (
+                        "def_hash",
+                        Json::Str(tcx.def_path_hash(instance.def_id()).0.to_string()),
+                    ),
+                    ("phase", Json::Str(format!("{:?}", body.phase))),
+                    ("scope", num(root.index())),
+                    ("call", span_to_json(tcx, call)),
+                    ("region", region.unwrap_or(Json::Null)),
+                ]));
+            }
+        }
+    }
+    sites.sort_by_cached_key(Json::to_string);
+    inventory.sort_by_cached_key(Json::to_string);
+    (Json::Arr(inventory), Json::Arr(sites))
+}

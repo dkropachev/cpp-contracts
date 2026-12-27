@@ -417,3 +417,7 @@ guarded registration through delivery and resumption of the same wait.
 
 See [Panic freedom and exceptional cleanup](rust-exits.md) for the optional
 exit graphs, exact arithmetic rules and kernel-checked resource cleanup.
+
+See [Rust source to MIR preservation](rust-preservation.md) for independent
+typed HIR capture and checked agreement with the selected drop-elaborated
+MIR, including calls, mutation, allocation and cleanup.

@@ -15,6 +15,10 @@ on:
       - "examples/downstream-rust/**"
       - "tests/test_shared_interface.py"
       - "tests/test_rust_exits.py"
+      - "tests/test_rust_preservation.py"
+      - "docs/rust-preservation.md"
+      - "docs/rust-lowering.md"
+      - "tests/test_rust_lowering.py"
       - "tests/test_rust_profiles.py"
       - "tests/test_rust_features.py"
       - "tests/test_rust_replay.py"
@@ -73,6 +77,10 @@ on:
       - "examples/downstream-rust/**"
       - "tests/test_shared_interface.py"
       - "tests/test_rust_exits.py"
+      - "tests/test_rust_preservation.py"
+      - "docs/rust-preservation.md"
+      - "docs/rust-lowering.md"
+      - "tests/test_rust_lowering.py"
       - "tests/test_rust_profiles.py"
       - "tests/test_rust_features.py"
       - "tests/test_rust_replay.py"
@@ -173,7 +181,7 @@ jobs:
           cargo +stable test --locked --manifest-path tests/fixtures/exits/Cargo.toml
           cargo +stable test --locked --release --manifest-path tests/fixtures/exits/Cargo.toml
           cargo +nightly-2026-08-20 miri test --locked --manifest-path tests/fixtures/exits/Cargo.toml
-          python3 -m unittest tests.test_rust_exits tests.test_rust_profiles tests.test_rust_features tests.test_rust_replay -v
+          python3 -m unittest tests.test_rust_exits tests.test_rust_preservation tests.test_rust_lowering tests.test_rust_profiles tests.test_rust_features tests.test_rust_replay -v
       - name: Run shared schema, incremental, and packaging tests (no Clang)
         run: |
           python3 -m unittest \
@@ -185,7 +193,7 @@ jobs:
 
   rust-bounded-proof:
     runs-on: ubuntu-24.04
-    timeout-minutes: 70
+    timeout-minutes: 105
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -224,24 +232,32 @@ jobs:
         env:
           PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}
         run: |
-          # This suite includes clean dev and release builds and independent
-          # kernel replay. Keep its deadline separate from the bounded proof.
+          # Allocate independent deadlines to the core fixtures, MIR
+          # preservation, profile checks and replay. Any failure stops the job.
           mkdir -p build/ci/rust-replay
-          timeout --kill-after=30s 1200s docker run --rm \
-            --user "$(id -u):$(id -g)" \
-            -v "$GITHUB_WORKSPACE:/workspace:ro" -w /workspace \
-            -v "$GITHUB_WORKSPACE/build/ci/rust-replay:/replay:rw" \
-            -e CPP_CONTRACTS_REPLAY_ARTIFACTS=/replay \
-            -v "$HOME/.rustup:/host-rustup:ro" \
-            -v "$HOME/.cargo:/host-cargo:ro" \
-            -e RUSTUP_HOME=/host-rustup \
-            -e CARGO_HOME=/host-cargo \
-            -e CARGO_NET_OFFLINE=true \
-            -e CPP_CONTRACTS_DRIVER_TARGET_DIR=/tmp/rust-proof-driver \
-            -e PATH="/host-cargo/bin:/usr/local/bin:/usr/bin:/bin" \
-            -e PYTHONDONTWRITEBYTECODE=1 \
-            "$PROOF_IMAGE" \
-            sh -ec 'test -x /usr/local/bin/antt && test -x /usr/local/bin/antt-core && python3 -m unittest tests.test_rust_source_proofs tests.test_rust_dispatch tests.test_temporal_models tests.test_rust_transfer tests.test_rust_frame tests.test_rust_concurrent tests.test_rust_interference tests.test_rust_nested tests.test_rust_collections tests.test_rust_waker tests.test_rust_boundaries tests.test_rust_exits tests.test_rust_profiles tests.test_rust_features tests.test_rust_replay -v'
+          run_rust_proof_suite() {
+            local budget="$1"
+            shift
+            timeout --kill-after=30s "$budget" docker run --rm \
+              --user "$(id -u):$(id -g)" \
+              -v "$GITHUB_WORKSPACE:/workspace:ro" -w /workspace \
+              -v "$GITHUB_WORKSPACE/build/ci/rust-replay:/replay:rw" \
+              -e CPP_CONTRACTS_REPLAY_ARTIFACTS=/replay \
+              -v "$HOME/.rustup:/host-rustup:ro" \
+              -v "$HOME/.cargo:/host-cargo:ro" \
+              -e RUSTUP_HOME=/host-rustup \
+              -e CARGO_HOME=/host-cargo \
+              -e CARGO_NET_OFFLINE=true \
+              -e CPP_CONTRACTS_DRIVER_TARGET_DIR=/tmp/rust-proof-driver \
+              -e PATH="/host-cargo/bin:/usr/local/bin:/usr/bin:/bin" \
+              -e PYTHONDONTWRITEBYTECODE=1 \
+              "$PROOF_IMAGE" \
+              sh -ec 'test -x /usr/local/bin/antt && test -x /usr/local/bin/antt-core && exec python3 -m unittest "$@" -v' sh "$@"
+          }
+          run_rust_proof_suite 1200s tests.test_rust_source_proofs tests.test_rust_dispatch tests.test_temporal_models tests.test_rust_transfer tests.test_rust_frame tests.test_rust_concurrent tests.test_rust_interference tests.test_rust_nested tests.test_rust_collections tests.test_rust_waker tests.test_rust_boundaries tests.test_rust_exits
+          run_rust_proof_suite 900s tests.test_rust_preservation tests.test_rust_lowering
+          run_rust_proof_suite 900s tests.test_rust_profiles tests.test_rust_features
+          run_rust_proof_suite 900s tests.test_rust_replay
       - name: Run bounded Rust proof path without Clang or C++ extraction
         env:
           PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}
