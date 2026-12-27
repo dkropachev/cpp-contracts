@@ -99,11 +99,18 @@ class Machine(Fixture):
         return change
 
     def test_rejects_bad_width_alignment_register_and_relocation(self):
+        def remove_call_frame(obj):
+            # With debuginfo rustc also spills the argument into this
+            # slot. Remove the complete prologue, preserving call offsets.
+            start = obj["text"].index("ff15")
+            self.assertIn(obj["text"][:start], ("50", "5048893c24"))
+            obj["text"] = "90" * (start // 2) + obj["text"][start:]
+
         for label, profile, name, change, reason in (
             ("width", "release", "append", self.replace("4088340a", "4089340a"), "store"),
             ("offset", "release", "append", self.replace("48895710", "4889570f"), "store"),
             ("register", "release", "widen", self.replace("89f8", "89f0"), "register"),
-            ("stack", "dev", "caller", self.replace("50ff15", "90ff15"), "rsp_delta"),
+            ("stack", "dev", "caller", remove_call_frame, "rsp_delta"),
             ("encoding", "release", "widen", self.replace("89f8", "0f0b"), "ud2"),
             ("relocation", "dev", "caller", lambda o: o["function"]["relocations"][0].update(addend=0), "addend"),
             ("cpu", "release", "bias", lambda o: o.update(cpu="native"), "artifact"),

@@ -245,7 +245,7 @@ jobs:
           PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}
         run: |
           # Allocate independent deadlines to the core fixtures, MIR
-          # preservation, LLVM, profile checks and replay. Any failure stops the job.
+          # preservation, LLVM, machine, profile checks and replay. Any failure stops the job.
           mkdir -p build/ci/rust-replay
           run_rust_proof_suite() {
             local budget="$1"
