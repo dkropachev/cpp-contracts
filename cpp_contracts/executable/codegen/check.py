@@ -5,7 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 
 from cpp_contracts.inventory.extract import digest
-from cpp_contracts.verification.check import invoke, snapshot
+from cpp_contracts.verification.check import file_hash, invoke, snapshot
 from cpp_contracts.verification.backend import BackendConfig, backend_identity, validate_verdict_action_graph
 
 from .bridge import (
@@ -31,6 +31,7 @@ def implementation_identity():
     files["../encoding.py"] = sha256(Path(__file__).parents[1] / "encoding.py")
     files["../constructive_logic.py"] = sha256(Path(__file__).parents[1] / "constructive_logic.py")
     files["../../verification/backend.py"] = sha256(Path(__file__).parents[2] / "verification/backend.py")
+    files["../../verification/check.py"] = sha256(Path(__file__).parents[2] / "verification/check.py")
     documentation = Path(__file__).resolve().parents[3] / "docs/executable/codegen/README.md"
     files["specification"] = sha256(documentation) if documentation.is_file() else "not-packaged"
     return {"files": files, "fingerprint": digest(files)}
@@ -315,8 +316,10 @@ def require_current_artifacts(report, *, antt_root=None):
                 expected_cfg = backend_identity(BackendConfig(preset=preset, whole_program=preset == "o3", fallback=False))
                 if backend_cfg != expected_cfg:
                     raise BackendError("retained tool backend policy differs from canonical BackendConfig")
-            for binary in tools.get("binaries", {}).values():
-                if sha256(binary["file"]) != binary["sha256"]:
+            for name, binary in tools.get("binaries", {}).items():
+                # Reuse a read buffer within each full antt-core digest, never across checks.
+                hash_binary = file_hash if name == "antt-core" else sha256
+                if hash_binary(binary["file"]) != binary["sha256"]:
                     raise BackendError("retained proof tool binary changed")
         if "source_report" in configuration and "source_report_sha256" in configuration:
             source_report = Path(configuration["source_report"])

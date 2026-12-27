@@ -113,6 +113,10 @@ class ProgramContextTests(unittest.TestCase):
             read.assert_called_once_with(self.root, ["cache"], self.mir, dev["run"], verdict_cache="cache")
             backend = {"execution_root": str(self.root), "program": shared}
             program.require_current_program(backend, {}, core, self.mir, dev=dev)
+            tools.antt_core.unlink()
+            with self.assertRaises(FileNotFoundError):
+                program.require_current_program(backend, {}, core, self.mir, dev=dev)
+            tools.antt_core.touch()
             for candidate in (None, dict(dev, run=dict(dev["run"], cwd="/another-root")),
                               dict(dev, run=dict(dev["run"], command=command + ["extra"]))):
                 with self.assertRaisesRegex(BackendError, "shared Program"):
