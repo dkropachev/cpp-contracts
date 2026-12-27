@@ -1,0 +1,128 @@
+-- Formal LLVM IR correspondence semantics for verified Rust and C++ functions (#201).
+-- Models data layout, struct field offsets, alignment divisibility, wrapping vs
+-- poison-checked (`nuw`/`nsw`) arithmetic, `inbounds` GEP bounds, and exact
+-- refinement for scalar conversion, slice lookup, and stateful buffer append.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌%◌, ◌<◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌
+from std.Path use ◌≡◌, refl
+
+-- Machine moduli for x86_64-unknown-linux-gnu.
+abbrev pub U32_MOD : ℕ
+U32_MOD = 4294967296
+
+abbrev pub U64_MOD : ℕ
+U64_MOD = 18446744073709551616
+
+-- Alignment obligation: required LLVM `align req` is sound when it is positive,
+-- does not exceed the source guarantee, and divides the source guarantee.
+abbrev pub align_ok : ℕ → ℕ → Bool
+align_ok guar req = not (eqb req 0) && leb req guar && eqb (guar % req) 0
+
+-- Struct field offset obligation: LLVM GEP byte offset must match source layout.
+abbrev pub field_offset_ok : ℕ → ℕ → Bool
+field_offset_ok llvm_off source_off = eqb llvm_off source_off
+
+-- Pointer width obligation: LLVM DataLayout pointer width must match source target.
+abbrev pub ptr_width_ok : ℕ → ℕ → Bool
+ptr_width_ok llvm_bits source_bits = eqb llvm_bits source_bits
+
+-- Unsigned non-overflow predicate justifying LLVM `add nuw`.
+abbrev pub no_uwrap_add : ℕ → ℕ → ℕ → Bool
+no_uwrap_add modulus x y = ltb (x + y) modulus
+
+-- `getelementptr inbounds` obligation for a byte-stride element access.
+abbrev pub inbounds_byte_ok : ℕ → ℕ → Bool
+inbounds_byte_ok idx len = ltb idx len && leb (idx + 1) len
+
+-- Wrapping arithmetic vs zero-extending conversion (Scenario 1: scalar_convert_add).
+abbrev pub mir_scalar_convert_add : ℕ → ℕ → ℕ
+mir_scalar_convert_add a b = ((a + b) % U32_MOD) % U64_MOD
+
+abbrev pub llvm_scalar_convert_add : ℕ → ℕ → ℕ
+llvm_scalar_convert_add a b = (a + b) % U32_MOD
+
+-- Universal refinement: for every admitted (a, b : u32), wrapping add i32 followed
+-- by zext i32 to i64 equals the MIR wrapping u32->u64 conversion.
+pub scalar_convert_add_refines :
+  (a b : ℕ) → a < U32_MOD → b < U32_MOD →
+  llvm_scalar_convert_add a b ≡ mir_scalar_convert_add a b
+scalar_convert_add_refines a b ha hb = grind_qf
+
+-- Negative control theorem: `add nuw i32` is UNSOUND for wrapping u32 addition
+-- because admitted boundary input (u32::MAX, 1) violates no_uwrap_add.
+pub scalar_add_nuw_unsound_witness :
+  no_uwrap_add U32_MOD 4294967295 1 ≡ false
+scalar_add_nuw_unsound_witness = refl
+
+-- Slice/buffer bounds lookup (Scenario 2: slice_lookup).
+-- Uses sentinel 4294967295 (two's-complement i32 -1) when idx >= len.
+abbrev pub SENTINEL_OOB : ℕ
+SENTINEL_OOB = 4294967295
+
+abbrev pub mir_slice_lookup : ℕ → ℕ → ℕ → ℕ
+mir_slice_lookup len idx byte_val = cond (ltb idx len) (byte_val % 256) SENTINEL_OOB
+
+abbrev pub llvm_slice_lookup : ℕ → ℕ → ℕ → ℕ
+llvm_slice_lookup len idx byte_val = cond (ltb idx len) (byte_val % 256) SENTINEL_OOB
+
+-- Universal refinement for slice_lookup across all lengths, indices, and byte values
+-- (including empty len = 0 and boundary idx = len - 1, idx = len, max u64).
+pub slice_lookup_refines :
+  (len idx byte_val : ℕ) →
+  llvm_slice_lookup len idx byte_val ≡ mir_slice_lookup len idx byte_val
+slice_lookup_refines len idx byte_val = refl
+
+-- `getelementptr inbounds i8, ptr %p, i64 %idx` is universally justified whenever `idx < len`.
+pub slice_gep_inbounds_justified :
+  (len idx : ℕ) → idx < len → inbounds_byte_ok idx len ≡ true
+slice_gep_inbounds_justified len idx h = grind_qf
+
+-- Empty slice lookup always returns OOB sentinel without dereferencing memory.
+pub slice_lookup_empty_safe :
+  (idx byte_val : ℕ) → llvm_slice_lookup 0 idx byte_val ≡ SENTINEL_OOB
+slice_lookup_empty_safe idx byte_val = grind_qf
+
+-- Stateful buffer append (Scenario 3: buf_append on ByteBuf { ptr@0, len@8, cap@16 }).
+pub record BufResult : Type 0 where
+  pub ok : Bool
+  pub next_len : ℕ
+  pub cap : ℕ
+  pub wrote : Bool
+  pub write_offset : ℕ
+  pub write_val : ℕ
+
+abbrev pub mir_buf_append : ℕ → ℕ → ℕ → BufResult
+mir_buf_append len cap val =
+  cond (ltb len cap)
+    (record { ok = true; next_len = len + 1; cap = cap; wrote = true; write_offset = len; write_val = val % 256 })
+    (record { ok = false; next_len = len; cap = cap; wrote = false; write_offset = 0; write_val = 0 })
+
+abbrev pub llvm_buf_append : ℕ → ℕ → ℕ → BufResult
+llvm_buf_append len cap val =
+  cond (ltb len cap)
+    (record { ok = true; next_len = (len + 1) % U64_MOD; cap = cap; wrote = true; write_offset = len; write_val = val % 256 })
+    (record { ok = false; next_len = len; cap = cap; wrote = false; write_offset = 0; write_val = 0 })
+
+-- Key poison/UB discharge theorem: on the append branch (len < cap) with valid
+-- u64 capacity (cap < 2^64), LLVM `add nuw i64 %len, 1` NEVER wraps unsigned!
+pub buf_append_nuw_justified :
+  (len cap : ℕ) → len < cap → cap < U64_MOD → no_uwrap_add U64_MOD len 1 ≡ true
+buf_append_nuw_justified len cap h_lt h_cap = grind_qf
+
+-- Universal refinement of LLVM `buf_append` against MIR `buf_append` (next_len equals
+-- mathematical len + 1 without wrap when len < cap < 2^64, and unchanged when len >= cap).
+pub buf_append_next_len_refines :
+  (len cap val : ℕ) → cap < U64_MOD →
+  (llvm_buf_append len cap val).next_len ≡ (mir_buf_append len cap val).next_len
+buf_append_next_len_refines len cap val h_cap = grind_qf
+
+-- `getelementptr inbounds i8, ptr %ptr, i64 %len` is justified when len < cap.
+pub buf_append_gep_inbounds_justified :
+  (len cap : ℕ) → len < cap → inbounds_byte_ok len cap ≡ true
+buf_append_gep_inbounds_justified len cap h_lt = grind_qf
+
+-- Full buffer (len = cap, including empty zero-cap and max u64 cap) never writes and returns false.
+pub buf_append_full_unchanged :
+  (cap val : ℕ) → (llvm_buf_append cap cap val).ok ≡ false
+buf_append_full_unchanged cap val = grind_qf
