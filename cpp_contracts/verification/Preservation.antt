@@ -4,7 +4,7 @@ from Prim.Native.Nat use ℕ, suc
 from native.Bool use eqb
 from std.Bool use Bool, true, false, cond, not, ◌&&◌
 from preservation.Scalar use Expr, eval, truth
-from preservation.Collections use Links, link, nil, alive, empty
+from preservation.Collections use Links, link, nil, erase, empty
 
 -- Reverse history. Events are allocate(serial,byte), free(serial),
 -- write(byte), enter(instance,arg) and leave(instance,result).
@@ -28,13 +28,21 @@ drain (link slot serial xs) h = drain xs (event 2 serial 0 h)
 abbrev put : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
 put env slot value index = cond (eqb slot index) value (env index)
 
+-- Owners are indexed by a local or tuple field. Zero is never issued as
+-- an allocation serial. Moving a field consumes only that field's owner.
+abbrev owner : Links → ℕ → ℕ
+owner nil slot = 0
+owner (link key serial xs) slot = cond (eqb slot key) serial (owner xs slot)
+
 pub data Program : Type 0 where
   assign : ℕ → Expr → Program → Program
   pair : ℕ → Expr → Expr → Program → Program
   write : Expr → Program → Program
   choose : Expr → Program → Program → Program
   allocate : ℕ → Expr → Program → Program
+  relocate vacant : ℕ → ℕ → Program → Program
   destroy : ℕ → Program → Program
+  invalid : Program
   invoke : ℕ → ℕ → Expr → ℕ → Program → Program → Program
   sourceExit mirExit : ℕ → Expr → Program
   panicAbort : Program
@@ -55,10 +63,16 @@ execute (choose x t f) env s n fail h post =
   cond (truth (eval x env)) (execute t env s n fail h post) (execute f env s n fail h post)
 execute (allocate slot x next) env s n fail h post =
   cond (eqb fail n) (post 3 0 (env 0) h)
-    (not (alive s slot) && execute next env (link slot n s) (suc n) fail (event 1 n (eval x env) h) post)
-execute (destroy slot next) env nil n fail h post = false
-execute (destroy slot next) env (link top serial xs) n fail h post =
-  eqb slot top && execute next env xs n fail (event 2 serial 0 h) post
+    (eqb (owner s slot) 0 && execute next env (link slot n s) (suc n) fail (event 1 n (eval x env) h) post)
+execute (vacant slot pairFlag next) env s n fail h post =
+  eqb (owner s slot) 0 && cond (eqb pairFlag 1) (eqb (owner s (suc slot)) 0) true &&
+    execute next env s n fail h post
+execute (relocate src dst next) env s n fail h post =
+  not (eqb (owner s src) 0) && eqb (owner s dst) 0 &&
+    execute next env (link dst (owner s src) (erase s src)) n fail h post
+execute (destroy slot next) env s n fail h post =
+  not (eqb (owner s slot) 0) && execute next env (erase s slot) n fail (event 2 (owner s slot) 0 h) post
+execute invalid env s n fail h post = false
 -- Closed unary scalar leaves must return normally on every actual call.
 -- They have no access to the caller frame and cannot own resources.
 execute (invoke key arg x dst body next) env s n fail h post =
@@ -77,3 +91,17 @@ refines src dst a b fail =
   execute src a nil 1 fail start (λ tag result cell trace.
     execute dst b nil 1 fail start (λ tag2 result2 cell2 trace2.
       eqb tag tag2 && eqb result result2 && eqb cell cell2 && same trace trace2))
+
+-- Inlining erases the private frame boundaries of total scalar leaves.
+-- Every write, allocation, initialized value and deallocation remains.
+abbrev external : History → History
+external start = start
+external (event kind x y rest) =
+  cond (eqb kind 4) (external rest)
+    (cond (eqb kind 5) (external rest) (event kind x y (external rest)))
+
+abbrev pub spans : Program → Program → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Bool
+spans src dst a b fail =
+  execute src a nil 1 fail start (λ tag result cell trace.
+    execute dst b nil 1 fail start (λ tag2 result2 cell2 trace2.
+      eqb tag tag2 && eqb result result2 && eqb cell cell2 && same (external trace) (external trace2)))
