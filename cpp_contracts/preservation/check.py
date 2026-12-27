@@ -716,6 +716,12 @@ def assess_loops(source_root, compilation_database, profiles, toolchain_lock, ou
 
 def require_current_inputs(report, source_root, compilation_database, profiles, toolchain_lock, tools, **options):
     """Reject stale provenance; this is not a semantic proof or receipt verifier."""
+    _validated_source_inputs(report, source_root, compilation_database, profiles, toolchain_lock, tools, **options)
+    return True
+
+
+def _validated_source_inputs(report, source_root, compilation_database, profiles, toolchain_lock, tools, **options):
+    """Return the fresh source capture only after validating all preservation evidence."""
     from .state import SEMANTICS as STATE_SEMANTICS
     from .loop_generate import SEMANTICS as LOOP_SEMANTICS
     if report.get("kind") != "preservation-development-assessment" or report.get("outcome") not in {"unproved", "tool-error"}:
@@ -741,7 +747,8 @@ def require_current_inputs(report, source_root, compilation_database, profiles, 
     if report["semantics"] in {STATE_SEMANTICS, LOOP_SEMANTICS}:
         from cpp_contracts.lifetime import extension
         options = {**options, "extension": extension(builtin_targets=builtin_targets, builtin_receipts=[])}
-    ir, contracts, joined = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
+    inputs = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
+    ir, contracts, joined = inputs
     ast = capture(source_root, compilation_database, profiles, toolchain_lock,
                   builtin_targets=builtin_targets, builtin_receipts=[], **options)
     lock = json.loads(Path(toolchain_lock).read_text())
@@ -825,4 +832,4 @@ def require_current_inputs(report, source_root, compilation_database, profiles, 
         verify_preservation_summary(report["preservation_summary"])
         if report["preservation_summary"] != preservation_summary(report, ir=ir, ast=ast):
             raise VerificationError("retained preservation summary differs from fresh extraction")
-    return True
+    return inputs

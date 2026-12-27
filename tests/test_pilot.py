@@ -1,5 +1,6 @@
 """Actual checker component joins; these tests do not establish an executable."""
 
+from dataclasses import replace
 import hashlib
 import json
 import os
@@ -7,12 +8,16 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from cpp_contracts.contracts import scaffold
 from cpp_contracts.contracts.sidecars import stub
 from cpp_contracts.executable.pilot import Target, assess_components, require_current_components
+from cpp_contracts.executable.pilot import check as pilot
 from cpp_contracts.inventory import inventory
+from cpp_contracts.preservation import check as preservation
 from cpp_contracts.verification import ProofTools, VerificationError
+from cpp_contracts.verification import check as verification
 
 
 ENVIRONMENT = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", Path(__file__).resolve().parents[1] / "environment"))
@@ -40,29 +45,29 @@ class PilotTests(unittest.TestCase):
                                              "arguments": ["clang++", "-c", "src/probe.cc"]}]))
         cls.inputs = (cls.root, cls.database, ENVIRONMENT / "profiles.json", ENVIRONMENT / "toolchain.lock.json")
         cls.options = {"selected_profiles": ["c++23-dev"], "include_prefixes": ["src"]}
-        original = inventory(*cls.inputs, **cls.options)
-        cls.assert_inventory(original)
-        scaffold(original)
-        entry = original["profiles"][0]["functions"][0]
         cls.sidecar = cls.root / "src/probe.cc.contracts.hpp"
-        cls.sidecar.write_text(cls.sidecar.read_text().replace(
-            "//@ status pending\n" + stub(entry)[0],
-            "//@ status ready\n//@ requires true\n//@ ensures result == 16\n"
-            "//@ throws false\n//@ modifies nothing\n" + stub(entry)[0]))
+        cls.targets = cls.write_probe_contract(cls.inputs, **cls.options)
         for args in (["init", "-q"], ["add", "."],
                      ["-c", "commit.gpgsign=false", "-c", "user.name=PilotFixture",
                       "-c", "user.email=pilot@example.invalid", "commit", "-qm", "Record pilot fixture"]):
             subprocess.run(["git", "-C", str(cls.root), *args], check=True, timeout=30)
-        cls.targets = (Target("c++23-dev", entry["id"], "integration-probe"),)
         cls.tools = ProofTools(RATTLE, ANTT, CORE, Path("/unused-bazel"), timeout=120)
         cls.output = cls.root / "build/pilot"
         cls.report = assess_components(*cls.inputs, cls.output, cls.tools,
                                        targets=cls.targets, **cls.options)
 
     @classmethod
-    def assert_inventory(cls, report):
+    def write_probe_contract(cls, inputs, **options):
+        report = inventory(*inputs, **options)
         if report["profiles"][0]["status"] != "inventoried":
             raise AssertionError(report)
+        scaffold(report)
+        entry = report["profiles"][0]["functions"][0]
+        cls.sidecar.write_text(cls.sidecar.read_text().replace(
+            "//@ status pending\n" + stub(entry)[0],
+            "//@ status ready\n//@ requires true\n//@ ensures result == 16\n"
+            "//@ throws false\n//@ modifies nothing\n" + stub(entry)[0]))
+        return (Target("c++23-dev", entry["id"], "integration-probe"),)
 
     def test_real_component_proofs_preserve_unproved_executable_scope(self):
         report = self.report
@@ -81,7 +86,62 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(sum(p["status"] == "unexamined" for p in report["profiles"]), 5)
         manifest = json.loads((self.output / "run.json").read_text())
         self.assertEqual((manifest["state"], manifest["exit_code"]), ("completed", 1))
-        self.assertTrue(require_current_components(self.output, *self.inputs, self.tools, targets=self.targets, **self.options))
+        with (patch.object(pilot, "source_inputs", wraps=pilot.source_inputs) as source,
+              patch.object(preservation, "source_inputs", wraps=preservation.source_inputs) as bridge):
+            self.assertTrue(require_current_components(self.output, *self.inputs, self.tools,
+                                                       targets=self.targets, **self.options))
+            self.assertEqual((source.call_count, bridge.call_count), (1, 1))
+
+    def test_default_scalar_freshness_shares_only_the_final_source_capture(self):
+        profiles = self.root / "build/dev.json"
+        data = json.loads(self.inputs[2].read_text())
+        data.update(dialects=["c++23"], modes={"dev": data["modes"]["dev"]})
+        profiles.write_text(json.dumps(data))
+        inputs = self.root, self.database, profiles, self.inputs[3]
+        self.addCleanup(self.sidecar.write_bytes, self.sidecar.read_bytes())
+        self.sidecar.unlink()
+        targets = self.write_probe_contract(inputs)
+        output = self.root / "build/default-pilot"
+        with (patch.object(pilot, "source_inputs", wraps=pilot.source_inputs) as source,
+              patch.object(verification, "source_inputs", wraps=verification.source_inputs) as proof,
+              patch.object(preservation, "source_inputs", wraps=preservation.source_inputs) as bridge,
+              patch.object(preservation, "capture", wraps=preservation.capture) as ast):
+            report = assess_components(*inputs, output, self.tools, targets=targets)
+            self.assertEqual(report["outcome"], "unproved")
+            self.assertEqual((source.call_count, proof.call_count, bridge.call_count, ast.call_count),
+                             (0, 2, 3, 3))
+            self.assertTrue(require_current_components(output, *inputs, self.tools, targets=targets))
+            self.assertEqual((source.call_count, proof.call_count, bridge.call_count, ast.call_count),
+                             (0, 2, 4, 4))
+
+        lock = json.loads(inputs[3].read_text())
+        changed_lock = self.root / "build/changed.lock.json"
+        for field, value in (("rattle", None), ("antt", {}), ("rattle", "invalid"), ("rust_toolchain", None)):
+            with self.subTest(field=field, value=value):
+                changed = dict(lock)
+                if value is None:
+                    del changed[field]
+                else:
+                    changed[field] = value
+                changed_lock.write_text(json.dumps(changed))
+                with self.assertRaisesRegex(VerificationError, "toolchain lock"):
+                    require_current_components(output, *inputs[:3], changed_lock, self.tools, targets=targets)
+
+        # Build resources affect the source binding but not the independent AnTT tools.
+        changed = replace(self.tools, build_resources=replace(self.tools.build_resources, jobs=1))
+        with self.assertRaisesRegex(VerificationError, "pilot target differs"):
+            require_current_components(output, *inputs, changed, targets=targets)
+
+        original = self.sidecar.read_text()
+        identity = ProofTools.identity
+
+        def edit_during_lookup(tools, *args, **kwargs):
+            result = identity(tools, *args, **kwargs)
+            self.sidecar.write_text(original.replace("ensures result == 16", "ensures true"))
+            return result
+
+        with patch.object(ProofTools, "identity", edit_during_lookup), self.assertRaisesRegex(VerificationError, "stale"):
+            require_current_components(output, *inputs, self.tools, targets=targets)
 
     def test_relabelled_or_rehashed_component_join_cannot_replace_selected_evidence(self):
         other = (Target("c++23-dev", self.targets[0].target_id, "stateful-pilot"),)

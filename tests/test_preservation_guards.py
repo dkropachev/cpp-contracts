@@ -242,7 +242,7 @@ class FreshnessAndReceiptGuardTests(unittest.TestCase):
         args = (self.root, self.root / "db.json", self.root / "profiles.json", lock_file, FakeTools())
         with patch.object(check, "source_inputs", return_value=(ir, contracts, joined)), \
              patch.object(check, "capture", return_value=ast):
-            self.assertTrue(check.require_current_inputs(report, *args))
+            self.assertIs(check.require_current_inputs(report, *args), True)
 
             mutations = [
                 ("proved-outcome", lambda r: r.__setitem__("outcome", "proved")),
