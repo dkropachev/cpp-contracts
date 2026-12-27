@@ -403,7 +403,7 @@ def assess_profile_entry(
 def assess_async_entry(analysis, profile_id, function_id, **options):
     """Assess a canonical entry from a validated ``extract_async`` artifact."""
     from . import validate
-    validate(analysis)
+    analysis = validate(analysis)
     profile = next((item for item in analysis["ir"]["profiles"] if item["id"] == profile_id), None)
     if profile is None or profile["status"] != "extracted":
         raise IRError("profile was not extracted: " + str(profile_id))
