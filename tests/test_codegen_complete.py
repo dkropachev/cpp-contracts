@@ -51,7 +51,9 @@ from cpp_contracts.executable.codegen.observation import (
     _inputs as obs_inputs,
     _models as obs_models,
 )
-from cpp_contracts.executable.codegen.program import _command as program_command, _statement as program_statement
+from cpp_contracts.executable.codegen.program import (
+    _command as program_command, _statement as program_statement, require_current_program,
+)
 from cpp_contracts.executable.codegen.theorem import verdict_mir
 from cpp_contracts.executable.codegen.transcript import _GLOBAL, kernel_observations
 from cpp_contracts.executable.encoding import checksum
@@ -949,6 +951,36 @@ class ReportingAndBoundariesTests(unittest.TestCase):
 
 
 class NegativeTransformationFixturesTests(unittest.TestCase):
+    def test_core_changes_during_ordinary_and_shared_program_validation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            original = bytes(1024 * 1024) + b"A"
+            changed = original[:-1] + b"B"
+            fixture = _build_full_evidence_fixture(Path(temporary), antt_core_bytes=original)
+            core = fixture["bins"]["antt_core"]
+            report = fixture["codegen"]
+            core.write_bytes(changed)
+            with self.assertRaisesRegex(BackendError, "retained proof tool binary changed"):
+                require_current_artifacts(report)
+            core.write_bytes(original)
+
+            for shared in (False, True):
+                def check_program(backend, *args, **kwargs):
+                    if ("reused_from" in backend["program"]) != shared:
+                        return require_current_program(backend, *args, **kwargs)
+                    # Change only the final byte after the preset's tool check, then
+                    # restore it before any end-of-configuration check could see it.
+                    core.write_bytes(changed)
+                    try:
+                        return require_current_program(backend, *args, **kwargs)
+                    finally:
+                        core.write_bytes(original)
+
+                with (self.subTest(shared=shared),
+                      patch("cpp_contracts.executable.codegen.check.require_current_program", check_program),
+                      self.assertRaisesRegex(BackendError, "changed Program evidence")):
+                    require_current_artifacts(report)
+            self.assertTrue(require_current_artifacts(report))
+
     def test_forbidden_optimization_and_fallback_flags_rejected_everywhere(self):
         forbidden_flags = (
             "--fallback", "--fallback=1", "--unproved", "--unproved=1",
