@@ -13,7 +13,7 @@ import subprocess
 import shutil
 
 from ..shared.schema import canonical_digest
-from .features import check_artifacts, library_command, resolve_units
+from .features import _normalize_package_id, _normalize_path, check_artifacts, library_command, resolve_units
 from .inventory import _definition
 from .extract import (
     PINNED_NIGHTLY, RustExtractionError, RustToolError, _cargo_metadata, _compiler_inputs,
@@ -86,20 +86,23 @@ def _capture(raw, root, target, info):
         (str(Path(os.environ.get("CARGO_HOME", "~/.cargo")).expanduser()), "<cargo-home>"),
     )
 
-    def normalize(value):
-        for prefix, token in prefixes:
-            value = value.replace(prefix, token)
-        return value
+    def normalize_arg(value):
+        # Cargo passes paths as whole arguments and as values such as
+        # dependency=/... and crate=/.... Do not rewrite embedded text.
+        if value.startswith("/"):
+            return _normalize_path(value, prefixes)
+        key, separator, path = value.partition("=")
+        return key + separator + _normalize_path(path, prefixes)
 
     inputs = {}
     for path in paths:
         source = root / path
         if not source.is_file():
             raise RustExtractionError(f"missing rustc source input {source}")
-        inputs[normalize(str(source))] = _file_sha256(source)
+        inputs[_normalize_path(str(source), prefixes)] = _file_sha256(source)
     return {
         "crate_hash": raw["coverage"]["crate_hash"],
-        "rustc_args": [normalize(v) for v in args], "inputs": inputs, "imports": imports,
+        "rustc_args": [normalize_arg(v) for v in args], "inputs": inputs, "imports": imports,
         **{key: raw[key] for key in ("crate_name", "target_triple", "pointer_width",
                                     "opt_level", "debug_assertions", "overflow_checks",
                                     "panic", "cfg", "features", "mir_stage")},
@@ -148,7 +151,7 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, fron
         kind = event["target"]["kind"]
         artifacts.append({
             "selected": bool(crate and kind == targets[crate]["kind"]),
-            "package_id": event["package_id"].replace(root.as_uri(), "<workspace>"),
+            "package_id": _normalize_package_id(event["package_id"], root),
             "crate": event["target"]["name"], "kind": kind,
             "features": sorted(event["features"]), "profile": event["profile"],
         })

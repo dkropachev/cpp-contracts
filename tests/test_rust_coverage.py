@@ -15,6 +15,26 @@ from cpp_contracts.rust_frontend.coverage import (
 )
 
 
+class CapturePaths(unittest.TestCase):
+    def test_workspace_name_inside_source_and_dependency_paths(self):
+        raw = dict.fromkeys(("crate_name", "target_triple", "pointer_width", "opt_level",
+                             "debug_assertions", "overflow_checks", "panic", "cfg", "features", "mir_stage"))
+        raw.update(coverage={"crate_hash": "hash"},
+                   source_files=["src/driver_config.rs", "src/driver/driver.rs", "/cargo/tokio/driver.rs"],
+                   rustc_args=["/driver/target/driver", "dependency=/driver/target/driver",
+                               "/driver-old/a", "/other/driver/b"])
+        with (patch.object(coverage, "_compiler_inputs", return_value=(None, {})),
+              patch.object(Path, "is_file", return_value=True),
+              patch.object(coverage, "_file_sha256", return_value="digest"),
+              patch.dict("os.environ", CARGO_HOME="/cargo")):
+            receipt = coverage._capture(raw, Path("/driver"), Path("/driver/target"), {"sysroot": "/rust"})
+        self.assertEqual(set(receipt["inputs"]), {"<workspace>/src/driver_config.rs",
+                                                  "<workspace>/src/driver/driver.rs",
+                                                  "<cargo-home>/tokio/driver.rs"})
+        self.assertEqual(receipt["rustc_args"], ["<target>/driver", "dependency=<target>/driver",
+                                                 "/driver-old/a", "/other/driver/b"])
+
+
 class WorkspaceCoverageTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
