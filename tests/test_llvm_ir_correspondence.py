@@ -1100,7 +1100,36 @@ bb3:
 """
         res_trunc = check_correspondence(spec, parse_llvm_ir(trunc_ll))
         self.assertEqual(res_trunc.llvm_refinement, "violated")
-        self.assertTrue(any("width is i32" in v for v in res_trunc.violations))
+        self.assertTrue(any("does not match declared field 'i64'" in v or "width is i32" in v for v in res_trunc.violations))
+
+        # Also test explicit `trunc i64 -> i32` before `icmp ult i32` (loads valid i64, compares truncated i32!)
+        trunc_cmp_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+define noundef i1 @buf_append(ptr noalias nofree noundef align 8 captures(none) dereferenceable(24) %b, i8 noundef zeroext %val) {{
+start:
+  %0 = getelementptr inbounds nuw i8, ptr %b, i64 8
+  %_4 = load i64, ptr %0, align 8
+  %1 = getelementptr inbounds nuw i8, ptr %b, i64 16
+  %_5 = load i64, ptr %1, align 8
+  %t4 = trunc i64 %_4 to i32
+  %t5 = trunc i64 %_5 to i32
+  %_3 = icmp ult i32 %t4, %t5
+  br i1 %_3, label %bb1, label %bb3
+bb1:
+  %_7 = load ptr, ptr %b, align 8
+  %_6 = getelementptr inbounds nuw i8, ptr %_7, i64 %_4
+  store i8 %val, ptr %_6, align 1
+  %2 = add i64 %_4, 1
+  store i64 %2, ptr %0, align 8
+  br label %bb3
+bb3:
+  ret i1 %_3
+}}
+"""
+        res_tcmp = check_correspondence(spec, parse_llvm_ir(trunc_cmp_ll))
+        self.assertEqual(res_tcmp.llvm_refinement, "violated")
+        self.assertTrue(any("width is i32" in v for v in res_tcmp.violations))
 
         # 2. Unguarded b->ptr == null panic BEFORE `len < cap` MUST NOT be pruned!
         unguarded_null_ll = f"""\
@@ -1493,6 +1522,199 @@ ok:
             ok_f, reason_f = validate_preservation_evidence(forged)
             self.assertFalse(ok_f)
             self.assertIn("inconsistent stage separation", reason_f)
+
+
+class TestAdversarialCycle4Regressions(unittest.TestCase):
+    """Dedicated adversarial regression tests for all 5 Cycle 4 review findings."""
+
+    def test_stack_mem_typed_byte_ranges_truncation_partial_init_overlap_and_ptr_punning(self):
+        spec = scalar_convert_add_spec("rust", "release")
+
+        # 1. Silent 8-bit truncation via stack_mem: store i32 -> load i8 -> store i8 -> load i32
+        trunc_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+define i64 @scalar_convert_add(i32 noundef %a, i32 noundef %b) {{
+start:
+  %slot = alloca i32, align 4
+  %s = add i32 %a, %b
+  store i32 %s, ptr %slot, align 4
+  %b0 = load i8, ptr %slot, align 1
+  %r = zext i8 %b0 to i64
+  ret i64 %r
+}}
+"""
+        self.assertIn(check_correspondence(spec, parse_llvm_ir(trunc_ll)).llvm_refinement, {"violated", "unsupported"})
+
+        # 2. Partial-init undef read: alloca i64, store i32 at +4, load i64 at +0
+        partial_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+define i64 @scalar_convert_add(i32 noundef %a, i32 noundef %b) {{
+start:
+  %slot = alloca i64, align 8
+  %hi = getelementptr i8, ptr %slot, i64 4
+  store i32 %a, ptr %hi, align 4
+  %v = load i64, ptr %slot, align 8
+  ret i64 %v
+}}
+"""
+        self.assertIn(check_correspondence(spec, parse_llvm_ir(partial_ll)).llvm_refinement, {"violated", "unsupported"})
+
+        # 3. Overlapping i128 overwrite on stack_mem: store i64 at +0 then store i128 at +0
+        overlap_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+define i64 @scalar_convert_add(i32 noundef %a, i32 noundef %b) {{
+start:
+  %slot = alloca i128, align 16
+  %s = add i32 %a, %b
+  %w = zext i32 %s to i64
+  store i64 %w, ptr %slot, align 8
+  store i128 0, ptr %slot, align 16
+  %r = zext i32 %s to i64
+  ret i64 %r
+}}
+"""
+        self.assertEqual(check_correspondence(spec, parse_llvm_ir(overlap_ll)).llvm_refinement, "unsupported")
+
+        # 4. i64 -> ptr stack punning: store i64 0 into stack slot, load ptr from same slot
+        pun_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+define i64 @scalar_convert_add(i32 noundef %a, i32 noundef %b) {{
+start:
+  %slot = alloca i64, align 8
+  store i64 0, ptr %slot, align 8
+  %p = load ptr, ptr %slot, align 8
+  %s = add i32 %a, %b
+  %r = zext i32 %s to i64
+  ret i64 %r
+}}
+"""
+        self.assertEqual(check_correspondence(spec, parse_llvm_ir(pun_ll)).llvm_refinement, "unsupported")
+
+    def test_load_ptr_from_non_pointer_struct_field_rejected(self):
+        # Load `ptr` from ByteBuf+8 (`len`, which is `i64` and can be 0!) -> MUST NOT prune panic or pass!
+        bad_ptr_load_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+declare void @_RNvNtCshsQAVp5ESaY_4core9panicking30panic_null_pointer_dereference()
+define noundef i1 @buf_append(ptr noalias nofree noundef align 8 captures(none) dereferenceable(24) %b, i8 noundef zeroext %val) {{
+start:
+  %0 = getelementptr inbounds nuw i8, ptr %b, i64 8
+  %_4 = load i64, ptr %0, align 8
+  %1 = getelementptr inbounds nuw i8, ptr %b, i64 16
+  %_5 = load i64, ptr %1, align 8
+  %_3 = icmp ult i64 %_4, %_5
+  br i1 %_3, label %bb1, label %bb3
+bb1:
+  %fake_ptr = load ptr, ptr %0, align 8
+  %pi = ptrtoint ptr %fake_ptr to i64
+  %is_null = icmp eq i64 %pi, 0
+  br i1 %is_null, label %panic, label %ok
+panic:
+  call void @_RNvNtCshsQAVp5ESaY_4core9panicking30panic_null_pointer_dereference()
+  unreachable
+ok:
+  %_7 = load ptr, ptr %b, align 8
+  %_6 = getelementptr inbounds nuw i8, ptr %_7, i64 %_4
+  store i8 %val, ptr %_6, align 1
+  %2 = add nuw i64 %_4, 1
+  store i64 %2, ptr %0, align 8
+  br label %bb3
+bb3:
+  ret i1 %_3
+}}
+"""
+        res = check_correspondence(buf_append_spec("rust", "release"), parse_llvm_ir(bad_ptr_load_ll))
+        self.assertEqual(res.llvm_refinement, "violated")
+        self.assertTrue(any("does not match declared field 'i64'" in v for v in res.violations))
+
+    def test_use_after_llvm_lifetime_end_rejected(self):
+        spec = scalar_convert_add_spec("rust", "release")
+        # Both 2-arg `(i64 4, ptr %slot)` and LLVM 22 1-arg `(ptr %slot)` forms MUST fail closed!
+        for decl, call in (
+            ("declare void @llvm.lifetime.end.p0(i64, ptr)", "call void @llvm.lifetime.end.p0(i64 4, ptr %slot)"),
+            ("declare void @llvm.lifetime.end.p0(ptr)", "call void @llvm.lifetime.end.p0(ptr %slot)"),
+        ):
+            uaf_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+{decl}
+define i64 @scalar_convert_add(i32 noundef %a, i32 noundef %b) {{
+start:
+  %slot = alloca i32, align 4
+  %s = add i32 %a, %b
+  store i32 %s, ptr %slot, align 4
+  {call}
+  %dead = load i32, ptr %slot, align 4
+  %r = zext i32 %dead to i64
+  ret i64 %r
+}}
+"""
+            res = check_correspondence(spec, parse_llvm_ir(uaf_ll))
+            self.assertEqual(res.llvm_refinement, "violated")
+            self.assertTrue(any("llvm.lifetime.end" in v for v in res.violations))
+
+    def test_invalid_bitcast_width_and_ptr_int_rejected(self):
+        spec = scalar_convert_add_spec("rust", "release")
+        # 1. Unequal width bitcast i64 -> i8 -> i64
+        bad_w_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+define i64 @scalar_convert_add(i32 noundef %a, i32 noundef %b) {{
+start:
+  %s = add i32 %a, %b
+  %w = zext i32 %s to i64
+  %t = bitcast i64 %w to i8
+  %u = bitcast i8 %t to i64
+  ret i64 %u
+}}
+"""
+        res_w = check_correspondence(spec, parse_llvm_ir(bad_w_ll))
+        self.assertEqual(res_w.llvm_refinement, "violated")
+        self.assertTrue(any("invalid bitcast" in v for v in res_w.violations))
+
+        # 2. ptr -> i64 bitcast
+        bad_p_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+define i64 @scalar_convert_add(i32 noundef %a, i32 noundef %b) {{
+start:
+  %slot = alloca i32, align 4
+  %x = bitcast ptr %slot to i64
+  %s = add i32 %a, %b
+  %r = zext i32 %s to i64
+  ret i64 %r
+}}
+"""
+        res_p = check_correspondence(spec, parse_llvm_ir(bad_p_ll))
+        self.assertEqual(res_p.llvm_refinement, "violated")
+        self.assertTrue(any("invalid bitcast" in v for v in res_p.violations))
+
+    def test_validate_preservation_evidence_rejects_violated_source_with_conditional_overall(self):
+        if not TOOLCHAIN_AVAILABLE:
+            return
+        from cpp_contracts.executable.llvm_ir import compute_evidence_fingerprint
+
+        spec = scalar_convert_add_spec("rust", "release")
+        mod = parse_llvm_ir(SAMPLE_SCALAR_O2_LL)
+        res = check_correspondence(spec, mod)
+        with tempfile.TemporaryDirectory(prefix="llvm-m2-src-allow-") as tmp:
+            gen = generate_antt_obligations(res, spec, Path(tmp) / "ok")
+            rec = verify_antt_obligations(gen, container_image=CONTAINER_IMAGE)
+            attached = attach_dual_kernel_replay(res, rec, spec, mod)
+            self.assertTrue(validate_preservation_evidence(attached)[0])
+
+            for bad_src in ("violated", "unsupported", "tool-error"):
+                forged = copy.deepcopy(attached)
+                forged["source_correspondence"] = bad_src
+                forged["overall_outcome"] = "conditional"
+                forged["evidence_fingerprint"] = compute_evidence_fingerprint(forged)
+                ok_f, reason_f = validate_preservation_evidence(forged)
+                self.assertFalse(ok_f, f"expected source_correspondence={bad_src!r} to be rejected")
+                self.assertIn("invalid source_correspondence", reason_f)
 
 
 @unittest.skipUnless(TOOLCHAIN_AVAILABLE, "pinned Clang/rustc/AnTT toolchain container unavailable")

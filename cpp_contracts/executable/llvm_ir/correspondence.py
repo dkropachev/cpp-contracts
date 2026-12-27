@@ -290,8 +290,13 @@ def validate_preservation_evidence(evidence: dict[str, Any]) -> tuple[bool, str]
         )
     if evidence.get("overall_outcome") not in {"proved", "conditional"}:
         return False, f"overall_outcome={evidence.get('overall_outcome')!r} is not proved/conditional"
-    # Enforce strict stage-separation consistency: overall_outcome == "proved" requires source_correspondence == "proved"!
+    # Enforce strict stage-separation consistency & source_correspondence allowlist!
     src_corr = evidence.get("source_correspondence")
+    if src_corr not in {"proved", "unproved", "conditional"}:
+        return (
+            False,
+            f"invalid source_correspondence={src_corr!r}: cannot claim preservation when upstream source edge is {src_corr!r}",
+        )
     expected_overall = "proved" if src_corr == "proved" else "conditional"
     if evidence.get("overall_outcome") != expected_overall:
         return (
@@ -1479,10 +1484,27 @@ def check_correspondence(
                 obligations.append(ObligationRecord("overflow", "violated", loc, msg))
                 continue
 
-            # 6e. Propagate pointer provenance through bitcast / select / phi
-            if inst.opcode == "bitcast":
+            # 6e. Validate bitcast width & pointer-ness, and propagate pointer provenance through bitcast / select / phi
+            if inst.opcode == "bitcast" and dl is not None:
+                try:
+                    src_ty = parse_llvm_type(inst.operands["src_type"])
+                    dst_ty = parse_llvm_type(inst.operands["dst_type"])
+                    src_sz = compute_type_layout(src_ty, dl, llvm_module.named_types).size_bytes
+                    dst_sz = compute_type_layout(dst_ty, dl, llvm_module.named_types).size_bytes
+                except DataLayoutError as exc:
+                    msg = f"unsupported bitcast type at {loc}: {exc}"
+                    unsupported.append(msg)
+                    obligations.append(ObligationRecord("layout", "unsupported", loc, msg))
+                    continue
+                if (src_ty.kind == "ptr") != (dst_ty.kind == "ptr") or src_sz != dst_sz or (
+                    src_ty.kind == "int" and dst_ty.kind == "int" and src_ty.bits != dst_ty.bits
+                ):
+                    msg = f"invalid bitcast from {src_ty.format()!r} to {dst_ty.format()!r} at {loc}"
+                    violations.append(msg)
+                    obligations.append(ObligationRecord("layout", "violated", loc, msg))
+                    continue
                 src = inst.operands.get("value", "")
-                if src in ptr_origins:
+                if src in ptr_origins and dst_ty.kind == "ptr":
                     ptr_origins[inst.dest] = ptr_origins[src]
                 continue
 
@@ -1718,6 +1740,17 @@ def check_correspondence(
                         )
                         violations.append(msg)
                         obligations.append(ObligationRecord("layout", "violated", loc, msg))
+                if origin.role == "struct_ptr" and origin.struct_name:
+                    s_spec = source_spec.struct_by_name(origin.struct_name)
+                    if s_spec is not None and origin.offset_bytes is not None:
+                        fspec = s_spec.field_by_offset(origin.offset_bytes)
+                        if fspec is None or val_ty.format() != fspec.llvm_type:
+                            msg = (
+                                f"struct store type {val_ty.format()!r} at {s_spec.name}+{origin.offset_bytes} "
+                                f"does not match declared field {fspec.llvm_type if fspec else None!r} at {loc}"
+                            )
+                            violations.append(msg)
+                            obligations.append(ObligationRecord("layout", "violated", loc, msg))
                 if not alignment_divides(origin.guaranteed_align, req_align):
                     msg = (
                         f"unjustified store align {req_align} on {ptr_name} ({origin.role}): "
@@ -1779,6 +1812,18 @@ def check_correspondence(
                         )
                         violations.append(msg)
                         obligations.append(ObligationRecord("layout", "violated", loc, msg))
+                matched_field_spec = None
+                if origin.role == "struct_ptr" and origin.struct_name:
+                    s_spec = source_spec.struct_by_name(origin.struct_name)
+                    if s_spec is not None and origin.offset_bytes is not None:
+                        matched_field_spec = s_spec.field_by_offset(origin.offset_bytes)
+                        if matched_field_spec is None or load_ty.format() != matched_field_spec.llvm_type:
+                            msg = (
+                                f"struct load type {load_ty.format()!r} at {s_spec.name}+{origin.offset_bytes} "
+                                f"does not match declared field {matched_field_spec.llvm_type if matched_field_spec else None!r} at {loc}"
+                            )
+                            violations.append(msg)
+                            obligations.append(ObligationRecord("layout", "violated", loc, msg))
                 if not alignment_divides(origin.guaranteed_align, req_align):
                     msg = (
                         f"unjustified load align {req_align} on {ptr_name} ({origin.role}): "
@@ -1803,7 +1848,7 @@ def check_correspondence(
                             ptr_origins[inst.dest] = stack_struct_field_origin[key]
                         elif origin.base_name in stack_slot_stored_origin:
                             ptr_origins[inst.dest] = stack_slot_stored_origin[origin.base_name]
-                    elif origin.role == "struct_ptr":
+                    elif origin.role == "struct_ptr" and matched_field_spec is not None and matched_field_spec.llvm_type == "ptr":
                         if origin.offset_bytes == 0:
                             observed_field_offsets.add(0)
                         elem_align = 1

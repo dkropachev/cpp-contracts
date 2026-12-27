@@ -170,6 +170,43 @@ class SymWrite:
 
 
 @dataclass(frozen=True)
+class SymMemSlot:
+    """Typed memory cell tracking byte range, bit-width, and pointer-ness."""
+    expr: SymExpr
+    size_bytes: int
+    bits: int
+    is_ptr: bool
+
+
+def _overlapping_slots(
+    mem: dict[tuple[str, int], SymMemSlot], region: str, off: int, size: int
+) -> list[tuple[int, SymMemSlot]]:
+    hits: list[tuple[int, SymMemSlot]] = []
+    end = off + size
+    for (reg, existing_off), slot in mem.items():
+        if reg != region:
+            continue
+        existing_end = existing_off + slot.size_bytes
+        if existing_off < end and off < existing_end:
+            hits.append((existing_off, slot))
+    return hits
+
+
+def _extract_lifetime_ptr_arg(args: list[str]) -> str:
+    """Extract pointer operand from 1-arg `(ptr %p)` or 2-arg `(i64 N, ptr %p)` lifetime intrinsic."""
+    if len(args) == 1:
+        raw_arg = args[0].strip()
+    elif len(args) == 2:
+        raw_arg = args[1].strip()
+    else:
+        raise SymbolicUnsupportedError(f"unsupported lifetime intrinsic argument count: {args!r}")
+    parts = raw_arg.split()
+    if len(parts) < 2 or parts[0] != "ptr":
+        raise SymbolicUnsupportedError(f"lifetime intrinsic requires ptr operand, got {raw_arg!r}")
+    return parts[-1]
+
+
+@dataclass(frozen=True)
 class SymEffect:
     """Execution-site side effect or poison obligation recorded with its active path_conds."""
     kind: str  # "gep_inbounds" | "byte_load" | "byte_store" | "poison_arith"
@@ -389,17 +426,19 @@ def explore_symbolic_cfg(
     init_env: dict[str, SymExpr] = {}
     struct_param_regions: set[str] = set()
     struct_alloc_sizes: dict[str, int] = {}
+    struct_param_specs: dict[str, Any] = {}
     for idx, (lp, sp) in enumerate(zip(fn.params, spec.parameters)):
         if lp.ty.kind == "ptr":
             region = f"param:{idx}"
             if sp.points_to_struct is not None:
                 struct_param_regions.add(region)
+                ss = spec.struct_by_name(sp.points_to_struct)
+                if ss is not None:
+                    struct_param_specs[region] = ss
                 if sp.dereferenceable_bytes is not None:
                     struct_alloc_sizes[region] = sp.dereferenceable_bytes
-                else:
-                    ss = spec.struct_by_name(sp.points_to_struct)
-                    if ss is not None:
-                        struct_alloc_sizes[region] = ss.size_bytes
+                elif ss is not None:
+                    struct_alloc_sizes[region] = ss.size_bytes
             nn_kind = (
                 "always"
                 if sp.nonnull
@@ -440,8 +479,9 @@ def explore_symbolic_cfg(
         bb_label: str,
         prev_label: str | None,
         env: dict[str, SymExpr],
-        stack_mem: dict[tuple[str, int], SymExpr],
-        field_mem: dict[tuple[str, int], SymExpr],
+        stack_mem: dict[tuple[str, int], SymMemSlot],
+        field_mem: dict[tuple[str, int], SymMemSlot],
+        ended_allocas: frozenset[str],
         writes: tuple[SymWrite, ...],
         effects: tuple[SymEffect, ...],
         path_conds: tuple[SymExpr, ...],
@@ -582,32 +622,72 @@ def explore_symbolic_cfg(
                 if not isinstance(ptr, SymPtr):
                     raise SymbolicViolationError(f"store to non-pointer at {inst.raw}")
                 val = resolve(inst.operands["value"], inst.operands["value_type"], env)
-                val_bits = _bit_width(inst.operands["value_type"])
+                val_ty_str = inst.operands["value_type"].strip()
+                val_bits = _bit_width(val_ty_str)
                 try:
-                    val_ty = parse_llvm_type(inst.operands["value_type"])
+                    val_ty = parse_llvm_type(val_ty_str)
                     val_size = compute_type_layout(val_ty, dl, module.named_types).size_bytes
                 except DataLayoutError as exc:
                     raise SymbolicUnsupportedError(f"unsupported store type: {exc}") from exc
+                val_is_ptr = val_ty.kind == "ptr"
+                if val_is_ptr != isinstance(val, SymPtr):
+                    raise SymbolicUnsupportedError(f"pointer/non-pointer type punning on store at {loc}")
                 if ptr.region.startswith("alloca:"):
+                    if ptr.region in ended_allocas:
+                        raise SymbolicViolationError(f"store to dead alloca after llvm.lifetime.end: {ptr.region}")
                     if not isinstance(ptr.offset, SymConst):
                         raise SymbolicUnsupportedError("dynamic offset store into local alloca")
+                    off = ptr.offset.value
                     alloc_sz = alloca_sizes.get(ptr.region, 0)
-                    if ptr.offset.value < 0 or ptr.offset.value + val_size > alloc_sz:
+                    if off < 0 or off + val_size > alloc_sz:
                         raise SymbolicViolationError(
-                            f"out-of-bounds store of {val_size}B at {ptr.region}+{ptr.offset.value} (size {alloc_sz})"
+                            f"out-of-bounds store of {val_size}B at {ptr.region}+{off} (size {alloc_sz})"
                         )
-                    stack_mem[(ptr.region, ptr.offset.value)] = val
+                    overlaps = _overlapping_slots(stack_mem, ptr.region, off, val_size)
+                    for e_off, e_slot in overlaps:
+                        if (
+                            e_off != off
+                            or e_slot.size_bytes != val_size
+                            or e_slot.bits != val_bits
+                            or e_slot.is_ptr != val_is_ptr
+                        ):
+                            raise SymbolicUnsupportedError(
+                                f"overlapping or differently-typed stack store at {ptr.region}+{off} "
+                                f"({val_size}B/i{val_bits}/ptr={val_is_ptr}) conflicts with slot at +{e_off} "
+                                f"({e_slot.size_bytes}B/i{e_slot.bits}/ptr={e_slot.is_ptr})"
+                            )
+                    stack_mem[(ptr.region, off)] = SymMemSlot(val, val_size, val_bits, val_is_ptr)
                 elif ptr.region in struct_param_regions and isinstance(ptr.offset, SymConst):
+                    off = ptr.offset.value
                     alloc_sz = struct_alloc_sizes.get(ptr.region, 0)
-                    if ptr.offset.value < 0 or ptr.offset.value + val_size > alloc_sz:
+                    if off < 0 or off + val_size > alloc_sz:
                         raise SymbolicViolationError(
-                            f"out-of-bounds struct store of {val_size}B at {ptr.region}+{ptr.offset.value} (size {alloc_sz})"
+                            f"out-of-bounds struct store of {val_size}B at {ptr.region}+{off} (size {alloc_sz})"
                         )
-                    field_mem[(ptr.region, ptr.offset.value)] = val
+                    ss = struct_param_specs.get(ptr.region)
+                    if ss is not None:
+                        fspec = ss.field_by_offset(off)
+                        if fspec is None or val_ty.format() != fspec.llvm_type:
+                            raise SymbolicViolationError(
+                                f"struct store type {val_ty.format()!r} at {ss.name}+{off} does not match "
+                                f"declared field {fspec.llvm_type if fspec else None!r}"
+                            )
+                    overlaps = _overlapping_slots(field_mem, ptr.region, off, val_size)
+                    for e_off, e_slot in overlaps:
+                        if (
+                            e_off != off
+                            or e_slot.size_bytes != val_size
+                            or e_slot.bits != val_bits
+                            or e_slot.is_ptr != val_is_ptr
+                        ):
+                            raise SymbolicUnsupportedError(
+                                f"overlapping or differently-typed struct store at {ptr.region}+{off}"
+                            )
+                    field_mem[(ptr.region, off)] = SymMemSlot(val, val_size, val_bits, val_is_ptr)
                     writes = writes + (SymWrite("field", ptr.region, ptr.offset, val_bits, val),)
                 else:
-                    if val_bits != 8:
-                        raise SymbolicUnsupportedError(f"non-byte buffer store of type {inst.operands['value_type']!r}")
+                    if val_bits != 8 or val_is_ptr:
+                        raise SymbolicUnsupportedError(f"non-byte buffer store of type {val_ty_str!r}")
                     writes = writes + (SymWrite("byte", ptr.region, ptr.offset, val_bits, val),)
                     effects = effects + (
                         SymEffect("byte_store", ptr.region, ptr.offset, inst.flags, path_conds, loc),
@@ -617,45 +697,89 @@ def explore_symbolic_cfg(
                 ptr = resolve(inst.operands["ptr"], "ptr", env)
                 if not isinstance(ptr, SymPtr):
                     raise SymbolicViolationError(f"load from non-pointer at {inst.raw}")
-                load_ty_str = inst.operands["type"]
+                load_ty_str = inst.operands["type"].strip()
                 load_bits = _bit_width(load_ty_str)
                 try:
                     load_ty = parse_llvm_type(load_ty_str)
                     load_size = compute_type_layout(load_ty, dl, module.named_types).size_bytes
                 except DataLayoutError as exc:
                     raise SymbolicUnsupportedError(f"unsupported load type: {exc}") from exc
+                load_is_ptr = load_ty.kind == "ptr"
                 if ptr.region.startswith("alloca:"):
+                    if ptr.region in ended_allocas:
+                        raise SymbolicViolationError(f"load from dead alloca after llvm.lifetime.end: {ptr.region}")
                     if not isinstance(ptr.offset, SymConst):
                         raise SymbolicUnsupportedError("dynamic offset load from local alloca")
+                    off = ptr.offset.value
                     alloc_sz = alloca_sizes.get(ptr.region, 0)
-                    if ptr.offset.value < 0 or ptr.offset.value + load_size > alloc_sz:
+                    if off < 0 or off + load_size > alloc_sz:
                         raise SymbolicViolationError(
-                            f"out-of-bounds stack load of {load_size}B at {ptr.region}+{ptr.offset.value} (size {alloc_sz})"
+                            f"out-of-bounds stack load of {load_size}B at {ptr.region}+{off} (size {alloc_sz})"
                         )
-                    key = (ptr.region, ptr.offset.value)
-                    if key not in stack_mem:
+                    key = (ptr.region, off)
+                    overlaps = _overlapping_slots(stack_mem, ptr.region, off, load_size)
+                    if key in stack_mem:
+                        slot = stack_mem[key]
+                        if (
+                            slot.size_bytes != load_size
+                            or slot.bits != load_bits
+                            or slot.is_ptr != load_is_ptr
+                        ):
+                            raise SymbolicUnsupportedError(
+                                f"stack load type mismatch at {ptr.region}+{off}: "
+                                f"loaded ({load_size}B/i{load_bits}/ptr={load_is_ptr}) != "
+                                f"stored ({slot.size_bytes}B/i{slot.bits}/ptr={slot.is_ptr})"
+                            )
+                        env[inst.dest] = slot.expr
+                    elif overlaps:
+                        raise SymbolicViolationError(
+                            f"partially initialized or misaligned overlapping stack load at {ptr.region}+{off}"
+                        )
+                    else:
                         raise SymbolicViolationError(f"load from uninitialized stack slot {key}")
-                    env[inst.dest] = stack_mem[key]
                 elif ptr.region in struct_param_regions and isinstance(ptr.offset, SymConst):
+                    off = ptr.offset.value
                     alloc_sz = struct_alloc_sizes.get(ptr.region, 0)
-                    if ptr.offset.value < 0 or ptr.offset.value + load_size > alloc_sz:
+                    if off < 0 or off + load_size > alloc_sz:
                         raise SymbolicViolationError(
-                            f"out-of-bounds struct load of {load_size}B at {ptr.region}+{ptr.offset.value} (size {alloc_sz})"
+                            f"out-of-bounds struct load of {load_size}B at {ptr.region}+{off} (size {alloc_sz})"
                         )
-                    key = (ptr.region, ptr.offset.value)
+                    ss = struct_param_specs.get(ptr.region)
+                    if ss is not None:
+                        fspec = ss.field_by_offset(off)
+                        if fspec is None or load_ty.format() != fspec.llvm_type:
+                            raise SymbolicViolationError(
+                                f"struct load type {load_ty.format()!r} at {ss.name}+{off} does not match "
+                                f"declared field {fspec.llvm_type if fspec else None!r}"
+                            )
+                    key = (ptr.region, off)
+                    overlaps = _overlapping_slots(field_mem, ptr.region, off, load_size)
                     if key in field_mem:
-                        env[inst.dest] = field_mem[key]
-                    elif load_ty_str.strip() == "ptr":
-                        # ByteBuf.ptr is ONLY guaranteed non-null under capacity guard len < cap!
+                        slot = field_mem[key]
+                        if (
+                            slot.size_bytes != load_size
+                            or slot.bits != load_bits
+                            or slot.is_ptr != load_is_ptr
+                        ):
+                            raise SymbolicUnsupportedError(
+                                f"struct load type mismatch at {ptr.region}+{off}"
+                            )
+                        env[inst.dest] = slot.expr
+                    elif overlaps:
+                        raise SymbolicUnsupportedError(
+                            f"overlapping struct load at {ptr.region}+{off}"
+                        )
+                    elif load_is_ptr:
+                        # Only reachable when fspec verified this field IS a ptr-typed field (e.g. ByteBuf.ptr@0)!
                         env[inst.dest] = SymPtr(
-                            region=f"field_ptr:{ptr.region}@{ptr.offset.value}",
+                            region=f"field_ptr:{ptr.region}@{off}",
                             offset=SymConst(0, 64),
                             nonnull_kind="guarded_buf_data",
                         )
                     else:
-                        env[inst.dest] = SymFieldLoad(ptr.region, ptr.offset.value, load_bits)
+                        env[inst.dest] = SymFieldLoad(ptr.region, off, load_bits)
                 else:
-                    if load_bits != 8:
+                    if load_bits != 8 or load_is_ptr:
                         raise SymbolicUnsupportedError(f"non-byte buffer load of type {load_ty_str!r}")
                     effects = effects + (
                         SymEffect("byte_load", ptr.region, ptr.offset, inst.flags, path_conds, loc),
@@ -712,6 +836,19 @@ def explore_symbolic_cfg(
                 env[inst.dest] = _simplify_expr(SymCast(op, src_b, dst_b, val, inst.flags))
 
             elif op == "bitcast":
+                try:
+                    src_ty = parse_llvm_type(inst.operands["src_type"])
+                    dst_ty = parse_llvm_type(inst.operands["dst_type"])
+                    src_sz = compute_type_layout(src_ty, dl, module.named_types).size_bytes
+                    dst_sz = compute_type_layout(dst_ty, dl, module.named_types).size_bytes
+                except DataLayoutError as exc:
+                    raise SymbolicUnsupportedError(f"unsupported bitcast type: {exc}") from exc
+                if (src_ty.kind == "ptr") != (dst_ty.kind == "ptr") or src_sz != dst_sz or (
+                    src_ty.kind == "int" and dst_ty.kind == "int" and src_ty.bits != dst_ty.bits
+                ):
+                    raise SymbolicViolationError(
+                        f"invalid bitcast from {src_ty.format()!r} to {dst_ty.format()!r} at {loc}"
+                    )
                 val = resolve(inst.operands["value"], inst.operands["src_type"], env)
                 env[inst.dest] = val
 
@@ -759,6 +896,24 @@ def explore_symbolic_cfg(
                 if op == "invoke" and inst.operands.get("is_intrinsic"):
                     raise SymbolicUnsupportedError(f"invoke targeting LLVM intrinsic @{callee} is unsupported")
                 if callee.startswith(("llvm.lifetime.start.", "llvm.lifetime.end.")):
+                    ptr_tok = _extract_lifetime_ptr_arg(inst.operands.get("args", []))
+                    ptr = resolve(ptr_tok, "ptr", env)
+                    if (
+                        not isinstance(ptr, SymPtr)
+                        or not ptr.region.startswith("alloca:")
+                        or not isinstance(ptr.offset, SymConst)
+                        or ptr.offset.value != 0
+                    ):
+                        raise SymbolicUnsupportedError(
+                            f"{callee} requires zero-offset local alloca pointer at {loc}"
+                        )
+                    # Invalidate all stack_mem slots for this alloca region!
+                    for k in [k for k in stack_mem if k[0] == ptr.region]:
+                        del stack_mem[k]
+                    if callee.startswith("llvm.lifetime.end."):
+                        ended_allocas = ended_allocas | {ptr.region}
+                    else:
+                        ended_allocas = ended_allocas - {ptr.region}
                     continue
                 if callee.startswith("llvm.expect."):
                     args = inst.operands.get("args", [])
@@ -798,9 +953,9 @@ def explore_symbolic_cfg(
                     cond = resolve(inst.operands["condition"], "i1", env)
                     truth = _condition_truth_under(cond, path_conds, spec)
                     if truth is True:
-                        step_block(inst.operands["true_target"], bb_label, env, stack_mem, field_mem, writes, effects, path_conds)
+                        step_block(inst.operands["true_target"], bb_label, env, stack_mem, field_mem, ended_allocas, writes, effects, path_conds)
                     elif truth is False:
-                        step_block(inst.operands["false_target"], bb_label, env, stack_mem, field_mem, writes, effects, path_conds)
+                        step_block(inst.operands["false_target"], bb_label, env, stack_mem, field_mem, ended_allocas, writes, effects, path_conds)
                     else:
                         step_block(
                             inst.operands["true_target"],
@@ -808,6 +963,7 @@ def explore_symbolic_cfg(
                             env,
                             stack_mem,
                             field_mem,
+                            ended_allocas,
                             writes,
                             effects,
                             path_conds + (cond,),
@@ -818,12 +974,13 @@ def explore_symbolic_cfg(
                             env,
                             stack_mem,
                             field_mem,
+                            ended_allocas,
                             writes,
                             effects,
                             path_conds + (sym_negate(cond),),
                         )
                 else:
-                    step_block(inst.operands["target"], bb_label, env, stack_mem, field_mem, writes, effects, path_conds)
+                    step_block(inst.operands["target"], bb_label, env, stack_mem, field_mem, ended_allocas, writes, effects, path_conds)
                 return
 
             elif op == "switch":
@@ -839,6 +996,7 @@ def explore_symbolic_cfg(
                         env,
                         stack_mem,
                         field_mem,
+                        ended_allocas,
                         writes,
                         effects,
                         path_conds + (eq_c,),
@@ -850,6 +1008,7 @@ def explore_symbolic_cfg(
                     env,
                     stack_mem,
                     field_mem,
+                    ended_allocas,
                     writes,
                     effects,
                     path_conds + tuple(neg_cases),
@@ -874,7 +1033,7 @@ def explore_symbolic_cfg(
 
         raise SymbolicViolationError(f"basic block {bb_label!r} fell through without a terminator")
 
-    step_block(fn.blocks[0].label, None, init_env, {}, {}, (), (), ())
+    step_block(fn.blocks[0].label, None, init_env, {}, {}, frozenset(), (), (), ())
     return paths
 
 
