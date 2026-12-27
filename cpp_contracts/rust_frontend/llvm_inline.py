@@ -56,8 +56,10 @@ def _fallthrough(site, paths, lines, count):
                 re.fullmatch(identity + r" = load i64, ptr %\S+, align 8, !noundef !\d+", s) for s in lines)):
             raise ValueError("unidentified inline scalar live-in")
         m = _instruction(mask, "and", type="i8", rhs="63")
-        if not m["lhs"].startswith("%"):
-            raise ValueError("missing shift-count input")
+        # The byte is a caller live-in. Bind the actual extracted field,
+        # even though validity of the returned aggregate remains a premise.
+        if i < 4 or not re.fullmatch(re.escape(m["lhs"]) + r" = extractvalue \{ i16, i8 \} %\S+, 1", lines[i-4]):
+            raise ValueError("unsupported shift-count producer")
         _instruction(cast, "zext", ("nneg",), src_type="i8", dst_type="i64", value=mask.dest)
         _instruction(shift, "shl", type="i64", lhs=op.dest, rhs=cast.dest)
         # The intervening shift-count operations are independent of
@@ -68,7 +70,7 @@ def _fallthrough(site, paths, lines, count):
             input=a["lhs"], output=op.dest, consumer=shift.raw, instructions=lines[i-3:i],
             entry=[1], limits=[WORD], lowered=path["program"], lowered_entry=path["entry"],
             program=_result(("xor_bits", parameter(1), literal(constant(a["rhs"], 64)))),
-            auxiliary=dict(entry=[1], limits=[256], program=aux, limit=64),
+            auxiliary=dict(inputs=[m["lhs"]], entry=[1], limits=[256], program=aux, limit=64),
         ))
     if len(found) != count:
         raise ValueError("missing, duplicated or unsupported inline shift consumer")
@@ -99,7 +101,8 @@ def _scale(group):
                  ("less", quotient, literal(1 << 31)),
                  ("fits_add", WIDE // 2, product, quotient)):
         bounded = guarded(test, bounded)
-    return dict(entry=[1, 2], limits=[WORD, 1 << 32], program=bounded, limit=WIDE // 2)
+    return dict(inputs=[first["value"], ratio["lhs"]], entry=[1, 2],
+                limits=[WORD, 1 << 32], program=bounded, limit=WIDE // 2)
 
 
 def _handoff(lines, i, output):

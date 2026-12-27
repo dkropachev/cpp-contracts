@@ -105,7 +105,14 @@ of their owners. It uses the exact rustc symbol, scope domains emitted by
 LLVM for inlined noalias arguments, SSA names derived from MIR locals,
 instruction order, use sites and domain counts. These identities are
 trusted attribution. The arithmetic equivalence is checked independently
-for every copy. Only two transformations currently have rules.
+for every copy. Each external SSA input is assumed initialized, defined
+and non-poison on entry. This covers the live word, the extracted byte
+used as a shift count and the two unsigned operands of the wide producer.
+The corresponding register names appear in the interval and auxiliary
+records. The proof starts at those values. A mask bounds a defined count
+and cannot repair a poison operand. Caller loads, return values and phi
+inputs supplying these operands require separate proofs. Only two
+transformations currently have rules.
 
 * A live wrapping add can become XOR followed by a shift consumer.
   AnTT checks XOR against the actual MIR addition for all input bits. The

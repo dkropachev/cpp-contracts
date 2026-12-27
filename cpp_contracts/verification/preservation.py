@@ -174,6 +174,11 @@ def verify_preservation(manifest_path, toolchain_lock, output, tools, *, expecte
     try:
         spec = derive()
         report["profile"] = spec["profile"]
+        if any(c.get("llvm_regions") for c in spec["claims"].values()):
+            report["premises"].append(
+                "Each caller-supplied SSA operand at an inline interval is initialized, defined and non-poison. "
+                "This includes scalar live-ins, extracted shift counts and both unsigned scale inputs. "
+                "The bounds proofs start at those inputs and do not establish caller definedness.")
         (root / "spec.json").write_text(json.dumps(spec, indent=2) + "\n")
         if expected is not None and canonical_digest(expected) != canonical_digest(spec):
             raise trace.TransferFailure("correspondence", "expected inputs differ from current rustc evidence")
