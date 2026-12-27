@@ -15,7 +15,10 @@ from tests.test_rust_preservation import Fixture, TOOLS
 
 NAME = "machine_widths::Mode::selected"
 BODY = "pub fn selected(&self) -> bool { matches!(self, Mode::Send | Mode::Receive) }"
+OBSERVER = "machine_widths::cleanup"
 FIXTURE = """
+pub fn cleanup(x: &mut u8) { *x = 0; }
+pub fn unobserved(x: &mut u8) { *x = 0; }
 #[repr(u16)]
 pub enum Mode { Idle, Busy, A, B, C, D, E, F, Send, Receive, Cancel }
 impl Mode {
@@ -34,14 +37,16 @@ class Predicate(Fixture):
         with patch.dict(os.environ, CARGO_PROFILE_DEV_DEBUG="0"):
             inventory = coverage._inventory(
                 self.manifest, ["machine_widths"], [], False, False, ("dev", "release"),
-                scalar_roots=[NAME], cleanup_observers=[NAME], link=self._observe,
+                scalar_roots=[NAME], cleanup_observers=[OBSERVER], link=self._observe,
                 incremental=True, prime_incremental=False)
         self.dev, self.release = inventory["profiles"]
 
     def test_loaded_selection_retains_cleanup_observations(self):
         for profile in (self.dev, self.release):
-            key, *_ = linked_tag.predicate(profile, NAME)
-            self.assertTrue(profile["definitions"][key]["cleanup_effects"]["blocks"])
+            rows = {row["name"]: row for row in profile["definitions"].values()}
+            self.assertTrue(rows[OBSERVER]["cleanup_effects"]["blocks"])
+            self.assertIsNone(rows["machine_widths::unobserved"]["cleanup_effects"])
+            self.assertIn(NAME, rows)
 
     def _observe(self, profile, target):
         self.records[profile["id"]] = linked_tag.provider(profile, NAME, target)
