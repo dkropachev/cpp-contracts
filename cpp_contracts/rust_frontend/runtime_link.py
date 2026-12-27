@@ -187,17 +187,28 @@ def _runtime(directory, files):
         library = "libgcc_s.so.1" if symbol == "_Unwind_Resume" else "libc.so.6"
         provider = providers[symbol]
         require(Path(provider["path"]).name == library and provider["version"], "wrong runtime provider")
-    libraries = {}
+    libraries, indirect = {}, []
     listing = (directory / "libraries.txt").read_text()
     for path in re.findall(r"(?:^|\s)(/\S+) \(0x", listing, re.M):
         name = Path(path).name
-        digest, = [digest for p, digest in files.items() if Path(p).name == name]
-        require(digest == _digest(Path(path)), "different loaded library")
+        digest = _digest(Path(path))
+        # OpenSSL links against an unversioned development symlink and
+        # loads its versioned soname. Check the linker's actual bytes.
+        direct = [v for p, v in files.items() if Path(p).name == name]
+        if not direct:
+            direct = [v for p, v in files.items()
+                      if p.endswith(".so") and name.startswith(Path(p).name + ".") and v == digest]
+        if direct:
+            require(direct == [digest], "different loaded library")
+        else:
+            require(name in {"libz.so.1", "libzstd.so.1"}
+                    and any(p.endswith("/libcrypto.so") for p in files), "untracked runtime library")
+            indirect.append(path)
         libraries[path] = digest
     require({Path(p).name for p in libraries} >= {"libc.so.6", "libgcc_s.so.1", "ld-linux-x86-64.so.2"}
             and {Path(p["path"]).resolve() for p in providers.values()} <= {Path(k).resolve() for k in libraries},
             "incomplete loaded library inventory")
-    return dict(libraries=libraries, providers=providers)
+    return dict(libraries=libraries, providers=providers, indirect=sorted(indirect))
 
 
 def observe(directory, records):
