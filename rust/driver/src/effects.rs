@@ -25,7 +25,7 @@ fn integer_key<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Json> {
     ]))
 }
 
-fn place<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, p: Place<'tcx>) -> Option<Json> {
+pub(super) fn place<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, p: Place<'tcx>) -> Option<Json> {
     let mut path = vec![index(p.local.index())];
     for (prefix, elem) in p.iter_projections() {
         path.push(match elem {
@@ -322,7 +322,7 @@ fn collection_impl<'tcx>(
     body: &Body<'tcx>,
     func: &Operand<'tcx>,
 ) -> Option<Json> {
-    let TyKind::FnDef(id, args) = *func.ty(body, tcx).kind() else {
+    let TyKind::FnDef(id, _) = *func.ty(body, tcx).kind() else {
         return None;
     };
     if tcx.crate_name(id.krate).as_str() != "core"
@@ -336,6 +336,17 @@ fn collection_impl<'tcx>(
     {
         return None;
     }
+    resolved_impl(tcx, body, func)
+}
+
+pub(super) fn resolved_impl<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    func: &Operand<'tcx>,
+) -> Option<Json> {
+    let TyKind::FnDef(id, args) = *func.ty(body, tcx).kind() else {
+        return None;
+    };
     let args = tcx.instantiate_bound_regions_with_erased(args);
     let target = ty::Instance::try_resolve(tcx, body.typing_env(tcx), id, args).ok()??;
     let def = target.def_id();

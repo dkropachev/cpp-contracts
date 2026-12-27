@@ -16,6 +16,7 @@ mod effects;
 mod preservation;
 mod lowering;
 mod ownership;
+mod loans;
 
 extern crate rustc_ast;
 extern crate rustc_driver;

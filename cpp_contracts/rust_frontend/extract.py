@@ -80,6 +80,8 @@ def rust_frontend_identity(driver_path=None):
         "rust_frontend/exits.py": _file_sha256(here / "exits.py"),
         "rust_frontend/effects.py": _file_sha256(here / "effects.py"),
         "rust_frontend/synchronization.py": _file_sha256(here / "synchronization.py"),
+        "rust_frontend/loans.py": _file_sha256(here / "loans.py"),
+        "driver/src/loans.rs": _file_sha256(REPO_ROOT / "rust/driver/src/loans.rs"),
         "driver/src/ownership.rs": _file_sha256(REPO_ROOT / "rust/driver/src/ownership.rs"),
         "driver/src/counted.rs": _file_sha256(REPO_ROOT / "rust/driver/src/counted.rs"),
         "driver/src/cursor.rs": _file_sha256(REPO_ROOT / "rust/driver/src/cursor.rs"),
