@@ -34,8 +34,14 @@ class Predicate(Fixture):
         with patch.dict(os.environ, CARGO_PROFILE_DEV_DEBUG="0"):
             inventory = coverage._inventory(
                 self.manifest, ["machine_widths"], [], False, False, ("dev", "release"),
-                scalar_roots=[NAME], link=self._observe, incremental=True, prime_incremental=False)
+                scalar_roots=[NAME], cleanup_observers=[NAME], link=self._observe,
+                incremental=True, prime_incremental=False)
         self.dev, self.release = inventory["profiles"]
+
+    def test_loaded_selection_retains_cleanup_observations(self):
+        for profile in (self.dev, self.release):
+            key, *_ = linked_tag.predicate(profile, NAME)
+            self.assertTrue(profile["definitions"][key]["cleanup_effects"]["blocks"])
 
     def _observe(self, profile, target):
         self.records[profile["id"]] = linked_tag.provider(profile, NAME, target)

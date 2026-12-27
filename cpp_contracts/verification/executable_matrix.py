@@ -10,7 +10,7 @@ from . import loaded_tag, profiles, replay, transfer
 from .check import file_hash
 
 
-def capture(manifest, space, request, *, prime, predicate, link):
+def capture(manifest, space, request, *, prime, predicate, link, cleanup_observers=None):
     """Call link(profile, target) before deleting each private Cargo target."""
     features = request["features"]
     defaults = request["defaults"]
@@ -18,7 +18,8 @@ def capture(manifest, space, request, *, prime, predicate, link):
             and set(features) <= set(space["axes"]), "outside stable request space")
     inventory = coverage._inventory(
         manifest, space["packages"], features, not defaults, False, profiles.PROFILES,
-        incremental=True, unit_graph=True, prime_incremental=prime, scalar_roots=[predicate], link=link)
+        incremental=True, unit_graph=True, prime_incremental=prime,
+        scalar_roots=[predicate], link=link, cleanup_observers=cleanup_observers)
     coverage.validate_coverage(inventory)
     require(inventory["source_revision"] and inventory["source_dirty"] is False
             and inventory["cargo_inputs"] == space["inputs"]
