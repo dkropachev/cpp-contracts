@@ -501,10 +501,10 @@ inline std::function<void()> callback([] {});
         clang, source = Clang(), SourceContext(self.root, ["."])
         with clang.parse(alias, ["-std=c++23"]) as tu:
             (first, _), (second, _) = function_cursors(clang, tu, source)
-            before = _function(clang, first, source, [])["declarations"][0]
+            before = _function(clang, first, source, {})["declarations"][0]
             alias.unlink()
             alias.symlink_to(other)
-            after = _function(clang, second, source, [])["declarations"][0]
+            after = _function(clang, second, source, {})["declarations"][0]
         for declaration, filename in ((before, "src/first.cc"), (after, "src/second.cc")):
             self.assertEqual(declaration["location"]["file"], filename)
             self.assertEqual(declaration["spelling_location"]["file"], filename)
