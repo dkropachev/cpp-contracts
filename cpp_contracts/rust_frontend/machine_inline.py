@@ -34,7 +34,18 @@ def _constant(instructions):
     return _register(dst.canonical), literal(src.value % (1 << dst.bits))
 
 
-def _run(region, site, instructions, constants):
+def _copy_register(source, instructions):
+    if len(instructions) == 1:
+        insn, = instructions
+        if (insn.mnemonic == "mov" and len(insn.operands) == 2
+                and all(isinstance(op, RegOp) and op.bits == 64 for op in insn.operands)):
+            dst, src = insn.operands
+            if src.canonical == source and dst.canonical != source:
+                return _register(dst.canonical)
+    raise ValueError("invalid hoisted constant copy")
+
+
+def _run(region, site, instructions, constants, copy):
     """Straight-line 64-bit semantics, with logical flags only when consumed."""
     x = parameter(1)
     low = _register(site["low"])
@@ -50,14 +61,22 @@ def _run(region, site, instructions, constants):
     # available. Each alternate producer must deliver the same value
     # into the same register at the arithmetic interval's entry.
     written = set()
+    if copy and not constants:
+        raise ValueError("hoisted constant copy without a producer")
     if constants:
         if len(set(constants)) != 1:
             raise ValueError("inconsistent hoisted constant producers")
         reg, value = constants[0]
-        if reg in registers:
-            raise ValueError("hoisted constant overlaps a dynamic live-in")
-        registers[reg] = value
+        if copy:
+            # Only the destination must stay live until the arithmetic.
+            written.add(reg)
+            reg = _copy_register(reg, copy)
         written.add(reg)
+        if written.intersection(registers):
+            raise ValueError("hoisted constant overlaps a dynamic live-in")
+        if not written.issubset(site["clobbers"]):
+            raise ValueError("undeclared hoisted constant register")
+        registers[reg] = value
     stack = {}
     zf = carry = None
     private = set(site.get("private", []))
@@ -141,23 +160,26 @@ def check_regions(claim, sites, extract):
         if emitted["unit"] != region["unit"] or not site["symbol"]:
             raise ValueError("incorrect inline machine owner")
         data, relocs = extract(emitted)
-        instructions, constants = [], []
         previous = -1
-        producers = site.get("constants", [])
-        for start, end in [*producers, *site["ranges"]]:
+        features = set()
+
+        def decode(start, end):
+            nonlocal previous
             if (not previous <= start < end <= len(data) or start < 0
                     or any(r.offset_in_function < end and r.offset_in_function+r.patch_width > start for r in relocs)):
                 raise ValueError("invalid or relocated inline machine range")
             decoded = decode_function_bytes(data[start:end], declared_features=emitted["object"]["features"])
             if decoded.unadvertised_features:
                 raise ValueError("unsupported inline CPU feature")
-            if len(constants) < len(producers):
-                constants.append(_constant(decoded.instructions))
-            else:
-                instructions.extend(decoded.instructions)
+            features.update(i.required_feature for i in decoded.instructions)
             previous = end
-        program = _run(region, site, instructions, constants)
-        region["machine"] = dict(site=site, program=program, instructions=len(instructions)+int(bool(constants)),
-                                 features=sorted({i.required_feature for i in instructions}))
+            return decoded.instructions
+
+        constants = [_constant(decode(*span)) for span in site.get("constants", [])]
+        copy = decode(*site["copy"]) if "copy" in site else ()
+        instructions = [insn for span in site["ranges"] for insn in decode(*span)]
+        program = _run(region, site, instructions, constants, copy)
+        count = len(instructions) + len(copy) + int(bool(constants))
+        region["machine"] = dict(site=site, program=program, instructions=count, features=sorted(features))
     if remaining:
         raise ValueError("unexpected inline machine site")

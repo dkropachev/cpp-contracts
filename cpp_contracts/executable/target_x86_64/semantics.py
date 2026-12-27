@@ -280,6 +280,7 @@ class X86Path:
     dead_panic_symbols: tuple[str, ...]
     terminated_by: str  # "ret" | "dead-panic"
     insn_count: int
+    executed_offsets: frozenset[int] = frozenset()
 
 
 @dataclass(frozen=True)
@@ -295,6 +296,7 @@ class X86SymbolicSummary:
     observed_load_records: tuple[dict[str, Any], ...]
     observed_calls: tuple[dict[str, Any], ...]
     used_arg_regs: tuple[str, ...]
+    live_executed_offsets: frozenset[int] = frozenset()
 
 
 # ---------------------------------------------------------------------------
@@ -416,17 +418,21 @@ def _bit_expr(op: str, lhs: XExpr, rhs: XExpr, bits: int) -> XExpr:
             return XConst((lhs.value | rhs.value) & _mask(bits), bits)
         if op == "xor":
             return XConst((lhs.value ^ rhs.value) & _mask(bits), bits)
-    # Simplify Rust -O0 boolean idioms:
+    # Simplify Rust -O0 boolean idioms soundly:
     #   andb $-1, %al  -> %al
     #   andb $1, (XCond) -> XCond
-    #   xorb $-1, (XCond) followed by testb $1 -> negated XCond!
+    #   andb $1, (XCond ^ k) -> _negate_cond(XCond) when (k & 1) == 1 (bit-0 extraction ONLY!)
+    #   xorb $1, (XCond) -> _negate_cond(XCond) (NEVER simplify `xorb $-1` which produces 0xFF/0xFE!)
     if op == "and" and isinstance(rhs, XConst):
         if rhs.value == _mask(bits):
             return lhs
-        if rhs.value == 1 and isinstance(lhs, XCond):
-            return lhs
+        if rhs.value == 1:
+            if isinstance(lhs, XCond):
+                return lhs
+            if isinstance(lhs, XBinOp) and lhs.op == "xor" and isinstance(lhs.rhs, XConst) and isinstance(lhs.lhs, XCond):
+                return _negate_cond(lhs.lhs) if (lhs.rhs.value & 1) else lhs.lhs
     if op == "xor" and isinstance(rhs, XConst) and isinstance(lhs, XCond):
-        if rhs.value in (1, _mask(bits)):
+        if rhs.value == 1:
             return _negate_cond(lhs)
     return XBinOp(op, bits, lhs, rhs)
 
@@ -863,6 +869,10 @@ def _write_mem(st: _State, mem: MemOp, insn: DecodedInstruction, val: XExpr) -> 
         _stack_store(st, addr.delta, width_bytes, val)
         return
     if isinstance(addr, XPtr):
+        if addr.region.startswith("rip_reloc:"):
+            raise X86ViolationError(
+                f"store to RIP-relative relocated/read-only symbol {addr.region!r} at 0x{insn.offset:x}"
+            )
         eff = XStoreEffect(
             offset_insn=insn.offset,
             region=addr.region,
@@ -1021,6 +1031,7 @@ def explore_x86_64_cfg(decoded: DecodedFunction, cfg: X86ExecConfig) -> X86Symbo
                         dead_panic_symbols=(),
                         terminated_by="ret",
                         insn_count=st.insn_count,
+                        executed_offsets=st.visited,
                     )
                 )
                 break
@@ -1387,6 +1398,7 @@ def explore_x86_64_cfg(decoded: DecodedFunction, cfg: X86ExecConfig) -> X86Symbo
             for a in call.args:
                 _collect_regs(a)
 
+    live_offsets = frozenset().union(*(p.executed_offsets for p in return_paths))
     return X86SymbolicSummary(
         return_paths=tuple(return_paths),
         dead_panic_paths=tuple(dead_panic_paths),
@@ -1399,4 +1411,5 @@ def explore_x86_64_cfg(decoded: DecodedFunction, cfg: X86ExecConfig) -> X86Symbo
         observed_load_records=load_records,
         observed_calls=call_records,
         used_arg_regs=tuple(r for r in ABI_ARG_REGS if r in arg_regs_set),
+        live_executed_offsets=live_offsets,
     )

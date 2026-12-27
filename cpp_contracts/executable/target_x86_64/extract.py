@@ -356,10 +356,25 @@ def _compiler_identity(compiler: str, *, cwd: Path, container_image: str | None)
     return info
 
 
-_ATTR_GROUP_RE = re.compile(r"^attributes\s+#(\d+)\s*=\s*\{(.*)\}\s*$", re.MULTILINE)
-_FN_DEF_ATTR_RE = re.compile(r"define\b[^\n]*@(?:\"([^\"]+)\"|([^\s(]+))\([^\n]*\)\s*(?:[^{#\n]*?)#(\d+)\s*\{")
 _TARGET_CPU_RE = re.compile(r'"target-cpu"="([^"]+)"')
 _TARGET_FEATURES_RE = re.compile(r'"target-features"="([^"]+)"')
+
+
+def _features_from_attr_tokens(tokens: tuple[str, ...], default_cpu: str) -> tuple[str, set[str]]:
+    body = " ".join(tokens)
+    cpus = _TARGET_CPU_RE.findall(body)
+    cpu = cpus[0] if cpus else default_cpu
+    features: set[str] = set(X86_64_BASELINE_FEATURES)
+    for raw_list in _TARGET_FEATURES_RE.findall(body):
+        for item in raw_list.split(","):
+            item = item.strip()
+            if not item:
+                continue
+            if item.startswith("+"):
+                features.add(item[1:])
+            elif item.startswith("-"):
+                features.discard(item[1:])
+    return cpu, features
 
 
 def extract_target_features_from_ir(
@@ -367,51 +382,49 @@ def extract_target_features_from_ir(
     elf_obj: ElfObjectArtifact,
     *,
     function_name: str | None = None,
+    llvm_module: LlvmModule | None = None,
     default_cpu: str = "x86-64",
 ) -> tuple[str, tuple[str, ...]]:
-    """Extract effective target CPU and enabled target features scoped to LLVM IR attributes.
+    """Extract target CPU and enabled target features via parsed LLVM IR attribute groups.
 
-    When `function_name` is provided, extracts `"target-cpu"` and `"target-features"`
-    STRICTLY from that function's LLVM attribute group `#N` (never bleeding features
-    from unrelated functions). NEVER unions untrusted ELF `.note.gnu.property` notes
-    into declared target features — those notes are checked separately against the
-    declared feature set in `check_x86_64_refinement`.
+    Uses `LlvmModule.attribute_groups` and `LlvmFunction.attr_group_refs` (handling
+    `!dbg` metadata, `personality`, `comdat`, etc. faithfully).
+      - When `function_name` is given: reads STRICTLY that function's attribute groups.
+      - When `function_name` is `None`: intersects enabled features across all defined
+        functions so a single unrelated function (e.g. `+avx2`) NEVER bleeds features
+        into the module default.
+      - NEVER unions untrusted ELF `.note.gnu.property` notes into declared features.
     """
     _ = elf_obj  # Explicitly NOT trusted to self-authorize target features!
-    attr_groups: dict[str, str] = {m.group(1): m.group(2) for m in _ATTR_GROUP_RE.finditer(llvm_ir_text)}
+    mod = llvm_module if llvm_module is not None else parse_llvm_ir(llvm_ir_text)
 
-    selected_bodies: list[str] = []
     if function_name is not None:
-        for m in _FN_DEF_ATTR_RE.finditer(llvm_ir_text):
-            fn = m.group(1) or m.group(2)
-            if fn == function_name:
-                grp = attr_groups.get(m.group(3), "")
-                if grp:
-                    selected_bodies.append(grp)
-                break
-    else:
-        # Intersect/collect only from attribute groups actually referenced by defined functions
-        used_ids = {m.group(3) for m in _FN_DEF_ATTR_RE.finditer(llvm_ir_text)}
-        for gid in sorted(used_ids):
-            if gid in attr_groups:
-                selected_bodies.append(attr_groups[gid])
+        fn = mod.functions.get(function_name)
+        if fn is None:
+            return default_cpu, tuple(sorted(X86_64_BASELINE_FEATURES))
+        tokens: list[str] = []
+        for ref in fn.attr_group_refs:
+            tokens.extend(mod.attribute_groups.get(ref, ()))
+        cpu, feats = _features_from_attr_tokens(tuple(tokens), default_cpu)
+        return cpu, tuple(sorted(feats))
 
+    if not mod.functions:
+        return default_cpu, tuple(sorted(X86_64_BASELINE_FEATURES))
+
+    common_feats: set[str] | None = None
     cpu = default_cpu
-    features: set[str] = set(X86_64_BASELINE_FEATURES)
-    for body in selected_bodies:
-        cpus = _TARGET_CPU_RE.findall(body)
-        if cpus:
-            cpu = cpus[0]
-        for raw_list in _TARGET_FEATURES_RE.findall(body):
-            for item in raw_list.split(","):
-                item = item.strip()
-                if not item:
-                    continue
-                if item.startswith("+"):
-                    features.add(item[1:])
-                elif item.startswith("-"):
-                    features.discard(item[1:])
-    return cpu, tuple(sorted(features))
+    for fn_name in sorted(mod.functions):
+        fn = mod.functions[fn_name]
+        tokens = []
+        for ref in fn.attr_group_refs:
+            tokens.extend(mod.attribute_groups.get(ref, ()))
+        fn_cpu, fn_feats = _features_from_attr_tokens(tuple(tokens), default_cpu)
+        if common_feats is None:
+            common_feats = set(fn_feats)
+            cpu = fn_cpu
+        else:
+            common_feats &= fn_feats
+    return cpu, tuple(sorted(common_feats if common_feats is not None else X86_64_BASELINE_FEATURES))
 
 
 @dataclass(frozen=True)
@@ -424,6 +437,7 @@ class TargetExtractionOutput:
     elf_object: ElfObjectArtifact
     target_cpu: str
     target_features: tuple[str, ...]
+    function_target_features: dict[str, tuple[str, ...]]
     profile: TargetBuildProfile
     receipt: dict[str, Any]
 
@@ -503,8 +517,14 @@ def extract_target_artifacts(
     llvm_module = parse_llvm_ir(llvm_ir_text)
     elf_object = parse_elf64_object(obj_path)
     target_cpu, target_features = extract_target_features_from_ir(
-        llvm_ir_text, elf_object, default_cpu=profile.target_cpu
+        llvm_ir_text, elf_object, llvm_module=llvm_module, default_cpu=profile.target_cpu
     )
+    fn_target_features: dict[str, tuple[str, ...]] = {}
+    for fn_name in sorted(llvm_module.functions):
+        _fcpu, ffeats = extract_target_features_from_ir(
+            llvm_ir_text, elf_object, function_name=fn_name, llvm_module=llvm_module, default_cpu=profile.target_cpu
+        )
+        fn_target_features[fn_name] = ffeats
 
     relocations_summary = {
         fn_name: [r.to_dict() for r in fn_sym.relocations]
@@ -529,6 +549,7 @@ def extract_target_artifacts(
         "target_datalayout": llvm_module.target_datalayout,
         "target_cpu": target_cpu,
         "target_features": list(target_features),
+        "function_target_features": {k: list(v) for k, v in fn_target_features.items()},
         "relocations": relocations_summary,
     }
     receipt = {**payload, "receipt_fingerprint": _canonical_digest(payload)}
@@ -541,6 +562,7 @@ def extract_target_artifacts(
         elf_object=elf_object,
         target_cpu=target_cpu,
         target_features=target_features,
+        function_target_features=fn_target_features,
         profile=profile,
         receipt=receipt,
     )
