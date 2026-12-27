@@ -191,7 +191,10 @@ class ObservableEntryProofTests(unittest.TestCase):
         graph = action_graph(Path(backend["artifacts"]["action_graph"]["file"]).read_text())
         with self.assertRaisesRegex(BackendError, "changed Program evidence"):
             require_current_program(dict(backend, program=altered), graph, dev["tools"]["binaries"]["antt-core"],
-                                    backend["artifacts"]["verified_mir"])
+                                    backend["artifacts"]["verified_mir"],
+                                    antt_root=self.tools.antt_root,
+                                    antt_binary=dev["tools"]["binaries"]["antt"],
+                                    expected_antt_library=dev["tools"]["antt_library"])
         stack = proof.STACK.read_text()
         saved = "saved_ip = Loc-place slot (ofNat 64 (ELF_ET_DYN_BASE + site_address + 5))"
         task = "KernelTask-new 0 (1 # 64) (0 # 64) (0 # 64)"

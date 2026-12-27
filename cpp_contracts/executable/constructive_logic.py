@@ -50,6 +50,96 @@ sha256 = _sha256
 ISOLATION_KIND = "constructive-seplogic-cache-isolation"
 ISOLATION_SCHEMA_VERSION = 1
 
+_FORBIDDEN_CHECKER_FLAGS = (
+    "--allow-axioms",
+    "--allow-holes",
+    "--unproved",
+    "--unproved-module",
+    "--force",
+    "--interfaces",
+    "--logic-axiom",
+    "--trust",
+)
+
+
+def _has_forbidden_flag(command):
+    if not isinstance(command, list) or not all(isinstance(word, str) for word in command):
+        return True
+    return any(
+        word in _FORBIDDEN_CHECKER_FLAGS
+        or any(word.startswith(flag + "=") for flag in _FORBIDDEN_CHECKER_FLAGS)
+        or word.startswith("--kernel=")
+        for word in command
+    )
+
+
+def _require_non_symlink_dir(path, label):
+    if not isinstance(path, (str, Path)) or not str(path):
+        raise BackendError(f"{label} path is missing or invalid")
+    p = Path(path)
+    if p.is_symlink() or not p.is_dir():
+        raise BackendError(f"{label} is missing or indirect: {p}")
+    return p
+
+
+def _require_no_symlink_components(base, target, label):
+    """Verify ``target`` lies under ``base`` with zero symlink components."""
+    base_resolved = base.resolve(strict=True)
+    if target.is_symlink():
+        raise BackendError(f"{label} must not redirect through a symlink: {target}")
+    try:
+        rel = target.relative_to(base)
+    except ValueError:
+        try:
+            rel = target.resolve(strict=True).relative_to(base_resolved)
+        except (OSError, ValueError) as error:
+            raise BackendError(f"{label} escapes {base}: {target}") from error
+    current = base
+    for part in rel.parts:
+        current = current / part
+        if current.is_symlink():
+            raise BackendError(f"{label} traverses symlink component: {current}")
+    resolved = target.resolve(strict=True)
+    if not resolved.is_relative_to(base_resolved):
+        raise BackendError(f"{label} escapes {base_resolved}: {target}")
+    return resolved
+
+
+def _verify_pinned_binary(command_exe, pinned_binary, label):
+    if pinned_binary is None:
+        return
+    if isinstance(pinned_binary, dict):
+        if not isinstance(pinned_binary.get("file"), str) or not isinstance(pinned_binary.get("sha256"), str):
+            raise BackendError(f"pinned {label} identity is malformed")
+        expected_path = _require_regular_file(pinned_binary["file"], f"pinned {label}").resolve(strict=True)
+        if sha256(expected_path) != pinned_binary["sha256"]:
+            raise BackendError(f"pinned {label} binary changed on disk")
+    else:
+        expected_path = _require_regular_file(pinned_binary, f"pinned {label}").resolve(strict=True)
+    actual_path = Path(command_exe).resolve(strict=True)
+    if actual_path != expected_path:
+        raise BackendError(f"{label} command binary disagrees with pinned binary: {command_exe}")
+
+
+def _verify_antt_library(antt_root, expected_antt_library):
+    if not isinstance(expected_antt_library, dict) or not expected_antt_library:
+        raise BackendError("expected_antt_library must be a nonempty mapping")
+    lib_dir = _require_non_symlink_dir(antt_root / "lib", "pinned antt_root lib directory")
+    actual = {}
+    for dirpath, dirnames, filenames in os.walk(lib_dir, followlinks=False):
+        dp = Path(dirpath)
+        for dname in sorted(dirnames):
+            if (dp / dname).is_symlink():
+                raise BackendError(f"symlinked directory inside antt_root/lib: {dp / dname}")
+        for fname in sorted(filenames):
+            fpath = dp / fname
+            if fpath.is_symlink():
+                raise BackendError(f"symlinked file inside antt_root/lib: {fpath}")
+            if fpath.is_file() and fpath.suffix in {".antt", ".json"}:
+                actual[str(fpath.relative_to(antt_root))] = sha256(fpath)
+    if actual != expected_antt_library:
+        raise BackendError("pinned antt_root/lib digests disagree with tools antt_library")
+
 UPSTREAM_AXIOM_MODULES = (
     "seplogic.Ra.IProd",
     "seplogic.Ra.Constructions.Opt",
@@ -240,31 +330,57 @@ def parse_oantt_header(path):
 
 
 def _iter_oantt_files(directory):
-    """Yield ``(relative_path, path)`` for checked ``.oantt`` files (excluding ``records/``)."""
-    base = Path(directory)
-    if base.is_symlink() or not base.is_dir():
-        raise BackendError(f"cache directory is missing or indirect: {base}")
-    for path in sorted(base.rglob("*.oantt")):
-        rel = path.relative_to(base)
-        if "records" in rel.parts:
-            continue
-        if path.is_symlink() or not path.is_file():
-            raise BackendError(f"cache entry is not a regular file: {path}")
-        yield rel, path
+    """Yield ``(relative_path, path)`` for checked ``.oantt`` files (excluding ``records/``).
+
+    Walks with ``followlinks=False`` and fails closed on any symlinked directory
+    (including symlinked ``records``) or symlinked ``.oantt`` file.
+    """
+    base = _require_non_symlink_dir(directory, "cache directory")
+    entries = []
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        dp = Path(dirpath)
+        kept_dirs = []
+        for dname in sorted(dirnames):
+            dpath = dp / dname
+            if dpath.is_symlink():
+                raise BackendError(f"cache directory must not contain symlinked subdirectory: {dpath}")
+            if dname == "records":
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in sorted(filenames):
+            if not fname.endswith(".oantt"):
+                continue
+            fpath = dp / fname
+            if fpath.is_symlink() or not fpath.is_file():
+                raise BackendError(f"cache entry is not a regular file: {fpath}")
+            entries.append((fpath.relative_to(base), fpath))
+    entries.sort(key=lambda item: item[0].as_posix())
+    yield from entries
 
 
 def has_upstream_axiom_modules(root, caches):
-    """Return True if any cache in ``caches`` contains the pinned classical ``seplogic`` modules."""
+    """Return True if any cache in ``caches`` contains the pinned classical ``seplogic`` modules.
+
+    Fails closed on symlinks and uses the same traversal rules as ``_iter_oantt_files``.
+    """
     if not caches:
         return False
     root_path = Path(root)
-    targets = {f"{mod}.oantt" for mod in UPSTREAM_AXIOM_MODULES}
+    target_names = {f"{mod}.oantt" for mod in UPSTREAM_AXIOM_MODULES}
+    target_mods = frozenset(UPSTREAM_AXIOM_MODULES)
     for rel_cache in caches:
         cache_dir = root_path / rel_cache
-        if cache_dir.is_symlink() or not cache_dir.is_dir():
+        if cache_dir.is_symlink():
+            raise BackendError(f"cache directory must not redirect through a symlink: {cache_dir}")
+        if not cache_dir.exists():
             continue
-        for name in targets:
-            if (cache_dir / name).is_file() or (cache_dir / "long" / name).is_file():
+        if not cache_dir.is_dir():
+            raise BackendError(f"cache path is not a directory: {cache_dir}")
+        for _, fpath in _iter_oantt_files(cache_dir):
+            if fpath.name in target_names:
+                return True
+            if fpath.name.startswith("seplogic.") and parse_oantt_header(fpath)["module"] in target_mods:
                 return True
     return False
 
@@ -350,7 +466,7 @@ def build_constructive_seplogic_overlay(tools, output_directory, *, jobs=4):
     elab_log = output_dir / "antt-check-constructive-seplogic.log"
     elab_cmd = [str(Path(tools.antt).resolve(strict=True)), "check", "-j", str(jobs), str(driver_src)]
     elab_res = invoke(elab_cmd, driver_dir, elab_log, timeout=tools.timeout, environment=check_env)
-    if elab_res["exit_code"] != 0:
+    if elab_res.get("status") != "checked" or elab_res["exit_code"] != 0:
         raise BackendError(
             f"constructive seplogic elaboration failed (exit {elab_res['exit_code']}): "
             f"{elab_log.read_text(errors='replace')[-400:]}"
@@ -379,7 +495,14 @@ def build_constructive_seplogic_overlay(tools, output_directory, *, jobs=4):
     core_res = invoke(core_cmd, output_dir, core_log, timeout=tools.timeout)
     core_text = core_log.read_text(errors="replace")
     core_lines = core_text.splitlines()
-    if core_res["exit_code"] != 0 or not core_lines or core_lines[-1] != "passed":
+    if (core_res.get("status") != "checked"
+            or core_res["exit_code"] != 0
+            or not core_lines
+            or core_lines[-1] != "passed"
+            or "kernel: new" not in core_lines
+            or "kernel: proved" not in core_lines
+            or core_lines.index("kernel: new") >= core_lines.index("kernel: proved")
+            or any(line.startswith("antt-core:") for line in core_lines)):
         raise BackendError(
             f"constructive seplogic overlay failed dual-kernel check (exit {core_res['exit_code']}): "
             f"{core_text[-400:]}"
@@ -433,7 +556,7 @@ def prepare_constructive_caches(root, caches, *, tools, output_directory, roots=
     }
 
     logic_rel = caches[0]
-    logic_dir = (root_path / logic_rel).resolve(strict=True)
+    logic_dir = _require_non_symlink_dir(root_path / logic_rel, "original logic cache").resolve(strict=True)
     downstream_rels = list(caches[1:])
 
     # Fail closed if any downstream cache contains one of the three classical axiom modules.
@@ -453,13 +576,15 @@ def prepare_constructive_caches(root, caches, *, tools, output_directory, roots=
 
     # Index all checked modules in the logic cache (caches[0]).
     logic_index = {}
-    part_files = {}
     for rel_path, oantt_path in _iter_oantt_files(logic_dir):
         hdr = parse_oantt_header(oantt_path)
         mod = hdr["module"]
         if hdr["is_part"]:
-            part_files.setdefault(mod, []).append((rel_path, oantt_path))
+            if mod in replacements:
+                raise BackendError(f"replaced upstream axiom module unexpectedly has a part file: {rel_path}")
             continue
+        if mod in logic_index:
+            raise BackendError(f"duplicate non-part checked module in logic cache: {mod} ({rel_path})")
         if mod in replacements:
             rep_path = replacements[mod]
             rep_hdr = parse_oantt_header(rep_path)
@@ -546,8 +671,90 @@ def prepare_constructive_caches(root, caches, *, tools, output_directory, roots=
     return effective_caches, record
 
 
-def verify_constructive_isolation(record, *, root, original_caches, antt_root=None):
-    """Fail-closed freshness & integrity check of a constructive cache isolation record."""
+def _walk_clean_logic_all_entries(clean_logic):
+    """Walk EVERY entry under ``clean_logic`` fail-closed: zero symlinks, zero ``records/``, regular files only."""
+    base = _require_non_symlink_dir(clean_logic, "constructive logic cache directory")
+    actual_files = {}
+    for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+        dp = Path(dirpath)
+        for dname in sorted(dirnames):
+            dpath = dp / dname
+            if dpath.is_symlink():
+                raise BackendError(f"constructive logic cache contains symlinked directory: {dpath}")
+            if dname == "records":
+                raise BackendError(f"constructive logic cache must not contain records directory: {dpath}")
+        for fname in sorted(filenames):
+            fpath = dp / fname
+            if fpath.is_symlink() or not fpath.is_file():
+                raise BackendError(f"constructive logic cache contains symlink or non-regular entry: {fpath}")
+            actual_files[fpath.relative_to(base).as_posix()] = fpath
+    return actual_files
+
+
+def _verify_overlay_checks(overlay, overlay_cache, *, core_binary=None, antt_binary=None):
+    # 1. Verify driver elaboration check.
+    elab_checks = overlay.get("elaboration_checks")
+    if not isinstance(elab_checks, dict) or not isinstance(elab_checks.get("driver"), dict):
+        raise BackendError("constructive overlay lacks driver elaboration check record")
+    driver = elab_checks["driver"]
+    if (driver.get("status") != "checked"
+            or type(driver.get("exit_code")) is not int
+            or driver["exit_code"] != 0):
+        raise BackendError("constructive overlay elaboration check did not pass cleanly")
+    elab_cmd = driver.get("command")
+    if (not isinstance(elab_cmd, list) or len(elab_cmd) < 3
+            or elab_cmd[1] != "check" or _has_forbidden_flag(elab_cmd)):
+        raise BackendError("constructive overlay elaboration invocation is malformed or uses forbidden flags")
+    _verify_pinned_binary(elab_cmd[0], antt_binary, "antt")
+    elab_log = _require_regular_file(driver.get("log"), "overlay elaboration log")
+    if sha256(elab_log) != driver.get("log_sha256"):
+        raise BackendError("constructive overlay elaboration log changed")
+
+    # 2. Verify dual-kernel overlay check.
+    core_check = overlay.get("overlay_kernel_check")
+    if (not isinstance(core_check, dict)
+            or core_check.get("status") != "checked"
+            or type(core_check.get("exit_code")) is not int
+            or core_check["exit_code"] != 0):
+        raise BackendError("constructive overlay dual-kernel check is missing, failed, or altered")
+    core_cmd = core_check.get("command")
+    if (not isinstance(core_cmd, list) or len(core_cmd) < 4
+            or _has_forbidden_flag(core_cmd)
+            or core_cmd.count("--kernel") != 1):
+        raise BackendError("constructive overlay kernel invocation is malformed or uses forbidden flags")
+    kernel_idx = core_cmd.index("--kernel")
+    if kernel_idx + 1 >= len(core_cmd) or core_cmd[kernel_idx + 1] != "both":
+        raise BackendError("constructive overlay kernel invocation must run `--kernel both`")
+    _verify_pinned_binary(core_cmd[0], core_binary, "antt-core")
+    target_cache = _require_non_symlink_dir(core_cmd[-1], "overlay kernel check target cache")
+    if target_cache.resolve(strict=True) != overlay_cache.resolve(strict=True):
+        raise BackendError("constructive overlay kernel check targeted a different cache directory")
+    core_log = _require_regular_file(core_check.get("log"), "overlay kernel log")
+    if sha256(core_log) != core_check.get("log_sha256"):
+        raise BackendError("constructive overlay kernel log changed")
+    lines = core_log.read_text(errors="strict").splitlines()
+    if (not lines or lines[-1] != "passed"
+            or "kernel: new" not in lines or "kernel: proved" not in lines
+            or lines.index("kernel: new") >= lines.index("kernel: proved")
+            or any(line.startswith("antt-core:") for line in lines)):
+        raise BackendError("constructive overlay kernel log lacks both clean phases or terminal passed")
+
+
+def verify_constructive_isolation(
+    record,
+    *,
+    root,
+    original_caches,
+    antt_root,
+    core_binary=None,
+    antt_binary=None,
+    expected_antt_library=None,
+):
+    """Fail-closed freshness & integrity check of a constructive cache isolation record.
+
+    ``antt_root`` must be explicitly supplied from a pinned tool binding (never
+    trusted from the untrusted JSON ``overlay["antt_root"]`` field).
+    """
     if (not isinstance(record, dict)
             or record.get("kind") != ISOLATION_KIND
             or record.get("schema_version") != ISOLATION_SCHEMA_VERSION):
@@ -560,18 +767,28 @@ def verify_constructive_isolation(record, *, root, original_caches, antt_root=No
     if not original_caches or record.get("original_logic_cache") != str(original_caches[0]):
         raise BackendError("constructive isolation original logic cache disagrees with Bazel closure")
 
+    if antt_root is None:
+        raise BackendError("verify_constructive_isolation requires an explicit pinned antt_root")
+    pinned_antt_root = _require_non_symlink_dir(antt_root, "pinned antt_root")
+    resolved_antt_root = pinned_antt_root.resolve(strict=True)
+
     overlay = record.get("overlay")
     if not isinstance(overlay, dict):
         raise BackendError("constructive isolation lacks overlay metadata")
-    resolved_antt_root = Path(antt_root if antt_root is not None else overlay["antt_root"]).resolve(strict=True)
     if str(resolved_antt_root) != overlay.get("antt_root"):
         raise BackendError("constructive isolation antt_root differs from pinned tool root")
+    if expected_antt_library is not None:
+        _verify_antt_library(resolved_antt_root, expected_antt_library)
+
+    overlay_cache = _require_non_symlink_dir(overlay.get("overlay_cache"), "constructive overlay cache")
+    if str(overlay_cache.resolve(strict=True)) != overlay.get("overlay_cache"):
+        raise BackendError("constructive overlay cache path is not canonical")
 
     upstream_sep = resolved_antt_root / "port/seplogic"
     upstream_proj = _require_regular_file(upstream_sep / "antt-project.json", "upstream seplogic antt-project.json")
     if sha256(upstream_proj) != overlay.get("upstream_project_sha256"):
         raise BackendError("upstream seplogic antt-project.json changed")
-    derived_proj = _require_regular_file(overlay["derived_project_file"], "derived seplogic antt-project.json")
+    derived_proj = _require_regular_file(overlay.get("derived_project_file"), "derived seplogic antt-project.json")
     if (derived_proj.read_text() != _canonical_project_json(upstream_proj, resolved_antt_root)
             or sha256(derived_proj) != overlay.get("derived_project_sha256")):
         raise BackendError("derived constructive seplogic antt-project.json changed")
@@ -581,54 +798,60 @@ def verify_constructive_isolation(record, *, root, original_caches, antt_root=No
         raise BackendError("constructive isolation overlay module set is incomplete")
     for mod in UPSTREAM_AXIOM_MODULES:
         info = modules[mod]
+        if not isinstance(info, dict):
+            raise BackendError(f"malformed overlay module metadata: {mod}")
         rel = UPSTREAM_SEPLOGIC_FILES[mod]
         up = _require_regular_file(upstream_sep / rel, f"upstream {mod}")
         if sha256(up) != info.get("upstream_sha256"):
             raise BackendError(f"upstream seplogic source changed: {mod}")
-        derived = _require_regular_file(info["derived_file"], f"derived {mod}")
+        derived = _require_regular_file(info.get("derived_file"), f"derived {mod}")
         expected_text = _DERIVERS[mod](up.read_text())
         if derived.read_text() != expected_text or sha256(derived) != info.get("derived_sha256"):
             raise BackendError(f"derived constructive source changed: {mod}")
-        oantt = _require_regular_file(info["oantt_file"], f"compiled {mod}.oantt")
+        oantt = _require_regular_file(info.get("oantt_file"), f"compiled {mod}.oantt")
+        _require_no_symlink_components(overlay_cache, oantt, f"compiled {mod}.oantt")
         if sha256(oantt) != info.get("oantt_sha256"):
             raise BackendError(f"compiled constructive artifact changed: {mod}")
+        oantt_hdr = parse_oantt_header(oantt)
+        if (oantt_hdr["module"] != mod
+                or oantt_hdr["is_part"] is not False
+                or oantt_hdr["digest"] != info.get("oantt_digest")):
+            raise BackendError(f"compiled constructive artifact header disagrees with metadata: {mod}")
 
-    core_check = overlay.get("overlay_kernel_check")
-    if (not isinstance(core_check, dict)
-            or core_check.get("exit_code") != 0
-            or sha256(_require_regular_file(core_check["log"], "overlay kernel log")) != core_check.get("log_sha256")):
-        raise BackendError("constructive overlay dual-kernel check is missing, failed, or altered")
+    _verify_overlay_checks(overlay, overlay_cache, core_binary=core_binary, antt_binary=antt_binary)
 
-    clean_logic = Path(record["constructive_logic_cache"])
-    if clean_logic.is_symlink() or not clean_logic.is_dir():
-        raise BackendError("constructive logic cache directory is missing or indirect")
+    clean_logic = _require_non_symlink_dir(record.get("constructive_logic_cache"), "constructive logic cache")
     expected_effective = [str(clean_logic.resolve(strict=True)), *original_caches[1:]]
     if record.get("effective_caches") != expected_effective:
         raise BackendError("constructive isolation effective cache list disagrees with Bazel closure")
 
     root_path = Path(root).resolve(strict=True)
-    orig_logic = (root_path / original_caches[0]).resolve(strict=True)
+    orig_logic = _require_non_symlink_dir(root_path / original_caches[0], "original logic cache")
     materialized = record.get("materialized_files")
     if not isinstance(materialized, dict) or not materialized:
         raise BackendError("constructive isolation materialized file index is missing")
 
-    actual_files = {}
-    for rel_path, path in _iter_oantt_files(clean_logic):
-        actual_files[rel_path.as_posix()] = path
+    actual_files = _walk_clean_logic_all_entries(clean_logic)
     if set(actual_files) != set(materialized):
         raise BackendError("constructive logic cache file set changed on disk")
 
     for rel_posix, meta in materialized.items():
+        if not isinstance(meta, dict) or type(meta.get("replaced")) is not bool:
+            raise BackendError(f"malformed materialized entry metadata: {rel_posix}")
         live_path = actual_files[rel_posix]
         live_sha = sha256(live_path)
         if live_sha != meta.get("sha256"):
             raise BackendError(f"constructive logic cache file changed on disk: {rel_posix}")
-        if meta.get("replaced"):
+        live_hdr = parse_oantt_header(live_path)
+        if live_hdr["module"] != meta.get("module") or live_hdr["is_part"] is not False:
+            raise BackendError(f"constructive logic cache module header disagrees with metadata: {rel_posix}")
+        if meta["replaced"]:
             mod = meta.get("module")
-            if mod not in modules or live_sha != modules[mod]["oantt_sha256"]:
+            if mod not in UPSTREAM_AXIOM_MODULES or live_sha != modules[mod]["oantt_sha256"]:
                 raise BackendError(f"replaced constructive module disagrees with overlay: {rel_posix}")
         else:
             orig_path = _require_regular_file(orig_logic / rel_posix, f"original logic module {rel_posix}")
+            _require_no_symlink_components(orig_logic, orig_path, f"original logic module {rel_posix}")
             if sha256(orig_path) != live_sha:
                 raise BackendError(f"unreplaced logic module disagrees with original Bazel cache: {rel_posix}")
 

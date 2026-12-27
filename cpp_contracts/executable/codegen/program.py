@@ -106,7 +106,18 @@ def _read(root, caches, mir, run, *, verdict_cache=None):
     return parsed
 
 
-def _same_inputs(dev, core_file, caches, inputs, *, root=None, antt_root=None):
+def _same_inputs(
+    dev,
+    core_file,
+    caches,
+    inputs,
+    *,
+    root=None,
+    antt_root=None,
+    core_binary=None,
+    antt_binary=None,
+    expected_antt_library=None,
+):
     # The execution roots differ. Compare ordered cache arguments and every
     # relative filename and file digest beneath them, including ignored files.
     if dev is None or not isinstance(dev, dict):
@@ -116,16 +127,30 @@ def _same_inputs(dev, core_file, caches, inputs, *, root=None, antt_root=None):
         if not isinstance(isolation, dict) or not isinstance(isolation.get("effective_caches"), list):
             return False
         effective = isolation["effective_caches"]
-        if antt_root is not None and isolation.get("overlay", {}).get("antt_root") != str(Path(antt_root).resolve(strict=True)):
+        if antt_root is None:
+            return False
+        if isolation.get("overlay", {}).get("antt_root") != str(Path(antt_root).resolve(strict=True)):
             return False
         if root is not None:
             try:
-                verify_constructive_isolation(isolation, root=root, original_caches=caches, antt_root=antt_root)
+                verify_constructive_isolation(
+                    isolation,
+                    root=root,
+                    original_caches=caches,
+                    antt_root=antt_root,
+                    core_binary=core_binary if core_binary is not None else core_file,
+                    antt_binary=antt_binary,
+                    expected_antt_library=expected_antt_library,
+                )
             except (BackendError, ConstructiveIsolationError):
                 return False
     else:
-        if root is not None and has_upstream_axiom_modules(root, caches):
-            return False
+        if root is not None:
+            try:
+                if has_upstream_axiom_modules(root, caches):
+                    return False
+            except ConstructiveIsolationError:
+                return False
         effective = list(caches)
     command = _command(core_file, effective)
     return (dev.get("run", {}).get("command") == command
@@ -138,7 +163,11 @@ def check_program(graph, root, mir, tools, directory, *, dev=None):
     inputs = input_snapshot(root, {"inputs": caches})
     core_file = tools.antt_core.resolve()
     antt_root = getattr(tools, "antt_root", None)
-    shared = _same_inputs(dev, core_file, caches, inputs, root=root, antt_root=antt_root)
+    antt_bin = getattr(tools, "antt", None)
+    shared = _same_inputs(
+        dev, core_file, caches, inputs,
+        root=root, antt_root=antt_root, core_binary=core_file, antt_binary=antt_bin,
+    )
     if shared:
         # Keep the real working directory and log. Read the statement against
         # this preset's own MIR and quotation modules even on a match.
@@ -146,7 +175,11 @@ def check_program(graph, root, mir, tools, directory, *, dev=None):
         isolation = dev.get("constructive_isolation")
         effective_caches = isolation["effective_caches"] if isolation is not None else list(caches)
     else:
-        if has_upstream_axiom_modules(root, caches):
+        try:
+            needs_isolation = has_upstream_axiom_modules(root, caches)
+        except ConstructiveIsolationError as error:
+            raise BackendError(str(error)) from error
+        if needs_isolation:
             try:
                 effective_caches, isolation = prepare_constructive_caches(
                     root, caches, tools=tools, output_directory=Path(directory) / "constructive-logic",
@@ -164,7 +197,14 @@ def check_program(graph, root, mir, tools, directory, *, dev=None):
         raise BackendError("Program inputs changed during kernel check")
     if isolation is not None:
         try:
-            verify_constructive_isolation(isolation, root=root, original_caches=caches, antt_root=antt_root)
+            verify_constructive_isolation(
+                isolation,
+                root=root,
+                original_caches=caches,
+                antt_root=antt_root,
+                core_binary=core_file,
+                antt_binary=antt_bin,
+            )
         except ConstructiveIsolationError as error:
             raise BackendError(str(error)) from error
     program = {"run": run, "inputs": inputs, "result": parsed}
@@ -175,7 +215,17 @@ def check_program(graph, root, mir, tools, directory, *, dev=None):
     return program
 
 
-def require_current_program(backend, graph, core, mir, *, dev=None, antt_root=None):
+def require_current_program(
+    backend,
+    graph,
+    core,
+    mir,
+    *,
+    dev=None,
+    antt_root=None,
+    antt_binary=None,
+    expected_antt_library=None,
+):
     root = Path(backend["execution_root"])
     caches = kernel_cache_closure(graph)["kernel_inputs"]
     program = backend.get("program")
@@ -189,19 +239,36 @@ def require_current_program(backend, graph, core, mir, *, dev=None, antt_root=No
         raise BackendError("changed Program evidence")
     isolation = program.get("constructive_isolation")
     if isolation is not None:
+        if antt_root is None:
+            raise BackendError("constructive-isolated Program verification requires explicit pinned antt_root")
         try:
-            verify_constructive_isolation(isolation, root=root, original_caches=caches, antt_root=antt_root)
+            verify_constructive_isolation(
+                isolation,
+                root=root,
+                original_caches=caches,
+                antt_root=antt_root,
+                core_binary=core,
+                antt_binary=antt_binary,
+                expected_antt_library=expected_antt_library,
+            )
         except ConstructiveIsolationError as error:
             raise BackendError(str(error)) from error
         effective_caches = isolation["effective_caches"]
     else:
-        if has_upstream_axiom_modules(root, caches):
-            raise BackendError("Program check over seplogic cache requires constructive isolation")
+        try:
+            if has_upstream_axiom_modules(root, caches):
+                raise BackendError("Program check over seplogic cache requires constructive isolation")
+        except ConstructiveIsolationError as error:
+            raise BackendError(str(error)) from error
         effective_caches = list(caches)
     command = _command(core["file"], effective_caches)
     if "reused_from" in program:
         if (program["reused_from"] != "dev"
-                or not _same_inputs(dev, core["file"], caches, program["inputs"], root=root, antt_root=antt_root)
+                or not _same_inputs(
+                    dev, core["file"], caches, program["inputs"],
+                    root=root, antt_root=antt_root, core_binary=core,
+                    antt_binary=antt_binary, expected_antt_library=expected_antt_library,
+                )
                 or run != dev["run"]
                 or isolation != dev.get("constructive_isolation")):
             raise BackendError("changed shared Program evidence")

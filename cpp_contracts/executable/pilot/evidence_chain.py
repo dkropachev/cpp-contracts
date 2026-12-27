@@ -804,6 +804,10 @@ def _is_nonempty_str(value):
     return type(value) is str and bool(value.strip())
 
 
+def _is_sha256_hex(value):
+    return type(value) is str and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
 def _check_live_regular_file(path, expected_sha256, expected_size, label):
     raw = Path(path)
     if raw.is_symlink():
@@ -1130,11 +1134,17 @@ def _validate_stage3_codegen_bridge(
 
         prog_summary = pinfo.get("program")
         if isinstance(prog_summary, dict):
+            if (type(prog_summary.get("kernel_exit")) is not int
+                    or prog_summary["kernel_exit"] != 0
+                    or prog_summary.get("global_rejection") is not False):
+                raise VerificationError(
+                    f"stage 3 preset '{preset_name}' Program check failed global axiom guard or exited non-zero"
+                )
             iso_fp = prog_summary.get("constructive_isolation_fingerprint")
             if iso_fp is not None:
-                if prog_summary.get("kernel_exit") != 0 or prog_summary.get("global_rejection"):
+                if not _is_sha256_hex(iso_fp):
                     raise VerificationError(
-                        f"stage 3 preset '{preset_name}' constructive-isolated Program check failed global axiom guard"
+                        f"stage 3 preset '{preset_name}' has malformed constructive_isolation_fingerprint"
                     )
                 constructive_isolation_map[preset_name] = iso_fp
 

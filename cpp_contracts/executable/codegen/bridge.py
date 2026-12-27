@@ -181,6 +181,10 @@ def _verify_binding_fingerprint(binding, label):
             raise BackendError(label + " binding fingerprint does not match its fields")
 
 
+def _is_sha256_hex(value):
+    return type(value) is str and len(value) == 64 and all(c in "0123456789abcdef" for c in value)
+
+
 def _check_elf_artifact(artifact, label):
     if not isinstance(artifact, dict) or not isinstance(artifact.get("file"), str) or not isinstance(artifact.get("sha256"), str):
         raise BackendError(label + " ELF artifact record is malformed")
@@ -560,22 +564,31 @@ def connect_preservation_to_codegen(
 
             if isinstance(backend.get("program"), dict):
                 prog = backend["program"]
-                prog_res = prog.get("result", {})
-                if prog_res.get("outcome") != "unproved":
+                prog_res = prog.get("result")
+                if not isinstance(prog_res, dict) or prog_res.get("outcome") != "unproved":
                     raise BackendError(f"codegen {preset} Program check cannot claim a proved or invalid outcome")
-                isolation = prog.get("constructive_isolation")
-                if isolation is not None and (prog_res.get("kernel_exit") != 0 or prog_res.get("global_rejection")):
-                    raise BackendError(f"codegen {preset} constructive-isolated Program check must exit 0 without global rejection")
+                if (type(prog_res.get("kernel_exit")) is not int
+                        or prog_res["kernel_exit"] != 0
+                        or prog_res.get("global_rejection") is not False):
+                    raise BackendError(
+                        f"codegen {preset} Program check must exit 0 cleanly without global axiom rejection"
+                    )
+                iso_fp = None
+                if "constructive_isolation" in prog and prog["constructive_isolation"] is not None:
+                    isolation = prog["constructive_isolation"]
+                    if not isinstance(isolation, dict) or not _is_sha256_hex(isolation.get("isolation_fingerprint")):
+                        raise BackendError(
+                            f"codegen {preset} Program constructive_isolation lacks a valid 64-hex isolation_fingerprint"
+                        )
+                    iso_fp = isolation["isolation_fingerprint"]
                 program_summary = {
                     "reused_from": prog.get("reused_from"),
-                    "kernel_exit": prog_res.get("kernel_exit"),
-                    "global_rejection": prog_res.get("global_rejection"),
+                    "kernel_exit": prog_res["kernel_exit"],
+                    "global_rejection": prog_res["global_rejection"],
                     "checked_items": prog_res.get("checked_items"),
                     "inputs_fingerprint": digest(prog.get("inputs", {})),
                     "raw_log_sha256": prog_res.get("raw_log_sha256"),
-                    "constructive_isolation_fingerprint": (
-                        isolation.get("isolation_fingerprint") if isinstance(isolation, dict) else None
-                    ),
+                    "constructive_isolation_fingerprint": iso_fp,
                 }
 
             if isinstance(backend.get("observation"), dict):

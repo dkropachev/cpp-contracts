@@ -242,7 +242,7 @@ def assess(source_root, compilation_database, profiles, toolchain_lock, output_d
             raise BackendError("backend proof tools changed")
         if implementation_identity() != report["implementation"]:
             raise BackendError("codegen implementation changed")
-        require_current_artifacts(report)
+        require_current_artifacts(report, antt_root=tools.antt_root)
         bridges = []
         if report["configurations"]:
             for profile in report["configurations"][0]["profiles"]:
@@ -260,7 +260,33 @@ def assess(source_root, compilation_database, profiles, toolchain_lock, output_d
     return report
 
 
-def require_current_artifacts(report):
+def _derive_pinned_antt_root(tools, explicit_antt_root=None):
+    """Derive the pinned ``antt_root`` from verified ``tools`` binaries, never untrusted overlay JSON."""
+    derived = None
+    if isinstance(tools, dict):
+        rattle_bin = (tools.get("binaries") or {}).get("rattle")
+        if isinstance(rattle_bin, dict) and isinstance(rattle_bin.get("file"), str):
+            rattle_path = Path(rattle_bin["file"])
+            if rattle_path.is_file() and not rattle_path.is_symlink():
+                resolved_rattle = rattle_path.resolve(strict=True)
+                if (len(resolved_rattle.parents) >= 3
+                        and resolved_rattle.parent.name == "build"
+                        and resolved_rattle.parents[1].name == "rattle"):
+                    candidate = resolved_rattle.parents[2] / "antt"
+                    if candidate.is_dir() and not candidate.is_symlink():
+                        derived = candidate.resolve(strict=True)
+    if explicit_antt_root is not None:
+        explicit = Path(explicit_antt_root)
+        if explicit.is_symlink() or not explicit.is_dir():
+            raise BackendError("explicit pinned antt_root is missing or indirect")
+        resolved_explicit = explicit.resolve(strict=True)
+        if derived is not None and resolved_explicit != derived:
+            raise BackendError("explicit antt_root disagrees with pinned Rattle repository antt_root")
+        return resolved_explicit
+    return derived
+
+
+def require_current_artifacts(report, *, antt_root=None):
     """Check retained bytes only; never authenticate or certify a JSON report."""
     if report["kind"] != "codegen-development-assessment" or report["outcome"] not in {"unproved", "tool-error"}:
         raise BackendError("not an incomplete development assessment")
@@ -380,9 +406,18 @@ def require_current_artifacts(report):
                             and backend["compiler_version"] != mir["layer_match"]["theorems"][0]["compiler"]):
                         raise BackendError("retained compiler version differs from MIR verdict theorem")
                     core = configuration["tools"]["binaries"]["antt-core"]
+                    antt_bin = configuration["tools"]["binaries"].get("antt")
+                    expected_antt_lib = configuration["tools"].get("antt_library")
+                    pinned_antt_root = _derive_pinned_antt_root(configuration["tools"], antt_root)
                     key = (profile["id"], function["target_id"], core["sha256"])
                     dev = dev_programs.get(key) if preset == "o3" else None
-                    require_current_program(backend, parsed_graph, core, mir, dev=dev)
+                    require_current_program(
+                        backend, parsed_graph, core, mir,
+                        dev=dev,
+                        antt_root=pinned_antt_root,
+                        antt_binary=antt_bin,
+                        expected_antt_library=expected_antt_lib,
+                    )
                     if preset == "dev":
                         dev_programs[key] = backend["program"]
                 elif backend.get("program") is not None:

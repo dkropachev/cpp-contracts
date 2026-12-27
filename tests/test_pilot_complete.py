@@ -1188,6 +1188,51 @@ class MultiAxisMutationInvalidationTests(unittest.TestCase):
                     executable_path=shared_elf,
                 )
 
+            # Finding 4 negative controls: fail-closed even when constructive_isolation_fingerprint is None,
+            # and reject malformed non-64-hex constructive_isolation_fingerprint values!
+            bad_none_iso = _bridge_with_iso(base_ws["codegen_bridge"], None, kernel_exit=1, global_rejection=True)
+            with self.assertRaisesRegex(VerificationError, "failed global axiom guard"):
+                compose_seastar_pilot_chain(
+                    target=base_ws["target"],
+                    source_evidence=base_ws["source_evidence"],
+                    preservation_summary=base_ws["preservation_summary"],
+                    codegen_bridge=bad_none_iso,
+                    boundary_report=base_ws["boundary_report"],
+                    executable_path=shared_elf,
+                )
+            bad_fp_iso = _bridge_with_iso(base_ws["codegen_bridge"], "not-a-sha256", kernel_exit=0, global_rejection=False)
+            with self.assertRaisesRegex(VerificationError, "malformed constructive_isolation_fingerprint"):
+                compose_seastar_pilot_chain(
+                    target=base_ws["target"],
+                    source_evidence=base_ws["source_evidence"],
+                    preservation_summary=base_ws["preservation_summary"],
+                    codegen_bridge=bad_fp_iso,
+                    boundary_report=base_ws["boundary_report"],
+                    executable_path=shared_elf,
+                )
+
+            # Also verify connect_preservation_to_codegen rejects (kernel_exit=1, global_rejection=True,
+            # constructive_isolation=None) and malformed constructive_isolation directly in bridge.py!
+            from cpp_contracts.executable.codegen.actions import BackendError
+            for bad_prog in (
+                {"inputs": {}, "result": {"outcome": "unproved", "kernel_exit": 1, "global_rejection": True}},
+                {"inputs": {}, "constructive_isolation": "not-a-dict",
+                 "result": {"outcome": "unproved", "kernel_exit": 0, "global_rejection": False}},
+                {"inputs": {}, "constructive_isolation": {"isolation_fingerprint": "not-a-sha256"},
+                 "result": {"outcome": "unproved", "kernel_exit": 0, "global_rejection": False}},
+            ):
+                bad_cg = copy.deepcopy(base_ws["codegen_report"])
+                bad_cg["configurations"][0]["profiles"][0]["functions"][0]["backend"]["program"] = bad_prog
+                with patch("cpp_contracts.executable.codegen.check.require_current_artifacts", return_value=True):
+                    with self.assertRaises(BackendError):
+                        connect_preservation_to_codegen(
+                            base_ws["preservation_report"],
+                            bad_cg,
+                            profile_id=base_ws["target"].profile_id,
+                            target_id=base_ws["target"].target_id,
+                            expected_presets=("dev", "o3"),
+                        )
+
             # User assembly boundary explicitly marked unsupported propagates to chain outcome.
             asm_bounds = _conditional_four_boundaries()
             asm_bounds["assembly"] = BoundaryClassification(
