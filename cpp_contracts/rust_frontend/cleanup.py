@@ -211,6 +211,65 @@ def frame_claim(frame, flows):
     return dict(states=claims, transitions=report["transitions"], awaits={str(v): a for v, a in report["awaits"].items()})
 
 
+def _dispatch(frame, routes):
+    """Check every drop arm, even when the poll body has no ownership proof."""
+    graph = frame["drop_blocks"]
+    switch = graph[0]
+    ops = switch["ownership"]
+    (tag, local, inputs), = ops["statements"]
+    _require(switch["kind"] == "switch" and tag == "tag" and inputs == [["read", [1]]]
+             and ops["inputs"] == [["move", local]], "unbound drop dispatch")
+    variants = frame["layout"]["variants"]
+    cases = {arm["value"]: arm["target"] for arm in switch["cases"]}
+    _require(set(cases) == set(range(len(variants))) - {1, 2} and len(cases) == len(switch["cases"])
+             and [*cases.values(), switch["otherwise"]] == switch["successors"], "missing drop arm")
+    final = _at(graph, switch["otherwise"])
+    _require(final["kind"] == "return" and not final["cleanup"] and not final["ownership"]["statements"],
+             "destructor after completion or poison")
+    ranks, steps, active = {}, {}, set()
+
+    def visit(pc, cleanup):
+        block = _at(graph, pc)
+        _require(block["cleanup"] is cleanup, "wrong drop branch")
+        if pc in ranks:
+            return ranks[pc]
+        _require(pc not in active, "cycle in generated drop")
+        active.add(pc)
+        successors = block["successors"]
+        kind = block["kind"]
+        if kind in ("return", "unwind"):
+            _require(not successors and cleanup == (kind == "unwind"), "invalid drop terminal")
+            kind = "normal" if kind == "return" else "resume"
+            children = []
+        elif kind == "drop":
+            target = block["normal"]
+            action = block["ownership"]["term"]["unwind"]
+            _require(successors == [target] + ([action] if type(action) is int else []),
+                     "wrong drop successor")
+            children = [visit(target, cleanup)]
+            if type(action) is int:
+                children.append(visit(action, True))
+            else:
+                _require(cleanup and action == "terminate", "unknown secondary panic")
+                steps["abort"] = routes.setdefault(("abort", 0, ()), len(routes))
+                children.append(0)
+        else:
+            _require(kind in ("switch", "goto") and successors, "unknown destruction step")
+            children = [visit(target, cleanup) for target in successors]
+        active.remove(pc)
+        rank = max(children, default=-1) + 1
+        steps[str(pc)] = routes.setdefault((kind, rank, tuple(children)), len(routes))
+        ranks[pc] = rank
+        return rank
+
+    visit(0, False)
+    arms = []
+    for variant, fields in enumerate(variants):
+        target = cases.get(variant, switch["otherwise"])
+        arms.append(dict(variant=variant, target=target, rank=ranks[target], fields=fields))
+    return dict(arms=arms, steps=steps)
+
+
 def cleanup_plan(profile):
     """Preserve compiler identity even where a stronger rule cannot apply."""
     definitions = profile["definitions"]
@@ -247,11 +306,17 @@ def cleanup_plan(profile):
             entry = dict(owner=key, frame=canonical_digest(frame), definition=canonical_digest(closure),
                          variants=len((frame.get("layout") or {}).get("variants", [])))
             try:
+                entry["dispatch"] = _dispatch(frame, routes)
                 entry["claim"] = frame_claim(frame, closure["boundaries"]["exit_flow"])
             except (KeyError, ValueError, IndexError, TypeError) as exc:
                 entry["open"] = str(exc)
                 reasons["frame"] += 1
             frames[identity] = entry
+    for key, row in sorted(definitions.items()):
+        if row.get("async") and row["stage"] != "declaration":
+            direct = [u["target"] for u in row["uses"] if u["kind"] == "nested-body"]
+            _require(len(direct) == 1 and direct[0] in frames and frames[direct[0]]["owner"] == key,
+                     "missing async constructor target " + key)
     for key, row in sorted(profile["instances"].items()):
         if row["kind"] != "drop-glue":
             continue

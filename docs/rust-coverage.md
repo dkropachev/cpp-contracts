@@ -378,6 +378,10 @@ links to the profile, invocation digest and actual blocks in `spec.json`.
   branch to an unwind resume or process abort. This checks routing if the
   assertion fails or a destructor unwinds. Assertion truth, explicit
   panic calls and arbitrary callee behavior require separate proofs.
+* Check generated drop dispatch from the frame discriminant for every
+  saved variant. Rank every ordinary and panic successor, including both
+  arms of any drop flag. Completed and poisoned states must return directly.
+  This weaker routing law stays separate from exact resource accounting.
 * The [frame interpreter](../cpp_contracts/rust_frontend/frame.py)
   checks saved values, temporary loans, move origins, drop flags and
   reachable poll, return and poison transitions. Replay every cancellation

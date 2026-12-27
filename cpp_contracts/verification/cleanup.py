@@ -38,7 +38,7 @@ from cleanup.Cleanup use nil, add, abort, normal, resume, branch, step, rooted, 
         return checks.setdefault(expression, "law" + str(len(checks)))
 
     for i, (kind, rank, children) in enumerate(plan["routes"]):
-        exit_ = kind if kind in ("abort", "resume") else "branch"
+        exit_ = kind if kind in ("abort", "resume", "normal") else "branch"
         names[f"route.{i}"] = require(f"step {exit_} {rank} {_fields(children)}")
     for kind in ("frames", "glue"):
         for key, row in plan[kind].items():

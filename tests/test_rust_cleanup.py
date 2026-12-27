@@ -48,6 +48,20 @@ class CleanupTests(unittest.TestCase):
             self.assertEqual(len(states["start.0.0"]["owned"]), 2)
             self.assertTrue(any(end == "abort" for _, _, end in states["start.0.0"]["paths"]))
 
+    def test_dispatch_independent_of_ownership(self):
+        profile = deepcopy(self.profiles[0])
+        owner, = [r for r in profile["definitions"].values() if r.get("async")]
+        frame, = owner["frames"]
+        frame["poll_blocks"][0]["ownership"]["statements"] = []
+        record = cleanup_plan(profile)["frames"][frame["def_hash"]]
+        self.assertIn("open", record)
+        self.assertEqual(len(record["dispatch"]["arms"]), 5)
+        frame["drop_blocks"][0]["cases"].pop()
+        self.assertEqual(cleanup_plan(profile)["frames"][frame["def_hash"]]["open"], "missing drop arm")
+        owner["frames"] = []
+        with self.assertRaisesRegex(ValueError, "missing async constructor target"):
+            cleanup_plan(profile)
+
     def test_missing_panic_and_leaked_resource(self):
         profile = deepcopy(self.profiles[0])
         row, = (r for r in profile["definitions"].values() if r["name"] == "demo::index")

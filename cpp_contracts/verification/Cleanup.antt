@@ -16,6 +16,7 @@ pub data Exit : Type 0 where
   resume abort normal branch : Exit
 
 abbrev pub step : Exit → ℕ → Fields → Bool
+step normal r nil = eqb r 0
 step resume r nil = eqb r 0
 step abort r nil = eqb r 0
 step branch r (add x xs) = ltb x r && descent r xs
