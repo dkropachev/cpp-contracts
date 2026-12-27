@@ -15,6 +15,7 @@ from unittest.mock import patch
 from cpp_contracts.contracts import scaffold
 from cpp_contracts.contracts.sidecars import stub
 from cpp_contracts.inventory import inventory
+from cpp_contracts.shared import scalar
 from cpp_contracts.verification import ProofTools, ScalarStrategy, VerificationError, assess_source_contracts, verify
 from cpp_contracts.verification import check
 from cpp_contracts.verification.generate import Unsupported
@@ -153,6 +154,27 @@ class CheckedTargetProtocolTests(FreshSourceFixture):
                  patch.object(ScalarStrategy, "generate", side_effect=Unsupported("unit-only refusal")), \
                  self.assertRaisesRegex(VerificationError, "changed during verification"):
                 self.run_protocol(None)
+
+    def test_default_scalar_rejects_transient_semantics_change_before_checking(self):
+        # Only the generator sees the change. Both installed identity reads see the original.
+        changed = scalar.SCALAR_ANTT_PATH.read_text() + "\n-- changed during generation\n"
+        with patch.object(scalar, "SCALAR_ANTT_PATH") as semantics:
+            semantics.read_text.return_value = changed
+            with self.assertRaisesRegex(VerificationError, "Scalar.antt"):
+                self.run_protocol(None, checked_targets=[self.targets["first"]])
+
+    def test_default_scalar_rejects_different_checker_inputs(self):
+        def changed_inputs(project, *, manifest, proof_scope):
+            (project / "specification/src/Scalar.antt").write_text("-- changed before checking\n")
+            return {"outcome": "unproved", "checks": {}, "generated_inputs": check.snapshot(project)}
+
+        output = self.output()
+        with patch.object(check, "source_inputs", return_value=self.fresh), \
+             patch.object(ProofTools, "identity", return_value={"backend": {"unit_only": True}}), \
+             patch.object(ProofTools, "check", side_effect=changed_inputs), \
+             self.assertRaisesRegex(VerificationError, "inputs changed before proof checking"):
+            verify(*self.inputs, output, self.tools, checked_targets=[self.targets["first"]], **self.options)
+        self.assertFalse((output / "report.json").exists())
 
     def test_backend_snapshot_without_a_strategy_matches_fresh_provenance(self):
         ir, contracts, joined = self.fresh

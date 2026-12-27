@@ -580,8 +580,16 @@ def _verify(source_root, compilation_database, profiles, toolchain_lock, output_
                                   proof_scope=proof_scope,
                                   input_fingerprint=verification_input_fingerprint(
                                       ir, profile["id"], function["id"], contract, contracts))
-                if set(manifest.files) != set(snapshot(project, proof_scope=proof_scope)):
+                generated_inputs = snapshot(project, proof_scope=proof_scope)
+                if set(manifest.files) != set(generated_inputs):
                     raise VerificationError("manifest does not enumerate the generated proof inputs")
+                if default_scalar:
+                    # Generation reads the installed semantics after the run's identity capture.
+                    expected = strategy_before["implementation"]["files"]["Scalar.antt"]
+                    if (backend_before["files"].get("verification/Scalar.antt") != expected
+                            or generated_inputs.get("specs/Scalar.antt") != expected
+                            or generated_inputs.get("specification/src/Scalar.antt") != expected):
+                        raise VerificationError("generated Scalar.antt does not match the captured identities")
                 if digest({"ir": ir, "contracts": contracts}) != inputs_fingerprint:
                     raise VerificationError("generator modified its actual source inputs")
             except Unsupported as error:
@@ -591,6 +599,8 @@ def _verify(source_root, compilation_database, profiles, toolchain_lock, output_
             (project / "manifest.json").write_text(json.dumps(asdict(manifest), indent=2) + "\n")
             item["manifest"] = asdict(manifest)
             item.update(tools.check(project, manifest=manifest, proof_scope=proof_scope))
+            if default_scalar and item["generated_inputs"] != generated_inputs:
+                raise VerificationError("generated inputs changed before proof checking")
             if item["outcome"] == "proved" and binding["external_assumptions"]:
                 item["outcome"] = "conditional"
             witness = (counterexamples or {}).get(function["id"])

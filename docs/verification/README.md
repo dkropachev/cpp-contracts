@@ -206,10 +206,13 @@ locations are retained in the input IR and sidecar predicate locations.
 
 The default scalar verifier captures the installed backend and strategy
 identities at the start of each run. Each target gets its own copy, including
-unselected targets. The verifier reads both identities again before publishing
-the report and rejects a mismatch. These boundary checks cannot detect a change
-that is restored between reads. Caller-supplied strategies still trigger fresh
-identity reads for each target.
+unselected targets. Before invoking the proof tools, the verifier checks that
+both generated copies of `Scalar.antt` match the hashes in both identities.
+It rejects a checker receipt for different project inputs. The verifier reads
+both installed identities again before publishing the report and rejects a
+mismatch. These boundary reads alone cannot detect changes restored between
+reads. Caller-supplied strategies still trigger fresh identity reads for each
+target.
 
 Run with the completed pinned environment:
 
