@@ -2,7 +2,7 @@
 //! expression evaluation order, lexical scopes and resolved identities.
 use super::*;
 use rustc_ast::LitKind;
-use rustc_hir::{def::Res, Expr, ExprKind, Pat, PatKind, StmtKind};
+use rustc_hir::{Expr, ExprKind, Pat, PatKind, StmtKind, def::Res};
 use rustc_span::def_id::DefId;
 
 fn slot(id: rustc_hir::HirId) -> Json {
@@ -56,8 +56,21 @@ impl<'tcx> Source<'tcx> {
     }
 
     fn expr(&self, e: &'tcx Expr<'tcx>) -> Option<Json> {
+        self.typed(e, false)
+    }
+
+    fn typed(&self, e: &'tcx Expr<'tcx>, slice_base: bool) -> Option<Json> {
         // Autoderef, unsizing and other invisible coercions need their own rules.
-        if !self.types.expr_ty(e).is_never() && !self.types.expr_adjustments(e).is_empty() {
+        let ty = self.types.expr_ty(e);
+        if slice_base {
+            // Builtin indexing and slice::len dereference the byte slice
+            // reference and may reborrow it. No user-defined receiver.
+            if !matches!(ty.kind(), TyKind::Ref(_, inner, _) if matches!(inner.kind(),
+                TyKind::Slice(t) if *t == self.tcx.types.u8))
+            {
+                return None;
+            }
+        } else if !ty.is_never() && !self.types.expr_adjustments(e).is_empty() {
             return None;
         }
         let mut fields = match e.kind {
@@ -147,6 +160,20 @@ impl<'tcx> Source<'tcx> {
                     return None;
                 }
                 self.call(*id, args.iter())?
+            }
+            ExprKind::Index(base, index, _)
+                if self.types.type_dependent_def_id(e.hir_id).is_none() =>
+            {
+                vec![
+                    ("slice", self.typed(base, true)?),
+                    ("index", self.expr(index)?),
+                ]
+            }
+            ExprKind::MethodCall(_, receiver, [], _)
+                if Some(self.types.type_dependent_def_id(e.hir_id)?)
+                    == self.tcx.lang_items().slice_len_fn() =>
+            {
+                vec![("length", self.typed(receiver, true)?)]
             }
             ExprKind::MethodCall(_, receiver, args, _) => self.call(
                 self.types.type_dependent_def_id(e.hir_id)?,

@@ -273,6 +273,7 @@ def extract_rust_shared_input(
     exit_roots=(),
     preservation_roots=(),
     codegen=False,
+    llvm=False,
     panic=None,
 ):
     """Run Cargo with our pinned rustc_driver wrapper and return a validated shared bundle.
@@ -377,6 +378,11 @@ def extract_rust_shared_input(
             "CPP_CONTRACTS_RUST_EXTRACT_NONCE": nonce,
         }
         wrapper_env.pop("CPP_CONTRACTS_RUST_CODEGEN", None)
+        wrapper_env.pop("CPP_CONTRACTS_RUST_LLVM", None)
+        if llvm:
+            if not codegen or not preservation_roots:
+                raise RustExtractionError("LLVM observation needs codegen MIR and selected preservation roots")
+            wrapper_env["CPP_CONTRACTS_RUST_LLVM"] = "1"
         if codegen:
             wrapper_env["CPP_CONTRACTS_RUST_CODEGEN"] = "1"
         if panic is not None:
@@ -397,6 +403,9 @@ def extract_rust_shared_input(
         if raw.get("nonce") != nonce:
             raise RustExtractionError("stale compiler extraction output (nonce mismatch)")
         args_hash, extern_digests = _compiler_inputs(raw["rustc_args"], effective_target_dir, workspace_root)
+        if llvm:
+            from .llvm import observe
+            observe(raw, effective_target_dir, extract_out.stat().st_mtime_ns)
 
     frontend_id = rust_frontend_identity(driver_bin)
     source_file_digests = {}

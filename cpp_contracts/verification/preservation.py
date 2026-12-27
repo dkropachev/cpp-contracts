@@ -33,7 +33,7 @@ def _certificate(spec, theorem):
     lines = [*(f"pub mod {p.stem}" for p in MODULES), scalar.SCALAR_IMPORTS,
              scalar.SCALAR_RULES.replace("from Scalar use", "from preservation.Scalar use"),
              "from native.Bits use bit_laws", "from preservation.Collections use nil",
-             "from preservation.Preservation use Program, assign, pair, write, choose, allocate, "
+             "from preservation.Preservation use Program, assign, pair, write, choose, allocate, fetch, deposit, finalByte, "
              "relocate, vacant, destroy, invalid, spans, invoke, sourceExit, mirExit, panicAbort, start, execute, refines"]
     goals = {}
     for i, claim in enumerate(spec["claims"].values()):
@@ -82,8 +82,11 @@ def _certificate(spec, theorem):
         inhabited = scalar._contract_boolean(unit, "requires", witness, "0")
         prove(f"admitted{i}", f"({inhabited}) ≡ true", [])
         pre = scalar._contract_boolean(unit, "requires", names, "0")
-        post = scalar._contract_boolean(unit, "ensures", names, "result",
-                                        post_state={w["name"]: "cell" for w in claim["writes"]})
+        state = {w["name"]: "cell" for w in claim["writes"]}
+        if claim["memory"] == "buffer":
+            cap, length, byte, _ = names
+            state = {cap: names[cap], length: "cell", byte: f"(finalByte history {names[byte]})"}
+        post = scalar._contract_boolean(unit, "ensures", names, "result", post_state=state)
         for side in sides:
             goal = (f"execute {side}{i} {envs[side]} nil 1 0 start "
                     f"(λ tag result cell history. eqb tag 0 && ({post})) ≡ true")

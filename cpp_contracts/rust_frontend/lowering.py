@@ -1,6 +1,6 @@
 """Reify the last MIR queried by codegen and any inline-only scalar sites."""
 
-from .preservation import BOX, BOX_PAIR, STAGE, _Mir, _read, _slot, literal, word
+from .preservation import BOX, BOX_PAIR, FAT, STAGE, _Mir, _read, _slot, literal, word
 
 END = "instance_mir"
 PHASE = "Runtime(Optimized)"
@@ -12,6 +12,8 @@ def _layout(ty, width):
         return [0, 1]
     if ty == "std::option::Option<u8>":
         return [2, 1]
+    if ty in FAT:
+        return [16, 8, 0, 8]
     if ty == BOX_PAIR:
         size = width // 8
         return [2 * size, size, 0, size]
