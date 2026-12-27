@@ -196,6 +196,7 @@ fn exit_value<'tcx>(
             op @ (BinOp::Eq
             | BinOp::Ne
             | BinOp::BitAnd
+            | BinOp::BitOr
             | BinOp::Lt
             | BinOp::Gt
             | BinOp::Div

@@ -117,12 +117,20 @@ def publication_pair(left, right):
                 rejected=rejected, counterexample=missed)
 
 
-def check_mutex_guards(graph):
+def is_panic_call(block):
+    return (block["kind"] == "call" and block.get("normal") is None and block.get("crate") == "core"
+            and (block.get("callee", "").startswith("core::panicking::")
+                 or block.get("callee") == "std::rt::panic_fmt"))
+
+
+def check_mutex_guards(graph, *, panic_prefixes=False):
     """Match normal lock results, guard dereferences and releases by origin.
 
     This is an ownership check on compiler paths. Exclusion on the same
     mutex and publication on guard handoff are library premises. Opaque
     operations cannot consume a guard. No guard may cross a backedge.
+    With panic_prefixes, keep live guards up to a diverging panic call.
+    Such a prefix makes no claim about release or unwind.
     """
     from .effects import result, trace_effects
 
@@ -132,14 +140,19 @@ def check_mutex_guards(graph):
               "scope": "returning paths and loop backedges, excluding panic and unwind",
               "assumptions": ["A successful lock grants exclusive access until its guard is dropped.",
                               "Unlock publishes writes to the next successful lock of the same mutex."]}
+    if panic_prefixes:
+        report["scope"] = "normal paths, backedges and prefixes before a diverging panic call"
     if trace["status"] != "observed":
         return dict(report, reason="missing effect trace")
     locks = {b["block"] for b in graph["blocks"] if b.get("event") == "mutex-lock" and not b["cleanup"]}
     observed = set()
     for path in trace["paths"]:
-        if not path["returned"] and "backedge" not in path:
+        prefix = not path["returned"] and "backedge" not in path
+        if prefix and not panic_prefixes:
             continue
         blocks = [graph["blocks"][i] for i in path["blocks"]]
+        if prefix and not is_panic_call(blocks[-1]):
+            return dict(report, reason="unknown diverging path")
         events = path["events"]
         held, released, guards = {}, set(), []
         calls = iter(b for b in blocks if b["kind"] in ("call", "drop"))
@@ -180,7 +193,7 @@ def check_mutex_guards(graph):
                                 "std::ops::Deref::deref", "std::ops::DerefMut::deref_mut"):
                             return fail("unmodeled guard borrow")
                         held[arg[1]]["uses"].append(block["block"])
-        if held or next(calls, None) is not None:
+        if (held and not prefix) or next(calls, None) is not None:
             return fail("unreleased mutex at normal boundary")
         paths.append({"blocks": path["blocks"], "guards": guards})
     if not locks or observed != locks:

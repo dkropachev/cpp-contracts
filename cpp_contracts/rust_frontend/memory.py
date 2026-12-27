@@ -23,14 +23,15 @@ def rmw(event, receiver, word, bit):
     raise ValueError("unsupported atomic receiver, ordering, operation or mask")
 
 
-def guarded_paths(graph, *, exclude=None):
+def guarded_paths(graph, *, exclude=None, panic_prefixes=False):
     """Identify guard acquisition, direct borrows and release by event index.
 
     Only exclude paths independently proved infeasible.
     The caller must still interpret the *entire* event sequence. In particular
     a projection obtained through deref_mut must stay inside the critical section.
+    With panic_prefixes, a live guard at a panic boundary has released=None.
     """
-    checked = check_mutex_guards(graph)
+    checked = check_mutex_guards(graph, panic_prefixes=panic_prefixes)
     if checked["status"] != "checked":
         raise ValueError(checked["reason"])
     paths = trace_effects(graph, stop_at_backedge=True)["paths"]
@@ -38,14 +39,15 @@ def guarded_paths(graph, *, exclude=None):
     if exclude is not None:
         paths = [p for p in paths if not exclude(p)]
     for path in paths:
-        if not path["returned"] and "backedge" not in path:
+        if not panic_prefixes and not path["returned"] and "backedge" not in path:
             raise ValueError("incomplete guarded path")
         calls = [i for i in path["blocks"] if graph["blocks"][i]["kind"] in ("call", "drop")]
         indices = [i for i, e in enumerate(path["events"]) if e[0] in ("call", "drop")]
         positions = dict(zip(calls, indices, strict=True))
         path["guards"] = [
             {"mutex": g["mutex"], "acquired": positions[g["lock"]] + 1,
-             "released": positions[g["release"]], "uses": [positions[u] for u in g["uses"]]}
+             "released": positions[g["release"]] if "release" in g else None,
+             "uses": [positions[u] for u in g["uses"]]}
             for g in witnesses[tuple(path["blocks"])]
         ]
     return paths
