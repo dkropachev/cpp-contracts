@@ -31,6 +31,12 @@ source binding, verifies no symlinks redirect evidence or `proof-cache`, and
 compares the retained files and current inputs. This is a freshness check.
 Authentication of historical proof results remains outside its scope.
 
+For scalar checks with default extraction options, the final freshness check
+in each API uses one fresh IR and contract extraction for both components.
+Preservation still captures the AST independently. Each component also
+rechecks its own inputs after running its proof tools. Explicit extraction
+options and other preservation semantics keep separate freshness captures.
+
 `assess_source_scope` prepares an obligation map through the public lifetime
 extraction and typed-contract APIs. It retains the complete fresh IR and typed
 contracts, selected canonical targets, actual source references, supporting

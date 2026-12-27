@@ -10,7 +10,8 @@ from cpp_contracts.executable.codegen.check import implementation_identity as co
 from cpp_contracts.executable.composition.capture import _implementation as composition_identity
 from cpp_contracts.inventory.extract import digest
 from cpp_contracts.preservation.check import (
-    AnTTTools, assess, implementation_identity as preservation_identity, require_current_inputs,
+    AnTTTools, SEMANTICS as SCALAR_SEMANTICS, _validated_source_inputs, assess,
+    implementation_identity as preservation_identity, require_current_inputs,
 )
 from cpp_contracts.runs import Run, load_run
 from cpp_contracts.verification import ProofTools, VerificationError, assess_source_contracts
@@ -409,6 +410,11 @@ def _component_report(directory, source, preservation, targets, before):
     }
 
 
+def _can_share_source_inputs(preservation, options):
+    # Extensions and evidence sinks can change extraction or require separate observations.
+    return not options and preservation.get("semantics") == SCALAR_SEMANTICS
+
+
 def assess_components(source_root, compilation_database, profiles, toolchain_lock,
                       output_directory, tools, *, targets, **options):
     """Run both real source APIs in fresh outputs, retaining their exact scope.
@@ -430,12 +436,16 @@ def assess_components(source_root, compilation_database, profiles, toolchain_loc
             run.directory / "source-preservation", ast_tools, **options)
         report = _component_report(run.directory, source, preservation, targets, before)
         outcome = report["outcome"]
-        current_ir, current_contracts, _ = source_inputs(
-            source_root, compilation_database, profiles, toolchain_lock, **options)
+        paths = source_root, compilation_database, profiles, toolchain_lock
+        shared = _can_share_source_inputs(preservation, options)
+        if shared:
+            current_ir, current_contracts, _ = _validated_source_inputs(preservation, *paths, ast_tools)
+        else:
+            current_ir, current_contracts, _ = source_inputs(*paths, **options)
         if digest({"ir": current_ir, "contracts": current_contracts}) != source["inputs_fingerprint"]:
             raise VerificationError("source inputs changed between pilot component checks")
-        require_current_inputs(preservation, source_root, compilation_database,
-                               profiles, toolchain_lock, ast_tools, **options)
+        if not shared:
+            require_current_inputs(preservation, *paths, ast_tools, **options)
         if before != implementation_identity():
             raise VerificationError("pilot implementation changed during component checking")
         run.add("pilot.json", report)
@@ -472,10 +482,23 @@ def require_current_components(directory, source_root, compilation_database, pro
     if (digest(expected) != digest(artifacts["pilot.json"])
             or manifest["exit_code"] != (2 if expected["outcome"] == "tool-error" else 1)):
         raise VerificationError("pilot component selection, reports or retained files differ")
-    ir, contracts, joined = source_inputs(source_root, compilation_database, profiles, toolchain_lock, **options)
+
+    def source_identity():
+        return tools.identity(json.loads(Path(toolchain_lock).read_text()), proof_scope="source-contracts")
+
+    paths = source_root, compilation_database, profiles, toolchain_lock
+    ast_tools = AnTTTools(tools.antt_root, tools.antt, tools.antt_core, tools.timeout)
+    shared = _can_share_source_inputs(preservation, options)
+    if shared:
+        # Sample the source after tool discovery so edits during discovery are visible.
+        identity = source_identity()
+        ir, contracts, joined = _validated_source_inputs(preservation, *paths, ast_tools)
+    else:
+        ir, contracts, joined = source_inputs(*paths, **options)
     if digest({"ir": ir, "contracts": contracts}) != expected["source_inputs_fingerprint"]:
         raise VerificationError("pilot source/contract/profile/model/toolchain inputs are stale")
-    identity = tools.identity(json.loads(Path(toolchain_lock).read_text()), proof_scope="source-contracts")
+    if not shared:
+        identity = source_identity()
     for target in targets:
         matches = [(p, f) for p in ir["profiles"] if p["id"] == target.profile_id
                    for f in p["functions"] if f["id"] == target.target_id]
@@ -488,9 +511,8 @@ def require_current_components(directory, source_root, compilation_database, pro
         if (digest(binding) != digest(retained["binding"]) or retained["source"] != function["owner"]
                 or retained["annotation_status"] != contract["status"]):
             raise VerificationError("pilot target differs from current source or proof inputs")
-    ast_tools = AnTTTools(tools.antt_root, tools.antt, tools.antt_core, tools.timeout)
-    require_current_inputs(preservation, source_root, compilation_database, profiles,
-                           toolchain_lock, ast_tools, **options)
+    if not shared:
+        require_current_inputs(preservation, *paths, ast_tools, **options)
     if before != implementation_identity():
         raise VerificationError("pilot implementation changed during revalidation")
     return True
