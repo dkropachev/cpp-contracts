@@ -405,3 +405,6 @@ See [Rust reservation and shutdown safety](rust-concurrency.md) for the memory r
 
 See [Notification and repoll](rust-waker.md) for the checked handoff from a
 guarded registration through delivery and resumption of the same wait.
+
+See [Panic freedom and exceptional cleanup](rust-exits.md) for the optional
+exit graphs, exact arithmetic rules and kernel-checked resource cleanup.

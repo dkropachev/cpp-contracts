@@ -70,6 +70,7 @@ def rust_frontend_identity(driver_path=None):
         "driver/src/reader.rs": _file_sha256(REPO_ROOT / "rust/driver/src/reader.rs"),
         "driver/src/effects.rs": _file_sha256(REPO_ROOT / "rust/driver/src/effects.rs"),
         "rust_frontend/collections.py": _file_sha256(here / "collections.py"),
+        "rust_frontend/exits.py": _file_sha256(here / "exits.py"),
         "rust_frontend/effects.py": _file_sha256(here / "effects.py"),
         "rust_frontend/synchronization.py": _file_sha256(here / "synchronization.py"),
         "driver/src/ownership.rs": _file_sha256(REPO_ROOT / "rust/driver/src/ownership.rs"),
@@ -265,6 +266,8 @@ def extract_rust_shared_input(
     target_dir=None,
     force_rebuild=True,
     include_uncontracted=False,
+    exit_roots=(),
+    panic=None,
 ):
     """Run Cargo with our pinned rustc_driver wrapper and return a validated shared bundle.
 
@@ -361,10 +364,15 @@ def extract_rust_shared_input(
         wrapper_env = {
             **run_env,
             "RUSTC_WRAPPER": str(driver_bin),
+            "CPP_CONTRACTS_RUST_EXIT_ROOTS": "\n".join(exit_roots),
             "CPP_CONTRACTS_RUST_EXTRACT_OUT": str(extract_out),
             "CPP_CONTRACTS_RUST_TARGET_CRATE": crate_name,
             "CPP_CONTRACTS_RUST_EXTRACT_NONCE": nonce,
         }
+        if panic is not None:
+            if panic not in ("abort", "unwind"):
+                raise RustExtractionError("expected abort or unwind")
+            wrapper_env[f"CARGO_PROFILE_{profile.upper()}_PANIC"] = panic
         proc = subprocess.run(cargo_cmd, capture_output=True, text=True, env=wrapper_env)
         if proc.returncode != 0:
             raise RustToolError(
@@ -631,6 +639,7 @@ def _scalar_units(raw, *, package, profile, profile_id, include_uncontracted,
                 "reader_paths": fn["reader_paths"],
                 "effects": fn["effects"],
                 "is_async": fn["is_async"],
+                **({"exits": fn["exits"]} if fn.get("exits") else {}),
                 "mutable_parameters": fn["mutable_parameters"],
                 "atomic_event": fn["atomic_event"],
                 "cursor_split": fn["cursor_split"],
