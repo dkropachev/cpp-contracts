@@ -436,6 +436,140 @@ start:
         self.assertFalse(ok2)
         self.assertIn("unmodeled external call", reason2)
 
+        # 3. `ptrtoint` + `add` stack-address laundering -> MUST fail closed!
+        ir_p2i_add = """\
+define i64 @bad_halo_ptrtoint_add() {
+start:
+  %f = alloca [16 x i8], align 8
+  %i = ptrtoint ptr %f to i64
+  %j = add i64 %i, 8
+  ret i64 %j
+}
+"""
+        asm_p2i = "0000000000000000 <bad_halo_ptrtoint_add>:\n       0:\tretq\n"
+        ok3, reason3 = check_halo_elision(ir_p2i_add, asm_p2i, "bad_halo_ptrtoint_add")
+        self.assertFalse(ok3)
+        self.assertIn("escapes", reason3)
+
+        # 4. Aggregate `store { ptr, i64 } %s, ptr @g_leaked` escape -> MUST fail closed!
+        ir_agg = """\
+@g_leaked = global { ptr, i64 } zeroinitializer
+define void @bad_halo_agg_global() {
+start:
+  %f = alloca [16 x i8], align 8
+  %s0 = insertvalue { ptr, i64 } zeroinitializer, ptr %f, 0
+  %s1 = insertvalue { ptr, i64 } %s0, i64 16, 1
+  store { ptr, i64 } %s1, ptr @g_leaked, align 8
+  ret void
+}
+"""
+        asm_agg = "0000000000000000 <bad_halo_agg_global>:\n       0:\tretq\n"
+        ok4, reason4 = check_halo_elision(ir_agg, asm_agg, "bad_halo_agg_global")
+        self.assertFalse(ok4)
+        self.assertIn("escapes", reason4)
+
+        # 5. Real compiled C++23 `store ptr %alloca, ptr @g_leaked` global escape!
+        cpp_global_escape = """\
+#include <cstdint>
+extern "C" {
+    void* g_leaked_frame = nullptr;
+    uint64_t bad_halo_global_escape(uint64_t v) noexcept {
+        uint64_t local_frame = v + 7;
+        g_leaked_frame = &local_frame;
+        return local_frame;
+    }
+}
+"""
+        art_esc = self._compile_mutated("cpp_halo_global_escape", "cpp", cpp_global_escape)
+        ok5, reason5 = check_halo_elision(
+            art_esc.llvm_ir_text, art_esc.disassembly_text, "bad_halo_global_escape"
+        )
+        self.assertFalse(ok5)
+        self.assertIn("escapes", reason5)
+
+    def test_x86_alu_flags_tail_call_and_unwind_propagation(self) -> None:
+        from cpp_contracts.executable.concurrency_lowering.coroutine_lowering import (
+            _SimMem,
+            _parse_llvm_functions,
+            _run_llvm_fn,
+            _run_x86_fn,
+        )
+
+        # 1. Exact unsigned CF on `addb` wrap (0xFF + 1 -> CF=1 -> `jb` taken -> returns 1)
+        #    and signed OF on `incb` (0x7F + 1 -> OF=1, CF preserved!)
+        asm_alu = """\
+0000000000000000 <alu_probe>:
+       0:\tmovb\t$0xff, %al
+       2:\taddb\t$0x1, %al
+       4:\tjb\t0xa <alu_probe+0xa>
+       6:\txorl\t%eax, %eax
+       8:\tretq
+       a:\tmovb\t$0x7f, %cl
+       c:\tincb\t%cl
+       e:\tjge\t0x14 <alu_probe+0x14>
+      10:\txorl\t%eax, %eax
+      12:\tretq
+      14:\tmovl\t$0x1, %eax
+      19:\tretq
+"""
+        tr_alu = _run_x86_fn(asm_alu, "alu_probe", [], _SimMem(), wake_symbol="__none__")
+        self.assertEqual(tr_alu.outcome, "return")
+        self.assertEqual(tr_alu.ret_val[1], 1)
+
+        # 2. Tail-call `jmp` to external alloc MUST return immediately (never fall through to `movl $0xbad, %eax`!)
+        asm_tail = """\
+0000000000000000 <tail_probe>:
+       0:\tmovl\t$0x20, %edi
+       5:\tjmp\t0xa <tail_probe+0xa>
+\t\t0000000000000006:  R_X86_64_PLT32\t_Znwm-0x4
+       a:\tmovl\t$0xbad, %eax
+       f:\tretq
+"""
+        tr_tail = _run_x86_fn(asm_tail, "tail_probe", [], _SimMem(), wake_symbol="__none__")
+        self.assertEqual(tr_tail.outcome, "return")
+        self.assertEqual(tr_tail.ret_val[0], "ptr")
+
+        # 3. Callee `unwind` propagation in both `_run_llvm_fn` and `_run_x86_fn`!
+        ir_unw = """\
+define void @inner_unw() {
+start:
+  invoke void @may_throw() to label %ok unwind label %lp
+ok:
+  ret void
+lp:
+  %e = landingpad { ptr, i32 } cleanup
+  resume { ptr, i32 } %e
+}
+define i64 @outer_unw() {
+start:
+  call void @inner_unw()
+  ret i64 99
+}
+"""
+        funcs = _parse_llvm_functions(ir_unw)
+        tr_ir = _run_llvm_fn(funcs, "outer_unw", [], _SimMem(), unwind_hook="may_throw", force_unwind=True)
+        self.assertEqual(tr_ir.outcome, "unwind")
+        self.assertTrue(tr_ir.unwound)
+
+        asm_unw = """\
+0000000000000000 <inner_unw>:
+       0:\tcallq\t0x5 <inner_unw+0x5>
+\t\t0000000000000001:  R_X86_64_PLT32\tmay_throw-0x4
+       5:\tretq
+       6:\tcallq\t0xb <inner_unw+0xb>
+\t\t0000000000000007:  R_X86_64_PLT32\t_Unwind_Resume-0x4
+
+0000000000000010 <outer_unw>:
+      10:\tcallq\t0x0 <inner_unw>
+      15:\tmovl\t$0x63, %eax
+      1a:\tretq
+"""
+        tr_x86 = _run_x86_fn(
+            asm_unw, "outer_unw", [], _SimMem(), wake_symbol="__none__", unwind_hook="may_throw", force_unwind=True
+        )
+        self.assertEqual(tr_x86.outcome, "unwind")
+        self.assertTrue(tr_x86.unwound)
+
     def test_compiled_rust_saved_loan_corruption_rejected(self) -> None:
         bad_src = RUST_CONCURRENCY_FIXTURE.replace(
             "(*fut).state = 2; // Suspended",

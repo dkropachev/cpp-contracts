@@ -1029,11 +1029,15 @@ def _run_x86_fn(
 
             if m in {"incb", "incw", "incl", "incq"}:
                 bits = {"incb": 8, "incw": 16, "incl": 32, "incq": 64}[m]
+                mask = (1 << bits) - 1
+                sign_bit = 1 << (bits - 1)
                 cur_u = _x86_to_uint(_read_op(ops, bits), bits)
-                res = (cur_u + 1) & ((1 << bits) - 1)
+                res = (cur_u + 1) & mask
                 _write_op(ops, bits, ("int", res, bits))
                 flags["ZF"] = 1 if res == 0 else 0
-                flags["SF"] = 1 if (res & (1 << (bits - 1))) else 0
+                flags["SF"] = 1 if (res & sign_bit) else 0
+                flags["OF"] = 1 if cur_u == (sign_bit - 1) else 0
+                # x86-64 `inc` preserves CF!
                 pc += 1
                 continue
 
@@ -1046,15 +1050,21 @@ def _run_x86_fn(
                     delta = _signed_val(sv[1], 64)
                     new_off = dv[2] + (delta if m == "addq" else -delta)
                     _write_op(dst, 64, ("ptr", dv[1], new_off))
+                elif m.startswith("sub"):
+                    res = _set_sub_flags(dv, sv, bits)
+                    _write_op(dst, bits, ("int", res, bits))
                 else:
                     du = _x86_to_uint(dv, bits)
                     su = _x86_to_uint(sv, bits)
                     mask = (1 << bits) - 1
-                    res = ((du + su) if m.startswith("add") else (du - su)) & mask
+                    sign_bit = 1 << (bits - 1)
+                    total = du + su
+                    res = total & mask
                     _write_op(dst, bits, ("int", res, bits))
                     flags["ZF"] = 1 if res == 0 else 0
-                    flags["SF"] = 1 if (res & (1 << (bits - 1))) else 0
-                    flags["CF"] = 1 if (m.startswith("sub") and du < su) else 0
+                    flags["CF"] = 1 if total > mask else 0
+                    flags["SF"] = 1 if (res & sign_bit) else 0
+                    flags["OF"] = 1 if (((~(du ^ su)) & (du ^ res)) & sign_bit) else 0
                 pc += 1
                 continue
 
@@ -1125,10 +1135,6 @@ def _run_x86_fn(
                 elif target_sym in HEAP_FREE_SYMBOLS:
                     trace.heap_frees += 1
                     mem.free(regs["rdi"])
-                    if not is_call:
-                        trace.outcome = "return"
-                        trace.ret_val = regs["rax"]
-                        return trace
                 elif "_Unwind_Resume" in target_sym:
                     trace.outcome = "unwind"
                     trace.unwound = True
@@ -1138,12 +1144,13 @@ def _run_x86_fn(
                 elif "__cxa_end_catch" in target_sym:
                     pass
                 elif wake_symbol in target_sym:
-                    if not is_call:
-                        trace.outcome = "return"
-                        trace.ret_val = regs["rax"]
-                        return trace
+                    pass
                 elif unwind_hook and unwind_hook in target_sym:
                     if force_unwind:
+                        if not is_call:
+                            trace.outcome = "unwind"
+                            trace.unwound = True
+                            return trace
                         lp_candidates = [a for a in x86_info.landingpad_addrs if a > ins.addr]
                         if not lp_candidates:
                             raise _EvalError(f"no x86-64 unwind landingpad found after {ins.raw!r}")
@@ -1166,14 +1173,27 @@ def _run_x86_fn(
                     )
                     if sub.outcome in {"loop", "error"}:
                         return sub
+                    if sub.outcome == "unwind":
+                        if is_call:
+                            lp_candidates = [a for a in x86_info.landingpad_addrs if a > ins.addr]
+                            if lp_candidates:
+                                trace.unwound = True
+                                regs["rax"] = ("exn", 1, 0)
+                                pc = addr_to_idx[lp_candidates[0]]
+                                continue
+                        trace.outcome = "unwind"
+                        trace.unwound = True
+                        return trace
                     if sub.ret_val is not None:
                         regs["rax"] = sub.ret_val
-                    if not is_call:
-                        trace.outcome = "return"
-                        trace.ret_val = regs["rax"]
-                        return trace
                 else:
                     raise _EvalError(f"unmodeled external x86-64 call to {target_sym!r}")
+
+                # Tail-call `jmp <ext_sym>` NEVER falls through to `pc + 1`!
+                if not is_call:
+                    trace.outcome = "return"
+                    trace.ret_val = regs["rax"]
+                    return trace
 
                 pc += 1
                 continue
@@ -1668,10 +1688,23 @@ def _run_llvm_fn(
                             max_steps=max_steps,
                             _trace=trace,
                         )
-                        if dest and sub.ret_val is not None:
-                            env[dest] = sub.ret_val
                         if sub.outcome in {"loop", "error"}:
                             return sub
+                        if sub.outcome == "unwind":
+                            if ckind == "invoke":
+                                m_inv = re.search(r"to\s+label\s+%([^\s]+)\s+unwind\s+label\s+%([^\s]+)", tail)
+                                if not m_inv:
+                                    raise _EvalError(f"malformed invoke terminator in @{fn_name}: {line}")
+                                trace.unwound = True
+                                prev = cur
+                                cur = m_inv.group(2)
+                                jumped = True
+                                break
+                            trace.outcome = "unwind"
+                            trace.unwound = True
+                            return trace
+                        if dest and sub.ret_val is not None:
+                            env[dest] = sub.ret_val
                     else:
                         raise _EvalError(f"unmodeled external LLVM IR call @{callee} in @{fn_name}")
 
@@ -1862,46 +1895,82 @@ def analyze_ir_function_cfg(
             ):
                 ext_calls_ir.append(callee)
 
-    # Fixed-point taint propagation from all `alloca`s through GEP, bitcast, ptrtoint,
-    # inttoptr, phi, select, insertvalue, extractvalue, and local alloca store/load!
+    # Fixed-point taint propagation from all `alloca`s through GEP, casts, pointer/integer
+    # arithmetic, bitwise ops, phi/select/aggregates, and local alloca store/load; detects
+    # ANY escape to `@global`, parameter/heap pointers, aggregate stores, `ret`, or calls!
     tainted: set[str] = set(allocas)
     tainted_slots: set[str] = set()
     has_stack_escape_ir = False
 
-    prop_op_re = re.compile(
-        r"^(%[^\s=]+)\s*=\s*(?:getelementptr|bitcast|addrspacecast|ptrtoint|inttoptr|freeze|phi|select|insertvalue|extractvalue)\b(.*)$"
-    )
-    store_taint_re = re.compile(r"^store\s+(?:atomic\s+)?(?:volatile\s+)?\S+\s+([^,]+),\s*ptr\s+(%[^\s,]+)")
+    assign_re = re.compile(r"^(%[^\s=]+)\s*=\s*([a-zA-Z0-9_.]+)\b(.*)$")
     load_taint_re = re.compile(r"^(%[^\s=]+)\s*=\s*load\b.*,\s*ptr\s+(%[^\s,]+)")
+
+    def _split_top_level_commas(text: str) -> list[str]:
+        parts: list[str] = []
+        depth = 0
+        buf: list[str] = []
+        for ch in text:
+            if ch in "([{<":
+                depth += 1
+                buf.append(ch)
+            elif ch in ")]}>":
+                depth = max(0, depth - 1)
+                buf.append(ch)
+            elif ch == "," and depth == 0:
+                parts.append("".join(buf).strip())
+                buf = []
+            else:
+                buf.append(ch)
+        tail = "".join(buf).strip()
+        if tail:
+            parts.append(tail)
+        return parts
 
     changed = True
     while changed:
         changed = False
         for code in all_code_lines:
-            m_prop = prop_op_re.match(code)
-            if m_prop:
-                dst, rhs = m_prop.group(1), m_prop.group(2)
-                if dst not in tainted and any(tok in tainted for tok in ssa_tok_re.findall(rhs)):
-                    tainted.add(dst)
-                    changed = True
-                continue
-            m_st = store_taint_re.match(code)
-            if m_st:
-                val_part, dst_ptr = m_st.group(1), m_st.group(2)
-                if any(tok in tainted for tok in ssa_tok_re.findall(val_part)):
-                    if dst_ptr in allocas:
-                        if dst_ptr not in tainted_slots:
-                            tainted_slots.add(dst_ptr)
-                            changed = True
-                    else:
-                        has_stack_escape_ir = True
-                continue
+            # 1. `load` only propagates taint if loading from a `tainted_slots` alloca!
             m_ld = load_taint_re.match(code)
             if m_ld:
                 dst, src_ptr = m_ld.group(1), m_ld.group(2)
                 if src_ptr in tainted_slots and dst not in tainted:
                     tainted.add(dst)
                     changed = True
+                continue
+
+            # 2. `store` (including aggregate types `{ ptr, i64 }` and `@global` / const-expr destinations!)
+            if code.startswith("store "):
+                rest = re.sub(r"^store\s+(?:atomic\s+)?(?:volatile\s+)?", "", code)
+                parts = _split_top_level_commas(rest)
+                if len(parts) >= 2:
+                    val_part, dst_part = parts[0], parts[1]
+                    if any(tok in tainted for tok in ssa_tok_re.findall(val_part)):
+                        m_dst = re.match(r"^ptr\s+([^\s,]+)$", dst_part.strip())
+                        dst_tok = m_dst.group(1) if m_dst else None
+                        if dst_tok is not None and dst_tok in allocas:
+                            if dst_tok not in tainted_slots:
+                                tainted_slots.add(dst_tok)
+                                changed = True
+                        else:
+                            has_stack_escape_ir = True
+                continue
+
+            # 3. `cmpxchg` / `atomicrmw` writing a tainted value always escapes!
+            if re.match(r"^(?:%[^\s=]+\s*=\s*)?(?:cmpxchg|atomicrmw)\b", code):
+                if any(tok in tainted for tok in ssa_tok_re.findall(code)):
+                    has_stack_escape_ir = True
+                continue
+
+            # 4. Conservative taint propagation across ALL other SSA ops
+            #    (GEP, casts, ptrtoint/inttoptr, add/sub/mul/div/rem/and/or/xor/shifts, phi, select, aggregates, etc.)
+            m_asgn = assign_re.match(code)
+            if m_asgn:
+                dst, op, rhs = m_asgn.group(1), m_asgn.group(2), m_asgn.group(3)
+                if op not in {"alloca", "load", "call", "invoke"}:
+                    if dst not in tainted and any(tok in tainted for tok in ssa_tok_re.findall(rhs)):
+                        tainted.add(dst)
+                        changed = True
 
     # Check if ANY tainted pointer escapes via `ret` or non-lifetime/debug `call`/`invoke`!
     if tainted:
