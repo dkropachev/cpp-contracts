@@ -183,6 +183,11 @@ conversion templates.
 | `source_fingerprint`, `dependency_fingerprint` | Conservative source and transitive-input hashes. |
 | `profile_visibility` | Visible/absent for inventoried profiles; otherwise the profile's explicit status. |
 
+For each function declaration, the inventory resolves each distinct filename
+once across the expansion location, spelling location and both range endpoints.
+Each location retains its own line, column and byte offset. Scope checks and
+subsequent declarations resolve their paths independently.
+
 Exception-specification values follow Clang's `CXCursor_ExceptionSpecificationKind`:
 0 none, 1 dynamic-empty, 2 dynamic, 3 MS-any, 4 basic `noexcept`, 5 computed
 `noexcept`, 6 unevaluated, 7 uninstantiated, 8 unparsed and 9 no-throw; -1 means

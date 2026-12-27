@@ -80,8 +80,15 @@ class Source:
 
         return ANONYMOUS_LOCATION.sub(location, value)
 
-    def location(self, location):
-        return {**location, "file": self.path(location["file"]) if location["file"] else None}
+    def location(self, location, *, paths=None):
+        filename = location["file"]
+        if not filename:
+            return {**location, "file": None}
+        if paths is None:
+            return {**location, "file": self.path(filename)}
+        if filename not in paths:
+            paths[filename] = self.path(filename)
+        return {**location, "file": paths[filename]}
 
     def exclusion(self, filename):
         if not filename:
@@ -104,10 +111,10 @@ class Source:
         path = self.absolute(filename).resolve(strict=True)
         return {"path": self.path(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
 
-    def extent(self, clang, cursor):
+    def extent(self, clang, cursor, *, paths=None):
         extent = clang.getCursorExtent(cursor)
-        return {"begin": self.location(clang.location(clang.getRangeStart(extent))),
-                "end": self.location(clang.location(clang.getRangeEnd(extent)))}
+        return {"begin": self.location(clang.location(clang.getRangeStart(extent)), paths=paths),
+                "end": self.location(clang.location(clang.getRangeEnd(extent)), paths=paths)}
 
 
 def _constraint_key(clang, cursor, source):
@@ -551,9 +558,11 @@ def _function(clang, cursor, source, macros, is_lambda=False):
     identifier, usr, contexts = _identity(clang, cursor, source)
     kind = clang.kind(cursor)
     name = clang.string(clang.getCursorSpelling(cursor))
-    location = source.location(clang.location(clang.getCursorLocation(cursor)))
-    spelling = source.location(clang.location(clang.getCursorLocation(cursor), spelling=True))
-    extent = source.extent(clang, cursor)
+    # Share only display paths within this declaration. A later cursor can see a retargeted symlink.
+    paths = {}
+    location = source.location(clang.location(clang.getCursorLocation(cursor)), paths=paths)
+    spelling = source.location(clang.location(clang.getCursorLocation(cursor), spelling=True), paths=paths)
+    extent = source.extent(clang, cursor, paths=paths)
     type_ = clang.getCursorType(cursor)
     source_type = _source_type(clang, cursor, source)
     parameters = []
