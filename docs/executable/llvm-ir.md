@@ -67,13 +67,14 @@ The checked correspondence relation explicitly supports:
 - **Target & layout**: Explicit `target triple` and `target datalayout` (exact match required), little/big-endian scalar types (`i1`..`i128`, opaque `ptr`), arrays, standard and packed structs, named struct types, and enum discriminant tag offset/width encodings.
 - **Calling conventions & ABI**: Exact calling convention match (`ccc`, etc.), return and parameter types, and UB-introducing attributes (`align N`, `nonnull`, `noalias`, `dereferenceable(N)`, `noundef`, `readonly`) each checked against proven source preconditions.
 - **Poison / UB & overflow flags**:
-  - `add`, `sub`, `mul`, `udiv`, `sdiv`, `urem`, `srem`, `shl`, `lshr`, `ashr`, `and`, `or`, `xor`, `trunc`
-  - Every `nuw`, `nsw`, `exact`, and `disjoint` flag MUST be justified by an explicit `ArithmeticRule` with a source precondition (e.g., `len < cap` justifying `add nuw i64 %len, 1`). Any unjustified flag on wrapping arithmetic fails closed as `violated`.
+  - `add`, `sub`, `mul`, `and`, `or`, `xor`, `trunc`
+  - Every `nuw`, `nsw`, `exact`, and `disjoint` flag MUST be justified by an explicit `ArithmeticRule` with a source precondition AND verified at its execution site under active path conditions (e.g., `len < cap` justifying `add nuw i64 %len, 1`). Any unjustified flag fails closed as `violated`.
+  - Immediate-UB division/remainder (`udiv`, `sdiv`, `urem`, `srem`) and poison-on-overshift opcodes (`shl`, `lshr`, `ashr`) are excluded and fail closed as `unsupported`.
 - **GEP, memory, alignment & provenance**:
   - `alloca`, `load`, `store`, `getelementptr` (`inbounds`, `nuw`, `nusw`), `icmp`, `zext`, `sext`, `trunc`, `bitcast`, `select`, `phi`, `br`, `switch`, `extractvalue`, `insertvalue`, `ret`, `unreachable`
-  - Every load/store and parameter `align N` must be a positive power of two dividing the source-guaranteed alignment.
-  - Read-only `ptrtoint` for debug null-pointer assertions is tracked; `inttoptr` provenance laundering is rejected (`unsupported`).
-- **Modeled LLVM intrinsics**: `llvm.lifetime.start.*`, `llvm.lifetime.end.*`, `llvm.expect.*`, `llvm.uadd.with.overflow.*`, `llvm.sadd.with.overflow.*`, `llvm.usub.with.overflow.*`, `llvm.ssub.with.overflow.*` (each additionally gated by `SourceFunctionSpec.allowed_intrinsics`).
+  - Every load/store and parameter `align N` must be a positive power of two dividing the source-guaranteed alignment; every `struct_ptr`/`stack_slot` load/store must lie within `alloc_size`; every `buffer_data` load/store/GEP must be dominated by the required bounds guard.
+  - Full-pointer-width `ptrtoint` for debug null-pointer assertions (`icmp eq/ne i<ptr_width> (ptrtoint p), 0`) is tracked; `inttoptr` provenance laundering is rejected (`unsupported`).
+- **Modeled LLVM intrinsics**: `llvm.lifetime.start.*`, `llvm.lifetime.end.*`, `llvm.expect.*`, `llvm.uadd.with.overflow.*`, `llvm.usub.with.overflow.*` (each additionally gated by `SourceFunctionSpec.allowed_intrinsics`). Signed `llvm.sadd.with.overflow.*` and `llvm.ssub.with.overflow.*` fail closed as `unsupported`.
 - **Debug panic helpers**: Rust `-O0` panicking helpers (`core::panicking::panic*`) are permitted *only* when proven unreachable on all admitted states; reaching a panic on any admitted state is `violated`.
 - **Inlined & split functions**: Inlined callees (`!DILocation(..., inlinedAt: ...)`) and outlined/cold split fragments (`.cold`, `.part.*`, `.llvm.*`, `.resume`, `.destroy`) are extracted and checked against explicit `allowed_inlined_callees` / `allowed_split_fragments`; untracked inlining or splitting fails closed as `unsupported`.
 

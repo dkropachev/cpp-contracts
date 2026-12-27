@@ -274,20 +274,20 @@ class TestFailClosedNegativeControls(unittest.TestCase):
             self.assertEqual(res.overall_outcome, "violated")
             self.assertTrue(any(f"`{flag}`" in v for v in res.violations))
 
-        # Inject `exact` on a shift without divisibility/zero-low-bits precondition
-        shift_ll = f"""\
+        # Inject `disjoint` poison flag on `or` without disjoint-bits precondition
+        or_ll = f"""\
 target datalayout = "{X86_64_LINUX_DATALAYOUT}"
 target triple = "{X86_64_LINUX_TRIPLE}"
 define i64 @scalar_convert_add(i32 noundef %a, i32 noundef %b) {{
 start:
-  %q = lshr exact i32 %a, 1
+  %q = or disjoint i32 %a, %b
   %r = zext i32 %q to i64
   ret i64 %r
 }}
 """
-        res_exact = check_correspondence(spec, parse_llvm_ir(shift_ll))
-        self.assertEqual(res_exact.llvm_refinement, "violated")
-        self.assertTrue(any("`exact`" in v for v in res_exact.violations))
+        res_disjoint = check_correspondence(spec, parse_llvm_ir(or_ll))
+        self.assertEqual(res_disjoint.llvm_refinement, "violated")
+        self.assertTrue(any("`disjoint`" in v for v in res_disjoint.violations))
 
     def test_negative_alter_struct_field_offset_and_gep_index(self):
         # 1. Alter byte offset 8 -> 12 in -O2 IR
@@ -779,7 +779,7 @@ ok:
         self.assertEqual(res_undef.llvm_refinement, "violated")
         self.assertTrue(any("undef" in v for v in res_undef.violations))
 
-        # 4. shl nuw unjustified -> violated
+        # 4. shift opcodes (`shl`/`lshr`/`ashr`) fail closed as unsupported (poison on overshift)
         shl_ll = f"""\
 target datalayout = "{X86_64_LINUX_DATALAYOUT}"
 target triple = "{X86_64_LINUX_TRIPLE}"
@@ -791,8 +791,7 @@ start:
 }}
 """
         res_shl = check_correspondence(scalar_convert_add_spec("rust", "release"), parse_llvm_ir(shl_ll))
-        self.assertEqual(res_shl.llvm_refinement, "violated")
-        self.assertTrue(any("`nuw`" in v for v in res_shl.violations))
+        self.assertEqual(res_shl.llvm_refinement, "unsupported")
 
     def test_ub_return_attrs_param_attrs_and_metadata_rejected(self):
         spec_sc = scalar_convert_add_spec("rust", "release")
@@ -1315,6 +1314,185 @@ start:
                 ok_t, reason_t = validate_preservation_evidence(tampered)
                 self.assertFalse(ok_t)
                 self.assertIn("correspondence_fingerprint", reason_t)
+
+
+class TestAdversarialCycle3Regressions(unittest.TestCase):
+    """Dedicated adversarial regression tests for all Cycle 3 review findings."""
+
+    def test_direct_constant_load_on_slice_data_before_bounds_check_rejected(self):
+        # `%spec_ub = load i8, ptr %0, align 1` directly on slice_data before `idx < len`!
+        spec_load_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+define dso_local range(i32 -1, 256) i32 @slice_lookup(ptr readonly captures(none) %0, i64 %1, i64 noundef %2) {{
+  %spec_ub = load i8, ptr %0, align 1
+  %4 = icmp ult i64 %2, %1
+  br i1 %4, label %5, label %9
+5:
+  %6 = getelementptr inbounds nuw i8, ptr %0, i64 %2
+  %7 = load i8, ptr %6, align 1
+  %8 = zext i8 %7 to i32
+  br label %9
+9:
+  %10 = phi i32 [ %8, %5 ], [ -1, %3 ]
+  ret i32 %10
+}}
+"""
+        res = check_correspondence(slice_lookup_spec("cpp", "release"), parse_llvm_ir(spec_load_ll))
+        self.assertEqual(res.llvm_refinement, "violated")
+        self.assertTrue(any("speculative/unguarded byte_load" in v for v in res.violations))
+
+    def test_constant_gep_on_buffer_data_and_nonnull_downgrade_on_arbitrary_offset(self):
+        # 1. Constant non-zero GEP on slice_data before bounds check -> violated!
+        const_gep_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+define dso_local range(i32 -1, 256) i32 @slice_lookup(ptr readonly captures(none) %0, i64 %1, i64 noundef %2) {{
+  %bad_gep = getelementptr inbounds i8, ptr %0, i64 4
+  %4 = icmp ult i64 %2, %1
+  br i1 %4, label %5, label %9
+5:
+  %6 = getelementptr inbounds nuw i8, ptr %0, i64 %2
+  %7 = load i8, ptr %6, align 1
+  %8 = zext i8 %7 to i32
+  br label %9
+9:
+  %10 = phi i32 [ %8, %5 ], [ -1, %3 ]
+  ret i32 %10
+}}
+"""
+        res_cg = check_correspondence(slice_lookup_spec("cpp", "release"), parse_llvm_ir(const_gep_ll))
+        self.assertEqual(res_cg.llvm_refinement, "violated")
+
+        # 2. `(b->ptr - 8) == null` panic branch MUST NOT be pruned by nonnull_kind propagation!
+        neg_off_null_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+declare void @_RNvNtCshsQAVp5ESaY_4core9panicking30panic_null_pointer_dereference()
+define noundef i1 @buf_append(ptr noalias nofree noundef align 8 captures(none) dereferenceable(24) %b, i8 noundef zeroext %val) {{
+start:
+  %0 = getelementptr inbounds nuw i8, ptr %b, i64 8
+  %_4 = load i64, ptr %0, align 8
+  %1 = getelementptr inbounds nuw i8, ptr %b, i64 16
+  %_5 = load i64, ptr %1, align 8
+  %_3 = icmp ult i64 %_4, %_5
+  br i1 %_3, label %bb1, label %bb3
+bb1:
+  %_7 = load ptr, ptr %b, align 8
+  %shifted = getelementptr i8, ptr %_7, i64 -8
+  %pi = ptrtoint ptr %shifted to i64
+  %is_null = icmp eq i64 %pi, 0
+  br i1 %is_null, label %panic, label %ok
+panic:
+  call void @_RNvNtCshsQAVp5ESaY_4core9panicking30panic_null_pointer_dereference()
+  unreachable
+ok:
+  %_6 = getelementptr inbounds nuw i8, ptr %_7, i64 %_4
+  store i8 %val, ptr %_6, align 1
+  %2 = add nuw i64 %_4, 1
+  store i64 %2, ptr %0, align 8
+  br label %bb3
+bb3:
+  ret i1 %_3
+}}
+"""
+        res_neg = check_correspondence(buf_append_spec("rust", "release"), parse_llvm_ir(neg_off_null_ll))
+        self.assertEqual(res_neg.llvm_refinement, "violated")
+        self.assertTrue(any("reaches panic" in v for v in res_neg.violations))
+
+    def test_shift_overshift_poison_and_branch_on_poison_rejected(self):
+        spec = scalar_convert_add_spec("rust", "release")
+        for op in ("shl", "lshr", "ashr"):
+            overshift_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+define i64 @scalar_convert_add(i32 noundef %a, i32 noundef %b) {{
+start:
+  %p = {op} i32 %a, 32
+  %c = icmp eq i32 %p, 0
+  %s = add i32 %a, %b
+  %r = zext i32 %s to i64
+  %sel = select i1 %c, i64 %r, i64 %r
+  ret i64 %sel
+}}
+"""
+            res = check_correspondence(spec, parse_llvm_ir(overshift_ll))
+            self.assertEqual(res.llvm_refinement, "unsupported", f"expected {op} overshift to fail closed")
+
+    def test_out_of_bounds_struct_and_stack_alloca_load_store_rejected(self):
+        # 1. `load i128, ptr %1, align 8` at ByteBuf+16 (reads 16 bytes -> past dereferenceable(24)!)
+        oob_struct_ll = SAMPLE_BUF_RUST_O2_LL.replace(
+            "%_5 = load i64, ptr %1, align 8, !noundef !5",
+            "%_5w = load i128, ptr %1, align 8, !noundef !5\n  %_5 = trunc i128 %_5w to i64",
+        )
+        res_oob_s = check_correspondence(buf_append_spec("rust", "release"), parse_llvm_ir(oob_struct_ll))
+        self.assertEqual(res_oob_s.llvm_refinement, "violated")
+        self.assertTrue(any("out-of-bounds load" in v for v in res_oob_s.violations))
+
+        # 2. `alloca i8, align 8` + `store i64 0, ptr %slot, align 8` (writes 8 bytes into 1-byte stack slot!)
+        oob_stack_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+define i64 @scalar_convert_add(i32 noundef %a, i32 noundef %b) {{
+start:
+  %slot = alloca i8, align 8
+  store i64 0, ptr %slot, align 8
+  %s = add i32 %a, %b
+  %r = zext i32 %s to i64
+  ret i64 %r
+}}
+"""
+        res_oob_stack = check_correspondence(scalar_convert_add_spec("rust", "release"), parse_llvm_ir(oob_stack_ll))
+        self.assertEqual(res_oob_stack.llvm_refinement, "violated")
+        self.assertTrue(any("out-of-bounds store" in v for v in res_oob_stack.violations))
+
+    def test_ptrtoint_to_i1_does_not_falsely_prune_panic_branch(self):
+        # `ptrtoint ptr %slot to i1` tests the LSB of an align-1 stack slot, NOT nullness!
+        p2i_i1_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+declare void @_RNvNtCshsQAVp5ESaY_4core9panicking30panic_null_pointer_dereference()
+define i64 @scalar_convert_add(i32 noundef %a, i32 noundef %b) {{
+start:
+  %slot = alloca i8, align 1
+  %lsb = ptrtoint ptr %slot to i1
+  br i1 %lsb, label %panic, label %ok
+panic:
+  call void @_RNvNtCshsQAVp5ESaY_4core9panicking30panic_null_pointer_dereference()
+  unreachable
+ok:
+  %s = add i32 %a, %b
+  %r = zext i32 %s to i64
+  ret i64 %r
+}}
+"""
+        res = check_correspondence(scalar_convert_add_spec("rust", "release"), parse_llvm_ir(p2i_i1_ll))
+        self.assertEqual(res.llvm_refinement, "violated")
+        self.assertTrue(any("reaches panic" in v for v in res.violations))
+
+    def test_validate_preservation_evidence_rejects_inconsistent_proved_when_source_unproved(self):
+        if not TOOLCHAIN_AVAILABLE:
+            return
+        from cpp_contracts.executable.llvm_ir import compute_evidence_fingerprint
+
+        spec = scalar_convert_add_spec("rust", "release")  # source_correspondence_status = "unproved"
+        mod = parse_llvm_ir(SAMPLE_SCALAR_O2_LL)
+        res = check_correspondence(spec, mod)
+        with tempfile.TemporaryDirectory(prefix="llvm-m2-stage-") as tmp:
+            gen = generate_antt_obligations(res, spec, Path(tmp) / "ok")
+            rec = verify_antt_obligations(gen, container_image=CONTAINER_IMAGE)
+            attached = attach_dual_kernel_replay(res, rec, spec, mod)
+            self.assertEqual(attached["source_correspondence"], "unproved")
+            self.assertEqual(attached["overall_outcome"], "conditional")
+            self.assertTrue(validate_preservation_evidence(attached)[0])
+
+            # Forge overall_outcome="proved" with recomputed evidence_fingerprint while source_correspondence="unproved"!
+            forged = copy.deepcopy(attached)
+            forged["overall_outcome"] = "proved"
+            forged["evidence_fingerprint"] = compute_evidence_fingerprint(forged)
+            ok_f, reason_f = validate_preservation_evidence(forged)
+            self.assertFalse(ok_f)
+            self.assertIn("inconsistent stage separation", reason_f)
 
 
 @unittest.skipUnless(TOOLCHAIN_AVAILABLE, "pinned Clang/rustc/AnTT toolchain container unavailable")

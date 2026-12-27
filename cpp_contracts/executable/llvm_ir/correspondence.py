@@ -77,10 +77,11 @@ MODELED_INTRINSIC_PREFIXES = (
     "llvm.usub.with.overflow.",
 )
 
-# Immediate-UB division/remainder opcodes (udiv/sdiv/urem/srem) are excluded and fail closed as unsupported.
+# Immediate-UB division/remainder (udiv/sdiv/urem/srem) and poison-on-overshift
+# opcodes (shl/lshr/ashr) are excluded and fail closed as unsupported.
 SUPPORTED_OPCODES = frozenset({
     "add", "sub", "mul",
-    "shl", "lshr", "ashr", "and", "or", "xor",
+    "and", "or", "xor",
     "icmp", "zext", "sext", "trunc", "bitcast", "ptrtoint",
     "alloca", "load", "store", "getelementptr",
     "br", "switch", "phi", "select",
@@ -289,6 +290,15 @@ def validate_preservation_evidence(evidence: dict[str, Any]) -> tuple[bool, str]
         )
     if evidence.get("overall_outcome") not in {"proved", "conditional"}:
         return False, f"overall_outcome={evidence.get('overall_outcome')!r} is not proved/conditional"
+    # Enforce strict stage-separation consistency: overall_outcome == "proved" requires source_correspondence == "proved"!
+    src_corr = evidence.get("source_correspondence")
+    expected_overall = "proved" if src_corr == "proved" else "conditional"
+    if evidence.get("overall_outcome") != expected_overall:
+        return (
+            False,
+            f"inconsistent stage separation: source_correspondence={src_corr!r} requires "
+            f"overall_outcome={expected_overall!r}, got {evidence.get('overall_outcome')!r}",
+        )
     if evidence.get("llvm_refinement") != "proved":
         return False, f"llvm_refinement is {evidence.get('llvm_refinement')!r}, not 'proved'"
     if evidence.get("dual_kernel_replay") != "proved":
@@ -1628,6 +1638,19 @@ def check_correspondence(
                             struct_name=origin.struct_name,
                             alloc_size=origin.alloc_size,
                         )
+                    elif origin.role == "buffer_data":
+                        if total_off != 0:
+                            msg = (
+                                f"unjustified constant non-zero GEP offset {total_off} on buffer_data at {loc}"
+                            )
+                            violations.append(msg)
+                            obligations.append(ObligationRecord("gep", "violated", loc, msg))
+                        ptr_origins[inst.dest] = _PtrOrigin(
+                            role="buffer_data",
+                            base_name=origin.base_name,
+                            offset_bytes=total_off,
+                            guaranteed_align=gep_rule.element_stride_bytes,
+                        )
                 else:
                     if not gep_rule.allow_dynamic_index:
                         msg = f"unexpected dynamic GEP on role {origin.role!r} at {loc}"
@@ -1682,6 +1705,19 @@ def check_correspondence(
                     continue
                 req_align = inst.operands["align"] or val_layout.abi_align_bytes
                 observed_alignments.append((loc, origin.guaranteed_align, req_align))
+                if origin.role in {"struct_ptr", "stack_slot"}:
+                    if (
+                        origin.offset_bytes is None
+                        or origin.alloc_size is None
+                        or origin.offset_bytes < 0
+                        or origin.offset_bytes + val_layout.size_bytes > origin.alloc_size
+                    ):
+                        msg = (
+                            f"out-of-bounds store of {val_layout.size_bytes} bytes at {ptr_name} "
+                            f"({origin.role} offset={origin.offset_bytes}, alloc_size={origin.alloc_size}) at {loc}"
+                        )
+                        violations.append(msg)
+                        obligations.append(ObligationRecord("layout", "violated", loc, msg))
                 if not alignment_divides(origin.guaranteed_align, req_align):
                     msg = (
                         f"unjustified store align {req_align} on {ptr_name} ({origin.role}): "
@@ -1730,6 +1766,19 @@ def check_correspondence(
                     continue
                 req_align = inst.operands["align"] or load_layout.abi_align_bytes
                 observed_alignments.append((loc, origin.guaranteed_align, req_align))
+                if origin.role in {"struct_ptr", "stack_slot"}:
+                    if (
+                        origin.offset_bytes is None
+                        or origin.alloc_size is None
+                        or origin.offset_bytes < 0
+                        or origin.offset_bytes + load_layout.size_bytes > origin.alloc_size
+                    ):
+                        msg = (
+                            f"out-of-bounds load of {load_layout.size_bytes} bytes at {ptr_name} "
+                            f"({origin.role} offset={origin.offset_bytes}, alloc_size={origin.alloc_size}) at {loc}"
+                        )
+                        violations.append(msg)
+                        obligations.append(ObligationRecord("layout", "violated", loc, msg))
                 if not alignment_divides(origin.guaranteed_align, req_align):
                     msg = (
                         f"unjustified load align {req_align} on {ptr_name} ({origin.role}): "
@@ -1768,8 +1817,8 @@ def check_correspondence(
                             guaranteed_align=elem_align,
                         )
 
-            # 6j. Overflow & poison flags on arithmetic / shift / trunc
-            elif inst.opcode in {"add", "sub", "mul", "shl", "lshr", "ashr", "trunc", "or"}:
+            # 6j. Overflow & poison flags on arithmetic / bitwise / trunc
+            elif inst.opcode in {"add", "sub", "mul", "trunc", "or"}:
                 poison_flags = tuple(f for f in inst.flags if f in {"nuw", "nsw", "exact", "disjoint"})
                 width = _bit_width(
                     inst.operands["dst_type"] if inst.opcode == "trunc" else inst.operands["type"]

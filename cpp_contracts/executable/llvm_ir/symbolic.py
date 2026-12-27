@@ -145,6 +145,12 @@ class SymSelect(SymExpr):
 
 
 @dataclass(frozen=True)
+class SymPtrToInt(SymExpr):
+    ptr: SymExpr
+    dst_bits: int
+
+
+@dataclass(frozen=True)
 class SymPtrIsNull(SymExpr):
     ptr: SymExpr
 
@@ -381,8 +387,19 @@ def explore_symbolic_cfg(
     block_map = {b.label: b for b in fn.blocks}
 
     init_env: dict[str, SymExpr] = {}
+    struct_param_regions: set[str] = set()
+    struct_alloc_sizes: dict[str, int] = {}
     for idx, (lp, sp) in enumerate(zip(fn.params, spec.parameters)):
         if lp.ty.kind == "ptr":
+            region = f"param:{idx}"
+            if sp.points_to_struct is not None:
+                struct_param_regions.add(region)
+                if sp.dereferenceable_bytes is not None:
+                    struct_alloc_sizes[region] = sp.dereferenceable_bytes
+                else:
+                    ss = spec.struct_by_name(sp.points_to_struct)
+                    if ss is not None:
+                        struct_alloc_sizes[region] = ss.size_bytes
             nn_kind = (
                 "always"
                 if sp.nonnull
@@ -391,7 +408,7 @@ def explore_symbolic_cfg(
                 else "none"
             )
             init_env[lp.name] = SymPtr(
-                region=f"param:{idx}",
+                region=region,
                 offset=SymConst(0, 64),
                 nonnull_kind=nn_kind,
             )
@@ -400,6 +417,7 @@ def explore_symbolic_cfg(
             init_env[lp.name] = SymParam(index=idx, name=sp.name, bits=bits)
 
     paths: list[SymPath] = []
+    alloca_sizes: dict[str, int] = {}
 
     def resolve(tok: str, ty_str: str, env: dict[str, SymExpr]) -> SymExpr:
         t = tok.strip()
@@ -458,8 +476,23 @@ def explore_symbolic_cfg(
             loc = f"{fn.name}:{bb_label}:{inst.dest or op}"
 
             if op == "alloca":
+                try:
+                    alloc_ty = parse_llvm_type(inst.operands["type"])
+                    alloc_layout = compute_type_layout(alloc_ty, dl, module.named_types)
+                except DataLayoutError as exc:
+                    raise SymbolicUnsupportedError(f"unsupported alloca type: {exc}") from exc
+                count_spec = inst.operands.get("count")
+                elem_count = 1
+                if count_spec is not None:
+                    parts = count_spec.strip().split()
+                    if len(parts) == 2 and re.fullmatch(r"\d+", parts[1]):
+                        elem_count = int(parts[1])
+                    else:
+                        raise SymbolicUnsupportedError(f"dynamic alloca count ({count_spec!r}) unsupported")
+                reg = f"alloca:{inst.dest}"
+                alloca_sizes[reg] = alloc_layout.size_bytes * elem_count
                 env[inst.dest] = SymPtr(
-                    region=f"alloca:{inst.dest}",
+                    region=reg,
                     offset=SymConst(0, 64),
                     nonnull_kind="always",
                 )
@@ -495,16 +528,53 @@ def explore_symbolic_cfg(
                         new_off = term
                     else:
                         new_off = _simplify_expr(SymBinOp("add", 64, new_off, term))
-                if not gep_res.is_constant and not base.region.startswith("alloca:") and any(
-                    f in {"inbounds", "nuw", "nusw"} for f in inst.flags
+
+                # Record SymEffect for ANY non-stack, non-struct-param GEP that is dynamic, non-zero, or flagged!
+                is_buf_ptr = (not base.region.startswith("alloca:")) and (base.region not in struct_param_regions)
+                if is_buf_ptr and (
+                    (not gep_res.is_constant)
+                    or (gep_res.const_offset_bytes != 0)
+                    or any(f in {"inbounds", "nuw", "nusw"} for f in inst.flags)
                 ):
                     effects = effects + (
                         SymEffect("gep_inbounds", base.region, new_off, inst.flags, path_conds, loc),
                     )
+
+                # Propagate nonnull_kind ONLY when offset is provably within a live non-null allocation!
+                exact_slice_guard = SymICmp("ult", 64, SymParam(2, "idx", 64), SymParam(1, "len", 64))
+                exact_buf_guard = SymICmp(
+                    "ult", 64, SymFieldLoad("param:0", 8, 64), SymFieldLoad("param:0", 16, 64)
+                )
+                new_nn = "none"
+                if gep_res.is_constant and gep_res.const_offset_bytes == 0:
+                    new_nn = base.nonnull_kind
+                elif base.region in struct_param_regions and isinstance(new_off, SymConst):
+                    alloc_sz = struct_alloc_sizes.get(base.region, 0)
+                    if 0 <= new_off.value < alloc_sz:
+                        new_nn = base.nonnull_kind
+                elif base.region.startswith("alloca:") and isinstance(new_off, SymConst):
+                    alloc_sz = alloca_sizes.get(base.region, 0)
+                    if 0 <= new_off.value < alloc_sz:
+                        new_nn = "always"
+                elif (
+                    "inbounds" in inst.flags
+                    and base.nonnull_kind == "guarded_slice"
+                    and exact_slice_guard in path_conds
+                    and sym_expr_structurally_equiv(new_off, SymParam(2, "idx", 64))
+                ):
+                    new_nn = "guarded_slice"
+                elif (
+                    "inbounds" in inst.flags
+                    and base.nonnull_kind == "guarded_buf_data"
+                    and exact_buf_guard in path_conds
+                    and sym_expr_structurally_equiv(new_off, SymFieldLoad("param:0", 8, 64))
+                ):
+                    new_nn = "guarded_buf_data"
+
                 env[inst.dest] = SymPtr(
                     region=base.region,
                     offset=new_off,
-                    nonnull_kind=base.nonnull_kind,
+                    nonnull_kind=new_nn,
                 )
 
             elif op == "store":
@@ -513,14 +583,31 @@ def explore_symbolic_cfg(
                     raise SymbolicViolationError(f"store to non-pointer at {inst.raw}")
                 val = resolve(inst.operands["value"], inst.operands["value_type"], env)
                 val_bits = _bit_width(inst.operands["value_type"])
+                try:
+                    val_ty = parse_llvm_type(inst.operands["value_type"])
+                    val_size = compute_type_layout(val_ty, dl, module.named_types).size_bytes
+                except DataLayoutError as exc:
+                    raise SymbolicUnsupportedError(f"unsupported store type: {exc}") from exc
                 if ptr.region.startswith("alloca:"):
                     if not isinstance(ptr.offset, SymConst):
                         raise SymbolicUnsupportedError("dynamic offset store into local alloca")
+                    alloc_sz = alloca_sizes.get(ptr.region, 0)
+                    if ptr.offset.value < 0 or ptr.offset.value + val_size > alloc_sz:
+                        raise SymbolicViolationError(
+                            f"out-of-bounds store of {val_size}B at {ptr.region}+{ptr.offset.value} (size {alloc_sz})"
+                        )
                     stack_mem[(ptr.region, ptr.offset.value)] = val
-                elif ptr.region.startswith("param:") and isinstance(ptr.offset, SymConst):
+                elif ptr.region in struct_param_regions and isinstance(ptr.offset, SymConst):
+                    alloc_sz = struct_alloc_sizes.get(ptr.region, 0)
+                    if ptr.offset.value < 0 or ptr.offset.value + val_size > alloc_sz:
+                        raise SymbolicViolationError(
+                            f"out-of-bounds struct store of {val_size}B at {ptr.region}+{ptr.offset.value} (size {alloc_sz})"
+                        )
                     field_mem[(ptr.region, ptr.offset.value)] = val
                     writes = writes + (SymWrite("field", ptr.region, ptr.offset, val_bits, val),)
                 else:
+                    if val_bits != 8:
+                        raise SymbolicUnsupportedError(f"non-byte buffer store of type {inst.operands['value_type']!r}")
                     writes = writes + (SymWrite("byte", ptr.region, ptr.offset, val_bits, val),)
                     effects = effects + (
                         SymEffect("byte_store", ptr.region, ptr.offset, inst.flags, path_conds, loc),
@@ -532,14 +619,29 @@ def explore_symbolic_cfg(
                     raise SymbolicViolationError(f"load from non-pointer at {inst.raw}")
                 load_ty_str = inst.operands["type"]
                 load_bits = _bit_width(load_ty_str)
+                try:
+                    load_ty = parse_llvm_type(load_ty_str)
+                    load_size = compute_type_layout(load_ty, dl, module.named_types).size_bytes
+                except DataLayoutError as exc:
+                    raise SymbolicUnsupportedError(f"unsupported load type: {exc}") from exc
                 if ptr.region.startswith("alloca:"):
                     if not isinstance(ptr.offset, SymConst):
                         raise SymbolicUnsupportedError("dynamic offset load from local alloca")
+                    alloc_sz = alloca_sizes.get(ptr.region, 0)
+                    if ptr.offset.value < 0 or ptr.offset.value + load_size > alloc_sz:
+                        raise SymbolicViolationError(
+                            f"out-of-bounds stack load of {load_size}B at {ptr.region}+{ptr.offset.value} (size {alloc_sz})"
+                        )
                     key = (ptr.region, ptr.offset.value)
                     if key not in stack_mem:
                         raise SymbolicViolationError(f"load from uninitialized stack slot {key}")
                     env[inst.dest] = stack_mem[key]
-                elif ptr.region.startswith("param:") and isinstance(ptr.offset, SymConst):
+                elif ptr.region in struct_param_regions and isinstance(ptr.offset, SymConst):
+                    alloc_sz = struct_alloc_sizes.get(ptr.region, 0)
+                    if ptr.offset.value < 0 or ptr.offset.value + load_size > alloc_sz:
+                        raise SymbolicViolationError(
+                            f"out-of-bounds struct load of {load_size}B at {ptr.region}+{ptr.offset.value} (size {alloc_sz})"
+                        )
                     key = (ptr.region, ptr.offset.value)
                     if key in field_mem:
                         env[inst.dest] = field_mem[key]
@@ -554,13 +656,13 @@ def explore_symbolic_cfg(
                         env[inst.dest] = SymFieldLoad(ptr.region, ptr.offset.value, load_bits)
                 else:
                     if load_bits != 8:
-                        raise SymbolicUnsupportedError(f"non-byte dynamic buffer load of type {load_ty_str!r}")
+                        raise SymbolicUnsupportedError(f"non-byte buffer load of type {load_ty_str!r}")
                     effects = effects + (
                         SymEffect("byte_load", ptr.region, ptr.offset, inst.flags, path_conds, loc),
                     )
                     env[inst.dest] = SymByteLoad(ptr.region, ptr.offset)
 
-            elif op in {"add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr"}:
+            elif op in {"add", "sub", "mul", "and", "or", "xor"}:
                 bits = _bit_width(inst.operands["type"])
                 lhs = resolve(inst.operands["lhs"], inst.operands["type"], env)
                 rhs = resolve(inst.operands["rhs"], inst.operands["type"], env)
@@ -575,15 +677,28 @@ def explore_symbolic_cfg(
                 bits = _bit_width(inst.operands["type"])
                 lhs = resolve(inst.operands["lhs"], inst.operands["type"], env)
                 rhs = resolve(inst.operands["rhs"], inst.operands["type"], env)
+                # ONLY lower full-pointer-width `icmp eq/ne i<ptr_width> (ptrtoint p), 0` to SymPtrIsNull!
+                pred = inst.operands["predicate"]
                 if (
-                    inst.operands["predicate"] in {"eq", "ne"}
-                    and isinstance(lhs, SymPtrIsNull)
+                    pred in {"eq", "ne"}
+                    and bits == dl.pointer_width_bits
+                    and isinstance(lhs, SymPtrToInt)
+                    and lhs.dst_bits == dl.pointer_width_bits
                     and isinstance(rhs, SymConst)
                     and rhs.value == 0
                 ):
-                    env[inst.dest] = lhs if inst.operands["predicate"] == "eq" else sym_negate(lhs)
+                    env[inst.dest] = SymPtrIsNull(lhs.ptr) if pred == "eq" else sym_negate(SymPtrIsNull(lhs.ptr))
+                elif (
+                    pred in {"eq", "ne"}
+                    and bits == dl.pointer_width_bits
+                    and isinstance(rhs, SymPtrToInt)
+                    and rhs.dst_bits == dl.pointer_width_bits
+                    and isinstance(lhs, SymConst)
+                    and lhs.value == 0
+                ):
+                    env[inst.dest] = SymPtrIsNull(rhs.ptr) if pred == "eq" else sym_negate(SymPtrIsNull(rhs.ptr))
                 else:
-                    env[inst.dest] = _simplify_expr(SymICmp(inst.operands["predicate"], bits, lhs, rhs, inst.flags))
+                    env[inst.dest] = _simplify_expr(SymICmp(pred, bits, lhs, rhs, inst.flags))
 
             elif op in {"zext", "sext", "trunc"}:
                 src_b = _bit_width(inst.operands["src_type"])
@@ -604,7 +719,8 @@ def explore_symbolic_cfg(
                 ptr = resolve(inst.operands["value"], "ptr", env)
                 if not isinstance(ptr, SymPtr):
                     raise SymbolicUnsupportedError("ptrtoint on non-pointer")
-                env[inst.dest] = SymPtrIsNull(ptr)
+                dst_b = _bit_width(inst.operands["dst_type"])
+                env[inst.dest] = SymPtrToInt(ptr, dst_b)
 
             elif op == "select":
                 cond = resolve(inst.operands["condition"], "i1", env)
