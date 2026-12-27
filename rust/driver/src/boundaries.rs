@@ -111,6 +111,12 @@ impl<'tcx> RawUses<'_, 'tcx> {
 }
 
 impl<'tcx> MirVisitor<'tcx> for RawUses<'_, 'tcx> {
+    fn visit_const_operand(&mut self, op: &mir::ConstOperand<'tcx>, loc: mir::Location) {
+        if let Some(item) = external::reference(self.tcx, self.body, self.sites.bodies, op, loc) {
+            self.sites.references.push(item);
+        }
+    }
+
     fn visit_rvalue(&mut self, value: &Rvalue<'tcx>, location: mir::Location) {
         if let Rvalue::RawPtr(kind, place) = value {
             self.record("raw-address", place, format!("{kind:?}"), location);
@@ -133,6 +139,7 @@ impl<'tcx> MirVisitor<'tcx> for RawUses<'_, 'tcx> {
 
 #[derive(Default)]
 pub(super) struct Sites {
+    references: Vec<Json>,
     raw: Vec<Json>,
     calls: Vec<Json>,
     bodies: usize,
@@ -177,6 +184,9 @@ impl Sites {
                 row.push(("target", Json::Str(id(tcx, def))));
                 row.push(("name", Json::Str(name(tcx, def))));
                 row.extend(callable(tcx, def));
+                if !def.is_local() {
+                    row.push(("external", external::call(tcx, body, &term.kind)));
+                }
             } else {
                 row.push(("indirect", Json::Str(ty.to_string())));
             }
@@ -197,6 +207,7 @@ impl Sites {
             ("calls", Json::Arr(self.calls)),
             ("captures", Json::Arr(self.captures)),
             ("callback", self.callback.unwrap_or(Json::Null)),
+            ("references", Json::Arr(self.references)),
             ("raw_uses", Json::Arr(self.raw)),
             ("adapter", self.adapter.unwrap_or(Json::Null)),
         ])

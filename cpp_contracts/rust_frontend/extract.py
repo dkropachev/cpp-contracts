@@ -61,6 +61,8 @@ def rust_frontend_identity(driver_path=None):
         "driver/src/structured.rs": _file_sha256(REPO_ROOT / "rust/driver/src/structured.rs"),
         "rust_frontend/specialization.py": _file_sha256(here / "specialization.py"),
         "driver/src/specialization.rs": _file_sha256(REPO_ROOT / "rust/driver/src/specialization.rs"),
+        "rust_frontend/external.py": _file_sha256(here / "external.py"),
+        "driver/src/external.rs": _file_sha256(REPO_ROOT / "rust/driver/src/external.rs"),
         "driver/src/coverage.rs": _file_sha256(REPO_ROOT / "rust/driver/src/coverage.rs"),
         "rust_frontend/suspension.py": _file_sha256(here / "suspension.py"),
         "rust_frontend/nested.py": _file_sha256(here / "nested.py"),

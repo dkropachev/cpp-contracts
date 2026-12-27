@@ -381,6 +381,7 @@ fn instances(tcx: TyCtxt<'_>) -> Json {
         let def = item.def_id();
         let row = Json::obj(vec![
             ("definition", Json::Str(id(tcx, def))),
+            ("external", external::emitted(tcx, item, kind)),
             ("name", Json::Str(name(tcx, def))),
             ("args", Json::Str(args)),
             ("kind", Json::Str(kind.into())),
@@ -489,6 +490,7 @@ pub(super) fn collect(tcx: TyCtxt<'_>) -> Json {
         ("definitions", Json::Arr(definitions)),
         ("reexports", Json::Arr(exports)),
         ("declarations", Json::Obj(declarations)),
+        ("providers", external::providers(tcx)),
         ("instances", instances(tcx)),
         ("dispatch", dispatch),
     ])
