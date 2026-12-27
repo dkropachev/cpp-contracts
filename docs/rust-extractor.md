@@ -398,6 +398,9 @@ For ownership across repeated polling, see
 [Ownership of a compiled Rust future](rust-future-frames.md). It documents
 the distinct lowered layout, closure graphs and kernel-checked frame relation.
 
+See [Collection and shared ownership proofs](rust-collections.md) for Vec, iterator,
+Arc and Weak operations across early returns and suspension.
+
 See [Rust reservation and shutdown safety](rust-concurrency.md) for the memory rules, caller obligations and concurrent fixture.
 
 See [Notification and repoll](rust-waker.md) for the checked handoff from a

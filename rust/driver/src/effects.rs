@@ -224,6 +224,37 @@ fn value<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, expr: &Rvalue<'tcx>) -> Opt
     }
 }
 
+// Trait declaration names alone do not identify library summaries. Resolve
+// against this body's parameter environment, including generic Vec<Arc<T>>.
+fn collection_impl<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    func: &Operand<'tcx>,
+) -> Option<Json> {
+    let TyKind::FnDef(id, args) = *func.ty(body, tcx).kind() else {
+        return None;
+    };
+    if tcx.crate_name(id.krate).as_str() != "core"
+        || !matches!(
+            tcx.def_path_str(id).as_str(),
+            "std::iter::IntoIterator::into_iter"
+                | "std::iter::Iterator::next"
+                | "std::clone::Clone::clone"
+                | "std::ops::Index::index"
+        )
+    {
+        return None;
+    }
+    let args = tcx.instantiate_bound_regions_with_erased(args);
+    let target = ty::Instance::try_resolve(tcx, body.typing_env(tcx), id, args).ok()??;
+    let def = target.def_id();
+    Some(Json::obj(vec![
+        ("crate", text(tcx.crate_name(def.krate).as_str())),
+        ("name", text(&tcx.def_path_str(def))),
+        ("def_hash", text(&format!("{}", tcx.def_path_hash(def).0))),
+    ]))
+}
+
 /// Record local data flow in promoted coroutines. An opaque expression
 /// still kills its destination. Unlike a complete effects graph, a missing
 /// value may never be interpreted as preserving the previous origin.
@@ -263,6 +294,9 @@ pub(super) fn coroutine_facts<'tcx>(
             if let TyKind::FnDef(id, _) = *func.ty(body, tcx).kind() {
                 facts.push(("crate", text(tcx.crate_name(id.krate).as_str())));
             }
+            if let Some(target) = collection_impl(tcx, body, func) {
+                facts.push(("collection_impl", target));
+            }
             facts.push(("dest", place(tcx, body, *destination)?));
             facts.push((
                 "args",
@@ -297,7 +331,7 @@ pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
         let TerminatorKind::Call{func,..} = &body.basic_blocks[bb].terminator().kind else {return false;};
         matches!(func.ty(body,tcx).kind(),TyKind::FnDef(id,_) if matches!(
             tcx.def_path_str(*id).as_str(),
-            "std::mem::forget" | "std::sync::atomic::Atomic::<u64>::fetch_or"
+            "std::vec::Vec::<T>::new" | "std::vec::Vec::<T>::with_capacity" | "std::mem::forget" | "std::sync::atomic::Atomic::<u64>::fetch_or"
             | "std::sync::atomic::Atomic::<u64>::fetch_and" | "std::sync::atomic::Atomic::<u64>::load"
         ))
     })
@@ -327,7 +361,13 @@ pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
         tcx.def_kind(body.source.def_id()),
         rustc_hir::def::DefKind::Closure
     );
-    if !(mutable_input || returns_enum || returns_pair || initializer || is_closure)
+    // Keep the async constructor, whose aggregate maps the public
+    // function arguments to captures in its returned coroutine.
+    let is_async_fn = matches!(
+        tcx.def_kind(body.source.def_id()),
+        rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn
+    ) && tcx.asyncness(body.source.def_id()).is_async();
+    if !(mutable_input || returns_enum || returns_pair || initializer || is_closure || is_async_fn)
         && closures.is_empty()
         && !relevant()
         && !indexed()
@@ -382,6 +422,9 @@ pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
                             .collect(),
                     ),
                 );
+                if let Some(target) = collection_impl(tcx, body, func) {
+                    block.insert("collection_impl".into(), target);
+                }
                 block.insert("crate".into(), text(tcx.crate_name(id.krate).as_str()));
                 block.insert(
                     "args".into(),
@@ -444,6 +487,18 @@ pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json
     Some(Json::obj(vec![
         ("closures", Json::Arr(children)),
         ("arguments", index(body.arg_count)),
+        (
+            "inputs",
+            Json::Arr(
+                body.args_iter()
+                    .map(|a| match body.local_decls[a].ty.kind() {
+                        TyKind::Param(_) => text("payload"),
+                        TyKind::Bool => text("bool"),
+                        _ => Json::Null,
+                    })
+                    .collect(),
+            ),
+        ),
         ("blocks", Json::Arr(blocks)),
     ]))
 }
