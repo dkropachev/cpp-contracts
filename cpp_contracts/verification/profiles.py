@@ -38,10 +38,12 @@ def _check_configuration(profile, packages, incremental):
     return primary
 
 
-def _capture(manifest, packages, contracts, profile, incremental, root, summary, shared, features, defaults):
+def _capture(manifest, packages, contracts, profile, incremental, root, summary, shared, features, defaults,
+             prime_incremental):
     _validate_contracts(contracts, "unwind")
     inventory = coverage._inventory(manifest, packages, features, not defaults, False, (profile,),
-                                    exit_roots=contracts, incremental=incremental, unit_graph=True)
+                                    exit_roots=contracts, incremental=incremental, unit_graph=True,
+                                    prime_incremental=prime_incremental and not summary)
     build, = inventory.pop("profiles")
     inventory.pop("fingerprint")
     inventory.update(kind="rust-profile-manifest", profile=build, incremental=incremental,
@@ -93,7 +95,8 @@ def _capture(manifest, packages, contracts, profile, incremental, root, summary,
 
 
 def verify_profiles(manifest_path, toolchain_lock, output, tools, *, packages, contracts,
-                    incremental=False, refute=False, features=(), no_default_features=False):
+                    incremental=False, refute=False, features=(), no_default_features=False,
+                    prime_incremental=True):
     """Prove selected claims, re-extracting each locked build after checking both kernels."""
     root = Path(output).resolve()
     root.mkdir(parents=True, exist_ok=False)
@@ -104,18 +107,20 @@ def verify_profiles(manifest_path, toolchain_lock, output, tools, *, packages, c
         folder = root / profile
 
         def derive():
+            # After the proof, re-extract from an empty target while
+            # keeping the actual rustc incremental flag unchanged.
             return _capture(manifest_path, packages, contracts, profile, incremental, folder, summary, shared,
-                            features, not no_default_features)
+                            features, not no_default_features, prime_incremental)
 
         proof = exits._verify(derive, toolchain_lock, folder, tools, None, refute)
-        if proof["passed"]:
+        if proof["status"] in ("checked", "violated"):
             try:
                 summary["evidence"] = _evidence(folder, proof)
             except (OSError, ValueError, KeyError, TypeError, IndexError) as exc:
                 proof.update(status="tool-error", passed=False, reason=f"profile evidence: {exc}")
                 proof.pop("claims", None)
                 (folder / "report.json").write_text(json.dumps(proof, indent=2) + "\n")
-        status = "unproved" if proof["passed"] and summary["gaps"] else proof["status"]
+        status = "unproved" if "claims" in proof and summary["gaps"] else proof["status"]
         summary.update(status=status, source_correspondence=proof["source_correspondence"],
                        claims=proof.get("claims", {}), theorem=proof.get("theorem"))
         if "reason" in proof:
@@ -130,26 +135,10 @@ def verify_profiles(manifest_path, toolchain_lock, output, tools, *, packages, c
 
 def _evidence(folder, proof):
     """Check local files and remove run paths and variable log timings for replay."""
-    if (not proof["passed"] or proof["source_correspondence"] != "replayed"
-            or set(proof["kernels"]) != {"new", "proved"}
-            or proof["generated"] != transfer._snapshot(folder)):
+    if (proof["status"] not in ("checked", "violated") or proof["source_correspondence"] != "replayed"
+            or proof["passed"] is not (proof["status"] == "checked")):
         raise ValueError("incomplete profile evidence")
-    receipts = {"antt": proof["elaboration"], **proof["kernels"]}
-    for name, receipt in receipts.items():
-        log = folder / f"{name}.log"
-        if (receipt["status"] != "checked" or receipt["exit_code"] != 0
-                or Path(receipt["log"]) != log or Path(receipt["cwd"]) != folder
-                or receipt["log_sha256"] != file_hash(log)):
-            raise ValueError(f"missing or stale {name} receipt")
-        if name != "antt":
-            theorem = proof["theorem"] + "_" + name
-            if receipt["theorem"] != theorem:
-                raise ValueError(f"wrong {name} kernel theorem")
-            transfer.check_kernel_log(log, name, theorem, "exits")
-    stable = {k: v for k, v in proof.items() if k not in ("kernels", "elaboration")}
-    stable["commands"] = {k: [arg.replace(str(folder), "<proof>") for arg in r["command"]]
-                          for k, r in receipts.items()}
-    return canonical_digest(stable)
+    return transfer.certificate_digest(folder, proof, "exits")
 
 
 def validate_profiles(output, *, replay):
@@ -159,6 +148,7 @@ def validate_profiles(output, *, replay):
         retained = json.loads((root / "pair.json").read_text())
         if (not replay["passed"] or replay["whole_driver"] != "unproved"
                 or set(replay["profiles"]) != set(PROFILES)
+                or any(row["status"] != "checked" or row["gaps"] for row in replay["profiles"].values())
                 or canonical_digest(retained) != canonical_digest(replay)):
             raise ValueError("profile pair differs from successful replay")
         for name in PROFILES:

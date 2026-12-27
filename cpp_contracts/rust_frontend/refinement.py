@@ -16,8 +16,10 @@ def rust_source(bundle, unit, frame=None):
     receipt = unit["source_receipt"]
     freshness = unit["freshness"]
     if bundle["kind"] == "rust-function-inventory":
+        invocation = bundle["invocation"]
         selected = unit in profile["definitions"] and canonical_digest(receipt) == unit["receipt_sha256"]
     else:
+        invocation = bundle["metadata"]
         selected = (bundle["language"] == "rust" and unit in profile["units"]
                     and unit_fingerprint(unit) == unit["unit_fingerprint"])
     if (not selected or profile["status"] != "extracted"
@@ -29,7 +31,8 @@ def rust_source(bundle, unit, frame=None):
     body = receipt if frame is None else frame
     return deepcopy({
         "compiler": bundle["frontend"]["compiler_identity"],
-        "profile_id": profile["id"], "profile": profile["configuration"],
+        "profile_id": profile["id"],
+        "profile": {**profile["configuration"], "workspace_sources": invocation["workspace_sources"]},
         "target_id": unit["target_id"], "def_path": body["def_path"], "def_hash": body["def_hash"],
         "body_sha256": canonical_digest({"receipt": body, "mir": freshness["ir_fingerprint"]}),
         "source_sha256": freshness["source_fingerprint"],

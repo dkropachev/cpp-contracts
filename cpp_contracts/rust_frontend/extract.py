@@ -434,6 +434,8 @@ def extract_rust_shared_input(
         "overflow_checks": raw["overflow_checks"],
         "debug_assertions": raw["debug_assertions"],
         "features": raw["features"],
+        "cfg": raw["cfg"],
+        "panic": raw["panic"],
         "no_default_features": bool(no_default_features),
         "mir_stage": raw["mir_stage"],
     }
@@ -513,6 +515,11 @@ def extract_rust_shared_input(
             "cpp_contracts.rust_frontend contract type-checking and MIR lowering",
         ],
         "profiles": profiles_out,
+        # Group replay needs the full source set, but an unrelated edit
+        # must not change the per-function cache configuration.
+        "metadata": {"workspace_sources": canonical_digest({
+            k: v for k, v in source_file_digests.items() if not Path(k).is_absolute()
+        })},
     }
     if any(u["source_receipt"]["cursor_split"] for u in units):
         bundle["trusted_components"].append(
@@ -523,12 +530,12 @@ def extract_rust_shared_input(
             "Rust core atomic word semantics at one linearization point, without cross-thread ordering guarantees"
         )
     if include_uncontracted:
-        bundle["metadata"] = {
+        bundle["metadata"].update({
             "selection": "all-function-bodies",
             "definition_count": len(raw["functions"]),
             "cargo_command": cargo_cmd,
             "rustc_args": raw["rustc_args"],
-        }
+        })
     return validate_shared_input(bundle)
 
 
