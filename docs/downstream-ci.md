@@ -100,10 +100,27 @@ proof evidence:
    `force_rebuild=True` guarantees the target crate is freshly extracted on
    every verification run.
 3. **Immutable checked-evidence store** (`--evidence-store .cache/contracts-evidence`):
-   stores only verified full-proof records keyed by `proof_input_key`
-   (source/IR/contract/dependency/profile/toolchain/verifier digest). Any
-   compiler, tool, dependency, or contract change misses and forces fresh
-   re-verification.
+   supports all five verification strategies (`scalar`, `shared`, `lifetime`,
+   `async`, and `state-preservation`) and stores only verified records keyed by
+   versioned `proof_input_key` (source, IR, contract, dependency, profile/config,
+   feature/macro/template expansion, model/strategy, fairness/progress premise,
+   compiler/frontend, toolchain, and verifier digests) plus per-target replay
+   metadata. Any change in these inputs misses and forces fresh re-verification,
+   and incomplete dependency closures (unknown callees or missing dependency
+   edges) conservatively widen selection to re-verify all potentially affected
+   callers with explicit `widened_reasons`.
+4. **Independent replay bundles and cost telemetry**:
+   each incremental run writes `replay-bundle.json` (`verification-replay-bundle`)
+   packaging source mappings, proof inputs, build/profile identities,
+   assumptions, fairness/progress premises (`discharged_by_safety: false`),
+   dual-kernel logs, and dependency edges, together with structured cost
+   telemetry in `verification.json` (`incremental.run_mode` across `cold`,
+   `warm`, and `incremental` runs; extraction/selection/proof/total wall times;
+   `peak_rss_kib` / `peak_rss_mb`; `worker_concurrency`; `selected_obligations`;
+   `reused_obligations`; `evidence_hits` / `evidence_misses`; and
+   `widened_reasons`). CI jobs can audit equivalence against clean reference
+   runs and verify source correspondence independently of model/proof validity
+   via `python3 -m cpp_contracts replay --bundle ... --compare-bundle ... --evidence-store ...`.
 
 For a full verification of multiple targets, the shared scalar driver opens
 an empty private Bazel disk cache after extraction and removes it before
