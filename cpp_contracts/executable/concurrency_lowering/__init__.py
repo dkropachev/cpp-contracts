@@ -8,6 +8,7 @@ fairness) replayed through both AnTT kernels (`antt-core --kernel both`).
 """
 
 from .coroutine_lowering import (
+    HEAP_ALLOC_SYMBOLS,
     MANDATORY_EXIT_KINDS,
     TERMINAL_STATE_KINDS,
     CoroutineEdge,
@@ -23,6 +24,8 @@ from .coroutine_lowering import (
     ResourceDropCheck,
     analyze_ir_function_cfg,
     check_coroutine_lowering,
+    check_halo_elision,
+    compute_coroutine_result_fingerprint,
     cpp_seastar_coroutine_spec,
     rust_stream_future_spec,
 )
@@ -32,11 +35,13 @@ from .extract import (
     RUST_CONCURRENCY_FIXTURE,
     ConcurrencyExtractionError,
     ExtractionArtifact,
+    compute_container_mounts,
     detect_toolchain_mode,
     extract_builtin_fixture,
     extract_concurrency_artifacts,
 )
 from .memory_ordering import (
+    ALLOWED_CROSS_THREAD_SYNCSCOPES,
     ANTT_ORDER_CTOR,
     DEFAULT_BARRIER_SYMBOLS,
     FULL_BARRIER_EVENTS,
@@ -50,6 +55,7 @@ from .memory_ordering import (
     PublicationProtocolSpec,
     X86MemEvent,
     check_publication_protocol,
+    compute_memory_result_fingerprint,
     cpp_seastar_protocol_spec,
     extract_llvm_memory_events,
     extract_x86_memory_events,
@@ -64,6 +70,8 @@ from .memory_ordering import (
 from .proof import (
     DEFAULT_CONTAINER_ANTT_ROOT,
     OUTCOMES,
+    REQUIRED_INPUT_HASH_FILES,
+    REQUIRED_THEOREM_SUFFIXES,
     RULES_MODULE,
     TRUST_BOUNDARY_ITEMS,
     ConcurrencyLoweringAnalysis,
@@ -81,6 +89,7 @@ from .proof import (
 )
 
 __all__ = [
+    "ALLOWED_CROSS_THREAD_SYNCSCOPES",
     "ANTT_ORDER_CTOR",
     "CPP_SEASTAR_CONCURRENCY_FIXTURE",
     "ConcurrencyExtractionError",
@@ -104,6 +113,7 @@ __all__ = [
     "FairnessPremise",
     "FairnessRelation",
     "GeneratedConcurrencyProject",
+    "HEAP_ALLOC_SYMBOLS",
     "LOCKED_RMW_EVENTS",
     "LlvmMemEvent",
     "MANDATORY_EXIT_KINDS",
@@ -111,6 +121,8 @@ __all__ = [
     "OUTCOMES",
     "PinHaloSpec",
     "PublicationProtocolSpec",
+    "REQUIRED_INPUT_HASH_FILES",
+    "REQUIRED_THEOREM_SUFFIXES",
     "RULES_MODULE",
     "RUST_CONCURRENCY_FIXTURE",
     "ResourceDropCheck",
@@ -123,9 +135,13 @@ __all__ = [
     "attach_concurrency_replay",
     "build_concurrency_analysis",
     "check_coroutine_lowering",
+    "check_halo_elision",
     "check_publication_protocol",
     "compute_analysis_fingerprint",
     "compute_concurrency_evidence_fingerprint",
+    "compute_container_mounts",
+    "compute_coroutine_result_fingerprint",
+    "compute_memory_result_fingerprint",
     "compute_receipt_fingerprint",
     "cpp_seastar_coroutine_spec",
     "cpp_seastar_protocol_spec",

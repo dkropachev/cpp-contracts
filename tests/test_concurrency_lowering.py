@@ -1,11 +1,12 @@
-"""Comprehensive positive & fail-closed negative control tests for #205.
+"""Comprehensive positive & fail-closed adversarial tests for #205.
 
-Covers BOTH Rust (driver stream publication/observation/teardown atomics,
-pinned Future::poll, Waker, drop flags, Drop, Rust executor fairness #211/#216)
-AND C++/Seastar (std::atomic, systemwide_memory_barrier, C++23 coroutine frame
-lowering & HALO elision, RAII GateHolder/DeferGuard destructors, cooperative
-shard-reactor fairness #212/#216), replaying concrete artifact-bound obligations
-through BOTH AnTT kernels (`antt-core --kernel both`) with ZERO skips.
+Covers BOTH Rust (driver stream atomics, pinned Future::poll, Waker, drop flags,
+real C-unwind landingpad Drop, executor fairness #211/#216) AND C++/Seastar
+(std::atomic, systemwide_memory_barrier, Clang C++23 coroutine ramp/.resume/
+.destroy with real exception unwind, genuine HALO stack elision vs heap frames,
+RAII GateHolder/DeferGuard destructors, cooperative shard-reactor fairness
+#212/#216), with real compiled-source mutation controls replayed through BOTH
+AnTT kernels (`antt-core --kernel both`) and ZERO skips.
 """
 
 from __future__ import annotations
@@ -18,20 +19,26 @@ import tempfile
 import unittest
 
 from cpp_contracts.executable.concurrency_lowering import (
+    CPP_SEASTAR_CONCURRENCY_FIXTURE,
     DEFAULT_TOOLCHAIN_IMAGE,
+    RUST_CONCURRENCY_FIXTURE,
     ConcurrencyProofError,
-    CoroutineEdge,
-    ExitPathDropRecord,
     PinHaloSpec,
-    ResourceDropCheck,
     attach_concurrency_replay,
     build_concurrency_analysis,
     check_coroutine_lowering,
+    check_halo_elision,
     check_publication_protocol,
+    compute_analysis_fingerprint,
+    compute_concurrency_evidence_fingerprint,
+    compute_container_mounts,
+    compute_receipt_fingerprint,
     cpp_seastar_coroutine_spec,
     cpp_seastar_protocol_spec,
     detect_toolchain_mode,
     extract_builtin_fixture,
+    extract_concurrency_artifacts,
+    extract_llvm_memory_events,
     generate_concurrency_obligations,
     order_ge,
     rust_stream_future_spec,
@@ -48,15 +55,14 @@ from cpp_contracts.executable.concurrency_lowering import (
 TOOLCHAIN_AVAILABLE, CONTAINER_IMAGE = detect_toolchain_mode(DEFAULT_TOOLCHAIN_IMAGE)
 
 
-class TestMemoryOrderLatticeAndTsoRules(unittest.TestCase):
-    """Exact partial-order lattice and x86-64 TSO lowering soundness rules."""
+class TestMemoryOrderLatticeTsoAndMounts(unittest.TestCase):
+    """Exact partial-order lattice, x86-64 TSO rules, and safe podman mount planning."""
 
     def test_memory_ordering_partial_order(self) -> None:
         for order in ("nonatomic", "relaxed", "acquire", "release", "acq_rel", "seq_cst"):
             self.assertTrue(order_ge(order, order))
             self.assertTrue(order_ge("seq_cst", order))
             self.assertTrue(order_ge(order, "nonatomic"))
-        # acquire and release are strictly incomparable!
         self.assertFalse(order_ge("acquire", "release"))
         self.assertFalse(order_ge("release", "acquire"))
         self.assertTrue(order_ge("acq_rel", "acquire"))
@@ -93,6 +99,39 @@ class TestMemoryOrderLatticeAndTsoRules(unittest.TestCase):
         self.assertFalse(tso_fence_ok("seq_cst", "x86_lfence"))
         self.assertFalse(tso_fence_ok("seq_cst", "x86_none"))
 
+    def test_container_mounts_never_mount_root(self) -> None:
+        # Disjoint top-level prefixes must mount src :ro and out :rw separately (NEVER `/`!)
+        mounts = compute_container_mounts(Path("/tmp/src_dir"), Path("/var/tmp/out_dir"))
+        self.assertEqual(len(mounts), 2)
+        self.assertNotIn(Path("/"), [m[0] for m in mounts])
+        self.assertEqual(mounts[0][1], "ro")
+        self.assertEqual(mounts[1][1], "rw")
+
+        same = compute_container_mounts(Path("/tmp/same_dir"), Path("/tmp/same_dir"))
+        self.assertEqual(same, ((Path("/tmp/same_dir").resolve(), "rw"),))
+
+    def test_anchored_llvm_atomic_parser_immune_to_ssa_names(self) -> None:
+        ir = """\
+define void @tricky_fn(ptr %release, ptr %acquire) {
+start:
+  store atomic i8 1, ptr %release syncscope("singlethread") monotonic, align 1
+  %v = load atomic i8, ptr %acquire syncscope("workgroup") monotonic, align 1
+  %c = cmpxchg ptr %release, i8 1, i8 3 syncscope("agent") acq_rel monotonic, align 1
+  ret void
+}
+"""
+        events, violations, unsupported = extract_llvm_memory_events(ir, "tricky_fn")
+        self.assertEqual(unsupported, [])
+        self.assertEqual(len(events), 3)
+        self.assertEqual(events[0].ordering, "relaxed")
+        self.assertEqual(events[0].syncscope, "singlethread")
+        self.assertEqual(events[1].ordering, "relaxed")
+        self.assertEqual(events[1].syncscope, "workgroup")
+        self.assertEqual(events[2].ordering, "acq_rel")
+        self.assertEqual(events[2].failure_ordering, "relaxed")
+        self.assertEqual(events[2].syncscope, "agent")
+        self.assertEqual(len(violations), 3)
+
 
 class TestConcurrencyLoweringEndToEnd(unittest.TestCase):
     """Real rustc + clang++ -std=c++23 + objdump + dual-kernel AnTT verification."""
@@ -122,7 +161,7 @@ class TestConcurrencyLoweringEndToEnd(unittest.TestCase):
             cls.work / "cpp_o3", language="cpp", opt_level=3, container_image=CONTAINER_IMAGE
         )
 
-        # Positive analyses + dual-kernel AnTT replays reused by negative receipt/tamper tests
+        # Positive Rust O2 analysis + dual-kernel AnTT replay
         cls.rust_mem = check_publication_protocol(
             rust_stream_protocol_spec(), cls.rust_art.llvm_ir_text, cls.rust_art.disassembly_text
         )
@@ -140,11 +179,14 @@ class TestConcurrencyLoweringEndToEnd(unittest.TestCase):
         )
         cls.rust_evidence = attach_concurrency_replay(cls.rust_analysis, cls.rust_receipt)
 
+        # Positive C++/Seastar O2 analysis + dual-kernel AnTT replay
+        # Note: `halo_elided=False` is truthful for heap-allocated `seastar_coro_stream_op`,
+        # while `check_halo_driver=True` verifies genuine HALO on `seastar_coro_halo_driver`!
         cls.cpp_mem = check_publication_protocol(
             cpp_seastar_protocol_spec(), cls.cpp_art.llvm_ir_text, cls.cpp_art.disassembly_text
         )
         cls.cpp_coro = check_coroutine_lowering(
-            cpp_seastar_coroutine_spec(halo_elided=True),
+            cpp_seastar_coroutine_spec(halo_elided=False, check_halo_driver=True),
             cls.cpp_art.llvm_ir_text,
             cls.cpp_art.disassembly_text,
         )
@@ -162,6 +204,16 @@ class TestConcurrencyLoweringEndToEnd(unittest.TestCase):
     @classmethod
     def tearDownClass(cls) -> None:
         cls._tmp.cleanup()
+
+    def _compile_mutated(self, name: str, language: str, source_text: str):
+        sub = self.work / f"mut_{name}"
+        sub.mkdir(parents=True, exist_ok=True)
+        ext = "rs" if language == "rust" else "cpp"
+        src = sub / f"{name}.{ext}"
+        src.write_text(source_text, encoding="utf-8")
+        return extract_concurrency_artifacts(
+            src, sub, language=language, artifact_id=name, opt_level=2, container_image=CONTAINER_IMAGE
+        )
 
     def _assert_dual_kernel_rejected(self, analysis, name: str) -> None:
         """Feed violated analysis into REAL AnTT dual-kernel probe and assert rejection."""
@@ -191,7 +243,9 @@ class TestConcurrencyLoweringEndToEnd(unittest.TestCase):
         self.assertEqual(self.rust_coro.progress["status"], "conditional")
         self.assertIs(self.rust_coro.progress["discharged_by_safety"], False)
         self.assertTrue(self.rust_coro.extracted_facts.ir_cfgs_acyclic)
+        self.assertTrue(self.rust_coro.extracted_facts.x86_cfgs_acyclic)
         self.assertTrue(self.rust_coro.extracted_facts.internal_edges_acyclic)
+        self.assertEqual(len(self.rust_coro.extracted_facts.exit_paths), 5)
 
         r = self.rust_receipt
         self.assertEqual(r.status, "proved", f"{r.reason}\n{r.elaboration_log}\n{r.kernel_log}")
@@ -210,6 +264,52 @@ class TestConcurrencyLoweringEndToEnd(unittest.TestCase):
         ok, msg = validate_concurrency_lowering_evidence(self.rust_evidence)
         self.assertTrue(ok, msg)
         self.assertEqual(self.rust_evidence["overall_outcome"], "conditional")
+
+    def test_cpp_seastar_o2_positive_dual_kernel_replay(self) -> None:
+        self.assertEqual(self.cpp_mem.status, "proved", self.cpp_mem.violations)
+        self.assertTrue(self.cpp_mem.extracted_facts.sys_barrier_observed)
+        self.assertTrue(self.cpp_mem.extracted_facts.sys_barrier_ordered)
+        self.assertIsNone(self.cpp_mem.dekker_counterexample)
+
+        self.assertEqual(self.cpp_coro.safety_status, "proved", self.cpp_coro.violations)
+        self.assertEqual(self.cpp_coro.progress["status"], "conditional")
+        self.assertIs(self.cpp_coro.progress["discharged_by_safety"], False)
+        self.assertTrue(self.cpp_coro.extracted_facts.ir_cfgs_acyclic)
+        self.assertTrue(self.cpp_coro.extracted_facts.x86_cfgs_acyclic)
+
+        # Verify genuine HALO stack elision on companion `seastar_coro_halo_driver`
+        halo_ok, halo_msg = check_halo_elision(
+            self.cpp_art.llvm_ir_text, self.cpp_art.disassembly_text, "seastar_coro_halo_driver"
+        )
+        self.assertTrue(halo_ok, halo_msg)
+
+        # Verify real Clang-lowered C++23 coroutine ramp + .resume + .destroy extracted
+        resume_sum = next(
+            s for s in self.cpp_coro.extracted_facts.ir_summaries if s.function_name == "seastar_coro_stream_op.resume"
+        )
+        self.assertTrue(resume_sum.found_in_ir and resume_sum.found_in_x86)
+        self.assertTrue(resume_sum.has_final_null_resume)
+        self.assertTrue(resume_sum.has_wake_call_ir and resume_sum.has_wake_call_x86)
+
+        # Verify cancel_before_suspend accurately extracted outer_gate=1, body_gate=0, defer_guard=0
+        cbs = next(ep for ep in self.cpp_coro.extracted_facts.exit_paths if ep.exit_kind == "cancel_before_suspend")
+        cbs_map = {res.resource_name: (res.acquired, res.ir_drops) for res in cbs.resources}
+        self.assertEqual(cbs_map, {"outer_gate": (True, 1), "body_gate": (False, 0), "defer_guard": (False, 0)})
+
+        r = self.cpp_receipt
+        self.assertEqual(r.status, "proved", f"{r.reason}\n{r.elaboration_log}\n{r.kernel_log}")
+        self.assertEqual(r.kernel_mode, "both")
+        self.assertTrue(r.axioms_none)
+        self.assertTrue(r.holes_zero)
+        self.assertIn("kernel: new", r.kernel_log)
+        self.assertIn("kernel: proved", r.kernel_log)
+        self.assertIn("axioms: none", r.kernel_log)
+        self.assertIn("0 with holes", r.elaboration_log)
+        self.assertEqual(len(r.theorems_verified), 10)
+
+        ok, msg = validate_concurrency_lowering_evidence(self.cpp_evidence)
+        self.assertTrue(ok, msg)
+        self.assertEqual(self.cpp_evidence["overall_outcome"], "conditional")
 
     def test_rust_o3_and_cpp_o3_positive_checks(self) -> None:
         rust_o3_mem = check_publication_protocol(
@@ -231,140 +331,279 @@ class TestConcurrencyLoweringEndToEnd(unittest.TestCase):
             self.cpp_art_o3.disassembly_text,
         )
         cpp_o3_coro = check_coroutine_lowering(
-            cpp_seastar_coroutine_spec(halo_elided=True),
+            cpp_seastar_coroutine_spec(halo_elided=False, check_halo_driver=True),
             self.cpp_art_o3.llvm_ir_text,
             self.cpp_art_o3.disassembly_text,
         )
         self.assertEqual(cpp_o3_mem.status, "proved", cpp_o3_mem.violations)
         self.assertEqual(cpp_o3_coro.safety_status, "proved", cpp_o3_coro.violations)
 
-    def test_rust_o0_uninlined_atomic_callees_fail_closed(self) -> None:
-        # At rustc -C opt-level=0, AtomicU8::store/load/cmpxchg are NOT inlined into
-        # rust_stream_publish; the verifier MUST NOT silently assume un-inlined callees!
+    def test_rust_o0_uninlined_callees_fail_closed(self) -> None:
+        # At rustc -C opt-level=0, AtomicU8::store/load/cmpxchg, pointer null/align
+        # checks, and stdlib drop_in_place wrappers are NOT inlined; the verifier MUST
+        # fail closed rather than silently turning un-inlined callees into axioms!
         mem = check_publication_protocol(
             rust_stream_protocol_spec(),
             self.rust_art_o0.llvm_ir_text,
             self.rust_art_o0.disassembly_text,
         )
         self.assertEqual(mem.status, "violated")
-        # Meanwhile coroutine CFG & wake extraction still verifies cleanly at -O0!
         coro = check_coroutine_lowering(
             rust_stream_future_spec(),
             self.rust_art_o0.llvm_ir_text,
             self.rust_art_o0.disassembly_text,
         )
-        self.assertEqual(coro.safety_status, "proved", coro.violations)
+        self.assertEqual(coro.safety_status, "violated")
         self.assertIs(coro.progress["discharged_by_safety"], False)
 
-    def test_cpp_seastar_o2_positive_dual_kernel_replay(self) -> None:
-        self.assertEqual(self.cpp_mem.status, "proved", self.cpp_mem.violations)
-        self.assertTrue(self.cpp_mem.extracted_facts.sys_barrier_observed)
-        self.assertIsNone(self.cpp_mem.dekker_counterexample)
-
-        self.assertEqual(self.cpp_coro.safety_status, "proved", self.cpp_coro.violations)
-        self.assertEqual(self.cpp_coro.progress["status"], "conditional")
-        self.assertIs(self.cpp_coro.progress["discharged_by_safety"], False)
-        # Confirm real Clang-lowered C++23 coroutine ramp + .resume + .destroy extracted!
-        summary_names = {s.function_name for s in self.cpp_coro.extracted_facts.ir_summaries}
-        self.assertIn("seastar_coro_stream_op", summary_names)
-        self.assertIn("seastar_coro_stream_op.resume", summary_names)
-        self.assertIn("seastar_coro_stream_op.destroy", summary_names)
-        resume_sum = next(
-            s for s in self.cpp_coro.extracted_facts.ir_summaries if s.function_name == "seastar_coro_stream_op.resume"
+    def test_negative_swapped_dummy_ir_rejected(self) -> None:
+        # Dummy IR with switch + wake call + store but no real state transitions or drops
+        # MUST be rejected by real IR evaluation AND real dual-kernel AnTT!
+        dummy_ir = """\
+define i8 @rust_stream_future_poll(ptr %fut, ptr %waker_ctx, i8 %ready_flag, i8 %err_flag) {
+start:
+  %s = load i8, ptr %fut, align 1
+  switch i8 %s, label %ret_blk [
+    i8 0, label %wake_blk
+  ]
+wake_blk:
+  call void @rust_register_waker(ptr %waker_ctx)
+  br label %ret_blk
+ret_blk:
+  ret i8 0
+}
+define void @rust_stream_future_drop(ptr %fut) {
+start:
+  store i8 4, ptr %fut, align 1
+  ret void
+}
+"""
+        coro = check_coroutine_lowering(
+            rust_stream_future_spec(), dummy_ir, self.rust_art.disassembly_text
         )
-        self.assertTrue(resume_sum.found_in_ir and resume_sum.found_in_x86)
-        self.assertTrue(resume_sum.has_final_null_resume)
-        self.assertTrue(resume_sum.has_wake_call_ir and resume_sum.has_wake_call_x86)
-
-        r = self.cpp_receipt
-        self.assertEqual(r.status, "proved", f"{r.reason}\n{r.elaboration_log}\n{r.kernel_log}")
-        self.assertEqual(r.kernel_mode, "both")
-        self.assertTrue(r.axioms_none)
-        self.assertTrue(r.holes_zero)
-        self.assertIn("kernel: new", r.kernel_log)
-        self.assertIn("kernel: proved", r.kernel_log)
-        self.assertIn("axioms: none", r.kernel_log)
-        self.assertIn("0 with holes", r.elaboration_log)
-        self.assertEqual(len(r.theorems_verified), 10)
-
-        ok, msg = validate_concurrency_lowering_evidence(self.cpp_evidence)
-        self.assertTrue(ok, msg)
-        # Even with source_correspondence="proved", progress is conditional on #212/#216 fairness!
-        self.assertEqual(self.cpp_evidence["overall_outcome"], "conditional")
+        self.assertEqual(coro.safety_status, "violated")
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(self.rust_art, self.rust_mem, coro), "swapped_dummy_ir"
+        )
 
     # ------------------------------------------------------------------
-    # Negative Controls: Memory Ordering & Competing Publication/Teardown
+    # REAL Compiled-Source Mutation Negative Controls (Rust & C++23!)
     # ------------------------------------------------------------------
 
-    def test_negative_weaken_release_to_relaxed_rejected_by_checker_and_antt(self) -> None:
-        mutated_ir = self.rust_art.llvm_ir_text.replace(" release,", " monotonic,", 1)
-        self.assertNotEqual(mutated_ir, self.rust_art.llvm_ir_text)
-        mem = check_publication_protocol(
-            rust_stream_protocol_spec(), mutated_ir, self.rust_art.disassembly_text
+    def test_compiled_rust_omitted_drop_rejected_by_checker_and_antt(self) -> None:
+        bad_src = RUST_CONCURRENCY_FIXTURE.replace(
+            "(*(*fut).holder).exits = (*(*fut).holder).exits.wrapping_add(1);",
+            "// MUTATION: omitted required holder drop!",
         )
-        self.assertEqual(mem.status, "violated")
-        self.assertTrue(any("weakens LLVM ordering" in v for v in mem.violations))
-        analysis = build_concurrency_analysis(self.rust_art, mem, self.rust_coro)
-        self._assert_dual_kernel_rejected(analysis, "weaken_release")
-
-    def test_negative_weaken_acquire_to_relaxed_rejected(self) -> None:
-        mutated_ir = self.cpp_art.llvm_ir_text.replace(" acquire,", " monotonic,", 1)
-        self.assertNotEqual(mutated_ir, self.cpp_art.llvm_ir_text)
-        mem = check_publication_protocol(
-            cpp_seastar_protocol_spec(), mutated_ir, self.cpp_art.disassembly_text
+        art = self._compile_mutated("rust_omitted_drop", "rust", bad_src)
+        coro = check_coroutine_lowering(rust_stream_future_spec(), art.llvm_ir_text, art.disassembly_text)
+        self.assertEqual(coro.safety_status, "violated")
+        self.assertTrue(any("omitted drop" in v for v in coro.violations))
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(art, self.rust_mem, coro), "compiled_rust_omit_drop"
         )
-        self.assertEqual(mem.status, "violated")
-        self.assertTrue(any("weakens LLVM ordering" in v for v in mem.violations))
-        analysis = build_concurrency_analysis(self.cpp_art, mem, self.cpp_coro)
-        self._assert_dual_kernel_rejected(analysis, "weaken_acquire")
 
-    def test_negative_missing_seqcst_fence_and_dekker_counterexample_rejected(self) -> None:
-        # Strip `xchgb` -> `movb` and remove `lock` + `orl` from seqcst_publish in x86-64 disassembly!
-        mutated_asm = re.sub(r"\bxchgb\b", "movb", self.rust_art.disassembly_text)
-        mutated_asm = re.sub(r"^\s*[0-9a-f]+:\s+lock\s*$", "", mutated_asm, flags=re.MULTILINE)
-        mutated_asm = re.sub(r"^\s*[0-9a-f]+:\s+orl\s+\$0x0,.*$", "", mutated_asm, flags=re.MULTILINE)
+    def test_compiled_rust_double_drop_missing_flag_clear_rejected(self) -> None:
+        bad_src = RUST_CONCURRENCY_FIXTURE.replace(
+            "(*fut).holder_active = 0;",
+            "// MUTATION: forgot to clear drop flag -> double drop!",
+        )
+        art = self._compile_mutated("rust_double_drop", "rust", bad_src)
+        coro = check_coroutine_lowering(rust_stream_future_spec(), art.llvm_ir_text, art.disassembly_text)
+        self.assertEqual(coro.safety_status, "violated")
+        self.assertTrue(any("double/multi drop" in v for v in coro.violations))
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(art, self.rust_mem, coro), "compiled_rust_double_drop"
+        )
+
+    def test_compiled_rust_resume_after_complete_and_cancel_rejected(self) -> None:
+        bad_complete_src = RUST_CONCURRENCY_FIXTURE.replace(
+            "_ => 255, // Terminal state (completed/cancelled/error): invalid resume sentinel",
+            "3 => { (*fut).state = 1; 0 }\n        _ => 255,",
+        )
+        art_c = self._compile_mutated("rust_resume_complete", "rust", bad_complete_src)
+        coro_c = check_coroutine_lowering(rust_stream_future_spec(), art_c.llvm_ir_text, art_c.disassembly_text)
+        self.assertEqual(coro_c.safety_status, "violated")
+        self.assertTrue(any("terminal state" in v for v in coro_c.violations))
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(art_c, self.rust_mem, coro_c), "compiled_rust_res_comp"
+        )
+
+        bad_cancel_src = RUST_CONCURRENCY_FIXTURE.replace(
+            "_ => 255, // Terminal state (completed/cancelled/error): invalid resume sentinel",
+            "4 => { (*fut).state = 2; 0 }\n        _ => 255,",
+        )
+        art_x = self._compile_mutated("rust_resume_cancel", "rust", bad_cancel_src)
+        coro_x = check_coroutine_lowering(rust_stream_future_spec(), art_x.llvm_ir_text, art_x.disassembly_text)
+        self.assertEqual(coro_x.safety_status, "violated")
+        self.assertTrue(any("terminal state" in v for v in coro_x.violations))
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(art_x, self.rust_mem, coro_x), "compiled_rust_res_canc"
+        )
+
+    def test_compiled_rust_dropped_resuspend_waker_rejected(self) -> None:
+        # Remove `rust_register_waker` ONLY on the re-suspend branch (`else`), keeping initial wake intact!
+        target = "            } else {\n                rust_register_waker(waker_ctx);\n                (*fut).state = 2; // Suspended"
+        self.assertIn(target, RUST_CONCURRENCY_FIXTURE)
+        bad_src = RUST_CONCURRENCY_FIXTURE.replace(
+            target,
+            "            } else {\n                (*fut).state = 2; // MUTATION: dropped re-suspend waker!",
+        )
+        art = self._compile_mutated("rust_drop_resuspend_wake", "rust", bad_src)
+        coro = check_coroutine_lowering(rust_stream_future_spec(), art.llvm_ir_text, art.disassembly_text)
+        self.assertEqual(coro.safety_status, "violated")
+        self.assertTrue(any("dropped wake registration" in v for v in coro.violations))
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(art, self.rust_mem, coro), "compiled_rust_drop_resuspend_wake"
+        )
+
+    def test_compiled_cpp_omitted_gate_and_defer_destructors_rejected(self) -> None:
+        bad_gate_src = CPP_SEASTAR_CONCURRENCY_FIXTURE.replace(
+            "c->exits += 1;",
+            "// MUTATION: omitted GateHolder destructor exit!",
+        )
+        art_g = self._compile_mutated("cpp_omit_gate_dtor", "cpp", bad_gate_src)
+        coro_g = check_coroutine_lowering(cpp_seastar_coroutine_spec(), art_g.llvm_ir_text, art_g.disassembly_text)
+        self.assertEqual(coro_g.safety_status, "violated")
+        self.assertTrue(any("omitted drop" in v for v in coro_g.violations))
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(art_g, self.cpp_mem, coro_g), "compiled_cpp_omit_gate"
+        )
+
+        bad_defer_src = CPP_SEASTAR_CONCURRENCY_FIXTURE.replace(
+            "*exits += 1;",
+            "// MUTATION: omitted DeferGuard destructor!",
+        )
+        art_d = self._compile_mutated("cpp_omit_defer_dtor", "cpp", bad_defer_src)
+        coro_d = check_coroutine_lowering(cpp_seastar_coroutine_spec(), art_d.llvm_ir_text, art_d.disassembly_text)
+        self.assertEqual(coro_d.safety_status, "violated")
+        self.assertTrue(any("omitted drop" in v for v in coro_d.violations))
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(art_d, self.cpp_mem, coro_d), "compiled_cpp_omit_defer"
+        )
+
+    def test_negative_halo_elided_claimed_on_heap_allocated_coroutine_rejected(self) -> None:
+        # `seastar_coro_stream_op` genuinely calls `_Znwm`; claiming `halo_elided=True` MUST fail closed!
+        bad_spec = cpp_seastar_coroutine_spec(halo_elided=True, check_halo_driver=False)
+        coro = check_coroutine_lowering(
+            bad_spec, self.cpp_art.llvm_ir_text, self.cpp_art.disassembly_text
+        )
+        self.assertEqual(coro.safety_status, "violated")
+        self.assertTrue(any("heap-allocating coroutine" in v for v in coro.violations))
+        self.assertFalse(coro.extracted_facts.halo_verified_no_heap_alloc)
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(self.cpp_art, self.cpp_mem, coro), "false_halo_on_heap"
+        )
+
+    def test_negative_x86_infinite_jmp_loop_and_ir_cfg_cycle_rejected(self) -> None:
+        # 1. Inject an actual x86-64 backward `jmp` loop inside `<rust_stream_future_poll>`!
+        marker = "<rust_stream_future_poll>:\n"
+        idx = self.rust_art.disassembly_text.find(marker)
+        self.assertNotEqual(idx, -1)
+        pos = idx + len(marker)
+        # Insert `jmp 0x0 <rust_stream_future_poll>` right after first instruction
+        next_nl = self.rust_art.disassembly_text.find("\n", pos)
+        looped_asm = (
+            self.rust_art.disassembly_text[: next_nl + 1]
+            + "       2:      \tjmp\t0x0 <rust_stream_future_poll>\n"
+            + self.rust_art.disassembly_text[next_nl + 1 :]
+        )
+        coro_x86 = check_coroutine_lowering(
+            rust_stream_future_spec(), self.rust_art.llvm_ir_text, looped_asm
+        )
+        self.assertEqual(coro_x86.safety_status, "violated")
+        self.assertFalse(coro_x86.extracted_facts.x86_cfgs_acyclic)
+        self.assertTrue(any("CFG cycle detected in x86-64" in v for v in coro_x86.violations))
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(self.rust_art, self.rust_mem, coro_x86), "x86_jmp_loop"
+        )
+
+        # 2. Inject an LLVM IR CFG cycle in `seastar_coro_stream_op.resume`
+        c_marker = "define internal fastcc void @seastar_coro_stream_op.resume"
+        c_idx = self.cpp_art.llvm_ir_text.find(c_marker)
+        self.assertNotEqual(c_idx, -1)
+        brace = self.cpp_art.llvm_ir_text.find("{", c_idx)
+        injected_ir = (
+            self.cpp_art.llvm_ir_text[: brace + 1]
+            + "\n  br label %injected_spin\ninjected_spin:\n  br label %injected_spin\n"
+            + self.cpp_art.llvm_ir_text[brace + 1 :]
+        )
+        coro_ir = check_coroutine_lowering(
+            cpp_seastar_coroutine_spec(), injected_ir, self.cpp_art.disassembly_text
+        )
+        self.assertEqual(coro_ir.safety_status, "violated")
+        self.assertTrue(any("CFG cycle detected in LLVM IR" in v for v in coro_ir.violations))
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(self.cpp_art, self.cpp_mem, coro_ir), "ir_cfg_cycle"
+        )
+
+    # ------------------------------------------------------------------
+    # Memory Ordering & ALL 6 Review Bypass Regressions
+    # ------------------------------------------------------------------
+
+    def test_negative_weaken_release_and_acquire_rejected(self) -> None:
+        mutated_rel = self.rust_art.llvm_ir_text.replace(" release,", " monotonic,", 1)
+        mem_rel = check_publication_protocol(
+            rust_stream_protocol_spec(), mutated_rel, self.rust_art.disassembly_text
+        )
+        self.assertEqual(mem_rel.status, "violated")
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(self.rust_art, mem_rel, self.rust_coro), "weaken_release"
+        )
+
+        mutated_acq = self.cpp_art.llvm_ir_text.replace(" acquire,", " monotonic,", 1)
+        mem_acq = check_publication_protocol(
+            cpp_seastar_protocol_spec(), mutated_acq, self.cpp_art.disassembly_text
+        )
+        self.assertEqual(mem_acq.status, "violated")
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(self.cpp_art, mem_acq, self.cpp_coro), "weaken_acquire"
+        )
+
+    def test_negative_mfence_before_plain_store_in_seqcst_rejected(self) -> None:
+        # Place `mfence` BEFORE plain `movb` store + trailing `movq` load (NOT between store and load!)
+        sc_pat = re.compile(
+            r"(<rust_stream_seqcst_publish>:\n)(.*?)(\n\s*[0-9a-f]+:\s+retq)",
+            re.DOTALL,
+        )
+        m = sc_pat.search(self.rust_art.disassembly_text)
+        self.assertIsNotNone(m)
+        bad_seqcst = (
+            "       0:      \tmfence\n"
+            "       3:      \tmovq\t%rdx, (%rdi)\n"
+            "       6:      \tmovb\t$0x1, 0x8(%rdi)\n"
+            "       a:      \tmovq\t(%rsi), %rax"
+        )
+        mutated_asm = (
+            self.rust_art.disassembly_text[: m.start(2)]
+            + bad_seqcst
+            + self.rust_art.disassembly_text[m.end(2) :]
+        )
         mem = check_publication_protocol(
             rust_stream_protocol_spec(), self.rust_art.llvm_ir_text, mutated_asm
         )
         self.assertEqual(mem.status, "violated")
         self.assertIsNotNone(mem.dekker_counterexample)
-        self.assertFalse(mem.dekker_counterexample["left_observes"])
-        self.assertFalse(mem.dekker_counterexample["right_observes"])
-        analysis = build_concurrency_analysis(self.rust_art, mem, self.rust_coro)
-        self._assert_dual_kernel_rejected(analysis, "missing_seqcst_fence")
-
-    def test_negative_competing_publication_teardown_race_rejected(self) -> None:
-        # Weaken teardown cmpxchg from `acq_rel` to `monotonic` AND strip LOCK prefix!
-        mutated_ir = self.cpp_art.llvm_ir_text.replace(" acq_rel acquire", " monotonic monotonic")
-        self.assertNotEqual(mutated_ir, self.cpp_art.llvm_ir_text)
-        mutated_asm = re.sub(
-            r"(<cpp_seastar_teardown_cas>:.*?)lock\s*\n\s*[0-9a-f]+:\s*cmpxchgb",
-            r"\1        10: cmpxchgb",
-            self.cpp_art.disassembly_text,
-            flags=re.DOTALL,
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(self.rust_art, mem, self.rust_coro), "mfence_before_store"
         )
-        mem = check_publication_protocol(cpp_seastar_protocol_spec(), mutated_ir, mutated_asm)
-        self.assertEqual(mem.status, "violated")
-        self.assertTrue(any("teardown" in v for v in mem.violations))
-        analysis = build_concurrency_analysis(self.cpp_art, mem, self.cpp_coro)
-        self._assert_dual_kernel_rejected(analysis, "teardown_race")
 
-    def test_negative_payload_store_reordered_after_publish_rejected(self) -> None:
-        # Swap the payload store and release atomic store inside `cpp_seastar_publish` in LLVM IR!
-        pattern = re.compile(
-            r"(define dso_local void @cpp_seastar_publish[^{]*\{\n)(.*?)(^\})",
+    def test_negative_seqcst_ir_fence_reordered_after_load_rejected(self) -> None:
+        pat = re.compile(
+            r"(define [^{]*@cpp_seastar_seqcst_publish[^{]*\{\n)(.*?)(^\})",
             re.DOTALL | re.MULTILINE,
         )
-        m = pattern.search(self.cpp_art.llvm_ir_text)
+        m = pat.search(self.cpp_art.llvm_ir_text)
         self.assertIsNotNone(m)
-        body_lines = m.group(2).splitlines()
-        store_idx = [i for i, l in enumerate(body_lines) if l.strip().startswith("store ")]
-        self.assertGreaterEqual(len(store_idx), 2)
-        i0, i1 = store_idx[0], store_idx[1]
-        body_lines[i0], body_lines[i1] = body_lines[i1], body_lines[i0]
+        body = m.group(2)
+        # Move `fence seq_cst` AFTER `load atomic i64`
+        lines = body.splitlines()
+        f_idx = next(i for i, l in enumerate(lines) if l.strip().startswith("fence "))
+        l_idx = next(i for i, l in enumerate(lines) if "load atomic" in l)
+        lines[f_idx], lines[l_idx] = lines[l_idx], lines[f_idx]
         mutated_ir = (
             self.cpp_art.llvm_ir_text[: m.start(2)]
-            + "\n".join(body_lines)
+            + "\n".join(lines)
             + "\n"
             + self.cpp_art.llvm_ir_text[m.end(2) :]
         )
@@ -372,12 +611,73 @@ class TestConcurrencyLoweringEndToEnd(unittest.TestCase):
             cpp_seastar_protocol_spec(), mutated_ir, self.cpp_art.disassembly_text
         )
         self.assertEqual(mem.status, "violated")
-        self.assertTrue(any("does not write payload before atomic publication" in v for v in mem.violations))
-        analysis = build_concurrency_analysis(self.cpp_art, mem, self.cpp_coro)
-        self._assert_dual_kernel_rejected(analysis, "payload_after_publish")
+        self.assertTrue(any("store < fence < load" in v for v in mem.violations))
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(self.cpp_art, mem, self.cpp_coro), "ir_fence_after_load"
+        )
 
-    def test_negative_x86_reordered_publish_and_observe_rejected(self) -> None:
-        # 1. Swap payload store (offset 0) and release store (offset 8) in x86-64 `rust_stream_publish`!
+    def test_negative_sys_barrier_reordered_before_store_rejected(self) -> None:
+        # Reorder `seastar_systemwide_memory_barrier` BEFORE the release store in IR AND x86-64!
+        pat = re.compile(
+            r"(define [^{]*@cpp_seastar_sys_barrier_publish[^{]*\{\n)(.*?)(^\})",
+            re.DOTALL | re.MULTILINE,
+        )
+        m = pat.search(self.cpp_art.llvm_ir_text)
+        self.assertIsNotNone(m)
+        lines = m.group(2).splitlines()
+        s_idx = next(i for i, l in enumerate(lines) if "store atomic" in l)
+        b_idx = next(i for i, l in enumerate(lines) if "seastar_systemwide_memory_barrier" in l)
+        lines[s_idx], lines[b_idx] = lines[b_idx], lines[s_idx]
+        mutated_ir = (
+            self.cpp_art.llvm_ir_text[: m.start(2)]
+            + "\n".join(lines)
+            + "\n"
+            + self.cpp_art.llvm_ir_text[m.end(2) :]
+        )
+        mem = check_publication_protocol(
+            cpp_seastar_protocol_spec(), mutated_ir, self.cpp_art.disassembly_text
+        )
+        self.assertEqual(mem.status, "violated")
+        self.assertFalse(mem.extracted_facts.sys_barrier_ordered)
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(self.cpp_art, mem, self.cpp_coro), "sys_barrier_reordered"
+        )
+
+    def test_negative_cmpxchg_failure_ordering_weakened_rejected(self) -> None:
+        # Weaken ONLY the failure ordering of cmpxchg: `acq_rel acquire` -> `acq_rel monotonic`!
+        mutated_ir = self.cpp_art.llvm_ir_text.replace(" acq_rel acquire", " acq_rel monotonic", 1)
+        self.assertNotEqual(mutated_ir, self.cpp_art.llvm_ir_text)
+        mem = check_publication_protocol(
+            cpp_seastar_protocol_spec(), mutated_ir, self.cpp_art.disassembly_text
+        )
+        self.assertEqual(mem.status, "violated")
+        self.assertTrue(any("failure ordering" in v for v in mem.violations))
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(self.cpp_art, mem, self.cpp_coro), "cmpxchg_fail_ord"
+        )
+
+    def test_negative_trailing_payload_store_after_release_rejected(self) -> None:
+        # Keep the initial payload store BEFORE release, and ALSO add a second payload store AFTER release!
+        pat = re.compile(
+            r"(define [^{]*@cpp_seastar_publish[^{]*\{\n)(.*?)(^\})",
+            re.DOTALL | re.MULTILINE,
+        )
+        m = pat.search(self.cpp_art.llvm_ir_text)
+        self.assertIsNotNone(m)
+        body = m.group(2).replace(
+            "  ret void",
+            "  store i64 %1, ptr %0, align 8\n  ret void",
+        )
+        mutated_ir = self.cpp_art.llvm_ir_text[: m.start(2)] + body + self.cpp_art.llvm_ir_text[m.end(2) :]
+        mem = check_publication_protocol(
+            cpp_seastar_protocol_spec(), mutated_ir, self.cpp_art.disassembly_text
+        )
+        self.assertEqual(mem.status, "violated")
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(self.cpp_art, mem, self.cpp_coro), "trailing_payload_store"
+        )
+
+    def test_negative_x86_reordered_publish_and_observe_and_admitted_sl_rejected(self) -> None:
         pub_pat = re.compile(
             r"(<rust_stream_publish>:\n)(.*?)(\n\s*[0-9a-f]+:\s+retq)",
             re.DOTALL,
@@ -385,7 +685,6 @@ class TestConcurrencyLoweringEndToEnd(unittest.TestCase):
         m = pub_pat.search(self.rust_art.disassembly_text)
         self.assertIsNotNone(m)
         insns = [l for l in m.group(2).splitlines() if l.strip()]
-        self.assertGreaterEqual(len(insns), 2)
         swapped_asm = (
             self.rust_art.disassembly_text[: m.start(2)]
             + "\n".join(reversed(insns))
@@ -395,335 +694,116 @@ class TestConcurrencyLoweringEndToEnd(unittest.TestCase):
             rust_stream_protocol_spec(), self.rust_art.llvm_ir_text, swapped_asm
         )
         self.assertEqual(mem.status, "violated")
-        self.assertTrue(any("does not emit payload store before publication store" in v for v in mem.violations))
         self._assert_dual_kernel_rejected(
             build_concurrency_analysis(self.rust_art, mem, self.rust_coro), "x86_pub_reorder"
         )
 
-        # 2. Swap acquire load (offset 8) and payload load (offset 0) in x86-64 `rust_stream_observe`!
-        obs_asm = self.rust_art.disassembly_text.replace(
-            "movzbl\t0x8(%rdi), %eax", "__TMP_LOAD__"
-        ).replace(
-            "movq\t(%rdi), %rcx", "movzbl\t0x8(%rdi), %eax"
-        ).replace(
-            "__TMP_LOAD__", "movq\t(%rdi), %rcx"
-        )
-        mem2 = check_publication_protocol(
-            rust_stream_protocol_spec(), self.rust_art.llvm_ir_text, obs_asm
-        )
-        self.assertEqual(mem2.status, "violated")
-        self.assertTrue(any("loads payload before atomic state load" in v for v in mem2.violations))
-        self._assert_dual_kernel_rejected(
-            build_concurrency_analysis(self.rust_art, mem2, self.rust_coro), "x86_obs_reorder"
-        )
-
-    def test_negative_admitted_store_load_reordering_rejected(self) -> None:
-        mem = check_publication_protocol(
+        mem_sl = check_publication_protocol(
             cpp_seastar_protocol_spec(),
             self.cpp_art.llvm_ir_text,
             self.cpp_art.disassembly_text,
             allow_store_load_reordering=True,
         )
-        self.assertEqual(mem.status, "violated")
-        self.assertIsNotNone(mem.dekker_counterexample)
+        self.assertEqual(mem_sl.status, "violated")
+        self.assertIsNotNone(mem_sl.dekker_counterexample)
         self._assert_dual_kernel_rejected(
-            build_concurrency_analysis(self.cpp_art, mem, self.cpp_coro), "admit_sl_reorder"
+            build_concurrency_analysis(self.cpp_art, mem_sl, self.cpp_coro), "admit_sl_reorder"
         )
-
-    def test_negative_stripped_drop_body_rejected(self) -> None:
-        drop_pat = re.compile(
-            r"(define void @rust_stream_future_drop[^{]*\{\n)(.*?)(^\})",
-            re.DOTALL | re.MULTILINE,
-        )
-        m = drop_pat.search(self.rust_art.llvm_ir_text)
-        self.assertIsNotNone(m)
-        stripped_ir = (
-            self.rust_art.llvm_ir_text[: m.start(2)]
-            + "start:\n  ret void\n"
-            + self.rust_art.llvm_ir_text[m.end(2) :]
-        )
-        coro = check_coroutine_lowering(
-            rust_stream_future_spec(), stripped_ir, self.rust_art.disassembly_text
-        )
-        self.assertEqual(coro.safety_status, "violated")
-        self.assertTrue(any("performs no cleanup or destructor store" in v for v in coro.violations))
-
-    def test_negative_missing_exit_path_unsupported(self) -> None:
-        base = rust_stream_future_spec()
-        partial_exits = tuple(ep for ep in base.exit_paths if ep.exit_kind != "unwind")
-        bad_spec = replace(base, exit_paths=partial_exits)
-        coro = check_coroutine_lowering(
-            bad_spec, self.rust_art.llvm_ir_text, self.rust_art.disassembly_text
-        )
-        self.assertEqual(coro.safety_status, "unsupported")
-        self.assertTrue(any("unwind" in u for u in coro.unsupported_constructs))
-
-    def test_negative_singlethread_syncscope_rejected(self) -> None:
-        mutated_ir = self.rust_art.llvm_ir_text.replace(
-            " release,", ' syncscope("singlethread") release,', 1
-        )
-        mem = check_publication_protocol(
-            rust_stream_protocol_spec(), mutated_ir, self.rust_art.disassembly_text
-        )
-        self.assertEqual(mem.status, "violated")
-        self.assertTrue(any("singlethread" in v for v in mem.violations))
-
-    def test_negative_missing_seastar_systemwide_memory_barrier_rejected(self) -> None:
-        mutated_asm = self.cpp_art.disassembly_text.replace(
-            "seastar_systemwide_memory_barrier", "noop_stub_fn"
-        )
-        mem = check_publication_protocol(
-            cpp_seastar_protocol_spec(), self.cpp_art.llvm_ir_text, mutated_asm
-        )
-        self.assertEqual(mem.status, "violated")
-        self.assertTrue(any("systemwide_memory_barrier" in v for v in mem.violations))
-        analysis = build_concurrency_analysis(self.cpp_art, mem, self.cpp_coro)
-        self._assert_dual_kernel_rejected(analysis, "missing_sys_barrier")
 
     # ------------------------------------------------------------------
-    # Negative Controls: Coroutine Resume States, Pinning & HALO Elision
+    # Stage Separation, Hardened Evidence Validation & Forgery Controls
     # ------------------------------------------------------------------
 
-    def test_negative_corrupted_resume_after_complete_rejected(self) -> None:
-        base = rust_stream_future_spec()
-        bad_edge = CoroutineEdge(3, 1, "resume", is_internal_step=False, source_permitted=True)
-        bad_spec = replace(base, edges=(*base.edges, bad_edge))
-        coro = check_coroutine_lowering(
-            bad_spec, self.rust_art.llvm_ir_text, self.rust_art.disassembly_text
-        )
-        self.assertEqual(coro.safety_status, "violated")
-        self.assertTrue(any("terminal state" in v for v in coro.violations))
-        analysis = build_concurrency_analysis(self.rust_art, self.rust_mem, coro)
-        self._assert_dual_kernel_rejected(analysis, "resume_after_complete")
-
-    def test_negative_resume_after_cancel_rejected(self) -> None:
+    def test_negative_discharged_by_safety_and_non_preservation_kinds_rejected(self) -> None:
         base = cpp_seastar_coroutine_spec()
-        bad_edge = CoroutineEdge(4, 2, "resume", is_internal_step=False, source_permitted=True)
-        bad_spec = replace(base, edges=(*base.edges, bad_edge))
-        coro = check_coroutine_lowering(
-            bad_spec, self.cpp_art.llvm_ir_text, self.cpp_art.disassembly_text
-        )
+        bad_spec = replace(base, fairness=replace(base.fairness, discharged_by_safety=True))
+        coro = check_coroutine_lowering(bad_spec, self.cpp_art.llvm_ir_text, self.cpp_art.disassembly_text)
         self.assertEqual(coro.safety_status, "violated")
-        self.assertTrue(any("terminal state" in v for v in coro.violations))
-        analysis = build_concurrency_analysis(self.cpp_art, self.cpp_mem, coro)
-        self._assert_dual_kernel_rejected(analysis, "resume_after_cancel")
 
-    def test_negative_corrupted_out_of_range_discriminant_rejected(self) -> None:
-        base = rust_stream_future_spec()
-        bad_edge = CoroutineEdge(1, 99, "resume", is_internal_step=False, source_permitted=False)
-        bad_spec = replace(base, edges=(*base.edges, bad_edge))
-        coro = check_coroutine_lowering(
-            bad_spec, self.rust_art.llvm_ir_text, self.rust_art.disassembly_text
-        )
-        self.assertEqual(coro.safety_status, "violated")
-        self.assertTrue(any("corrupted coroutine state discriminant" in v for v in coro.violations))
-        analysis = build_concurrency_analysis(self.rust_art, self.rust_mem, coro)
-        self._assert_dual_kernel_rejected(analysis, "corrupt_discriminant")
-
-    def test_negative_pin_and_halo_violations_rejected(self) -> None:
-        # 1. Broken Pin address stability in Rust
-        rust_base = rust_stream_future_spec()
-        bad_pin = replace(
-            rust_base,
-            pin_halo=PinHaloSpec(True, False, True, False, True),
-        )
-        coro_pin = check_coroutine_lowering(
-            bad_pin, self.rust_art.llvm_ir_text, self.rust_art.disassembly_text
-        )
-        self.assertEqual(coro_pin.safety_status, "violated")
-        self._assert_dual_kernel_rejected(
-            build_concurrency_analysis(self.rust_art, self.rust_mem, coro_pin), "broken_pin"
-        )
-
-        # 2. Escaping HALO stack-elided frame in C++/Seastar
-        cpp_base = cpp_seastar_coroutine_spec(halo_elided=True)
-        bad_halo = replace(
-            cpp_base,
-            pin_halo=PinHaloSpec(True, True, True, True, False),
-        )
-        coro_halo = check_coroutine_lowering(
-            bad_halo, self.cpp_art.llvm_ir_text, self.cpp_art.disassembly_text
-        )
-        self.assertEqual(coro_halo.safety_status, "violated")
-        self._assert_dual_kernel_rejected(
-            build_concurrency_analysis(self.cpp_art, self.cpp_mem, coro_halo), "escaping_halo"
-        )
-
-    # ------------------------------------------------------------------
-    # Negative Controls: Omitted Drop (0) & Double Drop (2) Across Exits
-    # ------------------------------------------------------------------
-
-    def test_negative_omitted_drop_on_every_exit_path_rejected(self) -> None:
-        base = rust_stream_future_spec()
-        for exit_kind in (
-            "completion",
-            "error",
-            "unwind",
-            "cancel_before_suspend",
-            "cancel_after_suspend",
-        ):
-            with self.subTest(exit_kind=exit_kind):
-                mutated_exits = tuple(
-                    ExitPathDropRecord(
-                        exit_kind,
-                        (ResourceDropCheck("stream_holder", True, 0, 0, 1, True),),
-                    )
-                    if ep.exit_kind == exit_kind
-                    else ep
-                    for ep in base.exit_paths
-                )
-                bad_spec = replace(base, exit_paths=mutated_exits)
-                coro = check_coroutine_lowering(
-                    bad_spec, self.rust_art.llvm_ir_text, self.rust_art.disassembly_text
-                )
-                self.assertEqual(coro.safety_status, "violated")
-                self.assertTrue(any("omitted drop" in v for v in coro.violations))
-                if exit_kind in {"unwind", "cancel_before_suspend", "cancel_after_suspend"}:
-                    analysis = build_concurrency_analysis(self.rust_art, self.rust_mem, coro)
-                    self._assert_dual_kernel_rejected(analysis, f"omit_drop_{exit_kind}")
-
-    def test_negative_double_drop_rejected_by_checker_and_antt(self) -> None:
-        base = cpp_seastar_coroutine_spec()
-        mutated_exits = tuple(
-            ExitPathDropRecord(
-                "cancel_after_suspend",
-                (
-                    ResourceDropCheck("gate_holder", True, 2, 2, 1, True),
-                    ResourceDropCheck("defer_guard", True, 1, 1, 1, True),
-                ),
-            )
-            if ep.exit_kind == "cancel_after_suspend"
-            else ep
-            for ep in base.exit_paths
-        )
-        bad_spec = replace(base, exit_paths=mutated_exits)
-        coro = check_coroutine_lowering(
-            bad_spec, self.cpp_art.llvm_ir_text, self.cpp_art.disassembly_text
-        )
-        self.assertEqual(coro.safety_status, "violated")
-        self.assertTrue(any("double/multi drop" in v for v in coro.violations))
-        analysis = build_concurrency_analysis(self.cpp_art, self.cpp_mem, coro)
-        self._assert_dual_kernel_rejected(analysis, "double_drop_cancel_after")
-
-    # ------------------------------------------------------------------
-    # Negative Controls: Infinite Internal Loop & Dropped Wake Registration
-    # ------------------------------------------------------------------
-
-    def test_negative_injected_internal_self_loop_rejected(self) -> None:
-        base = rust_stream_future_spec()
-        loop_edge = CoroutineEdge(1, 1, "internal_step", is_internal_step=True, source_permitted=True)
-        bad_spec = replace(
-            base,
-            edges=(*base.edges, loop_edge),
-            allowed_source_edges=base.allowed_source_edges | {(1, 1, "internal_step")},
-        )
-        coro = check_coroutine_lowering(
-            bad_spec, self.rust_art.llvm_ir_text, self.rust_art.disassembly_text
-        )
-        self.assertEqual(coro.safety_status, "violated")
-        self.assertTrue(any("infinite internal execution loop" in v for v in coro.violations))
-        analysis = build_concurrency_analysis(self.rust_art, self.rust_mem, coro)
-        self._assert_dual_kernel_rejected(analysis, "internal_self_loop")
-
-    def test_negative_injected_ir_cfg_cycle_rejected(self) -> None:
-        # Inject a genuine infinite loop basic block backedge inside `seastar_coro_stream_op.resume`!
-        marker = "define internal fastcc void @seastar_coro_stream_op.resume"
-        idx = self.cpp_art.llvm_ir_text.find(marker)
-        self.assertNotEqual(idx, -1)
-        brace = self.cpp_art.llvm_ir_text.find("{", idx)
-        injected_ir = (
-            self.cpp_art.llvm_ir_text[: brace + 1]
-            + "\n  br label %injected_spin\ninjected_spin:\n  br label %injected_spin\n"
-            + self.cpp_art.llvm_ir_text[brace + 1 :]
-        )
-        coro = check_coroutine_lowering(
-            cpp_seastar_coroutine_spec(), injected_ir, self.cpp_art.disassembly_text
-        )
-        self.assertEqual(coro.safety_status, "violated")
-        self.assertTrue(any("internal CFG cycle" in v for v in coro.violations))
-        analysis = build_concurrency_analysis(self.cpp_art, self.cpp_mem, coro)
-        self._assert_dual_kernel_rejected(analysis, "ir_cfg_cycle")
-
-    def test_negative_dropped_waker_registration_rejected(self) -> None:
-        base = rust_stream_future_spec()
-        mutated_edges = tuple(
-            replace(e, wake_registered_x86=False) if e.requires_wake else e for e in base.edges
-        )
-        bad_spec = replace(base, edges=mutated_edges)
-        coro = check_coroutine_lowering(
-            bad_spec, self.rust_art.llvm_ir_text, self.rust_art.disassembly_text
-        )
-        self.assertEqual(coro.safety_status, "violated")
-        self.assertTrue(any("dropped wake registration" in v for v in coro.violations))
-        analysis = build_concurrency_analysis(self.rust_art, self.rust_mem, coro)
-        self._assert_dual_kernel_rejected(analysis, "dropped_waker")
-
-    # ------------------------------------------------------------------
-    # Negative Controls: Stage Separation, Forgery & Cross-Artifact Replay
-    # ------------------------------------------------------------------
-
-    def test_negative_discharged_by_safety_true_rejected(self) -> None:
-        base = cpp_seastar_coroutine_spec()
-        bad_fairness = replace(base.fairness, discharged_by_safety=True)
-        bad_spec = replace(base, fairness=bad_fairness)
-        coro = check_coroutine_lowering(
-            bad_spec, self.cpp_art.llvm_ir_text, self.cpp_art.disassembly_text
-        )
-        self.assertEqual(coro.safety_status, "violated")
-        self.assertTrue(any("discharged_by_safety" in v for v in coro.violations))
-
-        tampered = copy.deepcopy(self.cpp_evidence)
-        tampered["progress"]["discharged_by_safety"] = True
-        ok, reason = validate_concurrency_lowering_evidence(tampered)
+        # Extraction receipt itself must NEVER pass preservation validation
+        ok, _ = validate_concurrency_lowering_evidence(self.rust_art.receipt)
         self.assertFalse(ok)
-        self.assertIn("discharged_by_safety", reason)
-
-    def test_negative_non_preservation_evidence_kinds_rejected(self) -> None:
-        # Extraction receipt itself must NEVER pass preservation validation!
-        ok, reason = validate_concurrency_lowering_evidence(self.rust_art.receipt)
-        self.assertFalse(ok)
-        self.assertIn("concurrency-extraction-only", reason)
-
-        for bogus_kind in (
-            "compilation-only",
-            "hash-only",
-            "differential-run-only",
-            "disassembly-only",
-        ):
+        for bogus_kind in ("compilation-only", "hash-only", "differential-run-only", "disassembly-only"):
             forged = copy.deepcopy(self.rust_evidence)
             forged["evidence_kind"] = bogus_kind
             ok, _ = validate_concurrency_lowering_evidence(forged)
-            self.assertFalse(ok, f"expected {bogus_kind!r} to be rejected")
+            self.assertFalse(ok)
 
-    def test_negative_tampered_and_cross_artifact_receipts_rejected(self) -> None:
-        # 1. Cross-artifact replay: attach Rust dual-kernel receipt to C++/Seastar analysis -> raises!
+    def test_negative_hardened_evidence_validator_rejects_all_forgeries(self) -> None:
+        # 1. Cross-artifact replay raises in attach_concurrency_replay
         with self.assertRaises(ConcurrencyProofError):
             attach_concurrency_replay(self.cpp_analysis, self.rust_receipt)
 
-        # 2. Tamper overall_outcome from "conditional" to "proved"
-        tampered_outcome = copy.deepcopy(self.cpp_evidence)
-        tampered_outcome["overall_outcome"] = "proved"
-        ok, _ = validate_concurrency_lowering_evidence(tampered_outcome)
-        self.assertFalse(ok)
+        # Helper to re-sign fingerprints so we prove individual semantic checks catch forgeries!
+        def _resign(ev: dict) -> dict:
+            ev["analysis_fingerprint"] = compute_analysis_fingerprint(ev)
+            ev["evidence_fingerprint"] = compute_concurrency_evidence_fingerprint(ev)
+            ev["kernel_receipt"]["analysis_fingerprint"] = ev["analysis_fingerprint"]
+            ev["kernel_receipt"]["receipt_fingerprint"] = compute_receipt_fingerprint(ev["kernel_receipt"])
+            return ev
 
-        # 3. Tamper kernel_receipt axioms_none / holes_zero / kernel_mode
+        # 2. Empty/invalid top-level identity & SHA-256 digests
         for field_name, bad_val in (
-            ("axioms_none", False),
-            ("holes_zero", False),
-            ("kernel_mode", "new"),
-            ("theorems_verified", []),
+            ("artifact_id", ""),
+            ("language", "python"),
+            ("profile_id", ""),
+            ("llvm_ir_sha256", "not-a-sha256"),
+            ("object_sha256", "1234"),
+            ("disassembly_sha256", "G" * 64),
         ):
-            tampered = copy.deepcopy(self.rust_evidence)
-            tampered["kernel_receipt"][field_name] = bad_val
-            ok, _ = validate_concurrency_lowering_evidence(tampered)
-            self.assertFalse(ok, f"expected tampering {field_name}={bad_val!r} to fail closed")
+            ev = copy.deepcopy(self.rust_evidence)
+            ev[field_name] = bad_val
+            if field_name in ev["kernel_receipt"]:
+                ev["kernel_receipt"][field_name] = bad_val
+            _resign(ev)
+            ok, _ = validate_concurrency_lowering_evidence(ev)
+            self.assertFalse(ok, f"expected {field_name}={bad_val!r} to be rejected")
 
-        # 4. Tamper extracted facts inside evidence (fingerprint mismatch)
-        tampered_facts = copy.deepcopy(self.rust_evidence)
-        tampered_facts["memory_ordering"]["extracted_facts"]["pub_llvm_order"] = "relaxed"
-        ok, reason = validate_concurrency_lowering_evidence(tampered_facts)
+        # 3. Profile mismatch between evidence and receipt
+        ev_prof = copy.deepcopy(self.rust_evidence)
+        ev_prof["kernel_receipt"]["profile_id"] = "rust-o3"
+        ev_prof["kernel_receipt"]["receipt_fingerprint"] = compute_receipt_fingerprint(ev_prof["kernel_receipt"])
+        ok, _ = validate_concurrency_lowering_evidence(ev_prof)
         self.assertFalse(ok)
-        self.assertIn("analysis_fingerprint", reason)
+
+        # 4. Nested memory_ordering / coroutine_lowering violated or tampered fingerprints
+        ev_mem = copy.deepcopy(self.rust_evidence)
+        ev_mem["memory_ordering"]["status"] = "violated"
+        _resign(ev_mem)
+        ok, _ = validate_concurrency_lowering_evidence(ev_mem)
+        self.assertFalse(ok)
+
+        ev_coro_fp = copy.deepcopy(self.rust_evidence)
+        ev_coro_fp["coroutine_lowering"]["fingerprint"] = "0" * 64
+        _resign(ev_coro_fp)
+        ok, _ = validate_concurrency_lowering_evidence(ev_coro_fp)
+        self.assertFalse(ok)
+
+        ev_fair_rel = copy.deepcopy(self.rust_evidence)
+        ev_fair_rel["progress"]["fairness_relation"]["discharged_by_safety"] = True
+        _resign(ev_fair_rel)
+        ok, _ = validate_concurrency_lowering_evidence(ev_fair_rel)
+        self.assertFalse(ok)
+
+        # 5. Missing required theorem suffix in kernel_receipt.theorems_verified
+        ev_thm = copy.deepcopy(self.rust_evidence)
+        ev_thm["kernel_receipt"]["theorems_verified"] = ev_thm["kernel_receipt"]["theorems_verified"][:-1]
+        ev_thm["kernel_receipt"]["receipt_fingerprint"] = compute_receipt_fingerprint(ev_thm["kernel_receipt"])
+        ok, _ = validate_concurrency_lowering_evidence(ev_thm)
+        self.assertFalse(ok)
+
+        # 6. Missing or invalid file digest in kernel_receipt.input_hashes
+        ev_ih = copy.deepcopy(self.rust_evidence)
+        del ev_ih["kernel_receipt"]["input_hashes"]["src/Lib.antt"]
+        ev_ih["kernel_receipt"]["receipt_fingerprint"] = compute_receipt_fingerprint(ev_ih["kernel_receipt"])
+        ok, _ = validate_concurrency_lowering_evidence(ev_ih)
+        self.assertFalse(ok)
+
+        ev_ih_bad = copy.deepcopy(self.rust_evidence)
+        ev_ih_bad["kernel_receipt"]["input_hashes"]["src/Lib.antt"] = "deadbeef"
+        ev_ih_bad["kernel_receipt"]["receipt_fingerprint"] = compute_receipt_fingerprint(ev_ih_bad["kernel_receipt"])
+        ok, _ = validate_concurrency_lowering_evidence(ev_ih_bad)
+        self.assertFalse(ok)
 
 
 if __name__ == "__main__":

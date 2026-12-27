@@ -25,8 +25,8 @@ correctness to cover:
 | Module | Responsibility |
 | --- | --- |
 | `extract.py` | Compiles authentic Rust (`rustc --crate-type=lib --emit=llvm-ir` / `--emit=obj`) and C++23 (`clang++ -std=c++23 -S -emit-llvm` / `-c`) artifacts plus `llvm-objdump -d -r --no-show-raw-insn` disassembly. Receipts are tagged `evidence_kind="concurrency-extraction-only"` and NEVER accepted as preservation evidence. |
-| `memory_ordering.py` | Parses real LLVM IR atomic operations (`load atomic`, `store atomic`, `atomicrmw`, `cmpxchg`, `fence`, external `systemwide_memory_barrier` calls) and x86-64 TSO machine events (`mov` loads/stores with parsed byte displacements, `xchg`, `lock` RMW, `mfence`, `lock orl $0x0, ...(%rsp)`, `sfence`, `lfence`, relocated barrier calls). Verifies partial-order strength, TSO lowering soundness, payload-before-publish / observe-before-payload ordering in BOTH IR and x86-64, competing publication/teardown CAS synchronization, and two-location SC Dekker exclusion. |
-| `coroutine_lowering.py` | Connects real LLVM IR and x86-64 symbols (Rust `poll`/`drop` and Clang C++23 ramp/`.resume`/`.destroy`) to the lowered state-machine graph. Verifies discriminant transition safety, terminal-state non-resumability, `Pin` / saved-loan / HALO non-escape safety, exact single destruction (`drop_count == 1`) across all 5 mandatory exit paths (`completion`, `error`, `unwind`, `cancel_before_suspend`, `cancel_after_suspend`), wake-registration preservation in IR and x86-64, well-founded internal rank acyclicity (`TopologicalSorter`) on both abstract internal steps and lowered LLVM IR basic-block CFGs, and explicit conditional fairness separation. |
+| `memory_ordering.py` | Parses real LLVM IR atomic operations (`load atomic`, `store atomic`, `atomicrmw`, `cmpxchg`, `fence`, external `systemwide_memory_barrier` calls) with end-anchored ordering/syncscope parsing (immune to SSA variable names like `%release`/`%acquire`) and strict cross-thread `syncscope` allowlisting (`None` / `"system"` only). Parses x86-64 TSO machine events (`mov` loads/stores with parsed byte displacements, `xchg`, `lock` RMW, `mfence`, `lock orl $0x0, ...(%rsp)`, `sfence`, `lfence`, relocated barrier calls). Verifies partial-order strength across ALL atomic ops (including `cmpxchg` `failure_ordering`), strict IR & x86-64 event ordering (`payload < store < fence/sys_barrier < load`), no trailing payload stores after publication, competing teardown CAS synchronization, and two-location SC Dekker exclusion. |
+| `coroutine_lowering.py` | Genuinely extracts lowered state-machine transitions, per-path wake registration, exact resource drop counts & drop-flag idempotence across all 5 mandatory exit paths (`completion`, `error`, `unwind`, `cancel_before_suspend`, `cancel_after_suspend`), HALO heap-allocation absence (`_Znwm`/`malloc` check), and BOTH LLVM IR AND x86-64 basic-block CFG acyclicity directly by concretely executing the real compiled `.ll` functions and analyzing the `.o` disassembly. Never trusts caller-supplied drop/wake/HALO assertions. |
 | `ConcurrencyLowering.antt` | Pure constructive AnTT theory (ZERO axioms, ZERO holes) encoding the memory-ordering partial order (`acquire` and `release` strictly incomparable), x86-64 TSO lowering rules, happens-before publication & teardown, universal SC Dekker exclusion (`sc_dekker_forbids_both_miss`), coroutine transition safety, `pin_halo_ok`, `single_drop_ok` / `all_five_exits_ok`, `wake_preserved_ok`, well-founded `rank_decreases`, and stage-separated conditional progress (`progress_follows_with_fairness` + `progress_not_discharged_by_safety`). |
 | `proof.py` | Generates per-artifact AnTT projects bound directly to actual extracted IR/x86-64 facts (never hardcoded tautologies), replays them through `antt check src` + `antt-core --kernel both` in a fresh private cache, cryptographically binds `ConcurrencyLoweringReceipt`, and implements fail-closed `validate_concurrency_lowering_evidence`. |
 
@@ -89,9 +89,17 @@ Under x86-64 TSO (Total Store Order):
 - C++23 `.resume` functions must null the frame's resume pointer at final
   suspend (`store ptr null`), and both Rust `poll` and C++23 `.resume` must
   perform explicit discriminant dispatch.
-- Self-referential / saved-loan frames require `Pin` address stability across
-  suspension points; C++/Seastar HALO stack elision additionally requires
-  non-escape of the stack-elided frame beyond the caller's stack lifetime.
+- **Self-referential / saved-loan frames & HALO elision**: Require `Pin`
+  address stability across suspension points. Claiming `halo_elided=True` on a
+  heap-allocating C++23 coroutine (e.g., calling `_Znwm`/`malloc` in IR or
+  x86-64) fails closed as `violated`; genuine HALO stack elision is verified
+  separately on non-allocating, non-escaping drivers (`seastar_coro_halo_driver`,
+  via `check_halo_elision`).
+- **Both LLVM IR and x86-64 CFG acyclicity**: Every lowered coroutine/future
+  function is checked for acyclicity in BOTH LLVM IR basic blocks AND x86-64
+  disassembly basic blocks (with noreturn terminators such as `_Unwind_Resume`
+  modeled accurately), rejecting injected backward jumps or spin loops in
+  either representation.
 
 ### Single destruction across all 5 mandatory exit paths
 

@@ -14,24 +14,51 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 from typing import Any
 
 from .coroutine_lowering import (
-    MANDATORY_EXIT_KINDS,
     CoroutineLoweringResult,
+    compute_coroutine_result_fingerprint,
 )
 from .extract import DEFAULT_TOOLCHAIN_IMAGE, ExtractionArtifact
-from .memory_ordering import ANTT_ORDER_CTOR, MemoryOrderingResult
+from .memory_ordering import (
+    ANTT_ORDER_CTOR,
+    MemoryOrderingResult,
+    compute_memory_result_fingerprint,
+)
 
 DEFAULT_CONTAINER_ANTT_ROOT = "/opt/rattle/antt"
 RULES_MODULE = Path(__file__).with_name("ConcurrencyLowering.antt")
 
 OUTCOMES = frozenset({"proved", "conditional", "violated", "unproved", "unsupported", "tool-error"})
+VALID_LANGUAGES = frozenset({"rust", "cpp"})
+HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
+REQUIRED_THEOREM_SUFFIXES = (
+    "memory_ordering_preserved",
+    "publication_hb_preserved",
+    "sc_dekker_both_miss_excluded",
+    "coroutine_transitions_preserved",
+    "pin_and_halo_preserved",
+    "single_destruction_all_exits",
+    "wake_registration_preserved",
+    "no_new_internal_divergence",
+    "progress_conditional_on_fairness",
+    "progress_stage_separation",
+)
+
+REQUIRED_INPUT_HASH_FILES = (
+    "antt-project.json",
+    "src/Lib.antt",
+    "src/ConcurrencyLowering.antt",
+    "inputs.json",
+)
 
 TRUST_BOUNDARY_ITEMS = (
-    "LLVM IR textual atomic/CFG parser and x86-64 objdump memory-event extractor fidelity (#219)",
+    "LLVM IR textual atomic/CFG parser, IR evaluator, and x86-64 objdump extractor fidelity (#219)",
     "x86-64 TSO hardware memory model and Linux kernel membarrier/systemwide_memory_barrier semantics (#218)",
     "Rust async executor wakeup & timer/I/O scheduling fairness premises (#211, #216)",
     "Seastar cooperative shard-reactor poll queue & continuation fairness premises (#212, #216)",
@@ -53,6 +80,10 @@ def _canonical_sha256(payload: dict[str, Any]) -> str:
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()
+
+
+def _is_hex64(val: Any) -> bool:
+    return isinstance(val, str) and bool(HEX64_RE.match(val))
 
 
 def _bool_antt(val: bool) -> str:
@@ -208,6 +239,7 @@ class GeneratedConcurrencyProject:
     input_hashes: dict[str, str]
     artifact_id: str
     language: str
+    profile_id: str
     llvm_ir_sha256: str
     object_sha256: str
     disassembly_sha256: str
@@ -228,6 +260,7 @@ class ConcurrencyLoweringReceipt:
     input_hashes: dict[str, str]
     artifact_id: str
     language: str
+    profile_id: str
     llvm_ir_sha256: str
     object_sha256: str
     disassembly_sha256: str
@@ -247,6 +280,7 @@ class ConcurrencyLoweringReceipt:
             "input_hashes": dict(self.input_hashes),
             "artifact_id": self.artifact_id,
             "language": self.language,
+            "profile_id": self.profile_id,
             "llvm_ir_sha256": self.llvm_ir_sha256,
             "object_sha256": self.object_sha256,
             "disassembly_sha256": self.disassembly_sha256,
@@ -268,6 +302,7 @@ def _make_receipt(**kwargs: Any) -> ConcurrencyLoweringReceipt:
         "input_hashes": dict(kwargs["input_hashes"]),
         "artifact_id": kwargs["artifact_id"],
         "language": kwargs["language"],
+        "profile_id": kwargs["profile_id"],
         "llvm_ir_sha256": kwargs["llvm_ir_sha256"],
         "object_sha256": kwargs["object_sha256"],
         "disassembly_sha256": kwargs["disassembly_sha256"],
@@ -329,7 +364,7 @@ def generate_concurrency_obligations(
         f"{_bool_antt(mf.teardown_synchronized)} {td_ord} {mf.teardown_x86_event}"
     )
 
-    # 3. Coroutine state transition terms
+    # 3. Extracted coroutine state transition terms
     edge_terms = [
         (
             f"transition_edge_ok {e.from_state} {e.to_state} {cf.num_states} "
@@ -340,18 +375,14 @@ def generate_concurrency_obligations(
     ]
     edges_expr = " && ".join(edge_terms) if edge_terms else "false"
 
-    # 4. Pinning, saved loans & HALO safety
+    # 4. Pinning, saved loans & verified HALO stack-elision safety
     ph = cf.pin_halo
-    saved_ok = _bool_antt(
-        (not ph.has_self_ref_or_saved_loan) or ph.saved_loans_live_across_suspend
-    )
-    pin_ok = _bool_antt(
-        (not ph.has_self_ref_or_saved_loan) or ph.pin_address_stable
-    )
-    halo_ok = _bool_antt((not ph.halo_elided) or ph.halo_frame_non_escaping)
+    saved_ok = _bool_antt((not ph.has_self_ref_or_saved_loan) or ph.saved_loans_live_across_suspend)
+    pin_ok = _bool_antt((not ph.has_self_ref_or_saved_loan) or ph.pin_address_stable)
+    halo_ok = _bool_antt(cf.halo_verified_no_heap_alloc and ((not ph.halo_elided) or ph.halo_frame_non_escaping))
     pin_halo_expr = f"pin_halo_ok {saved_ok} {pin_ok} {halo_ok}"
 
-    # 5. Exact single destruction across ALL 5 exit paths
+    # 5. Extracted exact destruction across ALL 5 mandatory exit paths
     exit_map = {ep.exit_kind: ep for ep in cf.exit_paths}
 
     def _exit_expr(kind: str) -> str:
@@ -362,7 +393,7 @@ def generate_concurrency_obligations(
         for r in ep.resources:
             flag_ok = (
                 _bool_antt(r.drop_flag_checked)
-                if kind in {"unwind", "cancel_before_suspend", "cancel_after_suspend"}
+                if (r.acquired and kind in {"unwind", "cancel_before_suspend", "cancel_after_suspend"})
                 else "true"
             )
             terms.append(
@@ -379,10 +410,10 @@ def generate_concurrency_obligations(
         f"{_exit_expr('cancel_after_suspend')}"
     )
 
-    # 6. Wake registration preservation (per-edge AND artifact-level IR + x86 wake call!)
+    # 6. Extracted per-edge wake registration preservation (IR + x86-64!)
     any_wake_req = any(e.requires_wake for e in cf.edges)
     artifact_wake_ir = any(s.has_wake_call_ir for s in cf.ir_summaries)
-    artifact_wake_x86 = any(s.has_wake_call_x86 for s in cf.ir_summaries)
+    artifact_wake_x86 = any(s.has_wake_call_x86 and s.x86_all_suspend_paths_wake for s in cf.ir_summaries)
     wake_terms = [
         f"wake_preserved_ok {_bool_antt(e.requires_wake)} {_bool_antt(e.wake_registered_ir)} {_bool_antt(e.wake_registered_x86)}"
         for e in cf.edges
@@ -392,13 +423,13 @@ def generate_concurrency_obligations(
     )
     wake_expr = " && ".join(wake_terms)
 
-    # 7. No newly introduced infinite internal execution (well-founded rank decrease + CFG acyclicity)
+    # 7. No newly introduced infinite internal execution (internal edges + IR CFGs + x86-64 CFGs!)
     rank_terms = [
         f"rank_decreases {cf.state_ranks.get(e.from_state, 0)} {cf.state_ranks.get(e.to_state, 0)}"
         for e in cf.edges
         if e.is_internal_step
     ]
-    acyclic_all = cf.internal_edges_acyclic and cf.ir_cfgs_acyclic
+    acyclic_all = cf.internal_edges_acyclic and cf.ir_cfgs_acyclic and cf.x86_cfgs_acyclic
     loop_term = f"no_new_internal_loop_ok {_bool_antt(acyclic_all)} {cf.max_internal_steps} {cf.internal_step_bound}"
     no_div_expr = " && ".join([*rank_terms, loop_term])
 
@@ -472,18 +503,7 @@ def generate_concurrency_obligations(
         "",
     ]
 
-    theorems = (
-        f"{package}.memory_ordering_preserved",
-        f"{package}.publication_hb_preserved",
-        f"{package}.sc_dekker_both_miss_excluded",
-        f"{package}.coroutine_transitions_preserved",
-        f"{package}.pin_and_halo_preserved",
-        f"{package}.single_destruction_all_exits",
-        f"{package}.wake_registration_preserved",
-        f"{package}.no_new_internal_divergence",
-        f"{package}.progress_conditional_on_fairness",
-        f"{package}.progress_stage_separation",
-    )
+    theorems = tuple(f"{package}.{suffix}" for suffix in REQUIRED_THEOREM_SUFFIXES)
 
     lib_path = src / "Lib.antt"
     lib_path.write_text("\n".join(lines), encoding="utf-8")
@@ -530,6 +550,7 @@ def generate_concurrency_obligations(
         input_hashes=input_hashes,
         artifact_id=analysis.artifact_id,
         language=analysis.language,
+        profile_id=analysis.profile_id,
         llvm_ir_sha256=analysis.llvm_ir_sha256,
         object_sha256=analysis.object_sha256,
         disassembly_sha256=analysis.disassembly_sha256,
@@ -590,6 +611,8 @@ def verify_concurrency_obligations(
             "podman",
             "run",
             "--rm",
+            "--network",
+            "none",
             "--userns=keep-id",
             "-v",
             mount_spec,
@@ -606,6 +629,8 @@ def verify_concurrency_obligations(
             "podman",
             "run",
             "--rm",
+            "--network",
+            "none",
             "--userns=keep-id",
             "-v",
             mount_spec,
@@ -639,6 +664,7 @@ def verify_concurrency_obligations(
     binding = dict(
         artifact_id=generated.artifact_id,
         language=generated.language,
+        profile_id=generated.profile_id,
         llvm_ir_sha256=generated.llvm_ir_sha256,
         object_sha256=generated.object_sha256,
         disassembly_sha256=generated.disassembly_sha256,
@@ -776,6 +802,8 @@ def attach_concurrency_replay(
         )
     if receipt.language != analysis.language:
         raise ConcurrencyProofError("receipt language does not match analysis")
+    if receipt.profile_id != analysis.profile_id:
+        raise ConcurrencyProofError("receipt profile_id does not match analysis")
     if receipt.llvm_ir_sha256 != analysis.llvm_ir_sha256:
         raise ConcurrencyProofError("receipt llvm_ir_sha256 does not match analysis")
     if receipt.object_sha256 != analysis.object_sha256:
@@ -787,9 +815,6 @@ def attach_concurrency_replay(
     if receipt.receipt_fingerprint != compute_receipt_fingerprint(receipt.to_dict()):
         raise ConcurrencyProofError("concurrency receipt_fingerprint tampered")
 
-    # Determine overall outcome preserving strict stage separation:
-    # Progress ALWAYS depends on explicit external fairness premises (#211/#212/#216),
-    # so overall_outcome is "conditional" once safety + dual-kernel replay are "proved"!
     if analysis.safety_status in {"violated", "unsupported", "tool-error"}:
         overall = analysis.safety_status
     elif receipt.status == "tool-error":
@@ -799,8 +824,6 @@ def attach_concurrency_replay(
     elif analysis.source_correspondence in {"violated", "unsupported", "tool-error"}:
         overall = analysis.source_correspondence
     else:
-        # Both safety_status and dual_kernel_replay are "proved"; progress is conditional
-        # on explicit scheduler/reactor fairness premises, so overall is "conditional".
         overall = "conditional"
 
     out = analysis.to_dict()
@@ -825,6 +848,20 @@ def validate_concurrency_lowering_evidence(evidence: dict[str, Any]) -> tuple[bo
             "requires 'checked-concurrency-lowering' with dual-kernel AnTT replay",
         )
 
+    # Strict top-level identity and SHA-256 format checks
+    artifact_id = evidence.get("artifact_id")
+    if not isinstance(artifact_id, str) or not artifact_id.strip():
+        return False, "artifact_id must be a nonempty string"
+    language = evidence.get("language")
+    if language not in VALID_LANGUAGES:
+        return False, f"invalid language={language!r}; expected one of {sorted(VALID_LANGUAGES)}"
+    profile_id = evidence.get("profile_id")
+    if not isinstance(profile_id, str) or not profile_id.strip():
+        return False, "profile_id must be a nonempty string"
+    for sha_field in ("llvm_ir_sha256", "object_sha256", "disassembly_sha256"):
+        if not _is_hex64(evidence.get(sha_field)):
+            return False, f"invalid or missing 64-hex SHA-256 digest for {sha_field}"
+
     src_corr = evidence.get("source_correspondence")
     if src_corr not in {"proved", "conditional", "unproved"}:
         return False, f"invalid source_correspondence={src_corr!r}"
@@ -840,20 +877,44 @@ def validate_concurrency_lowering_evidence(evidence: dict[str, Any]) -> tuple[bo
     if evidence.get("unsupported_constructs"):
         return False, "evidence contains unsupported constructs"
 
+    # Strict nested memory_ordering & coroutine_lowering verification (with fingerprint recomputation!)
+    mem = evidence.get("memory_ordering")
+    if not isinstance(mem, dict):
+        return False, "missing nested memory_ordering record"
+    if mem.get("status") != "proved":
+        return False, f"nested memory_ordering.status={mem.get('status')!r} != 'proved'"
+    if mem.get("violations") or mem.get("unsupported_constructs"):
+        return False, "nested memory_ordering contains unresolved violations or unsupported constructs"
+    if mem.get("fingerprint") != compute_memory_result_fingerprint(mem):
+        return False, "nested memory_ordering.fingerprint mismatch (tampered)"
+
+    coro = evidence.get("coroutine_lowering")
+    if not isinstance(coro, dict):
+        return False, "missing nested coroutine_lowering record"
+    if coro.get("safety_status") != "proved":
+        return False, f"nested coroutine_lowering.safety_status={coro.get('safety_status')!r} != 'proved'"
+    if coro.get("violations") or coro.get("unsupported_constructs"):
+        return False, "nested coroutine_lowering contains unresolved violations or unsupported constructs"
+    coro_facts = coro.get("extracted_facts")
+    if not isinstance(coro_facts, dict) or coro_facts.get("discharged_by_safety") is not False:
+        return False, "nested coroutine_lowering.extracted_facts.discharged_by_safety MUST be False"
+    if coro.get("fingerprint") != compute_coroutine_result_fingerprint(coro):
+        return False, "nested coroutine_lowering.fingerprint mismatch (tampered)"
+
     # Strict progress / fairness stage separation: NEVER discharged by safety!
     progress = evidence.get("progress")
     if not isinstance(progress, dict):
         return False, "missing progress record"
     if progress.get("discharged_by_safety") is not False:
-        return (
-            False,
-            "verification integrity violation: progress.discharged_by_safety MUST be False",
-        )
+        return False, "verification integrity violation: progress.discharged_by_safety MUST be False"
     if progress.get("status") != "conditional":
         return (
             False,
             f"progress.status={progress.get('status')!r} must be 'conditional' under explicit fairness premises",
         )
+    fair_rel = progress.get("fairness_relation")
+    if not isinstance(fair_rel, dict) or fair_rel.get("discharged_by_safety") is not False:
+        return False, "progress.fairness_relation.discharged_by_safety MUST be False"
     premises = progress.get("fairness_premises")
     if not isinstance(premises, list) or not premises:
         return False, "progress.fairness_premises must be a nonempty list of explicit fairness premises"
@@ -863,8 +924,6 @@ def validate_concurrency_lowering_evidence(evidence: dict[str, Any]) -> tuple[bo
         ):
             return False, "malformed fairness premise entry in progress.fairness_premises"
 
-    # Because progress is conditional on external fairness premises (#211/#212/#216),
-    # overall_outcome MUST be "conditional" (never conflating conditional progress with unconditional "proved").
     if evidence.get("overall_outcome") != "conditional":
         return (
             False,
@@ -879,7 +938,7 @@ def validate_concurrency_lowering_evidence(evidence: dict[str, Any]) -> tuple[bo
     if evidence.get("evidence_fingerprint") != compute_concurrency_evidence_fingerprint(evidence):
         return False, "evidence_fingerprint mismatch (evidence payload tampered)"
 
-    # Validate dual-kernel receipt and cross-artifact bindings
+    # Validate dual-kernel receipt, required theorems, input_hashes, and cross-artifact bindings
     kr = evidence.get("kernel_receipt")
     if not isinstance(kr, dict):
         return False, "missing kernel_receipt"
@@ -893,9 +952,21 @@ def validate_concurrency_lowering_evidence(evidence: dict[str, Any]) -> tuple[bo
         return False, "missing verified dual-kernel holes_zero=True"
     if kr.get("elaboration_exit_code") != 0 or kr.get("kernel_exit_code") != 0:
         return False, "dual-kernel elaboration and kernel exit codes must both be 0"
+
     thms = kr.get("theorems_verified")
-    if not isinstance(thms, list) or not thms:
-        return False, "kernel_receipt.theorems_verified must be a nonempty list"
+    if not isinstance(thms, list) or not all(isinstance(t, str) and "." in t for t in thms):
+        return False, "kernel_receipt.theorems_verified must be a list of qualified theorem names"
+    suffixes = {t.rsplit(".", 1)[-1] for t in thms}
+    missing_thms = [s for s in REQUIRED_THEOREM_SUFFIXES if s not in suffixes]
+    if missing_thms:
+        return False, f"kernel_receipt.theorems_verified missing required theorems: {missing_thms}"
+
+    in_hashes = kr.get("input_hashes")
+    if not isinstance(in_hashes, dict) or not in_hashes:
+        return False, "kernel_receipt.input_hashes must be a nonempty digest mapping"
+    for req_file in REQUIRED_INPUT_HASH_FILES:
+        if req_file not in in_hashes or not _is_hex64(in_hashes[req_file]):
+            return False, f"kernel_receipt.input_hashes missing valid 64-hex digest for {req_file!r}"
 
     if kr.get("receipt_fingerprint") != compute_receipt_fingerprint(kr):
         return False, "kernel_receipt.receipt_fingerprint mismatch (receipt tampered)"
@@ -903,6 +974,7 @@ def validate_concurrency_lowering_evidence(evidence: dict[str, Any]) -> tuple[bo
     for field_name in (
         "artifact_id",
         "language",
+        "profile_id",
         "llvm_ir_sha256",
         "object_sha256",
         "disassembly_sha256",

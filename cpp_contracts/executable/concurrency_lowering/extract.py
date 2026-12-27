@@ -2,7 +2,7 @@
 
 Compiles authentic Rust and C++23/Seastar synchronization and coroutine sources
 to BOTH textual LLVM IR (`.ll`) AND x86-64 ELF object code (`.o`) plus
-disassembly (`llvm-objdump -d --no-show-raw-insn`), recording full provenance
+disassembly (`llvm-objdump -d -r --no-show-raw-insn`), recording full provenance
 digests.
 
 Extraction receipts are tagged `evidence_kind="concurrency-extraction-only"`:
@@ -17,6 +17,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import subprocess
 from typing import Any
@@ -54,6 +55,21 @@ pub struct StreamFuture {
 
 extern "C" {
     fn rust_register_waker(waker_ctx: *mut u8);
+}
+
+extern "C-unwind" {
+    fn rust_may_unwind();
+}
+
+struct ActiveDropGuard(*mut StreamFuture);
+
+impl Drop for ActiveDropGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        unsafe {
+            rust_stream_future_drop(self.0);
+        }
+    }
 }
 
 #[no_mangle]
@@ -106,7 +122,7 @@ pub unsafe extern "C" fn rust_stream_future_drop(fut: *mut StreamFuture) {
 }
 
 #[no_mangle]
-pub unsafe extern "C" fn rust_stream_future_poll(
+pub unsafe extern "C-unwind" fn rust_stream_future_poll(
     fut: *mut StreamFuture,
     waker_ctx: *mut u8,
     ready_flag: u8,
@@ -129,13 +145,14 @@ pub unsafe extern "C" fn rust_stream_future_poll(
                 rust_stream_future_drop(fut);
                 2 // Ready(Err)
             } else if ready_flag != 0 {
+                let _guard = ActiveDropGuard(fut);
+                rust_may_unwind();
                 if !(*fut).loaned_slot.is_null()
                     && (*(*fut).loaned_slot).state.load(Ordering::Acquire) == 1
                 {
                     (*fut).saved_val = (*(*fut).loaned_slot).payload;
                 }
                 (*fut).state = 3; // Completed
-                rust_stream_future_drop(fut);
                 1 // Ready(Ok)
             } else {
                 rust_register_waker(waker_ctx);
@@ -153,7 +170,6 @@ CPP_SEASTAR_CONCURRENCY_FIXTURE = """\
 #include <atomic>
 #include <coroutine>
 #include <cstdint>
-#include <cstdlib>
 
 struct StreamSlot {
     uint64_t payload;
@@ -167,6 +183,7 @@ struct GateCounter {
 
 extern "C" void seastar_systemwide_memory_barrier() noexcept;
 extern "C" void seastar_reactor_register_wake(void* wake_ctx) noexcept;
+extern "C" void seastar_may_throw(uint64_t val);
 
 extern "C" void cpp_seastar_publish(StreamSlot* slot, uint64_t val) noexcept {
     slot->payload = val;
@@ -248,6 +265,18 @@ struct SeastarMiniTask {
     struct promise_type {
         uint64_t result = 0;
         bool ready = false;
+        bool failed = false;
+        GateHolder outer_gate;
+        promise_type(
+            GateCounter* outer_c,
+            GateCounter*,
+            uint64_t*,
+            void*,
+            uint64_t,
+            uint8_t
+        ) noexcept
+            : outer_gate(outer_c) {}
+        promise_type() noexcept : outer_gate(nullptr) {}
         SeastarMiniTask get_return_object() noexcept {
             return SeastarMiniTask{std::coroutine_handle<promise_type>::from_promise(*this)};
         }
@@ -257,7 +286,7 @@ struct SeastarMiniTask {
             result = v;
             ready = true;
         }
-        void unhandled_exception() noexcept { std::abort(); }
+        void unhandled_exception() noexcept { failed = true; }
     };
     std::coroutine_handle<promise_type> h;
     ~SeastarMiniTask() noexcept {
@@ -278,15 +307,31 @@ struct SeastarWakeAwaiter {
 };
 
 extern "C" SeastarMiniTask seastar_coro_stream_op(
-    GateCounter* gate,
+    GateCounter* outer_gate,
+    GateCounter* body_gate,
     uint64_t* defer_exits,
     void* wake_ctx,
-    uint64_t val
+    uint64_t val,
+    uint8_t err_flag
 ) {
-    GateHolder holder(gate);
+    GateHolder holder(body_gate);
     DeferGuard cleanup(defer_exits);
     uint64_t x = co_await SeastarWakeAwaiter{wake_ctx, val};
+    if (err_flag != 0) {
+        co_return 0;
+    }
+    seastar_may_throw(x);
     co_return x + 1;
+}
+
+static SeastarMiniTask seastar_halo_inner(uint64_t v) {
+    co_return v + 7;
+}
+
+extern "C" uint64_t seastar_coro_halo_driver(uint64_t v) {
+    auto task = seastar_halo_inner(v);
+    task.h.resume();
+    return task.h.promise().result;
 }
 """
 
@@ -329,24 +374,48 @@ def detect_toolchain_mode(
     return False, None
 
 
+def compute_container_mounts(src_dir: Path, out_dir: Path) -> tuple[tuple[Path, str], ...]:
+    """Compute minimal podman bind mounts without ever mounting `/`."""
+    s = src_dir.resolve()
+    o = out_dir.resolve()
+    if s == o:
+        return ((o, "rw"),)
+    # Check if one directory is contained inside the other (and never mount `/`)
+    if o.is_relative_to(s) and s != Path("/"):
+        return ((s, "rw"),)
+    if s.is_relative_to(o) and o != Path("/"):
+        return ((o, "rw"),)
+    common = Path(os.path.commonpath([str(s), str(o)]))
+    if common != Path("/"):
+        return ((common, "rw"),)
+    return ((s, "ro"), (o, "rw"))
+
+
 def _run_tool(
     argv: list[str],
     *,
     cwd: Path,
     container_image: str | None = None,
-    mount_dir: Path | None = None,
+    mounts: tuple[tuple[Path, str], ...] | None = None,
     timeout: int = 180,
 ) -> subprocess.CompletedProcess[str]:
     cmd = argv
     if container_image:
-        root = (mount_dir or cwd).resolve()
+        mount_specs = mounts if mounts is not None else ((cwd.resolve(), "rw"),)
+        vol_args: list[str] = []
+        for host_dir, mode in mount_specs:
+            resolved = host_dir.resolve()
+            if resolved == Path("/"):
+                raise ConcurrencyExtractionError("refusing to bind-mount root filesystem '/'")
+            vol_args.extend(["-v", f"{resolved}:{resolved}:{mode}"])
         cmd = [
             "podman",
             "run",
             "--rm",
+            "--network",
+            "none",
             "--userns=keep-id",
-            "-v",
-            f"{root}:{root}:rw",
+            *vol_args,
             "-w",
             str(cwd.resolve()),
             container_image,
@@ -430,19 +499,17 @@ def extract_concurrency_artifacts(
     ll_path = out_dir / f"{art_id}.ll"
     obj_path = out_dir / f"{art_id}.o"
 
-    mount_root = (
-        Path(os.path.commonpath([str(src.parent), str(out_dir)]))
-        if container_image
-        else out_dir
-    )
+    mounts = compute_container_mounts(src.parent, out_dir) if container_image else None
+
+    disasm_tool = "llvm-objdump" if (container_image or shutil.which("llvm-objdump")) else "objdump"
+    disasm_args = [disasm_tool, "-d", "-r", "--no-show-raw-insn", str(obj_path)]
 
     if language == "rust":
         compiler = "rustc"
-        ver = _run_tool([compiler, "--version"], cwd=mount_root, container_image=container_image).stdout.strip().splitlines()[0]
         ll_cmd = [
             compiler,
             "--crate-type=lib",
-            f"-C",
+            "-C",
             f"opt-level={opt_level}",
             "--emit=llvm-ir",
             *extra_flags,
@@ -453,7 +520,7 @@ def extract_concurrency_artifacts(
         obj_cmd = [
             compiler,
             "--crate-type=lib",
-            f"-C",
+            "-C",
             f"opt-level={opt_level}",
             "--emit=obj",
             *extra_flags,
@@ -463,7 +530,6 @@ def extract_concurrency_artifacts(
         ]
     else:
         compiler = "clang++"
-        ver = _run_tool([compiler, "--version"], cwd=mount_root, container_image=container_image).stdout.strip().splitlines()[0]
         ll_cmd = [
             compiler,
             "-std=c++23",
@@ -486,21 +552,33 @@ def extract_concurrency_artifacts(
             str(obj_path),
         ]
 
-    _run_tool(ll_cmd, cwd=mount_root, container_image=container_image, mount_dir=mount_root)
-    _run_tool(obj_cmd, cwd=mount_root, container_image=container_image, mount_dir=mount_root)
+    if container_image:
+        ver_path = out_dir / f"{art_id}.compiler_version.txt"
+        disasm_path = out_dir / f"{art_id}.disasm.txt"
+        script = "\n".join([
+            "set -euo pipefail",
+            f"{shlex.join([compiler, '--version'])} | head -n 1 > {shlex.quote(str(ver_path))}",
+            shlex.join(ll_cmd),
+            shlex.join(obj_cmd),
+            f"{shlex.join(disasm_args)} > {shlex.quote(str(disasm_path))}",
+        ])
+        _run_tool(["bash", "-c", script], cwd=out_dir, container_image=container_image, mounts=mounts)
+        ver = ver_path.read_text(encoding="utf-8").strip()
+        disasm_text = disasm_path.read_text(encoding="utf-8")
+        ver_path.unlink(missing_ok=True)
+        disasm_path.unlink(missing_ok=True)
+    else:
+        ver = (
+            _run_tool([compiler, "--version"], cwd=out_dir)
+            .stdout.strip()
+            .splitlines()[0]
+        )
+        _run_tool(ll_cmd, cwd=out_dir)
+        _run_tool(obj_cmd, cwd=out_dir)
+        disasm_text = _run_tool(disasm_args, cwd=out_dir).stdout
 
     if not ll_path.is_file() or not obj_path.is_file():
         raise ConcurrencyExtractionError("expected .ll or .o artifact missing after compilation")
-
-    disasm_tool = "llvm-objdump" if (container_image or shutil.which("llvm-objdump")) else "objdump"
-    disasm_args = [disasm_tool, "-d", "-r", "--no-show-raw-insn", str(obj_path)]
-    disasm_proc = _run_tool(
-        disasm_args,
-        cwd=mount_root,
-        container_image=container_image,
-        mount_dir=mount_root,
-    )
-    disasm_text = disasm_proc.stdout
     ll_text = ll_path.read_text(encoding="utf-8")
 
     src_sha = _file_sha256(src)
