@@ -154,13 +154,22 @@ def _constraint_key(clang, cursor, source):
                 collect(clang.children(child), prefix + str(index) + ".", True)
                 index += 1
 
-    collect(children, "$B", True)
-    parent, depth = clang.getCursorSemanticParent(cursor), 0
-    while parent.kind and (kind := clang.kind(parent)) not in {"TranslationUnit", "InvalidFile", "NoDeclFound"}:
-        # Namespace children declare functions and templates, never their parameters.
-        if kind != "Namespace":
-            collect(clang.children(parent), "$C" + str(depth) + ".")
-        parent, depth = clang.getCursorSemanticParent(parent), depth + 1
+    bindings_ready = False
+
+    def ensure_bindings():
+        # Avoid walking every sibling of each unconstrained method.
+        nonlocal bindings_ready
+        if bindings_ready:
+            return
+        collect(children, "$B", True)
+        parent, depth = clang.getCursorSemanticParent(cursor), 0
+        while parent.kind and (kind := clang.kind(parent)) not in {"TranslationUnit", "InvalidFile", "NoDeclFound"}:
+            # Namespace children declare functions and templates, never their parameters.
+            if kind != "Namespace":
+                collect(clang.children(parent), "$C" + str(depth) + ".")
+            parent, depth = clang.getCursorSemanticParent(parent), depth + 1
+        bindings_ready = True
+
     def normalize(token):
         referenced = clang.getCursorReferenced(token["cursor"])
         # Replace only AST-bound parameter occurrences. A dependent member with
@@ -298,6 +307,8 @@ def _constraint_key(clang, cursor, source):
         return item
 
     constraint_nodes = [child for child, is_constraint in zip(expressions, selected) if is_constraint]
+    if constraint_nodes or requires_fragments:
+        ensure_bindings()
     result = [{"kind": "expression", "ast": expression(child, flat_reference=bool(clang.isReference(child.kind)))}
               for child in constraint_nodes]
     # CINDEX can flatten a requires-expression into references while omitting
@@ -330,6 +341,7 @@ def _constraint_key(clang, cursor, source):
 
         concepts(child)
         if concept_refs:
+            ensure_bindings()
             constraint_tokens = clang.tokens(child, annotate=True)
             # Source before the bound name contains the concept and its args,
             # but not the parameter name or its default initializer.
