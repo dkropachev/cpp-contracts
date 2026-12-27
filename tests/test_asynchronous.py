@@ -10,12 +10,14 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from cpp_contracts.asynchronous import extract_async, execute, inspect_entry, validate
 from cpp_contracts.inventory import inventory
 from cpp_contracts.inventory.extract import digest
 from cpp_contracts.ir import IRError, validate as scalar_validate
 from cpp_contracts.ir.schema import walk_nodes
+from cpp_contracts.lifetime.lower import LifetimeLowerer
 
 
 FIXTURES = Path(__file__).parent / "fixtures/asynchronous"
@@ -42,6 +44,47 @@ def prepare(root):
 def extract(root, **options):
     return extract_async(root, root / "compile_commands.json", ENVIRONMENT / "profiles.json",
                          ENVIRONMENT / "toolchain.lock.json", include_prefixes=["src"], **options)
+
+
+@unittest.skipUnless(os.environ.get("LIBCLANG_LIBRARY"), "pinned libclang required")
+class AsyncContextTests(unittest.TestCase):
+    def test_only_context_readers_copy_their_own_translation_unit(self):
+        retained = {}
+        lower = LifetimeLowerer.lower
+
+        def observe(lowerer, cursor):
+            retained[lowerer.entry["qualified_name"]] = lowerer
+            return lower(lowerer, cursor)
+
+        def context_copies():
+            return [call.args[0]["translation_unit"] for call in copies.deepcopy.call_args_list
+                    if isinstance(call.args[0], dict) and "native_roles" in call.args[0]]
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepare(root)
+            (root / "src/protocol.cc").write_text("int first() { return 1; } int second() { return 2; }\n")
+            (root / "src/coroutines.cc").write_text(
+                "struct Box { int value; }; int read_box(Box &box) { return box.value; }\n")
+            with patch.object(LifetimeLowerer, "lower", observe), \
+                    patch("cpp_contracts.ir.extract.copy", wraps=copy) as copies:
+                analysis = extract(root, selected_profiles=["c++23-dev"])
+                self.assertEqual(context_copies(), ["src/coroutines.cc"])
+                functions = {f["qualified_name"]: f for f in analysis["ir"]["profiles"][0]["functions"]}
+                boundary = functions["read_box"]["body"]
+                self.assertEqual(boundary["op"], "borrowed-entry-boundary")
+                self.assertEqual(boundary["descriptor"]["source_context"], retained["read_box"].source_context)
+
+                # Read after both parses have closed. Each scalar must still see its own unit.
+                first = retained["first"].source_context
+                self.assertEqual(first["translation_unit"], "src/protocol.cc")
+                expected = copy.deepcopy(first)
+                first["dependencies"][0]["sha256"] = "changed"
+                first["native_roles"].clear()
+                first["arguments"].clear()
+                self.assertIs(retained["first"].source_context, first)
+                self.assertEqual(retained["second"].source_context, expected)
+                self.assertEqual(context_copies(), ["src/coroutines.cc", "src/protocol.cc", "src/protocol.cc"])
 
 
 @unittest.skipUnless(os.environ.get("LIBCLANG_LIBRARY"), "pinned libclang required")

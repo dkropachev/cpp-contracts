@@ -46,7 +46,10 @@ captures explicit lexical and awaiter-temporary destructors. Native temporary
 cases also cover ready awaits and boolean suspend calls that decline suspension.
 The shared Lowerer supplies its exact active profile, inventory compilation
 context, translation unit, working directory, parse arguments and parsed
-dependency hashes. Capture copies those values and joins them to that profile's
+dependency hashes. The async adapter requests a private copy on first access,
+so ordinary functions that never read the context skip the copy. Coroutine
+capture and borrowed entry boundaries still receive the complete snapshot.
+Capture copies those values and joins them to that profile's
 canonical function observation. The exact source-buffer hash must appear in the
 active dependency snapshot. Older shared extractors that do not supply this API
 are explicitly labelled context unavailable; merged observations are never
