@@ -110,8 +110,9 @@ class MaskBridgeTests(unittest.TestCase):
                 + '(if ' + ' else if '.join(f'cell_index == {i}u64 {{m{i}}}' for i in range(12))
                 + ' else {0u64})\n}\n\n#[total]\nfn main() {}\n')
         original = text
-        specification, mirror = generate(text, [{'kind': 'source-parameter',
-                                                 'type': {'kind': 'integer', 'bits': 32}}], 12)
+        inputs = [{'kind': 'source-parameter', 'type': {'kind': 'integer', 'bits': 32}}]
+        executable, specification, mirror = generate(text, inputs, 12)
+        self.assertIn('m1 = (((p0 as u64)).wrapping_add(1u64) & 4294967295u64);', executable)
         self.assertEqual(text, original)
         self.assertIn('p0 < 4294967296', specification)
         self.assertNotIn('p0 < 4294967295', specification)
