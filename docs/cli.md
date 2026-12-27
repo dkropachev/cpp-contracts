@@ -77,11 +77,12 @@ annotation exclusions still apply. See [inventory](inventory.md),
 [contracts](contracts.md) and [coverage](coverage.md) for their exact boundaries.
 
 For complete inventories whose full TU evidence exceeds memory, add `--durable`
-to `inventory` or `check`. This explicit mode requires `--compilation-database`;
-combining distinct configurations remains available through the JSON mode below.
-The run retains a new `inventory/` directory containing the complete SQLite
-records, compressed logical inventory, journal and atomic completion manifest.
-It does not expand the full archive into a JSON object or drop pending functions.
+to `inventory` or `check`. This explicit mode supports both a single
+`--compilation-database` (retaining `inventory/` and `durable-inventory.json`)
+and repeated `--configuration PROFILE=PATH` pairs (retaining one
+`inventory-profile-N/` store and `durable-inventory-profile-N.json` reference
+per selected profile without loading all full JSON archives into memory).
+It does not expand full archives into JSON objects or drop pending functions.
 
 ```sh
 python3 -m cpp_contracts inventory \
@@ -91,21 +92,37 @@ python3 -m cpp_contracts inventory \
   --profile c++23-dev --durable \
   --output-directory /source/build/contracts/durable-001
 
+python3 -m cpp_contracts inventory \
+  --source-root /source \
+  --configuration c++23-dev=/runtime/dev-commands.json \
+  --configuration c++23-debug=/runtime/debug-commands.json \
+  --profiles /runtime/profiles.json \
+  --toolchain-lock /runtime/environment/toolchain.lock.json \
+  --profile c++23-dev --profile c++23-debug --durable \
+  --output-directory /source/build/contracts/durable-multi-001
+
 python3 -m cpp_contracts lint \
   --inventory-directory /source/build/contracts/durable-001/inventory \
   --output-directory /source/build/contracts/lint-002
+
+python3 -m cpp_contracts lint \
+  --configuration-directory c++23-debug=/source/build/contracts/durable-multi-001/inventory-profile-0 \
+  --configuration-directory c++23-dev=/source/build/contracts/durable-multi-001/inventory-profile-1 \
+  --output-directory /source/build/contracts/lint-multi-002
 ```
 
-`scaffold` and `lint` accept mutually exclusive `--inventory` JSON and
-`--inventory-directory` durable inputs. Each durable command validates the complete
-store once and keeps the reader open through result publication. Before annotation
-or coverage work it rechecks the store and resolves the original command paths
-again. Annotation consumers recover types and native evidence from every
-originally parsed TU. `check --durable` still extracts current source
-and runs the installed coverage policy against the immutable trusted-base
-baseline. It does not bootstrap a baseline or accept a historical store as
-evidence for changed source. These operations require separate finite compiler,
-memory and disk budgets; bounded host tests do not measure full-profile cost.
+`scaffold` and `lint` accept mutually exclusive `--inventory` JSON,
+`--inventory-directory` single durable store, and repeated
+`--configuration-directory PROFILE=DIRECTORY` per-profile durable store inputs.
+Each durable command validates the complete store(s) once and keeps the reader
+open through result publication. Before annotation or coverage work it rechecks
+the store(s) and resolves the original command paths again. Annotation consumers
+recover types and native evidence from every originally parsed TU.
+`check --durable` still extracts current source and runs the installed coverage
+policy against the immutable trusted-base baseline. It does not bootstrap a
+baseline or accept a historical store as evidence for changed source. These
+operations require separate finite compiler, memory and disk budgets; bounded
+host tests do not measure full-profile cost.
 
 Durable operations require the store's exact producer implementation and
 original source, input and backend paths. A different tooling checkout cannot
@@ -380,6 +397,63 @@ incomplete/unproved/conditional runs or equivalence discrepancies; and `2` for
 tampered digests, corrupt/missing/cross-configuration evidence, source drift,
 or invalid inputs.
 
+#### Complete-coverage CI gate and consolidated reporting (`coverage-gate` / `gate`)
+
+`coverage-gate` (also available via the `gate` alias) enforces complete
+functional coverage, independent replay soundness (#186), configuration-matrix
+completeness, and boundary-registry compliance (#219) across multi-profile C++
+and Rust CI runs, publishing consolidated machine-readable JSON
+(`complete-coverage-gate-report`) and human-readable Markdown reports:
+
+```sh
+python3 -m cpp_contracts coverage-gate \
+  --coverage-manifest build/ci/coverage.json \
+  --replay-bundle build/ci/c++23-dev/replay-bundle.json \
+  --replay-bundle build/ci/c++26-release/replay-bundle.json \
+  --clean-replay-bundle build/ci/clean/c++23-dev/replay-bundle.json \
+  --clean-replay-bundle build/ci/clean/c++26-release/replay-bundle.json \
+  --profile-matrix environment/profiles.json \
+  --boundary-registry contracts/boundaries/impossible-and-trusted.json \
+  --boundary-report build/ci/boundary-report.json \
+  --evidence-store .cache/contracts-evidence \
+  --require-clean-equivalence \
+  --require-boundary-registry \
+  --write-json build/ci/gate-report.json \
+  --write-markdown build/ci/gate-report.md \
+  --format text
+```
+
+- **Manifest join**: joins (1) an inventory/coverage manifest
+  (`annotation-coverage`, `rust-workspace-coverage`, or
+  `rust-function-inventory`), (2) one or more `verification-replay-bundle`
+  artifacts (verified independently via `verify_replay_bundle` and paired with
+  `--clean-replay-bundle` via `compare_clean_and_incremental`), (3) an optional
+  `--profile-matrix` (`profile-matrix` JSON or `environment/profiles.json`),
+  and (4) an optional/required `--boundary-registry` + `--boundary-report`
+  compatible with Seastar's `impossible-and-trusted.json` schema.
+- **Strict taxonomy and non-conflation**: proof outcomes (`proved`,
+  `conditional`, `violated`, `unproved`, `unsupported`, `tool-error`) are
+  strictly separated from annotation readiness (`ready`/`pending`) and from
+  conditional progress (`progress.discharged_by_safety: false`).
+- **Fail-closed whole-project completeness**: any missing or unexamined
+  profile, `pending > 0`, non-empty `unobserved_source_files`, unchecked
+  reachable helper or internal callee treated as an axiom, stale/unreplayed
+  proof, dirty source tree (unless `--allow-dirty`), unverified
+  clean-vs-incremental equivalence, clean-vs-incremental disagreement, or
+  dropped/weakened/unconditionally promoted boundary blocks a passing verdict.
+  Conditional targets, active assumptions, or cataloged boundaries preserve all
+  explicit premises and can never promote the consolidated verdict to
+  unconditional `proved` (`unconditional_proved: false`, rejected under
+  `--require-unconditional-proved`).
+- **Exit codes**:
+  - `0`: whole-project complete gate passed (`overall_verdict` is `proved` or
+    `conditional` with `report_sha256` integrity digest).
+  - `1`: policy, coverage, completeness, proof (`violated`/`unproved`/uncataloged
+    `unsupported`), staleness, equivalence, or boundary/progress-separation
+    failure.
+  - `2`: `tool-error`, tampered integrity digest, corrupt evidence store, or
+    invalid/symlinked/missing input path.
+
 ### Rust contract verification (`verify-rust`)
 
 `verify-rust` verifies a Rust crate's `#[contract(...)]` annotations through the
@@ -433,7 +507,7 @@ An unfinished, interrupted or tool-error run remains incomplete and omits any
 retained partial proof, incremental-index, replay-bundle or Wave 1 assessment artifacts
 (`checked-verification`, `source-contract-assessment`, `source-proof-suite`,
 `shared-verification-report`, `incremental-verification-index`,
-`verification-replay-bundle`,
+`verification-replay-bundle`, `complete-coverage-gate-report`,
 `async-entry-assessment`, `async-suite-assessment`,
 `preservation-evidence-summary`, `preservation-to-codegen-bridge`,
 `abi-linking-boundary-assessment`) from display; changed/missing registered

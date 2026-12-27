@@ -34,6 +34,7 @@ SOURCE_FILES = ("test_inventory_instantiated.py", "test_inventory.py", "test_con
     "test_borrowed_paths.py", "test_borrowed_updates.py", "test_member.py", "test_automatic.py", "test_local_memory.py", "test_base_order.py", "test_lifetime_entry.py", "test_lifetime_admissibility.py",
     "test_lifetime_extensions.py", "test_lifetime_cpp191_clang.py",
     "test_shared_interface.py", "test_shared_cpp_adapter.py", "test_incremental_verification.py",
+    "test_complete_coverage_gate.py",
     "test_coverage_policy_complete.py", "test_async_end_to_end.py", "test_preservation_complete.py",
     "test_codegen_complete.py", "test_composition_complete.py", "test_cli_reports_ci_complete.py",
     "test_core_suite_complete.py", "test_pilot_complete.py",

@@ -8,7 +8,7 @@ import subprocess
 import tempfile
 import unittest
 
-from cpp_contracts.contracts.sidecars import binding
+from cpp_contracts.contracts.sidecars import binding, entries_by_id
 from cpp_contracts.coverage import bootstrap
 from cpp_contracts.inventory import inventory
 
@@ -75,18 +75,28 @@ class CoverageFixture(unittest.TestCase):
 def refresh_bindings(root, report, *, ready=False):
     # Preserve annotations and the historical baseline. Only the current
     # fixture bindings receive the explicit simulated review update.
-    grouped = {}
-    for profile in report["profiles"]:
-        for entry in profile["functions"]:
-            item = grouped.setdefault(entry["id"], (entry, {}))
-            item[1][profile["id"]] = {**{key: entry[key] for key in ("source_fingerprint", "dependency_fingerprint")},
-                                       "input_fingerprint": profile["input_fingerprint"]}
-    for path in root.glob("*.contracts.hpp"):
+    grouped = entries_by_id(report)
+    for path in root.rglob("*.contracts.hpp"):
+        relative = path.relative_to(root).as_posix()
         lines = path.read_text().splitlines()
         for index, line in enumerate(lines):
             if line.startswith("//@ bind "):
                 payload = json.loads(line.removeprefix("//@ bind "))
-                entry, profiles = grouped[payload["id"]]
+                item = grouped[payload["id"]]
+                if len(item["variants"]) == 1:
+                    variant = item["variants"][0]
+                else:
+                    old_profiles = payload.get("profiles") or {}
+                    matches = [v for v in item["variants"] if set(v["profiles"]) & set(old_profiles)]
+                    if len(matches) != 1:
+                        matches = [v for v in item["variants"]
+                                   if v["entry"]["owner"]["file"] + ".contracts.hpp" == relative]
+                    variant = matches[0]
+                entry = variant["entry"]
+                profiles = {pid: variant["profiles"][pid] for pid in variant["profiles"]
+                            if not payload.get("profiles") or len(item["variants"]) == 1 or pid in payload["profiles"]}
+                if not profiles:
+                    profiles = variant["profiles"]
                 lines[index] = "//@ bind " + json.dumps({**binding(entry), "profiles": profiles,
                                                         "toolchain": report["toolchain"]["lock_fingerprint"]}, sort_keys=True)
         text = "\n".join(lines) + "\n"
