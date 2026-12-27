@@ -10,7 +10,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from cpp_contracts.inventory import inventory
+from cpp_contracts.inventory import SourceContext, function_cursors, inventory
+from cpp_contracts.ir.clang import IRClang
 from cpp_contracts.preservation import ast
 from cpp_contracts.preservation.generate import AstModel, Unsupported
 
@@ -125,6 +126,33 @@ class TargetCaptureTests(unittest.TestCase):
         self.inputs[1].write_text(json.dumps([{"directory": str(self.root), "file": name,
             "arguments": ["clang++", "-c", name]} for name in files]))
 
+    def test_tree_keeps_exact_spellings_without_per_token_locations(self):
+        path = self.root / "tokens.cc"
+        path.write_text("#define STEP 1u\nunsigned f(unsigned x) { return x /* increment */ + STEP; }\n")
+        clang = IRClang()
+        source = SourceContext(self.root, (".",))
+        with clang.parse(path, ["-std=c++23"]) as tu:
+            (cursor, _), = function_cursors(clang, tu, source)
+            with patch.object(clang, "token_spellings", lambda c: [t["spelling"] for t in clang.tokens(c)]):
+                expected = ast._tree(clang, source, cursor)
+            with patch.object(clang, "getTokenKind", wraps=clang.getTokenKind) as kind, \
+                    patch.object(clang, "getTokenLocation", wraps=clang.getTokenLocation) as location:
+                self.assertEqual(ast._tree(clang, source, cursor), expected)
+                kind.assert_not_called()
+                location.assert_not_called()
+
+    def test_spelling_failure_propagates_and_releases_tokens(self):
+        path = self.root / "tokens.cc"
+        path.write_text("unsigned f() { return 1u; }\n")
+        clang = IRClang()
+        with clang.parse(path, ["-std=c++23"]) as tu:
+            (cursor, _), = function_cursors(clang, tu, SourceContext(self.root, (".",)))
+            with patch.object(clang, "getTokenSpelling", side_effect=ValueError("bad spelling")), \
+                    patch.object(clang, "disposeTokens", wraps=clang.disposeTokens) as dispose:
+                with self.assertRaisesRegex(ValueError, "bad spelling"):
+                    clang.token_spellings(cursor)
+                dispose.assert_called_once()
+
     def test_target_keeps_each_header_context_and_checks_unrelated_buffers(self):
         (self.root / "shared.hpp").write_text("""
             inline unsigned helper() { return 1u; }
@@ -155,6 +183,18 @@ class TargetCaptureTests(unittest.TestCase):
         self.assertFalse(report["profiles"][1]["observations"])
         self.assertEqual(codec.b64encode.call_count, sum(len(o["parsed_buffers"]) for o in expected))
         codec.b64decode.assert_not_called()
+
+        spellings = IRClang.token_spellings
+        def reject_sibling(clang, cursor):
+            tokens = spellings(clang, cursor)
+            if "other" in tokens:
+                raise ValueError("unrelated definition failed")
+            return tokens
+
+        with patch.object(ast, "inventory", return_value=full["inventory"]), \
+                patch.object(IRClang, "token_spellings", reject_sibling), \
+                self.assertRaisesRegex(ValueError, "unrelated definition failed"):
+            ast._capture(target, *self.inputs, selected_profiles=profiles)
 
         sibling.write_text("unsigned other() { return 1u; }")
         with patch.object(ast, "inventory", return_value=full["inventory"]), \

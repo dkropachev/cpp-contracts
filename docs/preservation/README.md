@@ -12,8 +12,11 @@ including the semantic extensions from #10 and actual MIR checks from #9.
 function traversal. It reparses every observing command, checks the parsed
 buffer hashes against that inventory, and retains all buffer bytes, cursor
 kinds, canonical Clang types, token spellings, source extents, operators,
-parameter declaration locations and literal values. It does not reconstruct the
-AST from verification IR or invoke the IR Lowerer.
+parameter declaration locations and literal values. For each cursor it reads
+token spellings directly from Clang in source order. Source extents and
+declaration locations come from the cursors, so capture needs no per-token
+location or kind for this step. It does not reconstruct the AST from
+verification IR or invoke the IR Lowerer.
 
 `AstModel` independently encodes that captured tree into `AstScalar.antt` v1.
 The existing #9 serializer independently encodes verification IR into
@@ -277,9 +280,12 @@ for layout of valid bound-member/dependent expressions without weakening the
 exact machine widths required by the admitted semantic rules.
 
 `StateCorrespondenceStrategy` wires this relation into #9's installed strategy
-protocol, delegating source contracts to #10. It captures original source from
-an explicit path/profile request and checks that request against the actual IR
-inputs and every context. Its additional `obligations.ast_to_ir_context_N`
+protocol, delegating source contracts to #10. Each generated target gets a
+fresh capture from the explicit path/profile request. Capture checks every
+parsed context and builds all inventoried definition trees before selecting
+closure roots in that context. Errors in unrelated definitions still propagate.
+The strategy checks the request against the actual IR inputs and every
+observing context. Its additional `obligations.ast_to_ir_context_N`
 theorems refer directly to `cpp_contracts_checked.source`, the same public IR
 interpreter used in the source-contract/ownership obligations. They do not
 substitute a copied interpreter function or a separate successful receipt.
