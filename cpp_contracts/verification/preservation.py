@@ -91,12 +91,49 @@ def _certificate(spec, theorem):
             goal = (f"execute {side}{i} {envs[side]} nil 1 0 start "
                     f"(λ tag result cell history. eqb tag 0 && ({post})) ≡ true")
             prove(f"{side}Law{i}", " → ".join([*inputs, *bounds, f"({pre}) ≡ true", goal]), [*params, "req"])
+        if "llvm_stage" in spec:
+            layout = " && ".join(f"eqb {a} {b}" for a, b in claim["llvm_layout"])
+            prove(f"llvmLayout{i}", f"({layout}) ≡ true", [])
+            if "llvm" in claim:
+                terms["llvm"] = _term(claim["llvm"])
+                lines.append(f"abbrev pub llvm{i} : Program\nllvm{i} = {terms['llvm']}")
+                env = _environment(claim["llvm_entry"], names)
+                goal = f"spans optimized{i} llvm{i} {envs['optimized']} {env} fail ≡ true"
+                prove(f"emits{i}", " → ".join([*inputs, *bounds, f"({pre}) ≡ true", "(fail : ℕ)", goal]),
+                      [*params, "req", "fail"])
+                law = (f"execute llvm{i} {env} nil 1 0 start "
+                       f"(λ tag result cell history. eqb tag 0 && ({post})) ≡ true")
+                prove(f"llvmLaw{i}", " → ".join([*inputs, *bounds, f"({pre}) ≡ true", law]), [*params, "req"])
+            for j, region in enumerate(claim["llvm_regions"]):
+                suffix = f"{i}r{j}"
+                for side in ("lowered", "program"):
+                    label = side + suffix
+                    terms[side] = _term(region[side])
+                    lines.append(f"abbrev pub {label} : Program\n{label} = {terms[side]}")
+                helpers = region["auxiliary"]
+                args = [f"a{k}" for k in range(len(helpers["limits"]))]
+                assumptions = [*(f"({a} : ℕ)" for a in args),
+                               *(f"{a} < {limit}" for a, limit in zip(args, helpers["limits"], strict=True))]
+                env = _environment(helpers["entry"], dict(enumerate(args)))
+                aux = _term(helpers["program"])
+                law = (f"execute {aux} {env} nil 1 0 start "
+                       f"(λ tag result cell history. eqb tag 0 && ltb result {helpers['limit']}) ≡ true")
+                prove("llvmBound" + suffix, " → ".join([*assumptions, law]), [*args, *(a+"h" for a in args)])
+                src = _environment(region["lowered_entry"], {"value": "x"})
+                dst = _environment(region["entry"], {"value": "x"})
+                relation = f"spans lowered{suffix} program{suffix} {src} {dst} fail ≡ true"
+                prove("emitsInline" + suffix,
+                      f"(x : ℕ) → x < {region['limits'][0]} → (fail : ℕ) → {relation}", ["x", "bound", "fail"])
     return trace.render_certificate(lines, goals, theorem)
 
 
 def _binding(spec, lock, tools):
     files = [Path(__file__), Path(preservation.__file__), Path(lowering.__file__), *MODULES, Path(transfer.__file__),
              Path(trace.__file__), Path(__file__).with_name("check.py")]
+    if "llvm_stage" in spec:
+        from ..rust_frontend import llvm, llvm_body, llvm_inline
+        from ..executable.llvm_ir import datalayout, parser, source_spec
+        files.extend(Path(m.__file__) for m in (llvm, llvm_body, llvm_inline, datalayout, parser, source_spec))
     return {
         "spec": canonical_digest(spec), "lock": file_hash(lock),
         "scalar": scalar.shared_scalar_identity(), "tools": transfer._identity(lock, tools),
@@ -127,6 +164,13 @@ def verify_preservation(manifest_path, toolchain_lock, output, tools, *, expecte
         report.update(kind="rust-source-codegen-mir", codegen_stage=lowering.END, lowering="unproved")
         report["premises"].append(
             "Pinned codegen item selection, typed MIR layouts, inline scope attribution and live-in/live-out mapping.")
+    if selection.get("llvm"):
+        report.update(kind="rust-source-llvm", llvm="unproved")
+        report["premises"].extend([
+            "Pinned LLVM IR serialization, well-formed SSA, textual parsing, target ABI and instruction translation.",
+            "Valid Rust references, initialized disjoint byte allocations, non-wrapping addresses and sufficient stack.",
+            "Inline scope domains and named SSA live-ins/outs identify the selected fragments. Caller context excluded.",
+        ])
     try:
         spec = derive()
         report["profile"] = spec["profile"]
@@ -150,10 +194,18 @@ def verify_preservation(manifest_path, toolchain_lock, output, tools, *, expecte
                 laws.extend(f"{law}{i}" for law in ("layout", "lowers", "composes", "optimizedLaw"))
                 laws.extend(f"{law}{i}p{j}" for j in range(len(claim["fragments"]))
                             for law in ("inlined", "composedInline"))
+            if "llvm_stage" in spec:
+                laws.append(f"llvmLayout{i}")
+                if "llvm" in claim:
+                    laws.extend([f"emits{i}", f"llvmLaw{i}"])
+                laws.extend(f"{law}{i}r{j}" for j in range(len(claim["llvm_regions"]))
+                            for law in ("llvmBound", "emitsInline"))
             claims[name] = {"instance": claim["instance"], "location": claim["location"],
                             "theorems": ["preservation." + law for law in laws]}
         if "codegen_stage" in spec:
             report.update(lowering="checked", transformations=spec["transformations"])
+        if "llvm_stage" in spec:
+            report.update(llvm="checked", llvm_stage=spec["llvm_stage"])
         report.update(status="checked", passed=True, source_correspondence="checked", claims=claims)
     except trace.TransferFailure as exc:
         report.update(status="unproved", stage=exc.stage, reason=str(exc))

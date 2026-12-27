@@ -16,21 +16,18 @@ def _owners(ir, names):
     LLVM creates these distinct domains on inlining a function with noalias
     parameters. They locate a body, never justify an aliasing assumption.
     """
-    scopes = {}
-    for ref, name in re.findall(r'^!(\d+) = distinct !\{!\d+, !"([^"]+)"\}$', ir, re.M):
-        if name in names:
-            scopes[name] = scopes.get(name, []) + [ref]
     result = {}
-    for name, refs in scopes.items():
-        domain, = refs
-        ids = re.findall(r'^!(\d+) = distinct !\{!\d+, !' + domain + r', !"', ir, re.M)
+    for ref, name in re.findall(r'^!(\d+) = distinct !\{!\d+, !"([^"]+)"\}$', ir, re.M):
+        if name not in names:
+            continue
+        ids = re.findall(r'^!(\d+) = distinct !\{!\d+, !' + ref + r', !"', ir, re.M)
         if not ids:
             raise ValueError("missing LLVM inline scope identities")
         labels = [key for key, values in re.findall(r'^!(\d+) = !\{(!\d+(?:, !\d+)*)\}$', ir, re.M)
                   if set(re.findall(r"!(\d+)", values)).intersection(ids)]
         if not labels:
             raise ValueError("empty LLVM inline scope domain")
-        result[name] = re.compile(r"!(?:alias.scope|noalias) !(?:" + "|".join(labels) + r")\b")
+        result[(name, ref)] = re.compile(r"!(?:alias.scope|noalias) !(?:" + "|".join(labels) + r")\b")
     return result
 
 
@@ -67,23 +64,30 @@ def observe(raw, target, since):
         functions = list(DEFINE.finditer(ir))
         if len(functions) != ir.count("\ndefine "):
             raise ValueError("unsupported LLVM definition syntax")
+        remaining = set(scopes)
         for match in functions:
             name, body = match.group(1), match.group()
             tracked = wanted | symbols
             if any(name.strip('"').startswith(s + ".") for s in tracked):
                 raise ValueError("unsupported split LLVM function " + name)
-            belongs = {name} | {n for n, pattern in scopes.items() if pattern.search(body)}
+            belongs = {name: ["direct"]}
+            for (owner, ref), pattern in scopes.items():
+                if pattern.search(body):
+                    remaining.remove((owner, ref))
+                    belongs.setdefault(owner, []).append(ref)
             for trees in selected:
                 symbol = trees["symbol"]
-                owners = names[symbol].intersection(belongs)
+                owners = {n: belongs[n] for n in sorted(names[symbol].intersection(belongs))}
                 if name == symbol and not trees["units"]:
                     raise ValueError("unexpected standalone LLVM copy")
                 if not owners:
                     continue
                 attributes = re.findall(r'^attributes #\d+ = .*$', ir, re.M)
                 empty = re.findall(r'^!\d+ = !\{\}$', ir, re.M)
-                trees["llvm"].append(dict(unit=unit, symbol=name, owners=sorted(owners), body=body,
+                trees["llvm"].append(dict(unit=unit, symbol=name, owners=owners, body=body,
                                           context="\n".join(headers + attributes + empty)))
+        if remaining:
+            raise ValueError("unresolved LLVM inline domains")
         for name in wanted | symbols:
             if re.search(r'^@' + re.escape(name) + r'(?:\.|\s)', ir, re.M):
                 raise ValueError("unsupported LLVM alias or split symbol " + name)

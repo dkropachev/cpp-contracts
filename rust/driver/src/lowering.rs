@@ -385,6 +385,27 @@ fn site<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, root: mir::SourceScope) -> O
                     flow = continuation(tcx, body, place.as_local()?);
                     fields.push(("kind", Json::Str("switch".into())));
                     fields.push(("discr", effects::exit_operand(tcx, body, discr, true)?));
+                    // Some LLVM optimizations fuse the helper with a
+                    // predecessor's narrowing / constant bypass. Bind that
+                    // comparison and both physical MIR edges as well.
+                    if let [pred] = &body.basic_blocks.predecessors()[bb][..] {
+                        let before = &body.basic_blocks[*pred];
+                        if let TerminatorKind::SwitchInt { discr, targets } =
+                            &before.terminator().kind
+                        {
+                            if let Some(test) = before.statements.last().and_then(assignment) {
+                                fields.push((
+                                    "incoming",
+                                    Json::obj(vec![
+                                        ("test", test),
+                                        ("discr", effects::exit_operand(tcx, body, discr, true)?),
+                                        ("zero", num(targets.target_for_value(0).index())),
+                                        ("one", num(targets.target_for_value(1).index())),
+                                    ]),
+                                ));
+                            }
+                        }
+                    }
                     fields.push((
                         "cases",
                         Json::Arr(
