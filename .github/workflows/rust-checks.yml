@@ -203,7 +203,7 @@ jobs:
           cargo +stable test --locked --manifest-path tests/fixtures/exits/Cargo.toml
           cargo +stable test --locked --release --manifest-path tests/fixtures/exits/Cargo.toml
           cargo +nightly-2026-08-20 miri test --locked --manifest-path tests/fixtures/exits/Cargo.toml
-          python3 -m unittest tests.test_rust_exits tests.test_rust_preservation tests.test_rust_lowering tests.test_rust_llvm tests.test_rust_machine tests.test_rust_events tests.test_rust_linkage tests.test_rust_profiles tests.test_rust_features tests.test_rust_replay -v
+          python3 -m unittest tests.test_rust_exits tests.test_rust_preservation tests.test_rust_lowering tests.test_rust_llvm tests.test_rust_machine tests.test_rust_events tests.test_rust_linkage tests.test_rust_executable_matrix tests.test_rust_profiles tests.test_rust_features tests.test_rust_replay -v
       - name: Run shared schema, incremental, and packaging tests (no Clang)
         run: |
           python3 -m unittest \
@@ -281,7 +281,7 @@ jobs:
           run_rust_proof_suite 900s tests.test_rust_llvm
           run_rust_proof_suite 900s tests.test_rust_machine
           run_rust_proof_suite 900s tests.test_rust_events
-          run_rust_proof_suite 900s tests.test_rust_linkage
+          run_rust_proof_suite 900s tests.test_rust_linkage tests.test_rust_executable_matrix
           run_rust_proof_suite 900s tests.test_rust_profiles tests.test_rust_features
           run_rust_proof_suite 900s tests.test_rust_replay
       - name: Run bounded Rust proof path without Clang or C++ extraction
