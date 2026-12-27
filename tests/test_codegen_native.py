@@ -120,7 +120,10 @@ class ObservableEntryProofTests(unittest.TestCase):
                 statement, = program_check["result"]["root_records"]
                 self.assertEqual(statement["name"], "Program.theorem")
                 self.assertEqual(len(mir["layer_match"]["ordered_layers"]), 14)
-                self.assertEqual(program_check["result"]["kernel_exit"], program_check["run"]["exit_code"])
+                self.assertEqual(program_check["result"]["kernel_exit"], 0)
+                self.assertIs(program_check["result"]["global_rejection"], False)
+                self.assertEqual(program_check["run"]["exit_code"], 0)
+                self.assertIs(program_check["constructive_isolation"]["allow_axioms_flags_used"], False)
                 identities.append((config["source_inputs_fingerprint"], mir["main"],
                                    [layer["unit_sha256"] for layer in mir["layer_match"]["ordered_layers"]]))
         self.assertEqual(len(identities), 2)
@@ -188,7 +191,10 @@ class ObservableEntryProofTests(unittest.TestCase):
         graph = action_graph(Path(backend["artifacts"]["action_graph"]["file"]).read_text())
         with self.assertRaisesRegex(BackendError, "changed Program evidence"):
             require_current_program(dict(backend, program=altered), graph, dev["tools"]["binaries"]["antt-core"],
-                                    backend["artifacts"]["verified_mir"])
+                                    backend["artifacts"]["verified_mir"],
+                                    antt_root=self.tools.antt_root,
+                                    antt_binary=dev["tools"]["binaries"]["antt"],
+                                    expected_antt_library=dev["tools"]["antt_library"])
         stack = proof.STACK.read_text()
         saved = "saved_ip = Loc-place slot (ofNat 64 (ELF_ET_DYN_BASE + site_address + 5))"
         task = "KernelTask-new 0 (1 # 64) (0 # 64) (0 # 64)"
