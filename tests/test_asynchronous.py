@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -67,6 +68,45 @@ class AsyncValidationTests(unittest.TestCase):
             "ir": self.ir, "coroutine_evidence": [],
         }
         self.analysis["fingerprint"] = digest(self.analysis)
+
+    def test_rejects_malformed_fingerprint_before_traversal(self):
+        shared = []
+        for _ in range(16):
+            shared = [shared, shared]
+        self.analysis["fingerprint"] = self.analysis
+        with self.assertRaises(IRError):
+            validate(self.analysis)
+        self.analysis["fingerprint"] = shared
+        with patch("cpp_contracts.asynchronous._require_plain_data") as walk:
+            with self.assertRaises(IRError):
+                validate(self.analysis)
+            walk.assert_not_called()
+
+    def test_excessive_nesting_is_a_validation_error(self):
+        nested = self.analysis["coroutine_evidence"]
+        for _ in range(sys.getrecursionlimit()):
+            nested.append([])
+            nested = nested[0]
+        with self.assertRaisesRegex(IRError, "nested too deeply"):
+            validate(self.analysis)
+
+    def test_rejects_cycles_in_ir_and_coroutine_evidence(self):
+        self.ir["profiles"].append(self.ir)
+        with self.assertRaisesRegex(IRError, "cyclic"):
+            validate(self.analysis)
+        self.ir["profiles"].pop()
+        evidence = self.analysis["coroutine_evidence"]
+        evidence.append(evidence)
+        with self.assertRaisesRegex(IRError, "cyclic"):
+            validate(self.analysis)
+
+    def test_shared_subtrees_are_validated_again_on_the_next_call(self):
+        shared = self.function["parameters"]
+        self.function["dependencies"] = shared
+        self.assertIs(validate(self.analysis), self.analysis)
+        shared.append(object())
+        with self.assertRaisesRegex(IRError, "plain"):
+            validate(self.analysis)
 
     def test_rejects_temporary_mapping_that_mutates_shared_ir_on_release(self):
         class TemporaryAnalysis(dict):

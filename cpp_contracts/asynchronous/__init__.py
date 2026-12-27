@@ -110,38 +110,60 @@ def validate(analysis):
     return _validate_evidence(analysis)
 
 
-def _require_plain_data(value):
+def _require_plain_data(value, completed):
     # Repeated reads during hashing, schema validation and dispatch must agree.
     kind = type(value)
+    if kind is str or kind is int or kind is bool or kind is float or value is None:
+        return
+    if kind is not dict and kind is not list:
+        raise IRError("async artifact requires plain JSON data")
+
+    # A second visit is safe only after the first traversal has finished.
+    identity = id(value)
+    if identity in completed:
+        if not completed[identity]:
+            raise IRError("cyclic async artifact")
+        return
+    completed[identity] = False
     if kind is dict:
         for key, child in value.items():
             if type(key) is not str:
                 raise IRError("async artifact requires plain string keys")
-            _require_plain_data(child)
-    elif kind is list:
+            _require_plain_data(child, completed)
+    else:
         for child in value:
-            _require_plain_data(child)
-    elif kind is not str and kind is not int and kind is not bool and kind is not float and value is not None:
-        raise IRError("async artifact requires plain JSON data")
+            _require_plain_data(child, completed)
+    completed[identity] = True
+
+
+_ENVELOPE_TYPES = {
+    "kind": str, "schema_version": int, "proof_status": str,
+    "ir": dict, "coroutine_evidence": list, "fingerprint": str,
+}
 
 
 def _validate_envelope(analysis):
     # Check the root too. A shallow copy would still share the IR with
     # a mapping whose finalizer could mutate it when the mapping is released.
-    _require_plain_data(analysis)
-    if (type(analysis) is not dict or set(analysis) != {"kind", "schema_version", "proof_status", "ir", "coroutine_evidence", "fingerprint"}
-            or analysis["kind"] != "async-source-development" or type(analysis["schema_version"]) is not int
+    if (type(analysis) is not dict or any(type(key) is not str for key in analysis)
+            or analysis.keys() != _ENVELOPE_TYPES.keys()
+            or any(type(analysis[key]) is not kind for key, kind in _ENVELOPE_TYPES.items())):
+        raise IRError("async artifact requires plain JSON fields of the expected types")
+    if (analysis["kind"] != "async-source-development"
             or analysis["schema_version"] != 1 or analysis["proof_status"] != "unproved"):
         raise IRError("invalid async source development artifact")
-    if digest({key: value for key, value in analysis.items() if key != "fingerprint"}) != analysis["fingerprint"]:
+    try:
+        _require_plain_data(analysis, {})
+        fingerprint = digest({key: value for key, value in analysis.items() if key != "fingerprint"})
+    except RecursionError as error:
+        raise IRError("async artifact is nested too deeply") from error
+    if fingerprint != analysis["fingerprint"]:
         raise IRError("async source development artifact changed")
 
 
 def _validate_evidence(analysis):
     if analysis["ir"]["implementation"] != current_implementation(selected_definitions=tuple(analysis["ir"].get("selected_definitions", []))):
         raise IRError("async/lifetime/core implementation changed; re-extract")
-    if not isinstance(analysis["coroutine_evidence"], list):
-        raise IRError("invalid coroutine source evidence")
     functions = {(function["id"], function["source_fingerprint"], function["dependency_fingerprint"])
                  for profile in analysis["ir"]["profiles"] for function in profile["functions"]}
     contexts = {(profile["id"], function["id"], function["source_fingerprint"], function["dependency_fingerprint"]): function["observing_contexts"]

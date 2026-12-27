@@ -32,7 +32,8 @@ then checks the artifact fingerprint, implementation identity and coroutine
 evidence. Inspection, assessment and reference traces each revalidate the
 entire artifact and use the result returned by `validate`. The artifact must
 be a plain dictionary containing only built-in JSON values with plain string
-keys. Subclasses are rejected at every level because custom lookups or
+keys. Containers may share subtrees, but cycles raise `IRError`.
+Subclasses are rejected at every level because custom lookups or
 finalizers can change the IR after validation. Keep the artifact unchanged
 during each call. Each trace passes the checked IR directly to the lifetime
 machine.
