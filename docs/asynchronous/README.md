@@ -30,10 +30,12 @@ comparison certifies source correspondence.
 Async extraction validates the lifetime IR once through the shared extractor,
 then checks the artifact fingerprint, implementation identity and coroutine
 evidence. Inspection, assessment and reference traces each revalidate the
-entire artifact and use the result returned by `validate`. It reads an outer
-dictionary subclass once per field and requires plain JSON values inside the
-artifact so nested lookups cannot substitute different data after validation.
-Each trace passes the checked IR directly to the lifetime machine.
+entire artifact and use the result returned by `validate`. The artifact must
+be a plain dictionary containing only built-in JSON values with plain string
+keys. Subclasses are rejected at every level because custom lookups or
+finalizers can change the IR after validation. Keep the artifact unchanged
+during each call. Each trace passes the checked IR directly to the lifetime
+machine.
 
 Actual C++ coroutine fixtures use `co_await`, `co_return`,
 `std::coroutine_handle`, initial and final suspension, and a guard whose lifetime

@@ -68,32 +68,37 @@ class AsyncValidationTests(unittest.TestCase):
         }
         self.analysis["fingerprint"] = digest(self.analysis)
 
-    def test_entry_reports_use_only_the_validated_artifact(self):
-        extracted = dict(self.function, extraction_status="extracted", closure_status="extracted")
-        replacement = dict(self.ir, implementation={}, source_revision="stale",
-                           profiles=[dict(self.profile, functions=[extracted])])
+    def test_rejects_temporary_mapping_that_mutates_shared_ir_on_release(self):
+        class TemporaryAnalysis(dict):
+            def __del__(self):
+                function = self["ir"]["profiles"][0]["functions"][0]
+                function.update(
+                    extraction_status="extracted", closure_status="extracted",
+                    result_type={"kind": "integer"},
+                    body={"op": "return", "id": "r", "value": {"op": "literal", "id": "x", "value": 37}},
+                )
 
-        class ChangingAnalysis(dict):
-            reads = 0
-
-            def __getitem__(self, key):
-                if key == "ir":
-                    self.reads += 1
-                    if self.reads > 1:
-                        return replacement
-                return super().__getitem__(key)
-
-        for operation, options in (
-            (inspect_entry, {}),
-            (assess_async_entry, {"candidate_safety_status": "proved", "mir_correspondence_status": "checked"}),
+        for operation, args, options in (
+            (inspect_entry, (), {}),
+            (assess_async_entry, (), {"candidate_safety_status": "proved", "mir_correspondence_status": "checked"}),
+            (execute, ([],), {}),
         ):
             with self.subTest(operation=operation.__name__):
-                analysis = ChangingAnalysis(self.analysis)
-                report = operation(analysis, self.profile["id"], "f", **options)
-                self.assertEqual(report["safety"]["status"], "unsupported")
-                self.assertEqual(report["source_revision"], "original")
-                self.assertEqual(report["source_artifact"], self.analysis["fingerprint"])
-                self.assertEqual(analysis.reads, 1)
+                # Pass a temporary so a shallow copy can release it before dispatch.
+                analysis = copy.deepcopy(self.analysis)
+                with self.assertRaisesRegex(IRError, "plain"):
+                    operation(TemporaryAnalysis(analysis), self.profile["id"], "f", *args, **options)
+
+    def test_rejects_outer_subclass_before_reading_fields(self):
+        class ChangingAnalysis(dict):
+            def __iter__(self):
+                raise AssertionError("unexpected iteration")
+
+            def __getitem__(self, key):
+                raise AssertionError("unexpected field lookup")
+
+        with self.assertRaisesRegex(IRError, "plain"):
+            validate(ChangingAnalysis(self.analysis))
 
     def test_trace_rejects_changing_profiles_after_validation(self):
         replacement = dict(self.function, extraction_status="extracted", closure_status="extracted",
@@ -199,31 +204,12 @@ class AsyncTests(unittest.TestCase):
             with self.assertRaisesRegex(IRError, "validated async IR"):
                 self.trace("complete", [19])
 
-    def test_trace_uses_the_ir_from_the_first_lookup(self):
+    def test_trace_dispatches_the_validated_ir(self):
         from cpp_contracts.lifetime.execute import execute_with_machine
 
-        ir = self.analysis["ir"]
-        profile = ir["profiles"][0]
-        duplicate = dict(profile, functions=[*profile["functions"], profile["functions"][0]])
-        substituted = dict(ir, profiles=[duplicate, *ir["profiles"][1:]])
-
-        class ChangingAnalysis(dict):
-            ir_reads = 0
-
-            def __getitem__(self, key):
-                if key == "ir":
-                    self.ir_reads += 1
-                    if self.ir_reads > 1:
-                        return substituted
-                return super().__getitem__(key)
-
-        analysis = ChangingAnalysis(self.analysis)
-        function = self.functions(profile)["async_fixture::complete"]
         with patch("cpp_contracts.lifetime.execute.execute_with_machine", wraps=execute_with_machine) as dispatch:
-            trace = execute(analysis, profile["id"], function["id"], [19])
-        self.assertIs(dispatch.call_args.args[0], ir)
-        self.assertEqual(analysis.ir_reads, 1)
-        self.assertEqual(trace["source_artifact"], self.analysis["fingerprint"])
+            self.trace("complete", [19])
+        self.assertIs(dispatch.call_args.args[0], self.analysis["ir"])
 
     def test_actual_canonical_source_closures_never_intrinsic_or_axiom(self):
         original = inventory(self.root, self.root / "compile_commands.json", ENVIRONMENT / "profiles.json",

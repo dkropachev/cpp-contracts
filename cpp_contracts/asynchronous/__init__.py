@@ -98,13 +98,14 @@ def extract_async(*arguments, **options):
               "coroutine_evidence": sorted(captures.values(), key=lambda item: item["fingerprint"])}
     result["fingerprint"] = digest(result)
     # extract_ir returns the exact report validated by our lifetime extension.
-    return _validate_evidence(_validate_envelope(result))
+    _validate_envelope(result)
+    return _validate_evidence(result)
 
 
 def validate(analysis):
-    """Return the checked artifact, capturing outer mapping fields once."""
+    """Validate a plain JSON artifact and return it unchanged."""
     from cpp_contracts.lifetime.schema import validate as lifetime_validate
-    analysis = _validate_envelope(analysis)
+    _validate_envelope(analysis)
     lifetime_validate(analysis["ir"])
     return _validate_evidence(analysis)
 
@@ -125,18 +126,15 @@ def _require_plain_data(value):
 
 
 def _validate_envelope(analysis):
-    fields = ("kind", "schema_version", "proof_status", "ir", "coroutine_evidence", "fingerprint")
-    if not isinstance(analysis, dict) or set(analysis) != set(fields):
-        raise IRError("invalid async source development artifact")
-    if type(analysis) is not dict:
-        analysis = {key: analysis[key] for key in fields}
+    # Check the root too. A shallow copy would still share the IR with
+    # a mapping whose finalizer could mutate it when the mapping is released.
     _require_plain_data(analysis)
-    if (analysis["kind"] != "async-source-development" or type(analysis["schema_version"]) is not int
+    if (type(analysis) is not dict or set(analysis) != {"kind", "schema_version", "proof_status", "ir", "coroutine_evidence", "fingerprint"}
+            or analysis["kind"] != "async-source-development" or type(analysis["schema_version"]) is not int
             or analysis["schema_version"] != 1 or analysis["proof_status"] != "unproved"):
         raise IRError("invalid async source development artifact")
     if digest({key: value for key, value in analysis.items() if key != "fingerprint"}) != analysis["fingerprint"]:
         raise IRError("async source development artifact changed")
-    return analysis
 
 
 def _validate_evidence(analysis):
