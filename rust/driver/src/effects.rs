@@ -412,13 +412,21 @@ pub(super) fn coroutine_facts<'tcx>(
 }
 
 pub(super) fn inspect<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json> {
-    graph(tcx, body, false)
+    graph(tcx, body, false, false)
 }
 
 /// Capture unwind edges, cleanup blocks and operand widths only on request.
 /// A partial graph is never evidence of a safe exit.
 pub(super) fn exits<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json> {
-    let Json::Obj(mut graph) = graph(tcx, body, true)? else {
+    extended_graph(tcx, body, false)
+}
+
+pub(super) fn preservation<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json> {
+    extended_graph(tcx, body, true)
+}
+
+fn extended_graph<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, local_calls: bool) -> Option<Json> {
+    let Json::Obj(mut graph) = graph(tcx, body, true, local_calls)? else {
         return None;
     };
     graph.insert(
@@ -437,7 +445,12 @@ pub(super) fn exits<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>) -> Option<Json> 
     Some(Json::Obj(graph))
 }
 
-fn graph<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, extended: bool) -> Option<Json> {
+fn graph<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &Body<'tcx>,
+    extended: bool,
+    local_calls: bool,
+) -> Option<Json> {
     let operand = |tcx, body, arg| exit_operand(tcx, body, arg, extended);
     // Keep observations small. Skip unrelated bodies and unsupported operations.
     let result = body.return_ty();
@@ -559,7 +572,10 @@ fn graph<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, extended: bool) -> Option<J
                 let TyKind::FnDef(id, generics) = *func.ty(body, tcx).kind() else {
                     return None;
                 };
-                if extended {
+                if local_calls {
+                    block.insert("internal".into(), Json::Bool(id.is_local()));
+                }
+                if extended && !(local_calls && id.is_local()) {
                     // A similarly named provider must not inherit core or
                     // alloc contracts. Bind to the actual lang-item crates.
                     let lang = tcx.lang_items();

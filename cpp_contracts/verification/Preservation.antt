@@ -1,0 +1,79 @@
+-- Total observations of a closed acyclic computation. The register file
+-- holds private scalars and cell 0, the only possible exclusive referent.
+from Prim.Native.Nat use ℕ, suc
+from native.Bool use eqb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌
+from preservation.Scalar use Expr, eval, truth
+from preservation.Collections use Links, link, nil, alive, empty
+
+-- Reverse history. Events are allocate(serial,byte), free(serial),
+-- write(byte), enter(instance,arg) and leave(instance,result).
+pub data History : Type 0 where
+  start : History
+  event : ℕ → ℕ → ℕ → History → History
+
+abbrev same : History → History → Bool
+same start start = true
+same start (event i j k xs) = false
+same (event a b c ys) start = false
+same (event a b c ys) (event i j k xs) =
+  eqb a i && eqb b j && eqb c k && same ys xs
+
+-- Functions with boxes have one lexical owner scope. Source cleanup is
+-- implicit. Target cleanup must execute the actual sequence of MIR Drops.
+abbrev drain : Links → History → History
+drain nil h = h
+drain (link slot serial xs) h = drain xs (event 2 serial 0 h)
+
+abbrev put : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
+put env slot value index = cond (eqb slot index) value (env index)
+
+pub data Program : Type 0 where
+  assign : ℕ → Expr → Program → Program
+  pair : ℕ → Expr → Expr → Program → Program
+  write : Expr → Program → Program
+  choose : Expr → Program → Program → Program
+  allocate : ℕ → Expr → Program → Program
+  destroy : ℕ → Program → Program
+  invoke : ℕ → ℕ → Expr → ℕ → Program → Program → Program
+  sourceExit mirExit : ℕ → Expr → Program
+  panicAbort : Program
+
+-- The postcondition observes tag, result, final referent and ordered
+-- history. Tags 0/1/2/3 denote return, unwind, panic abort and OOM abort.
+-- false means an invalid execution. The first allocation that fails is
+-- selected by the environment (zero means none). Box failure is terminal.
+abbrev pub execute : Program → (ℕ → ℕ) → Links → ℕ → ℕ → History →
+    (ℕ → ℕ → ℕ → History → Bool) → Bool
+execute (assign slot x next) env s n fail h post =
+  execute next (put env slot (eval x env)) s n fail h post
+execute (pair slot x y next) env s n fail h post =
+  execute next (put (put env slot (eval x env)) (suc slot) (eval y env)) s n fail h post
+execute (write x next) env s n fail h post =
+  execute next (put env 0 (eval x env)) s n fail (event 3 0 (eval x env) h) post
+execute (choose x t f) env s n fail h post =
+  cond (truth (eval x env)) (execute t env s n fail h post) (execute f env s n fail h post)
+execute (allocate slot x next) env s n fail h post =
+  cond (eqb fail n) (post 3 0 (env 0) h)
+    (not (alive s slot) && execute next env (link slot n s) (suc n) fail (event 1 n (eval x env) h) post)
+execute (destroy slot next) env nil n fail h post = false
+execute (destroy slot next) env (link top serial xs) n fail h post =
+  eqb slot top && execute next env xs n fail (event 2 serial 0 h) post
+-- Closed unary scalar leaves must return normally on every actual call.
+-- They have no access to the caller frame and cannot own resources.
+execute (invoke key arg x dst body next) env s n fail h post =
+  execute body (put (λ i. 0) arg (eval x env)) nil 1 0 (event 4 key (eval x env) h)
+    (λ tag result cell trace. eqb tag 0 && execute next (put env dst result) s n fail (event 5 key result trace) post)
+execute (sourceExit tag x) env s n fail h post =
+  post tag (eval x env) (env 0) (drain s h)
+execute (mirExit tag x) env s n fail h post =
+  empty s && post tag (eval x env) (env 0) h
+execute panicAbort env s n fail h post = post 2 0 (env 0) h
+
+-- Every environment choice yields a unique finite execution, with no
+-- divergence or invalid target execution hidden by an implication.
+abbrev pub refines : Program → Program → (ℕ → ℕ) → (ℕ → ℕ) → ℕ → Bool
+refines src dst a b fail =
+  execute src a nil 1 fail start (λ tag result cell trace.
+    execute dst b nil 1 fail start (λ tag2 result2 cell2 trace2.
+      eqb tag tag2 && eqb result result2 && eqb cell cell2 && same trace trace2))

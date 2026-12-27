@@ -12,8 +12,10 @@ mod sync;
 mod take;
 mod reader;
 mod effects;
+mod preservation;
 mod ownership;
 
+extern crate rustc_ast;
 extern crate rustc_driver;
 extern crate rustc_hir;
 extern crate rustc_interface;
@@ -1524,6 +1526,8 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
     let exits = env::var("CPP_CONTRACTS_RUST_EXIT_ROOTS")
         .is_ok_and(|names| names.lines().any(|name| name == qualified_name));
 
+    let preserve = env::var("CPP_CONTRACTS_RUST_PRESERVATION_ROOTS")
+        .is_ok_and(|names| names.lines().any(|name| name == qualified_name));
     let generics = tcx.generics_of(def_id);
     let is_generic = generics.count() > 0;
     let is_async = tcx.asyncness(def_id).is_async();
@@ -1782,6 +1786,14 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         ("guarded_take", take::inspect(tcx, &body).unwrap_or(Json::Null)),
         ("reader_paths", reader::inspect(tcx, sig, &body).unwrap_or(Json::Null)),
         ("effects", effects::inspect(tcx, &body).unwrap_or(Json::Null)),
+        ("preservation", if preserve && !is_unsafe && !is_generic && !is_async && !body_contains_unsafe(tcx, local_def_id) {
+            Json::obj(vec![
+                ("source", preservation::capture(tcx, local_def_id).unwrap_or(Json::Null)),
+                ("mir", effects::preservation(tcx, &body).unwrap_or(Json::Null)),
+            ])
+        } else {
+            Json::Null
+        }),
         ("exits", if exits && !is_unsafe && !is_generic && !is_async && !body_contains_unsafe(tcx, local_def_id) {
             effects::exits(tcx, &body).unwrap_or(Json::Null)
         } else {
