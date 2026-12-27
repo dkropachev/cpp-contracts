@@ -10,6 +10,14 @@ import subprocess
 from .extract import PINNED_NIGHTLY, RustExtractionError, RustToolError, _cargo_metadata, _file_sha256
 
 
+def _normalize_path(value, prefixes):
+    """Replace one directory prefix while preserving the entire relative name."""
+    for prefix, token in prefixes:
+        if value == prefix or value.startswith(prefix + "/"):
+            return token + value[len(prefix):]
+    return value
+
+
 def _implications(packages, axes):
     """Only use unconditional feature forwarding to selected normal dependencies.
 
@@ -152,7 +160,8 @@ def resolve_units(command, root, env):
     for unit in graph["units"]:
         unit["pkg_id"] = unit["pkg_id"].replace(root.as_uri(), "<workspace>")
         path = unit["target"]["src_path"]
-        unit["target"]["src_path"] = path.replace(str(root), "<workspace>").replace(str(home), "<cargo-home>")
+        unit["target"]["src_path"] = _normalize_path(path, ((str(root), "<workspace>"),
+                                                           (str(home), "<cargo-home>")))
     _validate_indices(graph)
     return graph
 
