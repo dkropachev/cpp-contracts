@@ -44,7 +44,9 @@ def shared_verifier_identity():
         "shared/scalar.py": _file_hash(here / "scalar.py"),
         **{name: _file_hash(here.parent / name) for name in (
             "verification/check.py", "verification/backend.py", "verification/resources.py",
+            "verification/generate.py", "verification/strategy.py", "verification/evidence.py",
             "incremental/runner.py", "incremental/store.py", "incremental/keys.py",
+            "incremental/replay.py",
         )},
     }
     return {

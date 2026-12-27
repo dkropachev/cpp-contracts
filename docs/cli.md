@@ -77,11 +77,12 @@ annotation exclusions still apply. See [inventory](inventory.md),
 [contracts](contracts.md) and [coverage](coverage.md) for their exact boundaries.
 
 For complete inventories whose full TU evidence exceeds memory, add `--durable`
-to `inventory` or `check`. This explicit mode requires `--compilation-database`;
-combining distinct configurations remains available through the JSON mode below.
-The run retains a new `inventory/` directory containing the complete SQLite
-records, compressed logical inventory, journal and atomic completion manifest.
-It does not expand the full archive into a JSON object or drop pending functions.
+to `inventory` or `check`. This explicit mode supports both a single
+`--compilation-database` (retaining `inventory/` and `durable-inventory.json`)
+and repeated `--configuration PROFILE=PATH` pairs (retaining one
+`inventory-profile-N/` store and `durable-inventory-profile-N.json` reference
+per selected profile without loading all full JSON archives into memory).
+It does not expand full archives into JSON objects or drop pending functions.
 
 ```sh
 python3 -m cpp_contracts inventory \
@@ -91,21 +92,37 @@ python3 -m cpp_contracts inventory \
   --profile c++23-dev --durable \
   --output-directory /source/build/contracts/durable-001
 
+python3 -m cpp_contracts inventory \
+  --source-root /source \
+  --configuration c++23-dev=/runtime/dev-commands.json \
+  --configuration c++23-debug=/runtime/debug-commands.json \
+  --profiles /runtime/profiles.json \
+  --toolchain-lock /runtime/environment/toolchain.lock.json \
+  --profile c++23-dev --profile c++23-debug --durable \
+  --output-directory /source/build/contracts/durable-multi-001
+
 python3 -m cpp_contracts lint \
   --inventory-directory /source/build/contracts/durable-001/inventory \
   --output-directory /source/build/contracts/lint-002
+
+python3 -m cpp_contracts lint \
+  --configuration-directory c++23-debug=/source/build/contracts/durable-multi-001/inventory-profile-0 \
+  --configuration-directory c++23-dev=/source/build/contracts/durable-multi-001/inventory-profile-1 \
+  --output-directory /source/build/contracts/lint-multi-002
 ```
 
-`scaffold` and `lint` accept mutually exclusive `--inventory` JSON and
-`--inventory-directory` durable inputs. Each durable command validates the complete
-store once and keeps the reader open through result publication. Before annotation
-or coverage work it rechecks the store and resolves the original command paths
-again. Annotation consumers recover types and native evidence from every
-originally parsed TU. `check --durable` still extracts current source
-and runs the installed coverage policy against the immutable trusted-base
-baseline. It does not bootstrap a baseline or accept a historical store as
-evidence for changed source. These operations require separate finite compiler,
-memory and disk budgets; bounded host tests do not measure full-profile cost.
+`scaffold` and `lint` accept mutually exclusive `--inventory` JSON,
+`--inventory-directory` single durable store, and repeated
+`--configuration-directory PROFILE=DIRECTORY` per-profile durable store inputs.
+Each durable command validates the complete store(s) once and keeps the reader
+open through result publication. Before annotation or coverage work it rechecks
+the store(s) and resolves the original command paths again. Annotation consumers
+recover types and native evidence from every originally parsed TU.
+`check --durable` still extracts current source and runs the installed coverage
+policy against the immutable trusted-base baseline. It does not bootstrap a
+baseline or accept a historical store as evidence for changed source. These
+operations require separate finite compiler, memory and disk budgets; bounded
+host tests do not measure full-profile cost.
 
 Durable operations require the store's exact producer implementation and
 original source, input and backend paths. A different tooling checkout cannot
@@ -279,10 +296,11 @@ checker logs, generated obligations and fresh checker outputs. A source-contract
 AnTT theorem alone is insufficient for a source-linked proved outcome. Without
 `--evidence-store`, no old proof directory or successful report is reused.
 
-### Incremental verification and checked evidence reuse
+### Incremental verification, conservative widening, and independent replay
 
-Both `verify` (with `--strategy scalar` or `--strategy shared`) and `verify-rust`
-accept opt-in incremental verification flags:
+Both `verify` (across all five installed strategies: `scalar`, `shared`,
+`lifetime`, `async`, and `state-preservation`) and `verify-rust` accept opt-in
+incremental verification flags:
 
 ```sh
 python3 -m cpp_contracts verify \
@@ -290,6 +308,8 @@ python3 -m cpp_contracts verify \
   --compilation-database /work/project/build/compile_commands.json \
   --profiles environment/profiles.json --toolchain-lock environment/toolchain.lock.json \
   --profile c++23-dev --include-prefix src \
+  --strategy async \
+  --progress-premise fair-scheduler \
   --rattle-root /opt/rattle/rattle \
   --antt /usr/local/bin/antt --antt-core /usr/local/bin/antt-core \
   --bazel /usr/local/bin/bazel \
@@ -301,24 +321,138 @@ python3 -m cpp_contracts verify \
 
 - `--evidence-store PATH` selects a separate immutable checked-evidence directory.
   It must not be a symlink and must not overlap `--output-directory` or a Rust
-  `--target-dir`. In C++ `verify`, it currently requires `--strategy scalar` or
-  `--strategy shared` and cannot be combined with `--suite`, `--checked-target`
-  or `--selected-definition`.
+  `--target-dir`. In C++ `verify`, it supports `scalar`, `shared`, `lifetime`,
+  `async`, and `state-preservation`, and cannot be combined with `--suite`,
+  `--checked-target` or `--selected-definition`.
 - `--previous-index PATH` supplies a prior run's `index.json` (`incremental-verification-index`)
   for conservative affected-contract selection across callers and callees. It
-  requires `--evidence-store`. Corrupt or missing index files fall back
-  conservatively to full scope.
+  requires `--evidence-store`. Corrupt, symlinked, or missing index files fall
+  back conservatively to full scope.
 - `--max-workers N` bounds concurrent prover jobs (`1..16`, default `2`).
+- `--progress-premise PREMISE` (repeatable, global or `TARGET_ID=PREMISE`)
+  records explicit fairness/progress premises bound into `proof_input_key`,
+  `theorem_digest`, and `replay-bundle.json`. Progress remains strictly separate
+  from safety (`progress.discharged_by_safety: false`); altering any premise
+  invalidates affected obligations and transitive callers.
 
-Every incremental run still performs fresh source/IR extraction and revalidates
-source, contract, dependency, profile, compiler, verifier and proof-tool
-identities before and after checking. Each evidence entry is strictly keyed by
-its versioned `proof_input_key` and integrity digest; any change in source,
-contract, dependency, semantic model, profile, compiler or proof tool causes a
-cache miss and fresh re-verification. Tampered, corrupt, symlinked, wrong-scope
-or non-passing records are rejected, and failed or interrupted runs never
-persist or surface stale cached success. Each incremental run retains
-`shared-input.json`, `index.json` and `verification.json` (`shared-verification-report`).
+Every incremental run performs fresh source/IR extraction and revalidates
+source, contract, dependency, profile/configuration, feature/macro/template
+expansion, model/strategy, fairness/progress premise, compiler/frontend,
+verifier, and proof-tool identities before and after checking. Whenever a
+dependency closure is incomplete (unknown or dangling internal callees, missing
+dependency edges, incomplete extraction/closure, or inconsistent previous graph
+edges), selection **conservatively widens** to re-verify all potentially
+affected targets with explicit `widened_reasons` rather than reusing cached
+evidence.
+
+Each evidence entry is strictly keyed by its versioned `proof_input_key`,
+`theorem_digest`, `strategy`, `profile_id`, `profile_configuration_fingerprint`,
+`assumptions`, `progress_premises`, and integrity digest. Tampered, corrupt,
+symlinked, weaker, wrong-scope, cross-profile, cross-configuration,
+cross-strategy, or non-passing records fail closed, and simulated or real
+kernel failures never reuse prior cached success. Each incremental run retains
+`index.json`, `replay-bundle.json` (`verification-replay-bundle`),
+`verification.json`, and its strategy inputs (`shared-input.json` for
+`scalar`/`shared`/Rust, or `ir.json` and `verified-contracts.json` for
+`lifetime`/`async`/`state-preservation`), along with structured cost telemetry
+in `verification.json` (`incremental.run_mode`, `incremental.metrics` covering
+extraction/selection/proof/total wall time, peak RSS, worker concurrency,
+selected and reused obligations, hits/misses, and `widened_reasons`).
+
+#### Independent replay and clean-vs-incremental equivalence (`replay`)
+
+`replay` independently validates a packaged `replay-bundle.json` (or run
+directory) in two strictly separated phases—`source_correspondence` and
+`model_proof_validity`—and optionally checks clean-vs-incremental verdict
+equivalence:
+
+```sh
+python3 -m cpp_contracts replay \
+  --bundle /work/project/build/contracts/verify-002 \
+  --compare-bundle /work/project/build/contracts/verify-clean \
+  --evidence-store /work/cache/contracts-evidence \
+  --fresh-input /work/project/build/contracts/verify-clean/shared-input.json \
+  --expected-strategy shared \
+  --expected-proof-scope full \
+  --format json
+```
+
+- `--bundle PATH` accepts a `replay-bundle.json` file or run directory.
+- `--compare-bundle PATH` compares coverage, per-claim verdicts, theorem
+  digests, proof input keys, assumptions, fairness/progress premises, and
+  counterexamples against a reference clean run.
+- `--evidence-store PATH` cross-verifies reused and passing receipts directly
+  against the immutable evidence store (failing closed on missing, tampered,
+  symlinked, cross-profile, or cross-strategy records).
+- `--fresh-input PATH` (optionally paired with `--fresh-contracts PATH` for C++
+  IR strategies) checks `source_correspondence` independently against fresh
+  extraction without conflating it with `model_proof_validity`.
+- `--expected-strategy`, `--expected-proof-scope`, and repeatable
+  `--progress-premise` enforce exact strategy, scope, and premise correspondence.
+
+`replay` exits `0` only when integrity, `source_correspondence`,
+`model_proof_validity`, whole-driver coverage, and (if requested)
+clean-vs-incremental `equivalence` all pass; `1` for validly recorded
+incomplete/unproved/conditional runs or equivalence discrepancies; and `2` for
+tampered digests, corrupt/missing/cross-configuration evidence, source drift,
+or invalid inputs.
+
+#### Complete-coverage CI gate and consolidated reporting (`coverage-gate` / `gate`)
+
+`coverage-gate` (also available via the `gate` alias) enforces complete
+functional coverage, independent replay soundness (#186), configuration-matrix
+completeness, and boundary-registry compliance (#219) across multi-profile C++
+and Rust CI runs, publishing consolidated machine-readable JSON
+(`complete-coverage-gate-report`) and human-readable Markdown reports:
+
+```sh
+python3 -m cpp_contracts coverage-gate \
+  --coverage-manifest build/ci/coverage.json \
+  --replay-bundle build/ci/c++23-dev/replay-bundle.json \
+  --replay-bundle build/ci/c++26-release/replay-bundle.json \
+  --clean-replay-bundle build/ci/clean/c++23-dev/replay-bundle.json \
+  --clean-replay-bundle build/ci/clean/c++26-release/replay-bundle.json \
+  --profile-matrix environment/profiles.json \
+  --boundary-registry contracts/boundaries/impossible-and-trusted.json \
+  --boundary-report build/ci/boundary-report.json \
+  --evidence-store .cache/contracts-evidence \
+  --require-clean-equivalence \
+  --require-boundary-registry \
+  --write-json build/ci/gate-report.json \
+  --write-markdown build/ci/gate-report.md \
+  --format text
+```
+
+- **Manifest join**: joins (1) an inventory/coverage manifest
+  (`annotation-coverage`, `rust-workspace-coverage`, or
+  `rust-function-inventory`), (2) one or more `verification-replay-bundle`
+  artifacts (verified independently via `verify_replay_bundle` and paired with
+  `--clean-replay-bundle` via `compare_clean_and_incremental`), (3) an optional
+  `--profile-matrix` (`profile-matrix` JSON or `environment/profiles.json`),
+  and (4) an optional/required `--boundary-registry` + `--boundary-report`
+  compatible with Seastar's `impossible-and-trusted.json` schema.
+- **Strict taxonomy and non-conflation**: proof outcomes (`proved`,
+  `conditional`, `violated`, `unproved`, `unsupported`, `tool-error`) are
+  strictly separated from annotation readiness (`ready`/`pending`) and from
+  conditional progress (`progress.discharged_by_safety: false`).
+- **Fail-closed whole-project completeness**: any missing or unexamined
+  profile, `pending > 0`, non-empty `unobserved_source_files`, unchecked
+  reachable helper or internal callee treated as an axiom, stale/unreplayed
+  proof, dirty source tree (unless `--allow-dirty`), unverified
+  clean-vs-incremental equivalence, clean-vs-incremental disagreement, or
+  dropped/weakened/unconditionally promoted boundary blocks a passing verdict.
+  Conditional targets, active assumptions, or cataloged boundaries preserve all
+  explicit premises and can never promote the consolidated verdict to
+  unconditional `proved` (`unconditional_proved: false`, rejected under
+  `--require-unconditional-proved`).
+- **Exit codes**:
+  - `0`: whole-project complete gate passed (`overall_verdict` is `proved` or
+    `conditional` with `report_sha256` integrity digest).
+  - `1`: policy, coverage, completeness, proof (`violated`/`unproved`/uncataloged
+    `unsupported`), staleness, equivalence, or boundary/progress-separation
+    failure.
+  - `2`: `tool-error`, tampered integrity digest, corrupt evidence store, or
+    invalid/symlinked/missing input path.
 
 ### Rust contract verification (`verify-rust`)
 
@@ -370,9 +504,10 @@ Pass `--require-completed` to fail closed (exit 2, no report output) if the run
 is `running`, `interrupted` or `tool-error`, or `--require-success` to fail
 closed unless the run completed with exit code `0`.
 An unfinished, interrupted or tool-error run remains incomplete and omits any
-retained partial proof, incremental-index or Wave 1 assessment artifacts
+retained partial proof, incremental-index, replay-bundle or Wave 1 assessment artifacts
 (`checked-verification`, `source-contract-assessment`, `source-proof-suite`,
 `shared-verification-report`, `incremental-verification-index`,
+`verification-replay-bundle`, `complete-coverage-gate-report`,
 `async-entry-assessment`, `async-suite-assessment`,
 `preservation-evidence-summary`, `preservation-to-codegen-bridge`,
 `abi-linking-boundary-assessment`) from display; changed/missing registered

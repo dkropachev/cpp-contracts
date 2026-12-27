@@ -293,5 +293,215 @@ class CoverageTests(CoverageFixture):
         self.assertEqual(snap["profiles"][0]["unobserved_source_files"], [])
 
 
+class MultiProfileCoverageTests(unittest.TestCase):
+    """Multi-profile backlog completion tracks per-profile bindings without cross-profile reuse."""
+
+    def setUp(self):
+        import os
+        from pathlib import Path
+        import subprocess
+        import tempfile
+        from cpp_contracts.inventory import inventory
+
+        self._inventory = inventory
+        self.env = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", Path(__file__).parents[1] / "environment"))
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name) / "repo"
+        self.root.mkdir()
+        (self.root / "gate.hh").write_text("""#pragma once
+namespace seastar {
+struct Gate {
+    int count = 0;
+#ifdef SEASTAR_GATE_HOLDER_DEBUG
+    void debug_hold() noexcept { count += 1; }
+#else
+    void debug_hold() noexcept { }
+#endif
+};
+}
+""")
+        (self.root / "future.hh").write_text("""#pragma once
+namespace seastar {
+#ifdef SEASTAR_DEBUG_PROMISE
+int report_failed(int code) noexcept;
+#else
+inline int report_failed(int code) noexcept { return code; }
+#endif
+}
+""")
+        (self.root / "future.cc").write_text("""#include "future.hh"
+namespace seastar {
+#ifdef SEASTAR_DEBUG_PROMISE
+int report_failed(int code) noexcept { return code + 1; }
+#endif
+}
+""")
+        (self.root / "memory_diagnostics.hh").write_text("""#pragma once
+namespace seastar {
+void dump_memory(int level) noexcept;
+}
+""")
+        (self.root / "memory.cc").write_text("""#include "memory_diagnostics.hh"
+#include "future.hh"
+#include "gate.hh"
+namespace seastar {
+#ifndef SEASTAR_DEFAULT_ALLOCATOR
+void dump_memory(int level) noexcept { (void)level; }
+#endif
+int entry(Gate& g, int code) noexcept {
+    g.debug_hold();
+    dump_memory(code);
+    return report_failed(code);
+}
+}
+""")
+        self.dev_db = self.root / "dev_commands.json"
+        self.debug_db = self.root / "debug_commands.json"
+        self.dev_db.write_text(json.dumps([
+            {"directory": str(self.root), "file": "memory.cc",
+             "arguments": ["clang++", "-I.", "-c", "memory.cc"]},
+        ]))
+        self.debug_db.write_text(json.dumps([
+            {"directory": str(self.root), "file": name,
+             "arguments": ["clang++", "-I.", "-DSEASTAR_GATE_HOLDER_DEBUG",
+                           "-DSEASTAR_DEBUG_PROMISE", "-DSEASTAR_DEFAULT_ALLOCATOR", "-c", name]}
+            for name in ("memory.cc", "future.cc")
+        ]))
+        git = lambda *args: subprocess.check_output(
+            ["git", "-c", "commit.gpgsign=false", "-c", "user.name=Fixture",
+             "-c", "user.email=fixture@example.invalid", "-C", str(self.root), *args],
+            text=True, stderr=subprocess.STDOUT, timeout=30,
+        )
+        git("init", "-q")
+        git("add", ".")
+        git("commit", "-qm", "Initial multi-profile fixture")
+        revision = git("rev-parse", "HEAD").strip()
+        self.sync = {
+            "baseline": {"repository": "fixture/seastar", "sha": revision},
+            "upstream": {"sha": revision},
+            "synchronization": {"method": "fast-forward"},
+        }
+
+    def combined(self):
+        dev = self._inventory(self.root, self.dev_db, self.env / "profiles.json",
+                              self.env / "toolchain.lock.json", selected_profiles=["c++23-dev"])
+        debug = self._inventory(self.root, self.debug_db, self.env / "profiles.json",
+                                self.env / "toolchain.lock.json", selected_profiles=["c++23-debug"])
+        release = self._inventory(self.root, self.dev_db, self.env / "profiles.json",
+                                  self.env / "toolchain.lock.json", selected_profiles=["c++23-release"])
+        return combine({"c++23-dev": dev, "c++23-debug": debug, "c++23-release": release})
+
+    def test_multiprofile_bootstrap_and_debug_only_pending_edit_requires_completion(self):
+        initial = self.combined()
+        baseline, created = bootstrap(initial, self.sync)
+        self.assertCountEqual(created, [
+            "future.cc.contracts.hpp",
+            "future.hh.contracts.hpp",
+            "gate.hh.contracts.hpp",
+            "memory.cc.contracts.hpp",
+            "memory_diagnostics.hh.contracts.hpp",
+        ])
+        initial_check = check(initial, baseline)
+        self.assertEqual(initial_check["status"], "passed", initial_check)
+        self.assertEqual(initial_check["examined_profiles"], ["c++23-dev", "c++23-debug", "c++23-release"])
+        self.assertEqual(initial_check["unexamined_profiles"], ["c++26-dev", "c++26-debug", "c++26-release"])
+        self.assertEqual(initial_check["proof_status"], "unproved")
+
+        # Edit ONLY future.cc (which defines report_failed ONLY in c++23-debug).
+        future_cc = self.root / "future.cc"
+        future_cc.write_text(future_cc.read_text().replace("code + 1", "code + 2"))
+        updated = self.combined()
+        refresh_bindings(self.root, updated)
+        result = check(updated, baseline)
+        self.assertEqual(result["status"], "failed")
+        self.assertEqual(result["annotation_completeness"], "incomplete")
+        self.assertEqual(result["proof_status"], "unproved")
+
+        required_diags = [d for d in result["diagnostics"] if d["code"] == "completion-required"]
+        self.assertTrue(required_diags)
+        # Every completion-required diagnostic belongs to c++23-debug (dev/release were untouched).
+        self.assertEqual({d["profile_id"] for d in required_diags}, {"c++23-debug"})
+        report_rows = {
+            f["profile_id"]: f for f in result["functions"] if f["name"] == "seastar::report_failed"
+        }
+        self.assertEqual(report_rows["c++23-debug"]["completion"], "required")
+        self.assertEqual(report_rows["c++23-debug"]["review_status"], "invalidated")
+        self.assertEqual(report_rows["c++23-dev"]["completion"], "backlog")
+        self.assertEqual(report_rows["c++23-dev"]["review_status"], "unchanged")
+        self.assertEqual(report_rows["c++23-release"]["completion"], "backlog")
+        self.assertEqual(report_rows["c++23-release"]["review_status"], "unchanged")
+
+    def test_ready_function_per_profile_invalidation_under_profile_annotations(self):
+        initial = self.combined()
+        scaffold(initial)
+        refresh_bindings(self.root, initial, ready=True)
+        ready_baseline, created = bootstrap(initial, self.sync)
+        self.assertEqual(created, [])
+        baseline_fps = {
+            (f["profile_id"], f["name"]): f["input_fingerprint"]
+            for f in ready_baseline["functions"]
+        }
+        initial_check = check(initial, ready_baseline)
+        self.assertEqual(initial_check["status"], "passed", initial_check)
+        self.assertTrue(all(f["completion"] == "complete" and f["review_status"] == "unchanged"
+                            for f in initial_check["functions"]))
+
+        # Edit ONLY future.cc (compiled ONLY in c++23-debug).
+        future_cc = self.root / "future.cc"
+        future_cc.write_text(future_cc.read_text().replace("code + 1", "code + 2"))
+        updated = self.combined()
+
+        # 1. Unrefreshed debug-only change fails closed with stale binding.
+        stale = check(updated, ready_baseline)
+        self.assertEqual(stale["status"], "failed")
+        self.assertIn("stale", {d["code"] for d in stale["diagnostics"]})
+
+        # 2. Refreshed debug-only change invalidates c++23-debug while keeping c++23-dev
+        #    and c++23-release unchanged on both combined (seastar::entry) and disjoint
+        #    (seastar::report_failed) blocks.
+        refresh_bindings(self.root, updated)
+        refreshed = check(updated, ready_baseline)
+        self.assertEqual(refreshed["status"], "passed", refreshed)
+        self.assertEqual(refreshed["proof_status"], "unproved")
+        by_key = {(f["profile_id"], f["name"]): f for f in refreshed["functions"]}
+        for name in ("seastar::entry", "seastar::report_failed"):
+            self.assertEqual(by_key[("c++23-debug", name)]["review_status"], "invalidated")
+            self.assertNotEqual(by_key[("c++23-debug", name)]["review_input_fingerprint"],
+                                baseline_fps[("c++23-debug", name)])
+            for unchanged_profile in ("c++23-dev", "c++23-release"):
+                self.assertEqual(by_key[(unchanged_profile, name)]["review_status"], "unchanged")
+                self.assertEqual(by_key[(unchanged_profile, name)]["review_input_fingerprint"],
+                                 baseline_fps[(unchanged_profile, name)])
+
+        # 3. Editing a shared predicate clause on the combined seastar::entry block
+        #    invalidates ALL profiles bound by that block (dev, debug, release).
+        entry_id = next(f["id"] for f in updated["profiles"][0]["functions"]
+                        if f["qualified_name"] == "seastar::entry")
+        mem_sidecar = self.root / "memory.cc.contracts.hpp"
+        lines = mem_sidecar.read_text().splitlines()
+        out = []
+        in_entry = False
+        for line in lines:
+            if line.startswith("//@ bind "):
+                in_entry = json.loads(line.removeprefix("//@ bind "))["id"] == entry_id
+            if in_entry and line == "//@ ensures true":
+                out.append("//@ ensures code == code")
+                in_entry = False
+                continue
+            out.append(line)
+        mem_sidecar.write_text("\n".join(out) + "\n")
+        predicate_edited = check(updated, ready_baseline)
+        self.assertEqual(predicate_edited["status"], "passed", predicate_edited)
+        edited_by_key = {(f["profile_id"], f["name"]): f for f in predicate_edited["functions"]}
+        for profile_id in ("c++23-dev", "c++23-debug", "c++23-release"):
+            self.assertEqual(edited_by_key[(profile_id, "seastar::entry")]["review_status"], "invalidated")
+            self.assertNotEqual(edited_by_key[(profile_id, "seastar::entry")]["review_input_fingerprint"],
+                                baseline_fps[(profile_id, "seastar::entry")])
+        # Unrelated disjoint dev/release report_failed remains unchanged.
+        self.assertEqual(edited_by_key[("c++23-dev", "seastar::report_failed")]["review_status"], "unchanged")
+        self.assertEqual(edited_by_key[("c++23-release", "seastar::report_failed")]["review_status"], "unchanged")
+
+
 if __name__ == "__main__":
     unittest.main()
