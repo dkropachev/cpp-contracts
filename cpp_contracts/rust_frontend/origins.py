@@ -86,7 +86,7 @@ def method_claim(row, law):
     return dict(kind="empty", expression=expr, arity=observed["arity"])
 
 
-def origin_plan(profile, aliases, laws, *, contracts, providers):
+def origin_plan(profile, aliases, laws, *, contracts, providers, expected=None):
     """Collect every ordered expansion frame. Leave unresolved contexts explicit."""
     units, defs = profile["invocations"], profile["definitions"]
     _require(contracts.keys() <= defs.keys() | profile["declarations"].keys(), "unknown contract target")
@@ -135,5 +135,8 @@ def origin_plan(profile, aliases, laws, *, contracts, providers):
     _require({s["kind"] for s in sites.values()} >= providers.keys(), "missing required provider")
     _require(len(expansions) == sum(unit["expanded"] for unit in profile["counts"].values()),
              "incomplete expansion inventory")
-    return dict(profile=profile["id"], invocations=canonical_digest(units), aliases=exports, macros=macros,
+    plan = dict(profile=profile["id"], invocations=canonical_digest(units), aliases=exports, macros=macros,
                 expansions=expansions, sites=sites, methods=methods)
+    if expected is not None:
+        _require(canonical_digest(plan) == canonical_digest(expected), "provider plan differs from replay")
+    return plan

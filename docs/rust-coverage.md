@@ -271,3 +271,46 @@ substitutions need stronger evidence.
 Run `python3 -m unittest tests.test_rust_loans -v` in the pinned proof image.
 The tests include nested field writes, disjoint mutable reborrows, a borrowed
 buffer and a rejected out-of-bounds kernel obligation.
+
+## Macro providers and public names
+
+`cpp_contracts.verification.origins.verify_origins` checks one profile at
+a time. Pass a dictionary from each namespace-qualified public name to
+the expected pair of defining path and kind. For example, the type and
+the constructor of `pub use model::Row as Entry` can require two promises.
+
+```python
+aliases = {
+    "TypeNS:api::Entry": ("api::model::Row", "Struct"),
+    "ValueNS:api::Entry": ("api::model::Row", "Ctor(Struct, Fn)"),
+}
+```
+
+The consumer records the resolved target ID, public module, namespace,
+import chain and provider crate hash. The defining compiler unit supplies
+the local path and kind independently. Only one declaration may match.
+The kernels check that an arbitrary summary indexed by the promised
+identity has the same value at the observed identity. This transports
+the provider's obligations unchanged. A reexport adds no runtime action.
+
+`origin_plan` retains the ordered call sites of every definition whose span
+has an expansion context. This includes recursive invocations with the
+same source location. The plan binds the generated HIR owner, definition,
+available trait and operation contracts, compiler invocations, source
+digests and imported artifacts. The `providers` map can require a specific
+defining function for a derive. A method law can require its entire ordered
+chain of local providers. The compiler profile, including all of its inputs,
+must agree with a clean replay. A change to a derive input can invalidate
+the plan even when the generated text stays the same.
+
+Two optional `laws` for generated trait methods are supported. An `empty`
+law compares a tuple or array arity with a literal boolean or a checked
+subtraction expression in typed HIR. A `variant` law checks the sole return
+of a fieldless variant in unoptimized MIR against its enum declaration.
+Both proofs are specific to the observed expansion. The verifier leaves
+other generated behavior, the generator on arbitrary inputs, external
+providers and emitted machine code unproved. A span without an expansion
+context cannot identify a macro used only inside a function expression.
+
+Run `python3 -m unittest tests.test_rust_origins` with the proof tools for
+compiled provider substitutions, alias retargeting and proof controls.

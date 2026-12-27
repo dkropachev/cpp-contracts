@@ -90,7 +90,8 @@ class OriginTests(unittest.TestCase):
     def test_recompile_after_derive_input_provider_alias_and_body_edits(self):
         before = [plan(p) for p in self.profiles]
         for index, profile in enumerate(self.capture(SOURCE.replace("Sample { pub n: u8", "Sample { pub n: u16"))):
-            self.assertNotEqual(plan(profile)["invocations"], before[index]["invocations"])
+            with self.assertRaisesRegex(RustExtractionError, "provider plan differs from replay"):
+                origin_plan(profile, ALIASES, LAWS, contracts={}, providers=PROVIDERS, expected=before[index])
         for change, reason in (
             (SOURCE.replace("first::Check", "second::Check"), "wrong macro provider"),
             (SOURCE.replace("Sample as Name", "Other as Name"), "wrong public target"),
