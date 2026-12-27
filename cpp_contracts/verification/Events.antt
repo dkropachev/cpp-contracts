@@ -9,6 +9,7 @@ from std.Path use ◌≡◌, refl
 pub data Path : Type 0 where
   stop : Path
   submit poll take check release restore destroy dispose error request capacity : Path → Path
+  discard clear insert remove notify : Path → Path
   claim slot lock fence observe close scan extract clone replace unlock wake : Path → Path
 
 pub data Exit : Type 0 where
@@ -75,6 +76,17 @@ abbrev pub duplicate : Bool → Path → Bool
 duplicate false (lock (extract (unlock stop))) = true
 duplicate true (close (fence (scan (lock (unlock stop))))) = true
 duplicate _ _ = false
+
+-- Losing cancellation discards the result and releases the reset once.
+-- Winning cancellation keeps the bit through shutdown until a late reply.
+abbrev pub teardown : Bool → Path → Bool
+teardown true (slot (lock (discard (insert (unlock (notify stop)))))) = true
+teardown false (slot (lock (discard (unlock (clear stop))))) = true
+teardown _ _ = false
+
+abbrev pub retire : Path → Bool
+retire (lock (extract (remove (unlock (clear stop))))) = true
+retire _ = false
 
 -- One failed strong CAS observes a change after its compare value was
 -- read. In the second iteration the compare value is the prior failure's

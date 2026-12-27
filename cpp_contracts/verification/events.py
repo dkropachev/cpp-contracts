@@ -14,7 +14,8 @@ from .check import file_hash
 
 MODULES = [Path(__file__).with_name(n + ".antt") for n in ("Events", "Memory")]
 OPERATIONS = ("submit poll take check release restore destroy dispose error request capacity "
-              "claim slot lock fence observe close scan extract clone replace unlock wake").split()
+              "claim slot lock fence observe close scan extract clone replace unlock wake "
+              "discard clear insert remove notify").split()
 
 
 def _path(events):
@@ -44,7 +45,7 @@ def certificate(facts, theorem):
         "register_first, scan_first, coherence, handoff, resolved, visibility",
         "from events.Events use " + ", ".join(OPERATIONS) +
         ", stop, valid, pending, success, failed, panicked, cancel, live, capture, boxed, spent, "
-        "install, register, receive, resolve, duplicate, Attempt, Bounded, Succeeds, progress",
+        "install, register, receive, resolve, duplicate, teardown, retire, Attempt, Bounded, Succeeds, progress",
     ]
     goals = {}
 
@@ -77,9 +78,12 @@ def certificate(facts, theorem):
             record = facts["poll"][i][exit_kind]
             goal(f"poll{i}{exit_kind}", f"So (valid {first} {exit_kind} {_number(facts['resume'])} "
                  f"{_number(record['tag'])} {_path(record['events'])})")
+    goal("retireOrphan", f"So (retire {_path(facts['retire']['events'])})")
+    goal("retainOrphan", f"So (duplicate true {_path(facts['orphanShutdown']['events'])})")
     for i, observed in enumerate(("false", "true")):
         for key, rule in (("register", "register " + observed), ("receive", "receive"), ("install", "install"),
                           ("resolve", "resolve false " + observed), ("shutdown", "resolve true " + observed),
+                          ("abandon", "teardown true"), ("discard", "teardown false"),
                           ("lateReply", "duplicate false"), ("lateShutdown", "duplicate true")):
             goal(f"slot{i}{key}", f"So ({rule} {_path(facts[key][i]['events'])})")
     return trace.render_certificate(lines, goals, theorem)
@@ -94,26 +98,37 @@ def lower_handoff(graph, facts, identities):
     # The instruction interpreter reports a finite path for each case.
     # Successful resolution observes register under the lock. Wake, delivery
     # and scheduling remain separately observable after that point.
-    mapping = {
-        "register.register": [facts["register"][0]],
-        "register.replace": [facts["register"][1]],
-        "register.ready": facts["receive"],
-        "poll.pending": [p["pending"] for p in facts["poll"]],
-        "frame.cancel": [dict(events=facts["cancel"][4])],
-        "resolve.duplicate": facts["lateReply"],
-        "shutdown.duplicate": facts["lateShutdown"],
-    }
-    for role in ("resolve", "shutdown"):
-        mapping[role + "." + role] = facts[role]
-        mapping[role + ".wake"] = [facts[role][1]]
-    used = set()
+    selected = {}
+
+    def action(edge):
+        role, event = edge["operation"].split(".")
+        if role == "register":
+            if event == "ready":
+                return facts["receive"], "extract"
+            return [facts["register"][int(event == "replace")]], "replace" if event == "replace" else "clone"
+        if role == "poll":
+            return [p["pending"] for p in facts["poll"]], "restore"
+        if role == "frame":
+            ready = inputs["abstraction"][edge["from"]] != "waiting"
+            return [dict(events=facts["cancel"][4] + row["events"])
+                    for row in facts["discard" if ready else "abandon"]], "clear" if ready else "insert"
+        require(role in ("resolve", "shutdown"), "unknown driver operation")
+        if event == "duplicate":
+            return facts["lateReply" if role == "resolve" else "lateShutdown"], "unlock"
+        if event == "wake":
+            return [facts[role][1]], "wake"
+        # A resolver preceding the first registration needs no wake.
+        waiting = inputs["abstraction"][edge["from"]] != "poll"
+        return [facts[role][int(waiting)]], "extract"
+
     for key, edge in list(edges.items()):
         operation = edge["operation"]
         if inputs["operations"][operation]["owner"] != "driver":
             continue
-        cases = mapping[operation]
-        require(cases and all(row["events"] for row in cases), "empty machine simulation")
-        used.add(operation)
+        cases, marker = action(edge)
+        require(cases and all(row["events"].count(marker) == 1 for row in cases),
+                "machine paths do not implement " + operation)
+        selected[key] = dict(operation=operation, marker=marker, cases=cases)
         source = edge["from"]
         mid = "internal." + key
         # The prefix has no observable effect. The only exit takes the
@@ -122,8 +137,7 @@ def lower_handoff(graph, facts, identities):
         inputs["abstraction"][mid] = inputs["abstraction"][source]
         edges[mid] = dict(edge, event=None, to=mid)
         edge["from"] = mid
-    require(used == mapping.keys(), "incomplete machine operation mapping")
-    inputs["tools"]["machine-cases"] = canonical_digest(mapping)
+    inputs["tools"]["machine-cases"] = canonical_digest(selected)
     return inputs
 
 

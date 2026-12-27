@@ -105,6 +105,7 @@ class Machine:
         self.code = code
         self.regs = {}
         self.mem = {}
+        self.access = None
         self.path = []
         self.calls = []
         self.flags = {}
@@ -121,11 +122,15 @@ class Machine:
 
     def put(self, addr, value, size=8):
         require(isinstance(addr, Address), "write outside a selected memory region")
+        if self.access is not None:
+            self.access(addr, size, True)
         for i, b in enumerate(pack(value, size)):
             self.mem[addr+i] = b
 
     def bytes(self, addr, size):
         require(isinstance(addr, Address), "unknown memory address")
+        if self.access is not None:
+            self.access(addr, size, False)
         return tuple(self.mem.get(addr+i) for i in range(size))
 
     def load(self, addr, size=8):
@@ -271,6 +276,11 @@ class Machine:
                 require(isinstance(fn, Value) and isinstance(fn.name, str), "unresolved indirect call")
                 self.calls.append([i.offset, fn.name])
                 saved = self.regs
+                # Calls can overwrite the caller's red zone. Keep only
+                # live stack storage above the call boundary.
+                for k in list(self.mem):
+                    if k.region == "stack" and k.offset < sp.offset:
+                        del self.mem[k]
                 self.regs = {k: v for k, v in saved.items() if k in ("rsp", "rbp", "rbx", "r12", "r13", "r14", "r15")}
                 self.flags = {}
                 arg = lambda key, n=8: unpack(saved.get(key, (None,)*8)[:n])
