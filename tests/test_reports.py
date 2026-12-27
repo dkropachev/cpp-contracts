@@ -473,6 +473,87 @@ class HistoricalReportTests(unittest.TestCase):
         self.assertIn('gate-report.json', rep['omitted_partial_proof_artifacts'])
         self.assertNotIn('gate-report.json', rep['artifacts'])
 
+    def test_complete_coverage_gate_report_rejects_cross_field_passed_inconsistencies(self):
+        """Finding 3: every status='passed' and unconditional_proved=True invariant fails closed."""
+        from cpp_contracts.coverage_gate import CoverageGateError, validate_gate_report
+        from cpp_contracts.runs import RunError, fingerprint
+
+        base_conditional = {
+            'schema_version': 1,
+            'kind': 'complete-coverage-gate-report',
+            'status': 'passed',
+            'overall_verdict': 'conditional',
+            'unconditional_proved': False,
+            'exit_code': 0,
+            'language': 'cpp',
+            'source_revision': 'a' * 40,
+            'source_dirty': False,
+            'scope': {
+                'whole_project_complete': True,
+                'declared_profiles': ['c++23-dev'],
+                'examined_profiles': ['c++23-dev'],
+                'unexamined_profiles': [],
+                'unobserved_source_files': [],
+                'unexamined_dimensions': [],
+            },
+            'coverage': {
+                'annotations': {'ready': 2, 'pending': 0},
+                'proof_outcomes': {o: (2 if o == 'conditional' else 0) for o in OUTCOMES},
+                'unobserved_source_file_count': 0,
+                'reachable_helpers': {'total': 0, 'checked': 0, 'unchecked': 0},
+            },
+            'profiles': [{
+                'id': 'c++23-dev',
+                'status': 'checked',
+                'function_count': 2,
+                'annotations': {'ready': 2, 'pending': 0},
+                'proof_outcomes': {o: (2 if o == 'conditional' else 0) for o in OUTCOMES},
+            }],
+            'active_assumptions': {'ids': ['fair-scheduler'], 'structured': [], 'trusted_components': ['rattle']},
+            'progress': {'status': 'unproved', 'discharged_by_safety': False, 'premises': ['fair-scheduler']},
+            'boundaries': None,
+            'clean_incremental_equivalence': {'required': False, 'checked': False, 'all_equivalent': False, 'comparisons': []},
+            'telemetry': {'total_wall_seconds': 1.5, 'proof_wall_seconds': 0.9, 'peak_rss_kib': 65536, 'evidence_hits': 1, 'evidence_misses': 1},
+            'replay_commands': {'gate': 'python3 -m cpp_contracts coverage-gate ...', 'profiles': {}, 'bundles': []},
+            'blockers': [],
+            'limits': [],
+        }
+
+        bad_passed_cases = [
+            ('verdict-unproved', lambda r: r.update(overall_verdict='unproved')),
+            ('nonzero-exit', lambda r: r.update(exit_code=1)),
+            ('incomplete-scope-flag', lambda r: r['scope'].update(whole_project_complete=False)),
+            ('unexamined-profile', lambda r: r['scope'].update(unexamined_profiles=['c++26-release'])),
+            ('unobserved-file', lambda r: r['scope'].update(unobserved_source_files=[{'profile_id': 'c++23-dev', 'file': 'a.cc'}])),
+            ('pending-annotations', lambda r: r['coverage']['annotations'].update(pending=1)),
+            ('nonempty-blockers', lambda r: r.update(blockers=[{'code': 'x', 'severity': 'error', 'exit_class': 1, 'message': 'm'}])),
+            ('violated-outcome', lambda r: r['coverage']['proof_outcomes'].update(violated=1)),
+            ('unproved-outcome', lambda r: r['coverage']['proof_outcomes'].update(unproved=1)),
+            ('tool-error-outcome', lambda r: r['coverage']['proof_outcomes'].update({'tool-error': 1})),
+            ('unsupported-without-boundary', lambda r: r['coverage']['proof_outcomes'].update(unsupported=1)),
+            ('failed-boundaries', lambda r: r.update(boundaries={'status': 'failed', 'entry_count': 1, 'accounted_count': 1, 'violation_count': 1})),
+            ('unverified-required-equivalence', lambda r: r.update(clean_incremental_equivalence={'required': True, 'checked': True, 'all_equivalent': False, 'comparisons': []})),
+            ('uncond-with-conditional-outcome', lambda r: (
+                r.update(overall_verdict='proved', unconditional_proved=True),
+                r['active_assumptions'].update(ids=[]),
+            )),
+            ('uncond-with-unexamined-dimension', lambda r: (
+                r.update(overall_verdict='proved', unconditional_proved=True),
+                r['active_assumptions'].update(ids=[]),
+                r['coverage']['proof_outcomes'].update(conditional=0, proved=2),
+                r['scope'].update(unexamined_dimensions=['aarch64']),
+            )),
+        ]
+        for label, mutate in bad_passed_cases:
+            with self.subTest(case=label):
+                forged = copy.deepcopy(base_conditional)
+                mutate(forged)
+                signed = {**forged, 'report_sha256': fingerprint(forged)}
+                with self.assertRaises(CoverageGateError):
+                    validate_gate_report(signed)
+                with self.assertRaises(RunError):
+                    overview(signed)
+
 
 if __name__ == "__main__":
     unittest.main()

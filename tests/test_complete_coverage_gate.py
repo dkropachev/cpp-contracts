@@ -1618,6 +1618,351 @@ class NegativeControlCompleteCoverageGateTests(unittest.TestCase):
         self.assertEqual(len(dns_ops), 6)
         self.assertTrue(all("ffi/c-ares" in op["matched_boundaries"] for op in dns_ops))
 
+    def test_clean_reference_bundle_must_be_genuinely_clean_and_valid(self):
+        """Finding 1: reject incremental or forged clean reference bundles."""
+        fx_inc = _build_cpp_6profile_fixture(with_boundaries=False, reused=True)
+
+        # (a) Passing an incremental bundle as both incremental AND clean reference fails closed
+        rep_same = evaluate_coverage_gate(
+            coverage_manifest=fx_inc["coverage_manifest"],
+            replay_bundles=[fx_inc["replay_bundle"]],
+            clean_replay_bundles=[fx_inc["replay_bundle"]],
+            profile_matrix=fx_inc["profile_matrix"],
+            require_clean_equivalence=True,
+        )
+        self.assertEqual(rep_same["status"], "failed")
+        self.assertEqual(rep_same["exit_code"], 1)
+        self.assertIs(rep_same["clean_incremental_equivalence"]["all_equivalent"], False)
+        self.assertIn("non-clean-reference-bundle", {b["code"] for b in rep_same["blockers"]})
+
+        # Build a valid clean bundle matching fx_clean's keys
+        fx_clean = _build_cpp_6profile_fixture(with_boundaries=False, reused=False)
+
+        # (b) Forged clean bundle with progress.discharged_by_safety=True (validly re-signed)
+        forged_prog = copy.deepcopy(fx_clean["replay_bundle"])
+        forged_prog.pop("bundle_sha256", None)
+        forged_prog["progress"]["discharged_by_safety"] = True
+        forged_prog["bundle_sha256"] = canonical_digest(forged_prog)
+        rep_prog = evaluate_coverage_gate(
+            coverage_manifest=fx_clean["coverage_manifest"],
+            replay_bundles=[fx_clean["replay_bundle"]],
+            clean_replay_bundles=[forged_prog],
+            profile_matrix=fx_clean["profile_matrix"],
+        )
+        self.assertEqual(rep_prog["status"], "failed")
+        self.assertEqual(rep_prog["exit_code"], 1)
+        self.assertIs(rep_prog["clean_incremental_equivalence"]["all_equivalent"], False)
+        self.assertIn("progress-discharged-by-safety", {b["code"] for b in rep_prog["blockers"]})
+
+        # (c) Forged clean bundle with empty kernel_logs (validly re-signed)
+        forged_logs = copy.deepcopy(fx_clean["replay_bundle"])
+        forged_logs.pop("bundle_sha256", None)
+        forged_logs["kernel_logs"] = {k: {} for k in forged_logs["kernel_logs"]}
+        forged_logs["bundle_sha256"] = canonical_digest(forged_logs)
+        rep_logs = evaluate_coverage_gate(
+            coverage_manifest=fx_clean["coverage_manifest"],
+            replay_bundles=[fx_clean["replay_bundle"]],
+            clean_replay_bundles=[forged_logs],
+            profile_matrix=fx_clean["profile_matrix"],
+        )
+        self.assertEqual(rep_logs["status"], "failed")
+        self.assertEqual(rep_logs["exit_code"], 1)
+        self.assertIs(rep_logs["clean_incremental_equivalence"]["all_equivalent"], False)
+        self.assertIn("invalid-clean-replay-bundle", {b["code"] for b in rep_logs["blockers"]})
+
+        # (d) Forged clean bundle with source_dirty=True (validly re-signed)
+        forged_dirty = copy.deepcopy(fx_clean["replay_bundle"])
+        forged_dirty.pop("bundle_sha256", None)
+        forged_dirty["source_mappings"]["source_dirty"] = True
+        forged_dirty["bundle_sha256"] = canonical_digest(forged_dirty)
+        rep_dirty = evaluate_coverage_gate(
+            coverage_manifest=fx_clean["coverage_manifest"],
+            replay_bundles=[fx_clean["replay_bundle"]],
+            clean_replay_bundles=[forged_dirty],
+            profile_matrix=fx_clean["profile_matrix"],
+        )
+        self.assertEqual(rep_dirty["status"], "failed")
+        self.assertEqual(rep_dirty["exit_code"], 1)
+        self.assertIs(rep_dirty["clean_incremental_equivalence"]["all_equivalent"], False)
+        self.assertIn("dirty-clean-replay-bundle", {b["code"] for b in rep_dirty["blockers"]})
+
+    def test_boundary_path_alias_and_signature_evasion_blocked(self):
+        """Finding 2: close <repo>/<workspace> path, alias shadowing, and C++ signature evasion."""
+        # (a1) <repo>/ and <workspace>/ prefixes match whole-file ffi/c-ares boundary
+        for prefix in ("<repo>/", "<workspace>/"):
+            with self.subTest(prefix=prefix):
+                dns_tid = "clang:" + _hex64(f"dns_prefixed:{prefix}")
+                fx = _build_cpp_6profile_fixture(
+                    with_boundaries=True,
+                    extra_targets=[{
+                        "target_id": dns_tid,
+                        "qualified_name": "seastar::net::internal_resolve",
+                        "source": {"file": f"{prefix}src/net/dns.cc", "line": 12},
+                        "default_outcome": "proved",
+                        "assumptions": [],
+                        "progress_premises": [],
+                        "is_helper": False,
+                        "dependencies": [],
+                    }],
+                )
+                rep = evaluate_coverage_gate(
+                    coverage_manifest=fx["coverage_manifest"],
+                    replay_bundles=[fx["replay_bundle"]],
+                    profile_matrix=fx["profile_matrix"],
+                    boundary_registry=fx["boundary_registry"],
+                    boundary_report=fx["boundary_report"],
+                )
+                self.assertEqual(rep["status"], "failed")
+                self.assertEqual(rep["exit_code"], 1)
+                self.assertIn("promoted-boundary-verdict", {b["code"] for b in rep["blockers"]})
+
+        # (a2) Escaping operation source.file fails closed instead of silently skipping boundary match
+        esc_tid = "clang:" + _hex64("escaping_source_path")
+        fx_esc = _build_cpp_6profile_fixture(
+            with_boundaries=True,
+            extra_targets=[{
+                "target_id": esc_tid,
+                "qualified_name": "demo::escaped",
+                "source": {"file": "../../src/net/dns.cc", "line": 5},
+                "default_outcome": "proved",
+                "assumptions": [],
+                "progress_premises": [],
+                "is_helper": False,
+                "dependencies": [],
+            }],
+        )
+        rep_esc = evaluate_coverage_gate(
+            coverage_manifest=fx_esc["coverage_manifest"],
+            replay_bundles=[fx_esc["replay_bundle"]],
+            profile_matrix=fx_esc["profile_matrix"],
+            boundary_registry=fx_esc["boundary_registry"],
+            boundary_report=fx_esc["boundary_report"],
+        )
+        self.assertEqual(rep_esc["status"], "failed")
+        self.assertEqual(rep_esc["exit_code"], 1)
+        self.assertIn("invalid-boundary-source-path", {b["code"] for b in rep_esc["blockers"]})
+
+        # (b) boundary_report.targets alias shadowing (file vs source_file, target vs name) & unmatched verdict check
+        fx_base = _build_cpp_6profile_fixture(with_boundaries=True)
+        for label, target_entry, expected_codes in (
+            (
+                "file-source_file-shadow",
+                {"target": "demo::fn", "file": "src/safe.cc", "source_file": "src/net/dns.cc", "verdict": "proved"},
+                {"conflicting-boundary-aliases", "promoted-boundary-verdict"},
+            ),
+            (
+                "target-name-shadow",
+                {"target": "demo::safe", "name": "seastar::gate::close", "verdict": "proved"},
+                {"conflicting-boundary-aliases", "promoted-boundary-verdict"},
+            ),
+            (
+                "unmatched-ready-conflation",
+                {"target": "demo::ordinary", "verdict": "ready"},
+                {"annotation-conflated-with-verdict"},
+            ),
+        ):
+            with self.subTest(alias_case=label):
+                brep = copy.deepcopy(fx_base["boundary_report"])
+                brep["targets"] = [target_entry]
+                rep = evaluate_coverage_gate(
+                    coverage_manifest=fx_base["coverage_manifest"],
+                    replay_bundles=[fx_base["replay_bundle"]],
+                    profile_matrix=fx_base["profile_matrix"],
+                    boundary_registry=fx_base["boundary_registry"],
+                    boundary_report=brep,
+                )
+                self.assertEqual(rep["status"], "failed")
+                self.assertEqual(rep["exit_code"], 1)
+                codes = {b["code"] for b in rep["blockers"]}
+                self.assertTrue(expected_codes <= codes, f"expected {expected_codes} <= {codes}")
+
+        # (c) Parameter-list & qualifier stripping matches Seastar exact patterns
+        reg_with_smp = copy.deepcopy(fx_base["boundary_registry"])
+        reg_with_smp["entries"][1]["target_patterns"].append("seastar::smp::submit_to")
+        for sig in (
+            "seastar::gate::close()",
+            "seastar::gate::close() noexcept",
+            "seastar::smp::submit_to(unsigned int, Foo&&)",
+            "seastar::smp::submit_to<Func>(unsigned int, Func&&) const noexcept",
+        ):
+            with self.subTest(signature=sig):
+                sig_tid = "clang:" + _hex64(f"sig:{sig}")
+                fx_sig = _build_cpp_6profile_fixture(
+                    with_boundaries=True,
+                    extra_targets=[{
+                        "target_id": sig_tid,
+                        "qualified_name": sig,
+                        "source": {"file": "src/core/smp.cc", "line": 30},
+                        "default_outcome": "proved",
+                        "assumptions": [],
+                        "progress_premises": [],
+                        "is_helper": False,
+                        "dependencies": [],
+                    }],
+                )
+                rep_sig = evaluate_coverage_gate(
+                    coverage_manifest=fx_sig["coverage_manifest"],
+                    replay_bundles=[fx_sig["replay_bundle"]],
+                    profile_matrix=fx_sig["profile_matrix"],
+                    boundary_registry=reg_with_smp,
+                    boundary_report=fx_sig["boundary_report"],
+                )
+                self.assertEqual(rep_sig["status"], "failed")
+                self.assertEqual(rep_sig["exit_code"], 1)
+                self.assertIn("promoted-boundary-verdict", {b["code"] for b in rep_sig["blockers"]})
+
+    def test_rust_workspace_unexamined_features_reachable_boundaries_and_lowering_error(self):
+        """Finding 4: surface Rust unexamined Cargo feature axes, reachable boundaries, and lowering_error."""
+        from cpp_contracts.rust_frontend.coverage import _summary
+
+        # (a) Non-empty Cargo feature axes block unconditional proved & require dimension accounting
+        rfx = _build_rust_workspace_fixture(conditional=False)
+        cov_axes = copy.deepcopy(rfx["coverage_manifest"])
+        cov_axes.pop("fingerprint", None)
+        cov_axes["unexamined"]["features"] = {"domain": "powerset", "axes": ["driver/tls", "driver/ssl"]}
+        cov_axes["fingerprint"] = canonical_digest(cov_axes)
+
+        rep_axes = evaluate_coverage_gate(
+            coverage_manifest=cov_axes,
+            replay_bundles=rfx["replay_bundles"],
+            profile_matrix=rfx["profile_matrix"],
+        )
+        self.assertEqual(rep_axes["status"], "incomplete")
+        self.assertIs(rep_axes["unconditional_proved"], False)
+        self.assertEqual(rep_axes["exit_code"], 1)
+        self.assertEqual(rep_axes["scope"]["unexamined_dimensions"], ["driver/tls", "driver/ssl"])
+        self.assertIn("unexamined-configuration-dimensions", {b["code"] for b in rep_axes["blockers"]})
+
+        # (b) Reachable external boundary (graph.boundaries / reachable_boundaries > 0) fails closed unless accounted
+        cov_ext = copy.deepcopy(rfx["coverage_manifest"])
+        cov_ext.pop("fingerprint", None)
+        for p in cov_ext["profiles"]:
+            p["definitions"]["def:root_api_exec"]["uses"].append({
+                "target": "external::openssl_handshake",
+                "kind": "ffi-call",
+                "detail": "openssl::tls_handshake",
+            })
+            p.update(_summary(p))
+        cov_ext["fingerprint"] = canonical_digest(cov_ext)
+
+        rep_ext = evaluate_coverage_gate(
+            coverage_manifest=cov_ext,
+            replay_bundles=rfx["replay_bundles"],
+            profile_matrix=rfx["profile_matrix"],
+        )
+        self.assertEqual(rep_ext["status"], "incomplete")
+        self.assertIs(rep_ext["unconditional_proved"], False)
+        self.assertEqual(rep_ext["exit_code"], 1)
+        self.assertIn("unaccounted-reachable-boundary", {b["code"] for b in rep_ext["blockers"]})
+
+        # (c) lowering_error on a reachable definition always fails closed
+        cov_low = copy.deepcopy(rfx["coverage_manifest"])
+        cov_low.pop("fingerprint", None)
+        for p in cov_low["profiles"]:
+            p["definitions"]["def:priv_helper_calc"]["lowering_error"] = "unsupported async trait dispatch"
+            p["definitions"]["def:priv_helper_calc"]["outcome"] = "unsupported"
+            p.update(_summary(p))
+        cov_low["fingerprint"] = canonical_digest(cov_low)
+
+        rep_low = evaluate_coverage_gate(
+            coverage_manifest=cov_low,
+            replay_bundles=rfx["replay_bundles"],
+            profile_matrix=rfx["profile_matrix"],
+        )
+        self.assertEqual(rep_low["status"], "incomplete")
+        self.assertIs(rep_low["unconditional_proved"], False)
+        self.assertEqual(rep_low["exit_code"], 1)
+        self.assertIn("reachable-definition-lowering-error", {b["code"] for b in rep_low["blockers"]})
+
+    def test_unexamined_dimensions_must_each_be_accounted_in_registry_and_report(self):
+        """Finding 5: unexamined_dimensions cannot be bypassed by an unrelated boundary registry."""
+        fx = _build_cpp_6profile_fixture(with_boundaries=True)
+        bad_matrix = copy.deepcopy(fx["profile_matrix"])
+        bad_matrix["unexamined_dimensions"] = ["windows-msvc", "riscv64"]
+
+        rep = evaluate_coverage_gate(
+            coverage_manifest=fx["coverage_manifest"],
+            replay_bundles=[fx["replay_bundle"]],
+            profile_matrix=bad_matrix,
+            boundary_registry=fx["boundary_registry"],
+            boundary_report=fx["boundary_report"],
+        )
+        self.assertEqual(rep["status"], "incomplete")
+        self.assertEqual(rep["exit_code"], 1)
+        dim_blockers = [b for b in rep["blockers"] if b["code"] == "unexamined-configuration-dimensions"]
+        self.assertEqual(len(dim_blockers), 2)
+        msgs = " ".join(b["message"] for b in dim_blockers)
+        self.assertIn("windows-msvc", msgs)
+        self.assertIn("riscv64", msgs)
+
+    def test_annotation_coverage_internal_consistency_checks(self):
+        """Finding 6: annotation_completeness, whole_library_status, duplicate rows, and function_count."""
+        fx = _build_cpp_6profile_fixture(with_boundaries=False)
+
+        # (a) Non-complete annotation_completeness
+        cov_ac = copy.deepcopy(fx["coverage_manifest"])
+        cov_ac["annotation_completeness"] = "backlog"
+        rep_ac = evaluate_coverage_gate(
+            coverage_manifest=cov_ac,
+            replay_bundles=[fx["replay_bundle"]],
+            profile_matrix=fx["profile_matrix"],
+        )
+        self.assertEqual(rep_ac["status"], "incomplete")
+        self.assertEqual(rep_ac["exit_code"], 1)
+        self.assertIn("incomplete-annotation-completeness", {b["code"] for b in rep_ac["blockers"]})
+
+        # (b) Non-complete whole_library_status
+        cov_wls = copy.deepcopy(fx["coverage_manifest"])
+        cov_wls["whole_library_status"] = "unexamined; only supplied translation units are inventoried"
+        rep_wls = evaluate_coverage_gate(
+            coverage_manifest=cov_wls,
+            replay_bundles=[fx["replay_bundle"]],
+            profile_matrix=fx["profile_matrix"],
+        )
+        self.assertEqual(rep_wls["status"], "incomplete")
+        self.assertEqual(rep_wls["exit_code"], 1)
+        self.assertIn("incomplete-whole-library-status", {b["code"] for b in rep_wls["blockers"]})
+
+        # (c) Duplicate (profile_id, target_id) function row -> CoverageGateError
+        cov_dup = copy.deepcopy(fx["coverage_manifest"])
+        cov_dup["functions"].append(copy.deepcopy(cov_dup["functions"][0]))
+        with self.assertRaisesRegex(CoverageGateError, "duplicate function entry"):
+            evaluate_coverage_gate(
+                coverage_manifest=cov_dup,
+                replay_bundles=[fx["replay_bundle"]],
+                profile_matrix=fx["profile_matrix"],
+            )
+
+        # (d) Mismatched profile function_count -> CoverageGateError
+        cov_cnt = copy.deepcopy(fx["coverage_manifest"])
+        cov_cnt["profiles"][0]["function_count"] = 99
+        with self.assertRaisesRegex(CoverageGateError, "function_count"):
+            evaluate_coverage_gate(
+                coverage_manifest=cov_cnt,
+                replay_bundles=[fx["replay_bundle"]],
+                profile_matrix=fx["profile_matrix"],
+            )
+
+    def test_validate_boundary_registry_rejects_intermediate_symlink_directory(self):
+        """Finding 7: intermediate symlink directory traversal rejected when validate_paths=True."""
+        from cpp_contracts.coverage_gate import validate_boundary_registry
+
+        outside = self.root / "outside"
+        (outside / "core").mkdir(parents=True)
+        (outside / "core" / "gate.hh").write_text("// outside\n")
+
+        repo = self.root / "repo"
+        (repo / "include").mkdir(parents=True)
+        (repo / "include" / "seastar").symlink_to(outside, target_is_directory=True)
+        (repo / "CMakeLists.txt").write_text("# cmake\n")
+        (repo / "configure.py").write_text("# cfg\n")
+        (repo / "src" / "net").mkdir(parents=True)
+        (repo / "src" / "net" / "dns.cc").write_text("// dns\n")
+
+        reg = _make_seastar_boundary_registry()
+        with self.assertRaisesRegex(CoverageGateError, "symlink"):
+            validate_boundary_registry(reg, repo_root=repo, validate_paths=True)
+
 
 if __name__ == "__main__":
     unittest.main()

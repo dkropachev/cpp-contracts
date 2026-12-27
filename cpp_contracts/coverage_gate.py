@@ -65,6 +65,7 @@ SOURCE_SCOPES = frozenset({"whole-file", "symbol-scoped"})
 
 _HEX64_RE = re.compile(r"[0-9a-f]{64}")
 _OPERATOR_ANGLE_RE = re.compile(r"\boperator\s*(?:<=>|<<=|>>=|<<|>>|<=|>=|->|<|>)")
+_OPERATOR_CALL_RE = re.compile(r"\boperator\s*\(\s*\)")
 _SCOPE_SEP_WS_RE = re.compile(r"\s*::\s*")
 
 _WEAKENING_BOOL_FLAGS = (
@@ -262,6 +263,21 @@ def _strip_template_args(symbol: str) -> str:
     return "".join(out)
 
 
+def _strip_param_list(symbol: str) -> str:
+    """Strip a C++ function parameter list ``(...)`` and trailing qualifiers (``const``, ``noexcept``, etc.).
+
+    Preserves ``operator()`` before stripping the actual parameter list.
+    """
+    start = 0
+    op_call = _OPERATOR_CALL_RE.search(symbol)
+    if op_call is not None:
+        start = op_call.end()
+    idx = symbol.find("(", start)
+    if idx < 0:
+        return symbol.strip()
+    return symbol[:idx].strip()
+
+
 def _target_name_candidates(target_name: str) -> tuple[str, ...]:
     raw = target_name.strip()
     if not raw:
@@ -284,6 +300,16 @@ def _target_name_candidates(target_name: str) -> tuple[str, ...]:
     while stripped_tpl.startswith("::"):
         stripped_tpl = stripped_tpl[2:].strip()
     _add(stripped_tpl)
+
+    for base in (no_leading, stripped_tpl):
+        no_params = _strip_param_list(base)
+        while no_params.startswith("::"):
+            no_params = no_params[2:].strip()
+        _add(no_params)
+        no_params_tpl = _SCOPE_SEP_WS_RE.sub("::", _strip_template_args(no_params))
+        while no_params_tpl.startswith("::"):
+            no_params_tpl = no_params_tpl[2:].strip()
+        _add(no_params_tpl)
 
     return tuple(candidates)
 
@@ -323,6 +349,12 @@ def _normalize_source_path(
 
     gen_set = generated_paths or set()
     raw = source_file.strip().replace("\\", "/")
+    for token_prefix in ("<repo>/", "<workspace>/"):
+        if raw.startswith(token_prefix):
+            raw = raw[len(token_prefix):].lstrip("/")
+            if not raw:
+                return None, f"source file path resolves to empty relative path: {source_file!r}"
+            break
 
     if repo_root is not None:
         root = Path(repo_root).resolve()
@@ -421,6 +453,8 @@ def validate_boundary_registry(
     if not isinstance(entries, list) or not entries:
         raise CoverageGateError("boundary registry requires a nonempty entries list")
 
+    if validate_paths and repo_root is None:
+        raise CoverageGateError("validate_paths=True requires repo_root")
     root = Path(repo_root).resolve() if (validate_paths and repo_root is not None) else None
     seen_ids: set[str] = set()
     for idx, entry in enumerate(entries):
@@ -457,9 +491,27 @@ def validate_boundary_registry(
                 check_rel = src.get("generator_source") if src["generated"] else src["path"]
                 if not _is_normalized_relpath(check_rel):
                     raise CoverageGateError(f"boundary {eid!r} sources[{s_idx}] has invalid path on disk: {check_rel!r}")
+                current = root
+                for part in Path(check_rel).parts:
+                    current = current / part
+                    if current.is_symlink():
+                        raise CoverageGateError(
+                            f"boundary {eid!r} source path traverses or points to a symlink: {check_rel} "
+                            f"(symlink at {current.relative_to(root).as_posix()})"
+                        )
                 candidate = root / check_rel
-                if candidate.is_symlink() or not candidate.is_file():
+                if not candidate.is_file():
                     raise CoverageGateError(f"boundary {eid!r} missing regular source file on disk: {check_rel}")
+                try:
+                    resolved = candidate.resolve(strict=True)
+                except (OSError, ValueError) as exc:
+                    raise CoverageGateError(
+                        f"boundary {eid!r} source path could not be resolved ({check_rel}): {exc}"
+                    ) from exc
+                if not resolved.is_relative_to(root):
+                    raise CoverageGateError(
+                        f"boundary {eid!r} source path resolves outside repository root: {check_rel}"
+                    )
 
         req_assumptions = entry.get("required_assumptions")
         if not isinstance(req_assumptions, list) or not req_assumptions:
@@ -1120,19 +1172,76 @@ def evaluate_boundary_policy(
                         message=f"boundary_report.targets[{idx}] must be an object",
                     ))
                     continue
-                tname = trec.get("target") or trec.get("name") or f"targets[{idx}]"
-                raw_file = trec.get("file") or trec.get("source_file")
-                norm_file = None
-                if raw_file is not None:
-                    norm_file, err = _normalize_source_path(raw_file, repo_root=repo_root, generated_paths=gen_paths)
-                    if err is not None:
-                        blockers.append(GateBlocker(
-                            code="invalid-boundary-source-path",
-                            severity="error",
-                            exit_class=1,
-                            target_id=str(tname),
-                            message=f"boundary_report.targets[{idx}]: {err}",
-                        ))
+
+                # Inspect BOTH 'target' and 'name' aliases without shadowing
+                target_aliases: dict[str, str] = {}
+                for key in ("target", "name"):
+                    if key in trec and trec[key] is not None:
+                        if not _is_nonempty_str(trec[key]):
+                            blockers.append(GateBlocker(
+                                code="invalid-boundary-record",
+                                severity="error",
+                                exit_class=1,
+                                target_id=f"targets[{idx}]",
+                                message=f"boundary_report.targets[{idx}].{key} must be a nonempty string",
+                            ))
+                        else:
+                            target_aliases[key] = trec[key].strip()
+
+                raw_names = list(dict.fromkeys(target_aliases.values()))
+                tname = raw_names[0] if raw_names else f"targets[{idx}]"
+
+                if (
+                    "target" in target_aliases
+                    and "name" in target_aliases
+                    and target_aliases["target"] != target_aliases["name"]
+                ):
+                    blockers.append(GateBlocker(
+                        code="conflicting-boundary-aliases",
+                        severity="error",
+                        exit_class=1,
+                        target_id=tname,
+                        message=(
+                            f"boundary_report.targets[{idx}] supplies conflicting "
+                            f"target={target_aliases['target']!r} and name={target_aliases['name']!r}"
+                        ),
+                    ))
+
+                # Inspect BOTH 'file' and 'source_file' aliases without shadowing
+                file_aliases: dict[str, str] = {}
+                for key in ("file", "source_file"):
+                    if key in trec and trec[key] is not None:
+                        canonical, err = _normalize_source_path(
+                            trec[key], repo_root=repo_root, generated_paths=gen_paths
+                        )
+                        if err is not None:
+                            blockers.append(GateBlocker(
+                                code="invalid-boundary-source-path",
+                                severity="error",
+                                exit_class=1,
+                                target_id=tname,
+                                message=f"boundary_report.targets[{idx}].{key}: {err}",
+                            ))
+                        elif canonical is not None:
+                            file_aliases[key] = canonical
+
+                if (
+                    "file" in file_aliases
+                    and "source_file" in file_aliases
+                    and file_aliases["file"] != file_aliases["source_file"]
+                ):
+                    blockers.append(GateBlocker(
+                        code="conflicting-boundary-aliases",
+                        severity="error",
+                        exit_class=1,
+                        target_id=tname,
+                        message=(
+                            f"boundary_report.targets[{idx}] supplies conflicting "
+                            f"file={file_aliases['file']!r} and source_file={file_aliases['source_file']!r}"
+                        ),
+                    ))
+
+                normalized_files = list(dict.fromkeys(file_aliases.values()))
                 explicit_bid = trec.get("boundary_id")
                 if explicit_bid is not None and (not _is_nonempty_str(explicit_bid) or explicit_bid not in entries_by_id):
                     blockers.append(GateBlocker(
@@ -1140,14 +1249,14 @@ def evaluate_boundary_policy(
                         severity="error",
                         exit_class=1,
                         boundary_id=str(explicit_bid),
-                        target_id=str(tname),
+                        target_id=tname,
                         message=f"boundary_report.targets[{idx}] references unknown boundary_id {explicit_bid!r}",
                     ))
                     continue
                 matched = match_target_boundaries(
                     registry,
-                    target_names=[t for t in (trec.get("target"), trec.get("name")) if _is_nonempty_str(t)],
-                    source_files=[norm_file] if norm_file else [],
+                    target_names=raw_names,
+                    source_files=normalized_files,
                     explicit_boundary_id=explicit_bid if type(explicit_bid) is str else None,
                     repo_root=repo_root,
                 )
@@ -1162,20 +1271,38 @@ def evaluate_boundary_policy(
                             progress_premises=None,
                             allow_string_assumptions=False,
                             profile_id=None,
-                            target_id=str(tname),
+                            target_id=tname,
                             label=f"boundary target {tname!r}",
                             blockers=blockers,
                         )
-                elif "progress" in trec:
-                    _check_boundary_progress(
-                        trec["progress"],
-                        boundary_id=None,
-                        target_id=str(tname),
-                        profile_id=None,
-                        requires_separate_premises=False,
-                        label=f"boundary target {tname!r}",
-                        blockers=blockers,
-                    )
+                else:
+                    verdict = trec.get("verdict")
+                    if verdict in ANNOTATION_STATUSES:
+                        blockers.append(GateBlocker(
+                            code="annotation-conflated-with-verdict",
+                            severity="error",
+                            exit_class=1,
+                            target_id=tname,
+                            message=f"boundary target {tname!r} uses annotation readiness status {verdict!r} as a verdict",
+                        ))
+                    elif type(verdict) is not str or verdict not in ALL_BOUNDARY_VERDICTS:
+                        blockers.append(GateBlocker(
+                            code="invalid-boundary-verdict",
+                            severity="error",
+                            exit_class=1,
+                            target_id=tname,
+                            message=f"boundary target {tname!r} has invalid verdict: {verdict!r}",
+                        ))
+                    if "progress" in trec:
+                        _check_boundary_progress(
+                            trec["progress"],
+                            boundary_id=None,
+                            target_id=tname,
+                            profile_id=None,
+                            requires_separate_premises=False,
+                            label=f"boundary target {tname!r}",
+                            blockers=blockers,
+                        )
 
     # Enforce registry against every joined operation from proof/replay manifests
     matched_by_pt: dict[str, list[str]] = {}
@@ -1183,11 +1310,27 @@ def evaluate_boundary_policy(
     for op in operations:
         pt_key = f"{op['profile_id']}={op['target_id']}"
         src = op.get("source") if isinstance(op.get("source"), dict) else {}
-        src_file = src.get("file") if isinstance(src.get("file"), str) else None
+        norm_op_file = None
+        if "file" in src and src["file"] is not None:
+            norm_op_file, src_err = _normalize_source_path(
+                src["file"], repo_root=repo_root, generated_paths=gen_paths
+            )
+            if src_err is not None:
+                blockers.append(GateBlocker(
+                    code="invalid-boundary-source-path",
+                    severity="error",
+                    exit_class=1,
+                    profile_id=op["profile_id"],
+                    target_id=op["target_id"],
+                    message=(
+                        f"operation {op.get('qualified_name') or op['target_id']!r} ({op['profile_id']}): "
+                        f"invalid source.file: {src_err}"
+                    ),
+                ))
         matched_entries = match_target_boundaries(
             registry,
             target_names=[n for n in (op.get("qualified_name"), op.get("target_id")) if _is_nonempty_str(n)],
-            source_file=src_file,
+            source_file=norm_op_file,
             repo_root=repo_root,
         )
         if not matched_entries:
@@ -1355,14 +1498,20 @@ def normalize_coverage_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
             unobs = p.get("unobserved_source_files")
             unobs_recorded = isinstance(unobs, list)
             unobs_list = list(unobs) if unobs_recorded else []
+            declared_fn_count = p.get("function_count")
+            if declared_fn_count is not None and (type(declared_fn_count) is not int or declared_fn_count < 0):
+                raise CoverageGateError(f"annotation-coverage profile {pid!r} function_count must be a non-negative integer")
             profiles_by_id[pid] = {
                 "id": pid,
                 "status": status,
                 "examined": status == "inventoried",
+                "declared_function_count": declared_fn_count,
                 "unobserved_source_files": unobs_list,
                 "unobserved_recorded": unobs_recorded,
                 "targets": {},
                 "reachable_helpers": [],
+                "reachable_external_boundaries": [],
+                "reachable_boundaries_count": 0,
             }
 
         for field, expected in (
@@ -1386,6 +1535,10 @@ def normalize_coverage_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
             ann = fn.get("annotation_status")
             if pid not in profiles_by_id or not _is_nonempty_str(tid):
                 raise CoverageGateError(f"annotation-coverage function has invalid profile/target: {pid!r}/{tid!r}")
+            if tid in profiles_by_id[pid]["targets"]:
+                raise CoverageGateError(
+                    f"duplicate function entry ({pid!r}, {tid!r}) in annotation-coverage"
+                )
             if ann not in ANNOTATION_STATUSES:
                 raise CoverageGateError(f"annotation-coverage function {tid!r} has invalid annotation_status: {ann!r}")
             if fn.get("proof_status", "unproved") != "unproved":
@@ -1406,12 +1559,30 @@ def normalize_coverage_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
                 "reachable_helpers": list(fn.get("reachable_helpers") or ()),
             }
 
+        for pid, pinfo in profiles_by_id.items():
+            decl_cnt = pinfo["declared_function_count"]
+            actual_cnt = len(pinfo["targets"])
+            if decl_cnt is not None and decl_cnt != actual_cnt:
+                raise CoverageGateError(
+                    f"annotation-coverage profile {pid!r} function_count ({decl_cnt}) "
+                    f"differs from actual function rows ({actual_cnt})"
+                )
+
         counts = manifest.get("counts") if isinstance(manifest.get("counts"), dict) else {}
+        if counts and all(k in counts for k in ("backlog", "complete", "required")):
+            if any(type(counts[k]) is not int or counts[k] < 0 for k in ("backlog", "complete", "required")):
+                raise CoverageGateError("annotation-coverage counts must be non-negative integers")
+            if counts["backlog"] + counts["complete"] + counts["required"] != len(raw_functions):
+                raise CoverageGateError(
+                    f"annotation-coverage counts ({counts}) disagree with functions length ({len(raw_functions)})"
+                )
         diagnostics = manifest.get("diagnostics") if isinstance(manifest.get("diagnostics"), list) else []
         return {
             "kind": kind,
             "language": "cpp",
             "status": manifest.get("status"),
+            "annotation_completeness": manifest.get("annotation_completeness"),
+            "whole_library_status": manifest.get("whole_library_status"),
             "source_revision": manifest.get("source_revision"),
             "source_dirty": manifest.get("source_dirty"),
             "declared_profiles": declared_profiles,
@@ -1425,6 +1596,7 @@ def normalize_coverage_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
             "ready_count": ready_count,
             "diagnostics": diagnostics,
             "counts": counts,
+            "unexamined_dimensions": [],
             "fingerprint": None,
         }
 
@@ -1456,7 +1628,15 @@ def normalize_coverage_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
             defs = p["definitions"]
             targets_map: dict[str, dict[str, Any]] = {}
             helpers_list: list[dict[str, Any]] = []
+            reachable_ext_boundaries: list[dict[str, Any]] = []
             for key in sorted(reached):
+                for bkind, bdetail in sorted(graph.boundaries.get(key, ())):
+                    reachable_ext_boundaries.append({
+                        "node": key,
+                        "name": defs[key].get("name") if key in defs else key,
+                        "kind": str(bkind),
+                        "detail": str(bdetail),
+                    })
                 if key not in defs:
                     continue
                 row = defs[key]
@@ -1494,12 +1674,27 @@ def normalize_coverage_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
                 "unobserved_recorded": True,
                 "targets": targets_map,
                 "reachable_helpers": helpers_list,
+                "reachable_external_boundaries": reachable_ext_boundaries,
+                "reachable_boundaries_count": int(p.get("reachable_boundaries") or len(reachable_ext_boundaries)),
             }
+
+        unexamined_dims: list[str] = []
+        raw_unex = manifest.get("unexamined")
+        if isinstance(raw_unex, dict):
+            raw_feat = raw_unex.get("features")
+            if isinstance(raw_feat, dict):
+                raw_axes = raw_feat.get("axes")
+                if isinstance(raw_axes, list):
+                    for axis in raw_axes:
+                        if _is_nonempty_str(axis) and axis.strip() not in unexamined_dims:
+                            unexamined_dims.append(axis.strip())
 
         return {
             "kind": kind,
             "language": "rust",
             "status": "passed",
+            "annotation_completeness": None,
+            "whole_library_status": None,
             "source_revision": manifest.get("source_revision"),
             "source_dirty": manifest.get("source_dirty"),
             "declared_profiles": declared_profiles,
@@ -1514,6 +1709,7 @@ def normalize_coverage_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
                 "ready": ready_count,
                 "reachable_definitions": pending_count + ready_count,
             },
+            "unexamined_dimensions": unexamined_dims,
             "fingerprint": manifest.get("fingerprint"),
         }
 
@@ -1571,11 +1767,15 @@ def normalize_coverage_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
                 "unobserved_recorded": True,
                 "targets": targets_map,
                 "reachable_helpers": [],
+                "reachable_external_boundaries": [],
+                "reachable_boundaries_count": 0,
             }
         return {
             "kind": kind,
             "language": "rust",
             "status": "passed",
+            "annotation_completeness": None,
+            "whole_library_status": None,
             "source_revision": manifest.get("source_revision"),
             "source_dirty": manifest.get("source_dirty"),
             "declared_profiles": declared_profiles,
@@ -1586,6 +1786,7 @@ def normalize_coverage_manifest(manifest: dict[str, Any]) -> dict[str, Any]:
             "ready_count": ready_count,
             "diagnostics": [],
             "counts": {"pending": pending_count, "ready": ready_count},
+            "unexamined_dimensions": [],
             "fingerprint": None,
         }
 
@@ -2030,6 +2231,34 @@ def evaluate_coverage_gate(
             message=f"coverage manifest has {cov['pending_count']} pending annotation(s); whole-project completeness requires pending == 0",
         ))
 
+    if cov["kind"] == "annotation-coverage":
+        ann_comp = cov.get("annotation_completeness")
+        if ann_comp is not None and ann_comp != "complete-in-inventoried-inputs":
+            blockers.append(GateBlocker(
+                code="incomplete-annotation-completeness",
+                severity="incomplete",
+                exit_class=1,
+                message=(
+                    f"annotation-coverage annotation_completeness is {ann_comp!r}; "
+                    "whole-project completeness requires 'complete-in-inventoried-inputs'"
+                ),
+            ))
+        wls = cov.get("whole_library_status")
+        if wls is not None:
+            wls_low = str(wls).strip().lower()
+            if not wls_low or any(
+                tok in wls_low for tok in ("unexamined", "incomplete", "partial", "scoped", "unknown")
+            ):
+                blockers.append(GateBlocker(
+                    code="incomplete-whole-library-status",
+                    severity="incomplete",
+                    exit_class=1,
+                    message=(
+                        f"annotation-coverage whole_library_status={wls!r} does not "
+                        "establish whole-project scope"
+                    ),
+                ))
+
     # 2. Replay bundle verification (#186)
     if not loaded_bundles:
         if loaded_verif_reports:
@@ -2325,11 +2554,114 @@ def evaluate_coverage_gate(
     # 3. Clean-vs-incremental equivalence verification (#186)
     equivalence_comparisons: list[dict[str, Any]] = []
     equivalence_required = bool(require_clean_equivalence or any_incremental_reuse or loaded_clean_bundles)
+    all_clean_valid = True
     if loaded_clean_bundles:
+        # Independently validate EVERY clean reference bundle is genuinely clean AND valid
+        clean_valid_by_idx: dict[int, bool] = {}
         clean_by_profiles: dict[tuple[str, ...], list[tuple[int, dict[str, Any]]]] = {}
         for c_idx, c_bundle in enumerate(loaded_clean_bundles):
             ckey = _checked_profiles_of_bundle(c_bundle)
             clean_by_profiles.setdefault(ckey, []).append((c_idx, c_bundle))
+            c_ok = True
+
+            if _bundle_used_incremental_reuse(c_bundle):
+                c_ok = False
+                blockers.append(GateBlocker(
+                    code="non-clean-reference-bundle",
+                    severity="error",
+                    exit_class=1,
+                    message=(
+                        f"clean_replay_bundles[{c_idx}] exhibits incremental reuse "
+                        "(reused=True, run_mode='incremental', or cache.hits > 0) and cannot serve as a clean reference"
+                    ),
+                ))
+
+            c_expected_cfgs = None
+            if matrix_norm is not None and ckey:
+                c_cfg_map = {
+                    pid: matrix_norm["by_id"][pid]["configuration_fingerprint"]
+                    for pid in ckey
+                    if pid in matrix_norm["by_id"] and matrix_norm["by_id"][pid]["configuration_fingerprint"] is not None
+                }
+                if c_cfg_map:
+                    c_expected_cfgs = c_cfg_map
+
+            c_rep = verify_replay_bundle(
+                c_bundle,
+                fresh_inputs=loaded_fresh,
+                evidence_store=None,
+                expected_strategy=expected_strategy,
+                expected_proof_scope="full",
+                expected_profile_configs=c_expected_cfgs,
+                expected_progress_premises=expected_progress_premises,
+            )
+            if c_rep["integrity"]["status"] == "failed":
+                c_ok = False
+                for err in c_rep["integrity"]["errors"]:
+                    blockers.append(GateBlocker(
+                        code="tampered-clean-replay-bundle",
+                        severity="error",
+                        exit_class=2,
+                        message=f"clean_replay_bundles[{c_idx}]: {err}",
+                    ))
+            else:
+                if c_bundle.get("proof_scope") != "full":
+                    c_ok = False
+                    blockers.append(GateBlocker(
+                        code="invalid-clean-replay-bundle",
+                        severity="error",
+                        exit_class=1,
+                        message=f"clean_replay_bundles[{c_idx}] has proof_scope={c_bundle.get('proof_scope')!r}; requires 'full'",
+                    ))
+                c_sm = c_bundle.get("source_mappings") if isinstance(c_bundle.get("source_mappings"), dict) else {}
+                if c_sm.get("source_dirty") is True and not allow_dirty:
+                    c_ok = False
+                    blockers.append(GateBlocker(
+                        code="dirty-clean-replay-bundle",
+                        severity="error",
+                        exit_class=1,
+                        message=f"clean_replay_bundles[{c_idx}] has source_dirty=True",
+                    ))
+                c_prog = c_bundle.get("progress")
+                c_has_prog_mm = any(
+                    "discharged_by_safety" in mm.lower()
+                    for mm in c_rep["source_correspondence"].get("mismatches", ())
+                )
+                if not isinstance(c_prog, dict) or c_prog.get("discharged_by_safety") is not False:
+                    c_ok = False
+                    if not c_has_prog_mm:
+                        blockers.append(GateBlocker(
+                            code="progress-discharged-by-safety",
+                            severity="error",
+                            exit_class=1,
+                            message=f"clean_replay_bundles[{c_idx}] illegally sets progress.discharged_by_safety != False",
+                        ))
+                for mm in c_rep["source_correspondence"].get("mismatches", ()):
+                    c_ok = False
+                    low = mm.lower()
+                    bcode = (
+                        "progress-discharged-by-safety"
+                        if "discharged_by_safety" in low
+                        else "invalid-clean-replay-bundle"
+                    )
+                    blockers.append(GateBlocker(
+                        code=bcode,
+                        severity="error",
+                        exit_class=1,
+                        message=f"clean_replay_bundles[{c_idx}]: {mm}",
+                    ))
+                for perr in c_rep["model_proof_validity"].get("errors", ()):
+                    c_ok = False
+                    blockers.append(GateBlocker(
+                        code="invalid-clean-replay-bundle",
+                        severity="error",
+                        exit_class=1,
+                        message=f"clean_replay_bundles[{c_idx}]: {perr}",
+                    ))
+
+            clean_valid_by_idx[c_idx] = c_ok
+            if not c_ok:
+                all_clean_valid = False
 
         matched_clean_indices: set[int] = set()
         for b_idx, bundle in enumerate(loaded_bundles):
@@ -2348,9 +2680,20 @@ def evaluate_coverage_gate(
                 continue
             c_idx, clean_bundle = candidates[0]
             matched_clean_indices.add(c_idx)
+            if not clean_valid_by_idx.get(c_idx, False):
+                equivalence_comparisons.append({
+                    "bundle_index": b_idx,
+                    "clean_index": c_idx,
+                    "profiles": list(bkey),
+                    "equivalent": False,
+                    "status": "invalid-clean-reference",
+                    "discrepancies": ["clean reference replay bundle failed independent validation"],
+                })
+                continue
             try:
                 eq = compare_clean_and_incremental(clean_bundle, bundle)
             except ReplayError as exc:
+                all_clean_valid = False
                 blockers.append(GateBlocker(
                     code="tampered-clean-replay-bundle",
                     severity="error",
@@ -2374,6 +2717,7 @@ def evaluate_coverage_gate(
                     ))
         for c_idx in range(len(loaded_clean_bundles)):
             if c_idx not in matched_clean_indices:
+                all_clean_valid = False
                 blockers.append(GateBlocker(
                     code="unmatched-clean-replay-bundle",
                     severity="error",
@@ -2409,6 +2753,9 @@ def evaluate_coverage_gate(
         _record_rev_dirty(matrix_norm.get("source_revision"), None)
     for b in loaded_bundles:
         sm = b.get("source_mappings") if isinstance(b.get("source_mappings"), dict) else {}
+        _record_rev_dirty(sm.get("source_revision"), sm.get("source_dirty"))
+    for cb in loaded_clean_bundles:
+        sm = cb.get("source_mappings") if isinstance(cb.get("source_mappings"), dict) else {}
         _record_rev_dirty(sm.get("source_revision"), sm.get("source_dirty"))
     for vr in loaded_verif_reports:
         _record_rev_dirty(vr.get("source_revision"), vr.get("source_dirty"))
@@ -2510,6 +2857,18 @@ def evaluate_coverage_gate(
         if cov_ok and proof_ok:
             checked_map = operations_by_profile.get(pid, {})
             for cov_tid, cov_t in sorted(cov_p["targets"].items()):
+                if cov_t.get("lowering_error"):
+                    blockers.append(GateBlocker(
+                        code="reachable-definition-lowering-error",
+                        severity="incomplete",
+                        exit_class=1,
+                        profile_id=pid,
+                        target_id=cov_tid,
+                        message=(
+                            f"profile {pid!r}: reachable definition {cov_t['qualified_name']!r} ({cov_tid}) "
+                            f"has lowering_error: {cov_t['lowering_error']}"
+                        ),
+                    ))
                 matched_op = _match_coverage_target(cov_t, checked_map)
                 is_helper = bool(cov_t.get("is_helper"))
                 if is_helper:
@@ -2761,15 +3120,125 @@ def evaluate_coverage_gate(
                     message=f"{pid}: operation {op['qualified_name']!r} cannot claim 'proved' with active assumptions {op['assumptions']}",
                 ))
 
-    # Unexamined configuration dimensions from profile matrix
-    unexamined_dimensions = list(matrix_norm["unexamined_dimensions"]) if matrix_norm else []
-    if unexamined_dimensions and loaded_registry is None:
-        blockers.append(GateBlocker(
-            code="unexamined-configuration-dimensions",
-            severity="incomplete",
-            exit_class=1,
-            message=f"unexamined configuration dimensions lack boundary accounting: {', '.join(unexamined_dimensions)}",
-        ))
+    # Surface Rust workspace reachable external boundaries (graph.boundaries / reachable_boundaries > 0)
+    any_reachable_external_boundaries = False
+    compliant_boundary_ids = (
+        {b["id"] for b in boundary_summary["boundaries"] if b.get("compliant") is True}
+        if boundary_summary is not None
+        else set()
+    )
+    for pid in declared_profiles:
+        cov_p = cov["profiles"].get(pid)
+        if not cov_p:
+            continue
+        ext_bounds = list(cov_p.get("reachable_external_boundaries") or ())
+        rb_count = int(cov_p.get("reachable_boundaries_count") or 0)
+        if rb_count > 0 or ext_bounds:
+            any_reachable_external_boundaries = True
+            if not ext_bounds and rb_count > 0:
+                blockers.append(GateBlocker(
+                    code="unaccounted-reachable-boundary",
+                    severity="incomplete",
+                    exit_class=1,
+                    profile_id=pid,
+                    message=f"profile {pid!r} reports {rb_count} reachable external boundary(ies) without itemized accounting",
+                ))
+            checked_map = operations_by_profile.get(pid, {})
+            for rb in ext_bounds:
+                candidates = [
+                    rb["detail"],
+                    f"{rb['kind']}:{rb['detail']}",
+                    rb["name"],
+                    rb["node"],
+                ]
+                accounted = False
+                if loaded_registry is not None and boundary_summary is not None:
+                    matched_reg = match_target_boundaries(
+                        loaded_registry,
+                        target_names=candidates,
+                        repo_root=resolved_root,
+                    )
+                    if any(e["id"] in compliant_boundary_ids for e in matched_reg):
+                        accounted = True
+                if not accounted:
+                    # Also allow explicit operation-level conditional assumption naming the boundary detail
+                    cov_t = cov_p["targets"].get(rb["node"])
+                    matched_op = _match_coverage_target(cov_t, checked_map) if cov_t else None
+                    if (
+                        matched_op is not None
+                        and matched_op.get("outcome") == "conditional"
+                        and (
+                            rb["detail"] in matched_op.get("assumptions", ())
+                            or f"{rb['kind']}:{rb['detail']}" in matched_op.get("assumptions", ())
+                        )
+                    ):
+                        accounted = True
+                if not accounted:
+                    blockers.append(GateBlocker(
+                        code="unaccounted-reachable-boundary",
+                        severity="incomplete",
+                        exit_class=1,
+                        profile_id=pid,
+                        target_id=rb["node"],
+                        message=(
+                            f"profile {pid!r}: reachable external boundary ({rb['kind']}: {rb['detail']}) "
+                            f"on {rb['name']!r} is not accounted for by a compliant boundary entry or conditional assumption"
+                        ),
+                    ))
+
+    # Unexamined configuration dimensions from profile matrix AND coverage manifest (e.g. Cargo feature axes)
+    unexamined_dimensions: list[str] = []
+    for dim in (
+        (matrix_norm["unexamined_dimensions"] if matrix_norm else [])
+        + list(cov.get("unexamined_dimensions") or ())
+    ):
+        if dim not in unexamined_dimensions:
+            unexamined_dimensions.append(dim)
+
+    if unexamined_dimensions:
+        unexamined_boundary_by_id = (
+            {
+                b["id"]: b
+                for b in boundary_summary["boundaries"]
+                if b.get("compliant") is True
+                and b.get("boundary_kind") == "unexamined-configuration-dimension"
+                and b.get("verdict") == "unexamined"
+            }
+            if boundary_summary is not None
+            else {}
+        )
+        for dim in unexamined_dimensions:
+            if loaded_registry is None or boundary_summary is None:
+                blockers.append(GateBlocker(
+                    code="unexamined-configuration-dimensions",
+                    severity="incomplete",
+                    exit_class=1,
+                    message=f"unexamined configuration dimension {dim!r} lacks boundary registry/report accounting",
+                ))
+                continue
+            dim_candidates = [
+                dim,
+                f"dimension::{dim}",
+                f"dimension/{dim}",
+                f"cargo-feature::{dim}",
+                f"cargo-feature:{dim}",
+            ]
+            matched_dim_entries = [
+                e
+                for e in match_target_boundaries(loaded_registry, target_names=dim_candidates, repo_root=resolved_root)
+                if e.get("boundary_kind") == "unexamined-configuration-dimension"
+                and e["id"] in unexamined_boundary_by_id
+            ]
+            if not matched_dim_entries:
+                blockers.append(GateBlocker(
+                    code="unexamined-configuration-dimensions",
+                    severity="incomplete",
+                    exit_class=1,
+                    message=(
+                        f"unexamined configuration dimension {dim!r} is not accounted for by any compliant "
+                        "'unexamined-configuration-dimension' entry with verdict 'unexamined'"
+                    ),
+                ))
 
     # 8. Determine conservative overall verdict, unconditional_proved guard, status, and exit code
     has_tool_error = any(b.exit_class == 2 for b in blockers) or outcome_totals["tool-error"] > 0
@@ -2779,6 +3248,7 @@ def evaluate_coverage_gate(
         or all_external_assumptions
         or loaded_registry is not None
         or unexamined_dimensions
+        or any_reachable_external_boundaries
     )
 
     if has_tool_error:
@@ -2874,7 +3344,7 @@ def evaluate_coverage_gate(
     clean_eq_section = {
         "required": equivalence_required,
         "checked": bool(equivalence_comparisons),
-        "all_equivalent": bool(equivalence_comparisons) and all(c["equivalent"] for c in equivalence_comparisons),
+        "all_equivalent": bool(equivalence_comparisons) and all_clean_valid and all(c["equivalent"] for c in equivalence_comparisons),
         "comparisons": equivalence_comparisons,
     }
 
@@ -2978,25 +3448,94 @@ def validate_gate_report(report: Any) -> dict[str, Any]:
     body = {k: v for k, v in report.items() if k != "report_sha256"}
     if not _is_hex64(expected_sha) or canonical_digest(body) != expected_sha:
         raise CoverageGateError("complete-coverage-gate-report integrity digest mismatch")
-    if report.get("status") not in GATE_STATUSES:
-        raise CoverageGateError(f"invalid gate report status: {report.get('status')!r}")
-    if report.get("overall_verdict") not in OUTCOME_SET:
-        raise CoverageGateError(f"invalid gate report overall_verdict: {report.get('overall_verdict')!r}")
+    status = report.get("status")
+    verdict = report.get("overall_verdict")
+    exit_code = report.get("exit_code")
+    if status not in GATE_STATUSES:
+        raise CoverageGateError(f"invalid gate report status: {status!r}")
+    if verdict not in OUTCOME_SET:
+        raise CoverageGateError(f"invalid gate report overall_verdict: {verdict!r}")
+    if type(exit_code) is not int or exit_code not in {0, 1, 2}:
+        raise CoverageGateError(f"invalid gate report exit_code: {exit_code!r}")
     progress = report.get("progress")
     if not isinstance(progress, dict) or progress.get("discharged_by_safety") is not False:
         raise CoverageGateError("gate report cannot claim safety discharges progress")
+    if progress.get("status") == "proved":
+        raise CoverageGateError("gate report cannot claim unconditional progress status='proved'")
     uncond = report.get("unconditional_proved")
     if type(uncond) is not bool:
         raise CoverageGateError("gate report unconditional_proved must be bool")
-    scope = report.get("scope") if isinstance(report.get("scope"), dict) else {}
-    cov = report.get("coverage") if isinstance(report.get("coverage"), dict) else {}
-    assump = report.get("active_assumptions") if isinstance(report.get("active_assumptions"), dict) else {}
+    scope = report.get("scope")
+    cov = report.get("coverage")
+    assump = report.get("active_assumptions")
+    blockers = report.get("blockers")
+    if not isinstance(scope, dict) or not isinstance(cov, dict) or not isinstance(assump, dict):
+        raise CoverageGateError("gate report requires scope, coverage, and active_assumptions objects")
+    if not isinstance(blockers, list):
+        raise CoverageGateError("gate report blockers must be a list")
+
+    anns = cov.get("annotations") if isinstance(cov.get("annotations"), dict) else {}
+    outcomes = cov.get("proof_outcomes") if isinstance(cov.get("proof_outcomes"), dict) else {}
+    helpers = cov.get("reachable_helpers") if isinstance(cov.get("reachable_helpers"), dict) else {}
+    boundaries = report.get("boundaries")
+    eq = report.get("clean_incremental_equivalence")
+
+    if status == "passed":
+        if verdict not in {"proved", "conditional"}:
+            raise CoverageGateError(f"passed gate report cannot have overall_verdict={verdict!r}")
+        if exit_code != 0:
+            raise CoverageGateError(f"passed gate report must have exit_code=0, got {exit_code!r}")
+        if scope.get("whole_project_complete") is not True:
+            raise CoverageGateError("passed gate report must have scope.whole_project_complete=True")
+        if scope.get("unexamined_profiles") != []:
+            raise CoverageGateError("passed gate report must have empty unexamined_profiles")
+        if scope.get("unobserved_source_files") != [] or cov.get("unobserved_source_file_count", 0) != 0:
+            raise CoverageGateError("passed gate report must have empty unobserved_source_files")
+        if type(anns.get("pending")) is not int or anns["pending"] != 0:
+            raise CoverageGateError("passed gate report must have annotations.pending == 0")
+        if helpers.get("unchecked", 0) != 0:
+            raise CoverageGateError("passed gate report cannot have unchecked reachable helpers")
+        if blockers != []:
+            raise CoverageGateError("passed gate report cannot have non-empty blockers")
+        if any(type(outcomes.get(k)) is not int or outcomes[k] < 0 for k in OUTCOMES):
+            raise CoverageGateError("passed gate report requires integer non-negative proof_outcomes counts")
+        for bad_out in ("violated", "unproved", "tool-error"):
+            if outcomes[bad_out] > 0:
+                raise CoverageGateError(f"passed gate report cannot have {bad_out} outcomes")
+        if boundaries is None:
+            if outcomes["unsupported"] > 0:
+                raise CoverageGateError("passed gate report without boundary registry cannot have unsupported outcomes")
+        else:
+            if (
+                not isinstance(boundaries, dict)
+                or boundaries.get("status") != "passed"
+                or boundaries.get("violation_count", 1) != 0
+                or type(boundaries.get("entry_count")) is not int
+                or boundaries["entry_count"] <= 0
+                or boundaries.get("accounted_count") != boundaries["entry_count"]
+            ):
+                raise CoverageGateError("passed gate report requires compliant, fully accounted boundaries")
+        if isinstance(eq, dict) and eq.get("required") is True:
+            if eq.get("checked") is not True or eq.get("all_equivalent") is not True:
+                raise CoverageGateError("passed gate report with required equivalence must have checked=True and all_equivalent=True")
+        if verdict == "proved" and uncond is not True:
+            raise CoverageGateError("passed gate report with overall_verdict='proved' must set unconditional_proved=True")
+    else:
+        if exit_code == 0:
+            raise CoverageGateError(f"non-passed gate report (status={status!r}) cannot have exit_code=0")
+        if scope.get("whole_project_complete") is not False:
+            raise CoverageGateError(f"non-passed gate report (status={status!r}) cannot claim whole_project_complete=True")
+        if uncond is not False:
+            raise CoverageGateError(f"non-passed gate report (status={status!r}) cannot claim unconditional_proved=True")
+
     if uncond:
-        if report["status"] != "passed" or report["overall_verdict"] != "proved":
+        if status != "passed" or verdict != "proved":
             raise CoverageGateError("unconditional_proved=True requires status='passed' and overall_verdict='proved'")
-        if scope.get("unexamined_profiles") or (cov.get("annotations") or {}).get("pending", 0) > 0:
-            raise CoverageGateError("unconditional_proved=True is invalid with unexamined profiles or pending annotations")
-        if assump.get("ids") or report.get("boundaries") is not None:
+        if outcomes.get("conditional", 0) > 0 or outcomes.get("unsupported", 0) > 0:
+            raise CoverageGateError("unconditional_proved=True is invalid with conditional or unsupported outcomes")
+        if scope.get("unexamined_dimensions") != []:
+            raise CoverageGateError("unconditional_proved=True requires empty unexamined_dimensions")
+        if assump.get("ids") or assump.get("structured") or boundaries is not None:
             raise CoverageGateError("unconditional_proved=True is invalid with active assumptions or cataloged boundaries")
     return report
 
