@@ -860,7 +860,11 @@ def verify_replay_bundle(
                 or ce.get("status") != "checked"
                 or ce.get("elaboration_status") != "checked"
                 or ce.get("kernels_status") != "checked"
-                or ce.get("arguments") is None
+                or not _is_hex64(ce.get("elaboration_log_sha256"))
+                or not _is_hex64(ce.get("kernels_log_sha256"))
+                or type(ce.get("arguments")) is not list
+                or v.get("counterevidence_status") != "checked"
+                or canonical_digest(ce["arguments"]) != canonical_digest(v.get("counterevidence_arguments"))
             ):
                 proof_errors.append(f"{pt_key}: violated outcome lacks checked counterevidence")
         else:

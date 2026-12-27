@@ -620,10 +620,13 @@ def verify_incremental(
         if item["outcome"] == "proved" and binding["external_assumptions"]:
             item["outcome"] = "conditional"
 
+        item["evidence_stages"] = _stage_summary(unit, item["checks"], proof_scope)
         witness = (counterexamples or {}).get(unit["target_id"])
         if (
             witness is not None
             and item["outcome"] == "unproved"
+            # A checked source component still has an unproved executable.
+            and item["evidence_stages"]["source_contract"]["status"] != "checked"
             and (proof_scope == "source-contracts" or item["checks"]["ir_to_rattle_mir"]["status"] == "checked")
         ):
             evidence_project = generate_counterexample_from_unit(unit, project, witness, tools.antt_root)
@@ -634,7 +637,6 @@ def verify_incremental(
             if evidence["status"] == "checked":
                 item["outcome"] = "violated"
 
-        item["evidence_stages"] = _stage_summary(unit, item["checks"], proof_scope)
         item["obligations"] = {
             "source_contract": str(project / "antt/src/Lib.antt"),
             "ir_to_rattle_mir": str(project / "src/main.rt") if (project / "src/main.rt").is_file() else None,
@@ -1178,10 +1180,15 @@ def verify_strategy_incremental(
             if item["outcome"] == "proved" and binding["external_assumptions"]:
                 item["outcome"] = "conditional"
 
+            item["evidence_stages"] = _strategy_stage_summary(
+                function, contract, item["checks"], proof_scope, norm_unit["source_receipt"]
+            )
             witness = (counterexamples or {}).get(function["id"])
             if (
                 witness is not None
                 and item["outcome"] == "unproved"
+                # A checked source component still has an unproved executable.
+                and item["evidence_stages"]["source_contract"]["status"] != "checked"
                 and (proof_scope == "source-contracts" or item["checks"]["ir_to_rattle_mir"]["status"] == "checked")
             ):
                 counterexample_generator = getattr(strategy, "generate_counterexample", None)
@@ -1198,9 +1205,6 @@ def verify_strategy_incremental(
                     if evidence["status"] == "checked":
                         item["outcome"] = "violated"
 
-            item["evidence_stages"] = _strategy_stage_summary(
-                function, contract, item["checks"], proof_scope, norm_unit["source_receipt"]
-            )
             item["obligations"] = {
                 "source_contract": str(project / "antt/src/Lib.antt"),
                 "ir_to_rattle_mir": str(project / "src/main.rt") if (project / "src/main.rt").is_file() else None,
