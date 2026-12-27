@@ -284,3 +284,21 @@ fn main() {
         (folder / "new.log").write_text("forged receipt")
         with self.assertRaisesRegex(ValueError, "receipt"):
             validate_feature_matrix(self.root / "matrix", replay=replay)
+
+
+@unittest.skipUnless(TOOLS.antt.is_file() and TOOLS.antt_core.is_file(), "requires pinned proof image")
+class CompleteMatrix(Fixture):
+    def test_every_request_can_pass_without_claiming_the_workspace(self):
+        with self.manifest.open("a") as stream:
+            stream.write("\n[features]\nextra=[]\n")
+        selection = dict(packages=["exits"], unstable=[])
+        space = feature_space(self.manifest, **selection)
+        result = verify_feature_matrix(
+            self.manifest, LOCK, self.root / "complete", TOOLS, **selection,
+            requests=feature_requests(space), contracts={"exits::add": LAWS["exits::increment"]},
+        )
+        self.assertTrue(result["all_requests_passed"], result)
+        self.assertEqual(result["unexamined_requests"], 0)
+        self.assertEqual(result["outcomes"], {"dev": {"checked": 4}, "release": {"checked": 4}})
+        self.assertEqual(result["checked_classes"], {"dev": 2, "release": 2})
+        self.assertEqual(result["whole_driver"], "unproved")
