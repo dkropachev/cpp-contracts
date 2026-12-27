@@ -171,8 +171,9 @@ class SymWrite:
 
 @dataclass(frozen=True)
 class SymMemSlot:
-    """Typed memory cell tracking byte range, bit-width, and pointer-ness."""
+    """Typed memory cell tracking canonical LLVM type, byte range, bit-width, and pointer-ness."""
     expr: SymExpr
+    llvm_type: str
     size_bytes: int
     bits: int
     is_ptr: bool
@@ -643,20 +644,22 @@ def explore_symbolic_cfg(
                         raise SymbolicViolationError(
                             f"out-of-bounds store of {val_size}B at {ptr.region}+{off} (size {alloc_sz})"
                         )
+                    val_llvm_type = val_ty.format()
                     overlaps = _overlapping_slots(stack_mem, ptr.region, off, val_size)
                     for e_off, e_slot in overlaps:
                         if (
                             e_off != off
+                            or e_slot.llvm_type != val_llvm_type
                             or e_slot.size_bytes != val_size
                             or e_slot.bits != val_bits
                             or e_slot.is_ptr != val_is_ptr
                         ):
                             raise SymbolicUnsupportedError(
                                 f"overlapping or differently-typed stack store at {ptr.region}+{off} "
-                                f"({val_size}B/i{val_bits}/ptr={val_is_ptr}) conflicts with slot at +{e_off} "
-                                f"({e_slot.size_bytes}B/i{e_slot.bits}/ptr={e_slot.is_ptr})"
+                                f"({val_llvm_type}/{val_size}B) conflicts with slot at +{e_off} "
+                                f"({e_slot.llvm_type}/{e_slot.size_bytes}B)"
                             )
-                    stack_mem[(ptr.region, off)] = SymMemSlot(val, val_size, val_bits, val_is_ptr)
+                    stack_mem[(ptr.region, off)] = SymMemSlot(val, val_llvm_type, val_size, val_bits, val_is_ptr)
                 elif ptr.region in struct_param_regions and isinstance(ptr.offset, SymConst):
                     off = ptr.offset.value
                     alloc_sz = struct_alloc_sizes.get(ptr.region, 0)
@@ -664,18 +667,20 @@ def explore_symbolic_cfg(
                         raise SymbolicViolationError(
                             f"out-of-bounds struct store of {val_size}B at {ptr.region}+{off} (size {alloc_sz})"
                         )
+                    val_llvm_type = val_ty.format()
                     ss = struct_param_specs.get(ptr.region)
                     if ss is not None:
                         fspec = ss.field_by_offset(off)
-                        if fspec is None or val_ty.format() != fspec.llvm_type:
+                        if fspec is None or val_llvm_type != fspec.llvm_type:
                             raise SymbolicViolationError(
-                                f"struct store type {val_ty.format()!r} at {ss.name}+{off} does not match "
+                                f"struct store type {val_llvm_type!r} at {ss.name}+{off} does not match "
                                 f"declared field {fspec.llvm_type if fspec else None!r}"
                             )
                     overlaps = _overlapping_slots(field_mem, ptr.region, off, val_size)
                     for e_off, e_slot in overlaps:
                         if (
                             e_off != off
+                            or e_slot.llvm_type != val_llvm_type
                             or e_slot.size_bytes != val_size
                             or e_slot.bits != val_bits
                             or e_slot.is_ptr != val_is_ptr
@@ -683,7 +688,7 @@ def explore_symbolic_cfg(
                             raise SymbolicUnsupportedError(
                                 f"overlapping or differently-typed struct store at {ptr.region}+{off}"
                             )
-                    field_mem[(ptr.region, off)] = SymMemSlot(val, val_size, val_bits, val_is_ptr)
+                    field_mem[(ptr.region, off)] = SymMemSlot(val, val_llvm_type, val_size, val_bits, val_is_ptr)
                     writes = writes + (SymWrite("field", ptr.region, ptr.offset, val_bits, val),)
                 else:
                     if val_bits != 8 or val_is_ptr:
@@ -716,19 +721,21 @@ def explore_symbolic_cfg(
                         raise SymbolicViolationError(
                             f"out-of-bounds stack load of {load_size}B at {ptr.region}+{off} (size {alloc_sz})"
                         )
+                    load_llvm_type = load_ty.format()
                     key = (ptr.region, off)
                     overlaps = _overlapping_slots(stack_mem, ptr.region, off, load_size)
                     if key in stack_mem:
                         slot = stack_mem[key]
                         if (
-                            slot.size_bytes != load_size
+                            slot.llvm_type != load_llvm_type
+                            or slot.size_bytes != load_size
                             or slot.bits != load_bits
                             or slot.is_ptr != load_is_ptr
                         ):
                             raise SymbolicUnsupportedError(
                                 f"stack load type mismatch at {ptr.region}+{off}: "
-                                f"loaded ({load_size}B/i{load_bits}/ptr={load_is_ptr}) != "
-                                f"stored ({slot.size_bytes}B/i{slot.bits}/ptr={slot.is_ptr})"
+                                f"loaded ({load_llvm_type}/{load_size}B) != "
+                                f"stored ({slot.llvm_type}/{slot.size_bytes}B)"
                             )
                         env[inst.dest] = slot.expr
                     elif overlaps:
@@ -744,12 +751,13 @@ def explore_symbolic_cfg(
                         raise SymbolicViolationError(
                             f"out-of-bounds struct load of {load_size}B at {ptr.region}+{off} (size {alloc_sz})"
                         )
+                    load_llvm_type = load_ty.format()
                     ss = struct_param_specs.get(ptr.region)
                     if ss is not None:
                         fspec = ss.field_by_offset(off)
-                        if fspec is None or load_ty.format() != fspec.llvm_type:
+                        if fspec is None or load_llvm_type != fspec.llvm_type:
                             raise SymbolicViolationError(
-                                f"struct load type {load_ty.format()!r} at {ss.name}+{off} does not match "
+                                f"struct load type {load_llvm_type!r} at {ss.name}+{off} does not match "
                                 f"declared field {fspec.llvm_type if fspec else None!r}"
                             )
                     key = (ptr.region, off)
@@ -757,12 +765,14 @@ def explore_symbolic_cfg(
                     if key in field_mem:
                         slot = field_mem[key]
                         if (
-                            slot.size_bytes != load_size
+                            slot.llvm_type != load_llvm_type
+                            or slot.size_bytes != load_size
                             or slot.bits != load_bits
                             or slot.is_ptr != load_is_ptr
                         ):
                             raise SymbolicUnsupportedError(
-                                f"struct load type mismatch at {ptr.region}+{off}"
+                                f"struct load type mismatch at {ptr.region}+{off}: "
+                                f"loaded {load_llvm_type!r} != stored {slot.llvm_type!r}"
                             )
                         env[inst.dest] = slot.expr
                     elif overlaps:
@@ -839,15 +849,19 @@ def explore_symbolic_cfg(
                 try:
                     src_ty = parse_llvm_type(inst.operands["src_type"])
                     dst_ty = parse_llvm_type(inst.operands["dst_type"])
-                    src_sz = compute_type_layout(src_ty, dl, module.named_types).size_bytes
-                    dst_sz = compute_type_layout(dst_ty, dl, module.named_types).size_bytes
                 except DataLayoutError as exc:
                     raise SymbolicUnsupportedError(f"unsupported bitcast type: {exc}") from exc
-                if (src_ty.kind == "ptr") != (dst_ty.kind == "ptr") or src_sz != dst_sz or (
-                    src_ty.kind == "int" and dst_ty.kind == "int" and src_ty.bits != dst_ty.bits
-                ):
+                valid_bitcast = (
+                    src_ty.kind in {"int", "ptr"}
+                    and src_ty.kind == dst_ty.kind
+                    and (
+                        (src_ty.kind == "int" and src_ty.bits == dst_ty.bits)
+                        or (src_ty.kind == "ptr" and src_ty.address_space == dst_ty.address_space)
+                    )
+                )
+                if not valid_bitcast:
                     raise SymbolicViolationError(
-                        f"invalid bitcast from {src_ty.format()!r} to {dst_ty.format()!r} at {loc}"
+                        f"invalid or unsupported bitcast from {src_ty.format()!r} to {dst_ty.format()!r} at {loc}"
                     )
                 val = resolve(inst.operands["value"], inst.operands["src_type"], env)
                 env[inst.dest] = val

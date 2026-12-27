@@ -1484,21 +1484,25 @@ def check_correspondence(
                 obligations.append(ObligationRecord("overflow", "violated", loc, msg))
                 continue
 
-            # 6e. Validate bitcast width & pointer-ness, and propagate pointer provenance through bitcast / select / phi
+            # 6e. Validate bitcast (restricted strictly to matching int width or matching ptr address_space)
             if inst.opcode == "bitcast" and dl is not None:
                 try:
                     src_ty = parse_llvm_type(inst.operands["src_type"])
                     dst_ty = parse_llvm_type(inst.operands["dst_type"])
-                    src_sz = compute_type_layout(src_ty, dl, llvm_module.named_types).size_bytes
-                    dst_sz = compute_type_layout(dst_ty, dl, llvm_module.named_types).size_bytes
                 except DataLayoutError as exc:
                     msg = f"unsupported bitcast type at {loc}: {exc}"
                     unsupported.append(msg)
                     obligations.append(ObligationRecord("layout", "unsupported", loc, msg))
                     continue
-                if (src_ty.kind == "ptr") != (dst_ty.kind == "ptr") or src_sz != dst_sz or (
-                    src_ty.kind == "int" and dst_ty.kind == "int" and src_ty.bits != dst_ty.bits
-                ):
+                valid_bitcast = (
+                    src_ty.kind in {"int", "ptr"}
+                    and src_ty.kind == dst_ty.kind
+                    and (
+                        (src_ty.kind == "int" and src_ty.bits == dst_ty.bits)
+                        or (src_ty.kind == "ptr" and src_ty.address_space == dst_ty.address_space)
+                    )
+                )
+                if not valid_bitcast:
                     msg = f"invalid bitcast from {src_ty.format()!r} to {dst_ty.format()!r} at {loc}"
                     violations.append(msg)
                     obligations.append(ObligationRecord("layout", "violated", loc, msg))
@@ -2031,10 +2035,14 @@ def _finalize(
     else:
         llvm_refinement = "proved"
 
-    if llvm_refinement in {"violated", "unsupported", "tool-error"}:
+    if spec.source_correspondence_status not in OUTCOMES:
+        overall = "tool-error"
+    elif llvm_refinement in {"violated", "unsupported", "tool-error"}:
         overall = llvm_refinement
     elif dual_kernel_replay == "tool-error":
         overall = "tool-error"
+    elif spec.source_correspondence_status in {"violated", "unsupported", "tool-error"}:
+        overall = spec.source_correspondence_status
     elif dual_kernel_replay == "proved":
         overall = "proved" if spec.source_correspondence_status == "proved" else "conditional"
     else:

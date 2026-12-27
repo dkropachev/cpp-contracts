@@ -1717,6 +1717,74 @@ start:
                 self.assertIn("invalid source_correspondence", reason_f)
 
 
+class TestAdversarialCycle5Regressions(unittest.TestCase):
+    """Dedicated adversarial regression tests for all 3 Cycle 5 review findings."""
+
+    def test_aggregate_punning_on_stack_mem_fails_closed(self):
+        # Store `{ i32, i1 }` (8 bytes with padding) then load `{ i32, i32 }` (8 bytes!) -> MUST fail closed!
+        base = scalar_convert_add_spec("rust", "release")
+        spec = SourceFunctionSpec(
+            **{
+                **base.__dict__,
+                "allowed_intrinsics": (*base.allowed_intrinsics, "llvm.uadd.with.overflow."),
+            }
+        )
+        agg_pun_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+declare {{ i32, i1 }} @llvm.uadd.with.overflow.i32(i32, i32)
+define i64 @scalar_convert_add(i32 noundef %a, i32 noundef %b) {{
+start:
+  %slot = alloca {{ i32, i32 }}, align 4
+  %ov = call {{ i32, i1 }} @llvm.uadd.with.overflow.i32(i32 %a, i32 %b)
+  store {{ i32, i1 }} %ov, ptr %slot, align 4
+  %punned = load {{ i32, i32 }}, ptr %slot, align 4
+  %s = extractvalue {{ i32, i32 }} %punned, 0
+  %r = zext i32 %s to i64
+  ret i64 %r
+}}
+"""
+        res = check_correspondence(spec, parse_llvm_ir(agg_pun_ll))
+        self.assertEqual(res.llvm_refinement, "unsupported")
+        self.assertTrue(any("stack load type mismatch" in u for u in res.unsupported_constructs))
+
+    def test_bitcast_aggregate_float_and_cross_addrspace_rejected(self):
+        spec = scalar_convert_add_spec("rust", "release")
+        cases = [
+            ("float", "%x = bitcast i32 %a to float"),
+            ("aggregate", "%x = bitcast i32 %a to { i32 }"),
+            ("addrspace", "%slot = alloca i32, align 4\n  %x = bitcast ptr %slot to ptr addrspace(1)"),
+        ]
+        for label, snippet in cases:
+            ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+define i64 @scalar_convert_add(i32 noundef %a, i32 noundef %b) {{
+start:
+  {snippet}
+  %s = add i32 %a, %b
+  %r = zext i32 %s to i64
+  ret i64 %r
+}}
+"""
+            res = check_correspondence(spec, parse_llvm_ir(ll))
+            self.assertEqual(res.llvm_refinement, "violated", f"expected {label} bitcast to fail closed")
+            self.assertTrue(any("invalid bitcast" in v for v in res.violations))
+
+    def test_finalize_propagates_source_failure_and_rejects_unknown_source_status(self):
+        mod = parse_llvm_ir(SAMPLE_SCALAR_O2_LL)
+        for bad_status, expected in (
+            ("violated", "violated"),
+            ("unsupported", "unsupported"),
+            ("tool-error", "tool-error"),
+            ("bogus-status", "tool-error"),
+        ):
+            spec = scalar_convert_add_spec("rust", "release", source_correspondence_status=bad_status)
+            res = check_correspondence(spec, mod, dual_kernel_replay="proved")
+            self.assertEqual(res.llvm_refinement, "proved")
+            self.assertEqual(res.overall_outcome, expected)
+
+
 @unittest.skipUnless(TOOLCHAIN_AVAILABLE, "pinned Clang/rustc/AnTT toolchain container unavailable")
 class TestRealToolchainExtractionAndDualKernelReplay(unittest.TestCase):
     """End-to-end real Clang 22.1.8 + rustc extraction AND `antt-core --kernel both` replay."""
