@@ -1,0 +1,26 @@
+-- A token stands for a whole, opaque value. No arithmetic or equality test
+-- on a payload is available to a transfer. Locals start at one in MIR.
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb
+from std.Bool use cond
+
+pub data Cells : Type 0 where
+  empty : Cells
+  push : ℕ → Cells → Cells
+
+pub data Value : Type 0 where
+  packed : ℕ → ℕ → Cells → Value
+  integer variant inner some borrowed failure : ℕ → Value
+  success : ℕ → Cells → Value
+  absent invalid : Value
+
+abbrev pub gather : (ℕ → ℕ) → Cells → Cells
+gather env empty = empty
+gather env (push i rest) = push (env i) (gather env rest)
+
+abbrev pub build : (ℕ → ℕ) → ℕ → ℕ → Cells → Value
+build env index tag moves = packed index tag (gather env moves)
+
+-- No inactive variant supplies a field.
+abbrev pub downcast : ℕ → ℕ → Value → Value
+downcast active required value = cond (eqb active required) value invalid
