@@ -16,11 +16,11 @@ from unittest.mock import patch
 from cpp_contracts.asynchronous import (
     assess_async_entry, current_implementation, execute, extract_async, inspect_entry, validate,
 )
+from cpp_contracts.lifetime import schema as lifetime_schema
 from cpp_contracts.inventory import inventory
 from cpp_contracts.inventory.extract import digest
 from cpp_contracts.ir import IRError, validate as scalar_validate
 from cpp_contracts.ir.schema import walk_nodes
-from cpp_contracts.lifetime import schema as lifetime_schema
 
 
 FIXTURES = Path(__file__).parent / "fixtures/asynchronous"
@@ -47,126 +47,6 @@ def prepare(root):
 def extract(root, **options):
     return extract_async(root, root / "compile_commands.json", ENVIRONMENT / "profiles.json",
                          ENVIRONMENT / "toolchain.lock.json", include_prefixes=["src"], **options)
-
-
-class AsyncValidationTests(unittest.TestCase):
-    def setUp(self):
-        self.function = {
-            "id": "f", "extraction_status": "unsupported", "closure_status": "unsupported",
-            "noexcept": False, "ir_fingerprint": "original", "source_fingerprint": "source",
-            "dependency_fingerprint": "dependency", "observing_contexts": [], "parameters": [],
-            "result_type": None, "body": None, "dependencies": [], "obligations": [], "assumptions": [],
-        }
-        self.profile = {"id": "c++23-debug", "status": "extracted", "functions": [self.function]}
-        self.ir = {
-            "kind": "verification-ir", "semantics": lifetime_schema.SEMANTICS,
-            "schema_version": lifetime_schema.SCHEMA_VERSION, "implementation": current_implementation(),
-            "profiles": [self.profile], "source_revision": "original",
-        }
-        self.analysis = {
-            "kind": "async-source-development", "schema_version": 1, "proof_status": "unproved",
-            "ir": self.ir, "coroutine_evidence": [],
-        }
-        self.analysis["fingerprint"] = digest(self.analysis)
-
-    def test_rejects_malformed_fingerprint_before_traversal(self):
-        shared = []
-        for _ in range(16):
-            shared = [shared, shared]
-        self.analysis["fingerprint"] = self.analysis
-        with self.assertRaises(IRError):
-            validate(self.analysis)
-        self.analysis["fingerprint"] = shared
-        with patch("cpp_contracts.asynchronous._require_plain_data") as walk:
-            with self.assertRaises(IRError):
-                validate(self.analysis)
-            walk.assert_not_called()
-
-    def test_excessive_nesting_is_a_validation_error(self):
-        nested = self.analysis["coroutine_evidence"]
-        for _ in range(sys.getrecursionlimit()):
-            nested.append([])
-            nested = nested[0]
-        with self.assertRaisesRegex(IRError, "nested too deeply"):
-            validate(self.analysis)
-
-    def test_rejects_cycles_in_ir_and_coroutine_evidence(self):
-        self.ir["profiles"].append(self.ir)
-        with self.assertRaisesRegex(IRError, "cyclic"):
-            validate(self.analysis)
-        self.ir["profiles"].pop()
-        evidence = self.analysis["coroutine_evidence"]
-        evidence.append(evidence)
-        with self.assertRaisesRegex(IRError, "cyclic"):
-            validate(self.analysis)
-
-    def test_shared_subtrees_are_validated_again_on_the_next_call(self):
-        shared = self.function["parameters"]
-        self.function["dependencies"] = shared
-        self.assertIs(validate(self.analysis), self.analysis)
-        shared.append(object())
-        with self.assertRaisesRegex(IRError, "plain"):
-            validate(self.analysis)
-
-    def test_rejects_temporary_mapping_that_mutates_shared_ir_on_release(self):
-        class TemporaryAnalysis(dict):
-            def __del__(self):
-                function = self["ir"]["profiles"][0]["functions"][0]
-                function.update(
-                    extraction_status="extracted", closure_status="extracted",
-                    result_type={"kind": "integer"},
-                    body={"op": "return", "id": "r", "value": {"op": "literal", "id": "x", "value": 37}},
-                )
-
-        for operation, args, options in (
-            (inspect_entry, (), {}),
-            (assess_async_entry, (), {"candidate_safety_status": "proved", "mir_correspondence_status": "checked"}),
-            (execute, ([],), {}),
-        ):
-            with self.subTest(operation=operation.__name__):
-                # Pass a temporary so a shallow copy can release it before dispatch.
-                analysis = copy.deepcopy(self.analysis)
-                with self.assertRaisesRegex(IRError, "plain"):
-                    operation(TemporaryAnalysis(analysis), self.profile["id"], "f", *args, **options)
-
-    def test_rejects_outer_subclass_before_reading_fields(self):
-        class ChangingAnalysis(dict):
-            def __iter__(self):
-                raise AssertionError("unexpected iteration")
-
-            def __getitem__(self, key):
-                raise AssertionError("unexpected field lookup")
-
-        with self.assertRaisesRegex(IRError, "plain"):
-            validate(ChangingAnalysis(self.analysis))
-
-    def test_trace_rejects_changing_profiles_after_validation(self):
-        replacement = dict(self.function, extraction_status="extracted", closure_status="extracted",
-                           result_type={"kind": "integer"},
-                           body={"op": "return", "id": "r", "value": {"op": "literal", "id": "x", "value": 37}})
-        duplicate = dict(self.profile, functions=[self.function, replacement])
-
-        class ChangingIR(dict):
-            reads = 0
-
-            def __getitem__(self, key):
-                if key == "profiles":
-                    self.reads += 1
-                    if self.reads > 2:
-                        return [duplicate]
-                return super().__getitem__(key)
-
-        self.analysis["ir"] = ChangingIR(self.ir)
-        with self.assertRaisesRegex(IRError, "plain"):
-            execute(self.analysis, self.profile["id"], "f", [])
-
-    def test_rejects_subclasses_deep_in_the_artifact(self):
-        class Functions(list):
-            pass
-
-        self.profile["functions"] = Functions([self.function])
-        with self.assertRaisesRegex(IRError, "plain"):
-            validate(self.analysis)
 
 
 @unittest.skipUnless(os.environ.get("LIBCLANG_LIBRARY"), "pinned libclang required")
@@ -449,6 +329,126 @@ class AsyncTests(unittest.TestCase):
             with self.subTest(field=key):
                 with self.assertRaisesRegex(IRError, "current source/profile/toolchain binding"):
                     validate(substituted(key, value))
+
+
+class AsyncValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.function = {
+            "id": "f", "extraction_status": "unsupported", "closure_status": "unsupported",
+            "noexcept": False, "ir_fingerprint": "original", "source_fingerprint": "source",
+            "dependency_fingerprint": "dependency", "observing_contexts": [], "parameters": [],
+            "result_type": None, "body": None, "dependencies": [], "obligations": [], "assumptions": [],
+        }
+        self.profile = {"id": "c++23-debug", "status": "extracted", "functions": [self.function]}
+        self.ir = {
+            "kind": "verification-ir", "semantics": lifetime_schema.SEMANTICS,
+            "schema_version": lifetime_schema.SCHEMA_VERSION, "implementation": current_implementation(),
+            "profiles": [self.profile], "source_revision": "original",
+        }
+        self.analysis = {
+            "kind": "async-source-development", "schema_version": 1, "proof_status": "unproved",
+            "ir": self.ir, "coroutine_evidence": [],
+        }
+        self.analysis["fingerprint"] = digest(self.analysis)
+
+    def test_rejects_malformed_fingerprint_before_traversal(self):
+        shared = []
+        for _ in range(16):
+            shared = [shared, shared]
+        self.analysis["fingerprint"] = self.analysis
+        with self.assertRaises(IRError):
+            validate(self.analysis)
+        self.analysis["fingerprint"] = shared
+        with patch("cpp_contracts.asynchronous._require_plain_data") as walk:
+            with self.assertRaises(IRError):
+                validate(self.analysis)
+            walk.assert_not_called()
+
+    def test_excessive_nesting_is_a_validation_error(self):
+        nested = self.analysis["coroutine_evidence"]
+        for _ in range(sys.getrecursionlimit()):
+            nested.append([])
+            nested = nested[0]
+        with self.assertRaisesRegex(IRError, "nested too deeply"):
+            validate(self.analysis)
+
+    def test_rejects_cycles_in_ir_and_coroutine_evidence(self):
+        self.ir["profiles"].append(self.ir)
+        with self.assertRaisesRegex(IRError, "cyclic"):
+            validate(self.analysis)
+        self.ir["profiles"].pop()
+        evidence = self.analysis["coroutine_evidence"]
+        evidence.append(evidence)
+        with self.assertRaisesRegex(IRError, "cyclic"):
+            validate(self.analysis)
+
+    def test_shared_subtrees_are_validated_again_on_the_next_call(self):
+        shared = self.function["parameters"]
+        self.function["dependencies"] = shared
+        self.assertIs(validate(self.analysis), self.analysis)
+        shared.append(object())
+        with self.assertRaisesRegex(IRError, "plain"):
+            validate(self.analysis)
+
+    def test_rejects_temporary_mapping_that_mutates_shared_ir_on_release(self):
+        class TemporaryAnalysis(dict):
+            def __del__(self):
+                function = self["ir"]["profiles"][0]["functions"][0]
+                function.update(
+                    extraction_status="extracted", closure_status="extracted",
+                    result_type={"kind": "integer"},
+                    body={"op": "return", "id": "r", "value": {"op": "literal", "id": "x", "value": 37}},
+                )
+
+        for operation, args, options in (
+            (inspect_entry, (), {}),
+            (assess_async_entry, (), {"candidate_safety_status": "proved", "mir_correspondence_status": "checked"}),
+            (execute, ([],), {}),
+        ):
+            with self.subTest(operation=operation.__name__):
+                # Pass a temporary so a shallow copy can release it before dispatch.
+                analysis = copy.deepcopy(self.analysis)
+                with self.assertRaisesRegex(IRError, "plain"):
+                    operation(TemporaryAnalysis(analysis), self.profile["id"], "f", *args, **options)
+
+    def test_rejects_outer_subclass_before_reading_fields(self):
+        class ChangingAnalysis(dict):
+            def __iter__(self):
+                raise AssertionError("unexpected iteration")
+
+            def __getitem__(self, key):
+                raise AssertionError("unexpected field lookup")
+
+        with self.assertRaisesRegex(IRError, "plain"):
+            validate(ChangingAnalysis(self.analysis))
+
+    def test_trace_rejects_changing_profiles_after_validation(self):
+        replacement = dict(self.function, extraction_status="extracted", closure_status="extracted",
+                           result_type={"kind": "integer"},
+                           body={"op": "return", "id": "r", "value": {"op": "literal", "id": "x", "value": 37}})
+        duplicate = dict(self.profile, functions=[self.function, replacement])
+
+        class ChangingIR(dict):
+            reads = 0
+
+            def __getitem__(self, key):
+                if key == "profiles":
+                    self.reads += 1
+                    if self.reads > 2:
+                        return [duplicate]
+                return super().__getitem__(key)
+
+        self.analysis["ir"] = ChangingIR(self.ir)
+        with self.assertRaisesRegex(IRError, "plain"):
+            execute(self.analysis, self.profile["id"], "f", [])
+
+    def test_rejects_subclasses_deep_in_the_artifact(self):
+        class Functions(list):
+            pass
+
+        self.profile["functions"] = Functions([self.function])
+        with self.assertRaisesRegex(IRError, "plain"):
+            validate(self.analysis)
 
 
 if __name__ == "__main__":
