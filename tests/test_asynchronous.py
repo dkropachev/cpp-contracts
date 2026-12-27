@@ -121,6 +121,32 @@ class AsyncTests(unittest.TestCase):
             with self.assertRaisesRegex(IRError, "validated async IR"):
                 self.trace("complete", [19])
 
+    def test_trace_uses_the_ir_from_the_first_lookup(self):
+        from cpp_contracts.lifetime.execute import execute_with_machine
+
+        ir = self.analysis["ir"]
+        profile = ir["profiles"][0]
+        duplicate = dict(profile, functions=[*profile["functions"], profile["functions"][0]])
+        substituted = dict(ir, profiles=[duplicate, *ir["profiles"][1:]])
+
+        class ChangingAnalysis(dict):
+            ir_reads = 0
+
+            def __getitem__(self, key):
+                if key == "ir":
+                    self.ir_reads += 1
+                    if self.ir_reads > 1:
+                        return substituted
+                return super().__getitem__(key)
+
+        analysis = ChangingAnalysis(self.analysis)
+        function = self.functions(profile)["async_fixture::complete"]
+        with patch("cpp_contracts.lifetime.execute.execute_with_machine", wraps=execute_with_machine) as dispatch:
+            trace = execute(analysis, profile["id"], function["id"], [19])
+        self.assertIs(dispatch.call_args.args[0], ir)
+        self.assertEqual(analysis.ir_reads, 1)
+        self.assertEqual(trace["source_artifact"], self.analysis["fingerprint"])
+
     def test_actual_canonical_source_closures_never_intrinsic_or_axiom(self):
         original = inventory(self.root, self.root / "compile_commands.json", ENVIRONMENT / "profiles.json",
                              ENVIRONMENT / "toolchain.lock.json", include_prefixes=["src"])
