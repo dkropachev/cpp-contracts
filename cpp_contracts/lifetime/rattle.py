@@ -781,13 +781,9 @@ def generate(ir, profile_id, function_id, contract, contracts, directory, rattle
     if (emitter.origins != encoding['origins'] or emitter.inputs != encoding['inputs']
             or getattr(emitter,'tags',{}) != encoding['exception_types']):
         raise Unsupported('independent executable/source allocation or input association differs')
-    from .target import simplified_program
-    from .fullstate import generate as full_store_proof, PROOF_IMPORTS
+    from .fullstate import generate as generate_full_store, PROOF_IMPORTS
     original = emitter.render()
-    from .entry import machine_input
-    choices = {'p'+str(i) for i,item in enumerate(emitter.inputs) if not machine_input(item)}
-    executable = simplified_program(original, choices, emitter.address)
-    proof, mirror = full_store_proof(original, emitter.inputs, emitter.address)
+    executable, proof, mirror = generate_full_store(original, emitter.inputs, emitter.address)
     specification = root/'specification/src/Lib.antt'
     augmented = PROOF_IMPORTS+specification.read_text()+proof
     files = {'src/main.rt':executable, 'proofs/Lib.antt':mirror,
