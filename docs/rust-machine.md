@@ -118,3 +118,7 @@ driver.
 
 [Reservation and coroutine events](rust-events.md) use the same archive
 and x86 decoder support to check selected synchronization and cleanup paths.
+
+For a closed unary leaf, [static linkage](rust-linkage.md) extends this
+certificate to a fixed request and three peer outcomes. The dynamic
+application inventory keeps separate open obligations.
