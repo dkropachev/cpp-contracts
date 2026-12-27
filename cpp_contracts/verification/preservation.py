@@ -104,6 +104,15 @@ def _certificate(spec, theorem):
                 law = (f"execute llvm{i} {env} nil 1 0 start "
                        f"(λ tag result cell history. eqb tag 0 && ({post})) ≡ true")
                 prove(f"llvmLaw{i}", " → ".join([*inputs, *bounds, f"({pre}) ≡ true", law]), [*params, "req"])
+                if "machine_stage" in spec:
+                    terms["machine"] = _term(claim["machine"])
+                    lines.append(f"abbrev pub machine{i} : Program\nmachine{i} = {terms['machine']}")
+                    goal = f"refines llvm{i} machine{i} {env} {env} fail ≡ true"
+                    prove(f"assembles{i}", " → ".join([*inputs, *bounds, f"({pre}) ≡ true", "(fail : ℕ)", goal]),
+                          [*params, "req", "fail"])
+                    law = (f"execute machine{i} {env} nil 1 0 start "
+                           f"(λ tag result cell history. eqb tag 0 && ({post})) ≡ true")
+                    prove(f"machineLaw{i}", " → ".join([*inputs, *bounds, f"({pre}) ≡ true", law]), [*params, "req"])
             for j, region in enumerate(claim["llvm_regions"]):
                 suffix = f"{i}r{j}"
                 for side in ("lowered", "program"):
@@ -124,6 +133,12 @@ def _certificate(spec, theorem):
                 relation = f"spans lowered{suffix} program{suffix} {src} {dst} fail ≡ true"
                 prove("emitsInline" + suffix,
                       f"(x : ℕ) → x < {region['limits'][0]} → (fail : ℕ) → {relation}", ["x", "bound", "fail"])
+                if "machine_stage" in spec:
+                    terms["machine"] = _term(region["machine"]["program"])
+                    lines.append(f"abbrev pub object{suffix} : Program\nobject{suffix} = {terms['machine']}")
+                    relation = f"spans program{suffix} object{suffix} {dst} {dst} fail ≡ true"
+                    prove("assemblesInline" + suffix,
+                          f"(x : ℕ) → x < {region['limits'][0]} → (fail : ℕ) → {relation}", ["x", "bound", "fail"])
     return trace.render_certificate(lines, goals, theorem)
 
 
@@ -134,6 +149,10 @@ def _binding(spec, lock, tools):
         from ..rust_frontend import llvm, llvm_body, llvm_inline
         from ..executable.llvm_ir import datalayout, parser, source_spec
         files.extend(Path(m.__file__) for m in (llvm, llvm_body, llvm_inline, datalayout, parser, source_spec))
+    if "machine_stage" in spec:
+        from ..rust_frontend import machine, machine_inline, rlib
+        from ..executable.target_x86_64 import decoder, elf_obj, extract, semantics
+        files.extend(Path(m.__file__) for m in (machine, machine_inline, rlib, decoder, elf_obj, extract, semantics))
     return {
         "spec": canonical_digest(spec), "lock": file_hash(lock),
         "scalar": scalar.shared_scalar_identity(), "tools": transfer._identity(lock, tools),
@@ -171,6 +190,18 @@ def verify_preservation(manifest_path, toolchain_lock, output, tools, *, expecte
             "Valid Rust references, initialized disjoint byte allocations, non-wrapping addresses and sufficient stack.",
             "Inline scope domains and named SSA live-ins/outs identify the selected fragments. Caller context excluded.",
         ])
+    if selection.get("machine"):
+        report.update(kind="rust-source-object", machine="unproved", linkage="unproved", archives=[])
+        selection["archive_log"] = report["archives"]
+        report["premises"].extend([
+            "Faithful archive and ELF parsing, byte decoding and symbolic execution on baseline Linux x86-64.",
+            "System V integer ABI, valid return address, aligned private stack and red zone, CPU forward progress.",
+            "Relocations resolve to the selected definitions without interposition or instruction changes.",
+        ])
+        if selection.get("inline_sites"):
+            report["premises"].append(
+                "Reviewed caller instruction boundaries, live registers, private slots and handoffs at inline sites. "
+                "No claim for the enclosing code or for execution between separate ranges.")
     try:
         spec = derive()
         report["profile"] = spec["profile"]
@@ -205,12 +236,20 @@ def verify_preservation(manifest_path, toolchain_lock, output, tools, *, expecte
                     laws.extend([f"emits{i}", f"llvmLaw{i}"])
                 laws.extend(f"{law}{i}r{j}" for j in range(len(claim["llvm_regions"]))
                             for law in ("llvmBound", "emitsInline"))
+            if "machine_stage" in spec:
+                if "machine" in claim:
+                    laws.extend([f"assembles{i}", f"machineLaw{i}"])
+                laws.extend(f"assemblesInline{i}r{j}" for j in range(len(claim["llvm_regions"])))
             claims[name] = {"instance": claim["instance"], "location": claim["location"],
                             "theorems": ["preservation." + law for law in laws]}
         if "codegen_stage" in spec:
             report.update(lowering="checked", transformations=spec["transformations"])
         if "llvm_stage" in spec:
             report.update(llvm="checked", llvm_stage=spec["llvm_stage"])
+        if "machine_stage" in spec:
+            if len(report["archives"]) != 2:
+                raise trace.TransferFailure("freshness", "missing rustc archive receipts")
+            report.update(machine="checked", machine_stage=spec["machine_stage"])
         report.update(status="checked", passed=True, source_correspondence="checked", claims=claims)
     except trace.TransferFailure as exc:
         report.update(status="unproved", stage=exc.stage, reason=str(exc))

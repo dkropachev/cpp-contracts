@@ -140,3 +140,9 @@ parser, the translation rules, the target ABI, adequate stack and AnTT's
 native arithmetic. A changed compiler or profile requires new evidence.
 The relation stops at optimized LLVM IR. Instruction selection, object
 code, linking and execution are separate obligations.
+
+[Machine preservation](rust-machine.md) continues from these same LLVM
+definitions to selected Linux x86-64 object bytes. Its dev call rule
+accepts a direct unary `u64` call to a selected total, effect-free LLVM
+leaf. It checks the leaf as an independent root and executes its body at
+the actual argument in the caller's proof.

@@ -74,6 +74,7 @@ def rust_frontend_identity(driver_path=None):
         "rust_frontend/collections.py": _file_sha256(here / "collections.py"),
         "driver/src/lowering.rs": _file_sha256(REPO_ROOT / "rust/driver/src/lowering.rs"),
         "rust_frontend/llvm.py": _file_sha256(here / "llvm.py"),
+        "rust_frontend/rlib.py": _file_sha256(here / "rlib.py"),
         "driver/src/preservation.rs": _file_sha256(REPO_ROOT / "rust/driver/src/preservation.rs"),
         "rust_frontend/exits.py": _file_sha256(here / "exits.py"),
         "rust_frontend/effects.py": _file_sha256(here / "effects.py"),
@@ -280,6 +281,8 @@ def extract_rust_shared_input(
     preservation_roots=(),
     codegen=False,
     llvm=False,
+    machine=False,
+    archive_log=None,
     panic=None,
 ):
     """Run Cargo with our pinned rustc_driver wrapper and return a validated shared bundle.
@@ -385,6 +388,8 @@ def extract_rust_shared_input(
         }
         wrapper_env.pop("CPP_CONTRACTS_RUST_CODEGEN", None)
         wrapper_env.pop("CPP_CONTRACTS_RUST_LLVM", None)
+        if machine and not llvm:
+            raise RustExtractionError("machine observation requires selected LLVM definitions")
         if llvm:
             if not codegen or not preservation_roots:
                 raise RustExtractionError("LLVM observation needs codegen MIR and selected preservation roots")
@@ -411,7 +416,13 @@ def extract_rust_shared_input(
         args_hash, extern_digests = _compiler_inputs(raw["rustc_args"], effective_target_dir, workspace_root)
         if llvm:
             from .llvm import observe
-            observe(raw, effective_target_dir, extract_out.stat().st_mtime_ns)
+            if machine:
+                paths = next((f["preservation"]["llvm_paths"] for f in raw["functions"] if f.get("preservation")), ())
+            since = extract_out.stat().st_mtime_ns
+            observe(raw, effective_target_dir, since)
+            if machine:
+                from .rlib import observe_objects
+                observe_objects(raw, paths, effective_target_dir, since, archive_log)
 
     frontend_id = rust_frontend_identity(driver_bin)
     source_file_digests = {}

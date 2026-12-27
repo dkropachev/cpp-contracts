@@ -564,7 +564,7 @@ def _validate(unit, config, witness):
 
 def derive_preservation(manifest_path, *, package, roots, witnesses=None, profile="dev",
                         panic="unwind", target_dir=None, features=(), no_default_features=False, codegen=False,
-                        llvm=False):
+                        llvm=False, machine=False, inline_sites=None, archive_log=None):
     """Select contracted monomorphic roots, including every local leaf."""
     if not isinstance(roots, (list, tuple)) or not roots or any(type(x) is not str or not x for x in roots):
         raise ValueError("expected qualified preservation roots")
@@ -575,6 +575,7 @@ def derive_preservation(manifest_path, *, package, roots, witnesses=None, profil
     bundle = extract_rust_shared_input(
         manifest_path, package=package, profile=profile, target_dir=target_dir, panic=panic,
         features=features, no_default_features=no_default_features, preservation_roots=roots, codegen=codegen, llvm=llvm,
+        machine=machine, archive_log=archive_log,
     )
     selected, = bundle["profiles"]
     config = {**selected["configuration"], "unwinds": panic == "unwind"}
@@ -605,4 +606,7 @@ def derive_preservation(manifest_path, *, package, roots, witnesses=None, profil
     if llvm:
         from .llvm import add_llvm
         add_llvm(spec)
+    if machine:
+        from .machine import add_machine
+        add_machine(spec, inline_sites)
     return spec

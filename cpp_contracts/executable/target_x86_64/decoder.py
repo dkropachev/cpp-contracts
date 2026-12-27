@@ -486,8 +486,8 @@ def _decode_one(cur: _ByteCursor) -> DecodedInstruction:
             return finish("movsx", (_reg_op(reg_idx, op_bits, has_rex), rm_op), op_bits)
         raise DecodeError(f"unsupported two-byte opcode 0x0F 0x{op2:02x} at 0x{start:x}", offset=start)
 
-    # Standard 1-byte ALU ops: add(00), or(08), and(20), sub(28), xor(30), cmp(38)
-    alu_bases = {0x00: "add", 0x08: "or", 0x20: "and", 0x28: "sub", 0x30: "xor", 0x38: "cmp"}
+    # Standard 1-byte ALU ops: add(00), or(08), sbb(18), and(20), sub(28), xor(30), cmp(38)
+    alu_bases = {0x00: "add", 0x08: "or", 0x18: "sbb", 0x20: "and", 0x28: "sub", 0x30: "xor", 0x38: "cmp"}
     base = op & 0xF8
     sub = op & 0x07
     if base in alu_bases and sub <= 5:
@@ -564,7 +564,7 @@ def _decode_one(cur: _ByteCursor) -> DecodedInstruction:
         width = 8 if op == 0x80 else op_bits
         reg_idx, rm_op = _decode_modrm(cur, rex_r=rex_r, rex_x=rex_x, rex_b=rex_b, has_rex=has_rex, rm_bits=width)
         subop = reg_idx & 7
-        if subop not in GROUP1_OPS or subop in (2, 3):  # adc/sbb excluded for now
+        if subop not in GROUP1_OPS or subop == 3:  # immediate sbb is unsupported
             raise DecodeError(f"unsupported Group 1 subop /{subop} at 0x{start:x}", offset=start)
         mnem = GROUP1_OPS[subop]
         if op in (0x80, 0x83):
