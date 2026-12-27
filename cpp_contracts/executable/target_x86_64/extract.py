@@ -356,6 +356,8 @@ def _compiler_identity(compiler: str, *, cwd: Path, container_image: str | None)
     return info
 
 
+_ATTR_GROUP_RE = re.compile(r"^attributes\s+#(\d+)\s*=\s*\{(.*)\}\s*$", re.MULTILINE)
+_FN_DEF_ATTR_RE = re.compile(r"define\b[^\n]*@(?:\"([^\"]+)\"|([^\s(]+))\([^\n]*\)\s*(?:[^{#\n]*?)#(\d+)\s*\{")
 _TARGET_CPU_RE = re.compile(r'"target-cpu"="([^"]+)"')
 _TARGET_FEATURES_RE = re.compile(r'"target-features"="([^"]+)"')
 
@@ -364,23 +366,51 @@ def extract_target_features_from_ir(
     llvm_ir_text: str,
     elf_obj: ElfObjectArtifact,
     *,
+    function_name: str | None = None,
     default_cpu: str = "x86-64",
 ) -> tuple[str, tuple[str, ...]]:
-    """Extract effective target CPU and enabled target features from LLVM IR + ELF notes."""
-    cpus = _TARGET_CPU_RE.findall(llvm_ir_text)
-    cpu = cpus[0] if cpus else default_cpu
+    """Extract effective target CPU and enabled target features scoped to LLVM IR attributes.
+
+    When `function_name` is provided, extracts `"target-cpu"` and `"target-features"`
+    STRICTLY from that function's LLVM attribute group `#N` (never bleeding features
+    from unrelated functions). NEVER unions untrusted ELF `.note.gnu.property` notes
+    into declared target features — those notes are checked separately against the
+    declared feature set in `check_x86_64_refinement`.
+    """
+    _ = elf_obj  # Explicitly NOT trusted to self-authorize target features!
+    attr_groups: dict[str, str] = {m.group(1): m.group(2) for m in _ATTR_GROUP_RE.finditer(llvm_ir_text)}
+
+    selected_bodies: list[str] = []
+    if function_name is not None:
+        for m in _FN_DEF_ATTR_RE.finditer(llvm_ir_text):
+            fn = m.group(1) or m.group(2)
+            if fn == function_name:
+                grp = attr_groups.get(m.group(3), "")
+                if grp:
+                    selected_bodies.append(grp)
+                break
+    else:
+        # Intersect/collect only from attribute groups actually referenced by defined functions
+        used_ids = {m.group(3) for m in _FN_DEF_ATTR_RE.finditer(llvm_ir_text)}
+        for gid in sorted(used_ids):
+            if gid in attr_groups:
+                selected_bodies.append(attr_groups[gid])
+
+    cpu = default_cpu
     features: set[str] = set(X86_64_BASELINE_FEATURES)
-    for raw_list in _TARGET_FEATURES_RE.findall(llvm_ir_text):
-        for item in raw_list.split(","):
-            item = item.strip()
-            if not item:
-                continue
-            if item.startswith("+"):
-                features.add(item[1:])
-            elif item.startswith("-"):
-                features.discard(item[1:])
-    for prop in elf_obj.gnu_property_features:
-        features.add(prop)
+    for body in selected_bodies:
+        cpus = _TARGET_CPU_RE.findall(body)
+        if cpus:
+            cpu = cpus[0]
+        for raw_list in _TARGET_FEATURES_RE.findall(body):
+            for item in raw_list.split(","):
+                item = item.strip()
+                if not item:
+                    continue
+                if item.startswith("+"):
+                    features.add(item[1:])
+                elif item.startswith("-"):
+                    features.discard(item[1:])
     return cpu, tuple(sorted(features))
 
 

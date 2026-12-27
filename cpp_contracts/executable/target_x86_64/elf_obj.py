@@ -5,11 +5,19 @@ Parses ELF64 headers, section headers, symbol tables, executable code sections
 `.note.GNU-stack`, and `.note.gnu.property` directly from raw ELF bytes —
 NEVER trusting `objdump` or `readelf` text output.
 
+Security & soundness invariants enforced fail-closed:
+  - Missing `.note.GNU-stack` or executable `.note.GNU-stack` is rejected
+    (Linux GNU `ld` defaults objects lacking `.note.GNU-stack` to an
+    executable stack).
+  - Writable+executable (`SHF_WRITE | SHF_EXECINSTR`) sections are rejected.
+  - Every `SHT_RELA` relocation's exact patch width is validated against both
+    its target section bounds (`r_offset + patch_width <= sh_size`) AND every
+    function symbol's byte span (rejecting relocations that straddle function
+    boundaries).
+  - Unknown x86-64 relocation types and non-addend `SHT_REL` sections fail closed.
+
 Also bridges cleanly to `cpp_contracts.executable.codegen.elf.reify_elf` (#16)
-when inspecting closed-program static PIE ELF binaries (`ET_DYN`), making the
-reuse boundary between #16 (static PIE, zero relocations) and #203 (relocatable
-ELF64 `.o` objects from `clang++` and `rustc` with explicit relocation
-obligations for downstream #209/#18) completely explicit.
+for closed-program static PIE binaries (`ET_DYN`).
 """
 
 from __future__ import annotations
@@ -65,7 +73,7 @@ SHN_UNDEF = 0
 SHN_ABS = 0xFFF1
 SHN_COMMON = 0xFFF2
 
-# x86-64 ELF relocation types (System V AMD64 ABI Table 4.9)
+# x86-64 ELF relocation types & exact patched byte widths (System V AMD64 ABI Table 4.9)
 X86_64_RELOC_NAMES: dict[int, str] = {
     0: "R_X86_64_NONE",
     1: "R_X86_64_64",
@@ -79,6 +87,21 @@ X86_64_RELOC_NAMES: dict[int, str] = {
     26: "R_X86_64_GOTPC32",
     41: "R_X86_64_GOTPCRELX",
     42: "R_X86_64_REX_GOTPCRELX",
+}
+
+X86_64_RELOC_WIDTHS: dict[int, int] = {
+    0: 0,   # R_X86_64_NONE
+    1: 8,   # R_X86_64_64
+    2: 4,   # R_X86_64_PC32
+    3: 4,   # R_X86_64_GOT32
+    4: 4,   # R_X86_64_PLT32
+    9: 4,   # R_X86_64_GOTPCREL
+    10: 4,  # R_X86_64_32
+    11: 4,  # R_X86_64_32S
+    24: 8,  # R_X86_64_PC64
+    26: 4,  # R_X86_64_GOTPC32
+    41: 4,  # R_X86_64_GOTPCRELX
+    42: 4,  # R_X86_64_REX_GOTPCRELX
 }
 
 # GNU property note constants (Linux x86-64 ABI)
@@ -130,6 +153,7 @@ class ElfRelocation:
     symbol_section: str | None
     is_undefined: bool
     addend: int
+    patch_width: int = 4
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -137,6 +161,7 @@ class ElfRelocation:
             "section_offset": self.section_offset,
             "r_type": self.r_type,
             "r_type_name": self.r_type_name,
+            "patch_width": self.patch_width,
             "symbol_index": self.symbol_index,
             "symbol_name": self.symbol_name,
             "symbol_bind": self.symbol_bind,
@@ -347,7 +372,7 @@ def parse_elf64_object_bytes(data: bytes, *, file_path: str = "<memory>") -> Elf
             raise ElfObjectError(f"unsupported SHT_REL relocation section on x86-64: {sec.name!r}")
         sections.append(sec)
 
-    # Check .note.GNU-stack and .note.gnu.property
+    # Check .note.GNU-stack (MUST be present and non-executable — Linux ld defaults missing note to exec stack!)
     has_gnu_stack = False
     executable_stack = False
     gnu_features: list[str] = []
@@ -365,6 +390,8 @@ def parse_elf64_object_bytes(data: bytes, *, file_path: str = "<memory>") -> Elf
         elif sec.name.startswith(".rodata") and sec.sh_type == SHT_PROGBITS:
             rodata_sections[sec.name] = data[sec.sh_offset : sec.sh_offset + sec.sh_size]
 
+    if not has_gnu_stack:
+        raise ElfObjectError("missing .note.GNU-stack section (Linux ld defaults to executable stack)")
     if executable_stack:
         raise ElfObjectError("executable .note.GNU-stack is forbidden")
 
@@ -419,8 +446,8 @@ def parse_elf64_object_bytes(data: bytes, *, file_path: str = "<memory>") -> Elf
             }
         )
 
-    # Parse SHT_RELA sections indexed by target section (sh_info)
-    relas_by_target_section: dict[int, list[tuple[int, int, int, int]]] = {}
+    # Parse SHT_RELA sections indexed by target section (sh_info) with exact patch-width bounds checks
+    relas_by_target_section: dict[int, list[tuple[int, int, int, int, int]]] = {}
     for sec in sections:
         if sec.sh_type != SHT_RELA:
             continue
@@ -431,18 +458,22 @@ def parse_elf64_object_bytes(data: bytes, *, file_path: str = "<memory>") -> Elf
         if sec.sh_info >= len(sections):
             raise ElfObjectError(f"SHT_RELA {sec.name!r} targets invalid section {sec.sh_info}")
         target_sec = sections[sec.sh_info]
-        entries: list[tuple[int, int, int, int]] = []
+        entries: list[tuple[int, int, int, int, int]] = []
         for pos in range(sec.sh_offset, sec.sh_offset + sec.sh_size, 24):
             r_offset, r_info, r_addend = struct.unpack_from("<QQq", data, pos)
             r_sym = r_info >> 32
             r_type = r_info & 0xFFFFFFFF
             if r_sym >= len(raw_symbols):
                 raise ElfObjectError(f"relocation in {sec.name!r} references out-of-range symbol {r_sym}")
-            if r_offset > target_sec.sh_size:
+            if r_type not in X86_64_RELOC_WIDTHS:
+                raise ElfObjectError(f"unsupported x86-64 relocation type {r_type} in {sec.name!r}")
+            patch_w = X86_64_RELOC_WIDTHS[r_type]
+            if r_offset + patch_w > target_sec.sh_size:
                 raise ElfObjectError(
-                    f"relocation offset {r_offset} exceeds target section {target_sec.name!r} size {target_sec.sh_size}"
+                    f"relocation [{r_offset:#x}, {r_offset + patch_w:#x}) extends past target section "
+                    f"{target_sec.name!r} (size={target_sec.sh_size:#x})"
                 )
-            entries.append((r_offset, r_sym, r_type, r_addend))
+            entries.append((r_offset, r_sym, r_type, r_addend, patch_w))
         relas_by_target_section.setdefault(sec.sh_info, []).extend(entries)
 
     # Extract every STT_FUNC symbol in an executable PROGBITS section
@@ -464,24 +495,34 @@ def parse_elf64_object_bytes(data: bytes, *, file_path: str = "<memory>") -> Elf
         file_offset = sec.sh_offset + start
         fn_bytes = data[file_offset : file_offset + size]
         fn_relocs: list[ElfRelocation] = []
-        for r_offset, r_sym, r_type, r_addend in sorted(relas_by_target_section.get(sec.index, [])):
-            if start <= r_offset < start + size:
-                target_sym = raw_symbols[r_sym]
-                fn_relocs.append(
-                    ElfRelocation(
-                        offset_in_function=r_offset - start,
-                        section_offset=r_offset,
-                        r_type=r_type,
-                        r_type_name=X86_64_RELOC_NAMES.get(r_type, f"R_X86_64_UNKNOWN_{r_type}"),
-                        symbol_index=r_sym,
-                        symbol_name=target_sym["name"],
-                        symbol_bind=target_sym["bind"],
-                        symbol_type=target_sym["type"],
-                        symbol_section=target_sym["section_name"],
-                        is_undefined=target_sym["is_undefined"],
-                        addend=r_addend,
-                    )
+        for r_offset, r_sym, r_type, r_addend, patch_w in sorted(relas_by_target_section.get(sec.index, [])):
+            # Check ANY byte overlap with [start, start + size) — fail closed on boundary straddling!
+            rel_end = r_offset + patch_w
+            overlaps = (r_offset < start + size and rel_end > start) if patch_w > 0 else (start <= r_offset < start + size)
+            if not overlaps:
+                continue
+            if r_offset < start or rel_end > start + size:
+                raise ElfObjectError(
+                    f"relocation [{r_offset:#x}, {rel_end:#x}) straddles function {sym['name']!r} "
+                    f"boundary [{start:#x}, {start + size:#x})"
                 )
+            target_sym = raw_symbols[r_sym]
+            fn_relocs.append(
+                ElfRelocation(
+                    offset_in_function=r_offset - start,
+                    section_offset=r_offset,
+                    r_type=r_type,
+                    r_type_name=X86_64_RELOC_NAMES[r_type],
+                    symbol_index=r_sym,
+                    symbol_name=target_sym["name"],
+                    symbol_bind=target_sym["bind"],
+                    symbol_type=target_sym["type"],
+                    symbol_section=target_sym["section_name"],
+                    is_undefined=target_sym["is_undefined"],
+                    addend=r_addend,
+                    patch_width=patch_w,
+                )
+            )
         if sym["name"] in functions:
             raise ElfObjectError(f"duplicate function symbol name {sym['name']!r} in {file_path}")
         functions[sym["name"]] = ElfFunctionSymbol(
@@ -522,12 +563,7 @@ def parse_elf64_object(path: Path | str) -> ElfObjectArtifact:
 
 
 def bridge_codegen_static_pie(path: Path | str) -> dict[str, Any]:
-    """Reuse #16's `codegen.elf.reify_elf` for closed-program static PIE binaries.
-
-    Explicitly documents that #16 handles zero-relocation `ET_DYN` static PIE
-    executables, while `parse_elf64_object` handles relocatable `ET_REL` `.o`
-    objects emitted by `clang++` and `rustc` with explicit relocation tables.
-    """
+    """Reuse #16's `codegen.elf.reify_elf` for closed-program static PIE binaries."""
     model = reify_static_pie_elf(path)
     return {
         "reuse_source": "cpp_contracts.executable.codegen.elf.reify_elf (#16)",

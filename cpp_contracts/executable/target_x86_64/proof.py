@@ -1,17 +1,16 @@
 """IR-bound and machine-code-bound AnTT obligation generator & dual-kernel verifier.
 
-Generates concrete AnTT proof projects bound directly to ACTUAL extracted
-LLVM IR semantics AND ACTUAL decoded Linux x86-64 machine-code facts (branch
-predicates, load/extension signedness, exact store widths, ABI arg registers,
-callee-saved register mask, stack balance & 16-byte call alignment, CPU target
-feature containment, and CFG acyclicity), then replays them through BOTH AnTT
-kernels (`antt check src` + `antt-core --kernel both --allow-native-ext nat`)
-with ZERO `--allow-axioms` and ZERO `--allow-holes`.
+Generates concrete AnTT proof projects directly from ACTUAL extracted LLVM IR
+symbolic ASTs (`llvm_*_antt`) AND ACTUAL decoded Linux x86-64 machine-code
+symbolic ASTs (`x86_*_antt`) — ZERO boolean oracle flags, ZERO hardcoded
+semantic constants — alongside System V AMD64 ABI, CPU target-feature
+containment, exact store-width, and CFG acyclicity obligations.
 
-Every `X86DualKernelReceipt` is cryptographically bound to
+Replays every project through BOTH AnTT kernels (`antt check src` +
+`antt-core --kernel both --allow-native-ext nat`) with ZERO `--allow-axioms`
+and ZERO `--allow-holes`, cryptographically binding `X86DualKernelReceipt` to
 `(symbol_name, object_sha256, symbol_bytes_sha256, llvm_ir_sha256,
-target_features, refinement_fingerprint)` so cross-function, cross-profile, or
-cross-artifact replay fails closed.
+target_features, refinement_fingerprint)`.
 """
 
 from __future__ import annotations
@@ -25,10 +24,7 @@ import shutil
 import subprocess
 from typing import Any
 
-from cpp_contracts.executable.llvm_ir.proof import (
-    DEFAULT_CONTAINER_ANTT_ROOT,
-    DEFAULT_TOOLCHAIN_IMAGE,
-)
+from cpp_contracts.executable.llvm_ir.proof import DEFAULT_CONTAINER_ANTT_ROOT
 
 from .extract import resolve_container_image
 from .refinement import (
@@ -51,26 +47,6 @@ class X86ProofReplayError(ValueError):
 def _file_sha256(path: Path) -> str:
     with path.open("rb", buffering=0) as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
-
-
-def _pred_to_antt(pred: str | None) -> str:
-    mapping = {
-        "ult": "xp_ult",
-        "ule": "xp_ule",
-        "ugt": "xp_ugt",
-        "uge": "xp_uge",
-        "eq": "xp_eq",
-        "ne": "xp_ne",
-    }
-    return mapping.get(pred or "", "xp_ne")
-
-
-def _ext_to_antt(ext: str) -> str:
-    return "ext_zero" if ext == "zero" else "ext_sign"
-
-
-def _bool_to_antt(val: bool) -> str:
-    return "true" if val else "false"
 
 
 @dataclass(frozen=True)
@@ -160,7 +136,7 @@ def generate_x86_antt_obligations(
     package: str = "x86_obligations",
     allow_violated_probe: bool = False,
 ) -> GeneratedX86ProofProject:
-    """Emit a concrete AnTT project encoding ACTUAL decoded x86-64 & LLVM IR obligations."""
+    """Emit a pure AST-bound AnTT project proving extracted x86-64 MExpr ≡ extracted LLVM IR MExpr."""
     if spec.scenario not in SUPPORTED_TARGET_SCENARIOS:
         raise X86ProofReplayError(f"unsupported scenario {spec.scenario!r}")
     if result.extracted_facts is None:
@@ -178,19 +154,6 @@ def generate_x86_antt_obligations(
 
     shutil.copyfile(TARGET_RULES_MODULE, src / "TargetX86_64.antt")
 
-    # Build ABI arg-reg conjunction from ACTUAL observed argument registers vs expected [0, 1, ..., n-1]
-    expected_arg_indices = list(range(len(spec.exec_config.params)))
-    actual_arg_indices = list(facts.extracted_arg_reg_indices)
-    if len(actual_arg_indices) == len(expected_arg_indices) and expected_arg_indices:
-        arg_reg_expr = " && ".join(
-            f"arg_reg_ok {act} {exp}" for act, exp in zip(actual_arg_indices, expected_arg_indices)
-        )
-    elif not expected_arg_indices:
-        arg_reg_expr = "true"
-    else:
-        arg_reg_expr = f"arg_reg_ok {len(actual_arg_indices)} {len(expected_arg_indices)}"
-
-    # Build call stack alignment conjunction over EVERY observed call site!
     if facts.call_rsp_sub_values:
         call_align_expr = " && ".join(f"abi_call_stack_aligned_ok {s}" for s in facts.call_rsp_sub_values)
     else:
@@ -200,29 +163,25 @@ def generate_x86_antt_obligations(
     acyclic_bit = 1 if facts.acyclic_cfg_proved else 0
 
     lines: list[str] = [
-        f"-- Auto-generated IR-and-x86-64-bound obligations for {spec.symbol_name}",
+        f"-- Auto-generated IR-and-x86-64 AST-bound obligations for {spec.symbol_name}",
         f"-- Scenario: {spec.scenario} | Language: {spec.language} | Profile: {spec.profile.profile_id}",
         f"-- Object SHA-256: {facts.object_sha256}",
         f"-- Symbol bytes SHA-256: {facts.symbol_bytes_sha256}",
         f"-- LLVM IR SHA-256: {facts.llvm_ir_sha256}",
         "pub mod TargetX86_64",
-        "from Prim.Native.Nat use ℕ",
+        "from Prim.Native.Nat use ℕ, ◌<◌",
         "from native.Bool use eqb",
-        "from std.Bool use true, false, ◌&&◌",
+        "from std.Bool use true, cond, ◌&&◌",
         "from std.Path use ◌≡◌, refl",
         (
             f"from {package}.TargetX86_64 use "
-            "U8_MOD, I32_SIGN_BIT, U32_MOD, U64_MOD, SENTINEL_OOB, "
+            "U8_MOD, U32_MOD, U64_MOD, "
             "abi_callee_saved_ok, abi_stack_balanced_ok, abi_call_stack_aligned_ok, "
-            "feature_subset_ok, store_width_ok, arg_reg_ok, "
-            "X86CmpPred, xp_ult, xp_ule, xp_ugt, xp_uge, xp_eq, xp_ne, "
-            "X86ExtKind, ext_zero, ext_sign, "
-            "llvm_scalar_convert_add, x86_scalar_convert_add, sign_ext_scalar_mismatch_witness, "
-            "llvm_signed_add_checked, x86_signed_add_checked, "
-            "signed_max_plus_one_overflows, signed_min_plus_neg_one_overflows, signed_min_plus_max_safe, "
-            "llvm_slice_lookup, x86_slice_lookup, movsbl_byte_ff_mismatch_witness, "
-            "llvm_buf_append, x86_buf_append, "
-            "llvm_spill_and_call, x86_spill_and_call"
+            "feature_subset_ok, store_width_ok, "
+            "MCmpPred, mp_ult, mp_ule, mp_ugt, mp_uge, mp_eq, mp_ne, mp_slt, mp_sle, mp_sgt, mp_sge, "
+            "MExpr, MEnv, m_const, m_param, m_field, m_mem, m_call, "
+            "m_add, m_sub, m_mul, m_and, m_or, m_xor, m_zext, m_sext, m_trunc, "
+            "m_cmp, m_add_of, m_not, m_andb, m_orb, m_ite, m_undef, eval_mexpr"
         ),
         "",
         f"pub abi_callee_saved_preserved : abi_callee_saved_ok {facts.callee_saved_mask} ≡ true",
@@ -237,11 +196,14 @@ def generate_x86_antt_obligations(
         f"pub target_features_contained : feature_subset_ok {facts.used_features_mask} {facts.declared_features_mask} ≡ true",
         "target_features_contained = refl",
         "",
-        f"pub abi_arg_regs_ok : {arg_reg_expr} ≡ true",
-        "abi_arg_regs_ok = refl",
-        "",
         f"pub cfg_acyclic_progress : eqb {acyclic_bit} 1 ≡ true",
         "cfg_acyclic_progress = refl",
+        "",
+        "abbrev pub extracted_llvm_ret : MExpr",
+        f"extracted_llvm_ret = {facts.llvm_ret_antt}",
+        "",
+        "abbrev pub extracted_x86_ret : MExpr",
+        f"extracted_x86_ret = {facts.x86_ret_antt}",
         "",
     ]
 
@@ -250,113 +212,230 @@ def generate_x86_antt_obligations(
         f"{package}.abi_stack_balanced",
         f"{package}.abi_call_stack_aligned",
         f"{package}.target_features_contained",
-        f"{package}.abi_arg_regs_ok",
         f"{package}.cfg_acyclic_progress",
     ]
 
     if spec.scenario == "scalar_convert_add":
-        ext_ctor = _ext_to_antt(facts.extracted_ext_kind)
-        expr_ok = _bool_to_antt(facts.extracted_return_expr_ok)
         lines.extend([
-            f"pub behavior_refinement : (a b : ℕ) → "
-            f"x86_scalar_convert_add {ext_ctor} {expr_ok} a b ≡ llvm_scalar_convert_add a b",
-            "behavior_refinement a b = grind_qf",
+            "abbrev pub mk_env : ℕ → ℕ → ℕ → MEnv",
+            "mk_env p0 p1 p_extra = record {",
+            "  param_val = λ i. cond (eqb i 0) p0 (cond (eqb i 1) p1 p_extra);",
+            "  field_val = λ _ _. p_extra;",
+            "  mem_val = λ _ _. p_extra;",
+            "  call_val = λ _ _. p_extra;",
+            "}",
             "",
-            "pub sign_ext_rejection_witness : "
-            "eqb (x86_scalar_convert_add ext_sign true I32_SIGN_BIT 0) (llvm_scalar_convert_add I32_SIGN_BIT 0) ≡ false",
-            "sign_ext_rejection_witness = sign_ext_scalar_mismatch_witness",
+            "pub return_refinement : (p0 p1 p_extra : ℕ) → p0 < U32_MOD → p1 < U32_MOD → "
+            "eval_mexpr extracted_x86_ret (mk_env p0 p1 p_extra) ≡ eval_mexpr extracted_llvm_ret (mk_env p0 p1 p_extra)",
+            "return_refinement p0 p1 p_extra h0 h1 = grind_qf",
             "",
         ])
-        theorems.extend([
-            f"{package}.behavior_refinement",
-            f"{package}.sign_ext_rejection_witness",
-        ])
+        theorems.append(f"{package}.return_refinement")
 
     elif spec.scenario == "signed_add_checked":
-        b_ok = _bool_to_antt(facts.extracted_signed_boundary_ok)
+        assert facts.llvm_wrote_antt is not None and facts.x86_wrote_antt is not None
+        assert facts.llvm_out_store_val_antt is not None and facts.x86_out_store_val_antt is not None
+        llvm_dst = max(0, facts.llvm_out_store_dst_param) if facts.llvm_out_store_dst_param >= 0 else 999
+        x86_dst = max(0, facts.x86_out_store_dst_param) if facts.x86_out_store_dst_param >= 0 else 888
         lines.extend([
-            f"pub out_store_width_ok : store_width_ok {facts.extracted_out_store_width} 4 ≡ true",
-            "out_store_width_ok = refl",
+            "abbrev pub mk_env : ℕ → ℕ → ℕ → MEnv",
+            "mk_env p0 p1 p_extra = record {",
+            "  param_val = λ i. cond (eqb i 0) p0 (cond (eqb i 1) p1 p_extra);",
+            "  field_val = λ _ _. p_extra;",
+            "  mem_val = λ _ _. p_extra;",
+            "  call_val = λ _ _. p_extra;",
+            "}",
             "",
-            f"pub behavior_refinement : (ua ub : ℕ) → "
-            f"x86_signed_add_checked {facts.extracted_out_store_width} {facts.extracted_ok_ret} "
-            f"{facts.extracted_oob_or_err_ret} {b_ok} ua ub ≡ llvm_signed_add_checked ua ub",
-            "behavior_refinement ua ub = grind_qf",
+            "abbrev pub extracted_llvm_wrote : MExpr",
+            f"extracted_llvm_wrote = {facts.llvm_wrote_antt}",
             "",
-            "pub signed_boundary_overflow_max : "
-            "(x86_signed_add_checked 4 0 SENTINEL_OOB true 2147483647 1).ret_val ≡ SENTINEL_OOB",
-            "signed_boundary_overflow_max = refl",
+            "abbrev pub extracted_x86_wrote : MExpr",
+            f"extracted_x86_wrote = {facts.x86_wrote_antt}",
             "",
-            "pub signed_boundary_overflow_min : "
-            "(x86_signed_add_checked 4 0 SENTINEL_OOB true 2147483648 4294967295).ret_val ≡ SENTINEL_OOB",
-            "signed_boundary_overflow_min = refl",
+            "abbrev pub extracted_llvm_store_val : MExpr",
+            f"extracted_llvm_store_val = {facts.llvm_out_store_val_antt}",
+            "",
+            "abbrev pub extracted_x86_store_val : MExpr",
+            f"extracted_x86_store_val = {facts.x86_out_store_val_antt}",
+            "",
+            f"pub store_width_refinement : store_width_ok {facts.x86_out_store_width} {facts.llvm_out_store_width} && store_width_ok {facts.x86_out_store_width} 4 ≡ true",
+            "store_width_refinement = refl",
+            "",
+            f"pub store_dst_refinement : eqb {x86_dst} {llvm_dst} && eqb {x86_dst} 2 ≡ true",
+            "store_dst_refinement = refl",
+            "",
+            "pub return_refinement : (p0 p1 p_extra : ℕ) → p0 < U32_MOD → p1 < U32_MOD → "
+            "eval_mexpr extracted_x86_ret (mk_env p0 p1 p_extra) ≡ eval_mexpr extracted_llvm_ret (mk_env p0 p1 p_extra)",
+            "return_refinement p0 p1 p_extra h0 h1 = grind_qf",
+            "",
+            "pub wrote_refinement : (p0 p1 p_extra : ℕ) → p0 < U32_MOD → p1 < U32_MOD → "
+            "eval_mexpr extracted_x86_wrote (mk_env p0 p1 p_extra) ≡ eval_mexpr extracted_llvm_wrote (mk_env p0 p1 p_extra)",
+            "wrote_refinement p0 p1 p_extra h0 h1 = grind_qf",
+            "",
+            "pub store_val_refinement : (p0 p1 p_extra : ℕ) → p0 < U32_MOD → p1 < U32_MOD → "
+            "eval_mexpr extracted_x86_store_val (mk_env p0 p1 p_extra) ≡ eval_mexpr extracted_llvm_store_val (mk_env p0 p1 p_extra)",
+            "store_val_refinement p0 p1 p_extra h0 h1 = grind_qf",
             "",
         ])
         theorems.extend([
-            f"{package}.out_store_width_ok",
-            f"{package}.behavior_refinement",
-            f"{package}.signed_boundary_overflow_max",
-            f"{package}.signed_boundary_overflow_min",
+            f"{package}.store_width_refinement",
+            f"{package}.store_dst_refinement",
+            f"{package}.return_refinement",
+            f"{package}.wrote_refinement",
+            f"{package}.store_val_refinement",
         ])
 
     elif spec.scenario == "slice_lookup":
-        pred_ctor = _pred_to_antt(facts.extracted_cmp_pred)
-        ext_ctor = _ext_to_antt(facts.extracted_ext_kind)
-        expr_ok = _bool_to_antt(facts.extracted_return_expr_ok)
+        assert facts.llvm_loaded_antt is not None and facts.x86_loaded_antt is not None
         lines.extend([
-            f"pub behavior_refinement : (len idx byte_val : ℕ) → "
-            f"x86_slice_lookup {pred_ctor} {ext_ctor} {facts.extracted_oob_or_err_ret} {expr_ok} len idx byte_val "
-            f"≡ llvm_slice_lookup len idx byte_val",
-            "behavior_refinement len idx byte_val = grind_qf",
+            "abbrev pub mk_env : ℕ → ℕ → ℕ → (ℕ → ℕ) → MEnv",
+            "mk_env len idx p_extra mem_fn = record {",
+            "  param_val = λ i. cond (eqb i 1) len (cond (eqb i 2) idx p_extra);",
+            "  field_val = λ _ _. p_extra;",
+            "  mem_val = λ r off. cond (eqb r 0) (mem_fn off) p_extra;",
+            "  call_val = λ _ _. p_extra;",
+            "}",
             "",
-            f"pub empty_slice_oob : (idx byte_val : ℕ) → "
-            f"x86_slice_lookup {pred_ctor} {ext_ctor} {facts.extracted_oob_or_err_ret} {expr_ok} 0 idx byte_val "
-            f"≡ SENTINEL_OOB",
-            "empty_slice_oob idx byte_val = grind_qf",
+            "abbrev pub extracted_llvm_loaded : MExpr",
+            f"extracted_llvm_loaded = {facts.llvm_loaded_antt}",
+            "",
+            "abbrev pub extracted_x86_loaded : MExpr",
+            f"extracted_x86_loaded = {facts.x86_loaded_antt}",
+            "",
+            "pub return_refinement : (len idx p_extra : ℕ) (mem_fn : ℕ → ℕ) → len < U64_MOD → idx < U64_MOD → "
+            "eval_mexpr extracted_x86_ret (mk_env len idx p_extra mem_fn) ≡ eval_mexpr extracted_llvm_ret (mk_env len idx p_extra mem_fn)",
+            "return_refinement len idx p_extra mem_fn hlen hidx = grind_qf",
+            "",
+            "pub load_guard_refinement : (len idx p_extra : ℕ) (mem_fn : ℕ → ℕ) → len < U64_MOD → idx < U64_MOD → "
+            "eval_mexpr extracted_x86_loaded (mk_env len idx p_extra mem_fn) ≡ eval_mexpr extracted_llvm_loaded (mk_env len idx p_extra mem_fn)",
+            "load_guard_refinement len idx p_extra mem_fn hlen hidx = grind_qf",
             "",
         ])
         theorems.extend([
-            f"{package}.behavior_refinement",
-            f"{package}.empty_slice_oob",
+            f"{package}.return_refinement",
+            f"{package}.load_guard_refinement",
         ])
 
     elif spec.scenario == "buf_append":
-        pred_ctor = _pred_to_antt(facts.extracted_cmp_pred)
-        expr_ok = _bool_to_antt(facts.extracted_return_expr_ok)
+        assert facts.llvm_wrote_antt is not None and facts.x86_wrote_antt is not None
+        assert facts.llvm_data_off_antt is not None and facts.x86_data_off_antt is not None
+        assert facts.llvm_data_val_antt is not None and facts.x86_data_val_antt is not None
+        assert facts.llvm_len_val_antt is not None and facts.x86_len_val_antt is not None
+        llvm_lo = facts.llvm_len_off if facts.llvm_len_off >= 0 else 999
+        x86_lo = facts.x86_len_off if facts.x86_len_off >= 0 else 888
         lines.extend([
-            f"pub store_widths_ok : "
-            f"store_width_ok {facts.extracted_byte_store_width} 1 && "
-            f"store_width_ok {facts.extracted_len_store_width} 8 ≡ true",
-            "store_widths_ok = refl",
+            "abbrev pub mk_env : ℕ → ℕ → ℕ → ℕ → MEnv",
+            "mk_env len cap val p_extra = record {",
+            "  param_val = λ i. cond (eqb i 1) val p_extra;",
+            "  field_val = λ p off. cond (eqb p 0 && eqb off 8) len (cond (eqb p 0 && eqb off 16) cap p_extra);",
+            "  mem_val = λ _ _. p_extra;",
+            "  call_val = λ _ _. p_extra;",
+            "}",
             "",
-            f"pub behavior_refinement : (len cap val : ℕ) → "
-            f"x86_buf_append {pred_ctor} {facts.extracted_byte_store_width} {facts.extracted_len_store_width} "
-            f"{expr_ok} len cap val ≡ llvm_buf_append len cap val",
-            "behavior_refinement len cap val = grind_qf",
+            "abbrev pub extracted_llvm_wrote : MExpr",
+            f"extracted_llvm_wrote = {facts.llvm_wrote_antt}",
             "",
-            f"pub full_buffer_unchanged : (cap val : ℕ) → "
-            f"x86_buf_append {pred_ctor} {facts.extracted_byte_store_width} {facts.extracted_len_store_width} "
-            f"{expr_ok} cap cap val ≡ llvm_buf_append cap cap val",
-            "full_buffer_unchanged cap val = grind_qf",
+            "abbrev pub extracted_x86_wrote : MExpr",
+            f"extracted_x86_wrote = {facts.x86_wrote_antt}",
+            "",
+            "abbrev pub extracted_llvm_data_off : MExpr",
+            f"extracted_llvm_data_off = {facts.llvm_data_off_antt}",
+            "",
+            "abbrev pub extracted_x86_data_off : MExpr",
+            f"extracted_x86_data_off = {facts.x86_data_off_antt}",
+            "",
+            "abbrev pub extracted_llvm_data_val : MExpr",
+            f"extracted_llvm_data_val = {facts.llvm_data_val_antt}",
+            "",
+            "abbrev pub extracted_x86_data_val : MExpr",
+            f"extracted_x86_data_val = {facts.x86_data_val_antt}",
+            "",
+            "abbrev pub extracted_llvm_len_val : MExpr",
+            f"extracted_llvm_len_val = {facts.llvm_len_val_antt}",
+            "",
+            "abbrev pub extracted_x86_len_val : MExpr",
+            f"extracted_x86_len_val = {facts.x86_len_val_antt}",
+            "",
+            f"pub store_widths_refinement : "
+            f"store_width_ok {facts.x86_data_store_width} {facts.llvm_data_store_width} && "
+            f"store_width_ok {facts.x86_data_store_width} 1 && "
+            f"store_width_ok {facts.x86_len_store_width} {facts.llvm_len_store_width} && "
+            f"store_width_ok {facts.x86_len_store_width} 8 && "
+            f"eqb {x86_lo} {llvm_lo} && eqb {x86_lo} 8 ≡ true",
+            "store_widths_refinement = refl",
+            "",
+            "pub return_refinement : (len cap val p_extra : ℕ) → len < U64_MOD → cap < U64_MOD → val < U8_MOD → "
+            "eval_mexpr extracted_x86_ret (mk_env len cap val p_extra) ≡ eval_mexpr extracted_llvm_ret (mk_env len cap val p_extra)",
+            "return_refinement len cap val p_extra hlen hcap hv = grind_qf",
+            "",
+            "pub wrote_refinement : (len cap val p_extra : ℕ) → len < U64_MOD → cap < U64_MOD → val < U8_MOD → "
+            "eval_mexpr extracted_x86_wrote (mk_env len cap val p_extra) ≡ eval_mexpr extracted_llvm_wrote (mk_env len cap val p_extra)",
+            "wrote_refinement len cap val p_extra hlen hcap hv = grind_qf",
+            "",
+            "pub data_off_refinement : (len cap val p_extra : ℕ) → len < U64_MOD → cap < U64_MOD → val < U8_MOD → "
+            "eval_mexpr extracted_x86_data_off (mk_env len cap val p_extra) ≡ eval_mexpr extracted_llvm_data_off (mk_env len cap val p_extra)",
+            "data_off_refinement len cap val p_extra hlen hcap hv = grind_qf",
+            "",
+            "pub data_val_refinement : (len cap val p_extra : ℕ) → len < U64_MOD → cap < U64_MOD → val < U8_MOD → "
+            "eval_mexpr extracted_x86_data_val (mk_env len cap val p_extra) ≡ eval_mexpr extracted_llvm_data_val (mk_env len cap val p_extra)",
+            "data_val_refinement len cap val p_extra hlen hcap hv = grind_qf",
+            "",
+            "pub len_val_refinement : (len cap val p_extra : ℕ) → len < U64_MOD → cap < U64_MOD → val < U8_MOD → "
+            "eval_mexpr extracted_x86_len_val (mk_env len cap val p_extra) ≡ eval_mexpr extracted_llvm_len_val (mk_env len cap val p_extra)",
+            "len_val_refinement len cap val p_extra hlen hcap hv = grind_qf",
             "",
         ])
         theorems.extend([
-            f"{package}.store_widths_ok",
-            f"{package}.behavior_refinement",
-            f"{package}.full_buffer_unchanged",
+            f"{package}.store_widths_refinement",
+            f"{package}.return_refinement",
+            f"{package}.wrote_refinement",
+            f"{package}.data_off_refinement",
+            f"{package}.data_val_refinement",
+            f"{package}.len_val_refinement",
         ])
 
     elif spec.scenario == "spill_and_call":
-        calls_ok = _bool_to_antt(facts.extracted_calls_match)
-        expr_ok = _bool_to_antt(facts.extracted_return_expr_ok)
+        assert facts.llvm_call0_arg_antt is not None and facts.x86_call0_arg_antt is not None
+        assert facts.llvm_call1_arg_antt is not None and facts.x86_call1_arg_antt is not None
         lines.extend([
-            f"pub behavior_refinement : (a b c r0 r1 : ℕ) → "
-            f"x86_spill_and_call {calls_ok} {expr_ok} {facts.callee_saved_mask} a b c r0 r1 "
-            f"≡ llvm_spill_and_call a b c r0 r1",
-            "behavior_refinement a b c r0 r1 = grind_qf",
+            "abbrev pub mk_env : ℕ → ℕ → ℕ → ℕ → (ℕ → ℕ) → MEnv",
+            "mk_env p0 p1 p2 p_extra sink_fn = record {",
+            "  param_val = λ i. cond (eqb i 0) p0 (cond (eqb i 1) p1 (cond (eqb i 2) p2 p_extra));",
+            "  field_val = λ _ _. p_extra;",
+            "  mem_val = λ _ _. p_extra;",
+            "  call_val = λ _ arg0. sink_fn arg0;",
+            "}",
+            "",
+            "abbrev pub extracted_llvm_call0 : MExpr",
+            f"extracted_llvm_call0 = {facts.llvm_call0_arg_antt}",
+            "",
+            "abbrev pub extracted_x86_call0 : MExpr",
+            f"extracted_x86_call0 = {facts.x86_call0_arg_antt}",
+            "",
+            "abbrev pub extracted_llvm_call1 : MExpr",
+            f"extracted_llvm_call1 = {facts.llvm_call1_arg_antt}",
+            "",
+            "abbrev pub extracted_x86_call1 : MExpr",
+            f"extracted_x86_call1 = {facts.x86_call1_arg_antt}",
+            "",
+            "pub call0_arg_refinement : (p0 p1 p2 p_extra : ℕ) (sink_fn : ℕ → ℕ) → p0 < U64_MOD → p1 < U64_MOD → p2 < U64_MOD → "
+            "eval_mexpr extracted_x86_call0 (mk_env p0 p1 p2 p_extra sink_fn) ≡ eval_mexpr extracted_llvm_call0 (mk_env p0 p1 p2 p_extra sink_fn)",
+            "call0_arg_refinement p0 p1 p2 p_extra sink_fn h0 h1 h2 = grind_qf",
+            "",
+            "pub call1_arg_refinement : (p0 p1 p2 p_extra : ℕ) (sink_fn : ℕ → ℕ) → p0 < U64_MOD → p1 < U64_MOD → p2 < U64_MOD → "
+            "eval_mexpr extracted_x86_call1 (mk_env p0 p1 p2 p_extra sink_fn) ≡ eval_mexpr extracted_llvm_call1 (mk_env p0 p1 p2 p_extra sink_fn)",
+            "call1_arg_refinement p0 p1 p2 p_extra sink_fn h0 h1 h2 = grind_qf",
+            "",
+            "pub return_refinement : (p0 p1 p2 p_extra : ℕ) (sink_fn : ℕ → ℕ) → p0 < U64_MOD → p1 < U64_MOD → p2 < U64_MOD → "
+            "eval_mexpr extracted_x86_ret (mk_env p0 p1 p2 p_extra sink_fn) ≡ eval_mexpr extracted_llvm_ret (mk_env p0 p1 p2 p_extra sink_fn)",
+            "return_refinement p0 p1 p2 p_extra sink_fn h0 h1 h2 = grind_qf",
             "",
         ])
-        theorems.append(f"{package}.behavior_refinement")
+        theorems.extend([
+            f"{package}.call0_arg_refinement",
+            f"{package}.call1_arg_refinement",
+            f"{package}.return_refinement",
+        ])
 
     lib_path = src / "Lib.antt"
     lib_path.write_text("\n".join(lines))

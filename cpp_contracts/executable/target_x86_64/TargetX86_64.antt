@@ -1,11 +1,11 @@
 -- Formal Linux x86-64 LLVM-IR-to-machine-code refinement theory (#203).
--- Unifies Rust (`rustc`) and C++/Seastar (`clang++`) Linux x86-64 ELF64
--- object code verification across scalars, signed overflow boundaries,
--- slice lookup, stateful buffer append, and callee-saved spills with
--- external call relocations.
-from Prim.Native.Nat use ℕ, bit_and, ◌+◌, ◌-◌, ◌*◌, ◌%◌, ◌<◌
+-- Encodes BOTH extracted LLVM IR semantics AND decoded x86-64 machine-code
+-- semantics directly as first-class `MExpr` ASTs (ZERO boolean oracle flags,
+-- ZERO hardcoded semantic constants), alongside System V AMD64 ABI, CPU
+-- target-feature containment, and exact store-width obligations.
+from Prim.Native.Nat use ℕ, bit_and, bit_or, bit_xor, ◌+◌, ◌-◌, ◌*◌, ◌%◌, ◌<◌, ◌^◌
 from native.Bool use eqb, leb, ltb
-from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.Bool use Bool, false, cond, not, ◌&&◌, ◌||◌
 from std.Path use ◌≡◌, refl
 
 abbrev pub U8_MOD : ℕ
@@ -17,13 +17,19 @@ I32_SIGN_BIT = 2147483648
 abbrev pub U32_MOD : ℕ
 U32_MOD = 4294967296
 
+abbrev pub I64_SIGN_BIT : ℕ
+I64_SIGN_BIT = 9223372036854775808
+
 abbrev pub U64_MOD : ℕ
 U64_MOD = 18446744073709551616
 
 abbrev pub SENTINEL_OOB : ℕ
 SENTINEL_OOB = 4294967295
 
--- System V AMD64 ABI obligations
+-- ---------------------------------------------------------------------------
+-- System V AMD64 ABI & Target Feature Obligations
+-- ---------------------------------------------------------------------------
+
 -- Callee-saved register bitmask: rbx(1) | rbp(2) | r12(4) | r13(8) | r14(16) | r15(32) = 63.
 abbrev pub abi_callee_saved_ok : ℕ → Bool
 abi_callee_saved_ok mask = eqb mask 63
@@ -32,7 +38,7 @@ abi_callee_saved_ok mask = eqb mask 63
 abbrev pub abi_stack_balanced_ok : ℕ → Bool
 abi_stack_balanced_ok rsp_abs_delta = eqb rsp_abs_delta 0
 
--- 16-byte stack alignment before `call`: entry rsp ≡ 8 (mod 16), so (8 + rsp_sub) % 16 == 0.
+-- 16-byte stack alignment before `call`: entry rsp ≡ 8 (mod 16), non-positive rsp_delta -> (8 + rsp_sub) % 16 == 0.
 abbrev pub abi_call_stack_aligned_ok : ℕ → Bool
 abi_call_stack_aligned_ok rsp_sub = eqb ((8 + rsp_sub) % 16) 0
 
@@ -44,58 +50,10 @@ feature_subset_ok used_mask declared_mask = eqb (bit_and used_mask declared_mask
 abbrev pub store_width_ok : ℕ → ℕ → Bool
 store_width_ok actual_bytes expected_bytes = eqb actual_bytes expected_bytes
 
--- Exact System V AMD64 integer/pointer argument register index check (rdi=0..r9=5).
-abbrev pub arg_reg_ok : ℕ → ℕ → Bool
-arg_reg_ok actual_idx expected_idx = eqb actual_idx expected_idx
-
--- Extracted x86-64 RFLAGS comparison predicates.
-pub data X86CmpPred : Type 0 where
-  xp_ult xp_ule xp_ugt xp_uge xp_eq xp_ne : X86CmpPred
-
-abbrev pub eval_x86_cmp : X86CmpPred → ℕ → ℕ → Bool
-eval_x86_cmp xp_ult x y = ltb x y
-eval_x86_cmp xp_ule x y = leb x y
-eval_x86_cmp xp_ugt x y = ltb y x
-eval_x86_cmp xp_uge x y = leb y x
-eval_x86_cmp xp_eq x y = eqb x y
-eval_x86_cmp xp_ne x y = not (eqb x y)
-
--- Extracted x86-64 load/conversion extension kind (`movzbl`/`movl` vs `movsbl`/`movslq`).
-pub data X86ExtKind : Type 0 where
-  ext_zero ext_sign : X86ExtKind
-
-abbrev pub extend_u8_to_u32 : X86ExtKind → ℕ → ℕ
-extend_u8_to_u32 ext_zero b = b % U8_MOD
-extend_u8_to_u32 ext_sign b =
-  cond (ltb (b % U8_MOD) 128) (b % U8_MOD) (U32_MOD - U8_MOD + (b % U8_MOD))
-
-abbrev pub extend_u32_to_u64 : X86ExtKind → ℕ → ℕ
-extend_u32_to_u64 ext_zero v = v % U32_MOD
-extend_u32_to_u64 ext_sign v =
-  cond (ltb (v % U32_MOD) I32_SIGN_BIT) (v % U32_MOD) (U64_MOD - U32_MOD + (v % U32_MOD))
-
 -- ---------------------------------------------------------------------------
--- Scenario 1: scalar_convert_add(u32 a, u32 b) -> u64
+-- Exact Two's-Complement Arithmetic Helpers in ℕ
 -- ---------------------------------------------------------------------------
 
-abbrev pub llvm_scalar_convert_add : ℕ → ℕ → ℕ
-llvm_scalar_convert_add a b = (a + b) % U32_MOD
-
-abbrev pub x86_scalar_convert_add : X86ExtKind → Bool → ℕ → ℕ → ℕ
-x86_scalar_convert_add ext expr_ok a b =
-  cond expr_ok (extend_u32_to_u64 ext ((a + b) % U32_MOD)) U64_MOD
-
--- Negative control witness: sign-extending 0x80000000 differs from zero-extension!
-pub sign_ext_scalar_mismatch_witness :
-  eqb (extend_u32_to_u64 ext_sign I32_SIGN_BIT) (extend_u32_to_u64 ext_zero I32_SIGN_BIT) ≡ false
-sign_ext_scalar_mismatch_witness = refl
-
--- ---------------------------------------------------------------------------
--- Scenario 2: signed_add_checked(i32 a, i32 b, i32* out) -> i32 (0 / -1)
--- ---------------------------------------------------------------------------
-
--- Two's-complement 32-bit signed overflow predicate on unsigned bit patterns ua, ub < 2^32:
---   pos + pos -> neg  OR  neg + neg -> pos.
 abbrev pub is_neg32 : ℕ → Bool
 is_neg32 x = leb I32_SIGN_BIT (x % U32_MOD)
 
@@ -106,162 +64,114 @@ i32_add_signed_overflow ua ub =
   let sr = is_neg32 ((ua + ub) % U32_MOD) in
   (not sa && not sb && sr) || (sa && sb && not sr)
 
-pub record SignedCheckResult : Type 0 where
-  pub ret_val : ℕ
-  pub wrote : Bool
-  pub store_width : ℕ
-  pub stored_val : ℕ
+abbrev pub sext_bits : ℕ → ℕ → ℕ → ℕ
+sext_bits src_w dst_w v =
+  let m_src = 2 ^ src_w in
+  let m_dst = 2 ^ dst_w in
+  let half = 2 ^ (src_w - 1) in
+  let u = v % m_src in
+  cond (ltb u half) u (m_dst - m_src + u)
 
-abbrev pub llvm_signed_add_checked : ℕ → ℕ → SignedCheckResult
-llvm_signed_add_checked ua ub =
-  cond (i32_add_signed_overflow ua ub)
-    (record { ret_val = SENTINEL_OOB; wrote = false; store_width = 0; stored_val = 0 })
-    (record { ret_val = 0; wrote = true; store_width = 4; stored_val = (ua + ub) % U32_MOD })
-
-abbrev pub x86_signed_add_checked : ℕ → ℕ → ℕ → Bool → ℕ → ℕ → SignedCheckResult
-x86_signed_add_checked out_w ok_ret err_ret boundary_ok ua ub =
-  cond boundary_ok
-    (cond (i32_add_signed_overflow ua ub)
-      (record { ret_val = err_ret; wrote = false; store_width = 0; stored_val = 0 })
-      (record { ret_val = ok_ret; wrote = true; store_width = out_w; stored_val = (ua + ub) % U32_MOD }))
-    (record { ret_val = 999999; wrote = false; store_width = out_w; stored_val = 0 })
-
--- Signed boundary witnesses (INT32_MAX + 1 overflows; INT32_MIN + (-1) overflows; INT32_MIN + INT32_MAX = -1 is in-range).
-pub signed_max_plus_one_overflows :
-  i32_add_signed_overflow 2147483647 1 ≡ true
-signed_max_plus_one_overflows = refl
-
-pub signed_min_plus_neg_one_overflows :
-  i32_add_signed_overflow 2147483648 4294967295 ≡ true
-signed_min_plus_neg_one_overflows = refl
-
-pub signed_min_plus_max_safe :
-  i32_add_signed_overflow 2147483648 2147483647 ≡ false
-signed_min_plus_max_safe = refl
+-- Order-preserving bijection from signed w-bit two's-complement to unsigned [0, 2^w):
+-- signed_key w x = (x + 2^(w-1)) % 2^w.
+abbrev pub signed_key : ℕ → ℕ → ℕ
+signed_key w x = (x % (2 ^ w) + (2 ^ (w - 1))) % (2 ^ w)
 
 -- ---------------------------------------------------------------------------
--- Scenario 3: slice_lookup(ptr, len, idx) -> i32
+-- First-Class Shared LLVM-IR / x86-64 Symbolic Expression AST (`MExpr`)
 -- ---------------------------------------------------------------------------
 
-abbrev pub llvm_slice_lookup : ℕ → ℕ → ℕ → ℕ
-llvm_slice_lookup len idx byte_val =
-  cond (ltb idx len) (byte_val % U8_MOD) SENTINEL_OOB
+pub data MCmpPred : Type 0 where
+  mp_ult mp_ule mp_ugt mp_uge mp_eq mp_ne mp_slt mp_sle mp_sgt mp_sge : MCmpPred
 
-abbrev pub x86_slice_lookup : X86CmpPred → X86ExtKind → ℕ → Bool → ℕ → ℕ → ℕ → ℕ
-x86_slice_lookup pred ext oob_ret expr_ok len idx byte_val =
-  cond expr_ok
-    (cond (eval_x86_cmp pred idx len) (extend_u8_to_u32 ext byte_val) oob_ret)
-    0
+abbrev pub eval_mcmp : MCmpPred → ℕ → ℕ → ℕ → Bool
+eval_mcmp mp_ult w x y = ltb (x % (2 ^ w)) (y % (2 ^ w))
+eval_mcmp mp_ule w x y = leb (x % (2 ^ w)) (y % (2 ^ w))
+eval_mcmp mp_ugt w x y = ltb (y % (2 ^ w)) (x % (2 ^ w))
+eval_mcmp mp_uge w x y = leb (y % (2 ^ w)) (x % (2 ^ w))
+eval_mcmp mp_eq  w x y = eqb (x % (2 ^ w)) (y % (2 ^ w))
+eval_mcmp mp_ne  w x y = not (eqb (x % (2 ^ w)) (y % (2 ^ w)))
+eval_mcmp mp_slt w x y = ltb (signed_key w x) (signed_key w y)
+eval_mcmp mp_sle w x y = leb (signed_key w x) (signed_key w y)
+eval_mcmp mp_sgt w x y = ltb (signed_key w y) (signed_key w x)
+eval_mcmp mp_sge w x y = leb (signed_key w y) (signed_key w x)
 
--- Negative control witness: sign-extending byte 0xFF yields -1 (SENTINEL_OOB) instead of 255!
+pub data MExpr : Type 0 where
+  m_const : ℕ → MExpr
+  m_param : ℕ → MExpr                 -- ABI parameter index (0=rdi, 1=rsi, 2=rdx, ...)
+  m_field : ℕ → ℕ → MExpr             -- (param_idx, field_byte_offset)
+  m_mem   : ℕ → MExpr → MExpr         -- (region_id, index_expr)
+  m_call  : ℕ → MExpr → MExpr         -- (call_index, arg0_expr)
+  m_add m_sub m_mul : ℕ → MExpr → MExpr → MExpr
+  m_and m_or m_xor  : MExpr → MExpr → MExpr
+  m_zext  : ℕ → ℕ → MExpr → MExpr     -- (src_bits, dst_bits, val)
+  m_sext  : ℕ → ℕ → MExpr → MExpr     -- (src_bits, dst_bits, val)
+  m_trunc : ℕ → MExpr → MExpr         -- (dst_bits, val)
+  m_cmp   : MCmpPred → ℕ → MExpr → MExpr → MExpr
+  m_add_of : ℕ → MExpr → MExpr → MExpr
+  m_not   : MExpr → MExpr
+  m_andb  : MExpr → MExpr → MExpr
+  m_orb   : MExpr → MExpr → MExpr
+  m_ite   : MExpr → MExpr → MExpr → MExpr
+  m_undef : ℕ → MExpr                 -- distinct sentinel for uninitialized/poison values
+
+abbrev pub bit_of : Bool → ℕ
+bit_of b = cond b 1 0
+
+pub record MEnv : Type 0 where
+  pub param_val : ℕ → ℕ
+  pub field_val : ℕ → ℕ → ℕ
+  pub mem_val   : ℕ → ℕ → ℕ
+  pub call_val  : ℕ → ℕ → ℕ
+
+abbrev pub eval_mexpr : MExpr → MEnv → ℕ
+eval_mexpr (m_const n) env = n
+eval_mexpr (m_param i) env = env.param_val i
+eval_mexpr (m_field p off) env = env.field_val p off
+eval_mexpr (m_mem reg idx) env = env.mem_val reg (eval_mexpr idx env)
+eval_mexpr (m_call cid arg0) env = env.call_val cid (eval_mexpr arg0 env)
+eval_mexpr (m_add w l r) env = (eval_mexpr l env + eval_mexpr r env) % (2 ^ w)
+eval_mexpr (m_sub w l r) env = (eval_mexpr l env + (2 ^ w) - (eval_mexpr r env % (2 ^ w))) % (2 ^ w)
+eval_mexpr (m_mul w l r) env = (eval_mexpr l env * eval_mexpr r env) % (2 ^ w)
+eval_mexpr (m_and l r) env = bit_and (eval_mexpr l env) (eval_mexpr r env)
+eval_mexpr (m_or l r) env = bit_or (eval_mexpr l env) (eval_mexpr r env)
+eval_mexpr (m_xor l r) env = bit_xor (eval_mexpr l env) (eval_mexpr r env)
+eval_mexpr (m_zext src dst v) env = (eval_mexpr v env % (2 ^ src)) % (2 ^ dst)
+eval_mexpr (m_sext src dst v) env = sext_bits src dst (eval_mexpr v env)
+eval_mexpr (m_trunc dst v) env = eval_mexpr v env % (2 ^ dst)
+eval_mexpr (m_cmp p w l r) env = bit_of (eval_mcmp p w (eval_mexpr l env) (eval_mexpr r env))
+eval_mexpr (m_add_of w l r) env = bit_of (i32_add_signed_overflow (eval_mexpr l env) (eval_mexpr r env))
+eval_mexpr (m_not v) env = bit_of (eqb (eval_mexpr v env) 0)
+eval_mexpr (m_andb l r) env = bit_of (not (eqb (eval_mexpr l env) 0) && not (eqb (eval_mexpr r env) 0))
+eval_mexpr (m_orb l r) env = bit_of (not (eqb (eval_mexpr l env) 0) || not (eqb (eval_mexpr r env) 0))
+eval_mexpr (m_ite c t f) env = cond (not (eqb (eval_mexpr c env) 0)) (eval_mexpr t env) (eval_mexpr f env)
+eval_mexpr (m_undef tag) env = U64_MOD + 1 + tag
+
+-- Negative control witnesses:
+-- 1. Sign-extending 0x80000000 (u32->u64) differs from zero-extending!
+pub sign_ext_scalar_mismatch_witness :
+  eqb (sext_bits 32 64 I32_SIGN_BIT) (I32_SIGN_BIT % U32_MOD) ≡ false
+sign_ext_scalar_mismatch_witness = refl
+
+-- 2. Sign-extending byte 0xFF (movsbl) differs from zero-extending (movzbl)!
 pub movsbl_byte_ff_mismatch_witness :
-  eqb (extend_u8_to_u32 ext_sign 255) (extend_u8_to_u32 ext_zero 255) ≡ false
+  eqb (sext_bits 8 32 255) 255 ≡ false
 movsbl_byte_ff_mismatch_witness = refl
 
--- ---------------------------------------------------------------------------
--- Scenario 4: buf_append(ByteBuf* b, u8 val) -> bool
--- ---------------------------------------------------------------------------
+-- 3. Universal signed 32-bit overflow equivalence across ALL three compiler lowerings:
+--    (a) O0 wide range check: wide <s -2^31 || wide >s 2^31-1
+--    (b) O2 round-trip check: sext32to64(trunc32(wide)) != wide
+--    (c) Rust O2 x86 OF flag: i32_add_signed_overflow a b
+pub signed32_wide_range_eq_of :
+  (a b : ℕ) → a < U32_MOD → b < U32_MOD →
+  let wide = (sext_bits 32 64 a + sext_bits 32 64 b) % U64_MOD in
+  (eval_mcmp mp_slt 64 wide 18446744071562067968 || eval_mcmp mp_sgt 64 wide 2147483647)
+    ≡ i32_add_signed_overflow a b
+signed32_wide_range_eq_of a b ha hb = grind_qf
 
-pub record X86BufResult : Type 0 where
-  pub ok : Bool
-  pub next_len : ℕ
-  pub cap : ℕ
-  pub wrote : Bool
-  pub write_offset : ℕ
-  pub write_val : ℕ
-  pub byte_store_width : ℕ
-  pub len_store_width : ℕ
-
-abbrev pub llvm_buf_append : ℕ → ℕ → ℕ → X86BufResult
-llvm_buf_append len cap val =
-  cond (ltb len cap)
-    (record {
-      ok = true;
-      next_len = (len + 1) % U64_MOD;
-      cap = cap;
-      wrote = true;
-      write_offset = len;
-      write_val = val % U8_MOD;
-      byte_store_width = 1;
-      len_store_width = 8
-    })
-    (record {
-      ok = false;
-      next_len = len;
-      cap = cap;
-      wrote = false;
-      write_offset = 0;
-      write_val = 0;
-      byte_store_width = 0;
-      len_store_width = 0
-    })
-
-abbrev pub x86_buf_append : X86CmpPred → ℕ → ℕ → Bool → ℕ → ℕ → ℕ → X86BufResult
-x86_buf_append pred byte_w len_w expr_ok len cap val =
-  cond expr_ok
-    (cond (eval_x86_cmp pred len cap)
-      (record {
-        ok = true;
-        next_len = (len + 1) % U64_MOD;
-        cap = cap;
-        wrote = true;
-        write_offset = len;
-        write_val = val % U8_MOD;
-        byte_store_width = byte_w;
-        len_store_width = len_w
-      })
-      (record {
-        ok = false;
-        next_len = len;
-        cap = cap;
-        wrote = false;
-        write_offset = 0;
-        write_val = 0;
-        byte_store_width = 0;
-        len_store_width = 0
-      }))
-    (record {
-      ok = false;
-      next_len = 0;
-      cap = 0;
-      wrote = false;
-      write_offset = 0;
-      write_val = 0;
-      byte_store_width = byte_w;
-      len_store_width = len_w
-    })
-
--- ---------------------------------------------------------------------------
--- Scenario 5: spill_and_call(u64 a, u64 b, u64 c) -> u64
--- ---------------------------------------------------------------------------
-
-pub record SpillCallResult : Type 0 where
-  pub call0_arg : ℕ
-  pub call1_arg : ℕ
-  pub ret_val : ℕ
-  pub callee_saved_ok : Bool
-
-abbrev pub llvm_spill_and_call : ℕ → ℕ → ℕ → ℕ → ℕ → SpillCallResult
-llvm_spill_and_call a b c r0 r1 =
-  record {
-    call0_arg = (a + b) % U64_MOD;
-    call1_arg = (b + c) % U64_MOD;
-    ret_val = (r0 + r1 + a + c) % U64_MOD;
-    callee_saved_ok = true
-  }
-
-abbrev pub x86_spill_and_call : Bool → Bool → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → SpillCallResult
-x86_spill_and_call calls_ok expr_ok csm a b c r0 r1 =
-  cond (calls_ok && expr_ok)
-    (record {
-      call0_arg = (a + b) % U64_MOD;
-      call1_arg = (b + c) % U64_MOD;
-      ret_val = (r0 + r1 + a + c) % U64_MOD;
-      callee_saved_ok = abi_callee_saved_ok csm
-    })
-    (record {
-      call0_arg = 0;
-      call1_arg = 0;
-      ret_val = 0;
-      callee_saved_ok = false
-    })
+pub signed32_roundtrip_eq_of :
+  (a b : ℕ) → a < U32_MOD → b < U32_MOD →
+  let wide = (sext_bits 32 64 a + sext_bits 32 64 b) % U64_MOD in
+  eval_mcmp mp_ne 64 (sext_bits 32 64 (wide % U32_MOD)) wide
+    ≡ i32_add_signed_overflow a b
+signed32_roundtrip_eq_of a b ha hb = grind_qf

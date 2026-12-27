@@ -112,6 +112,8 @@ class MemOp(Operand):
     bits: int  # memory access width in bits (8, 16, 32, 64; 0 for LEA address-only)
     rip_relative: bool = False
     rip_next: int | None = None  # offset of next instruction when rip_relative=True
+    disp_offset: int | None = None  # byte offset of disp32 field in function when rip_relative=True
+    disp_width: int = 0
 
 
 @dataclass(frozen=True)
@@ -119,6 +121,8 @@ class RelOp(Operand):
     target: int  # byte offset within function
     disp: int  # signed relative displacement
     bits: int  # 8 or 32
+    rel_offset: int = 0  # byte offset of rel8/rel32 displacement field in function
+    rel_width: int = 0  # 1 or 4 bytes
 
 
 @dataclass(frozen=True)
@@ -276,9 +280,13 @@ def _decode_modrm(
         return reg, MemOp(base=base_reg, index=index_reg, scale=scale, disp=disp, bits=eff_mem_bits)
 
     if mod == 0 and rm_low == 5:
+        disp_off = cur.pos
         disp = cur.i32()
         # rip_next will be filled in once the full instruction length is known
-        return reg, MemOp(base=None, index=None, scale=1, disp=disp, bits=eff_mem_bits, rip_relative=True)
+        return reg, MemOp(
+            base=None, index=None, scale=1, disp=disp, bits=eff_mem_bits,
+            rip_relative=True, disp_offset=disp_off, disp_width=4,
+        )
 
     base_reg = REGS_64[rm]
     if mod == 0:
@@ -303,6 +311,8 @@ def _finalize_rip_relative(operands: tuple[Operand, ...], next_offset: int) -> t
                     bits=op.bits,
                     rip_relative=True,
                     rip_next=next_offset,
+                    disp_offset=op.disp_offset,
+                    disp_width=op.disp_width,
                 )
             )
         else:
@@ -449,9 +459,12 @@ def _decode_one(cur: _ByteCursor) -> DecodedInstruction:
             reg_idx, rm_op = _decode_modrm(cur, rex_r=rex_r, rex_x=rex_x, rex_b=rex_b, has_rex=has_rex, rm_bits=op_bits)
             return finish("cmovcc", (_reg_op(reg_idx, op_bits, has_rex), rm_op), op_bits, cond=cond, feature="cmov")
         if 0x80 <= op2 <= 0x8F:
+            if has_66:
+                raise DecodeError(f"0x66 prefix on jcc rel32 unsupported at 0x{start:x}", offset=start)
             cond = COND_CODES[op2 - 0x80]
+            rel_off = cur.pos
             disp = cur.i32()
-            return finish("jcc", (RelOp(target=cur.pos + disp, disp=disp, bits=32),), 0, cond=cond)
+            return finish("jcc", (RelOp(target=cur.pos + disp, disp=disp, bits=32, rel_offset=rel_off, rel_width=4),), 0, cond=cond)
         if 0x90 <= op2 <= 0x9F:
             cond = COND_CODES[op2 - 0x90]
             _reg, rm_op = _decode_modrm(cur, rex_r=rex_r, rex_x=rex_x, rex_b=rex_b, has_rex=has_rex, rm_bits=8)
@@ -517,9 +530,13 @@ def _decode_one(cur: _ByteCursor) -> DecodedInstruction:
 
     # push imm32 / push imm8
     if op == 0x68:
+        if has_66:
+            raise DecodeError(f"16-bit push imm unsupported at 0x{start:x}", offset=start)
         imm = cur.i32()
         return finish("push", (ImmOp(imm, 32, signed=True),), 64)
     if op == 0x6A:
+        if has_66:
+            raise DecodeError(f"16-bit push imm8 unsupported at 0x{start:x}", offset=start)
         imm = cur.i8()
         return finish("push", (ImmOp(imm, 8, signed=True),), 64)
 
@@ -535,9 +552,12 @@ def _decode_one(cur: _ByteCursor) -> DecodedInstruction:
 
     # jcc rel8
     if 0x70 <= op <= 0x7F:
+        if has_66:
+            raise DecodeError(f"0x66 prefix on jcc rel8 unsupported at 0x{start:x}", offset=start)
         cond = COND_CODES[op - 0x70]
+        rel_off = cur.pos
         disp = cur.i8()
-        return finish("jcc", (RelOp(target=cur.pos + disp, disp=disp, bits=8),), 0, cond=cond)
+        return finish("jcc", (RelOp(target=cur.pos + disp, disp=disp, bits=8, rel_offset=rel_off, rel_width=1),), 0, cond=cond)
 
     # Group 1 ALU with immediate: 0x80 (r/m8, imm8), 0x81 (r/m, imm16/32), 0x83 (r/m, imm8 sign-ext)
     if op in (0x80, 0x81, 0x83):
@@ -630,6 +650,8 @@ def _decode_one(cur: _ByteCursor) -> DecodedInstruction:
 
     # ret
     if op == 0xC3:
+        if has_66:
+            raise DecodeError(f"0x66 prefix on ret unsupported at 0x{start:x}", offset=start)
         return finish("ret", (), 0)
 
     # mov r/m, imm
@@ -648,18 +670,29 @@ def _decode_one(cur: _ByteCursor) -> DecodedInstruction:
 
     # leave
     if op == 0xC9:
+        if has_66:
+            raise DecodeError(f"0x66 prefix on leave unsupported at 0x{start:x}", offset=start)
         return finish("leave", (), 64)
 
     # call rel32 / jmp rel32 / jmp rel8
     if op == 0xE8:
+        if has_66:
+            raise DecodeError(f"0x66 prefix on call rel32 unsupported at 0x{start:x}", offset=start)
+        rel_off = cur.pos
         disp = cur.i32()
-        return finish("call", (RelOp(target=cur.pos + disp, disp=disp, bits=32),), 64)
+        return finish("call", (RelOp(target=cur.pos + disp, disp=disp, bits=32, rel_offset=rel_off, rel_width=4),), 64)
     if op == 0xE9:
+        if has_66:
+            raise DecodeError(f"0x66 prefix on jmp rel32 unsupported at 0x{start:x}", offset=start)
+        rel_off = cur.pos
         disp = cur.i32()
-        return finish("jmp", (RelOp(target=cur.pos + disp, disp=disp, bits=32),), 0)
+        return finish("jmp", (RelOp(target=cur.pos + disp, disp=disp, bits=32, rel_offset=rel_off, rel_width=4),), 0)
     if op == 0xEB:
+        if has_66:
+            raise DecodeError(f"0x66 prefix on jmp rel8 unsupported at 0x{start:x}", offset=start)
+        rel_off = cur.pos
         disp = cur.i8()
-        return finish("jmp", (RelOp(target=cur.pos + disp, disp=disp, bits=8),), 0)
+        return finish("jmp", (RelOp(target=cur.pos + disp, disp=disp, bits=8, rel_offset=rel_off, rel_width=1),), 0)
 
     # Group 3: 0xF6 (8-bit) / 0xF7 (16/32/64-bit)
     if op in (0xF6, 0xF7):
@@ -693,6 +726,8 @@ def _decode_one(cur: _ByteCursor) -> DecodedInstruction:
         # Peek ModR/M reg bits to know operand width (call/jmp/push default to 64-bit in 64-bit mode!)
         modrm_peek = cur.peek()
         subop = (modrm_peek >> 3) & 7
+        if has_66 and subop in (2, 4, 6):
+            raise DecodeError(f"0x66 prefix on 0xFF /{subop} (call/jmp/push) unsupported at 0x{start:x}", offset=start)
         width = 64 if subop in (2, 4, 6) else op_bits
         reg_idx, rm_op = _decode_modrm(cur, rex_r=rex_r, rex_x=rex_x, rex_b=rex_b, has_rex=has_rex, rm_bits=width)
         subop = reg_idx & 7
@@ -745,15 +780,50 @@ def decode_function_bytes(
         if matching:
             idx, reloc = matching[0]
             attached_ids.add(idx)
-            # Only relocation-bearing instructions (call/jmp/rip-relative mem) may carry relocations
-            has_rip_mem = any(isinstance(o, MemOp) and o.rip_relative for o in insn.operands)
-            has_rel = any(isinstance(o, RelOp) for o in insn.operands)
-            if not (has_rip_mem or has_rel):
+            # Reject ANY relocation attached to conditional branch `jcc`!
+            if insn.mnemonic == "jcc":
+                raise DecodeError(
+                    f"ELF relocation {reloc.r_type_name} on conditional branch jcc at 0x{insn.offset:x} is unsupported",
+                    offset=insn.offset,
+                )
+            # Only relocation-bearing operands (RelOp or RIP-relative MemOp) may carry relocations,
+            # and the relocation's byte offset & patch width MUST match that exact operand field!
+            rip_mem = next((o for o in insn.operands if isinstance(o, MemOp) and o.rip_relative), None)
+            rel_op = next((o for o in insn.operands if isinstance(o, RelOp)), None)
+            if rip_mem is not None:
+                expected_off = rip_mem.disp_offset
+                expected_w = rip_mem.disp_width
+            elif rel_op is not None:
+                expected_off = rel_op.rel_offset
+                expected_w = rel_op.rel_width
+            else:
                 raise DecodeError(
                     f"ELF relocation {reloc.r_type_name} attached to non-relocatable instruction "
                     f"{insn.mnemonic!r} at 0x{insn.offset:x}",
                     offset=insn.offset,
                 )
+            if reloc.offset_in_function != expected_off or reloc.patch_width != expected_w:
+                raise DecodeError(
+                    f"ELF relocation {reloc.r_type_name} at offset 0x{reloc.offset_in_function:x} "
+                    f"(width={reloc.patch_width}) does not match operand field "
+                    f"(offset=0x{expected_off:x}, width={expected_w}) of {insn.mnemonic!r} at 0x{insn.offset:x}",
+                    offset=insn.offset,
+                )
+            # Enforce exact PC-relative addend = -(insn.next_offset - reloc.offset_in_function)
+            if reloc.r_type_name in (
+                "R_X86_64_PLT32",
+                "R_X86_64_PC32",
+                "R_X86_64_GOTPCREL",
+                "R_X86_64_GOTPCRELX",
+                "R_X86_64_REX_GOTPCRELX",
+            ):
+                expected_addend = -(insn.next_offset - reloc.offset_in_function)
+                if reloc.addend != expected_addend:
+                    raise DecodeError(
+                        f"unexpected PC-relative relocation addend {reloc.addend} (expected {expected_addend}) "
+                        f"for {reloc.r_type_name}->{reloc.symbol_name!r} at 0x{insn.offset:x}",
+                        offset=insn.offset,
+                    )
         insns.append(
             DecodedInstruction(
                 offset=insn.offset,

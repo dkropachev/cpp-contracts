@@ -120,6 +120,7 @@ class XPtr(XExpr):
     region: str  # e.g. "param:0", "field_ptr:param:0@0", "rodata:..."
     offset: XExpr
     nonnull_kind: str = "none"  # "always" | "guarded_slice" | "guarded_buf_data" | "none"
+    guard_rhs: XExpr | None = None  # exact upper bound (len or cap) required to justify nonnullness
 
 
 @dataclass(frozen=True)
@@ -370,9 +371,19 @@ def _add_expr(lhs: XExpr, rhs: XExpr, bits: int) -> XExpr:
         signed = rhs.value - (1 << 64) if rhs.value >= (1 << 63) else rhs.value
         return XStackPtr(lhs.delta + signed)
     if isinstance(lhs, XPtr) and bits == 64:
-        return XPtr(region=lhs.region, offset=_add_expr(lhs.offset, rhs, 64), nonnull_kind=lhs.nonnull_kind)
+        return XPtr(
+            region=lhs.region,
+            offset=_add_expr(lhs.offset, rhs, 64),
+            nonnull_kind=lhs.nonnull_kind,
+            guard_rhs=lhs.guard_rhs,
+        )
     if isinstance(rhs, XPtr) and bits == 64:
-        return XPtr(region=rhs.region, offset=_add_expr(rhs.offset, lhs, 64), nonnull_kind=rhs.nonnull_kind)
+        return XPtr(
+            region=rhs.region,
+            offset=_add_expr(rhs.offset, lhs, 64),
+            nonnull_kind=rhs.nonnull_kind,
+            guard_rhs=rhs.guard_rhs,
+        )
     if isinstance(lhs, XConst) and isinstance(rhs, XConst):
         return XConst((lhs.value + rhs.value) & _mask(bits), bits)
     if isinstance(rhs, XConst) and rhs.value == 0:
@@ -525,39 +536,38 @@ def _cond_is_statically(cond: XCond, path_conds: tuple[XCond, ...]) -> bool | No
         proven_nonnull = False
         if ptr.nonnull_kind == "always":
             proven_nonnull = True
-        elif ptr.nonnull_kind == "guarded_slice":
-            # Proven nonnull if path has `idx <u len` (or `len >u idx`)
+        elif ptr.nonnull_kind in ("guarded_slice", "guarded_buf_data") and ptr.guard_rhs is not None:
+            # Proven nonnull ONLY if active path proves `ptr.offset <u ptr.guard_rhs` at 64 bits!
             for pc in path_conds:
-                if (pc.pred == "ult" and pc.lhs == ptr.offset) or (pc.pred == "ugt" and pc.rhs == ptr.offset):
+                if pc.bits != 64:
+                    continue
+                if pc.pred == "ult" and pc.lhs == ptr.offset and pc.rhs == ptr.guard_rhs:
                     proven_nonnull = True
                     break
-        elif ptr.nonnull_kind == "guarded_buf_data":
-            # Proven nonnull if path has `len <u cap` (or `cap >u len`)
-            for pc in path_conds:
-                if (pc.pred == "ult" and pc.lhs == ptr.offset) or (pc.pred == "ugt" and pc.rhs == ptr.offset):
+                if pc.pred == "ugt" and pc.rhs == ptr.offset and pc.lhs == ptr.guard_rhs:
                     proven_nonnull = True
                     break
         if proven_nonnull:
             return cond.pred == "ne"
 
     # 4. Unsigned add non-overflow discharge (Rust -O0 `buf_append` checks `(len + 1) <u len`):
-    #    If path already proves `x <u cap` (for any u64 `cap <= 2^64 - 1`), then `x + 1 <= cap < 2^64`,
-    #    so `(x + 1) mod 2^64 = x + 1 > x`, hence `(x + 1) <u x` is FALSE and `add_cf(x, 1)` is FALSE!
-    if cond.pred in ("ult", "uge") and isinstance(cond.lhs, XBinOp) and cond.lhs.op == "add":
+    #    If path already proves `x <u cap` AT THE EXACT SAME BIT WIDTH `cond.bits`, then
+    #    `x + 1 <= cap < 2^W`, so `(x + 1) mod 2^W = x + 1 > x`, hence `(x + 1) <u x` is FALSE!
+    if cond.pred in ("ult", "uge") and isinstance(cond.lhs, XBinOp) and cond.lhs.op == "add" and cond.lhs.bits == cond.bits:
         if cond.lhs.lhs == cond.rhs and isinstance(cond.lhs.rhs, XConst) and cond.lhs.rhs.value == 1:
             x = cond.rhs
             for pc in path_conds:
-                if (pc.pred == "ult" and pc.lhs == x) or (pc.pred == "ugt" and pc.rhs == x):
+                if pc.bits == cond.bits and ((pc.pred == "ult" and pc.lhs == x) or (pc.pred == "ugt" and pc.rhs == x)):
                     return cond.pred == "uge"
         if cond.lhs.rhs == cond.rhs and isinstance(cond.lhs.lhs, XConst) and cond.lhs.lhs.value == 1:
             x = cond.rhs
             for pc in path_conds:
-                if (pc.pred == "ult" and pc.lhs == x) or (pc.pred == "ugt" and pc.rhs == x):
+                if pc.bits == cond.bits and ((pc.pred == "ult" and pc.lhs == x) or (pc.pred == "ugt" and pc.rhs == x)):
                     return cond.pred == "uge"
     if cond.pred in ("add_cf", "add_ncf") and isinstance(cond.rhs, XConst) and cond.rhs.value == 1:
         x = cond.lhs
         for pc in path_conds:
-            if (pc.pred == "ult" and pc.lhs == x) or (pc.pred == "ugt" and pc.rhs == x):
+            if pc.bits == cond.bits and ((pc.pred == "ult" and pc.lhs == x) or (pc.pred == "ugt" and pc.rhs == x)):
                 return cond.pred == "add_ncf"
 
     return None
@@ -574,7 +584,8 @@ class X86ParamSpec:
     bits: int  # 8, 16, 32, 64
     is_pointer: bool = False
     nonnull_kind: str = "none"  # "always" | "guarded_slice" | "guarded_buf_data" | "none"
-    struct_pointer_fields: dict[int, str] = field(default_factory=dict)  # offset -> nonnull_kind of loaded ptr
+    guard_param_index: int | None = None  # param index holding slice len for guarded_slice
+    struct_pointer_fields: dict[int, tuple[str, int | None]] = field(default_factory=dict)  # offset -> (nonnull_kind, cap_field_offset)
 
 
 @dataclass(frozen=True)
@@ -636,7 +647,23 @@ def _initial_state(cfg: X86ExecConfig) -> _State:
     for idx, p in enumerate(cfg.params):
         reg = ABI_ARG_REGS[idx]
         if p.is_pointer:
-            regs[reg] = XPtr(region=f"param:{idx}", offset=XConst(0, 64), nonnull_kind=p.nonnull_kind)
+            guard_rhs: XExpr | None = None
+            if p.guard_param_index is not None and p.guard_param_index < len(cfg.params):
+                gp = cfg.params[p.guard_param_index]
+                guard_rhs = XParam(index=p.guard_param_index, name=gp.name, bits=gp.bits, reg=ABI_ARG_REGS[p.guard_param_index])
+            regs[reg] = XPtr(
+                region=f"param:{idx}",
+                offset=XConst(0, 64),
+                nonnull_kind=p.nonnull_kind,
+                guard_rhs=guard_rhs,
+            )
+        elif p.bits < 64:
+            # System V AMD64 ABI leaves upper (64 - p.bits) bits of sub-64-bit arg registers UNDEFINED!
+            regs[reg] = XPartialMerge(
+                upper=XUndefReg(f"{reg}_upper"),
+                low=XParam(index=idx, name=p.name, bits=p.bits, reg=reg),
+                low_bits=p.bits,
+            )
         else:
             regs[reg] = XParam(index=idx, name=p.name, bits=p.bits, reg=reg)
     return _State(
@@ -657,7 +684,9 @@ def _initial_state(cfg: X86ExecConfig) -> _State:
 def _read_reg(st: _State, op: RegOp) -> XExpr:
     if op.canonical in ABI_ARG_REGS:
         val_check = st.regs[op.canonical]
-        if isinstance(val_check, (XParam, XPtr)):
+        if isinstance(val_check, (XParam, XPtr)) or (
+            isinstance(val_check, XPartialMerge) and isinstance(val_check.low, XParam)
+        ):
             st.used_arg_regs.add(op.canonical)
     raw = st.regs[op.canonical]
     if op.high_byte:
@@ -667,6 +696,14 @@ def _read_reg(st: _State, op: RegOp) -> XExpr:
     if op.bits == 64:
         return raw
     return _trunc(raw, op.bits)
+
+
+def _prune_stack_below_red_zone(st: _State) -> None:
+    """Invalidate stack slots that fall below the 128-byte System V red zone when rsp rises."""
+    rsp_d = _stack_rsp_delta(st)
+    for k in list(st.stack.keys()):
+        if k < rsp_d - 128:
+            del st.stack[k]
 
 
 def _write_reg(st: _State, op: RegOp, val: XExpr) -> None:
@@ -682,6 +719,8 @@ def _write_reg(st: _State, op: RegOp, val: XExpr) -> None:
         st.regs[op.canonical] = XPartialMerge(upper=st.regs[op.canonical], low=_trunc(val, op.bits), low_bits=op.bits)
     else:
         raise X86UnsupportedError(f"unsupported register width {op.bits}")
+    if op.canonical == "rsp":
+        _prune_stack_below_red_zone(st)
 
 
 def _eval_mem_addr(st: _State, mem: MemOp, insn: DecodedInstruction) -> XExpr:
@@ -738,6 +777,11 @@ def _stack_store(st: _State, off: int, width_bytes: int, val: XExpr) -> None:
 
 
 def _stack_load(st: _State, off: int, width_bytes: int) -> XExpr:
+    rsp_d = _stack_rsp_delta(st)
+    if off + width_bytes > 0:
+        raise X86ViolationError(f"stack load at [{off}, {off + width_bytes}) reads caller return address or frame")
+    if off < rsp_d - 128:
+        raise X86ViolationError(f"stack load at {off} reads below 128-byte red zone (rsp_delta={rsp_d})")
     if off in st.stack:
         stored_w, stored_v = st.stack[off]
         if stored_w == width_bytes:
@@ -767,22 +811,40 @@ def _read_mem(
     if isinstance(addr, XStackPtr):
         return _stack_load(st, addr.delta, width_bytes)
     if isinstance(addr, XPtr):
-        # Check store-to-load forwarding for constant struct field offsets
+        # Check store-to-load forwarding with strict overlap & width checks!
         if isinstance(addr.offset, XConst):
-            key = (addr.region, addr.offset.value)
-            if key in st.ext_mem_overrides:
-                sw, sv = st.ext_mem_overrides[key]
-                if sw == width_bytes:
-                    return sv
+            off = addr.offset.value
+            overlapping = [
+                (k_off, sw, sv)
+                for (reg, k_off), (sw, sv) in st.ext_mem_overrides.items()
+                if reg == addr.region and not (k_off + sw <= off or off + width_bytes <= k_off)
+            ]
+            if overlapping:
+                if len(overlapping) == 1 and overlapping[0][0] == off:
+                    _k_off, sw, sv = overlapping[0]
+                    if sw == width_bytes:
+                        return sv
+                    if sw > width_bytes:
+                        return _trunc(sv, width_bytes * 8)
+                raise X86ViolationError(
+                    f"overlapping or mismatched-width load ({width_bytes}B) after store at "
+                    f"{addr.region}@{off} (0x{insn.offset:x})"
+                )
             # Check if loading a pointer field from a struct parameter (e.g. b->ptr at param:0@0)
             if addr.region.startswith("param:") and width_bytes == 8:
                 pidx = int(addr.region.split(":")[1])
-                if pidx < len(cfg.params) and addr.offset.value in cfg.params[pidx].struct_pointer_fields:
-                    nn = cfg.params[pidx].struct_pointer_fields[addr.offset.value]
-                    fld = XFieldLoad(addr.region, addr.offset.value, width_bytes, signed=signed)
+                if pidx < len(cfg.params) and off in cfg.params[pidx].struct_pointer_fields:
+                    nn, cap_off = cfg.params[pidx].struct_pointer_fields[off]
+                    guard_rhs = XFieldLoad(addr.region, cap_off, 8, signed=False) if cap_off is not None else None
+                    fld = XFieldLoad(addr.region, off, width_bytes, signed=signed)
                     st.loads.append(fld)
-                    return XPtr(region=f"field_ptr:{addr.region}@{addr.offset.value}", offset=XConst(0, 64), nonnull_kind=nn)
-            fld = XFieldLoad(addr.region, addr.offset.value, width_bytes, signed=signed)
+                    return XPtr(
+                        region=f"field_ptr:{addr.region}@{off}",
+                        offset=XConst(0, 64),
+                        nonnull_kind=nn,
+                        guard_rhs=guard_rhs,
+                    )
+            fld = XFieldLoad(addr.region, off, width_bytes, signed=signed)
             st.loads.append(fld)
             return fld
         ld = XMemLoad(region=addr.region, offset=addr.offset, width_bytes=width_bytes, signed=signed)
@@ -807,7 +869,18 @@ def _write_mem(st: _State, mem: MemOp, insn: DecodedInstruction, val: XExpr) -> 
         )
         st.stores.append(eff)
         if isinstance(addr.offset, XConst):
-            st.ext_mem_overrides[(addr.region, addr.offset.value)] = (width_bytes, eff.value)
+            off = addr.offset.value
+            # Invalidate ALL overlapping cached stores in this region before recording new store
+            for key in [
+                k for k, (sw, _) in st.ext_mem_overrides.items()
+                if k[0] == addr.region and not (k[1] + sw <= off or off + width_bytes <= k[1])
+            ]:
+                del st.ext_mem_overrides[key]
+            st.ext_mem_overrides[(addr.region, off)] = (width_bytes, eff.value)
+        else:
+            # Dynamic store invalidates all cached constant-offset overrides in the region
+            for key in [k for k in st.ext_mem_overrides if k[0] == addr.region]:
+                del st.ext_mem_overrides[key]
         return
     raise X86ViolationError(f"memory store to non-pointer address {addr!r} at 0x{insn.offset:x}")
 
@@ -900,17 +973,19 @@ def explore_x86_64_cfg(decoded: DecodedFunction, cfg: X86ExecConfig) -> X86Symbo
                 continue
 
             if m == "jcc":
+                if insn.relocation is not None:
+                    raise X86UnsupportedError(f"relocated conditional branch jcc at 0x{pc:x} is unsupported")
                 assert insn.cond is not None
                 rel = insn.operands[0]
                 assert isinstance(rel, RelOp)
                 cond = _eval_flags_to_cond(st.flags, insn.cond)
                 static_truth = _cond_is_statically(cond, tuple(st.conditions))
                 if static_truth is True:
-                    st.conditions.append(cond)
+                    # Guard is already proved statically true under active path conditions; no redundant guard needed
                     pc = rel.target
                     continue
                 if static_truth is False:
-                    st.conditions.append(_negate_cond(cond))
+                    # Guard is already proved statically false (dead branch pruned)
                     pc = insn.next_offset
                     continue
                 # Fork BOTH taken and fallthrough paths!
@@ -950,6 +1025,11 @@ def explore_x86_64_cfg(decoded: DecodedFunction, cfg: X86ExecConfig) -> X86Symbo
             if m in ("call", "call_ind"):
                 sym, reloc_kind = _resolve_call_target(st, insn)
                 rsp_d = _stack_rsp_delta(st)
+                if rsp_d > 0:
+                    raise X86ViolationError(
+                        f"System V AMD64 ABI violation: positive rsp_delta={rsp_d} at call to {sym!r} "
+                        f"clobbers caller return address / stack frame (0x{pc:x})"
+                    )
                 aligned = (8 + rsp_d) % 16 == 0
                 # Check Rust panic helper!
                 if RUST_PANIC_SYMBOL_RE.match(sym):
@@ -977,10 +1057,11 @@ def explore_x86_64_cfg(decoded: DecodedFunction, cfg: X86ExecConfig) -> X86Symbo
                         stack_aligned_16=aligned,
                     )
                 )
-                # Clobber red zone below current rsp, all caller-saved registers, and rflags!
+                # Clobber red zone below current rsp, all external memory overrides, all caller-saved registers, and rflags!
                 for k in list(st.stack.keys()):
                     if k < rsp_d:
                         del st.stack[k]
+                st.ext_mem_overrides.clear()
                 for r in ABI_CALLER_SAVED:
                     st.regs[r] = XUndefReg(r)
                 st.regs["rax"] = XCallResult(call_index=call_idx, symbol=sym, args=call_args, bits=64)
@@ -1000,6 +1081,7 @@ def explore_x86_64_cfg(decoded: DecodedFunction, cfg: X86ExecConfig) -> X86Symbo
                 cur_rsp = _stack_rsp_delta(st)
                 val = _stack_load(st, cur_rsp, 8)
                 st.regs["rsp"] = XStackPtr(cur_rsp + 8)
+                _prune_stack_below_red_zone(st)
                 _write_operand(st, insn.operands[0], insn, val)
                 pc = insn.next_offset
                 continue
@@ -1009,6 +1091,7 @@ def explore_x86_64_cfg(decoded: DecodedFunction, cfg: X86ExecConfig) -> X86Symbo
                 cur_rsp = _stack_rsp_delta(st)
                 st.regs["rbp"] = _stack_load(st, cur_rsp, 8)
                 st.regs["rsp"] = XStackPtr(cur_rsp + 8)
+                _prune_stack_below_red_zone(st)
                 pc = insn.next_offset
                 continue
 
@@ -1043,17 +1126,29 @@ def explore_x86_64_cfg(decoded: DecodedFunction, cfg: X86ExecConfig) -> X86Symbo
             if m == "lea":
                 mem = insn.operands[1]
                 assert isinstance(mem, MemOp)
-                addr = _eval_mem_addr(st, mem, insn)
                 dst = insn.operands[0]
                 assert isinstance(dst, RegOp)
                 if dst.bits == 32:
-                    # 32-bit LEA (e.g. `leal (%rdi,%rsi), %eax`) computes 32-bit wrapping sum and zero-extends to 64-bit!
-                    if isinstance(addr, XBinOp) and addr.op == "add" and addr.bits == 64:
-                        res32 = _add_expr(_trunc(addr.lhs, 32), _trunc(addr.rhs, 32), 32)
-                    else:
-                        res32 = _trunc(addr, 32)
+                    # 32-bit LEA (e.g. `leal (%rdi,%rsi), %eax`) depends ONLY on the low 32 bits of base/index
+                    # and zero-extends the 32-bit result to 64 bits!
+                    if mem.rip_relative:
+                        raise X86UnsupportedError(f"32-bit RIP-relative LEA at 0x{pc:x}")
+                    parts32: list[XExpr] = []
+                    if mem.base is not None:
+                        parts32.append(_read_reg(st, RegOp(mem.base, mem.base, 32)))
+                    if mem.index is not None:
+                        idx32 = _read_reg(st, RegOp(mem.index, mem.index, 32))
+                        if mem.scale != 1:
+                            idx32 = XBinOp("mul", 32, idx32, XConst(mem.scale, 32))
+                        parts32.append(idx32)
+                    if mem.disp != 0 or not parts32:
+                        parts32.append(XConst(mem.disp & _mask(32), 32))
+                    res32 = parts32[0]
+                    for part in parts32[1:]:
+                        res32 = _add_expr(res32, part, 32)
                     _write_reg(st, dst, res32)
                 else:
+                    addr = _eval_mem_addr(st, mem, insn)
                     _write_reg(st, dst, addr)
                 pc = insn.next_offset
                 continue

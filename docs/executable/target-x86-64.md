@@ -91,13 +91,13 @@ real `clang++`/`rustc` object code:
 
 | Module | Responsibility |
 | --- | --- |
-| `elf_obj.py` | Raw-byte ELF64/x86-64 `ET_REL` parser (headers, sections, `.symtab`, `.text`/`.text.<fn>`, `SHT_RELA`, `.rodata*`, `.note.GNU-stack` NX enforcement, W^X rejection, `.note.gnu.property` x86 feature flags) plus `bridge_codegen_static_pie` reusing `#16`. |
-| `extract.py` | Compiles real C++23 (`clang++`) and Rust (`rustc`) sources inside pinned container `7702c5d1fda9` (or natively inside that container) to emit BOTH `.ll` and `.o` with matching target flags and cryptographic receipts. |
-| `decoder.py` | Checked x86-64 raw-byte decoder (legacy prefixes, REX, ModR/M, SIB, disp8/disp32, RIP-relative, exact 8/16/32/64-bit register widths including REX `sil`/`dil` vs non-REX `ah`/`dh`, ISA feature gating, ELF relocation binding, instruction-boundary jump target validation). |
-| `semantics.py` | Faithful System V AMD64 ABI & x86-64 architectural state executor: 16 GP registers (32-bit zero-extension, 8/16-bit upper-bit preservation), exact `rflags` (`ZF`, `CF`, `SF`, `OF`), stack spills, 128-byte red zone (clobbered across `call`), strict 16-byte stack alignment at `call`, callee-saved preservation (`rbx, rbp, r12-r15`), exact store widths & load signedness, acyclic CFG exploration. |
-| `refinement.py` | Path-complete symbolic IR-to-x86-64 refinement checker across all 5 M2 scenarios, relocation classification & accounting, stage separation, progress record, and fail-closed `validate_x86_64_evidence(...)`. |
-| `TargetX86_64.antt` | Formal AnTT theory encoding System V AMD64 ABI predicates (`abi_callee_saved_ok`, `abi_stack_balanced_ok`, `abi_call_stack_aligned_ok`, `arg_reg_ok`), `feature_subset_ok`, `store_width_ok`, `X86CmpPred`, `X86ExtKind` (`ext_zero` vs `ext_sign`), and parameterized IR-vs-x86-64 refinement theorems for all 5 scenarios. |
-| `proof.py` | Generates concrete per-function AnTT projects directly bound to extracted machine facts, replays through `antt check src` + `antt-core --kernel both --allow-native-ext nat` in a fresh private cache, and binds `X86DualKernelReceipt` cryptographically to `(symbol_name, object_sha256, symbol_bytes_sha256, llvm_ir_sha256, target_features, refinement_fingerprint)`. |
+| `elf_obj.py` | Raw-byte ELF64/x86-64 `ET_REL` parser (headers, sections, `.symtab`, `.text`/`.text.<fn>`, `SHT_RELA` with exact patch-width & function-boundary validation, `.rodata*`, mandatory non-executable `.note.GNU-stack`, W^X rejection, `.note.gnu.property` x86 feature flags) plus `bridge_codegen_static_pie` reusing `#16`. |
+| `extract.py` | Compiles real C++23 (`clang++`) and Rust (`rustc`) sources inside pinned container `7702c5d1fda9` (or natively inside that container) to emit BOTH `.ll` and `.o` with matching target flags, cryptographic receipts, and function-scoped LLVM `"target-features"` extraction (never letting untrusted ELF `.note.gnu.property` self-authorize features). |
+| `decoder.py` | Checked x86-64 raw-byte decoder (legacy prefixes, rejecting `0x66` on stack/branch opcodes, REX, ModR/M, SIB, disp8/disp32, RIP-relative, exact 8/16/32/64-bit register widths including REX `sil`/`dil` vs non-REX `ah`/`dh`, ISA feature gating, exact operand-field & PC-relative addend ELF relocation binding, rejecting relocated `jcc`, instruction-boundary jump validation). |
+| `semantics.py` | Faithful System V AMD64 ABI & x86-64 architectural state executor: 16 GP registers (32-bit zero-extension, 8/16-bit upper-bit preservation, undefined upper bits on sub-64-bit ABI parameters), exact `rflags` (`ZF`, `CF`, `SF`, `OF`), stack spills, 128-byte red zone (bounds-checked on load/store and pruned on `rsp` raise / clobbered across `call`), strict non-positive `rsp_delta` & 16-byte stack alignment at `call`, callee-saved preservation (`rbx, rbp, r12-r15`), exact store widths & load signedness, store-to-load overlap invalidation, acyclic CFG exploration. |
+| `refinement.py` | Path-complete symbolic IR-to-x86-64 refinement checker extracting `MExpr` ASTs from BOTH parsed LLVM IR (`#201`) and decoded x86-64 CFGs across all 5 M2 scenarios (zero finite point-testing, zero boolean oracle shortcuts), relocation classification & accounting, stage separation, progress record, and fail-closed `validate_x86_64_evidence(...)`. |
+| `TargetX86_64.antt` | Formal AnTT theory encoding System V AMD64 ABI predicates (`abi_callee_saved_ok`, `abi_stack_balanced_ok`, `abi_call_stack_aligned_ok`), `feature_subset_ok`, `store_width_ok`, exact two's-complement arithmetic, and shared first-class `MExpr`/`eval_mexpr` ASTs directly comparing extracted LLVM IR vs decoded x86-64 semantics. |
+| `proof.py` | Generates concrete per-function AnTT projects directly bound to extracted LLVM IR and x86-64 `MExpr` ASTs (zero boolean oracle flags or hardcoded semantic literals), replays through `antt check src` + `antt-core --kernel both --allow-native-ext nat` in a fresh private cache, and binds `X86DualKernelReceipt` cryptographically to `(symbol_name, object_sha256, symbol_bytes_sha256, llvm_ir_sha256, target_features, refinement_fingerprint)`. |
 
 ## Explicit trust boundary (#219) and stop conditions
 
@@ -119,8 +119,9 @@ real `clang++`/`rustc` object code:
 
 Verification stops and returns `violated` or `unsupported` (never `proved`) on:
 
-- Executable `.note.GNU-stack`, writable+executable code sections, malformed
-  ELF64 headers, or `SHT_REL` sections on x86-64.
+- Missing or executable `.note.GNU-stack`, writable+executable code sections,
+  malformed ELF64 headers, `SHT_REL` sections, boundary-straddling relocations,
+  wrong relocation operand offsets/widths/addends, or relocated `jcc` instructions.
 - Any unrecognized opcode, truncated encoding, forbidden prefix (`LOCK`,
   unexpected segment override), overlapping/mid-instruction jump target, or
   unattached/unexpected ELF relocation.

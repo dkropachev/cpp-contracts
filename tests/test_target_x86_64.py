@@ -35,6 +35,7 @@ from cpp_contracts.executable.target_x86_64 import (
     check_x86_64_refinement,
     decode_function_bytes,
     extract_target_artifacts,
+    extract_target_features_from_ir,
     extract_target_validation_fixture,
     generate_x86_antt_obligations,
     make_target_profile,
@@ -480,7 +481,7 @@ class TestTargetX86_64Verification(unittest.TestCase):
         drifted_mod = parse_llvm_ir(drifted_ir_text)
         res_drift = check_x86_64_refinement(drifted_mod, ext.elf_object, spec_sc, target_features=ext.target_features)
         self.assertEqual(res_drift.x86_64_refinement, "violated")
-        self.assertTrue(any("IR-vs-object drift" in v for v in res_drift.violations))
+        self.assertTrue(any("symbolic IR-to-x86-64 mismatch" in v for v in res_drift.violations))
 
         # 3. Unknown opcode (`0f 06` = clts) -> unsupported!
         mut_unk = _patch_function_bytes(ext.elf_object, "scalar_convert_add", b"\x0f\x06\xc3")
@@ -579,6 +580,197 @@ class TestTargetX86_64Verification(unittest.TestCase):
             tampered["kernel_receipt"] = {**ev_sc["kernel_receipt"], kfield: kval}
             ok, _ = validate_x86_64_evidence(tampered)
             self.assertFalse(ok, f"expected tampered kernel_receipt.{kfield} to fail validation")
+
+    # ------------------------------------------------------------------
+    # Review Cycle 1 Adversarial Regression Controls (All 8 Findings!)
+    # ------------------------------------------------------------------
+
+    def test_13_adversarial_llvm_ir_semantic_drift_rejected_by_python_and_antt(self) -> None:
+        from cpp_contracts.executable.llvm_ir import parse_llvm_ir
+
+        ext = self._fixtures[("cpp", "release")]
+
+        # 1. Mutate slice_lookup LLVM IR `icmp ult` -> `icmp ule` while keeping .o unchanged!
+        drifted_sl = ext.llvm_ir_text.replace("icmp ult i64 %2, %1", "icmp ule i64 %2, %1", 1)
+        if drifted_sl == ext.llvm_ir_text:
+            drifted_sl = ext.llvm_ir_text.replace("icmp ult i64", "icmp ule i64", 1)
+        self.assertNotEqual(drifted_sl, ext.llvm_ir_text)
+        spec_sl = target_spec_for("slice_lookup", "cpp", "release", declared_features=ext.target_features)
+        res_sl = check_x86_64_refinement(parse_llvm_ir(drifted_sl), ext.elf_object, spec_sl, target_features=ext.target_features)
+        self.assertEqual(res_sl.x86_64_refinement, "violated")
+        gen_sl = generate_x86_antt_obligations(res_sl, spec_sl, self._work_dir / "adv_ir_ult_ule", allow_violated_probe=True)
+        self.assertNotEqual(verify_x86_antt_obligations(gen_sl).status, "proved")
+
+        # 2. Mutate scalar_convert_add LLVM IR `zext i32` -> `sext i32`!
+        drifted_sc = ext.llvm_ir_text.replace("zext i32", "sext i32", 1)
+        self.assertNotEqual(drifted_sc, ext.llvm_ir_text)
+        spec_sc = target_spec_for("scalar_convert_add", "cpp", "release", declared_features=ext.target_features)
+        res_sc = check_x86_64_refinement(parse_llvm_ir(drifted_sc), ext.elf_object, spec_sc, target_features=ext.target_features)
+        self.assertEqual(res_sc.x86_64_refinement, "violated")
+        gen_sc = generate_x86_antt_obligations(res_sc, spec_sc, self._work_dir / "adv_ir_zext_sext", allow_violated_probe=True)
+        self.assertNotEqual(verify_x86_antt_obligations(gen_sc).status, "proved")
+
+        # 3. Mutate signed_add_checked LLVM IR return value to constant `ret i32 42`!
+        drifted_ret = ext.llvm_ir_text.replace("ret i32 %12", "ret i32 42", 1)
+        self.assertNotEqual(drifted_ret, ext.llvm_ir_text)
+        spec_sa = target_spec_for("signed_add_checked", "cpp", "release", declared_features=ext.target_features)
+        res_sa = check_x86_64_refinement(parse_llvm_ir(drifted_ret), ext.elf_object, spec_sa, target_features=ext.target_features)
+        self.assertEqual(res_sa.x86_64_refinement, "violated")
+        gen_sa = generate_x86_antt_obligations(res_sa, spec_sa, self._work_dir / "adv_ir_ret42", allow_violated_probe=True)
+        self.assertNotEqual(verify_x86_antt_obligations(gen_sa).status, "proved")
+
+    def test_14_adversarial_backdoor_branch_and_cmove_rejected_by_python_and_antt(self) -> None:
+        ext = self._fixtures[("cpp", "release")]
+        spec_sc = target_spec_for("scalar_convert_add", "cpp", "release", declared_features=ext.target_features)
+
+        # 1. Multi-path backdoor branch on rare input a == 0x12345 (completely invisible to concrete point tests!):
+        #    81 ff 45 23 01 00   cmp $0x12345, %edi
+        #    75 06               jne +6
+        #    b8 63 00 00 00      mov $99, %eax
+        #    c3                  ret
+        #    8d 04 37            leal (%rdi,%rsi), %eax
+        #    c3                  ret
+        backdoor_br = b"\x81\xff\x45\x23\x01\x00\x75\x06\xb8\x63\x00\x00\x00\xc3\x8d\x04\x37\xc3"
+        mut_br = _patch_function_bytes(ext.elf_object, "scalar_convert_add", backdoor_br)
+        res_br = check_x86_64_refinement(ext.llvm_module, mut_br, spec_sc, target_features=ext.target_features)
+        self.assertEqual(res_br.x86_64_refinement, "violated")
+        gen_br = generate_x86_antt_obligations(res_br, spec_sc, self._work_dir / "adv_backdoor_br", allow_violated_probe=True)
+        self.assertNotEqual(verify_x86_antt_obligations(gen_br).status, "proved")
+
+        # 2. Single-path cmove backdoor on rare input a == 0x12345:
+        #    8d 04 37            leal (%rdi,%rsi), %eax
+        #    b9 63 00 00 00      mov $99, %ecx
+        #    81 ff 45 23 01 00   cmp $0x12345, %edi
+        #    0f 44 c1            cmove %ecx, %eax
+        #    c3                  ret
+        backdoor_cmov = b"\x8d\x04\x37\xb9\x63\x00\x00\x00\x81\xff\x45\x23\x01\x00\x0f\x44\xc1\xc3"
+        mut_cm = _patch_function_bytes(ext.elf_object, "scalar_convert_add", backdoor_cmov)
+        res_cm = check_x86_64_refinement(ext.llvm_module, mut_cm, spec_sc, target_features=ext.target_features)
+        self.assertEqual(res_cm.x86_64_refinement, "violated")
+        gen_cm = generate_x86_antt_obligations(res_cm, spec_sc, self._work_dir / "adv_backdoor_cmov", allow_violated_probe=True)
+        self.assertNotEqual(verify_x86_antt_obligations(gen_cm).status, "proved")
+
+    def test_15_adversarial_relocation_addend_offset_jcc_straddle_and_missing_gnu_stack(self) -> None:
+        ext = self._fixtures[("cpp", "release")]
+
+        # 1. Bad PC-relative addend (`addend=0` instead of `-4`) on `call rel32` -> DecodeError!
+        bad_addend = ElfRelocation(
+            offset_in_function=1, section_offset=1, r_type=4, r_type_name="R_X86_64_PLT32",
+            symbol_index=1, symbol_name="external_sink", symbol_bind="GLOBAL",
+            symbol_type="NOTYPE", symbol_section=None, is_undefined=True, addend=0, patch_width=4,
+        )
+        with self.assertRaises(DecodeError):
+            decode_function_bytes(b"\xe8\x00\x00\x00\x00\xc3", relocations=(bad_addend,))
+
+        # 2. Relocation shifted onto opcode byte `0xE8` (offset 0 instead of 1) -> DecodeError!
+        opcode_reloc = replace(bad_addend, offset_in_function=0, section_offset=0, addend=-5)
+        with self.assertRaises(DecodeError):
+            decode_function_bytes(b"\xe8\x00\x00\x00\x00\xc3", relocations=(opcode_reloc,))
+
+        # 3. Relocation attached to conditional branch `jcc` (`0f 84 00 00 00 00`) -> DecodeError!
+        jcc_reloc = replace(bad_addend, offset_in_function=2, section_offset=2, addend=-4)
+        with self.assertRaises(DecodeError):
+            decode_function_bytes(b"\x0f\x84\x00\x00\x00\x00\xc3", relocations=(jcc_reloc,))
+
+        # 4. Relocation straddling function boundary in raw ELF64 `.o` -> ElfObjectError!
+        raw_obj = bytearray(ext.object_path.read_bytes())
+        rela_text = next(s for s in ext.elf_object.sections if s.name == ".rela.text")
+        fn_sp = ext.elf_object.get_function("spill_and_call")
+        # Shift first relocation in .rela.text to `fn_sp.offset_in_section - 2` so its 4-byte patch straddles start!
+        struct.pack_into("<Q", raw_obj, rela_text.sh_offset, fn_sp.offset_in_section - 2)
+        with self.assertRaises(ElfObjectError):
+            parse_elf64_object_bytes(bytes(raw_obj))
+
+        # 5. Missing `.note.GNU-stack` in raw ELF64 `.o` -> ElfObjectError (Linux ld defaults to exec stack)!
+        raw_no_gnu = bytearray(ext.object_path.read_bytes())
+        idx_name = raw_no_gnu.index(b".note.GNU-stack\x00")
+        raw_no_gnu[idx_name : idx_name + 15] = b".note.XXX-stack"
+        with self.assertRaises(ElfObjectError):
+            parse_elf64_object_bytes(bytes(raw_no_gnu))
+        # Also defense-in-depth in check_x86_64_refinement!
+        no_gnu_art = replace(ext.elf_object, has_gnu_stack_note=False)
+        spec_sc = target_spec_for("scalar_convert_add", "cpp", "release", declared_features=ext.target_features)
+        res_no_gnu = check_x86_64_refinement(ext.llvm_module, no_gnu_art, spec_sc, target_features=ext.target_features)
+        self.assertEqual(res_no_gnu.x86_64_refinement, "violated")
+
+    def test_16_adversarial_abi_stack_sub64_undef_66_prefix_and_feature_scoping(self) -> None:
+        ext = self._fixtures[("cpp", "release")]
+        spec_sc = target_spec_for("scalar_convert_add", "cpp", "release", declared_features=ext.target_features)
+        spec_sp = target_spec_for("spill_and_call", "cpp", "release", declared_features=ext.target_features)
+
+        # 1. Positive `rsp_delta = +8` at `call` (clobbers return address!) -> violated!
+        #    48 83 c4 08   addq $8, %rsp (now rsp_delta=+8, (8+8)%16==0, but > 0!)
+        #    e8 00 00 00 00 call external_sink
+        #    48 83 ec 08   subq $8, %rsp
+        #    c3            ret
+        pos_rsp_bytes = b"\x48\x83\xc4\x08\xe8\x00\x00\x00\x00\x48\x83\xec\x08\xc3"
+        pos_reloc = ElfRelocation(
+            offset_in_function=5, section_offset=5, r_type=4, r_type_name="R_X86_64_PLT32",
+            symbol_index=1, symbol_name="external_sink", symbol_bind="GLOBAL",
+            symbol_type="NOTYPE", symbol_section=None, is_undefined=True, addend=-4, patch_width=4,
+        )
+        mut_pos = _patch_function_bytes(ext.elf_object, "spill_and_call", pos_rsp_bytes, relocations=(pos_reloc,))
+        res_pos = check_x86_64_refinement(ext.llvm_module, mut_pos, spec_sp, target_features=ext.target_features)
+        self.assertEqual(res_pos.x86_64_refinement, "violated")
+        self.assertTrue(any("positive rsp_delta" in v for v in res_pos.violations))
+
+        # 2. Reading below 128-byte red zone after raising rsp -> violated!
+        #    48 83 ec 10            subq $16, %rsp (rsp=-16)
+        #    89 bc 24 88 ff ff ff   movl %edi, -120(%rsp) -> slot at -136
+        #    48 83 c4 10            addq $16, %rsp (rsp=0 -> -136 is now BELOW -128 red zone!)
+        #    8b 84 24 78 ff ff ff   movl -136(%rsp), %eax
+        #    c3                     ret
+        below_rz = b"\x48\x83\xec\x10\x89\xbc\x24\x88\xff\xff\xff\x48\x83\xc4\x10\x8b\x84\x24\x78\xff\xff\xff\xc3"
+        mut_rz = _patch_function_bytes(ext.elf_object, "scalar_convert_add", below_rz)
+        res_rz = check_x86_64_refinement(ext.llvm_module, mut_rz, spec_sc, target_features=ext.target_features)
+        self.assertEqual(res_rz.x86_64_refinement, "violated")
+        self.assertTrue(any("red zone" in v for v in res_rz.violations))
+
+        # 3. Reading undefined upper 32 bits of sub-64-bit `u32` param (`movq %rdi, %rax; addq %rsi, %rax; ret`) -> violated & AnTT rejects!
+        undef_upper = b"\x48\x89\xf8\x48\x01\xf0\xc3"
+        mut_uu = _patch_function_bytes(ext.elf_object, "scalar_convert_add", undef_upper)
+        res_uu = check_x86_64_refinement(ext.llvm_module, mut_uu, spec_sc, target_features=ext.target_features)
+        self.assertEqual(res_uu.x86_64_refinement, "violated")
+        gen_uu = generate_x86_antt_obligations(res_uu, spec_sc, self._work_dir / "adv_undef_upper", allow_violated_probe=True)
+        self.assertNotEqual(verify_x86_antt_obligations(gen_uu).status, "proved")
+
+        # 4. `0x66` operand-size prefix on stack/branch opcodes -> DecodeError!
+        for bad_66 in (
+            b"\x66\x68\x00\x00\x00\x00\xc3",        # 66 push imm32
+            b"\x66\x6a\x00\xc3",                    # 66 push imm8
+            b"\x66\xe8\x00\x00\x00\x00\xc3",        # 66 call rel32
+            b"\x66\xe9\x00\x00\x00\x00\xc3",        # 66 jmp rel32
+            b"\x66\xeb\x00\xc3",                    # 66 jmp rel8
+            b"\x66\x0f\x84\x00\x00\x00\x00\xc3",    # 66 je rel32
+            b"\x66\xff\xd0\xc3",                    # 66 call *%rax
+            b"\x66\xff\xe0",                        # 66 jmp *%rax
+            b"\x66\xff\x34\x24\xc3",                # 66 push (%rsp)
+        ):
+            with self.assertRaises(DecodeError, msg=f"expected DecodeError for 0x66-prefixed {bad_66.hex()}"):
+                decode_function_bytes(bad_66)
+
+        # 5. Function-scoped LLVM target features & non-self-authorizing ELF `.note.gnu.property`!
+        fake_ir_extra = ext.llvm_ir_text + '\ndefine void @unrelated_avx() #99 { ret void }\nattributes #99 = { "target-features"="+avx2" }\n'
+        _cpu, sc_feats = extract_target_features_from_ir(fake_ir_extra, ext.elf_object, function_name="scalar_convert_add")
+        self.assertNotIn("avx2", sc_feats)
+        # Self-authorizing ELF .note.gnu.property (`ibt` / `x86-64-v3`) MUST NOT widen features and MUST fail closed!
+        prop_elf = replace(ext.elf_object, gnu_property_features=("ibt",), gnu_isa_needed=("x86-64-v3",))
+        _cpu2, feats2 = extract_target_features_from_ir(ext.llvm_ir_text, prop_elf, function_name="scalar_convert_add")
+        self.assertNotIn("ibt", feats2)
+        res_prop = check_x86_64_refinement(ext.llvm_module, prop_elf, spec_sc, target_features=feats2)
+        self.assertEqual(res_prop.x86_64_refinement, "violated")
+        self.assertTrue(any(".note.gnu.property" in v for v in res_prop.violations))
+
+        # 6. Swapping ABI arg registers in `spill_and_call` (`addq %rdx, %rdi` instead of `addq %rsi, %rdi` for call 0!)
+        #    breaks BOTH symbolic refinement AND real dual-kernel AnTT (`call0_arg_refinement`)!
+        orig_sp_bytes = ext.elf_object.get_function("spill_and_call").raw_bytes
+        self.assertIn(b"\x48\x01\xf7", orig_sp_bytes)  # addq %rsi, %rdi
+        swapped_sp = orig_sp_bytes.replace(b"\x48\x01\xf7", b"\x48\x01\xd7", 1)  # addq %rdx, %rdi!
+        mut_swapped = _patch_function_bytes(ext.elf_object, "spill_and_call", swapped_sp)
+        res_swapped = check_x86_64_refinement(ext.llvm_module, mut_swapped, spec_sp, target_features=ext.target_features)
+        self.assertEqual(res_swapped.x86_64_refinement, "violated")
+        gen_swapped = generate_x86_antt_obligations(res_swapped, spec_sp, self._work_dir / "adv_swap_spill", allow_violated_probe=True)
+        self.assertNotEqual(verify_x86_antt_obligations(gen_swapped).status, "proved")
 
 
 if __name__ == "__main__":
