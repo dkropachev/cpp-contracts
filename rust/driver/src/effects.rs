@@ -75,7 +75,7 @@ fn operand<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, op: &Operand<'tcx>) -> Op
     exit_operand(tcx, body, op, false)
 }
 
-fn exit_operand<'tcx>(
+pub(super) fn exit_operand<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     op: &Operand<'tcx>,
@@ -161,7 +161,7 @@ fn value<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, expr: &Rvalue<'tcx>) -> Opt
     exit_value(tcx, body, expr, false)
 }
 
-fn exit_value<'tcx>(
+pub(super) fn exit_value<'tcx>(
     tcx: TyCtxt<'tcx>,
     body: &Body<'tcx>,
     expr: &Rvalue<'tcx>,
@@ -624,7 +624,7 @@ fn graph<'tcx>(
             }
             TerminatorKind::SwitchInt { discr, .. } => {
                 block.insert("discr".into(), operand(tcx, body, discr)?);
-                if !extended {
+                if !extended || local_calls {
                     if let Some(key) = integer_key(tcx, discr.ty(body, tcx)) {
                         block.insert("integer".into(), key);
                     }

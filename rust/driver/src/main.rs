@@ -13,6 +13,7 @@ mod take;
 mod reader;
 mod effects;
 mod preservation;
+mod lowering;
 mod ownership;
 
 extern crate rustc_ast;
@@ -1788,7 +1789,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         ("preservation", if preserve && !is_unsafe && !is_generic && !is_async && !body_contains_unsafe(tcx, local_def_id) {
             Json::obj(vec![
                 ("source", preservation::capture(tcx, local_def_id).unwrap_or(Json::Null)),
-                ("mir", effects::preservation(tcx, &body).unwrap_or(Json::Null)),
+                ("mir", lowering::stage(tcx, &body, MIR_STAGE).unwrap_or(Json::Null)),
             ])
         } else {
             Json::Null
@@ -1876,13 +1877,22 @@ impl Callbacks for ExtractCallbacks {
         } else {
             let mut coroutines = suspension::collect(tcx);
             let mut functions = Vec::new();
+            let mut selected = Vec::new();
             for local_def_id in tcx.hir_body_owners() {
                 if let Some(mut fn_json) = extract_function(tcx, local_def_id) {
                     if let Json::Obj(fields) = &mut fn_json {
+                        if matches!(fields.get("preservation"), Some(Json::Obj(_))) {
+                            selected.push((local_def_id, functions.len()));
+                        }
                         fields.insert("coroutines".into(), Json::Arr(coroutines.remove(&local_def_id).unwrap_or_default()));
                     }
                     functions.push(fn_json);
                 }
+            }
+            // Collect every drop-elaborated graph before rustc steals any of
+            // them to optimize and inline local callees.
+            if env::var_os("CPP_CONTRACTS_RUST_CODEGEN").is_some() {
+                lowering::capture(tcx, selected, &mut functions);
             }
             ("functions", Json::Arr(functions))
         };
