@@ -17,6 +17,7 @@ on:
       - "tests/test_rust_exits.py"
       - "tests/test_rust_profiles.py"
       - "tests/test_rust_features.py"
+      - "tests/test_rust_replay.py"
       - "tests/fixtures/exits/**"
       - "tests/test_rust_boundaries.py"
       - "tests/fixtures/boundaries/**"
@@ -74,6 +75,7 @@ on:
       - "tests/test_rust_exits.py"
       - "tests/test_rust_profiles.py"
       - "tests/test_rust_features.py"
+      - "tests/test_rust_replay.py"
       - "tests/fixtures/exits/**"
       - "tests/test_rust_boundaries.py"
       - "tests/fixtures/boundaries/**"
@@ -171,7 +173,7 @@ jobs:
           cargo +stable test --locked --manifest-path tests/fixtures/exits/Cargo.toml
           cargo +stable test --locked --release --manifest-path tests/fixtures/exits/Cargo.toml
           cargo +nightly-2026-08-20 miri test --locked --manifest-path tests/fixtures/exits/Cargo.toml
-          python3 -m unittest tests.test_rust_exits tests.test_rust_profiles tests.test_rust_features -v
+          python3 -m unittest tests.test_rust_exits tests.test_rust_profiles tests.test_rust_features tests.test_rust_replay -v
       - name: Run shared schema, incremental, and packaging tests (no Clang)
         run: |
           python3 -m unittest \
@@ -183,7 +185,7 @@ jobs:
 
   rust-bounded-proof:
     runs-on: ubuntu-24.04
-    timeout-minutes: 65
+    timeout-minutes: 70
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -224,9 +226,12 @@ jobs:
         run: |
           # This suite includes clean dev and release builds and independent
           # kernel replay. Keep its deadline separate from the bounded proof.
-          timeout --kill-after=30s 900s docker run --rm \
+          mkdir -p build/ci/rust-replay
+          timeout --kill-after=30s 1200s docker run --rm \
             --user "$(id -u):$(id -g)" \
             -v "$GITHUB_WORKSPACE:/workspace:ro" -w /workspace \
+            -v "$GITHUB_WORKSPACE/build/ci/rust-replay:/replay:rw" \
+            -e CPP_CONTRACTS_REPLAY_ARTIFACTS=/replay \
             -v "$HOME/.rustup:/host-rustup:ro" \
             -v "$HOME/.cargo:/host-cargo:ro" \
             -e RUSTUP_HOME=/host-rustup \
@@ -236,7 +241,7 @@ jobs:
             -e PATH="/host-cargo/bin:/usr/local/bin:/usr/bin:/bin" \
             -e PYTHONDONTWRITEBYTECODE=1 \
             "$PROOF_IMAGE" \
-            sh -ec 'test -x /usr/local/bin/antt && test -x /usr/local/bin/antt-core && python3 -m unittest tests.test_rust_source_proofs tests.test_rust_dispatch tests.test_temporal_models tests.test_rust_transfer tests.test_rust_frame tests.test_rust_concurrent tests.test_rust_interference tests.test_rust_nested tests.test_rust_collections tests.test_rust_waker tests.test_rust_boundaries tests.test_rust_exits tests.test_rust_profiles tests.test_rust_features -v'
+            sh -ec 'test -x /usr/local/bin/antt && test -x /usr/local/bin/antt-core && python3 -m unittest tests.test_rust_source_proofs tests.test_rust_dispatch tests.test_temporal_models tests.test_rust_transfer tests.test_rust_frame tests.test_rust_concurrent tests.test_rust_interference tests.test_rust_nested tests.test_rust_collections tests.test_rust_waker tests.test_rust_boundaries tests.test_rust_exits tests.test_rust_profiles tests.test_rust_features tests.test_rust_replay -v'
       - name: Run bounded Rust proof path without Clang or C++ extraction
         env:
           PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}
@@ -273,6 +278,7 @@ jobs:
         with:
           name: rust-bounded-proof-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
+            build/ci/rust-replay
             examples/downstream-rust/build/ci/rust-bounded-proof
             !examples/downstream-rust/build/ci/rust-bounded-proof/**/bazel-output/**
             !examples/downstream-rust/build/ci/rust-bounded-proof/bazel-deps-*/**
