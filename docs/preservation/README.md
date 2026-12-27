@@ -15,6 +15,11 @@ kinds, canonical Clang types, token spellings, source extents, operators,
 parameter declaration locations and literal values. It does not reconstruct the
 AST from verification IR or invoke the IR Lowerer.
 
+Within one function or field tree, capture reuses a completed node when Clang
+returns the same cursor through child traversal and indexed argument lookup.
+Treat the captured nodes as read-only. Each tree starts with an empty cache,
+and the JSON still includes both views in full, in Clang's order.
+
 `AstModel` independently encodes that captured tree into `AstScalar.antt` v1.
 The existing #9 serializer independently encodes verification IR into
 `Scalar.antt`. The generated theorem universally quantifies the actual unsigned

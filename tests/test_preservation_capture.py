@@ -1,4 +1,4 @@
-"""Actual Clang capture regression: unrelated pseudo/dependent types need no layout."""
+"""Regression tests for actual Clang AST capture."""
 import base64
 import json
 import os
@@ -18,6 +18,35 @@ ENVIRONMENT = Path(os.environ.get("CPP_CONTRACTS_ENVIRONMENT", Path(__file__).pa
 
 
 class CaptureTests(unittest.TestCase):
+    def test_nested_call_arguments_are_captured_once_per_tree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "nested.cc"
+            path.write_text("""
+                #define VALUES 1u, 2u
+                unsigned combine(unsigned, unsigned);
+                unsigned selected() { return combine(combine(VALUES), 3u); }
+            """)
+            clang = ast.IRClang()
+            source = ast.SourceContext(path.parent, (".",))
+            with clang.parse(path, ["-std=c++23"]) as tu:
+                cursor, = (c for c, _ in ast.function_cursors(clang, tu, source) if clang.isCursorDefinition(c))
+                with patch.object(clang, "integer", wraps=clang.integer) as integer, \
+                        patch.object(clang, "Cursor_getArgument", wraps=clang.Cursor_getArgument) as argument:
+                    first = ast._tree(clang, source, cursor)
+                    self.assertEqual(integer.call_count, 3)
+                    self.assertEqual(argument.call_count, 4)
+                    second = ast._tree(clang, source, cursor)
+                    self.assertEqual(integer.call_count, 6)
+        self.assertEqual(first, second)
+        outer = first["children"][0]["children"][0]["children"][0]
+        inner, last = outer["arguments"]
+        self.assertEqual(outer["children"][1:], [inner, last])
+        self.assertEqual(inner["children"][1:], inner["arguments"])
+        # The two distinct literals have the same macro expansion extent.
+        self.assertEqual(inner["arguments"][0]["source"], inner["arguments"][1]["source"])
+        self.assertEqual([arg["literal"] for arg in inner["arguments"]], [1, 2])
+        self.assertEqual(last["literal"], 3)
+
     def test_bound_member_and_dependent_types_preserve_selected_scalar_capture(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "source"
