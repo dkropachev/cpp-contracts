@@ -316,6 +316,7 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
         ),
         ("boundaries", edges.sites.finish(tcx, local)),
         ("scalar", scalar),
+        ("structured", structured::observe(tcx, local, stage).unwrap_or(Json::Null)),
         ("lowering_error", lowering_error),
         (
             "uses",
