@@ -432,6 +432,12 @@ pub(super) fn collect(tcx: TyCtxt<'_>) -> Json {
         Json::Null
     };
     Json::obj(vec![
+        // Include expanded HIR bodies, even when scalar lowering or the
+        // dependency visitor does not distinguish two generated expressions.
+        (
+            "crate_hash",
+            Json::Str(tcx.crate_hash(rustc_span::def_id::LOCAL_CRATE).to_string()),
+        ),
         ("unsafe_impls", boundaries::unsafe_impls(tcx)),
         ("definitions", Json::Arr(definitions)),
         ("reexports", Json::Arr(exports)),

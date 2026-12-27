@@ -11,6 +11,20 @@ fn index(value: usize) -> Json {
     Json::Uint(value as u128)
 }
 
+// SwitchInt targets are raw bit patterns, including negative sentinels.
+fn integer_key<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Json> {
+    let width = match ty.kind() {
+        TyKind::Int(k) => k.bit_width(),
+        TyKind::Uint(k) => k.bit_width(),
+        _ => return None,
+    }
+    .unwrap_or(tcx.data_layout.pointer_size().bits());
+    Some(Json::obj(vec![
+        ("type", text(&ty.to_string())),
+        ("width", Json::Uint(width.into())),
+    ]))
+}
+
 fn place<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, p: Place<'tcx>) -> Option<Json> {
     let mut path = vec![index(p.local.index())];
     for (prefix, elem) in p.iter_projections() {
@@ -75,6 +89,24 @@ fn exit_operand<'tcx>(
             if let TyKind::FnDef(id, _) = ty.kind() {
                 return Some(Json::obj(vec![("function", text(&tcx.def_path_str(*id)))]));
             }
+            // A promoted constant has a compiler-assigned owner and index.
+            // Preserve this origin without interpreting its contents.
+            if !extended {
+                if let mir::Const::Unevaluated(value, _) = c.const_ {
+                    if let Some(promoted) = value.promoted {
+                        let mut origin = vec![
+                            text(&format!("{}", tcx.def_path_hash(value.def).0)),
+                            index(promoted.index()),
+                        ];
+                        if let TyKind::Ref(_, t, _) = ty.kind() {
+                            if let TyKind::Closure(id, _) = t.kind() {
+                                origin.push(text(&tcx.def_path_str(*id)));
+                            }
+                        }
+                        return Some(Json::obj(vec![("promoted", Json::Arr(origin))]));
+                    }
+                }
+            }
             if matches!(ty.kind(),TyKind::Ref(_, t, _) if matches!(t.kind(), TyKind::Array(elem, _) if *elem == tcx.types.u8))
             {
                 return Some(text("byte-string"));
@@ -96,21 +128,15 @@ fn exit_operand<'tcx>(
                     ("type", text(&ty.to_string())),
                 ]));
             }
-            if let TyKind::Uint(width) = ty.kind() {
-                let key = match width {
-                    UintTy::U8 => "u8",
-                    UintTy::U32 => "u32",
-                    UintTy::U64 => "u64",
-                    UintTy::Usize => "usize",
-                    _ => return None,
+            if matches!(ty.kind(), TyKind::Int(_) | TyKind::Uint(_)) {
+                let bits = c
+                    .const_
+                    .try_eval_bits(tcx, ty::TypingEnv::fully_monomorphized())?;
+                let literal = match ty.kind() {
+                    TyKind::Int(kind) => Json::Int(signed_value(tcx, *kind, bits)),
+                    _ => Json::Uint(bits),
                 };
-                return Some(Json::obj(vec![(
-                    key,
-                    Json::Uint(
-                        c.const_
-                            .try_eval_bits(tcx, ty::TypingEnv::fully_monomorphized())?,
-                    ),
-                )]));
+                return Some(Json::obj(vec![(&ty.to_string(), literal)]));
             }
             if ty == tcx.types.bool {
                 return Some(Json::Bool(
@@ -143,22 +169,30 @@ fn exit_value<'tcx>(
 ) -> Option<Json> {
     let operand = |tcx, body, arg| exit_operand(tcx, body, arg, extended);
     match expr {
-        Rvalue::BinaryOp(op, args) if extended => Some(Json::obj(vec![
-            ("operation", text(&format!("{op:?}"))),
-            ("type", text(&args.0.ty(body, tcx).to_string())),
-            (
-                "args",
-                Json::Arr(vec![
-                    operand(tcx, body, &args.0)?,
-                    operand(tcx, body, &args.1)?,
-                ]),
-            ),
-        ])),
-        Rvalue::UnaryOp(op, arg) if extended => Some(Json::obj(vec![
-            ("operation", text(&format!("{op:?}"))),
-            ("type", text(&arg.ty(body, tcx).to_string())),
-            ("args", Json::Arr(vec![operand(tcx, body, arg)?])),
-        ])),
+        Rvalue::BinaryOp(op, args)
+            if extended || matches!(args.0.ty(body, tcx).kind(), TyKind::Int(_)) =>
+        {
+            Some(Json::obj(vec![
+                ("operation", text(&format!("{op:?}"))),
+                ("type", text(&args.0.ty(body, tcx).to_string())),
+                (
+                    "args",
+                    Json::Arr(vec![
+                        operand(tcx, body, &args.0)?,
+                        operand(tcx, body, &args.1)?,
+                    ]),
+                ),
+            ]))
+        }
+        Rvalue::UnaryOp(op, arg)
+            if extended || matches!(arg.ty(body, tcx).kind(), TyKind::Int(_)) =>
+        {
+            Some(Json::obj(vec![
+                ("operation", text(&format!("{op:?}"))),
+                ("type", text(&arg.ty(body, tcx).to_string())),
+                ("args", Json::Arr(vec![operand(tcx, body, arg)?])),
+            ]))
+        }
         Rvalue::Use(op, _) => operand(tcx, body, op),
         Rvalue::Ref(_, borrow, p) => Some(Json::obj(vec![(
             if matches!(borrow, mir::BorrowKind::Mut { .. }) {
@@ -199,6 +233,10 @@ fn exit_value<'tcx>(
             | BinOp::BitOr
             | BinOp::Lt
             | BinOp::Gt
+            | BinOp::Ge
+            | BinOp::Le
+            | BinOp::Mul
+            | BinOp::MulWithOverflow
             | BinOp::Div
             | BinOp::Rem
             | BinOp::AddWithOverflow
@@ -362,7 +400,11 @@ pub(super) fn coroutine_facts<'tcx>(
         }
         TerminatorKind::SwitchInt { discr, .. } => {
             facts.push(("discr", operand(tcx, body, discr)?));
-            facts.push(("boolean", Json::Bool(discr.ty(body, tcx) == tcx.types.bool)));
+            let ty = discr.ty(body, tcx);
+            facts.push(("boolean", Json::Bool(ty == tcx.types.bool)));
+            if let Some(key) = integer_key(tcx, ty) {
+                facts.push(("integer", key));
+            }
         }
         _ => (),
     }
@@ -403,8 +445,7 @@ fn graph<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, extended: bool) -> Option<J
         .args_iter()
         .any(|a| matches!(body.local_decls[a].ty.kind(),TyKind::Ref(_,_,m) if m.is_mut()));
     let returns_enum = matches!(result.kind(), TyKind::Adt(def, _) if def.is_enum());
-    let initializer =
-        body.arg_count == 0 && matches!(result.kind(), TyKind::Adt(def, _) if def.is_struct());
+    let returns_struct = matches!(result.kind(), TyKind::Adt(def, _) if def.is_struct());
     let relevant = || {
         body.basic_blocks.indices().any(|bb| {
         if sync::event(tcx,body,bb).is_some() { return true; }
@@ -426,14 +467,23 @@ fn graph<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, extended: bool) -> Option<J
         let StatementKind::Assign(a) = &stmt.kind else {
             continue;
         };
-        let Rvalue::Aggregate(kind, _) = &a.1 else {
-            continue;
+        let id = match &a.1 {
+            Rvalue::Aggregate(kind, _) => match **kind {
+                mir::AggregateKind::Closure(id, _) => id,
+                _ => continue,
+            },
+            Rvalue::Use(Operand::Constant(c), _) => match c.const_.ty().kind() {
+                TyKind::Ref(_, t, _) => match t.kind() {
+                    TyKind::Closure(id, _) => *id,
+                    _ => continue,
+                },
+                _ => continue,
+            },
+            _ => continue,
         };
-        if let mir::AggregateKind::Closure(id, _) = **kind {
-            if let Some(local) = id.as_local() {
-                if tcx.opt_parent(id) == Some(body.source.def_id()) {
-                    closures.push(local);
-                }
+        if let Some(local) = id.as_local() {
+            if tcx.opt_parent(id) == Some(body.source.def_id()) && !closures.contains(&local) {
+                closures.push(local);
             }
         }
     }
@@ -451,7 +501,7 @@ fn graph<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, extended: bool) -> Option<J
         && !(mutable_input
             || returns_enum
             || returns_pair
-            || initializer
+            || returns_struct
             || is_closure
             || is_async_fn)
         && closures.is_empty()
@@ -558,6 +608,11 @@ fn graph<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, extended: bool) -> Option<J
             }
             TerminatorKind::SwitchInt { discr, .. } => {
                 block.insert("discr".into(), operand(tcx, body, discr)?);
+                if !extended {
+                    if let Some(key) = integer_key(tcx, discr.ty(body, tcx)) {
+                        block.insert("integer".into(), key);
+                    }
+                }
                 block.insert(
                     "boolean".into(),
                     Json::Bool(discr.ty(body, tcx) == tcx.types.bool),

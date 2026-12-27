@@ -13,6 +13,7 @@ import subprocess
 import shutil
 
 from ..shared.schema import canonical_digest
+from .features import check_artifacts, library_command, resolve_units
 from .inventory import _definition
 from .extract import (
     PINNED_NIGHTLY, RustExtractionError, RustToolError, _cargo_metadata, _compiler_inputs,
@@ -97,6 +98,7 @@ def _capture(raw, root, target, info):
             raise RustExtractionError(f"missing rustc source input {source}")
         inputs[normalize(str(source))] = _file_sha256(source)
     return {
+        "crate_hash": raw["coverage"]["crate_hash"],
         "rustc_args": [normalize(v) for v in args], "inputs": inputs, "imports": imports,
         **{key: raw[key] for key in ("crate_name", "target_triple", "pointer_width",
                                     "opt_level", "debug_assertions", "overflow_checks",
@@ -104,19 +106,10 @@ def _capture(raw, root, target, info):
     }
 
 
-def _build(root, manifest, targets, profile, features, defaults, env, info, frontend, work, incremental):
+def _build(root, manifest, targets, profile, features, defaults, env, info, frontend, work, incremental, unit_graph):
     target = work / "target"
-    command = [
-        "cargo", "+" + PINNED_NIGHTLY, "build", "--locked", "--lib",
-        "--manifest-path", str(manifest), "--target-dir", str(target),
-        "--profile", profile, "--message-format=json-render-diagnostics",
-    ]
-    for selection in targets.values():
-        command.extend(["-p", selection["package"]])
-    if not defaults:
-        command.append("--no-default-features")
-    if features:
-        command.extend(["--features", ",".join(features)])
+    command = library_command(manifest, target, [t["package"] for t in targets.values()],
+                              profile, features, defaults)
     if incremental:
         # Prime a private Cargo target. Force fresh wrapper observations without
         # deleting rustc's incremental state or touching any workspace source.
@@ -129,12 +122,14 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, fron
             for unit in target.glob("*/build/" + selection["package"] + "/*/fingerprint"):
                 shutil.rmtree(unit)
     nonce = secrets.token_hex(16)
-    result = subprocess.run(command, cwd=root, text=True, capture_output=True, env={
+    run_env = {
         **env, "CARGO_INCREMENTAL": "1" if incremental else "0", "CPP_CONTRACTS_RUST_COVERAGE": "1",
         "CPP_CONTRACTS_RUST_TARGET_CRATE": ",".join(targets),
         "CPP_CONTRACTS_RUST_EXTRACT_OUT": str(work),
         "CPP_CONTRACTS_RUST_EXTRACT_NONCE": nonce,
-    })
+    }
+    resolution = resolve_units(command, root, run_env) if unit_graph else None
+    result = subprocess.run(command, cwd=root, text=True, capture_output=True, env=run_env)
     if result.returncode:
         raise RustToolError(f"{profile} coverage build failed\n{result.stderr}")
 
@@ -224,6 +219,9 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, fron
         "definitions": definitions, "instances": instances,
         "reexports": sorted(exports, key=canonical_digest),
     }
+    if resolution is not None:
+        check_artifacts(resolution, artifacts)
+        profile_data["unit_graph"] = resolution
     if dispatch:
         profile_data["dispatch"] = dispatch
     profile_data.update(_summary(profile_data))
@@ -334,7 +332,7 @@ def inventory_workspace(manifest_path, *, packages, features=(), no_default_feat
 
 
 def _inventory(manifest_path, packages, features, no_default_features, dispatch, requested, *,
-               exit_roots=(), incremental=False):
+               exit_roots=(), incremental=False, unit_graph=False):
     features = sorted(set(features))
     manifest = Path(manifest_path).resolve(strict=True)
     metadata = _cargo_metadata(manifest, PINNED_NIGHTLY)
@@ -359,12 +357,14 @@ def _inventory(manifest_path, packages, features, no_default_features, dispatch,
     build = root / "build"
     if build.resolve() != build:
         raise RustExtractionError("workspace build directory redirects through a symlink")
-    work = build / (".coverage-" + canonical_digest([targets, features, no_default_features]))
+    # A feature alias can spell the same compilation differently. Keep even
+    # embedded target paths fixed for the independently rebuilt requests.
+    work = build / (".coverage-" + canonical_digest(targets))
     for profile in requested:
         work.mkdir(parents=True)
         try:
             profiles.append(_build(root, manifest, targets, profile, features,
-                                   not no_default_features, env, info, frontend, work, incremental))
+                                   not no_default_features, env, info, frontend, work, incremental, unit_graph))
         finally:
             shutil.rmtree(work)
     if (revision, dirty) != _git_state(root) or any(

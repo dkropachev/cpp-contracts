@@ -247,7 +247,7 @@ class RecordResultTests(unittest.TestCase):
             function=self.functions[name];emitter=Emit(self.ir,'c++23-dev',function['id'],self.contracts)
             original=emitter.render();choices={'p'+str(i)for i,item in enumerate(emitter.inputs)
                                                if item['kind']!='source-parameter'}
-            simplified=simplified_program(original,choices,emitter.address)
+            simplified,_=simplified_program(original,choices,emitter.address)
             def native(text,symbol):
                 text=text.split('\n#[total]\nfn main()',1)[0]
                 text=text.replace('#![targets("x86_64-linux")]','').replace('#[total]','')
