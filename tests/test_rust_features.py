@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from cpp_contracts.rust_frontend.features import (
-    PINNED_NIGHTLY, _count, check_artifacts, feature_requests, feature_space, probe_features,
+    PINNED_NIGHTLY, _count, _normalize_package_id, check_artifacts, feature_requests, feature_space, probe_features,
 )
 from cpp_contracts.verification.feature_partition import (
     _partition_counts, feature_aliases, projected_units, resolve_feature_partition, validate_feature_partition,
@@ -78,6 +78,38 @@ pub fn use_dep() -> bool { alias::enabled() }
 
 
 class FeatureInputs(FeatureWorkspace):
+    def test_sibling_dependency_and_uri_fragment(self):
+        source = "path+" + self.root.as_uri()
+        fragment = "#dep@" + self.root.as_uri()
+        self.assertEqual(_normalize_package_id(source + fragment, self.root), "path+<workspace>" + fragment)
+        self.assertEqual(_normalize_package_id(source + "/dep#0.1.0", self.root), "path+<workspace>/dep#0.1.0")
+        sibling = source + "-old/dep#0.1.0"
+        self.assertEqual(_normalize_package_id(sibling, self.root), sibling)
+
+        # Use a real path dependency with a sibling directory whose name
+        # begins with the full workspace name, such as /driver-old.
+        workspace = self.root / "driver"
+        workspace.mkdir()
+        (workspace / "src").mkdir()
+        (workspace / "src/lib.rs").write_text("")
+        (workspace / "Cargo.toml").write_text("""
+[workspace]
+[package]
+name="client"
+version="1.0.0"
+edition="2021"
+[dependencies]
+dep={path="../driver-old"}
+""")
+        (self.root / "dep").rename(self.root / "driver-old")
+        subprocess.run(["cargo", "+" + PINNED_NIGHTLY, "generate-lockfile", "--offline"],
+                       cwd=workspace, check=True)
+        graph = probe_features(workspace / "Cargo.toml", packages=["client"], profile="dev",
+                               defaults=True, features=[])
+        dep, = [u for u in graph["units"] if u["target"]["name"] == "dep"]
+        self.assertEqual(dep["pkg_id"], "path+" + (self.root / "driver-old").as_uri() + "#dep@0.1.0")
+        self.assertEqual(dep["target"]["src_path"], str(self.root / "driver-old/src/lib.rs"))
+
     def test_candidate_counts_and_representatives(self):
         # Five qualified flags plus the default switch.
         self.assertEqual(self.space["requests"], 64)
