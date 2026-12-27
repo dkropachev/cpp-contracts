@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from cpp_contracts.cli import main
+from cpp_contracts.runs import load_run
 from cpp_contracts.rust_frontend import (
     PINNED_NIGHTLY,
     RustContractError,
@@ -20,6 +22,7 @@ from cpp_contracts.rust_frontend import (
 from cpp_contracts.rust_frontend.inventory import inventory_rust
 from cpp_contracts.shared.scalar import SharedUnsupported, check_unit_supported, generate_from_unit
 from cpp_contracts.shared.schema import validate_shared_input
+from cpp_contracts.verification import ProofTools
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURE_WORKSPACE = ROOT / "tests/fixtures/rust_workspace"
@@ -29,6 +32,57 @@ class RustExtractorTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.driver_bin, cls.tc_info = ensure_driver_built(toolchain=PINNED_NIGHTLY)
+
+    def test_checked_targets_use_initial_capture_and_recheck_dependency_with_restored_mtime(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            shutil.copytree(FIXTURE_WORKSPACE / "member_a/src", root / "src")
+            manifest = root / "Cargo.toml"
+            manifest.write_text(
+                '[package]\nname="member_a"\nversion="0.1.0"\nedition="2021"\n'
+                '[dependencies]\ndep={path="dep"}\n'
+                f'cpp-contracts-macros={{path="{ROOT / "rust/contracts-macros"}"}}\n'
+            )
+            (root / "dep/src").mkdir(parents=True)
+            (root / "dep/Cargo.toml").write_text('[package]\nname="dep"\nversion="0.1.0"\nedition="2021"\n')
+            (root / "dep/src/lib.rs").write_text("pub mod values;")
+            values = root / "dep/src/values.rs"
+            values.write_text("pub const N: u32 = 1;")
+            args = ["verify-rust", "--manifest-path", str(manifest), "--package", "member_a",
+                    "--driver-binary", str(self.driver_bin), "--toolchain-lock", str(ROOT / "environment/toolchain.lock.json"),
+                    "--rattle-root", str(root), "--antt", "/bin/false", "--antt-core", "/bin/false", "--bazel", "/bin/false"]
+            # Unsupported bodies exercise selection without claiming a proof.
+            out = root / "build/selected"
+            names = ["member_a::unsafe_id", "member_a::unsafe_block_id"]
+            with patch.object(ProofTools, "identity", return_value={}), \
+                    patch("cpp_contracts.rust_frontend.extract_rust_shared_input", wraps=extract_rust_shared_input) as extract:
+                self.assertEqual(main([*args, "--output-directory", str(out),
+                                       "--checked-target", "rust-dev=" + names[0],
+                                       "--checked-target", "rust-dev=" + names[1]]), 1)
+                self.assertEqual(extract.call_count, 2)
+            _, artifacts = load_run(out)
+            report = artifacts["verification.json"]
+            rows = {r["qualified_name"]: r for r in report["profiles"][0]["functions"]}
+            pairs = [["rust-dev", rows[name]["target_id"]] for name in names]
+            self.assertEqual(report["checked_targets"], pairs)
+            for name, row in rows.items():
+                self.assertEqual(row["binding"]["checked_targets"], pairs)
+                self.assertEqual(row["outcome"], "unsupported" if name in names else "unproved")
+
+            def edit_dependency(*args, **kwargs):
+                stat = values.stat()
+                values.write_text("pub const N: u32 = 2;")
+                os.utime(values, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+                return {}
+
+            out = root / "build/changed"
+            with patch.object(ProofTools, "identity", side_effect=edit_dependency):
+                self.assertEqual(main([*args, "--output-directory", str(out), "--source-components",
+                                       "--checked-target", "rust-dev=" + pairs[0][1]]), 2)
+            failed, artifacts = load_run(out)
+            self.assertIn("changed during verification", failed["diagnostic"])
+            self.assertEqual(artifacts, {})
+            self.assertFalse((out / "proofs/report.json").exists())
 
     def test_body_configuration_and_compiled_dependency_bindings(self):
         with tempfile.TemporaryDirectory() as tmp:

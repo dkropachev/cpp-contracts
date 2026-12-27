@@ -784,15 +784,7 @@ def run_verify_rust(options, run):
             force_rebuild=True,
         )
 
-    checked_targets = None
-    if options.checked_target:
-        preview = extract_fn()
-        by_profile_name = {
-            (p["id"], u["qualified_name"]): u["target_id"]
-            for p in preview["profiles"]
-            for u in p["units"]
-        }
-        extracted_profiles = {p["id"] for p in preview["profiles"] if p["status"] == "extracted"}
+    def resolve_checked_targets(extracted_profiles):
         pairs = []
         for item in options.checked_target:
             prof, sep, target = item.partition("=")
@@ -801,14 +793,14 @@ def run_verify_rust(options, run):
             if prof not in extracted_profiles:
                 raise RunError(f"checked target profile {prof!r} is not extracted")
             if not re.fullmatch(r"rustc:[0-9a-f]{64}", target):
-                resolved = by_profile_name.get((prof, target))
+                resolved = extracted_profiles[prof].get(target)
                 if resolved is None:
                     raise RunError(f"unknown Rust checked target {target!r} in profile {prof!r}")
                 target = resolved
             pairs.append((prof, target))
         if len(pairs) != len(set(pairs)):
             raise RunError("checked targets must be distinct")
-        checked_targets = tuple(pairs)
+        return tuple(pairs)
 
     tools = ProofTools(
         options.rattle_root.resolve(),
@@ -861,7 +853,7 @@ def run_verify_rust(options, run):
             proof_directory,
             tools,
             counterexamples=counterexamples,
-            checked_targets=checked_targets,
+            resolve_checked_targets=resolve_checked_targets if options.checked_target else None,
         )
     run.add("shared-input.json", read_json(proof_directory / "shared-input.json"))
     run.add("verification.json", result)
