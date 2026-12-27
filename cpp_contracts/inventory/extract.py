@@ -819,8 +819,8 @@ def _extract(clang, tu, source, translation_unit):
                            "begin": extent["begin"]["offset"], "end": extent["end"]["offset"]})
     for cursor, owner, is_lambda in _source_nodes(clang, tu, source):
         kind = clang.kind(cursor)
-        physical = clang.location(clang.getCursorLocation(cursor))
         if kind in FUNCTION_KINDS:
+            physical = clang.location(clang.getCursorLocation(cursor))
             exclusion = source.exclusion(physical["file"])
             if exclusion:
                 excluded[exclusion] = excluded.get(exclusion, 0) + 1
@@ -834,6 +834,7 @@ def _extract(clang, tu, source, translation_unit):
         elif owner is not None and kind in {"CallExpr", "DeclRefExpr", "MemberRefExpr"}:
             referenced = clang.getCursorReferenced(cursor)
             if clang.kind(referenced) in FUNCTION_KINDS:
+                physical = clang.location(clang.getCursorLocation(cursor))
                 identifier, usr, _ = _identity(clang, referenced, source)
                 reference = {"id": identifier, "usr": usr, "location": source.location(physical),
                              "external": bool(source.exclusion(clang.location(clang.getCursorLocation(referenced))["file"]))}
