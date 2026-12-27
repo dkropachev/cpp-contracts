@@ -30,6 +30,9 @@ def external_index(profile):
                  "different provider for " + name)
         group = dict(profile=profile["id"], unit=unit, target=target, name=name,
                      artifact=fingerprints[unit, key], **identity)
+        # A generic parameter index only has meaning in its defining body.
+        if "#" in identity["substitution"] or "signature" not in identity:
+            group["context"] = owner
         digest = canonical_digest(group)
         groups[digest] = group
         uses[owner, kind, name].append(dict(group=digest, position=position))
@@ -127,12 +130,16 @@ def check_site(profile, owner, index, requirement, summaries):
     for i, operand in enumerate(external["inputs"]):
         _require(re.fullmatch(r"(move|copy) _[0-9]+|const [0-9]+_u64", operand["value"]),
                  "unmodelled argument " + name)
+        if operand["value"].startswith("const "):
+            _require(operand["type"] == "u64" and int(operand["value"][6:-4]) < 1 << 64,
+                     "invalid constant operand " + name)
         args.append(dict(type=operand["type"], arg=i))
     premises = {}
     result = _instantiate(profile["providers"][unit], summaries, name, args, set(), premises)
     _require(premises[name]["provider"] == identity["provider"]
              and int(call["target"].split("-")[0], 16) == int(identity["provider"], 16),
              "substituted external target " + name)
+    _require(sorted(premises) == requirement["premises"], "different provider closure " + name)
     _require(result == requirement["result"], "different caller postcondition " + name)
     return dict(unit=unit, definition=canonical_digest(row), site=call, summary=name, premises=premises,
                 result=result, expected=requirement["result"])
