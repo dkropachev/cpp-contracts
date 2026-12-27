@@ -128,7 +128,8 @@ class BorrowedEntryTests(unittest.TestCase):
     def test_tail_value_is_not_zero_and_all_selectors_remain(self):
         model,target=self.models();text=target.render()
         self.assertIn('else {p'+str(target.frame_input)+'}',text)
-        proof,mirror=fullstate(text,target.inputs,target.address)
+        executable,proof,mirror=fullstate(text,target.inputs,target.address)
+        self.assertIn('else {p'+str(target.frame_input)+'}',executable)
         self.assertIn('pub source_frame_tail',proof)
         self.assertIn(' ≡ p'+str(target.frame_input),proof)
         self.assertIn('pub source_form',proof)
