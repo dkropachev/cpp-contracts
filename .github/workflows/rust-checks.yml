@@ -21,7 +21,12 @@ on:
       - "tests/test_rust_lowering.py"
       - "tests/test_rust_llvm.py"
       - "tests/test_rust_machine.py"
+      - "tests/test_rust_events.py"
+      - "tests/test_rust_linkage.py"
+      - "docs/rust-linkage.md"
+      - "cpp_contracts/executable/composition/**"
       - "docs/rust-machine.md"
+      - "docs/rust-events.md"
       - "cpp_contracts/executable/target_x86_64/**"
       - "docs/rust-llvm.md"
       - "cpp_contracts/executable/llvm_ir/**"
@@ -93,7 +98,12 @@ on:
       - "tests/test_rust_lowering.py"
       - "tests/test_rust_llvm.py"
       - "tests/test_rust_machine.py"
+      - "tests/test_rust_events.py"
+      - "tests/test_rust_linkage.py"
+      - "docs/rust-linkage.md"
+      - "cpp_contracts/executable/composition/**"
       - "docs/rust-machine.md"
+      - "docs/rust-events.md"
       - "cpp_contracts/executable/target_x86_64/**"
       - "docs/rust-llvm.md"
       - "cpp_contracts/executable/llvm_ir/**"
@@ -201,7 +211,7 @@ jobs:
           cargo +stable test --locked --manifest-path tests/fixtures/exits/Cargo.toml
           cargo +stable test --locked --release --manifest-path tests/fixtures/exits/Cargo.toml
           cargo +nightly-2026-08-20 miri test --locked --manifest-path tests/fixtures/exits/Cargo.toml
-          python3 -m unittest tests.test_rust_exits tests.test_rust_preservation tests.test_rust_lowering tests.test_rust_llvm tests.test_rust_machine tests.test_rust_profiles tests.test_rust_features tests.test_rust_replay -v
+          python3 -m unittest tests.test_rust_exits tests.test_rust_preservation tests.test_rust_lowering tests.test_rust_llvm tests.test_rust_machine tests.test_rust_events tests.test_rust_linkage tests.test_rust_executable_matrix tests.test_rust_profiles tests.test_rust_features tests.test_rust_replay -v
       - name: Run shared schema, incremental, and packaging tests (no Clang)
         run: |
           python3 -m unittest \
@@ -278,6 +288,8 @@ jobs:
           run_rust_proof_suite 900s tests.test_rust_preservation tests.test_rust_lowering
           run_rust_proof_suite 900s tests.test_rust_llvm
           run_rust_proof_suite 900s tests.test_rust_machine
+          run_rust_proof_suite 900s tests.test_rust_events
+          run_rust_proof_suite 900s tests.test_rust_linkage tests.test_rust_executable_matrix
           run_rust_proof_suite 900s tests.test_rust_profiles tests.test_rust_features
           run_rust_proof_suite 900s tests.test_rust_replay
       - name: Run bounded Rust proof path without Clang or C++ extraction

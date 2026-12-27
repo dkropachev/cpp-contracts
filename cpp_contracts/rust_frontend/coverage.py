@@ -22,7 +22,7 @@ from .extract import (
 )
 
 
-def _classify(raw, invocation, package, profile, info, frontend):
+def _classify(raw, invocation, package, profile, info, frontend, scalar_roots):
     """Only publish scalar support after the same two translations as inventory."""
     rows = raw["coverage"]["definitions"]
     raw["functions"] = []
@@ -45,6 +45,8 @@ def _classify(raw, invocation, package, profile, info, frontend):
     for row in rows:
         row["annotation"] = None
         if unit := by_id.get(row["id"]):
+            if row["name"] in scalar_roots:
+                row["scalar_unit"] = unit
             result = _definition(unit)
             row["lowering_error"] = result["reason"]
             if result["annotation"] == "ready":
@@ -110,7 +112,7 @@ def _capture(raw, root, target, info):
 
 
 def _build(root, manifest, targets, profile, features, defaults, env, info, frontend, work, incremental,
-           unit_graph, prime_incremental):
+           unit_graph, prime_incremental, scalar_roots):
     target = work / "target"
     command = library_command(manifest, target, [t["package"] for t in targets.values()],
                               profile, features, defaults)
@@ -180,7 +182,7 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, fron
         selected[crate].remove(raw["features"])
         unit = path.stem
         invocations[unit] = _capture(raw, root, target, info)
-        _classify(raw, invocations[unit], targets[crate]["package"], profile, info, frontend)
+        _classify(raw, invocations[unit], targets[crate]["package"], profile, info, frontend, scalar_roots)
         graph = raw["coverage"]
         if "CPP_CONTRACTS_RUST_DISPATCH" in env:
             if graph["dispatch"] is None:
@@ -340,7 +342,8 @@ def inventory_workspace(manifest_path, *, packages, features=(), no_default_feat
 
 
 def _inventory(manifest_path, packages, features, no_default_features, dispatch, requested, *,
-               exit_roots=(), incremental=False, unit_graph=False, prime_incremental=True):
+               exit_roots=(), incremental=False, unit_graph=False, prime_incremental=True,
+               scalar_roots=(), link=None):
     features = sorted(set(features))
     manifest = Path(manifest_path).resolve(strict=True)
     metadata = _cargo_metadata(manifest, PINNED_NIGHTLY)
@@ -373,7 +376,11 @@ def _inventory(manifest_path, packages, features, no_default_features, dispatch,
         try:
             profiles.append(_build(root, manifest, targets, profile, features,
                                    not no_default_features, env, info, frontend, work, incremental,
-                                   unit_graph, prime_incremental))
+                                   unit_graph, prime_incremental, scalar_roots))
+            if link is not None:
+                # Give the linker this exact build, before the private target
+                # goes away. Never recover its libraries by searching a cache.
+                link(profiles[-1], work / "target")
         finally:
             shutil.rmtree(work)
     if (revision, dirty) != _git_state(root) or any(
