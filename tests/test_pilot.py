@@ -116,6 +116,19 @@ class PilotTests(unittest.TestCase):
             self.assertEqual((source.call_count, proof.call_count, bridge.call_count, ast.call_count),
                              (0, 2, 4, 4))
 
+        lock = json.loads(inputs[3].read_text())
+        changed_lock = self.root / "build/changed.lock.json"
+        for field, value in (("rattle", None), ("antt", {}), ("rattle", "invalid"), ("rust_toolchain", None)):
+            with self.subTest(field=field, value=value):
+                changed = dict(lock)
+                if value is None:
+                    del changed[field]
+                else:
+                    changed[field] = value
+                changed_lock.write_text(json.dumps(changed))
+                with self.assertRaisesRegex(VerificationError, "toolchain lock"):
+                    require_current_components(output, *inputs[:3], changed_lock, self.tools, targets=targets)
+
         # Build resources affect the source binding but not the independent AnTT tools.
         changed = replace(self.tools, build_resources=replace(self.tools.build_resources, jobs=1))
         with self.assertRaisesRegex(VerificationError, "pilot target differs"):

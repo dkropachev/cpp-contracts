@@ -484,7 +484,13 @@ def require_current_components(directory, source_root, compilation_database, pro
         raise VerificationError("pilot component selection, reports or retained files differ")
 
     def source_identity():
-        return tools.identity(json.loads(Path(toolchain_lock).read_text()), proof_scope="source-contracts")
+        # On the shared path discovery precedes the lock checks in contract lint.
+        lock = json.loads(Path(toolchain_lock).read_text())
+        match lock:
+            case {"rattle": {"revision": str()}, "antt": {"revision": str()}, "rust_toolchain": str()}:
+                return tools.identity(lock, proof_scope="source-contracts")
+            case _:
+                raise VerificationError("pilot toolchain lock lacks valid Rattle, AnTT or Rust settings")
 
     paths = source_root, compilation_database, profiles, toolchain_lock
     ast_tools = AnTTTools(tools.antt_root, tools.antt, tools.antt_core, tools.timeout)
