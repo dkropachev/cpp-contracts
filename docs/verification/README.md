@@ -204,6 +204,22 @@ installed proof binary identities, extractor/semantics implementation identity,
 backend/semantics source hashes and explicit assumptions. Per-node source
 locations are retained in the input IR and sidecar predicate locations.
 
+The default scalar verifier loads the shared C++ adapter and scalar generator
+at the start of verification. Before generation, it compares the source
+hashes recorded when the five Python modules of the scalar strategy were
+imported with both the installed backend and strategy identities. If a
+module has changed since import, restart the process with a consistent
+installation. Each target gets its own copy of the identities, including
+unselected targets. The verifier checks the raw `Scalar.antt` bytes used for
+generation against both identities. AnTT requires LF line endings, so the
+verifier checks both generated copies against those same bytes with only
+line endings normalized to LF before invoking the proof tools.
+It rejects a checker receipt for different project inputs. The verifier reads
+both installed identities again before publishing the report and rejects a
+mismatch. These boundary reads alone cannot detect changes restored between
+reads. Caller-supplied strategies still trigger fresh identity reads for each
+target.
+
 Run with the completed pinned environment:
 
 ```sh

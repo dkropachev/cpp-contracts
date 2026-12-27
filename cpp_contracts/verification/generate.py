@@ -5,10 +5,13 @@ handwritten equivalent function. Rattle's MIR proof must relate the generated
 program to that evaluator for every input in the original target types.
 """
 
+import hashlib
 import json
 from pathlib import Path
 
 from .backend import RATTLE_BUILD_FILE, rattle_module_file
+
+_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 
 class Unsupported(ValueError):
@@ -216,7 +219,7 @@ def contract_expression(node, names, result):
     raise Unsupported("contract expression needs a checked rule: " + op)
 
 
-def generate(function, contract, directory, rattle_root, antt_root):
+def generate(function, contract, directory, rattle_root, antt_root, *, validate_scalar=None):
     """Write a fresh generated project via the shared scalar interface.
 
     This function itself issues no verdict.
@@ -227,7 +230,7 @@ def generate(function, contract, directory, rattle_root, antt_root):
     # Keep direct independent checks aligned with the shared scalar interface.
     try:
         unit = adapt_cpp_function(function, contract, strict=True)
-        return generate_from_unit(unit, directory, rattle_root, antt_root)
+        return generate_from_unit(unit, directory, rattle_root, antt_root, validate_scalar=validate_scalar)
     except SharedUnsupported as error:
         raise Unsupported(str(error)) from error
 

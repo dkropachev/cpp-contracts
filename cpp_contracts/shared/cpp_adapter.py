@@ -5,6 +5,7 @@ C++ machine arithmetic semantics, dependency closures, and toolchain freshness
 without requiring any Rust packages or compiler driver.
 """
 
+import hashlib
 from pathlib import Path
 
 from .scalar import SharedUnsupported
@@ -17,6 +18,8 @@ from .schema import (
     validate_shared_input,
     validate_unit,
 )
+
+_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 CPP_ADAPTER_VERSION = "1.0.0"
 

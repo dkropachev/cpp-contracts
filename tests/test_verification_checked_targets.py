@@ -8,6 +8,8 @@ import copy
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -15,8 +17,9 @@ from unittest.mock import patch
 from cpp_contracts.contracts import scaffold
 from cpp_contracts.contracts.sidecars import stub
 from cpp_contracts.inventory import inventory
+from cpp_contracts.shared import cpp_adapter, scalar, schema
 from cpp_contracts.verification import ProofTools, ScalarStrategy, VerificationError, assess_source_contracts, verify
-from cpp_contracts.verification import check
+from cpp_contracts.verification import check, generate, strategy
 from cpp_contracts.verification.generate import Unsupported
 
 
@@ -126,6 +129,123 @@ class CheckedTargetProtocolTests(FreshSourceFixture):
         self.assertTrue(all("checked_targets" not in row["binding"] for row in first["profiles"][0]["functions"]))
         self.assertEqual(len(first["profiles"][0]["functions"]), 3)
 
+    def test_scalar_implementation_loaded_before_identity_capture(self):
+        # This process already imported shared.scalar for the other tests.
+        modules = subprocess.check_output([
+            sys.executable, "-c",
+            """import json, sys
+from cpp_contracts.verification import check
+def capture():
+    print(json.dumps([m for m in sys.modules if m.startswith('cpp_contracts.shared')]))
+    sys.exit(0)
+check.implementation_identity = capture
+check.verify(None, None, None, None, sys.argv[1], check.ProofTools(*[None] * 4))
+""", str(self.output()),
+        ], timeout=30)
+        self.assertLessEqual({"cpp_contracts.shared.scalar", "cpp_contracts.shared.cpp_adapter",
+                              "cpp_contracts.shared.schema"}, set(json.loads(modules)))
+
+    def test_default_scalar_rejects_generator_updated_after_import(self):
+        # Both installed identities see the same new file throughout verify().
+        # Python still holds the implementation imported before the update.
+        original_open = Path.open
+        for module in (scalar, cpp_adapter, schema, generate, strategy):
+            source = Path(module.__file__)
+            updated = self.root / source.name
+            updated.write_bytes(source.read_bytes() + b"\n# installed after import\n")
+
+            def open_updated(path, *args, **kwargs):
+                return original_open(updated if path == source else path, *args, **kwargs)
+
+            with self.subTest(module=module.__name__), patch.object(Path, "open", open_updated), \
+                 patch.object(ScalarStrategy, "generate", side_effect=AssertionError("stale generator invoked")), \
+                 self.assertRaisesRegex(VerificationError, source.name):
+                self.run_protocol(None, checked_targets=[self.targets["first"]])
+
+    def test_default_scalar_reuses_only_run_boundary_identities(self):
+        selection = [self.targets["first"]]
+        with patch.object(ScalarStrategy, "generate", side_effect=Unsupported("unit-only refusal")), \
+             patch.object(check, "implementation_identity", wraps=check.implementation_identity) as backend, \
+             patch.object(check, "strategy_identity", wraps=check.strategy_identity) as strategy:
+            report = self.run_protocol(None, checked_targets=selection)
+            self.assertEqual((backend.call_count, strategy.call_count), (2, 2))
+            backend.reset_mock()
+            strategy.reset_mock()
+            fresh = self.run_protocol(ScalarStrategy(), checked_targets=selection)
+            self.assertEqual((backend.call_count, strategy.call_count), (5, 5))
+        self.assertEqual(report, fresh)
+        first, second, _ = [row["binding"] for row in report["profiles"][0]["functions"]]
+        first["backend"]["files"].clear()
+        first["strategy"]["implementation_source"].clear()
+        first["strategy"]["implementation"]["files"].clear()
+        self.assertEqual(second, fresh["profiles"][0]["functions"][1]["binding"])
+        self.assertEqual(report["strategy"], fresh["strategy"])
+
+    def test_default_scalar_rejects_final_identity_drift(self):
+        for name, initial in (("implementation_identity", check.implementation_identity()),
+                              ("strategy_identity", check.strategy_identity(ScalarStrategy()))):
+            with self.subTest(name=name), \
+                 patch.object(check, name, side_effect=[initial, {**initial, "changed": True}]), \
+                 patch.object(ScalarStrategy, "generate", side_effect=Unsupported("unit-only refusal")), \
+                 self.assertRaisesRegex(VerificationError, "changed during verification"):
+                self.run_protocol(None)
+
+    def test_default_scalar_rejects_transient_semantics_change_before_checking(self):
+        # Only the generator sees the change. Both installed identity reads see the original.
+        original = scalar.SCALAR_ANTT_PATH.read_bytes()
+        changed = self.root / "changed.antt"
+        newlines = original.replace(b"\r\n", b"\n") if b"\r\n" in original else original.replace(b"\n", b"\r\n")
+        for data in (original + b"\n-- changed during generation\n", newlines):
+            changed.write_bytes(data)
+            with patch.object(scalar, "SCALAR_ANTT_PATH", changed), \
+                 self.assertRaisesRegex(VerificationError, "Scalar.antt"):
+                self.run_protocol(None, checked_targets=[self.targets["first"]])
+
+    def test_default_scalar_requires_validation_for_each_generated_project(self):
+        generate = ScalarStrategy.generate
+        validations = iter((True, False))
+
+        def skip_second_validation(*args, validate_scalar):
+            if not next(validations):
+                validate_scalar = None
+            return generate(*args, validate_scalar=validate_scalar)
+
+        def checked_inputs(project, *, manifest, proof_scope):
+            return {"outcome": "unproved", "checks": {}, "generated_inputs": check.snapshot(project)}
+
+        with patch.object(check, "source_inputs", return_value=self.fresh), \
+             patch.object(ProofTools, "identity", return_value={"backend": {"unit_only": True}}), \
+             patch.object(ProofTools, "check", side_effect=checked_inputs), \
+             patch.object(ScalarStrategy, "generate", side_effect=skip_second_validation), \
+             self.assertRaisesRegex(VerificationError, "generated Scalar.antt"):
+            verify(*self.inputs, self.output(), self.tools, **self.options)
+
+    def test_default_scalar_rejects_different_checker_inputs(self):
+        def changed_inputs(project, *, manifest, proof_scope):
+            (project / "specification/src/Scalar.antt").write_text("-- changed before checking\n")
+            return {"outcome": "unproved", "checks": {}, "generated_inputs": check.snapshot(project)}
+
+        output = self.output()
+        with patch.object(check, "source_inputs", return_value=self.fresh), \
+             patch.object(ProofTools, "identity", return_value={"backend": {"unit_only": True}}), \
+             patch.object(ProofTools, "check", side_effect=changed_inputs), \
+             self.assertRaisesRegex(VerificationError, "inputs changed before proof checking"):
+            verify(*self.inputs, output, self.tools, checked_targets=[self.targets["first"]], **self.options)
+        self.assertFalse((output / "report.json").exists())
+
+    def test_backend_snapshot_without_a_strategy_matches_fresh_provenance(self):
+        ir, contracts, joined = self.fresh
+        profile = ir["profiles"][0]
+        function = profile["functions"][0]
+        args = ir, profile, function, joined[profile["id"], function["id"]], contracts, {}
+        snapshot = check.implementation_identity()
+        with patch.object(check, "implementation_identity", wraps=check.implementation_identity) as backend:
+            binding = check.provenance(*args, backend_snapshot=snapshot)
+            backend.assert_not_called()
+            self.assertEqual(binding, check.provenance(*args))
+            backend.assert_called_once_with()
+        self.assertIsNot(binding["backend"]["files"], snapshot["files"])
+
     def test_entire_selection_rejected_before_identity_generator_or_tools(self):
         profile, first = self.targets["first"]
         invalid = [((profile, "clang:" + "0" * 64),), (("unknown-profile", first),),
@@ -166,6 +286,29 @@ class CheckedTargetProtocolTests(FreshSourceFixture):
 
 
 class ActualCheckedTargetTests(FreshSourceFixture):
+    def test_default_scalar_checks_crlf_installation_with_lf_proof_inputs(self):
+        # Redirect both identity readers and generation to the same installed bytes.
+        installed = self.root / "Scalar.antt"
+        source = scalar.SCALAR_ANTT_PATH.read_text(encoding="utf-8")
+        installed.write_bytes(source.replace("\n", "\r\n").encode())
+        original_open = Path.open
+
+        def open_installed(path, *args, **kwargs):
+            return original_open(installed if path == scalar.SCALAR_ANTT_PATH else path, *args, **kwargs)
+
+        output = self.output()
+        with patch.object(Path, "open", open_installed):
+            report = assess_source_contracts(*self.inputs, output, self.tools,
+                                             checked_targets=[self.targets["first"]], **self.options)
+        row = next(row for row in report["profiles"][0]["functions"] if "manifest" in row)
+        self.assertEqual(row["checks"]["source_contract"]["status"], "checked", row)
+        self.assertEqual(row["checks"]["source_contract_kernel"]["status"], "checked", row)
+        self.assertEqual(row["binding"]["backend"]["files"]["verification/Scalar.antt"], check.file_hash(installed))
+        self.assertEqual(row["binding"]["strategy"]["implementation"]["files"]["Scalar.antt"], check.file_hash(installed))
+        project = output / row["binding"]["fingerprint"]
+        for name in ("specs/Scalar.antt", "specification/src/Scalar.antt"):
+            self.assertEqual((project / name).read_bytes(), source.encode())
+
     def test_real_component_checks_only_selected_target_and_retains_all_inputs(self):
         output = self.output()
         selection = [self.targets["first"]]
