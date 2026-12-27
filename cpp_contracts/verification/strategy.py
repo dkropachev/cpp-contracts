@@ -15,11 +15,12 @@ import re
 from cpp_contracts.inventory.extract import digest
 from cpp_contracts.ir import SCHEMA_VERSION, SEMANTICS
 
-from .generate import generate, generate_counterexample
+from .generate import _SOURCE_SHA256 as _GENERATOR_SHA256, generate, generate_counterexample
 from .backend import (BackendConfig, DEFAULT_BACKEND, LEGACY_BUILD_FILE, RATTLE_BUILD_FILE,
                       backend_identity, rattle_build_file)
 
 
+_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 PROTOCOL_VERSION = 1
 THEOREM_NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9-]*(?:\.[A-Za-z_][A-Za-z_0-9-]*)+")
 
@@ -116,6 +117,14 @@ def select_backend(manifest, *, backend, **validation):
     return validate_manifest(configured, **validation)
 
 
+def loaded_scalar_sources():
+    """Load the shared modules before capture, retaining each module's own import-time hash."""
+    from cpp_contracts.shared import cpp_adapter, scalar, schema
+    return {"generate.py": _GENERATOR_SHA256, "strategy.py": _SOURCE_SHA256,
+            "shared/schema.py": schema._SOURCE_SHA256, "shared/scalar.py": scalar._SOURCE_SHA256,
+            "shared/cpp_adapter.py": cpp_adapter._SOURCE_SHA256}
+
+
 class ScalarStrategy:
     protocol_version = PROTOCOL_VERSION
     semantics = SEMANTICS
@@ -136,10 +145,11 @@ class ScalarStrategy:
         return {**value, "fingerprint": digest(value)}
 
     @staticmethod
-    def generate(ir, profile_id, function_id, contract, contracts, directory, rattle_root, antt_root):
+    def generate(ir, profile_id, function_id, contract, contracts, directory, rattle_root, antt_root, *,
+                 validate_scalar=None):
         profile = next(p for p in ir["profiles"] if p["id"] == profile_id)
         function = next(f for f in profile["functions"] if f["id"] == function_id)
-        files = generate(function, contract, directory, rattle_root, antt_root)
+        files = generate(function, contract, directory, rattle_root, antt_root, validate_scalar=validate_scalar)
         return GeneratedProject(PROTOCOL_VERSION, SEMANTICS,
                                 verification_input_fingerprint(ir, profile_id, function_id, contract, contracts),
                                 tuple(files))
