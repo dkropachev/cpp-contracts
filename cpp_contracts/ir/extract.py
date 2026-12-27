@@ -379,35 +379,47 @@ class Lowerer:
 
 def _link(functions):
     by_id = {function["id"]: function for function in functions}
+    callers = {}
+    pending = []
     for function in functions:
         dependencies = []
+        status = function["extraction_status"]
         targets = {node["target"] for node in walk_nodes(function["body"]) if node["op"] == "call"}
         references = {ref["id"]: ref for ref in function["source_references"]}
         for target in sorted(targets):
             external = references.get(target, {}).get("external", False)
+            resolved = target in by_id
+            if resolved:
+                callers.setdefault(target, []).append(function)
+            elif status == "extracted":
+                status = "incomplete"
             dependencies.append({"target": target, "kind": "external" if external else "internal",
-                                 "status": "unproved" if target in by_id else "assumption-required" if external else "missing",
+                                 "status": "unproved" if resolved else "assumption-required" if external else "missing",
                                  "used_as_axiom": False})
         function["dependencies"] = dependencies
-        function["closure_status"] = function["extraction_status"]
-        if function["closure_status"] == "extracted" and any(dep["target"] not in by_id for dep in dependencies):
-            function["closure_status"] = "incomplete"
-    changed = True
-    while changed:
-        changed = False
-        for function in functions:
-            statuses = {by_id[dep["target"]]["closure_status"] for dep in function["dependencies"] if dep["target"] in by_id}
-            status = function["closure_status"]
-            new = "unsupported" if status == "unsupported" or "unsupported" in statuses else "incomplete" if status == "incomplete" or "incomplete" in statuses else "extracted"
-            if new != status:
-                function["closure_status"] = new
-                changed = True
-            assumptions = sorted(set(function["assumptions"]) | {
-                assumption for dep in function["dependencies"] if dep["target"] in by_id
-                for assumption in by_id[dep["target"]]["assumptions"]})
-            if assumptions != function["assumptions"]:
-                function["assumptions"] = assumptions
-                changed = True
+        function["closure_status"] = status
+        if len(function["assumptions"]) > 1:
+            function["assumptions"] = sorted(set(function["assumptions"]))
+        if status != "extracted" or function["assumptions"]:
+            pending.append(function)
+
+    # Even in a cycle, only a stricter status or a new assumption can requeue a caller.
+    severity = {"extracted": 0, "incomplete": 1, "unsupported": 2}
+    while pending:
+        callee = pending.pop()
+        status = callee["closure_status"]
+        for caller in callers.get(callee["id"], ()):
+            changed = severity[status] > severity[caller["closure_status"]]
+            if changed:
+                caller["closure_status"] = status
+            if callee["assumptions"]:
+                assumptions = sorted(set(caller["assumptions"]).union(callee["assumptions"]))
+                if assumptions != caller["assumptions"]:
+                    caller["assumptions"] = assumptions
+                    changed = True
+            if changed:
+                pending.append(caller)
+
     for function in functions:
         for dependency in function["dependencies"]:
             target = by_id.get(dependency["target"])

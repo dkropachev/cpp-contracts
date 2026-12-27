@@ -479,6 +479,10 @@ Repeat `--feature` (or pass `--no-default-features`) to select crate features,
 `--declared-profile` to keep unselected profiles explicitly `unexamined` in the
 report, and `--checked-target PROFILE=CANONICAL_ID_OR_QUALIFIED_NAME` to bound
 proof work within an extracted profile (cannot be combined with `--evidence-store`).
+The verifier resolves names and IDs from the initial compiler extraction and
+records the selected pairs in the report. Other functions remain unproved.
+The final freshness check runs a separate extraction. Without `--target-dir`,
+each extraction uses a fresh Cargo target directory.
 `--toolchain` defaults to `nightly-2026-08-20`. Backend, scheduling,
 `--source-components`, `--counterexamples` and incremental options
 (`--evidence-store`, `--previous-index`, `--max-workers`) follow the same exit
