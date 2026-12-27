@@ -362,7 +362,7 @@ all_selectors known = coverage 3 known.index _ (λ index small is. selected inde
             function=self.functions[name];emitter=Emit(self.ir,'c++23-dev',function['id'],self.contracts)
             original=emitter.render()
             choices={'p'+str(i)for i,item in enumerate(emitter.inputs)if item['kind']!='source-parameter'}
-            simplified=simplified_program(original,choices,emitter.address)
+            simplified,_=simplified_program(original,choices,emitter.address)
             def native(text,function_name):
                 code=text.split('\n#[total]\nfn main()',1)[0]
                 code=code.replace('#![targets("x86_64-linux")]','').replace('#[total]','')

@@ -1,5 +1,6 @@
 """Extract source identities and conservative invalidation inputs, never proofs."""
 
+from collections import defaultdict
 import hashlib
 from functools import cache, lru_cache
 import json
@@ -154,13 +155,22 @@ def _constraint_key(clang, cursor, source):
                 collect(clang.children(child), prefix + str(index) + ".", True)
                 index += 1
 
-    collect(children, "$B", True)
-    parent, depth = clang.getCursorSemanticParent(cursor), 0
-    while parent.kind and (kind := clang.kind(parent)) not in {"TranslationUnit", "InvalidFile", "NoDeclFound"}:
-        # Namespace children declare functions and templates, never their parameters.
-        if kind != "Namespace":
-            collect(clang.children(parent), "$C" + str(depth) + ".")
-        parent, depth = clang.getCursorSemanticParent(parent), depth + 1
+    bindings_ready = False
+
+    def ensure_bindings():
+        # Avoid walking every sibling of each unconstrained method.
+        nonlocal bindings_ready
+        if bindings_ready:
+            return
+        collect(children, "$B", True)
+        parent, depth = clang.getCursorSemanticParent(cursor), 0
+        while parent.kind and (kind := clang.kind(parent)) not in {"TranslationUnit", "InvalidFile", "NoDeclFound"}:
+            # Namespace children declare functions and templates, never their parameters.
+            if kind != "Namespace":
+                collect(clang.children(parent), "$C" + str(depth) + ".")
+            parent, depth = clang.getCursorSemanticParent(parent), depth + 1
+        bindings_ready = True
+
     def normalize(token):
         referenced = clang.getCursorReferenced(token["cursor"])
         # Replace only AST-bound parameter occurrences. A dependent member with
@@ -298,6 +308,8 @@ def _constraint_key(clang, cursor, source):
         return item
 
     constraint_nodes = [child for child, is_constraint in zip(expressions, selected) if is_constraint]
+    if constraint_nodes or requires_fragments:
+        ensure_bindings()
     result = [{"kind": "expression", "ast": expression(child, flat_reference=bool(clang.isReference(child.kind)))}
               for child in constraint_nodes]
     # CINDEX can flatten a requires-expression into references while omitting
@@ -330,6 +342,7 @@ def _constraint_key(clang, cursor, source):
 
         concepts(child)
         if concept_refs:
+            ensure_bindings()
             constraint_tokens = clang.tokens(child, annotate=True)
             # Source before the bound name contains the concept and its args,
             # but not the parameter name or its default initializer.
@@ -547,7 +560,7 @@ def source_function_type(clang, cursor, source):
     return dict(_source_type(clang, _source_pattern(clang, cursor, source), source))
 
 
-def _function(clang, cursor, source, macros, is_lambda=False):
+def _function(clang, cursor, source, macros_by_file, is_lambda=False):
     identifier, usr, contexts = _identity(clang, cursor, source)
     kind = clang.kind(cursor)
     name = clang.string(clang.getCursorSpelling(cursor))
@@ -592,8 +605,8 @@ def _function(clang, cursor, source, macros, is_lambda=False):
     declaration = {"location": location, "spelling_location": spelling, "extent": extent,
                    "is_definition": bool(clang.isCursorDefinition(cursor)) or classification in {"defaulted", "deleted"},
                    "classification": classification}
-    provenance = [macro for macro in macros if macro["expansion"]["file"] == location["file"]
-                  and macro["begin"] <= location["offset"] <= macro["end"]]
+    provenance = [macro for macro in macros_by_file.get(location["file"], ())
+                  if macro["begin"] <= location["offset"] <= macro["end"]]
     return {"id": identifier, "usr": usr, "kind": "LambdaCallOperator" if is_lambda else kind,
             "qualified_name": source.normalize(qualified),
             "display_name": source.normalize(clang.string(clang.getCursorDisplayName(cursor))),
@@ -804,7 +817,8 @@ def selected_definition_cursors(clang, tu, source, selected_definitions):
 
 def _extract(clang, tu, source, translation_unit):
     root = clang.getTranslationUnitCursor(tu.handle)
-    macros, entries, excluded, owners = [], _Entries(), {}, {}
+    entries, excluded, owners = _Entries(), {}, {}
+    macros_by_file = defaultdict(list)
     macro_exclusion = cache(source.exclusion)
     for cursor in clang.children(root):
         if clang.kind(cursor) == "macro expansion":
@@ -813,19 +827,20 @@ def _extract(clang, tu, source, translation_unit):
                 continue
             extent = source.extent(clang, cursor)
             referenced = clang.getCursorReferenced(cursor)
-            macros.append({"name": clang.string(clang.getCursorSpelling(cursor)),
-                           "expansion": source.location(location),
-                           "definition": source.location(clang.location(clang.getCursorLocation(referenced))),
-                           "begin": extent["begin"]["offset"], "end": extent["end"]["offset"]})
+            macro = {"name": clang.string(clang.getCursorSpelling(cursor)),
+                     "expansion": source.location(location),
+                     "definition": source.location(clang.location(clang.getCursorLocation(referenced))),
+                     "begin": extent["begin"]["offset"], "end": extent["end"]["offset"]}
+            macros_by_file[macro["expansion"]["file"]].append(macro)
     for cursor, owner, is_lambda in _source_nodes(clang, tu, source):
         kind = clang.kind(cursor)
-        physical = clang.location(clang.getCursorLocation(cursor))
         if kind in FUNCTION_KINDS:
+            physical = clang.location(clang.getCursorLocation(cursor))
             exclusion = source.exclusion(physical["file"])
             if exclusion:
                 excluded[exclusion] = excluded.get(exclusion, 0) + 1
                 continue
-            entry = _function(clang, cursor, source, macros, is_lambda)
+            entry = _function(clang, cursor, source, macros_by_file, is_lambda)
             entry["translation_units"] = [translation_unit]
             for observation in entry["type_observations"]:
                 observation["translation_unit"] = translation_unit
@@ -834,6 +849,7 @@ def _extract(clang, tu, source, translation_unit):
         elif owner is not None and kind in {"CallExpr", "DeclRefExpr", "MemberRefExpr"}:
             referenced = clang.getCursorReferenced(cursor)
             if clang.kind(referenced) in FUNCTION_KINDS:
+                physical = clang.location(clang.getCursorLocation(cursor))
                 identifier, usr, _ = _identity(clang, referenced, source)
                 reference = {"id": identifier, "usr": usr, "location": source.location(physical),
                              "external": bool(source.exclusion(clang.location(clang.getCursorLocation(referenced))["file"]))}

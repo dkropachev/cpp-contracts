@@ -6,7 +6,7 @@ index have no added bounds. Tactic failure never supplies correspondence.
 """
 import itertools
 from .algebra import Unsupported
-from .target import summarize
+from .target import simplified_program
 
 PROOF_IMPORTS = 'from Prim.Native.Nat use ◌-◌\nfrom cpp_contracts_checked.Lifetime use bit as model_bit\n'
 
@@ -167,12 +167,13 @@ from Rattle.checked.specs use source_zero_tail
 
 
 def generate(text,inputs,cells):
+    """Generate the executable, full-store specification and MIR return proof together."""
     if type(cells)is not int or not 4<=cells<2**64:
         raise Unsupported('finite source store must fit the unsigned64 selector domain')
     from .entry import machine_input
     choices=[i for i,item in enumerate(inputs) if not machine_input(item)]
-    term=summarize(text,{'p'+str(i) for i in choices})
     params=['p'+str(i) for i in range(len(inputs))]
+    executable, term = simplified_program(text, {params[i] for i in choices}, cells)
     source_indices=[i for i,item in enumerate(inputs) if machine_input(item)]
     ranges=[f'p{i} < {2**inputs[i]["type"]["bits"]}' for i in source_indices]
     hypotheses=['h'+str(i) for i in source_indices]
@@ -229,4 +230,4 @@ def generate(text,inputs,cells):
     tail=tail_theorem+' '+' '.join(arguments+['known.args.cell_index']+bounds+['(grind only (outside))'])
     facts=low_mask_facts(term,dict(zip(params,arguments)))
     mirror=return_bridge(invocation,tail,cells,mask_facts=facts,tail_theorem=tail_theorem)
-    return proof,mirror
+    return executable,proof,mirror

@@ -286,10 +286,19 @@ does not prove the library semantics, panic freedom or a scalar contract.
 
 The optional `effects` graph records field projections by compiler name,
 enum constructors, moves, copies, borrows, assignments, drop targets and
-direct call arguments. It covers selected functions with synchronization,
-a mutable input and enum output, or a direct call to `mem::forget`.
-`trace_effects` follows normal edges, splitting on typed enum and boolean
-tests. Calls receive fresh result symbols. Calls, drops and projected
+direct call arguments. Selected bodies include struct and enum constructors,
+functions with mutable inputs, synchronization and closures. Promoted
+references retain the owner's compiler hash and the promotion index.
+A reference to a promoted closure also identifies its definition, so a
+consumer can check the closure's own graph against the caller's tuple of
+arguments. The value of a promoted constant remains opaque.
+
+`trace_effects` follows normal edges, splitting on typed enum, integer and
+boolean tests. Integer switches keep one branch per raw bit pattern and a
+complement listing excluded values. Signed cases use the target width to
+recover negative labels. These structural paths can include infeasible
+integer combinations. A consumer has to justify its own reachability
+claims. Calls receive fresh result symbols. Calls, drops and projected
 writes invalidate cached discriminant choices. Repeated dereferences of a
 guard can therefore admit extra paths. The checker reports nonreturning
 calls separately. Unsupported statements, cycles and budget exhaustion

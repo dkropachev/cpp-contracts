@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 
@@ -48,6 +49,10 @@ class PilotTests(unittest.TestCase):
             "//@ status pending\n" + stub(entry)[0],
             "//@ status ready\n//@ requires true\n//@ ensures result == 16\n"
             "//@ throws false\n//@ modifies nothing\n" + stub(entry)[0]))
+        for args in (["init", "-q"], ["add", "."],
+                     ["-c", "commit.gpgsign=false", "-c", "user.name=PilotFixture",
+                      "-c", "user.email=pilot@example.invalid", "commit", "-qm", "Record pilot fixture"]):
+            subprocess.run(["git", "-C", str(cls.root), *args], check=True, timeout=30)
         cls.targets = (Target("c++23-dev", entry["id"], "integration-probe"),)
         cls.tools = ProofTools(RATTLE, ANTT, CORE, Path("/unused-bazel"), timeout=120)
         cls.output = cls.root / "build/pilot"
