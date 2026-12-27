@@ -201,6 +201,8 @@ class FreshnessAndReceiptGuardTests(unittest.TestCase):
 
     def test_require_current_inputs_rejects_tampered_outcome_assumptions_bindings_and_dropped_contexts(self):
         project, log = self.make_project()
+        model = project / "src/Scalar.antt"
+        model.write_bytes((Path(check.__file__).parents[1] / "verification/Scalar.antt").read_bytes())
         lock_file = self.root / "lock.json"
         lock_file.write_text("{}\n")
         fid = "clang:" + "a" * 64
@@ -266,6 +268,15 @@ class FreshnessAndReceiptGuardTests(unittest.TestCase):
                 mutate(tampered)
                 with self.subTest(mutation=label), self.assertRaises(VerificationError):
                     check.require_current_inputs(tampered, *args)
+
+            # A matching project snapshot alone cannot establish which verifier model was checked.
+            original = model.read_bytes()
+            model.write_bytes(original + b"\n-- different model\n")
+            tampered = copy.deepcopy(report)
+            tampered["profiles"][0]["functions"][0]["relations"][0]["generated_inputs"] = check.snapshot(project)
+            with self.assertRaisesRegex(VerificationError, "Scalar[.]antt"):
+                check.require_current_inputs(tampered, *args)
+            model.write_bytes(original)
 
             # Symlinked checker log is rejected even if bytes match.
             outside_log = self.root / "outside.log"
