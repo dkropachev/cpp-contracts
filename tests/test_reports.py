@@ -390,6 +390,89 @@ class HistoricalReportTests(unittest.TestCase):
         self.assertIn('suite: proof (cli-positive), ran=6/6, skipped=0, failures=0, errors=0', text)
         self.assertEqual(summary['current_proof_status'], 'unproved')
 
+    def test_complete_coverage_gate_report_validates_renders_and_omits_when_interrupted(self):
+        from cpp_contracts.runs import RunError, fingerprint
+
+        gate_body = {
+            'schema_version': 1,
+            'kind': 'complete-coverage-gate-report',
+            'status': 'passed',
+            'overall_verdict': 'conditional',
+            'unconditional_proved': False,
+            'exit_code': 0,
+            'language': 'cpp',
+            'source_revision': 'a' * 40,
+            'source_dirty': False,
+            'scope': {
+                'whole_project_complete': True,
+                'declared_profiles': ['c++23-dev'],
+                'examined_profiles': ['c++23-dev'],
+                'unexamined_profiles': [],
+                'unobserved_source_files': [],
+                'unexamined_dimensions': [],
+            },
+            'coverage': {
+                'annotations': {'ready': 2, 'pending': 0},
+                'proof_outcomes': {o: (2 if o == 'conditional' else 0) for o in OUTCOMES},
+            },
+            'profiles': [{
+                'id': 'c++23-dev',
+                'status': 'checked',
+                'function_count': 2,
+                'annotations': {'ready': 2, 'pending': 0},
+                'proof_outcomes': {o: (2 if o == 'conditional' else 0) for o in OUTCOMES},
+            }],
+            'active_assumptions': {'ids': ['fair-scheduler'], 'structured': [], 'trusted_components': ['rattle']},
+            'progress': {'status': 'unproved', 'discharged_by_safety': False, 'premises': ['fair-scheduler']},
+            'boundaries': None,
+            'clean_incremental_equivalence': {'required': False, 'checked': False, 'all_equivalent': False, 'comparisons': []},
+            'telemetry': {'total_wall_seconds': 1.5, 'proof_wall_seconds': 0.9, 'peak_rss_kib': 65536, 'evidence_hits': 1, 'evidence_misses': 1},
+            'replay_commands': {'gate': 'python3 -m cpp_contracts coverage-gate ...', 'profiles': {}, 'bundles': []},
+            'blockers': [],
+            'limits': [],
+        }
+        gate = {**gate_body, 'report_sha256': fingerprint(gate_body)}
+        ov = overview(gate)
+        self.assertEqual(ov['kind'], 'complete-coverage-gate-report')
+        self.assertEqual(ov['overall_verdict'], 'conditional')
+        self.assertIs(ov['unconditional_proved'], False)
+
+        # Tampered digest fails closed
+        with self.assertRaisesRegex(RunError, 'integrity digest mismatch'):
+            overview({**gate, 'overall_verdict': 'proved'})
+
+        # Progress discharged_by_safety=True fails closed
+        bad_prog_body = copy.deepcopy(gate_body)
+        bad_prog_body['progress']['discharged_by_safety'] = True
+        with self.assertRaisesRegex(RunError, 'discharge progress'):
+            overview({**bad_prog_body, 'report_sha256': fingerprint(bad_prog_body)})
+
+        # Illegal unconditional_proved=True with active assumptions fails closed
+        bad_uncond_body = copy.deepcopy(gate_body)
+        bad_uncond_body['overall_verdict'] = 'proved'
+        bad_uncond_body['unconditional_proved'] = True
+        with self.assertRaisesRegex(RunError, 'unconditional_proved'):
+            overview({**bad_uncond_body, 'report_sha256': fingerprint(bad_uncond_body)})
+
+        # Completed run summarizes and renders cleanly
+        run = self.run_record()
+        run.add('gate-report.json', gate)
+        run.finish(0)
+        text = render_text(summarize(run.directory))
+        self.assertIn('gate verdict: conditional (unconditional_proved=False, exit=0)', text)
+        self.assertIn('gate coverage: annotations ready=2 pending=0', text)
+        self.assertIn('gate telemetry: total=1.5s, proof=0.9s', text)
+
+        # Interrupted run omits partial gate report
+        interrupted = self.run_record()
+        interrupted.add('gate-report.json', gate)
+        interrupted.fail('interrupted mid-gate', interrupted=True)
+        code, stdout, stderr = self.report(interrupted)
+        self.assertEqual(code, 130, stderr)
+        rep = json.loads(stdout)
+        self.assertIn('gate-report.json', rep['omitted_partial_proof_artifacts'])
+        self.assertNotIn('gate-report.json', rep['artifacts'])
+
 
 if __name__ == "__main__":
     unittest.main()

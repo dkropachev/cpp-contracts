@@ -142,6 +142,36 @@ failures. Checker commands never mask exit codes (e.g., no `|| true`):
 - Exit `1`: incomplete proof, unproved obligation, or checked contract violation.
 - Exit `2`: tool, freshness, or configuration error.
 
+## Consolidated Complete-Coverage CI Gate (`coverage-gate` / `gate`)
+
+Multi-profile C++/Seastar (e.g. the 6-profile `c++23`/`c++26` x `dev`/`debug`/`release`
+matrix) and Rust (`rust-dev` + `rust-release`) CI pipelines join their per-job
+artifacts in a final fail-closed gate using `python3 -m cpp_contracts coverage-gate`
+(or `gate`):
+
+1. **Manifest join**: validates the coverage/inventory manifest
+   (`annotation-coverage`, `rust-workspace-coverage`, or `rust-function-inventory`),
+   all per-profile `verification-replay-bundle` outputs (#186), clean reference
+   replay bundles (`--clean-replay-bundle` checked via
+   `compare_clean_and_incremental`), the required configuration matrix
+   (`--profile-matrix`), and the repository's boundary registry & accounting
+   report (`--boundary-registry` + `--boundary-report`, compatible with
+   Seastar's `contracts/boundaries/impossible-and-trusted.json`, #219).
+2. **Fail-closed regression prevention**: blocks any whole-project complete
+   verdict if any required profile is unexamined, any annotation is `pending`,
+   any source file is unobserved, any reachable helper is unchecked or treated
+   as an axiom, any proof is stale/tampered/unreplayed/cross-profile, any
+   incremental run lacks clean-vs-incremental equivalence, any boundary is
+   dropped/weakened/promoted to unconditional `proved`, or any artifact leaks
+   `progress.discharged_by_safety=True`.
+3. **Consolidated JSON + Markdown publishing**: pass `--write-json` and
+   `--write-markdown` (suitable for `$GITHUB_STEP_SUMMARY`) to publish
+   per-operation outcomes, per-profile configuration status, active
+   assumptions, strict coverage/outcome counts, blockers, aggregated wall-time /
+   peak-RSS / cache-hit telemetry, and exact replay commands. Exit codes remain
+   `0` (complete pass: `proved` or `conditional`), `1` (coverage/proof/policy/boundary
+   failure), and `2` (tool/integrity/input error).
+
 ## When to Run the Wider Suite and Expand the Required PR Lane
 
 | Trigger | Recommended C++ scope | Recommended Rust scope |
@@ -172,7 +202,8 @@ Within `dkropachev/cpp-contracts`:
   runs C++ source regressions and bounded C++ proof shards without the Rust
   driver, skipping pure-Rust-only changes via `paths-ignore`.
 - Shared changes (`cpp_contracts/shared/**`, `cpp_contracts/verification/**`,
-  `cpp_contracts/incremental/**`, `cpp_contracts/cli.py`,
+  `cpp_contracts/incremental/**`, `cpp_contracts/coverage_gate.py`,
+  `cpp_contracts/cli.py`,
   `cpp_contracts/reports.py`, `pyproject.toml`, `docs/compatibility.json`,
   `environment/toolchain.lock.json`) trigger **both** workflows so both
   frontends stay verified together.
