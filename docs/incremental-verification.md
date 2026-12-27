@@ -163,3 +163,58 @@ Key observations:
   dominates per-function proof latency, avoiding 67%–75% of proof invocations
   yields proportionally larger end-to-end savings while keeping selection and
   evidence identical to a fresh run.
+
+## Checking cold and warm evidence
+
+Use [workspace replay](rust-replay.md) for grouped Rust exit laws and
+conditional nested progress. For the incremental CLI, compare
+`replay-bundle.json` against a run with no prior index and a fresh evidence
+store. Pass the fresh extraction separately to check source correspondence.
+
+```sh
+python3 -m cpp_contracts replay --bundle build/warm \
+    --compare-bundle build/cold --fresh-input build/cold/shared-input.json \
+    --evidence-store build/evidence
+```
+
+An equivalent comparison may still report incomplete verification. For
+example, `--source-components` checks the contract using both kernels and
+leaves the executable unproved. A checked contract with this grade skips
+counterexample search. If a changed header violates the contract, replay
+checks that the recorded input matches the counterexample verdict and that
+both elaboration and kernel log digests are present. The source-freshness
+shard runs `tests.test_cpp_replay` against a real header, including a cache
+hit, a single-header mutation, a clean refutation at the same input and
+rejection of substituted witness data.
+
+### Standalone header measurement
+
+For [issue #186](https://github.com/dkropachev/cpp-contracts/issues/186),
+a disposable checkout of the [Seastar networking source](https://github.com/dkropachev/seastar/tree/79babcfa4d9c171f5633d8f4959318d1f4e6d94a)
+provided `include/seastar/net/byteorder.hh`. The probe included only that
+header. Its compilation database used `clang++ -std=c++23 -Iinclude -c
+build/probe.cc -o build/probe.o`. Select the header with `--include-prefix`,
+use `--parse-excluded-translation-units` for the build-directory probe and
+pass each of the six profiles in `environment/profiles.json` via `--profile`.
+Generate fresh standalone bindings for this scope. Select the two existing
+unsigned-byte `hton` and `ntoh` identity laws, leaving the other 29 rows
+pending in this test selection. Run `verify --source-components` with one
+worker in the pinned image, a single CPU and the evidence store. Use the
+preceding index for the warm and edited runs.
+
+| Run | Wall seconds | Python peak KiB | Largest child KiB |
+| --- | ---: | ---: | ---: |
+| Cold | 42.36 | 181,208 | 160,180 |
+| Warm after touching the header | 45.24 | 184,976 | 163,152 |
+| Edited header | 43.24 | 184,016 | 161,240 |
+| Edited header, independent build without a prior index | 56.06 | 186,876 | 163,764 |
+
+The edit changed the unsigned-byte `ntoh` body from `{ return x; }` to
+`{return (x);}` and refreshed the matching bindings. Across the six
+standalone profiles both kernels checked 12 source components on each run.
+Incomplete dependency graphs forced all 12 checks even on a warm run.
+All 186 profile-target rows agreed for each matching pair. Comparing
+pre-edit and post-edit source failed. The other header operations,
+whole-library configurations, progress and executable correspondence
+remain unproved. Wall time includes extraction, checks and reporting.
+Linux peak RSS values refer to the process and its largest child separately.
