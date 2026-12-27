@@ -27,6 +27,12 @@ transfer. Compiled outcomes and source-IR reference outcomes are differential
 evidence only. No failed proof is classified as a confirmed bug, and no trace
 comparison certifies source correspondence.
 
+Async extraction validates the lifetime IR once through the shared extractor,
+then checks the artifact fingerprint, implementation identity and coroutine
+evidence. Each reference trace revalidates the entire artifact and passes that
+same IR object to the lifetime machine. No validation result carries over to
+the next trace.
+
 Actual C++ coroutine fixtures use `co_await`, `co_return`,
 `std::coroutine_handle`, initial and final suspension, and a guard whose lifetime
 crosses suspension. Native cases exercise normal resumption and cleanup,

@@ -10,12 +10,14 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from cpp_contracts.asynchronous import extract_async, execute, inspect_entry, validate
 from cpp_contracts.inventory import inventory
 from cpp_contracts.inventory.extract import digest
 from cpp_contracts.ir import IRError, validate as scalar_validate
 from cpp_contracts.ir.schema import walk_nodes
+from cpp_contracts.lifetime import schema as lifetime_schema
 
 
 FIXTURES = Path(__file__).parent / "fixtures/asynchronous"
@@ -57,7 +59,9 @@ class AsyncTests(unittest.TestCase):
             cls.addClassCleanup(cls.temporary.cleanup)
             cls.root = Path(cls.temporary.name)
         prepare(cls.root)
-        cls.analysis = extract(cls.root)
+        with patch.object(lifetime_schema, "validate", wraps=lifetime_schema.validate) as validator:
+            cls.analysis = extract(cls.root)
+            cls.extraction_validations = validator.call_count
         if retained:
             (cls.root.parent / "analysis.json").write_text(json.dumps(cls.analysis, indent=2) + "\n")
         cls.native = {}
@@ -87,6 +91,35 @@ class AsyncTests(unittest.TestCase):
     def trace(self, name, arguments=(), profile=None):
         profile = profile or self.analysis["ir"]["profiles"][0]
         return execute(self.analysis, profile["id"], self.functions(profile)["async_fixture::" + name]["id"], list(arguments))
+
+    def test_one_lifetime_validation_per_extraction_and_trace(self):
+        self.assertEqual(self.extraction_validations, 1)
+        with patch.object(lifetime_schema, "validate", wraps=lifetime_schema.validate) as validator:
+            for _ in range(2):
+                validator.reset_mock()
+                trace = self.trace("complete", [19])
+                validator.assert_called_once_with(self.analysis["ir"])
+                self.assertEqual(trace["source_artifact"], self.analysis["fingerprint"])
+                self.assertEqual(trace["outcome"], {"kind": "normal", "value": 19})
+
+    def test_trace_rechecks_other_profiles_after_artifact_mutation(self):
+        analysis = copy.deepcopy(self.analysis)
+        profile = analysis["ir"]["profiles"][0]
+        function = self.functions(profile)["async_fixture::complete"]
+        execute(analysis, profile["id"], function["id"], [19])
+        other = analysis["ir"]["profiles"][-1]
+        other["functions"].append(other["functions"][0])
+        analysis["fingerprint"] = digest({k: v for k, v in analysis.items() if k != "fingerprint"})
+        with self.assertRaisesRegex(IRError, "duplicate canonical function identity"):
+            execute(analysis, profile["id"], function["id"], [19])
+
+    def test_trace_rejects_substitution_at_machine_dispatch(self):
+        def substitute(report, *args, validator, **options):
+            validator(report.copy())
+
+        with patch("cpp_contracts.lifetime.execute.execute_with_machine", side_effect=substitute):
+            with self.assertRaisesRegex(IRError, "validated async IR"):
+                self.trace("complete", [19])
 
     def test_actual_canonical_source_closures_never_intrinsic_or_axiom(self):
         original = inventory(self.root, self.root / "compile_commands.json", ENVIRONMENT / "profiles.json",

@@ -97,18 +97,28 @@ def extract_async(*arguments, **options):
               "proof_status": "unproved", "ir": ir,
               "coroutine_evidence": sorted(captures.values(), key=lambda item: item["fingerprint"])}
     result["fingerprint"] = digest(result)
-    return validate(result)
+    # extract_ir returns the exact report validated by our lifetime extension.
+    _validate_envelope(result)
+    return _validate_evidence(result)
 
 
 def validate(analysis):
     from cpp_contracts.lifetime.schema import validate as lifetime_validate
+    _validate_envelope(analysis)
+    lifetime_validate(analysis["ir"])
+    return _validate_evidence(analysis)
+
+
+def _validate_envelope(analysis):
     if (not isinstance(analysis, dict) or set(analysis) != {"kind", "schema_version", "proof_status", "ir", "coroutine_evidence", "fingerprint"}
             or analysis["kind"] != "async-source-development" or type(analysis["schema_version"]) is not int
             or analysis["schema_version"] != 1 or analysis["proof_status"] != "unproved"):
         raise IRError("invalid async source development artifact")
     if digest({key: value for key, value in analysis.items() if key != "fingerprint"}) != analysis["fingerprint"]:
         raise IRError("async source development artifact changed")
-    lifetime_validate(analysis["ir"])
+
+
+def _validate_evidence(analysis):
     if analysis["ir"]["implementation"] != current_implementation(selected_definitions=tuple(analysis["ir"].get("selected_definitions", []))):
         raise IRError("async/lifetime/core implementation changed; re-extract")
     if not isinstance(analysis["coroutine_evidence"], list):
@@ -221,11 +231,16 @@ def inspect_entry(analysis, profile_id, function_id, *, progress_assumptions=(),
 def execute(analysis, profile_id, function_id, arguments, **options):
     """A bounded reference trace, explicitly unproved, with no progress claim."""
     from cpp_contracts.lifetime.execute import execute_with_machine
-    from cpp_contracts.lifetime.schema import validate as lifetime_validate
-    validate(analysis)
-    selection = tuple(analysis["ir"].get("selected_definitions", []))
-    result = execute_with_machine(analysis["ir"], profile_id, function_id, arguments,
-        validator=lifetime_validate,
+    ir = validate(analysis)["ir"]
+
+    def require_validated_ir(report):
+        if report is not ir:
+            raise IRError("execution report differs from the validated async IR")
+        return report
+
+    selection = tuple(ir.get("selected_definitions", []))
+    result = execute_with_machine(ir, profile_id, function_id, arguments,
+        validator=require_validated_ir,
         implementation=lambda: current_implementation(selected_definitions=selection), **options)
     result["progress"] = progress_report("unproved", scheduling_assumptions=())
     result["source_artifact"] = analysis["fingerprint"]
