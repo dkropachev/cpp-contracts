@@ -25,7 +25,7 @@ from .evidence import capture_evidence, stage_reference, validate_history, retai
 from .generate import Unsupported
 from .backend import (BackendConfig, DEFAULT_BACKEND, LEGACY_BUILD_FILE, RATTLE_BUILD_FILE,
                       backend_identity, rattle_build_file, rattle_module_file, validate_verdict_action_graph)
-from .strategy import (ScalarStrategy, select_backend, strategy_identity,
+from .strategy import (ScalarStrategy, loaded_scalar_sources, select_backend, strategy_identity,
                        verification_input_fingerprint)
 from .resources import (BuildResources, DEFAULT_BUILD_RESOURCES, build_resource_arguments,
                         build_resource_settings)
@@ -490,11 +490,17 @@ def _verify(source_root, compilation_database, profiles, toolchain_lock, output_
         raise VerificationError("counterexamples must map canonical IDs to argument lists")
     checked_targets = _checked_target_selection(checked_targets)
     checked_target_set = None if checked_targets is None else frozenset(checked_targets)
-    backend_before = implementation_identity()
     default_scalar = strategy is None
-    if default_scalar:
-        strategy = ScalarStrategy()
+    loaded = loaded_scalar_sources() if default_scalar else {}
+    strategy = ScalarStrategy() if default_scalar else strategy
+    backend_before = implementation_identity()
     strategy_before = strategy_identity(strategy)
+    for name, source_hash in loaded.items():
+        path = name if name.startswith("shared/") else "verification/" + name
+        if (backend_before["files"].get(path) != source_hash
+                or strategy_before["implementation"]["files"].get(name) != source_hash
+                or (name == "strategy.py" and strategy_before["implementation_source"]["sha256"] != source_hash)):
+            raise VerificationError(f"loaded {path} does not match the captured identities")
     # Injected strategies can have mutable configuration and need per-target validation.
     snapshots = {"backend_snapshot": backend_before, "strategy_snapshot": strategy_before} if default_scalar else {}
 

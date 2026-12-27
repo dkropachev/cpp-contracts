@@ -17,9 +17,9 @@ from unittest.mock import patch
 from cpp_contracts.contracts import scaffold
 from cpp_contracts.contracts.sidecars import stub
 from cpp_contracts.inventory import inventory
-from cpp_contracts.shared import scalar
+from cpp_contracts.shared import cpp_adapter, scalar, schema
 from cpp_contracts.verification import ProofTools, ScalarStrategy, VerificationError, assess_source_contracts, verify
-from cpp_contracts.verification import check
+from cpp_contracts.verification import check, generate, strategy
 from cpp_contracts.verification.generate import Unsupported
 
 
@@ -133,11 +133,34 @@ class CheckedTargetProtocolTests(FreshSourceFixture):
         # This process already imported shared.scalar for the other tests.
         modules = subprocess.check_output([
             sys.executable, "-c",
-            "import json, sys; from cpp_contracts.verification import check; "
-            "print(json.dumps([m for m in sys.modules if m.startswith('cpp_contracts.shared')]))",
+            """import json, sys
+from cpp_contracts.verification import check
+def capture():
+    print(json.dumps([m for m in sys.modules if m.startswith('cpp_contracts.shared')]))
+    sys.exit(0)
+check.implementation_identity = capture
+check.verify(None, None, None, None, sys.argv[1], check.ProofTools(*[None] * 4))
+""", str(self.output()),
         ], timeout=30)
         self.assertLessEqual({"cpp_contracts.shared.scalar", "cpp_contracts.shared.cpp_adapter",
                               "cpp_contracts.shared.schema"}, set(json.loads(modules)))
+
+    def test_default_scalar_rejects_generator_updated_after_import(self):
+        # Both installed identities see the same new file throughout verify().
+        # Python still holds the implementation imported before the update.
+        original_open = Path.open
+        for module in (scalar, cpp_adapter, schema, generate, strategy):
+            source = Path(module.__file__)
+            updated = self.root / source.name
+            updated.write_bytes(source.read_bytes() + b"\n# installed after import\n")
+
+            def open_updated(path, *args, **kwargs):
+                return original_open(updated if path == source else path, *args, **kwargs)
+
+            with self.subTest(module=module.__name__), patch.object(Path, "open", open_updated), \
+                 patch.object(ScalarStrategy, "generate", side_effect=AssertionError("stale generator invoked")), \
+                 self.assertRaisesRegex(VerificationError, source.name):
+                self.run_protocol(None, checked_targets=[self.targets["first"]])
 
     def test_default_scalar_reuses_only_run_boundary_identities(self):
         selection = [self.targets["first"]]

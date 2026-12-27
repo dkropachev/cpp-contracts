@@ -205,8 +205,11 @@ backend/semantics source hashes and explicit assumptions. Per-node source
 locations are retained in the input IR and sidecar predicate locations.
 
 The default scalar verifier loads the shared C++ adapter and scalar generator
-before capturing the installed backend and strategy identities at the start
-of each run. Each target gets its own copy of the identities, including
+at the start of verification. Before generation, it compares the source
+hashes recorded when the five Python modules of the scalar strategy were
+imported with both the installed backend and strategy identities. If a
+module has changed since import, restart the process with a consistent
+installation. Each target gets its own copy of the identities, including
 unselected targets. The verifier checks the raw `Scalar.antt` bytes used for
 generation against both identities. AnTT requires LF line endings, so the
 verifier checks both generated copies against those same bytes with only

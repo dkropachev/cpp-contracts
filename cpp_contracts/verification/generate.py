@@ -5,14 +5,13 @@ handwritten equivalent function. Rattle's MIR proof must relate the generated
 program to that evaluator for every input in the original target types.
 """
 
+import hashlib
 import json
 from pathlib import Path
 
-# Load the adapter and generator before verification captures their installed identities.
-from cpp_contracts.shared.cpp_adapter import adapt_cpp_function
-from cpp_contracts.shared.scalar import SharedUnsupported, generate_counterexample_from_unit, generate_from_unit
-
 from .backend import RATTLE_BUILD_FILE, rattle_module_file
+
+_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 
 
 class Unsupported(ValueError):
@@ -225,6 +224,8 @@ def generate(function, contract, directory, rattle_root, antt_root, *, validate_
 
     This function itself issues no verdict.
     """
+    from cpp_contracts.shared.cpp_adapter import adapt_cpp_function
+    from cpp_contracts.shared.scalar import SharedUnsupported, generate_from_unit
     check_function(function, contract)
     # Keep direct independent checks aligned with the shared scalar interface.
     try:
@@ -236,6 +237,8 @@ def generate(function, contract, directory, rattle_root, antt_root, *, validate_
 
 def generate_counterexample(function, contract, project, arguments, antt_root):
     """A concrete witness is a conjecture until both AnTT kernels check it."""
+    from cpp_contracts.shared.cpp_adapter import adapt_cpp_function
+    from cpp_contracts.shared.scalar import SharedUnsupported, generate_counterexample_from_unit
     if len(arguments) != len(function["parameters"]) or any(type(v) is not int or v < 0 or v >= 2 ** p["type"]["bits"] for v, p in zip(arguments, function["parameters"])):
         raise ValueError("counterexample arguments must inhabit the original unsigned parameter types")
     try:

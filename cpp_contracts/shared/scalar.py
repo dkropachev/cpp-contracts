@@ -21,6 +21,7 @@ from .schema import (
     validate_unit,
 )
 
+_SOURCE_SHA256 = hashlib.sha256(Path(__file__).read_bytes()).hexdigest()
 SCALAR_ANTT_PATH = Path(__file__).resolve().parents[1] / "verification/Scalar.antt"
 
 
