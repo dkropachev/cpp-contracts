@@ -176,6 +176,41 @@ void invalid();
         path.write_text("//@ target " + selector(entry) + "\n//@ status pending\n" + stub(entry)[0] + "\n")
         self.assertIn("ambiguous", self.errors(lint(self.report)))
 
+    def test_type_recovery_reuses_body_children_without_changing_loop_owners(self):
+        (self.root / "api.cc").write_text("""void outer(int);
+void outer(int n) {
+    for (int i = 0; i < n; ++i) {
+        while (n > 0) --n;
+    }
+    auto local = [] { while (false) {} };
+    do { ++n; } while (n < 1);
+}
+""")
+        report = self.inventory()
+        entries = report["profiles"][0]["functions"]
+        outer = next(e for e in entries if e["qualified_name"] == "outer")
+        local = next(e for e in entries if e["kind"] == "LambdaCallOperator")
+        children = Clang.children
+        visits = 0
+
+        def count_children(clang, cursor):
+            nonlocal visits
+            if clang.kind(cursor) == "ForStmt":
+                visits += 1
+            return children(clang, cursor)
+
+        with patch.object(Clang, "children", count_children):
+            metadata = source_types(report)
+            full_visits = visits
+            visits = 0
+            # Only the function root fits. Discovery must still find the lambda.
+            with patch("cpp_contracts.contracts.source._REPLAY_LIMIT", 1):
+                self.assertEqual(source_types(report), metadata)
+            self.assertEqual(visits, full_visits + 1)
+        functions = metadata["c++23-dev"]["functions"]
+        self.assertEqual([loop["line"] for loop in functions[outer["id"]]["loops"]], [3, 4, 7])
+        self.assertEqual([loop["line"] for loop in functions[local["id"]]["loops"]], [6])
+
     def test_loop_index_named_predicates_and_machine_domain(self):
         self.annotate(self.entry("sample::Counter::loop"), "//@ requires true\n//@ ensures self.count >= old(self.count)\n//@ throws false\n//@ modifies self.count\n//@ loop-invariant 0 : self.count >= 0")
         self.annotate(self.entry("sample::Counter::index"), "//@ antt valid(values, position) -> bool\n//@ requires valid(values, position)\n//@ ensures result == old(values[position])\n//@ ensures machine(position + 1) > position\n//@ throws false\n//@ modifies nothing")

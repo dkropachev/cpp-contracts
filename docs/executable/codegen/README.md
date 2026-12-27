@@ -338,7 +338,10 @@ and all file digests match. Otherwise it runs both kernels again. A shared
 record names dev in `reused_from` and retains the original working directory
 and log. Each preset checks the transcript against its own MIR and quotation
 modules. Freshness validation requires the matching dev record and checks
-both input trees again. No run is imported from outside the assessment.
+both input trees again. The tool check for each preset and every Program
+check, including a shared run, independently reopen `antt-core` and hash
+it through EOF. Only the read buffer is reused within a digest. No run is
+imported from outside the assessment.
 
 The assessment requires the printed `Program.theorem` to match the complete expected
 `IsVerified` statement, including x86-64, type-depth limit, Linux system calls

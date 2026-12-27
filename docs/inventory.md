@@ -374,6 +374,13 @@ lifetime. `function_cursors(clang, tu, source_context)` yields
 `(cursor, is_lambda)` with the inventory's same traversal and exclusion policy,
 including nested capture-initializer lambdas.
 
+During fresh contract type recovery, the loop walk supplies `function_cursors`
+with up to 4,096 ordered child lists per matched function via `child_replay`.
+The iterator reuses a list only for the identical parent cursor object at the
+front of the deque. If the walks diverge, it discards the remaining lists and
+asks libclang for children. The deque stays within the live translation unit.
+The record and throw-operand walk remains separate.
+
 Run integration fixtures inside the pinned environment:
 
 ```sh

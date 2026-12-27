@@ -1,5 +1,6 @@
 """Integration checks against the pinned real Clang AST, not mock cursors."""
 
+from collections import deque
 import copy
 from contextlib import contextmanager
 import hashlib
@@ -485,6 +486,19 @@ inline std::function<void()> callback([] {});
             self.assertEqual([(clang.kind(node), clang.string(clang.getCursorSpelling(owner)) if owner else None)
                               for node, owner, _ in nodes if clang.kind(node) in {"IntegerLiteral", "DeclRefExpr"}],
                              [("IntegerLiteral", None), ("DeclRefExpr", "twice"), ("DeclRefExpr", "twice")])
+
+    def test_source_walk_discards_replay_for_a_distinct_cursor_object(self):
+        file = self.root / "src/first.cc"
+        file.write_text("void f() { auto local = [] {}; }\n")
+        clang, source = Clang(), SourceContext(self.root, ["."])
+        with clang.parse(file, ["-std=c++23"]) as tu:
+            replay = deque()
+            functions = function_cursors(clang, tu, source, child_replay=replay)
+            outer, _ = next(functions)
+            # Identical native cursor data alone must never authorize reuse.
+            replay.append((type(outer).from_buffer_copy(outer), []))
+            self.assertEqual([is_lambda for _, is_lambda in functions], [True])
+            self.assertFalse(replay)
 
     def test_extract_skips_unused_body_locations_and_keeps_call_site(self):
         from cpp_contracts.inventory.extract import _extract

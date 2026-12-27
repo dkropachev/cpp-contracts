@@ -582,8 +582,10 @@ class CertificateGuards(unittest.TestCase):
 
 
 class CheckFreshnessAndNotesGuards(unittest.TestCase):
-    def test_implementation_identity_covers_verification_backend(self):
-        self.assertIn("../../verification/backend.py", implementation_identity()["files"])
+    def test_implementation_identity_covers_verification_backend_and_binary_hashing(self):
+        files = implementation_identity()["files"]
+        self.assertIn("../../verification/backend.py", files)
+        self.assertIn("../../verification/check.py", files)
 
     def test_notes_summary_and_extended_require_current_artifacts(self):
         with tempfile.TemporaryDirectory() as temporary:

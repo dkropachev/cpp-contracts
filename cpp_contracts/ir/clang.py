@@ -2,7 +2,7 @@
 
 import ctypes as C
 
-from cpp_contracts.inventory.clang import Clang, Cursor, String, Type, Range, SourceRangeList
+from cpp_contracts.inventory.clang import Clang, Cursor, String, Token, Type, Range, SourceRangeList
 
 
 class IRClang(Clang):
@@ -28,7 +28,14 @@ class IRClang(Clang):
         self._bind("Cursor_getMangling", String, Cursor)
 
     def token_spellings(self, cursor):
-        return [token["spelling"] for token in self.tokens(cursor)]
+        """Read the cursor's tokens without materializing unused kinds and locations."""
+        tu = self.Cursor_getTranslationUnit(cursor)
+        tokens, count = C.POINTER(Token)(), C.c_uint()
+        self.tokenize(tu, self.getCursorExtent(cursor), C.byref(tokens), C.byref(count))
+        try:
+            return [self.string(self.getTokenSpelling(tu, tokens[i])) for i in range(count.value)]
+        finally:
+            self.disposeTokens(tu, tokens, count)
 
     def operator(self, cursor, family):
         code = getattr(self, "getCursor" + family + "OperatorKind")(cursor)
