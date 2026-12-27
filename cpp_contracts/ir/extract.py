@@ -1,6 +1,7 @@
 """Source-linked scalar C++ extraction; no text parser or handwritten counterpart."""
 
 import copy
+from functools import cached_property, partial
 import hashlib
 from pathlib import Path
 
@@ -43,6 +44,13 @@ class Lowerer:
         # lowering uses the live source directly.
         self.source_context = None
         self.native_lifecycle_definitions = ()
+
+    @cached_property
+    def source_context(self):
+        """Materialize a deferred snapshot once, then release the unit's factory."""
+        context = self._copy_source_context()
+        del self._copy_source_context
+        return context
 
     def fail(self, cursor, reason):
         raise Unsupported(reason, self.source.extent(self.clang, cursor))
@@ -711,6 +719,9 @@ def _extract_ir(linted, /, source_root, compilation_database, profiles, toolchai
                             if identity in entries or identity in supporting_entries or identity in native_functions:
                                 raise IRError("duplicate or multiple-context native supporting definition")
                             native_functions[identity] = native_function
+                    # Bind this unit's detached evidence even if the first read occurs later.
+                    copy_context = (partial(copy.deepcopy, compilation_context)
+                                    if getattr(extension, "defer_source_context", False) else None)
                     for cursor, _is_lambda in [*function_cursors(clang, tu, source),
                                                *((cursor, False) for cursor, _ in supporting)]:
                         identity, _, _ = canonical_identity(clang, cursor, source)
@@ -723,7 +734,10 @@ def _extract_ir(linted, /, source_root, compilation_database, profiles, toolchai
                         if entry and admitted:
                             try:
                                 lowerer = lowerer_class(clang, tu, source, entry, allocation_replacements)
-                                if extension is not None:
+                                if copy_context is not None:
+                                    lowerer._copy_source_context = copy_context
+                                    del lowerer.source_context  # Unshadow the cached property.
+                                elif extension is not None:
                                     lowerer.source_context = copy.deepcopy(compilation_context)
                                 lowerer.native_lifecycle_definitions = copy.deepcopy(lifecycle_descriptors)
                                 parameters, result_type, body = lowerer.lower(cursor)

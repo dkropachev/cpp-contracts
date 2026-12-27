@@ -74,6 +74,7 @@ def extension(captures=None):
 
     class Extension:
         Lowerer = CapturingLowerer
+        defer_source_context = True
         # Ordinary runtime bodies use exactly the lifetime dialect. No new
         # scheduler or promise intrinsic is introduced by this adapter.
         semantics = schema.SEMANTICS
