@@ -75,6 +75,7 @@ def rust_frontend_identity(driver_path=None):
         "driver/src/reader.rs": _file_sha256(REPO_ROOT / "rust/driver/src/reader.rs"),
         "driver/src/effects.rs": _file_sha256(REPO_ROOT / "rust/driver/src/effects.rs"),
         "rust_frontend/collections.py": _file_sha256(here / "collections.py"),
+        "driver/src/events.rs": _file_sha256(REPO_ROOT / "rust/driver/src/events.rs"),
         "driver/src/lowering.rs": _file_sha256(REPO_ROOT / "rust/driver/src/lowering.rs"),
         "rust_frontend/llvm.py": _file_sha256(here / "llvm.py"),
         "rust_frontend/rlib.py": _file_sha256(here / "rlib.py"),
@@ -288,6 +289,7 @@ def extract_rust_shared_input(
     llvm=False,
     machine=False,
     archive_log=None,
+    event_instances=False,
     panic=None,
 ):
     """Run Cargo with our pinned rustc_driver wrapper and return a validated shared bundle.
@@ -391,6 +393,11 @@ def extract_rust_shared_input(
             "CPP_CONTRACTS_RUST_TARGET_CRATE": crate_name,
             "CPP_CONTRACTS_RUST_EXTRACT_NONCE": nonce,
         }
+        wrapper_env.pop("CPP_CONTRACTS_RUST_EVENTS", None)
+        if event_instances:
+            if not codegen or not include_uncontracted or target_dir is None:
+                raise RustExtractionError("event instances need a complete codegen inventory and target directory")
+            wrapper_env["CPP_CONTRACTS_RUST_EVENTS"] = "1"
         wrapper_env.pop("CPP_CONTRACTS_RUST_CODEGEN", None)
         wrapper_env.pop("CPP_CONTRACTS_RUST_LLVM", None)
         if machine and not llvm:
@@ -416,6 +423,7 @@ def extract_rust_shared_input(
                 f"(warm Cargo cache did not invoke the compiler wrapper; pass force_rebuild=True or a fresh target_dir)"
             )
         raw = json.loads(extract_out.read_text())
+        extract_out_mtime = extract_out.stat().st_mtime_ns
         if raw.get("nonce") != nonce:
             raise RustExtractionError("stale compiler extraction output (nonce mismatch)")
         args_hash, extern_digests = _compiler_inputs(raw["rustc_args"], effective_target_dir, workspace_root)
@@ -563,6 +571,8 @@ def extract_rust_shared_input(
         bundle["trusted_components"].append(
             "Rust core atomic word semantics at one linearization point, without cross-thread ordering guarantees"
         )
+    if event_instances:
+        bundle["metadata"]["events"] = dict(raw["events"], since=extract_out_mtime)
     if include_uncontracted:
         bundle["metadata"].update({
             "selection": "all-function-bodies",
