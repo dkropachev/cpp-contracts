@@ -54,15 +54,21 @@ store_width_ok actual_bytes expected_bytes = eqb actual_bytes expected_bytes
 -- Exact Two's-Complement Arithmetic Helpers in ℕ
 -- ---------------------------------------------------------------------------
 
+abbrev pub is_neg_w : ℕ → ℕ → Bool
+is_neg_w w x = leb (2 ^ (w - 1)) (x % (2 ^ w))
+
+abbrev pub add_signed_overflow : ℕ → ℕ → ℕ → Bool
+add_signed_overflow w ua ub =
+  let sa = is_neg_w w ua in
+  let sb = is_neg_w w ub in
+  let sr = is_neg_w w ((ua + ub) % (2 ^ w)) in
+  (not sa && not sb && sr) || (sa && sb && not sr)
+
 abbrev pub is_neg32 : ℕ → Bool
-is_neg32 x = leb I32_SIGN_BIT (x % U32_MOD)
+is_neg32 x = is_neg_w 32 x
 
 abbrev pub i32_add_signed_overflow : ℕ → ℕ → Bool
-i32_add_signed_overflow ua ub =
-  let sa = is_neg32 ua in
-  let sb = is_neg32 ub in
-  let sr = is_neg32 ((ua + ub) % U32_MOD) in
-  (not sa && not sb && sr) || (sa && sb && not sr)
+i32_add_signed_overflow ua ub = add_signed_overflow 32 ua ub
 
 abbrev pub sext_bits : ℕ → ℕ → ℕ → ℕ
 sext_bits src_w dst_w v =
@@ -140,7 +146,7 @@ eval_mexpr (m_zext src dst v) env = (eval_mexpr v env % (2 ^ src)) % (2 ^ dst)
 eval_mexpr (m_sext src dst v) env = sext_bits src dst (eval_mexpr v env)
 eval_mexpr (m_trunc dst v) env = eval_mexpr v env % (2 ^ dst)
 eval_mexpr (m_cmp p w l r) env = bit_of (eval_mcmp p w (eval_mexpr l env) (eval_mexpr r env))
-eval_mexpr (m_add_of w l r) env = bit_of (i32_add_signed_overflow (eval_mexpr l env) (eval_mexpr r env))
+eval_mexpr (m_add_of w l r) env = bit_of (add_signed_overflow w (eval_mexpr l env) (eval_mexpr r env))
 eval_mexpr (m_not v) env = bit_of (eqb (eval_mexpr v env) 0)
 eval_mexpr (m_andb l r) env = bit_of (not (eqb (eval_mexpr l env) 0) && not (eqb (eval_mexpr r env) 0))
 eval_mexpr (m_orb l r) env = bit_of (not (eqb (eval_mexpr l env) 0) || not (eqb (eval_mexpr r env) 0))
