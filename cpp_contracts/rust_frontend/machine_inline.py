@@ -25,7 +25,16 @@ def _slot(op, private):
     return op.disp
 
 
-def _run(region, site, instructions):
+def _constant(instructions):
+    insn, = instructions
+    dst, src = insn.operands
+    if (insn.mnemonic not in ("mov", "movabs") or not isinstance(dst, RegOp) or dst.bits not in (32, 64)
+            or not isinstance(src, ImmOp)):
+        raise ValueError("expected a single hoisted immediate load")
+    return _register(dst.canonical), literal(src.value % (1 << dst.bits))
+
+
+def _run(region, site, instructions, constants):
     """Straight-line 64-bit semantics, with logical flags only when consumed."""
     x = parameter(1)
     low = _register(site["low"])
@@ -37,10 +46,24 @@ def _run(region, site, instructions):
         registers = {low: ("convert", WORD, x), high: ("divide", x, literal(WORD))}
     elif region["limits"] != [WORD] or "high" in site:
         raise ValueError("wrong inline input geometry")
+    # A hoisted constant can be materialized before the input is
+    # available. Each alternate producer must deliver the same value
+    # into the same register at the arithmetic interval's entry.
+    written = set()
+    if constants:
+        if len(set(constants)) != 1:
+            raise ValueError("inconsistent hoisted constant producers")
+        reg, value = constants[0]
+        if reg in registers:
+            raise ValueError("hoisted constant overlaps a dynamic live-in")
+        registers[reg] = value
+        written.add(reg)
     stack = {}
     zf = carry = None
-    written = set()
     private = set(site.get("private", []))
+    frame = dict(site.get("frame_stores", []))
+    if private.intersection(frame):
+        raise ValueError("frame store overlaps private spill")
 
     def read(op):
         if isinstance(op, RegOp) and op.bits == 64:
@@ -60,7 +83,13 @@ def _run(region, site, instructions):
         if isinstance(dst, MemOp):
             if operation != "mov":
                 raise ValueError("unsupported inline spill operation")
-            stack[_slot(dst, private)] = read(*sources)
+            offset = _slot(dst, private | frame.keys())
+            value = read(*sources)
+            if offset in frame:
+                if value != literal(frame.pop(offset)):
+                    raise ValueError("unexpected interleaved caller store")
+            else:
+                stack[offset] = value
             continue
         if not isinstance(dst, RegOp):
             raise ValueError("expected inline register destination")
@@ -97,7 +126,7 @@ def _run(region, site, instructions):
             raise ValueError(f"unsupported inline instruction or flag dependency: {operation}")
         registers[target] = value
     output = _register(site["out"])
-    if written != set(site["clobbers"]) or output not in written or set(stack) != private:
+    if written != set(site["clobbers"]) or output not in written or set(stack) != private or frame:
         raise ValueError("incorrect inline register or stack footprint")
     return ("mirExit", 0, registers[output])
 
@@ -112,19 +141,23 @@ def check_regions(claim, sites, extract):
         if emitted["unit"] != region["unit"] or not site["symbol"]:
             raise ValueError("incorrect inline machine owner")
         data, relocs = extract(emitted)
-        instructions = []
+        instructions, constants = [], []
         previous = -1
-        for start, end in site["ranges"]:
+        producers = site.get("constants", [])
+        for start, end in [*producers, *site["ranges"]]:
             if (not previous <= start < end <= len(data) or start < 0
                     or any(r.offset_in_function < end and r.offset_in_function+r.patch_width > start for r in relocs)):
                 raise ValueError("invalid or relocated inline machine range")
             decoded = decode_function_bytes(data[start:end], declared_features=emitted["object"]["features"])
             if decoded.unadvertised_features:
                 raise ValueError("unsupported inline CPU feature")
-            instructions.extend(decoded.instructions)
+            if len(constants) < len(producers):
+                constants.append(_constant(decoded.instructions))
+            else:
+                instructions.extend(decoded.instructions)
             previous = end
-        program = _run(region, site, instructions)
-        region["machine"] = dict(site=site, program=program, instructions=len(instructions),
+        program = _run(region, site, instructions, constants)
+        region["machine"] = dict(site=site, program=program, instructions=len(instructions)+int(bool(constants)),
                                  features=sorted({i.required_feature for i in instructions}))
     if remaining:
         raise ValueError("unexpected inline machine site")

@@ -86,7 +86,10 @@ The caller supplies one reviewed site per LLVM region. A record gives
 a symbol selector, exact SSA input, ordered half-open byte ranges relative
 to the function, low register, optional high register, output register,
 clobbered integer registers and private eight-byte spill offsets from
-the current stack pointer. A single 64-bit value or a bounded 128-bit
+the current stack pointer. Each hoisted constant lists the candidate
+instruction ranges that set its register before the input is available.
+Every producer must compute the same register and value. Interleaved
+caller stack stores have separate exact offsets and values. A single 64-bit value or a bounded 128-bit
 value split into low and high words is admitted. The latter represents
 the LLVM value after scaling, before narrowing. For example, a zero test
 can OR both halves before a conditional move. Negating the high word sets
