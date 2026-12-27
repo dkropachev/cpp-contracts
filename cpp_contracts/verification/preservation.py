@@ -29,6 +29,46 @@ def _environment(entry, names):
     return f"(λ i. {env})"
 
 
+def _exchange(lines, prove, link, claim, post):
+    # The source context branches on the peer outcome. The decoded startup
+    # branches on read(2)'s byte count. Ordered writes to the observer cell
+    # denote the request record, the read count and any returned word.
+    frames = {k: bytes.fromhex(v) for k, v in link["frames"].items()}
+    entry = link["startup"]
+    request = int.from_bytes(b"\x01" + frames["request"], "big")
+    word = "(parameter 1)"
+    success = (f"(invoke 0 {claim['source_entry'][0]} {word} 3 source0 "
+               "(write (parameter 3) (sourceExit 0 (literal 0))))")
+    machine = (f"(invoke 0 {claim['llvm_entry'][0]} {word} 3 machine0 "
+               "(write (parameter 3) (mirExit 0 (literal 0))))")
+    lines.extend([
+        "abbrev pub loaded : Program",
+        f"loaded = write (literal {request}) (write (parameter 2) "
+        f"(choose (equal (parameter 2) (literal 0)) (mirExit 0 (literal {entry['cancel']})) "
+        f"(choose (equal (parameter 2) (literal {entry['width']})) {machine} "
+        f"(mirExit 0 (literal {entry['error']})))))",
+    ])
+    checks = [f"eqb ({entry['frame']} % 16) 0", f"eqb {entry['count']} {len(frames['request'])}"]
+    for ref in link["references"]:
+        # RIP after the operand plus its signed displacement. Use the
+        # low 32 bits here. The ELF reader also checks signed range.
+        checks.append(f"eqb (({ref['place']} + 4 + {ref['encoded']}) % 4294967296) {ref['target']}")
+    for index, (count, body) in enumerate((
+        (len(frames["prefix"])+8, success),
+        (len(frames["error"]), "(sourceExit 0 (literal 1))"),
+        (0, "(sourceExit 0 (literal 2))"),
+    )):
+        env = f"(λ i. cond (eqb i 1) p0 (cond (eqb i 2) {count} 0))"
+        lines.extend([f"abbrev pub peer{index} : Program",
+                      f"peer{index} = write (literal {request}) (write (literal {count}) {body})"])
+        checks.append(f"refines peer{index} loaded {env} {env} 0")
+        if index == 0:
+            checks.append(f"execute loaded {env} nil 1 0 start "
+                          f"(λ tag status result history. eqb tag 0 && eqb status 0 && ({post}))")
+    prove("sourceToLoaded", "(p0 : ℕ) → p0 < 18446744073709551616 → (" + " && ".join(checks)
+          + ") ≡ true", ["p0", "bound"])
+
+
 def _certificate(spec, theorem):
     lines = [*(f"pub mod {p.stem}" for p in MODULES), scalar.SCALAR_IMPORTS,
              scalar.SCALAR_RULES.replace("from Scalar use", "from preservation.Scalar use"),
@@ -139,6 +179,8 @@ def _certificate(spec, theorem):
                     relation = f"spans program{suffix} object{suffix} {dst} {dst} fail ≡ true"
                     prove("assemblesInline" + suffix,
                           f"(x : ℕ) → x < {region['limits'][0]} → (fail : ℕ) → {relation}", ["x", "bound", "fail"])
+        if "linkage" in spec:
+            _exchange(lines, prove, spec["linkage"], claim, post)
     return trace.render_certificate(lines, goals, theorem)
 
 
@@ -153,6 +195,10 @@ def _binding(spec, lock, tools):
         from ..rust_frontend import machine, machine_inline, rlib
         from ..executable.target_x86_64 import decoder, elf_obj, extract, semantics
         files.extend(Path(m.__file__) for m in (machine, machine_inline, rlib, decoder, elf_obj, extract, semantics))
+    if "linkage" in spec:
+        from ..executable.composition import boundaries, elf
+        from ..rust_frontend import static_link
+        files.extend(Path(m.__file__) for m in (static_link, boundaries, elf))
     return {
         "spec": canonical_digest(spec), "lock": file_hash(lock),
         "scalar": scalar.shared_scalar_identity(), "tools": transfer._identity(lock, tools),
@@ -160,10 +206,14 @@ def _binding(spec, lock, tools):
     }
 
 
-def verify_preservation(manifest_path, toolchain_lock, output, tools, *, expected=None, **selection):
+def verify_preservation(manifest_path, toolchain_lock, output, tools, *, expected=None, exchange=None, **selection):
     """Re-extract before and after checking. Caller data cannot replace either tree."""
-    def derive():
-        return preservation.derive_preservation(manifest_path, **selection)
+    def derive(*, build=False):
+        spec = preservation.derive_preservation(manifest_path, **selection)
+        if exchange is not None:
+            from ..rust_frontend import static_link
+            static_link.link(spec, selection["target_dir"], root / "image", exchange, build=build)
+        return spec
 
     root = Path(output).resolve()
     root.mkdir(parents=True, exist_ok=False)
@@ -196,14 +246,25 @@ def verify_preservation(manifest_path, toolchain_lock, output, tools, *, expecte
         report["premises"].extend([
             "Faithful archive and ELF parsing, byte decoding and symbolic execution on baseline Linux x86-64.",
             "System V integer ABI, valid return address, aligned private stack and red zone, CPU forward progress.",
-            "Relocations resolve to the selected definitions without interposition or instruction changes.",
         ])
+        if exchange is None:
+            report["premises"].append(
+                "Relocations resolve to the selected definitions without interposition or instruction changes.")
         if selection.get("inline_sites"):
             report["premises"].append(
                 "Reviewed caller instruction boundaries, live registers, private slots and handoffs at inline sites. "
                 "No claim for the enclosing code or for execution between separate ranges.")
     try:
-        spec = derive()
+        if exchange is not None:
+            report.update(kind="rust-static-exchange", executable="unproved")
+            if not selection.get("machine") or selection.get("inline_sites") or not selection.get("target_dir"):
+                raise ValueError("static exchange requires a standalone machine claim and Cargo target")
+            from ..rust_frontend.static_link import RUNTIME
+            report["premises"].extend([
+                "Faithful static image and syscall translation, including the byte-order and record model.",
+                *(RUNTIME[k] for k in ("loader", "stack", "syscalls", "peer")),
+            ])
+        spec = derive(build=True)
         report["profile"] = spec["profile"]
         if any(c.get("llvm_regions") for c in spec["claims"].values()):
             report["premises"].append(
@@ -240,6 +301,8 @@ def verify_preservation(manifest_path, toolchain_lock, output, tools, *, expecte
                 if "machine" in claim:
                     laws.extend([f"assembles{i}", f"machineLaw{i}"])
                 laws.extend(f"assemblesInline{i}r{j}" for j in range(len(claim["llvm_regions"])))
+            if "linkage" in spec:
+                laws.append("sourceToLoaded")
             claims[name] = {"instance": claim["instance"], "location": claim["location"],
                             "theorems": ["preservation." + law for law in laws]}
         if "codegen_stage" in spec:
@@ -250,6 +313,9 @@ def verify_preservation(manifest_path, toolchain_lock, output, tools, *, expecte
             if len(report["archives"]) != 2:
                 raise trace.TransferFailure("freshness", "missing rustc archive receipts")
             report.update(machine="checked", machine_stage=spec["machine_stage"])
+        if "linkage" in spec:
+            report.update(linkage="checked", executable="conditional", entry="_start",
+                          runtime=spec["linkage"]["runtime"])
         report.update(status="checked", passed=True, source_correspondence="checked", claims=claims)
     except trace.TransferFailure as exc:
         report.update(status="unproved", stage=exc.stage, reason=str(exc))
