@@ -1,12 +1,14 @@
 """Provider substitution, operand multiplicity and conditional source replay."""
 
 from copy import deepcopy
+from hashlib import sha256
+import json
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 
-from cpp_contracts.rust_frontend.coverage import PINNED_NIGHTLY, inventory_workspace
+from cpp_contracts.rust_frontend.coverage import PINNED_NIGHTLY, _external_providers, inventory_workspace
 from cpp_contracts.rust_frontend.external import RustExtractionError, external_index, external_plan
 from cpp_contracts.verification.external import RULES, _generate, verify_external
 from cpp_contracts.verification.trace import TransferFailure
@@ -62,6 +64,40 @@ SOURCE = """
 pub fn target(x: u64, y: u64) -> u64 { item(x) }
 pub fn item<T>(x: T) -> T { x }
 """
+
+
+class ArchiveIdentity(unittest.TestCase):
+    def test_only_paired_workspace_member_names_are_normalized(self):
+        def entry(label, content):
+            header = label.ljust(48) + str(len(content)).encode().ljust(10) + b"`\n"
+            return header + content + (b"\n" if len(content) % 2 else b"")
+
+        def sample(suffix, *, cgu=b"a"*25, body=b"data", ref=None, tail=b""):
+            name = b"api-0123456789abcdef." + cgu + b"." + suffix + b".rcgu.o"
+            payload = bytes([len(name)]) + (ref or name) + tail
+            return (b"!<arch>\n" + entry(b"//", name + b"/\n") + entry(b"lib.rmeta-link/", payload)
+                    + entry(b"/0", body))
+
+        def observed(data, selected):
+            with tempfile.TemporaryDirectory() as temp:
+                path = Path(temp) / "libapi.rlib"
+                path.write_bytes(data)
+                artifact = dict(selected=selected, crate="api", features=[], profile={}, package_id="path+file:///api")
+                records = {"id": dict(paths=[path], crate="api")}
+                event = (json.dumps(artifact), path.parent / "Cargo.toml", (path,))
+                return _external_providers(records, {path: event}, {}, {})["id"]["files"][path.name]
+
+        first = sample(b"123abcd")
+        second = sample(b"765wxyz")
+        digest = observed(first, True)
+        self.assertEqual(digest, observed(second, True))
+        self.assertEqual(sha256(first).hexdigest(), observed(first, False))
+        self.assertNotEqual(observed(first, False), observed(second, False))
+        for changed in (sample(b"123abcd", body=b"code"), sample(b"123abcd", cgu=b"b"*25),
+                        sample(b"123abcd", tail=b"more"), sample(b"765wxyz", ref=b"x"*62)):
+            self.assertNotEqual(digest, observed(changed, True))
+        self.assertNotEqual(observed(sample(b"123abcd", body=b"123abcd"), True),
+                            observed(sample(b"765wxyz", body=b"765wxyz"), True))
 
 
 class ExternalTests(unittest.TestCase):
