@@ -376,13 +376,15 @@ def _summary(profile):
     }
 
 
-def inventory_workspace(manifest_path, *, packages, features=(), no_default_features=False, dispatch=False):
+def inventory_workspace(manifest_path, *, packages, features=(), no_default_features=False, dispatch=False,
+                        cleanup_observers=None):
     """Run clean dev and release builds. Missing inputs are fatal."""
-    return _inventory(manifest_path, packages, features, no_default_features, dispatch, ("dev", "release"))
+    return _inventory(manifest_path, packages, features, no_default_features, dispatch, ("dev", "release"),
+                      cleanup_observers=cleanup_observers)
 
 
 def _inventory(manifest_path, packages, features, no_default_features, dispatch, requested, *,
-               exit_roots=(), incremental=False, unit_graph=False, prime_incremental=True):
+               exit_roots=(), cleanup_observers=None, incremental=False, unit_graph=False, prime_incremental=True):
     features = sorted(set(features))
     manifest = Path(manifest_path).resolve(strict=True)
     metadata = _cargo_metadata(manifest, PINNED_NIGHTLY)
@@ -392,6 +394,10 @@ def _inventory(manifest_path, packages, features, no_default_features, dispatch,
     env = _verify_driver_toolchain_match(binary, info)
     env["RUSTC_WRAPPER"] = str(binary)
     env["CPP_CONTRACTS_RUST_EXIT_ROOTS"] = "\n".join(sorted(exit_roots))
+    if cleanup_observers is None:
+        env.pop("CPP_CONTRACTS_RUST_CLEANUP", None)
+    else:
+        env["CPP_CONTRACTS_RUST_CLEANUP"] = "\n".join(sorted(cleanup_observers))
     if dispatch:
         env["CPP_CONTRACTS_RUST_DISPATCH"] = "1"
     else:

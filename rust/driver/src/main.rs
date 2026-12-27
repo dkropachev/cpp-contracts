@@ -11,6 +11,7 @@ mod cursor;
 mod counted;
 mod suspension;
 mod frame;
+mod cleanup;
 mod sync;
 mod take;
 mod reader;
@@ -1853,9 +1854,9 @@ impl Callbacks for ExtractCallbacks {
             config.opts.output_types = OutputTypes::new(&outputs);
         }
         if self.coverage {
-            coverage::install(config);
+            suspension::install::<true>(config);
         } else {
-            suspension::install(config);
+            suspension::install::<false>(config);
         }
     }
 

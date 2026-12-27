@@ -98,6 +98,7 @@ def rust_frontend_identity(driver_path=None):
         "rust_frontend/cursor.py": _file_sha256(here / "cursor.py"),
         "driver/src/atomic.rs": _file_sha256(REPO_ROOT / "rust/driver/src/atomic.rs"),
         "driver/src/suspension.rs": _file_sha256(REPO_ROOT / "rust/driver/src/suspension.rs"),
+        "driver/src/cleanup.rs": _file_sha256(REPO_ROOT / "rust/driver/src/cleanup.rs"),
         "driver/src/frame.rs": _file_sha256(REPO_ROOT / "rust/driver/src/frame.rs"),
         "driver/src/main.rs": _file_sha256(REPO_ROOT / "rust/driver/src/main.rs"),
         "driver/Cargo.toml": _file_sha256(DRIVER_MANIFEST),
