@@ -397,6 +397,7 @@ class MatrixEvaluationReport:
     covered_equivs_count: int
     missing_pairs_count: int
     promoted_extensions_count: int
+    weakened_boundaries_count: int
     cell_results: tuple[CellEvaluationResult, ...]
     equivalence_results: tuple[EquivalenceEvaluationResult, ...]
     failures: tuple[FailureAttribution, ...]
@@ -436,6 +437,7 @@ class MatrixEvaluationReport:
             "covered_equivs_count": self.covered_equivs_count,
             "missing_pairs_count": self.missing_pairs_count,
             "promoted_extensions_count": self.promoted_extensions_count,
+            "weakened_boundaries_count": self.weakened_boundaries_count,
             "cell_results": [c.semantic_dict() for c in self.cell_results],
             "equivalence_results": [e.to_dict() for e in self.equivalence_results],
             "failures": [f.to_dict() for f in self.failures],
@@ -550,7 +552,7 @@ def validate_stage_evidence(
         )
         return False, failures
 
-    # 2. Check stage outcome first (non-passing stages cannot silently pass).
+    # 2. Check stage outcome & annotation_status on ALL stages (never conflate readiness with proof outcomes).
     if stage.outcome not in {"proved", "conditional"}:
         failures.append(
             FailureAttribution(
@@ -562,22 +564,57 @@ def validate_stage_evidence(
                 cell_id=cid,
             )
         )
-
-    # 3. Check progress separation if progress metadata is present on ANY stage.
-    if stage.progress is not None and stage.progress.discharged_by_safety is not False:
+    if stage.annotation_status != "ready":
         failures.append(
             FailureAttribution(
-                code="progress-safety-conflation",
+                code="annotation-pending",
                 public_root=root,
                 configuration_id=cfg,
                 stage=sname,
-                message=f"stage {sname} illegally sets progress.discharged_by_safety=True",
+                message=f"stage {sname} annotation_status={stage.annotation_status!r} blocks complete verdict",
                 cell_id=cid,
             )
         )
 
+    # 3. Check progress separation & progress outcome validity if progress metadata is present on ANY stage.
+    if stage.progress is not None:
+        if stage.progress.discharged_by_safety is not False:
+            failures.append(
+                FailureAttribution(
+                    code="progress-safety-conflation",
+                    public_root=root,
+                    configuration_id=cfg,
+                    stage=sname,
+                    message=f"stage {sname} illegally sets progress.discharged_by_safety=True",
+                    cell_id=cid,
+                )
+            )
+        if stage.progress.outcome in {"violated", "unsupported", "tool-error"}:
+            failures.append(
+                FailureAttribution(
+                    code="stage-non-passing",
+                    public_root=root,
+                    configuration_id=cfg,
+                    stage=sname,
+                    message=f"stage {sname} has non-passing progress.outcome={stage.progress.outcome!r}",
+                    cell_id=cid,
+                )
+            )
+        if stage.progress.outcome == "conditional" and not stage.progress.premises:
+            failures.append(
+                FailureAttribution(
+                    code="progress-safety-conflation",
+                    public_root=root,
+                    configuration_id=cfg,
+                    stage=sname,
+                    message=f"stage {sname} conditional progress lacks explicit premises",
+                    cell_id=cid,
+                )
+            )
+
     # 4. Stage-specific cryptographic payload validation.
     if sname == "llvm_ir":
+        expected_lang = "cpp" if cell.repo_kind == "seastar" else "rust"
         ok_201, msg_201 = validate_preservation_evidence(payload)
         if not ok_201:
             failures.append(
@@ -591,6 +628,20 @@ def validate_stage_evidence(
                 )
             )
         else:
+            if payload.get("language") != expected_lang:
+                failures.append(
+                    FailureAttribution(
+                        code="profile-swap",
+                        public_root=root,
+                        configuration_id=cfg,
+                        stage=sname,
+                        message=(
+                            f"#201 llvm_ir payload language={payload.get('language')!r} "
+                            f"!= expected {expected_lang!r} for repo_kind={cell.repo_kind!r}"
+                        ),
+                        cell_id=cid,
+                    )
+                )
             if payload.get("evidence_fingerprint") != stage.evidence_fingerprint:
                 failures.append(
                     FailureAttribution(
@@ -642,6 +693,28 @@ def validate_stage_evidence(
                         cell_id=cid,
                     )
                 )
+            if "assumptions" in payload and sorted(payload.get("assumptions") or []) != sorted(stage.assumptions):
+                failures.append(
+                    FailureAttribution(
+                        code="stage-evidence-invalid",
+                        public_root=root,
+                        configuration_id=cfg,
+                        stage=sname,
+                        message="llvm_ir payload assumptions disagree with stage wrapper assumptions",
+                        cell_id=cid,
+                    )
+                )
+            if "progress" in payload and (stage.progress is None or payload.get("progress") != stage.progress.to_dict()):
+                failures.append(
+                    FailureAttribution(
+                        code="progress-safety-conflation",
+                        public_root=root,
+                        configuration_id=cfg,
+                        stage=sname,
+                        message="llvm_ir payload progress disagrees with stage wrapper progress",
+                        cell_id=cid,
+                    )
+                )
         return len(failures) == 0, failures
 
     # For source, target_x86_64, concurrency_lowering, linkage_and_loading: verify receipt_fingerprint & bindings.
@@ -684,6 +757,51 @@ def validate_stage_evidence(
                 cell_id=cid,
             )
         )
+
+    # Bind wrapper assumptions against signed payload assumptions (prevent stripping assumptions).
+    if sorted(payload.get("assumptions") or []) != sorted(stage.assumptions):
+        failures.append(
+            FailureAttribution(
+                code="stage-evidence-invalid",
+                public_root=root,
+                configuration_id=cfg,
+                stage=sname,
+                message=f"{sname} payload assumptions disagree with stage wrapper assumptions",
+                cell_id=cid,
+            )
+        )
+
+    # Bind wrapper outcome against signed payload outcome (prevent re-wrapping conditional/violated as proved).
+    signed_outcome_key = "source_correspondence" if sname == "source" else "outcome"
+    if payload.get(signed_outcome_key) != stage.outcome:
+        failures.append(
+            FailureAttribution(
+                code="stage-evidence-invalid",
+                public_root=root,
+                configuration_id=cfg,
+                stage=sname,
+                message=(
+                    f"{sname} wrapper outcome {stage.outcome!r} disagrees with signed "
+                    f"payload {signed_outcome_key}={payload.get(signed_outcome_key)!r}"
+                ),
+                cell_id=cid,
+            )
+        )
+
+    # If any stage carries progress in payload or wrapper, require exact equality.
+    if "progress" in payload or stage.progress is not None:
+        p_payload = payload.get("progress")
+        if stage.progress is None or not isinstance(p_payload, dict) or p_payload != stage.progress.to_dict():
+            failures.append(
+                FailureAttribution(
+                    code="progress-safety-conflation",
+                    public_root=root,
+                    configuration_id=cfg,
+                    stage=sname,
+                    message=f"{sname} payload progress disagrees with stage wrapper progress",
+                    cell_id=cid,
+                )
+            )
 
     if stage.outcome in {"proved", "conditional"}:
         dk_ok, dk_reason = _check_dual_kernel_fields(payload, sname)
@@ -733,14 +851,14 @@ def validate_stage_evidence(
                     cell_id=cid,
                 )
             )
-        if stage.annotation_status != "ready" or payload.get("annotation_status") != "ready":
+        if payload.get("annotation_status") != "ready" or payload.get("annotation_status") != stage.annotation_status:
             failures.append(
                 FailureAttribution(
                     code="annotation-pending",
                     public_root=root,
                     configuration_id=cfg,
                     stage=sname,
-                    message=f"source annotation_status={stage.annotation_status!r} blocks complete verdict",
+                    message=f"source payload annotation_status={payload.get('annotation_status')!r} blocks complete verdict",
                     cell_id=cid,
                 )
             )
@@ -776,6 +894,17 @@ def validate_stage_evidence(
                     configuration_id=cfg,
                     stage=sname,
                     message="target_x86_64 payload object_elf_sha256 mismatch",
+                    cell_id=cid,
+                )
+            )
+        if sorted(payload.get("relocation_inventory") or []) != sorted(stage.unresolved_relocations):
+            failures.append(
+                FailureAttribution(
+                    code="stage-evidence-invalid",
+                    public_root=root,
+                    configuration_id=cfg,
+                    stage=sname,
+                    message="target_x86_64 payload relocation_inventory disagrees with stage wrapper unresolved_relocations",
                     cell_id=cid,
                 )
             )
@@ -850,6 +979,17 @@ def validate_stage_evidence(
             )
 
     elif sname == "linkage_and_loading":
+        if stage.unresolved_relocations:
+            failures.append(
+                FailureAttribution(
+                    code="unresolved-relocation",
+                    public_root=root,
+                    configuration_id=cfg,
+                    stage=sname,
+                    message=f"linkage_and_loading must not have unresolved_relocations: {list(stage.unresolved_relocations)}",
+                    cell_id=cid,
+                )
+            )
         if payload.get("loader_abi") != COVERED_LOADER_ABI:
             failures.append(
                 FailureAttribution(
@@ -922,6 +1062,7 @@ def evaluate_cell(
     boundary_registry_map: dict[str, BoundaryEntry],
     m1_coverage_gate_digest: str,
     registry_digest: str,
+    spec_repo_kind: str | None = None,
 ) -> CellEvaluationResult:
     """Evaluate a single MatrixCell fail-closed across all 5 stages and invariants."""
     t0 = time.perf_counter()
@@ -931,16 +1072,19 @@ def evaluate_cell(
     cfg = cell.configuration_id
     chain = cell.stage_evidence
     ordered_stages = chain.ordered()
+    effective_repo_kind = spec_repo_kind if spec_repo_kind is not None else cell.repo_kind
 
     cell_input_digest = cell.cell_input_digest(
         root_requirement=root_requirement,
+        declared_config=declared_config,
+        spec_repo_kind=effective_repo_kind,
         registry_digest=registry_digest,
         m1_gate_digest=m1_coverage_gate_digest,
     )
     declared_dep_map = cell.dependency_digest_map()
     dep_table_digest = canonical_digest(declared_dep_map)
 
-    # 1. Architecture / target triple guard (non-x86-64/non-Linux belongs in excluded_extensions).
+    # 1. Architecture / target triple & repo_kind guard (non-x86-64/non-Linux belongs in excluded_extensions).
     if cell.profile_axis.target_triple != COVERED_TARGET_TRIPLE:
         failures.append(
             FailureAttribution(
@@ -956,8 +1100,20 @@ def evaluate_cell(
             )
         )
 
-    # 2. Check cell matches its DeclaredConfiguration & PublicRootRequirement (fail closed on undeclared entries).
+    # 2. Check cell matches spec.repo_kind, DeclaredConfiguration & PublicRootRequirement (fail closed).
     config_binding_ok = True
+    if cell.repo_kind != effective_repo_kind:
+        config_binding_ok = False
+        failures.append(
+            FailureAttribution(
+                code="profile-swap",
+                public_root=root,
+                configuration_id=cfg,
+                stage="cell",
+                message=f"cell repo_kind={cell.repo_kind!r} disagrees with matrix repo_kind={effective_repo_kind!r}",
+                cell_id=cid,
+            )
+        )
     if declared_config is None:
         config_binding_ok = False
         failures.append(
@@ -1007,6 +1163,7 @@ def evaluate_cell(
     annotation_ready_ok = True
     assumptions_set: set[str] = set()
     progress_premises_set: set[str] = set()
+    has_conditional_progress = False
 
     cell_features_sorted = tuple(sorted(cell.feature_set))
     for st in ordered_stages:
@@ -1016,7 +1173,9 @@ def evaluate_cell(
             progress_premises_set.update(st.progress.premises)
             if st.progress.discharged_by_safety is not False:
                 progress_separated_ok = False
-        if st.stage == "source" and st.annotation_status != "ready":
+            if st.progress.outcome == "conditional":
+                has_conditional_progress = True
+        if st.annotation_status != "ready":
             annotation_ready_ok = False
 
         # Config/profile/feature/root binding per stage (catches dev<->release or openssl<->gnutls swaps).
@@ -1095,8 +1254,21 @@ def evaluate_cell(
             )
         )
 
-    # 5. Linked dependency digest pinning (cell declared deps == linkage_and_loading pinned deps).
+    # 5. Linked dependency digest pinning & duplicate dependency rejection.
     dep_digests_ok = True
+    dup_deps = cell.duplicate_dependency_names()
+    if dup_deps:
+        dep_digests_ok = False
+        failures.append(
+            FailureAttribution(
+                code="dependency-drift",
+                public_root=root,
+                configuration_id=cfg,
+                stage="linkage_and_loading",
+                message=f"duplicate linked_dependencies names in cell: {list(dup_deps)}",
+                cell_id=cid,
+            )
+        )
     link_deps = dict(sorted(chain.linkage_and_loading.dependency_digests.items()))
     if not declared_dep_map or link_deps != declared_dep_map:
         dep_digests_ok = False
@@ -1122,8 +1294,8 @@ def evaluate_cell(
     unresolved = set(chain.target_x86_64.unresolved_relocations)
     resolved_relocs = set(chain.linkage_and_loading.payload.get("resolved_relocations") or ())
     missing_relocs = sorted(unresolved - resolved_relocs)
-    relocations_resolved_ok = len(missing_relocs) == 0
-    if not relocations_resolved_ok:
+    relocations_resolved_ok = len(missing_relocs) == 0 and len(chain.linkage_and_loading.unresolved_relocations) == 0
+    if missing_relocs:
         failures.append(
             FailureAttribution(
                 code="unresolved-relocation",
@@ -1155,9 +1327,24 @@ def evaluate_cell(
             )
         )
 
-    # 8. #219 boundary honesty & external-FFI dependency boundary linkage.
+    # 8. #219 boundary honesty, duplicate boundary rejection, & external-FFI dependency boundary linkage.
     boundary_honest_ok = True
-    cell_boundary_map: dict[str, BoundaryEntry] = {b.boundary_id: b for b in cell.boundary_entries}
+    cell_boundary_map: dict[str, BoundaryEntry] = {}
+    for b in cell.boundary_entries:
+        if b.boundary_id in cell_boundary_map:
+            boundary_honest_ok = False
+            failures.append(
+                FailureAttribution(
+                    code="boundary-promotion",
+                    public_root=root,
+                    configuration_id=cfg,
+                    stage="boundary",
+                    message=f"duplicate boundary_id {b.boundary_id!r} in cell.boundary_entries",
+                    cell_id=cid,
+                )
+            )
+        else:
+            cell_boundary_map[b.boundary_id] = b
 
     # Check required boundary IDs from root_requirement and external FFI linked dependencies!
     expected_boundary_ids: set[str] = set()
@@ -1265,12 +1452,14 @@ def evaluate_cell(
             )
 
     has_boundary = len(cell.boundary_entries) > 0 or len(expected_boundary_ids) > 0
-    has_assumptions = bool(assumptions_set) or bool(progress_premises_set)
+    has_assumptions = bool(assumptions_set) or bool(progress_premises_set) or has_conditional_progress
 
-    # Derive mathematically honest cell outcome from stages + boundaries + assumptions + failures.
+    # Derive mathematically honest cell outcome from stages + progress outcomes + boundaries + assumptions.
     combined = "proved"
     for st in ordered_stages:
         combined = _combine_outcome(combined, st.outcome)
+        if st.progress is not None and st.progress.outcome in {"violated", "unsupported", "tool-error", "conditional"}:
+            combined = _combine_outcome(combined, st.progress.outcome)
     if (has_boundary or has_assumptions) and combined == "proved":
         combined = "conditional"
 
@@ -1293,7 +1482,10 @@ def evaluate_cell(
             )
 
     # Apply fail-closed failure precedence to final cell_outcome.
-    if any(st.outcome == "tool-error" for st in ordered_stages):
+    if any(
+        st.outcome == "tool-error" or (st.progress is not None and st.progress.outcome == "tool-error")
+        for st in ordered_stages
+    ):
         cell_outcome = "tool-error"
     elif any(f.code in _VIOLATION_FAILURE_CODES for f in failures) or combined == "violated":
         cell_outcome = "violated"
@@ -1350,9 +1542,11 @@ def _evaluate_equivalence_member(
     *,
     root_req: PublicRootRequirement,
     member_cfg: DeclaredConfiguration,
+    rep_cfg: DeclaredConfiguration | None,
     rep_cell: MatrixCell | None,
     rep_result: CellEvaluationResult | None,
     justification: EquivalenceJustification | None,
+    feature_partition_digest: str | None,
 ) -> EquivalenceEvaluationResult:
     failures: list[FailureAttribution] = []
     root = root_req.public_root
@@ -1361,6 +1555,36 @@ def _evaluate_equivalence_member(
         f"missing-rep::{root}::{member_cfg.representative_configuration_id}"
     )
     req_syms = root_req.required_symbols_for_features(tuple(sorted(member_cfg.feature_set)))
+
+    if member_cfg.profile_axis.target_triple != COVERED_TARGET_TRIPLE:
+        failures.append(
+            FailureAttribution(
+                code="excluded-extension-promoted",
+                public_root=root,
+                configuration_id=mcfg,
+                stage="equivalence",
+                message=(
+                    f"equivalent configuration {mcfg!r} target_triple={member_cfg.profile_axis.target_triple!r} "
+                    f"is outside covered {COVERED_TARGET_TRIPLE!r} scope"
+                ),
+                cell_id=rep_cid,
+            )
+        )
+
+    if rep_cfg is None or not rep_cfg.is_representative:
+        failures.append(
+            FailureAttribution(
+                code="equivalence-unjustified",
+                public_root=root,
+                configuration_id=mcfg,
+                stage="equivalence",
+                message=(
+                    f"representative_configuration_id {member_cfg.representative_configuration_id!r} "
+                    "does not reference a declared representative configuration (is_representative=True)"
+                ),
+                cell_id=rep_cid,
+            )
+        )
 
     if rep_cell is None or rep_result is None:
         failures.append(
@@ -1507,14 +1731,44 @@ def _evaluate_equivalence_member(
             )
         )
 
-    if member_cfg.profile_axis.compiler_id != rep_cell.profile_axis.compiler_id or member_cfg.profile_axis.profile_id != rep_cell.profile_axis.profile_id:
+    if member_cfg.profile_axis != rep_cell.profile_axis:
         failures.append(
             FailureAttribution(
                 code="equivalence-unjustified",
                 public_root=root,
                 configuration_id=mcfg,
                 stage="equivalence",
-                message="declared equivalent configuration compiler/profile differs from representative",
+                message="declared equivalent configuration profile_axis differs from representative cell",
+                cell_id=rep_cell.cell_id,
+            )
+        )
+
+    if rep_cfg is not None and member_cfg.tls_provider != rep_cfg.tls_provider:
+        failures.append(
+            FailureAttribution(
+                code="equivalence-unjustified",
+                public_root=root,
+                configuration_id=mcfg,
+                stage="equivalence",
+                message=(
+                    f"declared equivalent configuration tls_provider={member_cfg.tls_provider!r} "
+                    f"!= representative tls_provider={rep_cfg.tls_provider!r}"
+                ),
+                cell_id=rep_cell.cell_id,
+            )
+        )
+
+    if sorted(justification.member_feature_set) != sorted(member_cfg.feature_set):
+        failures.append(
+            FailureAttribution(
+                code="equivalence-unjustified",
+                public_root=root,
+                configuration_id=mcfg,
+                stage="equivalence",
+                message=(
+                    f"justification member_feature_set {sorted(justification.member_feature_set)} "
+                    f"!= declared configuration feature_set {sorted(member_cfg.feature_set)}"
+                ),
                 cell_id=rep_cell.cell_id,
             )
         )
@@ -1532,7 +1786,12 @@ def _evaluate_equivalence_member(
             )
         )
 
-    partition_ok = is_hex64(justification.partition_receipt_sha256) and is_hex64(justification.partition_projection_digest)
+    partition_ok = (
+        is_hex64(feature_partition_digest)
+        and is_hex64(justification.partition_receipt_sha256)
+        and is_hex64(justification.partition_projection_digest)
+        and justification.partition_receipt_sha256 == feature_partition_digest
+    )
     if not partition_ok:
         failures.append(
             FailureAttribution(
@@ -1540,7 +1799,10 @@ def _evaluate_equivalence_member(
                 public_root=root,
                 configuration_id=mcfg,
                 stage="equivalence",
-                message="missing valid feature-partition receipt or projection digest",
+                message=(
+                    "missing or mismatched feature-partition receipt digest "
+                    f"(spec={feature_partition_digest!r}, justification={justification.partition_receipt_sha256!r})"
+                ),
                 cell_id=rep_cell.cell_id,
             )
         )
@@ -1588,12 +1850,66 @@ def _evaluate_matrix(
     t0_ns = time.perf_counter_ns()
 
     failures: list[FailureAttribution] = []
+
+    # Fail closed on duplicate IDs across declared_configurations, public_roots, boundary_registry,
+    # equivalence_justifications, and required_in_configs (never silently overwrite earlier entries).
     config_map: dict[str, DeclaredConfiguration] = {}
     for cfg in spec.declared_configurations:
-        config_map[cfg.configuration_id] = cfg
+        if cfg.configuration_id in config_map:
+            failures.append(
+                FailureAttribution(
+                    code="profile-swap",
+                    public_root="*",
+                    configuration_id=cfg.configuration_id,
+                    stage="matrix",
+                    message=f"duplicate configuration_id {cfg.configuration_id!r} in declared_configurations",
+                )
+            )
+        else:
+            config_map[cfg.configuration_id] = cfg
 
-    root_map: dict[str, PublicRootRequirement] = {r.public_root: r for r in spec.public_roots}
-    boundary_registry_map: dict[str, BoundaryEntry] = {b.boundary_id: b for b in spec.boundary_registry}
+    root_map: dict[str, PublicRootRequirement] = {}
+    for r in spec.public_roots:
+        if r.public_root in root_map:
+            failures.append(
+                FailureAttribution(
+                    code="stage-evidence-invalid",
+                    public_root=r.public_root,
+                    configuration_id="*",
+                    stage="matrix",
+                    message=f"duplicate public_root {r.public_root!r} in public_roots",
+                )
+            )
+        else:
+            root_map[r.public_root] = r
+        seen_req_cfgs: set[str] = set()
+        for req_cid in r.required_in_configs:
+            if req_cid in seen_req_cfgs:
+                failures.append(
+                    FailureAttribution(
+                        code="stage-evidence-invalid",
+                        public_root=r.public_root,
+                        configuration_id=req_cid,
+                        stage="matrix",
+                        message=f"duplicate configuration_id {req_cid!r} in required_in_configs for {r.public_root!r}",
+                    )
+                )
+            seen_req_cfgs.add(req_cid)
+
+    boundary_registry_map: dict[str, BoundaryEntry] = {}
+    for b in spec.boundary_registry:
+        if b.boundary_id in boundary_registry_map:
+            failures.append(
+                FailureAttribution(
+                    code="boundary-promotion",
+                    public_root="*",
+                    configuration_id="*",
+                    stage="boundary",
+                    message=f"duplicate boundary_id {b.boundary_id!r} in matrix boundary_registry",
+                )
+            )
+        else:
+            boundary_registry_map[b.boundary_id] = b
     registry_digest = spec.boundary_registry_digest()
 
     # Validate matrix-level boundary registry entries (never weakened or promoted to proved).
@@ -1670,6 +1986,8 @@ def _evaluate_matrix(
         declared_cfg = config_map.get(cell.configuration_id)
         key = cell.cell_input_digest(
             root_requirement=root_req,
+            declared_config=declared_cfg,
+            spec_repo_kind=spec.repo_kind,
             registry_digest=registry_digest,
             m1_gate_digest=spec.m1_coverage_gate_digest,
         )
@@ -1700,6 +2018,7 @@ def _evaluate_matrix(
                     boundary_registry_map=boundary_registry_map,
                     m1_coverage_gate_digest=spec.m1_coverage_gate_digest,
                     registry_digest=registry_digest,
+                    spec_repo_kind=spec.repo_kind,
                 )
             else:
                 cache_misses += 1
@@ -1711,6 +2030,7 @@ def _evaluate_matrix(
                     boundary_registry_map=boundary_registry_map,
                     m1_coverage_gate_digest=spec.m1_coverage_gate_digest,
                     registry_digest=registry_digest,
+                    spec_repo_kind=spec.repo_kind,
                 )
                 cache.put(key, res)
         else:
@@ -1723,6 +2043,7 @@ def _evaluate_matrix(
                 boundary_registry_map=boundary_registry_map,
                 m1_coverage_gate_digest=spec.m1_coverage_gate_digest,
                 registry_digest=registry_digest,
+                spec_repo_kind=spec.repo_kind,
             )
             if cache is not None:
                 cache.put(key, res)
@@ -1731,10 +2052,36 @@ def _evaluate_matrix(
         cell_result_by_pair[pair] = res
         failures.extend(res.failures)
 
-    # Index equivalence justifications by (public_root, member_configuration_id).
-    just_map: dict[tuple[str, str], EquivalenceJustification] = {
-        (j.public_root, j.member_configuration_id): j for j in spec.equivalence_justifications
-    }
+    # Index equivalence justifications by (public_root, member_configuration_id) and reject duplicates.
+    just_map: dict[tuple[str, str], EquivalenceJustification] = {}
+    for j in spec.equivalence_justifications:
+        jkey = (j.public_root, j.member_configuration_id)
+        if jkey in just_map:
+            failures.append(
+                FailureAttribution(
+                    code="equivalence-unjustified",
+                    public_root=j.public_root,
+                    configuration_id=j.member_configuration_id,
+                    stage="equivalence",
+                    message=f"duplicate EquivalenceJustification for {jkey}",
+                    cell_id=j.representative_cell_id,
+                )
+            )
+        else:
+            just_map[jkey] = j
+
+    # Require spec.feature_partition_digest whenever equivalence justifications or non-representative configs exist.
+    has_non_rep_cfg = any(not c.is_representative for c in spec.declared_configurations)
+    if (spec.equivalence_justifications or has_non_rep_cfg) and not is_hex64(spec.feature_partition_digest):
+        failures.append(
+            FailureAttribution(
+                code="equivalence-unjustified",
+                public_root="*",
+                configuration_id="*",
+                stage="equivalence",
+                message="spec.feature_partition_digest is required when equivalence justifications or non-representative configs exist",
+            )
+        )
 
     # Verify complete reachability across ALL required (public_root, configuration_id) pairs.
     required_pairs_count = 0
@@ -1743,14 +2090,15 @@ def _evaluate_matrix(
     missing_pairs_count = 0
     equiv_results: list[EquivalenceEvaluationResult] = []
 
-    for root_req in sorted(spec.public_roots, key=lambda r: r.public_root):
+    for root_req in sorted(root_map.values(), key=lambda r: r.public_root):
+        unique_req_cfgs = tuple(dict.fromkeys(root_req.required_in_configs))
         target_cfgs = (
-            [config_map[cid] for cid in root_req.required_in_configs if cid in config_map]
-            if root_req.required_in_configs
-            else list(spec.declared_configurations)
+            [config_map[cid] for cid in unique_req_cfgs if cid in config_map]
+            if unique_req_cfgs
+            else list(config_map.values())
         )
         # Fail closed if root_req references an undeclared configuration_id.
-        for cid in root_req.required_in_configs:
+        for cid in unique_req_cfgs:
             if cid not in config_map:
                 required_pairs_count += 1
                 missing_pairs_count += 1
@@ -1786,13 +2134,16 @@ def _evaluate_matrix(
                         )
                     )
             else:
-                rep_pair = (root_req.public_root, cfg.representative_configuration_id or "")
+                rep_cfg_id = cfg.representative_configuration_id or ""
+                rep_pair = (root_req.public_root, rep_cfg_id)
                 eq_res = _evaluate_equivalence_member(
                     root_req=root_req,
                     member_cfg=cfg,
+                    rep_cfg=config_map.get(rep_cfg_id),
                     rep_cell=cell_by_pair.get(rep_pair),
                     rep_result=cell_result_by_pair.get(rep_pair),
                     justification=just_map.get(pair),
+                    feature_partition_digest=spec.feature_partition_digest,
                 )
                 equiv_results.append(eq_res)
                 failures.extend(eq_res.failures)
@@ -1800,6 +2151,13 @@ def _evaluate_matrix(
                     covered_equivs_count += 1
                 else:
                     missing_pairs_count += 1
+
+    # Count all promoted-extension and weakened-boundary violations across cells, equivalence classes, and registry.
+    promoted_extensions_count = max(
+        promoted_extensions_count,
+        sum(1 for f in failures if f.code == "excluded-extension-promoted"),
+    )
+    weakened_boundaries_count = sum(1 for f in failures if f.code == "boundary-promotion")
 
     # Aggregate outcomes, assumptions, boundaries, and digests.
     outcome_counts = dict(Counter(r.cell_outcome for r in cell_results_list))
@@ -1902,6 +2260,7 @@ def _evaluate_matrix(
         covered_equivs_count=covered_equivs_count,
         missing_pairs_count=missing_pairs_count,
         promoted_extensions_count=promoted_extensions_count,
+        weakened_boundaries_count=weakened_boundaries_count,
         cell_results=tuple(cell_results_list),
         equivalence_results=tuple(equiv_results),
         failures=tuple(failures),

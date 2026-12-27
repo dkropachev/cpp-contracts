@@ -26,8 +26,9 @@ C++/Seastar and `scylla-rust-driver`.
   Constructive, axiom-free AnTT specification (0 axioms, 0 holes) formalizing
   5-stage continuity, configuration/profile/feature binding, dependency digest
   pinning, reachability & symbol/relocation completeness, equivalence soundness,
-  clean-vs-incremental equivalence, `#219` boundary honesty, and progress/safety
-  separation, together with 5 universal meta-theorems.
+  clean-vs-incremental equivalence, `#219` boundary honesty (including matrix-level
+  weakened-boundary rejection), and progress/safety separation, together with
+  6 universal meta-theorems.
 - [`proof.py`](../../cpp_contracts/executable/matrix/proof.py):
   Generates matrix-bound AnTT proof obligations directly from evaluated matrix
   digests and facts (`generate_executable_matrix_obligations`), replays them

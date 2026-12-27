@@ -279,10 +279,12 @@ abbrev pub incremental_equiv_clean_ok : ℕ → ℕ → Bool
 incremental_equiv_clean_ok clean_digest incr_digest =
   not (eqb clean_digest 0) && eqb clean_digest incr_digest
 
--- Matrix-level verdict honesty: any boundary, assumption, or conditional cell blocks v_complete_proved.
-abbrev pub verdict_honest_ok : MatrixVerdict → CellList → ℕ → Bool
-verdict_honest_ok v cells matrix_boundary_count =
-  (verdict_eq v v_complete_proved || verdict_eq v v_complete_conditional)
+-- Matrix-level verdict honesty: any weakened boundary, or any boundary/assumption/conditional cell
+-- paired with v_complete_proved, fails closed.
+abbrev pub verdict_honest_ok : MatrixVerdict → CellList → ℕ → ℕ → Bool
+verdict_honest_ok v cells matrix_boundary_count weakened_boundary_count =
+  eqb weakened_boundary_count 0
+  && (verdict_eq v v_complete_proved || verdict_eq v v_complete_conditional)
   && not ((any_cell_conditional_or_boundary cells || not (eqb matrix_boundary_count 0))
           && verdict_eq v v_complete_proved)
 
@@ -300,21 +302,27 @@ boundary_blocks_unconditional_proved has_assump comp = refl
 
 -- 2. Any matrix with a nonzero boundary count can NEVER honestly hold v_complete_proved.
 pub matrix_boundary_blocks_complete_proved :
-  (cells : CellList) → (bcount : ℕ) → eqb bcount 0 ≡ false →
-  verdict_honest_ok v_complete_proved cells bcount ≡ false
-matrix_boundary_blocks_complete_proved cells bcount h = grind_qf
+  (cells : CellList) → (bcount wcount : ℕ) → eqb bcount 0 ≡ false →
+  verdict_honest_ok v_complete_proved cells bcount wcount ≡ false
+matrix_boundary_blocks_complete_proved cells bcount wcount h = grind_qf
 
--- 3. Any non-equal handoff digest pair breaks continuity.
+-- 3. Any matrix with a weakened or dropped #219 boundary fails verdict honesty regardless of verdict.
+pub weakened_boundary_blocks_verdict :
+  (v : MatrixVerdict) → (cells : CellList) → (bcount wcount : ℕ) → eqb wcount 0 ≡ false →
+  verdict_honest_ok v cells bcount wcount ≡ false
+weakened_boundary_blocks_verdict v cells bcount wcount h = grind_qf
+
+-- 4. Any non-equal handoff digest pair breaks continuity.
 pub broken_handoff_fails :
   (lo xi : ℕ) → eqb lo xi ≡ false → (eqb lo xi && true) ≡ false
 broken_handoff_fails lo xi h = grind_qf
 
--- 4. Any non-equal declared vs linked dependency digest breaks dependency pinning.
+-- 5. Any non-equal declared vs linked dependency digest breaks dependency pinning.
 pub dep_drift_fails :
   (decl linked : ℕ) → eqb decl linked ≡ false → (not (eqb decl 0) && eqb decl linked) ≡ false
 dep_drift_fails decl linked h = grind_qf
 
--- 5. Safety discharging progress in concurrency_lowering always fails stage soundness.
+-- 6. Safety discharging progress in concurrency_lowering always fails stage soundness.
 pub progress_conflation_fails :
   (o : Outcome) → (rv an hz : Bool) →
   (is_passing_outcome o && rv && an && hz && not true) ≡ false

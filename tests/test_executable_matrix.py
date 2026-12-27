@@ -475,6 +475,8 @@ class TestExecutableCoverageMatrix(unittest.TestCase):
                 "scylla/rustls-023",
                 "scylla/metrics",
                 "scylla/chrono-04",
+                "scylla/num-bigint-03",
+                "scylla/secrecy-08",
             ],
             "external_axes": [
                 "scylla/openssl-010",
@@ -487,20 +489,15 @@ class TestExecutableCoverageMatrix(unittest.TestCase):
                 "scylla/rustls-023": ["scylla/rustls-023"],
                 "scylla/metrics": ["scylla/metrics"],
                 "scylla/chrono-04": ["scylla/chrono-04"],
+                "scylla/num-bigint-03": ["scylla/num-bigint-03"],
+                "scylla/secrecy-08": ["scylla/secrecy-08"],
             },
             "default_switch": [False, True],
-            # 2^6 raw choices with default_switch (2 * 2^6 = 128 raw requests),
-            # default + macros collapses 2 raw spellings into 1 closure: 128 requests, 64 candidate classes.
-            "requests": 128,
-            "candidate_classes": 48,
+            # Component {default, macros} has 8 raw / 3 distinct closures;
+            # 6 independent singleton axes multiply by 2^6 = 64 -> 512 raw, 192 distinct.
+            "requests": 512,
+            "candidate_classes": 192,
         }
-        # Compute exact counts from the partition model so _partition_counts agrees:
-        # Components: {default, macros} -> (empty:1, {macros}:1, {default,macros}:6) => 8 raw, 3 distinct?
-        # Let's check exact counts: effects = [{d,m}, {m}, {o}, {r}, {met}, {c}, {d,m}] ->
-        # {d,m} appears twice (from axis default and from defaults closure) + {m}:
-        # closures for component ({d,m}, {m}, {d,m}): 2^3 = 8 raw, 3 distinct ({}, {m}, {d,m}).
-        # Multiply by 4 independent singleton components (each 2 raw, 2 distinct):
-        # raw = 8 * 16 = 128, distinct = 3 * 16 = 48! Exact match!
 
         b_openssl = BoundaryEntry(
             boundary_id="driver-219-openssl-010-ffi",
@@ -632,7 +629,13 @@ class TestExecutableCoverageMatrix(unittest.TestCase):
                         feature_space=feature_space,
                         representative_cell=cell,
                         representative_defaults=True,
-                        representative_raw_features=("scylla/openssl-010", "scylla/metrics", "scylla/chrono-04"),
+                        representative_raw_features=(
+                            "scylla/openssl-010",
+                            "scylla/metrics",
+                            "scylla/chrono-04",
+                            "scylla/num-bigint-03",
+                            "scylla/secrecy-08",
+                        ),
                         member_configs=(
                             (
                                 cfg_dev_openssl_alias.configuration_id,
@@ -643,6 +646,8 @@ class TestExecutableCoverageMatrix(unittest.TestCase):
                                     "scylla/openssl-010",
                                     "scylla/metrics",
                                     "scylla/chrono-04",
+                                    "scylla/num-bigint-03",
+                                    "scylla/secrecy-08",
                                 ),
                             ),
                         ),
@@ -1448,12 +1453,376 @@ class TestExecutableCoverageMatrix(unittest.TestCase):
         self.assertFalse(rep.all_boundaries_honest_ok)
         self.assertTrue(any(f.code == "boundary-promotion" and "silently dropped" in f.message for f in rep.failures))
 
-        # 2. Weaken a matrix-level #219 boundary (`enforced=False`) -> fails closed!
+        # 2. Weaken a matrix-level #219 boundary (`enforced=False`) -> fails closed in Python AND real AnTT!
         weak_b = replace(spec.boundary_registry[0], enforced=False)
-        rep2 = evaluate_matrix_clean(replace(spec, boundary_registry=(weak_b,) + spec.boundary_registry[1:]))
+        weak_spec = replace(spec, boundary_registry=(weak_b,) + spec.boundary_registry[1:])
+        rep2 = evaluate_matrix_clean(weak_spec)
         self.assertEqual(rep2.overall_verdict, "violated")
         self.assertFalse(rep2.all_boundaries_honest_ok)
+        self.assertGreater(rep2.weakened_boundaries_count, 0)
         self.assertTrue(any(f.code == "boundary-promotion" for f in rep2.failures))
+        # Even if claiming 'complete-conditional', AnTT MUST reject weakened matrix boundary!
+        _, receipt_weak = self._probe_antt(
+            weak_spec,
+            rep2,
+            "neg_weak_matrix_boundary",
+            allow_violated_probe=True,
+            claimed_verdict_override="complete-conditional",
+        )
+        self.assertEqual(receipt_weak.status, "unproved")
+        self.assertIn("no_boundary_promoted_to_unconditional_proved", receipt_weak.elaboration_log)
+
+    # ------------------------------------------------------------------
+    # Adversarial regression tests for Review Cycle 1 findings (1..7)
+    # ------------------------------------------------------------------
+
+    def test_negative_declared_config_mutation_invalidates_incremental_cache(self):
+        # Finding 1: mutating spec.declared_configurations[0].feature_set must invalidate cache!
+        spec = self._build_pure_proved_matrix()
+        cache = MatrixCellCache()
+        clean_ok = evaluate_matrix_clean(spec, populate_cache=cache)
+        self.assertEqual(clean_ok.overall_verdict, "complete-proved")
+
+        mutated_cfg = replace(spec.declared_configurations[0], feature_set=("metrics",))
+        mutated_spec = replace(spec, declared_configurations=(mutated_cfg,))
+
+        clean_bad = evaluate_matrix_clean(mutated_spec)
+        incr_bad = evaluate_matrix_incremental(mutated_spec, cache, clean_reference=clean_bad)
+        self.assertEqual(clean_bad.overall_verdict, "violated")
+        self.assertEqual(incr_bad.overall_verdict, "violated")
+        self.assertTrue(incr_bad.incremental_matches_clean)
+        self.assertEqual(incr_bad.telemetry.cache_hits, 0)
+        self.assertEqual(incr_bad.telemetry.reverified_cells, 1)
+
+        # Also changing spec.repo_kind must invalidate cache and fail closed!
+        repo_mut = replace(spec, repo_kind="seastar")
+        clean_repo = evaluate_matrix_clean(repo_mut)
+        incr_repo = evaluate_matrix_incremental(repo_mut, cache, clean_reference=clean_repo)
+        self.assertEqual(clean_repo.overall_verdict, "violated")
+        self.assertEqual(incr_repo.overall_verdict, "violated")
+        self.assertTrue(incr_repo.incremental_matches_clean)
+        self.assertEqual(incr_repo.telemetry.cache_hits, 0)
+
+    def test_negative_stage_wrapper_stripping_and_payload_mismatches_fail_closed(self):
+        # Finding 2: stripping signed assumptions/progress/relocations/outcome, wrong llvm_ir language,
+        # non-empty linkage unresolved_relocations, and pending annotation on non-source stages.
+        spec = self._build_pure_proved_matrix()
+        c = spec.cells[0]
+
+        # 2a. Stripping signed assumptions from wrapper -> fails closed!
+        src = c.stage_evidence.source
+        signed_with_assump = make_source_stage_evidence(
+            public_root=src.public_root,
+            configuration_id=src.configuration_id,
+            profile_id=src.profile_id,
+            feature_set=src.feature_set,
+            source_input_sha256=src.input_artifact_sha256,
+            verified_mir_sha256=src.output_artifact_sha256,
+            m1_coverage_gate_digest=spec.m1_coverage_gate_digest,
+            outcome="conditional",
+            assumptions=("external-assumption-must-not-be-stripped",),
+        )
+        stripped_assump = replace(signed_with_assump, assumptions=())
+        rep_a = evaluate_matrix_clean(
+            replace(spec, cells=(replace(c, stage_evidence=replace(c.stage_evidence, source=stripped_assump)),))
+        )
+        self.assertEqual(rep_a.overall_verdict, "violated")
+        self.assertTrue(any(f.code == "stage-evidence-invalid" and "assumptions" in f.message for f in rep_a.failures))
+
+        # 2b. Re-wrapping a signed 'conditional' target_x86_64 receipt as outcome='proved' -> fails closed!
+        x86 = c.stage_evidence.target_x86_64
+        signed_cond_x86 = make_target_x86_64_stage_evidence(
+            public_root=x86.public_root,
+            configuration_id=x86.configuration_id,
+            profile_id=x86.profile_id,
+            feature_set=x86.feature_set,
+            llvm_ir_input_sha256=x86.input_artifact_sha256,
+            object_elf_sha256=x86.output_artifact_sha256,
+            outcome="conditional",
+            unresolved_relocations=x86.unresolved_relocations,
+        )
+        rewrapped_x86 = replace(signed_cond_x86, outcome="proved")
+        rep_o = evaluate_matrix_clean(
+            replace(spec, cells=(replace(c, stage_evidence=replace(c.stage_evidence, target_x86_64=rewrapped_x86)),))
+        )
+        self.assertEqual(rep_o.overall_verdict, "violated")
+        self.assertTrue(any(f.code == "stage-evidence-invalid" and "wrapper outcome" in f.message for f in rep_o.failures))
+
+        # 2c. Stripping unresolved_relocations wrapper on target_x86_64 relative to signed relocation_inventory -> fails closed!
+        stripped_reloc_x86 = replace(x86, unresolved_relocations=())
+        rep_r = evaluate_matrix_clean(
+            replace(spec, cells=(replace(c, stage_evidence=replace(c.stage_evidence, target_x86_64=stripped_reloc_x86)),))
+        )
+        self.assertEqual(rep_r.overall_verdict, "violated")
+        self.assertTrue(any(f.code == "stage-evidence-invalid" and "relocation_inventory" in f.message for f in rep_r.failures))
+
+        # 2d. Non-empty unresolved_relocations on linkage_and_loading -> fails closed!
+        link = c.stage_evidence.linkage_and_loading
+        bad_link_reloc = replace(link, unresolved_relocations=("R_X86_64_PC32:leftover",))
+        rep_lr = evaluate_matrix_clean(
+            replace(spec, cells=(replace(c, stage_evidence=replace(c.stage_evidence, linkage_and_loading=bad_link_reloc)),))
+        )
+        self.assertEqual(rep_lr.overall_verdict, "violated")
+        self.assertTrue(any(f.code == "unresolved-relocation" and f.stage == "linkage_and_loading" for f in rep_lr.failures))
+
+        # 2e. Stripping/mutating progress wrapper vs signed concurrency_lowering payload -> fails closed!
+        conc = c.stage_evidence.concurrency_lowering
+        signed_conc_cond = make_concurrency_lowering_stage_evidence(
+            public_root=conc.public_root,
+            configuration_id=conc.configuration_id,
+            profile_id=conc.profile_id,
+            feature_set=conc.feature_set,
+            object_input_sha256=conc.input_artifact_sha256,
+            lowered_object_sha256=conc.output_artifact_sha256,
+            outcome="proved",
+            progress=ProgressMetadata(outcome="conditional", discharged_by_safety=False, premises=("fair-scheduler",)),
+        )
+        # First verify conditional progress prevents unconditional complete-proved!
+        rep_cp = evaluate_matrix_clean(
+            replace(spec, cells=(replace(c, stage_evidence=replace(c.stage_evidence, concurrency_lowering=signed_conc_cond)),))
+        )
+        self.assertEqual(rep_cp.overall_verdict, "complete-conditional")
+
+        # Mutating wrapper progress to empty premises disagrees with signed payload -> fails closed!
+        stripped_prog = replace(
+            signed_conc_cond,
+            progress=ProgressMetadata(outcome="unproved", discharged_by_safety=False, premises=()),
+        )
+        rep_sp = evaluate_matrix_clean(
+            replace(spec, cells=(replace(c, stage_evidence=replace(c.stage_evidence, concurrency_lowering=stripped_prog)),))
+        )
+        self.assertEqual(rep_sp.overall_verdict, "violated")
+        self.assertTrue(any(f.code == "progress-safety-conflation" for f in rep_sp.failures))
+
+        # 2f. progress.outcome in {'violated', 'unsupported', 'tool-error'} and 'conditional' without premises -> fail closed!
+        for bad_prog, expected_verdict in (
+            (ProgressMetadata(outcome="violated", discharged_by_safety=False, premises=()), "violated"),
+            (ProgressMetadata(outcome="unsupported", discharged_by_safety=False, premises=()), "unsupported"),
+            (ProgressMetadata(outcome="tool-error", discharged_by_safety=False, premises=()), "tool-error"),
+            (ProgressMetadata(outcome="conditional", discharged_by_safety=False, premises=()), "violated"),
+        ):
+            bad_c = make_concurrency_lowering_stage_evidence(
+                public_root=conc.public_root,
+                configuration_id=conc.configuration_id,
+                profile_id=conc.profile_id,
+                feature_set=conc.feature_set,
+                object_input_sha256=conc.input_artifact_sha256,
+                lowered_object_sha256=conc.output_artifact_sha256,
+                outcome="proved",
+                progress=bad_prog,
+            )
+            rep_bp = evaluate_matrix_clean(
+                replace(spec, cells=(replace(c, stage_evidence=replace(c.stage_evidence, concurrency_lowering=bad_c)),))
+            )
+            self.assertEqual(rep_bp.overall_verdict, expected_verdict, f"failed for progress={bad_prog}")
+
+        # 2g. Non-source stage annotation_status='pending' blocks completeness!
+        pending_x86 = replace(x86, annotation_status="pending")
+        rep_px = evaluate_matrix_clean(
+            replace(spec, cells=(replace(c, stage_evidence=replace(c.stage_evidence, target_x86_64=pending_x86)),))
+        )
+        self.assertEqual(rep_px.overall_verdict, "incomplete")
+        self.assertTrue(any(f.code == "annotation-pending" and f.stage == "target_x86_64" for f in rep_px.failures))
+
+        # 2h. Wrong llvm_ir language (cpp receipt attached to rust-driver cell) -> fails closed!
+        cpp_201 = _build_live_201_evidence(
+            language="cpp",
+            profile_id="release",
+            opt_level=2,
+            tmp_root=self._tmp_root,
+        )
+        wrong_lang_llvm = make_llvm_ir_stage_evidence_from_201(
+            cpp_201,
+            public_root=c.public_root,
+            configuration_id=c.configuration_id,
+            profile_id=c.profile_axis.profile_id,
+            feature_set=c.feature_set,
+            input_artifact_sha256=c.stage_evidence.source.output_artifact_sha256,
+        )
+        rep_lang = evaluate_matrix_clean(
+            replace(spec, cells=(replace(c, stage_evidence=replace(c.stage_evidence, llvm_ir=wrong_lang_llvm)),))
+        )
+        self.assertEqual(rep_lang.overall_verdict, "violated")
+        self.assertTrue(any(f.code == "profile-swap" and f.stage == "llvm_ir" and "language" in f.message for f in rep_lang.failures))
+
+    def test_negative_equivalence_class_architecture_features_tls_and_partition_gaps(self):
+        # Finding 3: non-x86-64 member, mismatched feature_set, tls_provider, non-rep target, missing/mismatched partition digest.
+        spec = self._build_rust_driver_matrix()
+        alias_cfg = next(c for c in spec.declared_configurations if not c.is_representative)
+        other_cfgs = tuple(c for c in spec.declared_configurations if c.configuration_id != alias_cfg.configuration_id)
+
+        # 3a. Equivalent member targets aarch64 -> fails closed!
+        arm_alias = replace(alias_cfg, profile_axis=replace(alias_cfg.profile_axis, target_triple="aarch64-unknown-linux-gnu"))
+        rep_arm = evaluate_matrix_clean(replace(spec, declared_configurations=other_cfgs + (arm_alias,)))
+        self.assertEqual(rep_arm.overall_verdict, "violated")
+        self.assertTrue(any(f.code == "excluded-extension-promoted" and f.stage == "equivalence" for f in rep_arm.failures))
+
+        # 3b. Equivalent member differs in opt_level -> fails closed!
+        opt_alias = replace(alias_cfg, profile_axis=replace(alias_cfg.profile_axis, opt_level="Aggressive"))
+        rep_opt = evaluate_matrix_clean(replace(spec, declared_configurations=other_cfgs + (opt_alias,)))
+        self.assertEqual(rep_opt.overall_verdict, "violated")
+        self.assertTrue(any(f.code == "equivalence-unjustified" and "profile_axis" in f.message for f in rep_opt.failures))
+
+        # 3c. Equivalent member has different tls_provider -> fails closed!
+        tls_alias = replace(alias_cfg, tls_provider="rustls-023")
+        rep_tls = evaluate_matrix_clean(replace(spec, declared_configurations=other_cfgs + (tls_alias,)))
+        self.assertEqual(rep_tls.overall_verdict, "violated")
+        self.assertTrue(any(f.code == "equivalence-unjustified" and "tls_provider" in f.message for f in rep_tls.failures))
+
+        # 3d. Justification member_feature_set disagrees with declared member_cfg.feature_set -> fails closed!
+        j0 = spec.equivalence_justifications[0]
+        bad_fs_j = make_equivalence_justification(
+            equivalence_class_id=j0.equivalence_class_id,
+            representative_cell_id=j0.representative_cell_id,
+            public_root=j0.public_root,
+            member_configuration_id=j0.member_configuration_id,
+            member_profile_id=j0.member_profile_id,
+            member_feature_set=("default", "macros", "openssl-010"),
+            member_artifact_digest_sha256=j0.member_artifact_digest_sha256,
+            member_dependency_digests=j0.member_dependency_digests,
+            member_required_symbols=j0.member_required_symbols,
+            compiler_id=j0.compiler_id,
+            partition_receipt_sha256=j0.partition_receipt_sha256,
+            partition_projection_digest=j0.partition_projection_digest,
+        )
+        rep_fs = evaluate_matrix_clean(replace(spec, equivalence_justifications=(bad_fs_j,) + spec.equivalence_justifications[1:]))
+        self.assertEqual(rep_fs.overall_verdict, "violated")
+        self.assertTrue(any(f.code == "equivalence-unjustified" and "member_feature_set" in f.message for f in rep_fs.failures))
+
+        # 3e. representative_configuration_id points to non-representative config -> fails closed!
+        self_rep_alias = replace(alias_cfg, representative_configuration_id=alias_cfg.configuration_id)
+        rep_nonrep = evaluate_matrix_clean(replace(spec, declared_configurations=other_cfgs + (self_rep_alias,)))
+        self.assertEqual(rep_nonrep.overall_verdict, "violated")
+        self.assertTrue(any(f.code == "equivalence-unjustified" and "is_representative=True" in f.message for f in rep_nonrep.failures))
+
+        # 3f. Missing or mismatched spec.feature_partition_digest -> fails closed!
+        rep_nopart = evaluate_matrix_clean(replace(spec, feature_partition_digest=None))
+        self.assertEqual(rep_nopart.overall_verdict, "violated")
+        self.assertTrue(any(f.code == "equivalence-unjustified" and "feature_partition_digest" in f.message for f in rep_nopart.failures))
+
+        rep_wrongpart = evaluate_matrix_clean(replace(spec, feature_partition_digest=_h("other-partition-receipt")))
+        self.assertEqual(rep_wrongpart.overall_verdict, "violated")
+        self.assertTrue(any(f.code == "equivalence-unjustified" and "mismatched feature-partition" in f.message for f in rep_wrongpart.failures))
+
+    def test_negative_duplicate_ids_fail_closed_across_all_collections(self):
+        # Finding 4: duplicate IDs must NEVER silently overwrite earlier entries!
+        rust_spec = self._build_rust_driver_matrix()
+
+        # 4a. Duplicate declared_configurations
+        rep_cfg = evaluate_matrix_clean(
+            replace(rust_spec, declared_configurations=rust_spec.declared_configurations + (rust_spec.declared_configurations[0],))
+        )
+        self.assertEqual(rep_cfg.overall_verdict, "violated")
+        self.assertTrue(any("duplicate configuration_id" in f.message for f in rep_cfg.failures))
+
+        # 4b. Duplicate public_roots
+        rep_root = evaluate_matrix_clean(
+            replace(rust_spec, public_roots=rust_spec.public_roots + (rust_spec.public_roots[0],))
+        )
+        self.assertEqual(rep_root.overall_verdict, "violated")
+        self.assertTrue(any("duplicate public_root" in f.message for f in rep_root.failures))
+
+        # 4c. Duplicate boundary_registry
+        rep_breg = evaluate_matrix_clean(
+            replace(rust_spec, boundary_registry=rust_spec.boundary_registry + (rust_spec.boundary_registry[0],))
+        )
+        self.assertEqual(rep_breg.overall_verdict, "violated")
+        self.assertTrue(any(f.code == "boundary-promotion" and "duplicate boundary_id" in f.message for f in rep_breg.failures))
+
+        # 4d. Duplicate equivalence_justifications
+        rep_eq = evaluate_matrix_clean(
+            replace(rust_spec, equivalence_justifications=rust_spec.equivalence_justifications + (rust_spec.equivalence_justifications[0],))
+        )
+        self.assertEqual(rep_eq.overall_verdict, "violated")
+        self.assertTrue(any(f.code == "equivalence-unjustified" and "duplicate EquivalenceJustification" in f.message for f in rep_eq.failures))
+
+        # 4e. Duplicate required_in_configs
+        cid0 = rust_spec.declared_configurations[0].configuration_id
+        dup_req_root = replace(rust_spec.public_roots[0], required_in_configs=(cid0, cid0))
+        rep_req = evaluate_matrix_clean(
+            replace(rust_spec, public_roots=(dup_req_root,) + rust_spec.public_roots[1:])
+        )
+        self.assertEqual(rep_req.overall_verdict, "violated")
+        self.assertTrue(any("duplicate configuration_id" in f.message and "required_in_configs" in f.message for f in rep_req.failures))
+
+        # 4f. Duplicate cell.linked_dependencies
+        c0 = rust_spec.cells[0]
+        dup_dep_cell = replace(c0, linked_dependencies=c0.linked_dependencies + (c0.linked_dependencies[0],))
+        rep_dep = evaluate_matrix_clean(replace(rust_spec, cells=(dup_dep_cell,) + rust_spec.cells[1:]))
+        self.assertEqual(rep_dep.overall_verdict, "violated")
+        self.assertTrue(any(f.code == "dependency-drift" and "duplicate linked_dependencies" in f.message for f in rep_dep.failures))
+
+        # 4g. Duplicate cell.boundary_entries
+        dup_cb_cell = replace(c0, boundary_entries=c0.boundary_entries + (c0.boundary_entries[0],))
+        rep_cb = evaluate_matrix_clean(replace(rust_spec, cells=(dup_cb_cell,) + rust_spec.cells[1:]))
+        self.assertEqual(rep_cb.overall_verdict, "violated")
+        self.assertTrue(any(f.code == "boundary-promotion" and "duplicate boundary_id" in f.message for f in rep_cb.failures))
+
+    def test_negative_hardened_matrix_receipt_validator_rejects_forgeries(self):
+        # Finding 5: forged ExecutableMatrix.antt hash, bool-as-int, bogus theorem prefixes,
+        # path traversal in input_hashes, empty matrix_id, non-None reason, malformed excluded_extensions.
+        spec = self._build_pure_proved_matrix()
+        clean = evaluate_matrix_clean(spec)
+        _, receipt = self._probe_antt(spec, clean, "hardened_val")
+        self.assertEqual(receipt.status, "proved")
+        base = receipt.to_dict()
+
+        def resign(d: dict) -> dict:
+            d = copy.deepcopy(d)
+            d["receipt_fingerprint"] = compute_matrix_receipt_fingerprint(d)
+            return d
+
+        # 5a. Forged src/ExecutableMatrix.antt hash (weakened rule module) -> rejected!
+        t_rules = copy.deepcopy(base)
+        t_rules["input_hashes"]["src/ExecutableMatrix.antt"] = _h("weakened-antt-rules")
+        self.assertFalse(validate_executable_matrix_evidence(resign(t_rules))[0])
+
+        # 5b. bool-as-int bypass attempts (schema_version=True, exit codes=False) -> rejected!
+        for field_name, bad_val in (
+            ("schema_version", True),
+            ("elaboration_exit_code", False),
+            ("kernel_exit_code", False),
+        ):
+            t_bool = copy.deepcopy(base)
+            t_bool[field_name] = bad_val
+            self.assertFalse(validate_executable_matrix_evidence(resign(t_bool))[0], f"failed to reject {field_name}={bad_val}")
+
+        # 5c. Empty package prefix ".handoff_chain_ok", mixed prefixes, and extra bogus theorem -> rejected!
+        t_empty_pkg = copy.deepcopy(base)
+        t_empty_pkg["theorems_verified"] = [t.split(".", 1)[1] if "." in t else t for t in t_empty_pkg["theorems_verified"]]
+        t_empty_pkg["theorems_verified"] = ["." + t for t in t_empty_pkg["theorems_verified"]]
+        self.assertFalse(validate_executable_matrix_evidence(resign(t_empty_pkg))[0])
+
+        t_mixed_pkg = copy.deepcopy(base)
+        t_mixed_pkg["theorems_verified"][-1] = "other_pkg." + t_mixed_pkg["theorems_verified"][-1].split(".", 1)[1]
+        self.assertFalse(validate_executable_matrix_evidence(resign(t_mixed_pkg))[0])
+
+        t_extra_thm = copy.deepcopy(base)
+        t_extra_thm["theorems_verified"].append("m_hardened_val.bogus_extra_theorem")
+        self.assertFalse(validate_executable_matrix_evidence(resign(t_extra_thm))[0])
+
+        # 5d. Extra / path-traversal key in input_hashes -> rejected!
+        t_trav = copy.deepcopy(base)
+        t_trav["input_hashes"]["../etc/passwd"] = _h("traversal")
+        self.assertFalse(validate_executable_matrix_evidence(resign(t_trav))[0])
+
+        # 5e. Empty matrix_id, non-None reason when proved, duplicate assumptions, malformed excluded_extensions -> rejected!
+        t_mid = copy.deepcopy(base)
+        t_mid["matrix_id"] = "   "
+        self.assertFalse(validate_executable_matrix_evidence(resign(t_mid))[0])
+
+        t_reason = copy.deepcopy(base)
+        t_reason["reason"] = "unexpected warning"
+        self.assertFalse(validate_executable_matrix_evidence(resign(t_reason))[0])
+
+        t_dup_assump = copy.deepcopy(base)
+        t_dup_assump["overall_verdict"] = "complete-conditional"
+        t_dup_assump["assumptions"] = ["a1", "a1"]
+        self.assertFalse(validate_executable_matrix_evidence(resign(t_dup_assump))[0])
+
+        t_bad_ext = copy.deepcopy(base)
+        t_bad_ext["excluded_extensions"] = [{"status": "unexamined"}]
+        self.assertFalse(validate_executable_matrix_evidence(resign(t_bad_ext))[0])
 
 
 if __name__ == "__main__":

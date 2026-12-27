@@ -21,6 +21,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 from typing import Any
@@ -35,6 +36,7 @@ from .evaluator import (
 )
 from .schema import (
     ALLOWED_EXCLUDED_STATUSES,
+    EXCLUDED_EXTENSION_CATEGORIES,
     MATRIX_RECEIPT_KIND,
     MATRIX_SCHEMA_VERSION,
     MATRIX_VERDICTS,
@@ -64,10 +66,13 @@ REQUIRED_MATRIX_THEOREM_SUFFIXES = (
 UNIVERSAL_META_THEOREMS = (
     "ExecutableMatrix.boundary_blocks_unconditional_proved",
     "ExecutableMatrix.matrix_boundary_blocks_complete_proved",
+    "ExecutableMatrix.weakened_boundary_blocks_verdict",
     "ExecutableMatrix.broken_handoff_fails",
     "ExecutableMatrix.dep_drift_fails",
     "ExecutableMatrix.progress_conflation_fails",
 )
+
+_PACKAGE_IDENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 _OUTCOME_TO_ANTT = {
     "proved": "o_proved",
@@ -501,7 +506,8 @@ def generate_executable_matrix_obligations(
         (
             f"pub no_boundary_promoted_to_unconditional_proved : "
             f"all_cells_boundary_honest matrix_cells "
-            f"&& verdict_honest_ok {_VERDICT_TO_ANTT[verdict_to_check]} matrix_cells {clean_report.boundary_count} "
+            f"&& verdict_honest_ok {_VERDICT_TO_ANTT[verdict_to_check]} matrix_cells "
+            f"{clean_report.boundary_count} {clean_report.weakened_boundaries_count} "
             f"&& excluded_extensions_honest {clean_report.promoted_extensions_count} ≡ true"
         ),
         "no_boundary_promoted_to_unconditional_proved = refl",
@@ -739,7 +745,14 @@ def verify_executable_matrix_proof(
             **binding_kwargs,
         )
 
-    holes_zero = "0 with holes" in elab_out
+    hole_counts = re.findall(r"(\d+)\s+with holes", elab_out)
+    rejected_counts = re.findall(r"(\d+)\s+rejected", elab_out)
+    holes_zero = (
+        len(hole_counts) >= 2
+        and all(c == "0" for c in hole_counts)
+        and len(rejected_counts) >= 2
+        and all(c == "0" for c in rejected_counts)
+    )
 
     kern_rc, kern_out = _run_cmd(kernel_cmd, cwd=root, timeout=timeout)
     (root / "antt-core.log").write_text(kern_out, encoding="utf-8")
@@ -781,7 +794,11 @@ def verify_executable_matrix_proof(
         )
 
     both_kernels_ran = ("kernel: new" in kern_out) and ("kernel: proved" in kern_out)
-    axioms_none = "axioms: none" in kern_out
+    axiom_values = re.findall(r"\baxioms:\s*([^\n;]+)", kern_out)
+    axioms_none = (
+        len(axiom_values) == len(generated.theorems)
+        and all(v.strip() == "none" for v in axiom_values)
+    )
     passed_marker = kern_out.rstrip().endswith("passed")
     verified = tuple(thm for thm in generated.theorems if f'"{thm}" :' in kern_out)
 
@@ -821,6 +838,17 @@ def verify_executable_matrix_proof(
     )
 
 
+def _is_unique_nonempty_str_list(value: Any) -> bool:
+    if not isinstance(value, list):
+        return False
+    seen: set[str] = set()
+    for item in value:
+        if type(item) is not str or not item.strip() or item in seen:
+            return False
+        seen.add(item)
+    return True
+
+
 def validate_executable_matrix_evidence(
     evidence: dict[str, Any],
     *,
@@ -833,27 +861,35 @@ def validate_executable_matrix_evidence(
         return False, "matrix evidence must be a dictionary"
     if evidence.get("evidence_kind") != MATRIX_RECEIPT_KIND:
         return False, f"invalid evidence_kind={evidence.get('evidence_kind')!r}, expected {MATRIX_RECEIPT_KIND!r}"
-    if evidence.get("schema_version") != MATRIX_SCHEMA_VERSION:
-        return False, f"unsupported schema_version={evidence.get('schema_version')!r}"
+    schema_version = evidence.get("schema_version")
+    if type(schema_version) is not int or schema_version != MATRIX_SCHEMA_VERSION:
+        return False, f"unsupported schema_version={schema_version!r}"
     if evidence.get("repo_kind") not in REPO_KINDS:
         return False, f"invalid repo_kind={evidence.get('repo_kind')!r}"
+    matrix_id = evidence.get("matrix_id")
+    if type(matrix_id) is not str or not matrix_id.strip():
+        return False, "matrix_id must be a non-empty string"
 
     # 1. Cryptographic receipt fingerprint integrity check (rejects ANY field tampering!).
     stored_fp = evidence.get("receipt_fingerprint")
     if not is_hex64(stored_fp) or stored_fp != compute_matrix_receipt_fingerprint(evidence):
         return False, "receipt_fingerprint mismatch (matrix evidence tampered or forged)"
 
-    # 2. Dual-kernel proof status & zero-axiom/zero-hole checks.
+    # 2. Dual-kernel proof status & zero-axiom/zero-hole checks (strictly guarding bool-is-int!).
     if evidence.get("status") != "proved":
         return False, f"dual-kernel replay status={evidence.get('status')!r} != 'proved'"
+    if evidence.get("reason") is not None:
+        return False, f"proved receipt must have reason=None, got {evidence.get('reason')!r}"
     if evidence.get("kernel_mode") != "both":
         return False, f"kernel_mode={evidence.get('kernel_mode')!r} != 'both'"
     if evidence.get("axioms_none") is not True:
         return False, "missing verified axioms_none=True receipt"
     if evidence.get("holes_zero") is not True:
         return False, "missing verified holes_zero=True receipt"
-    if evidence.get("elaboration_exit_code") != 0 or evidence.get("kernel_exit_code") != 0:
-        return False, "elaboration_exit_code and kernel_exit_code must both be 0"
+    elab_rc = evidence.get("elaboration_exit_code")
+    kern_rc = evidence.get("kernel_exit_code")
+    if type(elab_rc) is not int or elab_rc != 0 or type(kern_rc) is not int or kern_rc != 0:
+        return False, "elaboration_exit_code and kernel_exit_code must both be integer 0"
 
     # 3. Overall verdict & #219 boundary honesty check.
     verdict = evidence.get("overall_verdict")
@@ -865,8 +901,12 @@ def validate_executable_matrix_evidence(
     active_bids = evidence.get("active_boundary_ids")
     assumptions = evidence.get("assumptions")
     premises = evidence.get("progress_premises")
-    if not isinstance(active_bids, list) or not isinstance(assumptions, list) or not isinstance(premises, list):
-        return False, "active_boundary_ids, assumptions, and progress_premises must be lists"
+    if (
+        not _is_unique_nonempty_str_list(active_bids)
+        or not _is_unique_nonempty_str_list(assumptions)
+        or not _is_unique_nonempty_str_list(premises)
+    ):
+        return False, "active_boundary_ids, assumptions, and progress_premises must be lists of unique non-empty strings"
     if len(active_bids) != bcount:
         return False, "boundary_count disagrees with len(active_boundary_ids)"
     if (bcount > 0 or assumptions or premises) and verdict == "complete-proved":
@@ -893,39 +933,64 @@ def validate_executable_matrix_evidence(
     if not isinstance(dep_table, dict) or set(dep_table.keys()) != set(cell_table.keys()):
         return False, "dependency_digest_table keys must match cell_digest_table keys"
     for cid, cdig in cell_table.items():
-        if not is_hex64(cdig):
+        if type(cid) is not str or not cid.strip() or not is_hex64(cdig):
             return False, f"invalid artifact digest for cell {cid!r}"
         deps = dep_table[cid]
-        if not isinstance(deps, dict) or not deps or not all(is_hex64(d) for d in deps.values()):
+        if (
+            not isinstance(deps, dict)
+            or not deps
+            or not all(type(dn) is str and dn.strip() and is_hex64(d) for dn, d in deps.items())
+        ):
             return False, f"invalid dependency digest table for cell {cid!r}"
 
-    # 6. Excluded extensions honesty check.
+    # 6. Excluded extensions schema & honesty check.
     excluded = evidence.get("excluded_extensions")
     if not isinstance(excluded, list):
         return False, "excluded_extensions must be a list"
+    required_ext_keys = {"extension_id", "category", "dimension", "status", "reason"}
+    seen_ext_ids: set[str] = set()
     for item in excluded:
-        if not isinstance(item, dict) or item.get("status") not in ALLOWED_EXCLUDED_STATUSES:
-            return False, f"excluded extension entry illegally promoted or malformed: {item!r}"
+        if not isinstance(item, dict) or set(item.keys()) != required_ext_keys:
+            return False, f"malformed excluded extension entry: {item!r}"
+        eid = item["extension_id"]
+        if type(eid) is not str or not eid.strip() or eid in seen_ext_ids:
+            return False, f"invalid or duplicate excluded extension_id: {eid!r}"
+        seen_ext_ids.add(eid)
+        if item["category"] not in EXCLUDED_EXTENSION_CATEGORIES:
+            return False, f"invalid excluded extension category: {item['category']!r}"
+        if type(item["dimension"]) is not str or not item["dimension"].strip():
+            return False, f"invalid excluded extension dimension: {item['dimension']!r}"
+        if item["status"] not in ALLOWED_EXCLUDED_STATUSES:
+            return False, f"excluded extension entry illegally promoted: {item!r}"
+        if type(item["reason"]) is not str:
+            return False, f"excluded extension reason must be a string: {item!r}"
 
-    # 7. Required theorems check (all 9 matrix theorems + 5 universal meta-theorems).
+    # 7. Exact single-package theorem set verification (9 matrix theorems + 6 universal meta-theorems).
     thms = evidence.get("theorems_verified")
-    if not isinstance(thms, list) or not thms or not all(isinstance(t, str) for t in thms):
+    if not isinstance(thms, list) or not thms or not all(type(t) is str and t for t in thms):
         return False, "theorems_verified must be a non-empty list of theorem names"
-    thm_set = set(thms)
-    for suffix in REQUIRED_MATRIX_THEOREM_SUFFIXES:
-        if not any(t.endswith(f".{suffix}") for t in thm_set):
-            return False, f"missing required verified theorem suffix '.{suffix}'"
-    for meta in UNIVERSAL_META_THEOREMS:
-        if not any(t.endswith(f".{meta}") for t in thm_set):
-            return False, f"missing required universal meta-theorem '.{meta}'"
+    handoff_matches = [t for t in thms if t.endswith(".handoff_chain_ok")]
+    if len(handoff_matches) != 1:
+        return False, "theorems_verified must contain exactly one '<pkg>.handoff_chain_ok' theorem"
+    pkg = handoff_matches[0][: -len(".handoff_chain_ok")]
+    if not _PACKAGE_IDENT_RE.fullmatch(pkg):
+        return False, f"invalid theorem package prefix {pkg!r}"
+    expected_theorems = {f"{pkg}.{s}" for s in REQUIRED_MATRIX_THEOREM_SUFFIXES} | {
+        f"{pkg}.{m}" for m in UNIVERSAL_META_THEOREMS
+    }
+    if len(thms) != len(expected_theorems) or set(thms) != expected_theorems:
+        return False, "theorems_verified does not match the exact expected single-package theorem set"
 
-    # 8. Proof input_hashes check (and optional on-disk verification).
+    # 8. Proof input_hashes exact file set + pinned ExecutableMatrix.antt rule module hash.
     ihashes = evidence.get("input_hashes")
     required_files = {"antt-project.json", "src/Lib.antt", "src/ExecutableMatrix.antt", "inputs.json"}
-    if not isinstance(ihashes, dict) or not required_files.issubset(set(ihashes.keys())):
-        return False, f"input_hashes must include {sorted(required_files)}"
+    if not isinstance(ihashes, dict) or set(ihashes.keys()) != required_files:
+        return False, f"input_hashes keys must equal {sorted(required_files)}"
     if not all(is_hex64(h) for h in ihashes.values()):
         return False, "input_hashes contains invalid SHA-256 digest"
+    expected_rules_sha = _file_sha256(RULES_MODULE)
+    if ihashes["src/ExecutableMatrix.antt"] != expected_rules_sha:
+        return False, "src/ExecutableMatrix.antt hash does not match trusted ExecutableMatrix.antt rule module"
     if project_dir is not None:
         root = Path(project_dir).resolve()
         for rel, expected_sha in ihashes.items():

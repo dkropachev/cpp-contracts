@@ -643,6 +643,15 @@ class MatrixCell:
     def dependency_digest_map(self) -> dict[str, str]:
         return {dep.name: dep.digest() for dep in sorted(self.linked_dependencies, key=lambda d: d.name)}
 
+    def duplicate_dependency_names(self) -> tuple[str, ...]:
+        seen: set[str] = set()
+        dups: set[str] = set()
+        for dep in self.linked_dependencies:
+            if dep.name in seen:
+                dups.add(dep.name)
+            seen.add(dep.name)
+        return tuple(sorted(dups))
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "cell_id": self.cell_id,
@@ -664,13 +673,17 @@ class MatrixCell:
     def cell_input_digest(
         self,
         root_requirement: PublicRootRequirement | None = None,
+        declared_config: DeclaredConfiguration | None = None,
+        spec_repo_kind: str = "",
         registry_digest: str = "",
         m1_gate_digest: str = "",
     ) -> str:
-        """Content-addressed cache key sensitive to every cell input, dependency, requirement, and boundary."""
+        """Content-addressed cache key sensitive to every cell input, declared config, repo kind, dependency, requirement, and boundary."""
         return canonical_digest({
             "cell": self.to_dict(),
             "root_requirement": root_requirement.to_dict() if root_requirement is not None else None,
+            "declared_config": declared_config.to_dict() if declared_config is not None else None,
+            "spec_repo_kind": spec_repo_kind,
             "registry_digest": registry_digest,
             "m1_gate_digest": m1_gate_digest,
         })
@@ -852,6 +865,7 @@ def make_target_x86_64_stage_evidence(
     relocs = tuple(sorted(set(unresolved_relocations)))
     payload: dict[str, Any] = {
         "evidence_kind": STAGE_EVIDENCE_KINDS["target_x86_64"],
+        "outcome": outcome,
         "public_root": public_root,
         "configuration_id": configuration_id,
         "profile_id": profile_id,
@@ -916,6 +930,7 @@ def make_concurrency_lowering_stage_evidence(
     )
     payload: dict[str, Any] = {
         "evidence_kind": STAGE_EVIDENCE_KINDS["concurrency_lowering"],
+        "outcome": outcome,
         "public_root": public_root,
         "configuration_id": configuration_id,
         "profile_id": profile_id,
@@ -980,6 +995,7 @@ def make_linkage_loading_stage_evidence(
     dep_map = {str(k): require_hex64(v, f"linked_dependency_digests[{k!r}]") for k, v in sorted(linked_dependency_digests.items())}
     payload: dict[str, Any] = {
         "evidence_kind": STAGE_EVIDENCE_KINDS["linkage_and_loading"],
+        "outcome": outcome,
         "public_root": public_root,
         "configuration_id": configuration_id,
         "profile_id": profile_id,
