@@ -169,7 +169,7 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, fron
         raise RustExtractionError("missing selected Cargo artifact")
 
     unsafe_impls = []
-    invocations, definitions, instances, exports = {}, {}, {}, []
+    invocations, definitions, instances, exports, declarations = {}, {}, {}, [], {}
     dispatch = {}
     for path in sorted(work.glob("*.json")):
         raw = json.loads(path.read_text())
@@ -187,7 +187,11 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, fron
                 raise RustExtractionError(f"missing dispatch evidence for {unit}")
             dispatch[unit] = graph["dispatch"]
         unsafe_impls.extend(dict(row, unit=unit) for row in graph["unsafe_impls"])
-        exports.extend(graph["reexports"])
+        exports.extend(dict(export, unit=unit) for export in graph["reexports"])
+        for key, declaration in graph["declarations"].items():
+            if key in declarations:
+                raise RustExtractionError(f"duplicate declaration {key}")
+            declarations[key] = dict(declaration, unit=unit)
         for row in graph["definitions"]:
             key = row.pop("id")
             if key in definitions:
@@ -221,7 +225,7 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, fron
         "invocations": invocations, "artifacts": sorted(artifacts, key=canonical_digest),
         "unsafe_impls": sorted(unsafe_impls, key=canonical_digest),
         "definitions": definitions, "instances": instances,
-        "reexports": sorted(exports, key=canonical_digest),
+        "reexports": sorted(exports, key=canonical_digest), "declarations": declarations,
     }
     if resolution is not None:
         check_artifacts(resolution, artifacts)
