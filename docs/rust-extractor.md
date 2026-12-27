@@ -14,6 +14,11 @@ Clang or any C++ tooling.
   explicit unsigned `wrapping_{add,sub,mul}` calls resolve to the corresponding
   `core` definitions.
 
+Scalar lowering passes the current symbolic bindings to each successive
+MIR block. When control flow splits, each arm gets independent bindings.
+Writes and enum refinements stay local to that path, while all paths share
+the function's loop unrolling budget.
+
 ## Cargo Integration and Warm-Cache Safety
 
 `cpp-contracts-rustc-driver` runs as Cargo's `RUSTC_WRAPPER`.

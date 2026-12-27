@@ -104,6 +104,38 @@ pub fn larger(mut pair: Pair) -> u32 {
             self.assertIn("return p1;", source)
             self.assertIn("return p0;", source)
 
+    def test_checked_write_and_wrapping_calls_keep_branch_state_separate(self):
+        with tempfile.TemporaryDirectory() as directory:
+            unit = self.extract(Path(directory), """
+pub fn update(x: &mut u8, flag: bool, n: u8) -> u8 {
+    let seed = (*x).wrapping_add(1);
+    if flag {
+        *x = seed + 2;
+    } else {
+        *x = (*x).wrapping_sub(3);
+    }
+    (*x).wrapping_mul(n)
+}
+""")["update"]
+            branch, = unit["body"]["statements"]
+            self.assertEqual(branch["op"], "if")
+            guard = branch["then"]
+            self.assertEqual(guard["op"], "assert")
+            self.assertEqual(guard["condition"]["op"], "fits")
+            self.assertEqual(guard["failure"], "panic")
+            for result in (guard["then"], branch["else"]):
+                self.assertEqual(result["op"], "return")
+                self.assertEqual(result["value"]["operator"], "*")
+                self.assertEqual(result["value"]["right"]["parameter"], "p2")
+            for value in (guard["then"]["state"]["p0"], guard["then"]["value"]["left"]):
+                self.assertEqual(value["operator"], "+")
+                self.assertEqual(value["right"]["value"], 2)
+                self.assertEqual(value["left"]["right"]["value"], 1)
+            for value in (branch["else"]["state"]["p0"], branch["else"]["value"]["left"]):
+                self.assertEqual(value["operator"], "-")
+                self.assertEqual(value["right"]["value"], 3)
+                self.assertEqual(value["left"]["parameter"], "p0")
+
     def test_unmodelled_mutable_references_and_destruction_fail_closed(self):
         with tempfile.TemporaryDirectory() as directory:
             units = self.extract(Path(directory), """
@@ -413,6 +445,9 @@ pub fn over_budget() -> u32 {
                 self.assertIn("wrapping_add", program)
             symbolic = units["symbolic"]
             self.assertEqual(symbolic["source_receipt"]["induction"]["initial"], {"literal": 0})
+            exits, = symbolic["body"]["statements"]
+            self.assertEqual(exits["then"]["value"]["parameter"], "p0")
+            self.assertEqual(exits["else"]["value"]["value"], 0)
             generate_from_unit(symbolic, root / "symbolic", root, root)
             self.assertIn("Count 4294967296 p0 0 (source p0)",
                           (root / "symbolic/antt/src/Lib.antt").read_text())
