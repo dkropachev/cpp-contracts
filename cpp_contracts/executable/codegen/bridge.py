@@ -371,8 +371,38 @@ def connect_preservation_to_codegen(
     generated ELF digests. Fails closed on any mismatch, tampering, forbidden
     transformation, or promoted ``proved`` outcome.
     """
-    from .check import implementation_identity, require_current_artifacts
+    from .check import require_current_artifacts
 
+    expected_presets = _validate_bridge_request(codegen_report, profile_id, target_id, expected_presets)
+    require_current_artifacts(codegen_report)
+    return _build_bridge(preservation_report, codegen_report, profile_id=profile_id, target_id=target_id,
+                         certificates=certificates, expected_presets=expected_presets)
+
+
+def _assessment_bridges(preservation_report, codegen_report, *, antt_root):
+    """Stage bridges for one fresh assessment between two artifact checks."""
+    from .check import require_current_artifacts
+
+    require_current_artifacts(codegen_report, antt_root=antt_root)
+    if not codegen_report["configurations"]:
+        return []
+    bridges = []
+    for profile in codegen_report["configurations"][0]["profiles"]:
+        if profile["status"] == "unexamined":
+            continue
+        for function in profile["functions"]:
+            profile_id, target_id = profile["id"], function["target_id"]
+            presets = _validate_bridge_request(codegen_report, profile_id, target_id, ("dev", "o3"))
+            bridges.append(_build_bridge(preservation_report, codegen_report, profile_id=profile_id,
+                                         target_id=target_id, certificates=None, expected_presets=presets))
+    if bridges:
+        # Derive the pinned AnTT root as a standalone consumer would. Check the
+        # staged fingerprints too, without attaching anything on failure.
+        require_current_artifacts({**codegen_report, "preservation_bridges": bridges})
+    return bridges
+
+
+def _validate_bridge_request(codegen_report, profile_id, target_id, expected_presets):
     if not isinstance(profile_id, str) or not profile_id:
         raise BackendError("explicit non-empty profile_id is required")
     if not isinstance(target_id, str) or not target_id:
@@ -382,8 +412,12 @@ def connect_preservation_to_codegen(
         raise BackendError("expected_presets must be a non-empty unique subset of ('dev', 'o3')")
     if not isinstance(codegen_report, dict):
         raise BackendError("codegen report must be a dictionary")
+    return expected_presets
 
-    require_current_artifacts(codegen_report)
+
+def _build_bridge(preservation_report, codegen_report, *, profile_id, target_id, certificates, expected_presets):
+    from .check import implementation_identity
+
     pres = _validate_preservation_target(preservation_report, profile_id=profile_id, target_id=target_id)
     single_cert, certs_by_preset = _normalize_certificates(certificates)
 

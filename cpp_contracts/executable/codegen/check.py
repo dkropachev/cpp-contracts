@@ -11,7 +11,7 @@ from cpp_contracts.verification.backend import BackendConfig, backend_identity, 
 from .bridge import (
     BACKEND_ASSUMPTIONS, CONDITIONAL_ASSUMPTIONS, REQUIRED_PENDING,
     SUPPORTED_TRANSFORMATIONS, TRUSTED_BACKEND_COMPONENTS, UNSUPPORTED_TRANSFORMATIONS,
-    connect_preservation_to_codegen, extract_optimization_flags,
+    _assessment_bridges, extract_optimization_flags,
 )
 from .observation import check_observation, require_current_observation
 from .theorem import verdict_mir
@@ -242,18 +242,7 @@ def assess(source_root, compilation_database, profiles, toolchain_lock, output_d
             raise BackendError("backend proof tools changed")
         if implementation_identity() != report["implementation"]:
             raise BackendError("codegen implementation changed")
-        require_current_artifacts(report, antt_root=tools.antt_root)
-        bridges = []
-        if report["configurations"]:
-            for profile in report["configurations"][0]["profiles"]:
-                if profile["status"] == "unexamined":
-                    continue
-                for function in profile["functions"]:
-                    bridges.append(connect_preservation_to_codegen(
-                        preservation, report, profile_id=profile["id"], target_id=function["target_id"],
-                        expected_presets=("dev", "o3"),
-                    ))
-        report["preservation_bridges"] = bridges
+        report["preservation_bridges"] = _assessment_bridges(preservation, report, antt_root=tools.antt_root)
     except (OSError, ValueError, KeyError, TypeError) as error:
         report.update(outcome="tool-error", reason=type(error).__name__ + ": " + str(error))
     (directory / "report.json").write_text(json.dumps(report, indent=2) + "\n")
