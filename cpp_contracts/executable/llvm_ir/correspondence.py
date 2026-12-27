@@ -1,21 +1,21 @@
-"""Checked MIR/Source-to-LLVM-IR correspondence relation (fail-closed).
+"""Checked MIR/Source-to-LLVM-IR correspondence relation (path-complete, fail-closed).
 
 Establishes checked refinement between verified source/MIR semantics (both C++
-extraction/MIR #15 and Rust lowered MIR #197) and real emitted LLVM IR (.ll),
-explicitly checking:
+extraction/MIR #15 and Rust lowered MIR #197) and real emitted LLVM IR (.ll):
   - Target triple, data layout, pointer width/alignment, struct/enum layouts
-  - Calling conventions and ABI parameter/return UB attributes
-  - Field offsets and GEP `inbounds` / `nuw` / `nusw` justification
-  - Memory load/store alignment and pointer provenance
-  - Overflow/poison flags (`nsw`, `nuw`, `exact`, `disjoint`) against source preconditions
-  - Supported vs unsupported LLVM intrinsics, external calls, and transformations
-  - Inlined callees (`!DILocation(inlinedAt: ...)`) and split fragments (`.cold`/`.part.*`)
-  - Exact profile binding (`dev` vs `release` / `-O0` vs `-O2`/`-O3`)
-  - Strict separation of `source_correspondence`, `llvm_refinement`, and `dual_kernel_replay`
-
-Compilation success, hashes, differential runs, or disassembly alone can NEVER
-establish preservation; every unsupported construct or unjustified UB/poison
-assumption fails closed.
+  - Calling conventions, variadic rejection, and ALL UB-introducing parameter/
+    return attributes and load/store metadata
+  - Role-bound struct field offsets and GEP `inbounds` / `nuw` / `nusw` justification
+  - Every observed memory & parameter alignment (power-of-two divisibility) and
+    pointer provenance across `alloca`/`gep`/`bitcast`/`select`/`phi`
+  - Overflow/poison flags (`nsw`, `nuw`, `exact`, `disjoint`, `nneg`, `samesign`)
+    and static `undef`/`poison` rejection across all blocks
+  - Path-complete symbolic CFG verification over the acyclic LLVM IR subset
+    (rejecting loops, backdoor branches, reachable panics, volatile/atomic ops,
+    operand bundles, module asm, aliases, and unsupported intrinsics/calls)
+  - Strict cryptographic binding of extraction receipts, correspondence results,
+    and AnTT dual-kernel receipts; strict stage separation between
+    `source_correspondence`, `llvm_refinement`, and `dual_kernel_replay`.
 """
 
 from __future__ import annotations
@@ -29,19 +29,43 @@ from typing import Any
 from .datalayout import (
     DataLayout,
     DataLayoutError,
-    LlvmType,
     alignment_divides,
     compute_gep_offset,
     compute_type_layout,
     parse_llvm_type,
 )
-from .parser import LlvmFunction, LlvmInstruction, LlvmModule
+from .parser import AttrValue, LlvmBasicBlock, LlvmFunction, LlvmInstruction, LlvmModule
 from .source_spec import ArithmeticRule, GepRule, SourceFunctionSpec
+from .symbolic import (
+    RUST_PANIC_SYMBOL_RE,
+    SymBinOp,
+    SymByteLoad,
+    SymCast,
+    SymConst,
+    SymExpr,
+    SymFieldLoad,
+    SymICmp,
+    SymParam,
+    SymPath,
+    SymPtr,
+    SymbolicUnsupportedError,
+    SymbolicViolationError,
+    combine_scalar_paths_to_sym,
+    explore_symbolic_cfg,
+    lower_shared_unit_body_to_sym,
+    sym_expr_structurally_equiv,
+    sym_expr_to_antt,
+)
 
 OUTCOMES = ("proved", "conditional", "violated", "unproved", "unsupported", "tool-error")
 
-# Explicitly modeled LLVM intrinsics whose semantics are accounted for.
-# Any intrinsic outside this table MUST fail closed as `unsupported`.
+SUPPORTED_BEHAVIOR_KINDS = frozenset({
+    "scalar_convert_add",
+    "slice_lookup",
+    "buffer_append",
+    "shared_scalar_unit",
+})
+
 MODELED_INTRINSIC_PREFIXES = (
     "llvm.lifetime.start.",
     "llvm.lifetime.end.",
@@ -52,10 +76,6 @@ MODELED_INTRINSIC_PREFIXES = (
     "llvm.ssub.with.overflow.",
 )
 
-# Rust debug-mode panicking helpers (allowed ONLY on paths proven unreachable on admitted states).
-_RUST_PANIC_RE = re.compile(r"(panicking|panic_cannot_unwind|panic_null_pointer|panic_const_)")
-
-# Opcodes with defined semantics in the supported LLVM IR subset.
 SUPPORTED_OPCODES = frozenset({
     "add", "sub", "mul", "udiv", "sdiv", "urem", "srem",
     "shl", "lshr", "ashr", "and", "or", "xor",
@@ -66,10 +86,19 @@ SUPPORTED_OPCODES = frozenset({
     "call", "invoke", "landingpad", "ret", "unreachable",
 })
 
+_BENIGN_PARAM_ATTRS = frozenset({
+    "zeroext", "signext", "nofree", "nocapture", "captures", "inreg", "returned",
+})
+_BENIGN_RETURN_ATTRS = frozenset({"zeroext", "signext", "inreg"})
+_FORBIDDEN_UB_METADATA = frozenset({
+    "!range", "!nonnull", "!align", "!dereferenceable", "!dereferenceable_or_null",
+    "!noalias", "!alias.scope", "!invariant.load",
+})
+
 
 @dataclass(frozen=True)
 class ObligationRecord:
-    kind: str  # datalayout | abi | layout | gep | alignment | overflow | intrinsic | call | provenance | behavior | profile | inlining
+    kind: str
     status: str  # discharged | violated | unsupported | pending-kernel
     location: str
     detail: str
@@ -95,11 +124,19 @@ class ExtractedLlvmFacts:
     pointer_width_bits: int
     pointer_align_bytes: int
     observed_field_offsets: tuple[int, ...]
-    observed_struct_align: int
-    observed_elem_align: int
+    observed_field_roles: dict[str, int]
+    observed_alignments: tuple[tuple[str, int, int], ...]  # (loc, guaranteed, observed)
     observed_add_flags: tuple[str, ...]
+    observed_arith_flags: tuple[tuple[str, str, int, tuple[str, ...]], ...]
     observed_gep_flags: tuple[str, ...]
     observed_param_attrs: tuple[tuple[str, tuple[str, ...]], ...]
+    extracted_sexpr_antt: str | None
+    source_sexpr_antt: str | None
+    extracted_cmp_pred: str | None
+    extracted_oob_sentinel: int | None
+    extracted_inc_op: str | None
+    extracted_has_forbidden_flag: bool
+    symbolic_paths_explored: int
     llvm_function_digest: str
     llvm_module_raw_sha256: str
 
@@ -112,13 +149,27 @@ class ExtractedLlvmFacts:
             "pointer_width_bits": self.pointer_width_bits,
             "pointer_align_bytes": self.pointer_align_bytes,
             "observed_field_offsets": list(self.observed_field_offsets),
-            "observed_struct_align": self.observed_struct_align,
-            "observed_elem_align": self.observed_elem_align,
+            "observed_field_roles": dict(self.observed_field_roles),
+            "observed_alignments": [
+                {"location": loc, "guaranteed": g, "observed": o}
+                for loc, g, o in self.observed_alignments
+            ],
             "observed_add_flags": list(self.observed_add_flags),
+            "observed_arith_flags": [
+                {"location": loc, "opcode": op, "bits": b, "flags": list(fl)}
+                for loc, op, b, fl in self.observed_arith_flags
+            ],
             "observed_gep_flags": list(self.observed_gep_flags),
             "observed_param_attrs": [
                 {"param": p, "attrs": list(a)} for p, a in self.observed_param_attrs
             ],
+            "extracted_sexpr_antt": self.extracted_sexpr_antt,
+            "source_sexpr_antt": self.source_sexpr_antt,
+            "extracted_cmp_pred": self.extracted_cmp_pred,
+            "extracted_oob_sentinel": self.extracted_oob_sentinel,
+            "extracted_inc_op": self.extracted_inc_op,
+            "extracted_has_forbidden_flag": self.extracted_has_forbidden_flag,
+            "symbolic_paths_explored": self.symbolic_paths_explored,
             "llvm_function_digest": self.llvm_function_digest,
             "llvm_module_raw_sha256": self.llvm_module_raw_sha256,
         }
@@ -130,6 +181,7 @@ class CorrespondenceResult:
     target_id: str
     language: str
     profile_id: str
+    spec_fingerprint: str
     source_correspondence: str
     llvm_refinement: str
     dual_kernel_replay: str
@@ -141,6 +193,7 @@ class CorrespondenceResult:
     extracted_facts: ExtractedLlvmFacts | None
     boundary_checks: tuple[dict[str, Any], ...]
     trust_boundary: tuple[str, ...]
+    correspondence_fingerprint: str
     evidence_fingerprint: str
 
     def to_dict(self) -> dict[str, Any]:
@@ -149,6 +202,7 @@ class CorrespondenceResult:
             "target_id": self.target_id,
             "language": self.language,
             "profile_id": self.profile_id,
+            "spec_fingerprint": self.spec_fingerprint,
             "source_correspondence": self.source_correspondence,
             "llvm_refinement": self.llvm_refinement,
             "dual_kernel_replay": self.dual_kernel_replay,
@@ -160,6 +214,7 @@ class CorrespondenceResult:
             "extracted_facts": self.extracted_facts.to_dict() if self.extracted_facts else None,
             "boundary_checks": list(self.boundary_checks),
             "trust_boundary": list(self.trust_boundary),
+            "correspondence_fingerprint": self.correspondence_fingerprint,
             "evidence_fingerprint": self.evidence_fingerprint,
         }
 
@@ -172,24 +227,49 @@ TRUST_BOUNDARY_ITEMS = (
 )
 
 
+def _canonical_sha256(payload: dict[str, Any]) -> str:
+    return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def compute_evidence_fingerprint(evidence: dict[str, Any]) -> str:
+    extracted = evidence.get("extracted_facts") or {}
+    payload = {
+        "function_name": evidence.get("function_name"),
+        "target_id": evidence.get("target_id"),
+        "language": evidence.get("language"),
+        "profile_id": evidence.get("profile_id"),
+        "spec_fingerprint": evidence.get("spec_fingerprint"),
+        "source_correspondence": evidence.get("source_correspondence"),
+        "llvm_refinement": evidence.get("llvm_refinement"),
+        "dual_kernel_replay": evidence.get("dual_kernel_replay"),
+        "overall_outcome": evidence.get("overall_outcome"),
+        "violations": list(evidence.get("violations") or []),
+        "unsupported_constructs": list(evidence.get("unsupported_constructs") or []),
+        "llvm_module_raw_sha256": extracted.get("llvm_module_raw_sha256")
+        or evidence.get("llvm_module_raw_sha256"),
+        "correspondence_fingerprint": evidence.get("correspondence_fingerprint"),
+    }
+    return _canonical_sha256(payload)
+
+
+def compute_kernel_receipt_fingerprint(receipt: dict[str, Any]) -> str:
+    payload = {k: v for k, v in receipt.items() if k != "receipt_fingerprint"}
+    return _canonical_sha256(payload)
+
+
 def validate_preservation_evidence(evidence: dict[str, Any]) -> tuple[bool, str]:
-    """Fail-closed validator rejecting compilation/hash/differential/disassembly-only claims."""
+    """Fail-closed allowlist validator with cryptographic fingerprint & receipt binding."""
     if not isinstance(evidence, dict):
         return False, "preservation evidence must be a structured mapping"
-    evidence_kind = evidence.get("evidence_kind", "")
-    forbidden_kinds = {
-        "llvm-ir-extraction-only",
-        "compilation-only",
-        "hash-only",
-        "differential-run-only",
-        "disassembly-only",
-    }
-    if evidence_kind in forbidden_kinds:
+    evidence_kind = evidence.get("evidence_kind")
+    if evidence_kind != "checked-llvm-ir-correspondence":
         return (
             False,
             f"evidence_kind={evidence_kind!r} cannot establish preservation; "
-            "checked MIR-to-LLVM refinement AND dual-kernel AnTT replay are required",
+            "requires 'checked-llvm-ir-correspondence' with checked MIR-to-LLVM refinement AND dual-kernel AnTT replay",
         )
+    if evidence.get("overall_outcome") not in {"proved", "conditional"}:
+        return False, f"overall_outcome={evidence.get('overall_outcome')!r} is not proved/conditional"
     if evidence.get("llvm_refinement") != "proved":
         return False, f"llvm_refinement is {evidence.get('llvm_refinement')!r}, not 'proved'"
     if evidence.get("dual_kernel_replay") != "proved":
@@ -198,12 +278,46 @@ def validate_preservation_evidence(evidence: dict[str, Any]) -> tuple[bool, str]
         return False, "evidence contains unresolved violations"
     if evidence.get("unsupported_constructs"):
         return False, "evidence contains unsupported constructs"
-    kernel_receipt = evidence.get("kernel_receipt")
-    if not isinstance(kernel_receipt, dict) or not kernel_receipt.get("axioms_none"):
-        return False, "missing verified dual-kernel no-axioms receipt"
-    if kernel_receipt.get("kernel_mode") != "both":
+
+    # Recompute and verify evidence_fingerprint
+    expected_fp = compute_evidence_fingerprint(evidence)
+    if evidence.get("evidence_fingerprint") != expected_fp:
+        return False, "evidence_fingerprint mismatch (evidence payload tampered)"
+
+    extracted = evidence.get("extracted_facts")
+    if not isinstance(extracted, dict) or not extracted.get("llvm_module_raw_sha256"):
+        return False, "missing extracted_facts.llvm_module_raw_sha256 binding"
+
+    kr = evidence.get("kernel_receipt")
+    if not isinstance(kr, dict):
+        return False, "missing kernel_receipt"
+    if kr.get("status") != "proved":
+        return False, f"kernel_receipt.status={kr.get('status')!r} != 'proved'"
+    if kr.get("kernel_mode") != "both":
         return False, "dual-kernel replay must use --kernel both"
-    return True, "checked refinement and dual-kernel replay verified"
+    if kr.get("axioms_none") is not True:
+        return False, "missing verified dual-kernel axioms_none=True receipt"
+    if kr.get("holes_zero") is not True:
+        return False, "missing verified dual-kernel holes_zero=True receipt"
+    if kr.get("elaboration_exit_code") != 0 or kr.get("kernel_exit_code") != 0:
+        return False, "dual-kernel elaboration/kernel exit codes must both be 0"
+    thms = kr.get("theorems_verified")
+    if not isinstance(thms, list) or not thms:
+        return False, "kernel_receipt.theorems_verified must be a nonempty list"
+
+    # Verify kernel receipt cryptographic fingerprint & binding to this exact function/spec/module
+    if kr.get("receipt_fingerprint") != compute_kernel_receipt_fingerprint(kr):
+        return False, "kernel_receipt.receipt_fingerprint mismatch (receipt tampered)"
+    if kr.get("function_name") != evidence.get("function_name"):
+        return False, "kernel_receipt.function_name does not match evidence function_name"
+    if kr.get("spec_fingerprint") != evidence.get("spec_fingerprint"):
+        return False, "kernel_receipt.spec_fingerprint does not match evidence spec_fingerprint"
+    if kr.get("llvm_ir_sha256") != extracted.get("llvm_module_raw_sha256"):
+        return False, "kernel_receipt.llvm_ir_sha256 does not match evidence llvm_module_raw_sha256"
+    if kr.get("correspondence_fingerprint") != evidence.get("correspondence_fingerprint"):
+        return False, "kernel_receipt.correspondence_fingerprint does not match evidence correspondence_fingerprint"
+
+    return True, "checked refinement, cryptographic bindings, and dual-kernel replay verified"
 
 
 def _bit_width(ty_str: str) -> int:
@@ -225,11 +339,29 @@ def _to_signed(val: int, bits: int) -> int:
     return val - (1 << bits) if (val & sign_bit) else val
 
 
+def _parse_range_attr(value: str | None) -> tuple[int, int] | None:
+    if not value:
+        return None
+    m = re.fullmatch(r"i\d+\s+(-?\d+)\s*,\s*(-?\d+)", value.strip())
+    if not m:
+        return None
+    return int(m.group(1)), int(m.group(2))
+
+
+def _range_contains(llvm_range: tuple[int, int], source_range: tuple[int, int]) -> bool:
+    """Return True iff non-wrapping LLVM [l_lo, l_hi) covers source [s_lo, s_hi)."""
+    l_lo, l_hi = llvm_range
+    s_lo, s_hi = source_range
+    if l_lo >= l_hi or s_lo >= s_hi:
+        return False
+    return l_lo <= s_lo and s_hi <= l_hi
+
+
 @dataclass(frozen=True)
 class _PtrOrigin:
     role: str  # "struct_ptr" | "buffer_data" | "stack_slot" | "unknown"
     base_name: str
-    offset_bytes: int | None  # None if dynamic
+    offset_bytes: int | None
     guaranteed_align: int
     field_name: str | None = None
     struct_name: str | None = None
@@ -249,10 +381,9 @@ def _check_extraction_receipt(
         obligations.append(ObligationRecord("profile", "violated", "receipt", "malformed extraction receipt"))
         return
 
-    # Verify fingerprint integrity
     expected_fp = receipt.get("receipt_fingerprint")
     payload = {k: v for k, v in receipt.items() if k != "receipt_fingerprint"}
-    actual_fp = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    actual_fp = _canonical_sha256(payload)
     if expected_fp != actual_fp:
         msg = "extraction receipt fingerprint mismatch (receipt mutated)"
         violations.append(msg)
@@ -280,6 +411,48 @@ def _check_extraction_receipt(
         violations.append(msg)
         obligations.append(ObligationRecord("profile", "violated", "receipt", msg))
 
+    if receipt.get("overflow_checks") != spec.profile.overflow_checks:
+        msg = (
+            f"overflow_checks mismatch: receipt overflow_checks={receipt.get('overflow_checks')!r} "
+            f"!= expected {spec.profile.overflow_checks!r}"
+        )
+        violations.append(msg)
+        obligations.append(ObligationRecord("profile", "violated", "receipt", msg))
+
+    compiler = receipt.get("compiler")
+    if not isinstance(compiler, dict) or compiler.get("name") != spec.profile.compiler_name:
+        msg = (
+            f"compiler mismatch: receipt compiler={compiler.get('name') if isinstance(compiler, dict) else compiler!r} "
+            f"!= expected {spec.profile.compiler_name!r}"
+        )
+        violations.append(msg)
+        obligations.append(ObligationRecord("profile", "violated", "receipt", msg))
+
+    command = receipt.get("command")
+    if not isinstance(command, list) or not command or command[0] != spec.profile.compiler_name:
+        msg = f"receipt command missing or compiler argv[0] != {spec.profile.compiler_name!r}"
+        violations.append(msg)
+        obligations.append(ObligationRecord("profile", "violated", "receipt", msg))
+    else:
+        # Every expected profile flag must appear in order, and no conflicting opt/semantic flags may be injected!
+        cmd_flags = list(command[1:])
+        expected_flags = list(spec.profile.flags)
+        if cmd_flags[:len(expected_flags)] != expected_flags:
+            msg = f"receipt command flags {cmd_flags!r} do not match profile flags {expected_flags!r}"
+            violations.append(msg)
+            obligations.append(ObligationRecord("profile", "violated", "receipt", msg))
+        # Reject extra flags beyond the source file and `-o <out>`
+        extra_tail = cmd_flags[len(expected_flags):]
+        forbidden_extra = {
+            "-O0", "-O1", "-O2", "-O3", "-Os", "-Oz", "-Ofast",
+            "-fno-strict-overflow", "-fwrapv", "-ffast-math", "-funsafe-math-optimizations",
+        }
+        for tok in extra_tail:
+            if tok in forbidden_extra or tok.startswith(("opt-level=", "overflow-checks=")):
+                msg = f"receipt command contains unauthorized extra flag {tok!r}"
+                violations.append(msg)
+                obligations.append(ObligationRecord("profile", "violated", "receipt", msg))
+
     if receipt.get("llvm_ir_sha256") != module.raw_sha256:
         msg = "LLVM IR SHA-256 differs from extraction receipt digest"
         violations.append(msg)
@@ -302,8 +475,8 @@ def _check_extraction_receipt(
                 "discharged",
                 "receipt",
                 f"bound profile={spec.profile.profile_id} opt_level={spec.profile.opt_level} "
-                f"sha256={module.raw_sha256[:12]}",
-                justified_by="exact extraction receipt fingerprint and module digest match",
+                f"compiler={spec.profile.compiler_name} sha256={module.raw_sha256[:12]}",
+                justified_by="exact extraction receipt fingerprint, compiler flags, and module digest match",
             )
         )
 
@@ -324,567 +497,569 @@ def _match_gep_rule(rules: tuple[GepRule, ...], role: str) -> GepRule | None:
     return None
 
 
-class _PoisonError(Exception):
-    """Raised when LLVM IR execution triggers UB or poison on an admitted input."""
+def _is_valid_rust_terminate_landingpad(bb: LlvmBasicBlock, spec: SourceFunctionSpec) -> bool:
+    """Only accept Rust's unreachable `landingpad filter [0 x ptr] zeroinitializer -> panic_cannot_unwind -> unreachable`."""
+    if spec.language != "rust" or len(bb.instructions) != 3:
+        return False
+    i0, i1, i2 = bb.instructions
+    if i0.opcode != "landingpad":
+        return False
+    raw_lp = i0.operands.get("raw", "")
+    if "filter [0 x ptr] zeroinitializer" not in raw_lp:
+        return False
+    if i1.opcode != "call":
+        return False
+    callee = i1.operands.get("callee", "")
+    if not RUST_PANIC_SYMBOL_RE.match(callee) or "panic_cannot_unwind" not in callee:
+        return False
+    return i2.opcode == "unreachable"
 
 
-class _UnreachablePanic(Exception):
-    """Raised if a Rust panic helper is actually reached during admitted execution."""
+def _scan_static_undef_poison(inst: LlvmInstruction) -> str | None:
+    """Statically detect `undef` or `poison` tokens anywhere in an instruction (even untaken blocks)."""
+    def check_val(v: Any) -> str | None:
+        if isinstance(v, str):
+            for tok in re.findall(r"\b(?:undef|poison)\b", v):
+                return tok
+        elif isinstance(v, list):
+            for item in v:
+                found = check_val(item)
+                if found:
+                    return found
+        elif isinstance(v, dict):
+            for item in v.values():
+                found = check_val(item)
+                if found:
+                    return found
+        return None
+    return check_val(inst.operands)
 
 
-class _UnsupportedExec(Exception):
-    """Raised when IR execution hits an unsupported operation."""
+def _check_return_attrs(
+    fn: LlvmFunction,
+    spec: SourceFunctionSpec,
+    obligations: list[ObligationRecord],
+    violations: list[str],
+) -> None:
+    for attr in fn.return_attrs:
+        loc = f"{fn.name}.ret"
+        if attr.name in _BENIGN_RETURN_ATTRS:
+            continue
+        if attr.name == "noundef":
+            if not spec.return_noundef:
+                msg = "unjustified return `noundef` attribute"
+                violations.append(msg)
+                obligations.append(ObligationRecord("abi", "violated", loc, msg))
+        elif attr.name == "nopoison":
+            if not spec.return_nopoison:
+                msg = "unjustified return `nopoison` attribute"
+                violations.append(msg)
+                obligations.append(ObligationRecord("abi", "violated", loc, msg))
+        elif attr.name == "nonnull":
+            if not spec.return_nonnull:
+                msg = "unjustified return `nonnull` attribute"
+                violations.append(msg)
+                obligations.append(ObligationRecord("abi", "violated", loc, msg))
+        elif attr.name == "noalias":
+            if not spec.return_noalias:
+                msg = "unjustified return `noalias` attribute"
+                violations.append(msg)
+                obligations.append(ObligationRecord("abi", "violated", loc, msg))
+        elif attr.name == "align":
+            val = int(attr.value) if (attr.value and attr.value.isdigit()) else 0
+            if spec.return_align is None or not alignment_divides(spec.return_align, val):
+                msg = f"unjustified return `align {val}` (source guarantees {spec.return_align})"
+                violations.append(msg)
+                obligations.append(ObligationRecord("alignment", "violated", loc, msg))
+        elif attr.name in {"dereferenceable", "dereferenceable_or_null"}:
+            val = int(attr.value) if (attr.value and attr.value.isdigit()) else 0
+            if spec.return_dereferenceable is None or val > spec.return_dereferenceable:
+                msg = f"unjustified return `{attr.name}({val})` (source guarantees {spec.return_dereferenceable})"
+                violations.append(msg)
+                obligations.append(ObligationRecord("abi", "violated", loc, msg))
+        elif attr.name == "range":
+            parsed = _parse_range_attr(attr.value)
+            if parsed is None or spec.return_range is None or not _range_contains(parsed, spec.return_range):
+                msg = (
+                    f"unjustified return `range({attr.value})`: source return range is {spec.return_range}"
+                )
+                violations.append(msg)
+                obligations.append(ObligationRecord("abi", "violated", loc, msg))
+            else:
+                obligations.append(
+                    ObligationRecord(
+                        "abi",
+                        "discharged",
+                        loc,
+                        f"return range({attr.value}) covers source range {spec.return_range}",
+                        justified_by="proven source return range",
+                    )
+                )
+        else:
+            msg = f"unjustified return UB/ABI attribute `{attr.name}`"
+            violations.append(msg)
+            obligations.append(ObligationRecord("abi", "violated", loc, msg))
 
+
+def _check_param_attrs(
+    llvm_p: Any,
+    spec_p: Any,
+    observed_alignments: list[tuple[str, int, int]],
+    obligations: list[ObligationRecord],
+    violations: list[str],
+) -> None:
+    for attr in llvm_p.attrs:
+        if attr.name in _BENIGN_PARAM_ATTRS:
+            continue
+        if attr.name == "align":
+            p_align = int(attr.value) if (attr.value and attr.value.isdigit()) else 0
+            guar = spec_p.guaranteed_align or 0
+            observed_alignments.append((llvm_p.name, guar, p_align))
+            if spec_p.guaranteed_align is None or not alignment_divides(spec_p.guaranteed_align, p_align):
+                msg = (
+                    f"unjustified parameter align {p_align} on {llvm_p.name}: "
+                    f"source guarantees align {spec_p.guaranteed_align}"
+                )
+                violations.append(msg)
+                obligations.append(ObligationRecord("alignment", "violated", llvm_p.name, msg))
+            else:
+                obligations.append(
+                    ObligationRecord(
+                        "alignment",
+                        "discharged",
+                        llvm_p.name,
+                        f"param align {p_align} divides guaranteed align {spec_p.guaranteed_align}",
+                        justified_by=f"source contract guarantees align >= {spec_p.guaranteed_align}",
+                    )
+                )
+        elif attr.name == "nonnull":
+            if not spec_p.nonnull:
+                msg = f"unjustified `nonnull` attribute on parameter {llvm_p.name}"
+                violations.append(msg)
+                obligations.append(ObligationRecord("abi", "violated", llvm_p.name, msg))
+        elif attr.name == "noalias":
+            if not spec_p.noalias:
+                msg = f"unjustified `noalias` attribute on parameter {llvm_p.name} (not guaranteed exclusive by source)"
+                violations.append(msg)
+                obligations.append(ObligationRecord("abi", "violated", llvm_p.name, msg))
+        elif attr.name in {"dereferenceable", "dereferenceable_or_null"}:
+            deref = int(attr.value) if (attr.value and attr.value.isdigit()) else 0
+            if spec_p.dereferenceable_bytes is None or deref > spec_p.dereferenceable_bytes:
+                msg = (
+                    f"unjustified `{attr.name}({deref})` on {llvm_p.name}: "
+                    f"source guarantees {spec_p.dereferenceable_bytes}"
+                )
+                violations.append(msg)
+                obligations.append(ObligationRecord("abi", "violated", llvm_p.name, msg))
+        elif attr.name == "noundef":
+            if not spec_p.noundef:
+                msg = f"unjustified `noundef` attribute on parameter {llvm_p.name}"
+                violations.append(msg)
+                obligations.append(ObligationRecord("abi", "violated", llvm_p.name, msg))
+        elif attr.name == "nopoison":
+            if not spec_p.nopoison:
+                msg = f"unjustified `nopoison` attribute on parameter {llvm_p.name}"
+                violations.append(msg)
+                obligations.append(ObligationRecord("abi", "violated", llvm_p.name, msg))
+        elif attr.name == "readonly":
+            if not spec_p.readonly:
+                msg = f"inconsistent `readonly` attribute on mutable parameter {llvm_p.name}"
+                violations.append(msg)
+                obligations.append(ObligationRecord("abi", "violated", llvm_p.name, msg))
+        elif attr.name == "writable":
+            if not (spec_p.noalias and not spec_p.readonly):
+                msg = f"unjustified `writable` attribute on parameter {llvm_p.name}"
+                violations.append(msg)
+                obligations.append(ObligationRecord("abi", "violated", llvm_p.name, msg))
+        elif attr.name == "range":
+            parsed = _parse_range_attr(attr.value)
+            if parsed is None or spec_p.value_range is None or not _range_contains(parsed, spec_p.value_range):
+                msg = f"unjustified parameter `range({attr.value})` on {llvm_p.name}"
+                violations.append(msg)
+                obligations.append(ObligationRecord("abi", "violated", llvm_p.name, msg))
+        else:
+            # Fail closed on dead_on_return, dead_on_unwind, initializes, writeonly, byval, sret, etc.
+            msg = f"unjustified parameter UB/ABI attribute `{attr.name}` on {llvm_p.name}"
+            violations.append(msg)
+            obligations.append(ObligationRecord("abi", "violated", llvm_p.name, msg))
+
+
+def _check_instruction_metadata(
+    inst: LlvmInstruction,
+    loc: str,
+    spec: SourceFunctionSpec,
+    obligations: list[ObligationRecord],
+    violations: list[str],
+) -> None:
+    for kind, _ in inst.metadata:
+        if kind in {"!dbg", "!guid", "!prof"}:
+            continue
+        if kind == "!tbaa":
+            if spec.language != "cpp":
+                msg = f"unjustified `!tbaa` aliasing metadata on non-C++ instruction at {loc}"
+                violations.append(msg)
+                obligations.append(ObligationRecord("abi", "violated", loc, msg))
+            continue
+        if kind == "!noundef":
+            if not (inst.opcode == "load" and spec.loads_guaranteed_noundef):
+                msg = f"unjustified `!noundef` metadata at {loc}"
+                violations.append(msg)
+                obligations.append(ObligationRecord("abi", "violated", loc, msg))
+            continue
+        if kind in _FORBIDDEN_UB_METADATA:
+            msg = f"unjustified UB/aliasing metadata `{kind}` at {loc}"
+            violations.append(msg)
+            obligations.append(ObligationRecord("abi", "violated", loc, msg))
+        else:
+            msg = f"unmodeled instruction metadata `{kind}` at {loc}"
+            violations.append(msg)
+            obligations.append(ObligationRecord("abi", "violated", loc, msg))
+
+
+# ---------------------------------------------------------------------------
+# Path-Complete Symbolic Behavioral Verification
+# ---------------------------------------------------------------------------
 
 @dataclass
-class _MemObject:
-    obj_id: int
-    size: int
-    align: int
-    data: bytearray
-    readonly: bool = False
-    label: str = ""
-    # Stores pointer values at 8-byte aligned slots (byte_offset -> (target_obj_id, target_offset))
-    ptr_slots: dict[int, tuple[int, int]] = field(default_factory=dict)
+class _SymbolicVerificationSummary:
+    paths_explored: int = 0
+    extracted_sexpr_antt: str | None = None
+    source_sexpr_antt: str | None = None
+    extracted_cmp_pred: str | None = None
+    extracted_oob_sentinel: int | None = None
+    extracted_inc_op: str | None = None
+    observed_field_roles: dict[str, int] = field(default_factory=dict)
 
 
-class _LlvmEvaluator:
-    """Exact, fail-closed bounded LLVM IR CFG interpreter with poison/UB/alignment checks."""
-
-    def __init__(self, module: LlvmModule, fn: LlvmFunction) -> None:
-        self.module = module
-        self.fn = fn
-        assert module.datalayout is not None
-        self.dl: DataLayout = module.datalayout
-        self.blocks = {b.label: b for b in fn.blocks}
-        self.mem: dict[int, _MemObject] = {}
-        self._next_obj = 1
-
-    def alloc_object(
-        self, size: int, align: int, *, init: bytes | None = None, readonly: bool = False, label: str = ""
-    ) -> int:
-        oid = self._next_obj
-        self._next_obj += 1
-        buf = bytearray(size)
-        if init is not None:
-            buf[:len(init)] = init
-        self.mem[oid] = _MemObject(oid, size, align, buf, readonly=readonly, label=label)
-        return oid
-
-    def write_u64(self, oid: int, offset: int, value: int) -> None:
-        obj = self.mem[oid]
-        obj.data[offset:offset + 8] = (value & _mask(64)).to_bytes(8, "little")
-
-    def read_u64(self, oid: int, offset: int) -> int:
-        obj = self.mem[oid]
-        return int.from_bytes(obj.data[offset:offset + 8], "little")
-
-    def write_ptr(self, oid: int, offset: int, target: tuple[int, int]) -> None:
-        obj = self.mem[oid]
-        obj.ptr_slots[offset] = target
-        # Also write non-zero synthetic address into raw bytes so null checks see non-zero for valid objs
-        synth = (target[0] << 32) + target[1] if target[0] != 0 else 0
-        obj.data[offset:offset + 8] = synth.to_bytes(8, "little")
-
-    def read_ptr(self, oid: int, offset: int) -> tuple[int, int]:
-        obj = self.mem[oid]
-        if offset in obj.ptr_slots:
-            return obj.ptr_slots[offset]
-        return (0, 0)
-
-    def _resolve_val(self, token: str, ty_str: str, env: dict[str, Any]) -> Any:
-        t = token.strip()
-        if t in env:
-            return env[t]
-        if t == "true":
-            return 1
-        if t == "false":
-            return 0
-        if t == "null":
-            return (0, 0)
-        if t in {"undef", "poison"}:
-            raise _PoisonError(f"encountered {t} operand")
-        if re.fullmatch(r"-?\d+", t):
-            bits = _bit_width(ty_str) or 64
-            return int(t) & _mask(bits)
-        raise _UnsupportedExec(f"unresolved LLVM operand {token!r}")
-
-    def execute(self, param_values: dict[str, Any], max_steps: int = 500) -> Any:
-        env: dict[str, Any] = dict(param_values)
-        if not self.fn.blocks:
-            raise _UnsupportedExec("function has no basic blocks")
-        cur_bb = self.fn.blocks[0]
-        prev_label: str | None = None
-        steps = 0
-
-        while True:
-            phi_updates: dict[str, Any] = {}
-            for inst in cur_bb.instructions:
-                steps += 1
-                if steps > max_steps:
-                    raise _UnsupportedExec("LLVM IR evaluation exceeded step limit")
-
-                op = inst.opcode
-                if op == "phi":
-                    if prev_label is None:
-                        raise _UnsupportedExec("phi in entry block")
-                    matched = False
-                    for inc in inst.operands["incoming"]:
-                        if inc["block"] == prev_label:
-                            phi_updates[inst.dest] = self._resolve_val(inc["value"], inst.operands["type"], env)
-                            matched = True
-                            break
-                    if not matched:
-                        raise _UnsupportedExec(f"phi missing predecessor {prev_label!r}")
-                    continue
-                elif phi_updates:
-                    env.update(phi_updates)
-                    phi_updates.clear()
-
-                if op == "alloca":
-                    ty = parse_llvm_type(inst.operands["type"])
-                    layout = compute_type_layout(ty, self.dl, self.module.named_types)
-                    align = inst.operands["align"] or layout.abi_align_bytes
-                    oid = self.alloc_object(max(1, layout.size_bytes), align, label=f"alloca:{inst.dest}")
-                    env[inst.dest] = (oid, 0)
-
-                elif op == "getelementptr":
-                    base_ptr = self._resolve_val(inst.operands["ptr"], "ptr", env)
-                    if not isinstance(base_ptr, tuple):
-                        raise _PoisonError("GEP on non-pointer")
-                    oid, cur_off = base_ptr
-                    base_ty = parse_llvm_type(inst.operands["base_type"])
-                    idx_pairs = [(parse_llvm_type(x["type"]), x["value"]) for x in inst.operands["indices"]]
-                    gep_res = compute_gep_offset(base_ty, idx_pairs, self.dl, self.module.named_types)
-                    total_delta = gep_res.const_offset_bytes
-                    for sym_idx, stride in gep_res.dynamic_terms:
-                        val = self._resolve_val(sym_idx, "i64", env)
-                        if "nuw" in inst.flags and cur_off + total_delta + val * stride >= (1 << 64):
-                            raise _PoisonError(f"GEP nuw unsigned wrap at {inst.raw}")
-                        total_delta += val * stride
-                    new_off = cur_off + total_delta
-                    if "inbounds" in inst.flags:
-                        if oid == 0:
-                            if new_off != 0:
-                                raise _PoisonError(f"GEP inbounds offset from null at {inst.raw}")
-                        else:
-                            obj = self.mem[oid]
-                            if new_off < 0 or new_off > obj.size:
-                                raise _PoisonError(
-                                    f"GEP inbounds out-of-bounds offset {new_off} for size {obj.size} at {inst.raw}"
-                                )
-                    env[inst.dest] = (oid, new_off)
-
-                elif op == "load":
-                    ptr = self._resolve_val(inst.operands["ptr"], "ptr", env)
-                    oid, off = ptr
-                    if oid == 0:
-                        raise _PoisonError(f"null pointer dereference on load: {inst.raw}")
-                    obj = self.mem[oid]
-                    ty = parse_llvm_type(inst.operands["type"])
-                    layout = compute_type_layout(ty, self.dl, self.module.named_types)
-                    req_align = inst.operands["align"] or layout.abi_align_bytes
-                    if not alignment_divides(obj.align, req_align) or (off % req_align) != 0:
-                        raise _PoisonError(
-                            f"misaligned load align={req_align} on object align={obj.align} off={off}"
-                        )
-                    if off < 0 or off + layout.size_bytes > obj.size:
-                        raise _PoisonError(f"out-of-bounds load off={off} size={layout.size_bytes} obj={obj.size}")
-                    if ty.kind == "ptr":
-                        env[inst.dest] = self.read_ptr(oid, off)
-                    else:
-                        raw_val = int.from_bytes(obj.data[off:off + layout.size_bytes], "little")
-                        bits = ty.bits or (layout.size_bytes * 8)
-                        env[inst.dest] = raw_val & _mask(bits)
-
-                elif op == "store":
-                    ptr = self._resolve_val(inst.operands["ptr"], "ptr", env)
-                    oid, off = ptr
-                    if oid == 0:
-                        raise _PoisonError(f"null pointer dereference on store: {inst.raw}")
-                    obj = self.mem[oid]
-                    if obj.readonly:
-                        raise _PoisonError(f"store to readonly memory object {obj.label}")
-                    ty = parse_llvm_type(inst.operands["value_type"])
-                    layout = compute_type_layout(ty, self.dl, self.module.named_types)
-                    req_align = inst.operands["align"] or layout.abi_align_bytes
-                    if not alignment_divides(obj.align, req_align) or (off % req_align) != 0:
-                        raise _PoisonError(
-                            f"misaligned store align={req_align} on object align={obj.align} off={off}"
-                        )
-                    if off < 0 or off + layout.size_bytes > obj.size:
-                        raise _PoisonError(f"out-of-bounds store off={off} size={layout.size_bytes} obj={obj.size}")
-                    val = self._resolve_val(inst.operands["value"], inst.operands["value_type"], env)
-                    if ty.kind == "ptr":
-                        self.write_ptr(oid, off, val)
-                    else:
-                        bits = ty.bits or (layout.size_bytes * 8)
-                        obj.data[off:off + layout.size_bytes] = (val & _mask(bits)).to_bytes(
-                            layout.size_bytes, "little"
-                        )
-
-                elif op in {"add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "urem"}:
-                    bits = _bit_width(inst.operands["type"])
-                    lhs = self._resolve_val(inst.operands["lhs"], inst.operands["type"], env) & _mask(bits)
-                    rhs = self._resolve_val(inst.operands["rhs"], inst.operands["type"], env) & _mask(bits)
-                    mod = 1 << bits
-                    if op == "add":
-                        raw = lhs + rhs
-                        if "nuw" in inst.flags and raw >= mod:
-                            raise _PoisonError(f"add nuw unsigned wrap: {lhs} + {rhs} >= 2^{bits}")
-                        if "nsw" in inst.flags:
-                            sraw = _to_signed(lhs, bits) + _to_signed(rhs, bits)
-                            if sraw < -(1 << (bits - 1)) or sraw >= (1 << (bits - 1)):
-                                raise _PoisonError(f"add nsw signed wrap: {lhs} + {rhs}")
-                        res = raw & _mask(bits)
-                    elif op == "sub":
-                        if "nuw" in inst.flags and lhs < rhs:
-                            raise _PoisonError(f"sub nuw underflow: {lhs} - {rhs}")
-                        if "nsw" in inst.flags:
-                            sraw = _to_signed(lhs, bits) - _to_signed(rhs, bits)
-                            if sraw < -(1 << (bits - 1)) or sraw >= (1 << (bits - 1)):
-                                raise _PoisonError(f"sub nsw signed wrap")
-                        res = (lhs - rhs) & _mask(bits)
-                    elif op == "mul":
-                        raw = lhs * rhs
-                        if "nuw" in inst.flags and raw >= mod:
-                            raise _PoisonError(f"mul nuw unsigned wrap")
-                        if "nsw" in inst.flags:
-                            sraw = _to_signed(lhs, bits) * _to_signed(rhs, bits)
-                            if sraw < -(1 << (bits - 1)) or sraw >= (1 << (bits - 1)):
-                                raise _PoisonError(f"mul nsw signed wrap")
-                        res = raw & _mask(bits)
-                    elif op == "and":
-                        res = lhs & rhs
-                    elif op == "or":
-                        if "disjoint" in inst.flags and (lhs & rhs) != 0:
-                            raise _PoisonError("or disjoint poison")
-                        res = lhs | rhs
-                    elif op == "xor":
-                        res = lhs ^ rhs
-                    elif op == "shl":
-                        if rhs >= bits:
-                            raise _PoisonError("shl shift >= bitwidth")
-                        res = (lhs << rhs) & _mask(bits)
-                    elif op == "lshr":
-                        if rhs >= bits:
-                            raise _PoisonError("lshr shift >= bitwidth")
-                        if "exact" in inst.flags and (lhs & ((1 << rhs) - 1)) != 0:
-                            raise _PoisonError("lshr exact poison")
-                        res = lhs >> rhs
-                    elif op == "ashr":
-                        if rhs >= bits:
-                            raise _PoisonError("ashr shift >= bitwidth")
-                        if "exact" in inst.flags and (lhs & ((1 << rhs) - 1)) != 0:
-                            raise _PoisonError("ashr exact poison")
-                        res = (_to_signed(lhs, bits) >> rhs) & _mask(bits)
-                    elif op == "udiv":
-                        if rhs == 0:
-                            raise _PoisonError("udiv by zero")
-                        if "exact" in inst.flags and (lhs % rhs) != 0:
-                            raise _PoisonError("udiv exact poison")
-                        res = lhs // rhs
-                    elif op == "urem":
-                        if rhs == 0:
-                            raise _PoisonError("urem by zero")
-                        res = lhs % rhs
-                    else:
-                        raise _UnsupportedExec(f"unhandled binop {op}")
-                    env[inst.dest] = res
-
-                elif op == "icmp":
-                    bits = _bit_width(inst.operands["type"])
-                    lhs = self._resolve_val(inst.operands["lhs"], inst.operands["type"], env) & _mask(bits)
-                    rhs = self._resolve_val(inst.operands["rhs"], inst.operands["type"], env) & _mask(bits)
-                    pred = inst.operands["predicate"]
-                    sl, sr = _to_signed(lhs, bits), _to_signed(rhs, bits)
-                    cmp_map = {
-                        "eq": lhs == rhs,
-                        "ne": lhs != rhs,
-                        "ult": lhs < rhs,
-                        "ule": lhs <= rhs,
-                        "ugt": lhs > rhs,
-                        "uge": lhs >= rhs,
-                        "slt": sl < sr,
-                        "sle": sl <= sr,
-                        "sgt": sl > sr,
-                        "sge": sl >= sr,
-                    }
-                    if pred not in cmp_map:
-                        raise _UnsupportedExec(f"unknown icmp predicate {pred!r}")
-                    env[inst.dest] = 1 if cmp_map[pred] else 0
-
-                elif op == "zext":
-                    src_bits = _bit_width(inst.operands["src_type"])
-                    dst_bits = _bit_width(inst.operands["dst_type"])
-                    val = self._resolve_val(inst.operands["value"], inst.operands["src_type"], env) & _mask(src_bits)
-                    if "nneg" in inst.flags and _to_signed(val, src_bits) < 0:
-                        raise _PoisonError("zext nneg on negative value")
-                    env[inst.dest] = val & _mask(dst_bits)
-
-                elif op == "sext":
-                    src_bits = _bit_width(inst.operands["src_type"])
-                    dst_bits = _bit_width(inst.operands["dst_type"])
-                    sval = _to_signed(
-                        self._resolve_val(inst.operands["value"], inst.operands["src_type"], env),
-                        src_bits,
-                    )
-                    env[inst.dest] = sval & _mask(dst_bits)
-
-                elif op == "trunc":
-                    src_bits = _bit_width(inst.operands["src_type"])
-                    dst_bits = _bit_width(inst.operands["dst_type"])
-                    val = self._resolve_val(inst.operands["value"], inst.operands["src_type"], env) & _mask(src_bits)
-                    if "nuw" in inst.flags and (val >> dst_bits) != 0:
-                        raise _PoisonError(f"trunc nuw dropped non-zero high bits: {val}")
-                    if "nsw" in inst.flags:
-                        trunc_s = _to_signed(val & _mask(dst_bits), dst_bits)
-                        if trunc_s != _to_signed(val, src_bits):
-                            raise _PoisonError("trunc nsw sign mismatch")
-                    env[inst.dest] = val & _mask(dst_bits)
-
-                elif op == "ptrtoint":
-                    ptr = self._resolve_val(inst.operands["value"], "ptr", env)
-                    oid, off = ptr
-                    env[inst.dest] = 0 if oid == 0 else ((oid << 32) + off)
-
-                elif op == "select":
-                    cond = self._resolve_val(inst.operands["condition"], "i1", env)
-                    chosen = inst.operands["true_value"] if (cond & 1) else inst.operands["false_value"]
-                    env[inst.dest] = self._resolve_val(chosen, inst.operands["type"], env)
-
-                elif op == "br":
-                    prev_label = cur_bb.label
-                    if inst.operands["conditional"]:
-                        cond = self._resolve_val(inst.operands["condition"], "i1", env)
-                        nxt = inst.operands["true_target"] if (cond & 1) else inst.operands["false_target"]
-                    else:
-                        nxt = inst.operands["target"]
-                    if nxt not in self.blocks:
-                        raise _UnsupportedExec(f"branch to missing block {nxt!r}")
-                    cur_bb = self.blocks[nxt]
-                    break
-
-                elif op == "switch":
-                    prev_label = cur_bb.label
-                    val = self._resolve_val(inst.operands["value"], inst.operands["type"], env)
-                    bits = _bit_width(inst.operands["type"])
-                    nxt = inst.operands["default"]
-                    for case in inst.operands["cases"]:
-                        if (int(case["value"]) & _mask(bits)) == (val & _mask(bits)):
-                            nxt = case["target"]
-                            break
-                    cur_bb = self.blocks[nxt]
-                    break
-
-                elif op == "extractvalue":
-                    agg = self._resolve_val(inst.operands["value"], inst.operands["agg_type"], env)
-                    if not isinstance(agg, (tuple, list)):
-                        raise _UnsupportedExec("extractvalue on non-aggregate")
-                    cur_v: Any = agg
-                    for idx_i in inst.operands["indices"]:
-                        cur_v = cur_v[idx_i]
-                    env[inst.dest] = cur_v
-
-                elif op == "insertvalue":
-                    agg = self._resolve_val(inst.operands["value"], inst.operands["agg_type"], env)
-                    elt = self._resolve_val(inst.operands["elt"], inst.operands["elt_type"], env)
-                    indices = inst.operands["indices"]
-                    if not isinstance(agg, (tuple, list)) or len(indices) != 1:
-                        raise _UnsupportedExec("insertvalue supports single-level tuple aggregates")
-                    lst = list(agg)
-                    lst[indices[0]] = elt
-                    env[inst.dest] = tuple(lst)
-
-                elif op == "ret":
-                    if inst.operands["value"] is None:
-                        return None
-                    return self._resolve_val(inst.operands["value"], inst.operands["type"], env)
-
-                elif op in {"call", "invoke"}:
-                    callee = inst.operands.get("callee", "")
-                    if callee.startswith(("llvm.lifetime.start.", "llvm.lifetime.end.")):
-                        continue
-                    if callee.startswith("llvm.expect."):
-                        args = inst.operands.get("args", [])
-                        if args:
-                            first_ty, first_v = args[0].split(None, 1)
-                            env[inst.dest] = self._resolve_val(first_v, first_ty, env)
-                        continue
-                    m_ov = re.fullmatch(r"llvm\.(uadd|sadd|usub|ssub)\.with\.overflow\.i(\d+)", callee)
-                    if m_ov:
-                        ov_kind = m_ov.group(1)
-                        bits = int(m_ov.group(2))
-                        args = inst.operands.get("args", [])
-                        if len(args) != 2:
-                            raise _UnsupportedExec(f"malformed overflow intrinsic call @{callee}")
-                        ty0, v0 = args[0].split(None, 1)
-                        ty1, v1 = args[1].split(None, 1)
-                        lhs = self._resolve_val(v0, ty0, env) & _mask(bits)
-                        rhs = self._resolve_val(v1, ty1, env) & _mask(bits)
-                        if ov_kind == "uadd":
-                            raw = lhs + rhs
-                            env[inst.dest] = (raw & _mask(bits), 1 if raw >= (1 << bits) else 0)
-                        elif ov_kind == "usub":
-                            env[inst.dest] = ((lhs - rhs) & _mask(bits), 1 if lhs < rhs else 0)
-                        elif ov_kind == "sadd":
-                            sraw = _to_signed(lhs, bits) + _to_signed(rhs, bits)
-                            ov = sraw < -(1 << (bits - 1)) or sraw >= (1 << (bits - 1))
-                            env[inst.dest] = ((lhs + rhs) & _mask(bits), 1 if ov else 0)
-                        elif ov_kind == "ssub":
-                            sraw = _to_signed(lhs, bits) - _to_signed(rhs, bits)
-                            ov = sraw < -(1 << (bits - 1)) or sraw >= (1 << (bits - 1))
-                            env[inst.dest] = ((lhs - rhs) & _mask(bits), 1 if ov else 0)
-                        continue
-                    if _RUST_PANIC_RE.search(callee):
-                        raise _UnreachablePanic(f"admitted input reached panic helper @{callee}")
-                    raise _UnsupportedExec(f"cannot evaluate call to @{callee}")
-
-                elif op == "unreachable":
-                    raise _PoisonError("executed unreachable instruction")
-
-                else:
-                    raise _UnsupportedExec(f"evaluator does not support opcode {op!r}")
-
-
-def _run_boundary_checks(
+def _verify_symbolic_behavior(
     module: LlvmModule,
     fn: LlvmFunction,
     spec: SourceFunctionSpec,
     obligations: list[ObligationRecord],
     violations: list[str],
-) -> list[dict[str, Any]]:
-    """Verify LLVM IR execution against source/MIR semantics across empty & boundary inputs."""
-    checks: list[dict[str, Any]] = []
-    if spec.behavior_kind == "scalar_convert_add":
-        # Admitted inputs including empty (0, 0), boundary wrap (u32::MAX, 1), max (u32::MAX, u32::MAX)
-        vectors = [
-            ("zero", 0, 0),
-            ("small", 17, 25),
-            ("boundary_max_plus_zero", 0xFFFFFFFF, 0),
-            ("boundary_wrap_one", 0xFFFFFFFF, 1),
-            ("boundary_max_max", 0xFFFFFFFF, 0xFFFFFFFF),
-        ]
-        for label, a, b in vectors:
-            expected = (a + b) & 0xFFFFFFFF
-            ev = _LlvmEvaluator(module, fn)
-            p_env = {fn.params[0].name: a, fn.params[1].name: b}
-            try:
-                got = ev.execute(p_env)
-            except (_PoisonError, _UnreachablePanic, _UnsupportedExec) as exc:
-                msg = f"scalar_convert_add boundary {label} ({a}, {b}) failed: {exc}"
-                violations.append(msg)
-                obligations.append(ObligationRecord("behavior", "violated", label, msg))
-                checks.append({"case": label, "passed": False, "error": str(exc)})
-                continue
-            ok = got == expected
-            checks.append({"case": label, "inputs": [a, b], "expected": expected, "actual": got, "passed": ok})
-            if not ok:
-                msg = f"scalar_convert_add mismatch on {label}: expected {expected}, got {got}"
-                violations.append(msg)
-                obligations.append(ObligationRecord("behavior", "violated", label, msg))
+    unsupported: list[str],
+) -> _SymbolicVerificationSummary:
+    summary = _SymbolicVerificationSummary()
 
-    elif spec.behavior_kind == "slice_lookup":
-        # Empty slice, single-byte boundary, last element, out-of-bounds, max u64 index
-        vectors = [
-            ("empty_slice_idx_0", b"", 0, -1 & 0xFFFFFFFF),
-            ("empty_slice_idx_max", b"", 0xFFFFFFFFFFFFFFFF, -1 & 0xFFFFFFFF),
-            ("single_byte_in_bounds", bytes([0xAB]), 0, 0xAB),
-            ("single_byte_oob_eq_len", bytes([0xAB]), 1, -1 & 0xFFFFFFFF),
-            ("multi_first", bytes([0, 42, 255]), 0, 0),
-            ("multi_last_max_byte", bytes([0, 42, 255]), 2, 255),
-            ("multi_oob_eq_len", bytes([0, 42, 255]), 3, -1 & 0xFFFFFFFF),
-            ("multi_oob_u64_max", bytes([0, 42, 255]), 0xFFFFFFFFFFFFFFFF, -1 & 0xFFFFFFFF),
-        ]
-        for label, payload, idx, expected in vectors:
-            ev = _LlvmEvaluator(module, fn)
-            if len(payload) == 0:
-                ptr_val = (0, 0)
-            else:
-                oid = ev.alloc_object(len(payload), align=1, init=payload, readonly=True, label="slice")
-                ptr_val = (oid, 0)
-            p_env = {fn.params[0].name: ptr_val, fn.params[1].name: len(payload), fn.params[2].name: idx}
-            try:
-                got = ev.execute(p_env)
-            except (_PoisonError, _UnreachablePanic, _UnsupportedExec) as exc:
-                msg = f"slice_lookup boundary {label} failed: {exc}"
-                violations.append(msg)
-                obligations.append(ObligationRecord("behavior", "violated", label, msg))
-                checks.append({"case": label, "passed": False, "error": str(exc)})
-                continue
-            ok = got == expected
-            checks.append({"case": label, "len": len(payload), "idx": idx, "expected": expected, "actual": got, "passed": ok})
-            if not ok:
-                msg = f"slice_lookup mismatch on {label}: expected {expected}, got {got}"
-                violations.append(msg)
-                obligations.append(ObligationRecord("behavior", "violated", label, msg))
+    if spec.behavior_kind not in SUPPORTED_BEHAVIOR_KINDS:
+        msg = f"unsupported behavior_kind {spec.behavior_kind!r}: cannot verify functional refinement"
+        unsupported.append(msg)
+        obligations.append(ObligationRecord("behavior", "unsupported", fn.name, msg))
+        return summary
 
-    elif spec.behavior_kind == "buffer_append":
-        # Empty zero-cap buffer, empty nonzero-cap buffer, boundary len=cap-1, full len=cap, max-byte 0xFF
-        vectors = [
-            ("empty_zero_cap", 0, 0, 0x5A, 0, 0, None),
-            ("empty_with_cap", 0, 4, 0x00, 1, 1, (0, 0x00)),
-            ("mid_append", 2, 4, 0x7F, 1, 3, (2, 0x7F)),
-            ("boundary_last_slot_max_byte", 3, 4, 0xFF, 1, 4, (3, 0xFF)),
-            ("full_buffer_rejected", 4, 4, 0x33, 0, 4, None),
-            ("max_u64_full_rejected", 0xFFFFFFFFFFFFFFFF, 0xFFFFFFFFFFFFFFFF, 0x11, 0, 0xFFFFFFFFFFFFFFFF, None),
-        ]
-        for label, init_len, cap, val, exp_ret, exp_len, exp_write in vectors:
-            ev = _LlvmEvaluator(module, fn)
-            struct_oid = ev.alloc_object(24, align=8, label="ByteBuf")
-            if cap > 0 and cap <= 4096:
-                buf_oid = ev.alloc_object(cap, align=1, label="ByteBuf.data")
-                ev.write_ptr(struct_oid, 0, (buf_oid, 0))
-            else:
-                buf_oid = 0
-                ev.write_ptr(struct_oid, 0, (0, 0))
-            ev.write_u64(struct_oid, 8, init_len)
-            ev.write_u64(struct_oid, 16, cap)
-            p_env = {fn.params[0].name: (struct_oid, 0), fn.params[1].name: val}
-            try:
-                got_ret = ev.execute(p_env)
-                got_len = ev.read_u64(struct_oid, 8)
-                got_cap = ev.read_u64(struct_oid, 16)
-            except (_PoisonError, _UnreachablePanic, _UnsupportedExec) as exc:
-                msg = f"buf_append boundary {label} failed: {exc}"
-                violations.append(msg)
-                obligations.append(ObligationRecord("behavior", "violated", label, msg))
-                checks.append({"case": label, "passed": False, "error": str(exc)})
-                continue
-            write_ok = True
-            if exp_write is not None:
-                w_idx, w_val = exp_write
-                write_ok = ev.mem[buf_oid].data[w_idx] == w_val
-            ok = (got_ret == exp_ret) and (got_len == exp_len) and (got_cap == cap) and write_ok
-            checks.append({
-                "case": label,
-                "expected_ret": exp_ret,
-                "actual_ret": got_ret,
-                "expected_len": exp_len,
-                "actual_len": got_len,
-                "write_ok": write_ok,
-                "passed": ok,
-            })
-            if not ok:
-                msg = (
-                    f"buf_append mismatch on {label}: expected (ret={exp_ret}, len={exp_len}, write_ok=True), "
-                    f"got (ret={got_ret}, len={got_len}, cap={got_cap}, write_ok={write_ok})"
-                )
-                violations.append(msg)
-                obligations.append(ObligationRecord("behavior", "violated", label, msg))
+    try:
+        paths = explore_symbolic_cfg(module, fn, spec)
+    except SymbolicUnsupportedError as exc:
+        msg = f"symbolic CFG exploration unsupported: {exc}"
+        unsupported.append(msg)
+        obligations.append(ObligationRecord("behavior", "unsupported", fn.name, msg))
+        return summary
+    except SymbolicViolationError as exc:
+        msg = f"symbolic CFG exploration violated: {exc}"
+        violations.append(msg)
+        obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
+        return summary
 
-    if not violations and checks:
-        obligations.append(
-            ObligationRecord(
-                "behavior",
-                "discharged",
-                spec.function_name,
-                f"LLVM IR execution matches {spec.behavior_kind} semantics across all {len(checks)} empty/boundary states",
-                justified_by="exact LLVM IR CFG evaluator with poison/UB/alignment checks",
+    summary.paths_explored = len(paths)
+
+    # Reject ANY reachable panic or unreachable path on admitted inputs!
+    for p in paths:
+        if p.outcome in {"panic", "unreachable"}:
+            msg = (
+                f"admitted path reaches {p.outcome}"
+                + (f" (@{p.panic_callee})" if p.panic_callee else "")
+                + f" under path conditions {p.path_conds}"
             )
-        )
-    return checks
+            violations.append(msg)
+            obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
 
+    ret_paths = [p for p in paths if p.outcome == "return"]
+    if not ret_paths:
+        msg = "function has no reachable return paths"
+        violations.append(msg)
+        obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
+        return summary
+
+    # 1. scalar_convert_add
+    if spec.behavior_kind == "scalar_convert_add":
+        expected_sym = SymCast("zext", 32, 64, SymBinOp("add", 32, SymParam(0, "a", 32), SymParam(1, "b", 32)))
+        summary.source_sexpr_antt = sym_expr_to_antt(expected_sym)
+        try:
+            folded = combine_scalar_paths_to_sym(ret_paths, 64)
+            summary.extracted_sexpr_antt = sym_expr_to_antt(folded)
+        except (SymbolicUnsupportedError, SymbolicViolationError) as exc:
+            msg = f"failed to extract scalar_convert_add symbolic expression: {exc}"
+            unsupported.append(msg)
+            obligations.append(ObligationRecord("behavior", "unsupported", fn.name, msg))
+            return summary
+
+        if any(p.writes for p in ret_paths):
+            msg = "scalar_convert_add performs unexpected memory writes"
+            violations.append(msg)
+            obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
+        elif not sym_expr_structurally_equiv(folded, expected_sym):
+            msg = f"scalar_convert_add symbolic mismatch: LLVM computes {summary.extracted_sexpr_antt}, expected {summary.source_sexpr_antt}"
+            violations.append(msg)
+            obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
+        else:
+            obligations.append(
+                ObligationRecord(
+                    "behavior",
+                    "discharged",
+                    fn.name,
+                    f"path-complete symbolic refinement verified across {len(ret_paths)} path(s): {summary.extracted_sexpr_antt}",
+                    justified_by="acyclic symbolic CFG equivalence to source wrapping add + zext",
+                )
+            )
+        return summary
+
+    # 2. shared_scalar_unit (C++ #15 or Rust #197 validated shared schema unit!)
+    if spec.behavior_kind == "shared_scalar_unit":
+        if spec.source_unit is None:
+            msg = "shared_scalar_unit requires spec.source_unit"
+            unsupported.append(msg)
+            obligations.append(ObligationRecord("behavior", "unsupported", fn.name, msg))
+            return summary
+        try:
+            expected_sym = lower_shared_unit_body_to_sym(spec.source_unit)
+            summary.source_sexpr_antt = sym_expr_to_antt(expected_sym)
+            ret_bits = _bit_width(spec.return_type) or 64
+            folded = combine_scalar_paths_to_sym(ret_paths, ret_bits)
+            summary.extracted_sexpr_antt = sym_expr_to_antt(folded)
+        except (SymbolicUnsupportedError, SymbolicViolationError) as exc:
+            msg = f"shared_scalar_unit symbolic lowering/extraction unsupported: {exc}"
+            unsupported.append(msg)
+            obligations.append(ObligationRecord("behavior", "unsupported", fn.name, msg))
+            return summary
+
+        if any(p.writes for p in ret_paths):
+            msg = "shared_scalar_unit performs unexpected memory writes"
+            violations.append(msg)
+            obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
+        elif not sym_expr_structurally_equiv(folded, expected_sym):
+            msg = (
+                f"shared_scalar_unit symbolic mismatch: LLVM computes {summary.extracted_sexpr_antt}, "
+                f"source MIR computes {summary.source_sexpr_antt}"
+            )
+            violations.append(msg)
+            obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
+        else:
+            obligations.append(
+                ObligationRecord(
+                    "behavior",
+                    "discharged",
+                    fn.name,
+                    f"shared_scalar_unit path-complete symbolic match across {len(ret_paths)} path(s)",
+                    justified_by="acyclic symbolic CFG equivalence to validated shared MIR body",
+                )
+            )
+        return summary
+
+    # 3. slice_lookup
+    if spec.behavior_kind == "slice_lookup":
+        if len(ret_paths) != 2:
+            msg = f"slice_lookup expected exactly 2 symbolic return paths (in-bounds/OOB), found {len(ret_paths)}"
+            violations.append(msg)
+            obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
+            return summary
+        if any(p.writes for p in ret_paths):
+            msg = "slice_lookup must be read-only (found memory writes)"
+            violations.append(msg)
+            obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
+            return summary
+
+        expected_load = SymCast("zext", 8, 32, SymByteLoad("param:0", SymParam(2, "idx", 64)))
+        in_bounds_path: SymPath | None = None
+        oob_path: SymPath | None = None
+        for p in ret_paths:
+            if p.return_val is not None and sym_expr_structurally_equiv(p.return_val, expected_load):
+                in_bounds_path = p
+            elif isinstance(p.return_val, SymConst):
+                oob_path = p
+
+        if in_bounds_path is None or oob_path is None:
+            msg = f"slice_lookup paths do not match (byte load + OOB sentinel): {[p.return_val for p in ret_paths]}"
+            violations.append(msg)
+            obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
+            return summary
+
+        assert isinstance(oob_path.return_val, SymConst)
+        summary.extracted_oob_sentinel = oob_path.return_val.value
+
+        # Check the exact guard predicate on the in-bounds path
+        guard_cmps = [c for c in in_bounds_path.path_conds if isinstance(c, SymICmp)]
+        if len(guard_cmps) != 1:
+            msg = f"slice_lookup in-bounds path must have single bounds icmp, found {in_bounds_path.path_conds}"
+            violations.append(msg)
+            obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
+            return summary
+        g = guard_cmps[0]
+        p_idx = SymParam(2, "idx", 64)
+        p_len = SymParam(1, "len", 64)
+        if g.lhs == p_idx and g.rhs == p_len:
+            summary.extracted_cmp_pred = g.pred
+        elif g.lhs == p_len and g.rhs == p_idx:
+            flip = {"ult": "ugt", "ugt": "ult", "ule": "uge", "uge": "ule", "eq": "eq", "ne": "ne"}
+            summary.extracted_cmp_pred = flip.get(g.pred, "other")
+        else:
+            summary.extracted_cmp_pred = "other"
+
+        if summary.extracted_cmp_pred != "ult":
+            msg = f"slice_lookup bounds check predicate is {summary.extracted_cmp_pred!r}, expected 'ult' (idx < len)"
+            violations.append(msg)
+            obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
+        if summary.extracted_oob_sentinel != 0xFFFFFFFF:
+            msg = f"slice_lookup OOB sentinel is {summary.extracted_oob_sentinel}, expected 4294967295 (-1)"
+            violations.append(msg)
+            obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
+        if not violations:
+            obligations.append(
+                ObligationRecord(
+                    "behavior",
+                    "discharged",
+                    fn.name,
+                    "path-complete symbolic slice_lookup verified (pred=ult, load=zext(ptr[idx]), oob=-1)",
+                    justified_by="acyclic symbolic CFG equivalence on both in-bounds and OOB paths",
+                )
+            )
+        return summary
+
+    # 4. buffer_append
+    if spec.behavior_kind == "buffer_append":
+        if len(ret_paths) != 2:
+            msg = f"buf_append expected exactly 2 symbolic return paths (append/full), found {len(ret_paths)}"
+            violations.append(msg)
+            obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
+            return summary
+
+        append_path: SymPath | None = None
+        full_path: SymPath | None = None
+        for p in ret_paths:
+            if isinstance(p.return_val, SymConst) and (p.return_val.value & 1) == 1:
+                append_path = p
+            elif isinstance(p.return_val, SymConst) and (p.return_val.value & 1) == 0:
+                full_path = p
+            elif p.return_val is not None and p.writes:
+                # e.g. `ret i1 %_3` where `%_3` is the branch condition (True on append_path!)
+                if p.return_val in p.path_conds:
+                    append_path = p
+            elif p.return_val is not None and not p.writes:
+                from .symbolic import sym_negate
+                if sym_negate(p.return_val) in p.path_conds:
+                    full_path = p
+
+        if append_path is None or full_path is None:
+            msg = "buf_append return paths do not partition cleanly into append (true) and full (false)"
+            violations.append(msg)
+            obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
+            return summary
+
+        if full_path.writes:
+            msg = "buf_append full/false path performs unexpected memory writes"
+            violations.append(msg)
+            obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
+
+        # Inspect guard icmp on append_path to extract ACTUAL role-bound len/cap offsets & predicate!
+        guard_cmps = [c for c in append_path.path_conds if isinstance(c, SymICmp)]
+        if len(guard_cmps) != 1:
+            msg = f"buf_append append path must have single capacity guard icmp, found {append_path.path_conds}"
+            violations.append(msg)
+            obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
+            return summary
+        g = guard_cmps[0]
+        summary.extracted_cmp_pred = g.pred
+        if isinstance(g.lhs, SymFieldLoad) and g.lhs.region == "param:0":
+            summary.observed_field_roles["len_read"] = g.lhs.offset
+        if isinstance(g.rhs, SymFieldLoad) and g.rhs.region == "param:0":
+            summary.observed_field_roles["cap_read"] = g.rhs.offset
+
+        # Inspect writes on append_path (must be 1 byte write to *ptr[len] and 1 field write len' = len + 1)
+        byte_writes = [w for w in append_path.writes if w.kind == "byte"]
+        field_writes = [w for w in append_path.writes if w.kind == "field"]
+
+        if len(byte_writes) != 1 or len(field_writes) != 1:
+            msg = (
+                f"buf_append append path expected 1 byte write + 1 field write, "
+                f"found {len(byte_writes)} byte write(s) and {len(field_writes)} field write(s)"
+            )
+            violations.append(msg)
+            obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
+            return summary
+
+        bw = byte_writes[0]
+        fw = field_writes[0]
+
+        # Extract ptr_read offset from bw.region ("field_ptr:param:0@<off>")
+        m_ptr_reg = re.fullmatch(r"field_ptr:param:0@(\d+)", bw.region)
+        if m_ptr_reg:
+            summary.observed_field_roles["ptr_read"] = int(m_ptr_reg.group(1))
+        if isinstance(fw.offset, SymConst):
+            summary.observed_field_roles["len_write"] = fw.offset.value
+
+        # Extract increment opcode from fw.value
+        if isinstance(fw.value, SymBinOp):
+            summary.extracted_inc_op = fw.value.op
+        else:
+            summary.extracted_inc_op = "other"
+
+        # Validate every role-bound offset, predicate, written byte, and increment semantics!
+        if summary.observed_field_roles.get("ptr_read") != 0:
+            msg = f"buf_append ptr field read offset is {summary.observed_field_roles.get('ptr_read')}, expected 0"
+            violations.append(msg)
+            obligations.append(ObligationRecord("layout", "violated", fn.name, msg))
+        if summary.observed_field_roles.get("len_read") != 8:
+            msg = f"buf_append len field read offset is {summary.observed_field_roles.get('len_read')}, expected 8"
+            violations.append(msg)
+            obligations.append(ObligationRecord("layout", "violated", fn.name, msg))
+        if summary.observed_field_roles.get("cap_read") != 16:
+            msg = f"buf_append cap field read offset is {summary.observed_field_roles.get('cap_read')}, expected 16"
+            violations.append(msg)
+            obligations.append(ObligationRecord("layout", "violated", fn.name, msg))
+        if summary.observed_field_roles.get("len_write") != 8:
+            msg = f"buf_append len field write offset is {summary.observed_field_roles.get('len_write')}, expected 8"
+            violations.append(msg)
+            obligations.append(ObligationRecord("layout", "violated", fn.name, msg))
+
+        if summary.extracted_cmp_pred != "ult":
+            msg = f"buf_append capacity check predicate is {summary.extracted_cmp_pred!r}, expected 'ult'"
+            violations.append(msg)
+            obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
+
+        expected_len_sym = SymFieldLoad("param:0", 8, 64)
+        expected_val_sym = SymParam(1, "val", 8)
+        expected_inc_sym = SymBinOp("add", 64, expected_len_sym, SymConst(1, 64))
+
+        if not sym_expr_structurally_equiv(bw.offset, expected_len_sym):
+            msg = f"buf_append byte write offset {bw.offset} does not match ByteBuf.len"
+            violations.append(msg)
+            obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
+        if not sym_expr_structurally_equiv(bw.value, expected_val_sym):
+            msg = f"buf_append byte write value {bw.value} does not match val parameter"
+            violations.append(msg)
+            obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
+        if not sym_expr_structurally_equiv(fw.value, expected_inc_sym):
+            msg = f"buf_append updated len {fw.value} does not match len + 1"
+            violations.append(msg)
+            obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
+
+        if not violations:
+            obligations.append(
+                ObligationRecord(
+                    "behavior",
+                    "discharged",
+                    fn.name,
+                    "path-complete symbolic buf_append verified (ptr@0, len@8, cap@16, pred=ult, len'=len+1)",
+                    justified_by="acyclic symbolic CFG equivalence on both append and full paths",
+                )
+            )
+        return summary
+
+    return summary
+
+
+# ---------------------------------------------------------------------------
+# Main Entry Point: check_correspondence
+# ---------------------------------------------------------------------------
 
 def check_correspondence(
     source_spec: SourceFunctionSpec,
@@ -893,10 +1068,29 @@ def check_correspondence(
     extraction_receipt: dict[str, Any] | None = None,
     dual_kernel_replay: str = "not-run",
 ) -> CorrespondenceResult:
-    """Check formal MIR/source-to-LLVM-IR correspondence (fail-closed)."""
+    """Check path-complete, fail-closed MIR/source-to-LLVM-IR correspondence."""
     obligations: list[ObligationRecord] = []
     violations: list[str] = []
     unsupported: list[str] = []
+
+    # 0. Module-level fail-closed checks (module asm, aliases, unsupported types, mutable globals)
+    if llvm_module.module_asm:
+        msg = f"module-level inline assembly is unsupported: {llvm_module.module_asm[0]}"
+        unsupported.append(msg)
+        obligations.append(ObligationRecord("intrinsic", "unsupported", "module", msg))
+    if llvm_module.aliases:
+        msg = f"LLVM global aliases/ifuncs are unsupported: {sorted(llvm_module.aliases)}"
+        unsupported.append(msg)
+        obligations.append(ObligationRecord("layout", "unsupported", "module", msg))
+    if llvm_module.unsupported_module_items:
+        msg = f"unsupported LLVM module type/item(s): {list(llvm_module.unsupported_module_items)}"
+        unsupported.append(msg)
+        obligations.append(ObligationRecord("layout", "unsupported", "module", msg))
+    for gname, ginfo in sorted(llvm_module.globals.items()):
+        if not (source_spec.language == "rust" and ginfo.get("is_private_const")):
+            msg = f"unsupported module global @{gname}"
+            unsupported.append(msg)
+            obligations.append(ObligationRecord("layout", "unsupported", f"@{gname}", msg))
 
     # 1. Extraction receipt & profile binding check
     if extraction_receipt is not None:
@@ -948,7 +1142,7 @@ def check_correspondence(
                 )
             )
 
-    # 3. Struct layout checks for any named structs declared in the LLVM module
+    # 3. Struct & enum discriminant layout checks
     if llvm_module.datalayout is not None:
         for sspec in source_spec.struct_layouts:
             for llvm_ty_name in sspec.llvm_type_names:
@@ -960,9 +1154,9 @@ def check_correspondence(
                             llvm_module.named_types,
                         )
                     except DataLayoutError as exc:
-                        msg = f"failed to compute layout for {llvm_ty_name}: {exc}"
-                        violations.append(msg)
-                        obligations.append(ObligationRecord("layout", "violated", llvm_ty_name, msg))
+                        msg = f"unsupported layout for {llvm_ty_name}: {exc}"
+                        unsupported.append(msg)
+                        obligations.append(ObligationRecord("layout", "unsupported", llvm_ty_name, msg))
                         continue
                     expected_offsets = tuple(f.offset_bytes for f in sspec.fields)
                     if (
@@ -987,7 +1181,6 @@ def check_correspondence(
                                 justified_by="LLVM DataLayout struct computation matches source layout",
                             )
                         )
-                    # Validate enum discriminant encoding if declared on this layout
                     if sspec.discriminant is not None:
                         disc = sspec.discriminant
                         resolved_struct = llvm_module.named_types[llvm_ty_name]
@@ -1020,7 +1213,7 @@ def check_correspondence(
                                     )
                                 )
 
-    # 4. Function presence, calling convention, signature & parameter/return ABI attributes
+    # 4. Function presence, variadic, unsupported types, calling convention, signature, attributes
     fn = llvm_module.functions.get(source_spec.function_name)
     if fn is None:
         msg = f"function @{source_spec.function_name} not defined in LLVM module"
@@ -1032,20 +1225,27 @@ def check_correspondence(
             extracted_facts=None, boundary_checks=[], dual_kernel_replay=dual_kernel_replay,
         )
 
+    if fn.is_variadic:
+        msg = f"variadic function @{fn.name}(...) is unsupported"
+        unsupported.append(msg)
+        obligations.append(ObligationRecord("abi", "unsupported", fn.name, msg))
+
+    if fn.unsupported_types:
+        msg = f"function @{fn.name} uses unsupported LLVM type(s): {list(fn.unsupported_types)}"
+        unsupported.append(msg)
+        obligations.append(ObligationRecord("abi", "unsupported", fn.name, msg))
+
     if fn.calling_conv != source_spec.calling_conv:
         msg = f"calling convention mismatch: LLVM has {fn.calling_conv!r}, expected {source_spec.calling_conv!r}"
         violations.append(msg)
         obligations.append(ObligationRecord("abi", "violated", fn.name, msg))
 
-    if fn.return_type.format() != source_spec.return_type:
+    if fn.return_type.format() != source_spec.return_type and not fn.unsupported_types:
         msg = f"return type mismatch: LLVM has {fn.return_type.format()!r}, expected {source_spec.return_type!r}"
         violations.append(msg)
         obligations.append(ObligationRecord("abi", "violated", fn.name, msg))
 
-    if fn.has_return_attr("noundef") and not source_spec.return_noundef:
-        msg = "unjustified return `noundef` attribute not guaranteed by source contract"
-        violations.append(msg)
-        obligations.append(ObligationRecord("abi", "violated", f"{fn.name}.ret", msg))
+    _check_return_attrs(fn, source_spec, obligations, violations)
 
     if len(fn.params) != len(source_spec.parameters):
         msg = f"parameter count mismatch: LLVM has {len(fn.params)}, expected {len(source_spec.parameters)}"
@@ -1058,73 +1258,20 @@ def check_correspondence(
         )
 
     observed_param_attrs: list[tuple[str, tuple[str, ...]]] = []
+    observed_alignments: list[tuple[str, int, int]] = []
     ptr_origins: dict[str, _PtrOrigin] = {}
-    observed_struct_align = 8
-    observed_elem_align = 1
 
     for idx, (llvm_p, spec_p) in enumerate(zip(fn.params, source_spec.parameters)):
-        observed_param_attrs.append((llvm_p.name, tuple(f"{a.name}({a.value})" if a.value else a.name for a in llvm_p.attrs)))
-        if llvm_p.ty.format() != spec_p.llvm_type:
+        observed_param_attrs.append(
+            (llvm_p.name, tuple(f"{a.name}({a.value})" if a.value else a.name for a in llvm_p.attrs))
+        )
+        if llvm_p.ty.format() != spec_p.llvm_type and not fn.unsupported_types:
             msg = f"param {idx} ({llvm_p.name}) type {llvm_p.ty.format()!r} != expected {spec_p.llvm_type!r}"
             violations.append(msg)
             obligations.append(ObligationRecord("abi", "violated", llvm_p.name, msg))
 
-        # Check every UB-introducing parameter attribute against source preconditions!
-        p_align = llvm_p.attr_int("align")
-        if p_align is not None:
-            if spec_p.points_to_struct:
-                observed_struct_align = max(observed_struct_align, p_align)
-            elif spec_p.element_align is not None:
-                observed_elem_align = max(observed_elem_align, p_align)
-            if spec_p.guaranteed_align is None or not alignment_divides(spec_p.guaranteed_align, p_align):
-                msg = (
-                    f"unjustified parameter align {p_align} on {llvm_p.name}: "
-                    f"source guarantees align {spec_p.guaranteed_align}"
-                )
-                violations.append(msg)
-                obligations.append(ObligationRecord("alignment", "violated", llvm_p.name, msg))
-            else:
-                obligations.append(
-                    ObligationRecord(
-                        "alignment",
-                        "discharged",
-                        llvm_p.name,
-                        f"param align {p_align} divides guaranteed align {spec_p.guaranteed_align}",
-                        justified_by=f"source contract guarantees align >= {spec_p.guaranteed_align}",
-                    )
-                )
+        _check_param_attrs(llvm_p, spec_p, observed_alignments, obligations, violations)
 
-        if llvm_p.has_attr("nonnull") and not spec_p.nonnull:
-            msg = f"unjustified `nonnull` attribute on parameter {llvm_p.name}"
-            violations.append(msg)
-            obligations.append(ObligationRecord("abi", "violated", llvm_p.name, msg))
-
-        if llvm_p.has_attr("noalias") and not spec_p.noalias:
-            msg = f"unjustified `noalias` attribute on parameter {llvm_p.name} (not guaranteed exclusive by source)"
-            violations.append(msg)
-            obligations.append(ObligationRecord("abi", "violated", llvm_p.name, msg))
-
-        deref = llvm_p.attr_int("dereferenceable")
-        if deref is not None:
-            if spec_p.dereferenceable_bytes is None or deref > spec_p.dereferenceable_bytes:
-                msg = (
-                    f"unjustified `dereferenceable({deref})` on {llvm_p.name}: "
-                    f"source guarantees {spec_p.dereferenceable_bytes}"
-                )
-                violations.append(msg)
-                obligations.append(ObligationRecord("abi", "violated", llvm_p.name, msg))
-
-        if llvm_p.has_attr("noundef") and not spec_p.noundef:
-            msg = f"unjustified `noundef` attribute on parameter {llvm_p.name}"
-            violations.append(msg)
-            obligations.append(ObligationRecord("abi", "violated", llvm_p.name, msg))
-
-        if llvm_p.has_attr("readonly") and not spec_p.readonly:
-            msg = f"inconsistent `readonly` attribute on mutable parameter {llvm_p.name}"
-            violations.append(msg)
-            obligations.append(ObligationRecord("abi", "violated", llvm_p.name, msg))
-
-        # Seed pointer provenance map
         if llvm_p.ty.kind == "ptr":
             role = "struct_ptr" if spec_p.points_to_struct else "buffer_data"
             ptr_origins[llvm_p.name] = _PtrOrigin(
@@ -1150,12 +1297,13 @@ def check_correspondence(
             unsupported.append(msg)
             obligations.append(ObligationRecord("inlining", "unsupported", frag, msg))
 
-    # 6. Instruction-by-instruction verification (flags, GEPs, offsets, alignments, intrinsics, calls, provenance)
+    # 6. Instruction-by-instruction static audit across ALL basic blocks (including untaken branches!)
     dl = llvm_module.datalayout
     observed_field_offsets: set[int] = set()
     observed_add_flags: set[str] = set()
+    observed_arith_flags: list[tuple[str, str, int, tuple[str, ...]]] = []
     observed_gep_flags: set[str] = set()
-    # Track what pointer origin is stored into a local stack slot (for -O0 Clang alloca/store/load chains)
+    has_forbidden_flag = False
     stack_slot_stored_origin: dict[str, _PtrOrigin] = {}
     stack_struct_field_origin: dict[tuple[str, int], _PtrOrigin] = {}
 
@@ -1163,22 +1311,102 @@ def check_correspondence(
         for inst in bb.instructions:
             loc = f"{fn.name}:{bb.label}:{inst.dest or inst.opcode}"
 
+            # 6a. Statically reject undef/poison operands anywhere in the function!
+            bad_tok = _scan_static_undef_poison(inst)
+            if bad_tok is not None:
+                msg = f"static `{bad_tok}` operand forbidden at {loc}: {inst.raw}"
+                violations.append(msg)
+                obligations.append(ObligationRecord("overflow", "violated", loc, msg))
+
+            # 6b. Check instruction-level UB/aliasing metadata
+            _check_instruction_metadata(inst, loc, source_spec, obligations, violations)
+
             if inst.opcode not in SUPPORTED_OPCODES:
                 msg = f"unsupported LLVM instruction opcode {inst.opcode!r}: {inst.raw}"
                 unsupported.append(msg)
                 obligations.append(ObligationRecord("intrinsic", "unsupported", loc, msg))
                 continue
 
-            # Track local alloca
+            # 6c. Strict landingpad validation
+            if inst.opcode == "landingpad":
+                if not _is_valid_rust_terminate_landingpad(bb, source_spec):
+                    msg = f"unsupported landingpad block {bb.label!r}: only unreachable Rust panic_cannot_unwind filter is permitted"
+                    unsupported.append(msg)
+                    obligations.append(ObligationRecord("call", "unsupported", loc, msg))
+                continue
+
+            # 6d. Check icmp samesign and zext nneg poison flags
+            if inst.opcode == "icmp" and "samesign" in inst.flags:
+                has_forbidden_flag = True
+                msg = f"unjustified `icmp samesign` poison flag at {loc}"
+                violations.append(msg)
+                obligations.append(ObligationRecord("overflow", "violated", loc, msg))
+                continue
+
+            if inst.opcode == "zext" and "nneg" in inst.flags:
+                has_forbidden_flag = True
+                msg = f"unjustified `zext nneg` poison flag at {loc}"
+                violations.append(msg)
+                obligations.append(ObligationRecord("overflow", "violated", loc, msg))
+                continue
+
+            # 6e. Propagate pointer provenance through bitcast / select / phi
+            if inst.opcode == "bitcast":
+                src = inst.operands.get("value", "")
+                if src in ptr_origins:
+                    ptr_origins[inst.dest] = ptr_origins[src]
+                continue
+
+            if inst.opcode == "select":
+                if inst.operands.get("type", "").strip() == "ptr":
+                    o_t = ptr_origins.get(inst.operands.get("true_value", ""))
+                    o_f = ptr_origins.get(inst.operands.get("false_value", ""))
+                    if o_t is not None and o_f is not None:
+                        ptr_origins[inst.dest] = _PtrOrigin(
+                            role=o_t.role if o_t.role == o_f.role else "unknown",
+                            base_name=o_t.base_name,
+                            offset_bytes=o_t.offset_bytes if o_t.offset_bytes == o_f.offset_bytes else None,
+                            guaranteed_align=min(o_t.guaranteed_align, o_f.guaranteed_align),
+                            struct_name=o_t.struct_name if o_t.struct_name == o_f.struct_name else None,
+                        )
+                continue
+
+            if inst.opcode == "phi":
+                if inst.operands.get("type", "").strip() == "ptr":
+                    inc_origins = [ptr_origins.get(inc["value"]) for inc in inst.operands.get("incoming", [])]
+                    if inc_origins and all(o is not None for o in inc_origins):
+                        first = inc_origins[0]
+                        assert first is not None
+                        ptr_origins[inst.dest] = _PtrOrigin(
+                            role=first.role if all(o.role == first.role for o in inc_origins if o) else "unknown",
+                            base_name=first.base_name,
+                            offset_bytes=first.offset_bytes if all(o.offset_bytes == first.offset_bytes for o in inc_origins if o) else None,
+                            guaranteed_align=min(o.guaranteed_align for o in inc_origins if o),
+                            struct_name=first.struct_name if all(o.struct_name == first.struct_name for o in inc_origins if o) else None,
+                        )
+                continue
+
+            # 6f. alloca (respecting element count!)
             if inst.opcode == "alloca" and dl is not None:
                 try:
                     alloc_ty = parse_llvm_type(inst.operands["type"])
                     alloc_layout = compute_type_layout(alloc_ty, dl, llvm_module.named_types)
                 except DataLayoutError as exc:
-                    msg = f"unresolvable alloca type: {exc}"
-                    violations.append(msg)
-                    obligations.append(ObligationRecord("layout", "violated", loc, msg))
+                    msg = f"unsupported alloca type at {loc}: {exc}"
+                    unsupported.append(msg)
+                    obligations.append(ObligationRecord("layout", "unsupported", loc, msg))
                     continue
+                count_spec = inst.operands.get("count")
+                elem_count = 1
+                if count_spec is not None:
+                    parts = count_spec.strip().split()
+                    if len(parts) == 2 and re.fullmatch(r"\d+", parts[1]):
+                        elem_count = int(parts[1])
+                    else:
+                        msg = f"dynamic alloca count ({count_spec!r}) is unsupported at {loc}"
+                        unsupported.append(msg)
+                        obligations.append(ObligationRecord("layout", "unsupported", loc, msg))
+                        continue
                 align = inst.operands["align"] or alloc_layout.abi_align_bytes
                 s_spec = source_spec.struct_by_name(inst.operands["type"])
                 ptr_origins[inst.dest] = _PtrOrigin(
@@ -1187,10 +1415,10 @@ def check_correspondence(
                     offset_bytes=0,
                     guaranteed_align=align,
                     struct_name=s_spec.name if s_spec else None,
-                    alloc_size=alloc_layout.size_bytes,
+                    alloc_size=alloc_layout.size_bytes * elem_count,
                 )
 
-            # Check getelementptr offsets, struct fields, and inbounds/nuw justification
+            # 6g. getelementptr
             elif inst.opcode == "getelementptr" and dl is not None:
                 for f in inst.flags:
                     observed_gep_flags.add(f)
@@ -1201,20 +1429,20 @@ def check_correspondence(
                     idx_pairs = [(parse_llvm_type(x["type"]), x["value"]) for x in inst.operands["indices"]]
                     gep_res = compute_gep_offset(base_ty, idx_pairs, dl, llvm_module.named_types)
                 except DataLayoutError as exc:
-                    msg = f"malformed GEP layout calculation: {exc}"
-                    violations.append(msg)
-                    obligations.append(ObligationRecord("gep", "violated", loc, msg))
+                    msg = f"unsupported GEP type/layout at {loc}: {exc}"
+                    unsupported.append(msg)
+                    obligations.append(ObligationRecord("gep", "unsupported", loc, msg))
                     continue
 
-                if origin is None:
-                    msg = f"GEP on pointer {base_ptr_name!r} with unknown provenance"
+                if origin is None or origin.role == "unknown":
+                    msg = f"GEP on pointer {base_ptr_name!r} with unknown provenance at {loc}"
                     unsupported.append(msg)
                     obligations.append(ObligationRecord("provenance", "unsupported", loc, msg))
                     continue
 
                 gep_rule = _match_gep_rule(source_spec.gep_rules, origin.role)
                 if gep_rule is None:
-                    msg = f"GEP on role {origin.role!r} has no source correspondence rule"
+                    msg = f"GEP on role {origin.role!r} has no source correspondence rule at {loc}"
                     violations.append(msg)
                     obligations.append(ObligationRecord("gep", "violated", loc, msg))
                     continue
@@ -1261,8 +1489,7 @@ def check_correspondence(
                                     "gep",
                                     "discharged",
                                     loc,
-                                    f"struct field {s_spec.name if s_spec else '?'}.{field_spec.name if field_spec else '?'} "
-                                    f"at offset {total_off}",
+                                    f"struct field {s_spec.name if s_spec else '?'}.{field_spec.name if field_spec else '?'} at offset {total_off}",
                                     justified_by=gep_rule.inbounds_justified_by,
                                 )
                             )
@@ -1283,12 +1510,11 @@ def check_correspondence(
                             alloc_size=origin.alloc_size,
                         )
                 else:
-                    # Dynamic GEP (slice/buffer indexing)
                     if not gep_rule.allow_dynamic_index:
                         msg = f"unexpected dynamic GEP on role {origin.role!r} at {loc}"
                         violations.append(msg)
                         obligations.append(ObligationRecord("gep", "violated", loc, msg))
-                    strides = {stride for _, stride in gep_res.dynamic_terms}
+                    strides = {stride for _, _, stride in gep_res.dynamic_terms}
                     if strides != {gep_rule.element_stride_bytes}:
                         msg = (
                             f"dynamic GEP stride {sorted(strides)} != expected element stride "
@@ -1313,103 +1539,126 @@ def check_correspondence(
                         guaranteed_align=gep_rule.element_stride_bytes,
                     )
 
-            # Check load/store alignment and propagate pointer provenance through stack slots
+            # 6h. store (reject volatile/atomic, fail closed if origin is None!)
             elif inst.opcode == "store" and dl is not None:
+                if "volatile" in inst.flags or "atomic" in inst.flags:
+                    msg = f"unsupported {inst.flags} store at {loc}"
+                    unsupported.append(msg)
+                    obligations.append(ObligationRecord("alignment", "unsupported", loc, msg))
+                    continue
                 ptr_name = inst.operands["ptr"]
                 origin = ptr_origins.get(ptr_name)
-                val_ty = parse_llvm_type(inst.operands["value_type"])
-                val_layout = compute_type_layout(val_ty, dl, llvm_module.named_types)
+                if origin is None:
+                    msg = f"store through pointer {ptr_name!r} with unknown provenance at {loc}"
+                    unsupported.append(msg)
+                    obligations.append(ObligationRecord("provenance", "unsupported", loc, msg))
+                    continue
+                try:
+                    val_ty = parse_llvm_type(inst.operands["value_type"])
+                    val_layout = compute_type_layout(val_ty, dl, llvm_module.named_types)
+                except DataLayoutError as exc:
+                    msg = f"unsupported store type at {loc}: {exc}"
+                    unsupported.append(msg)
+                    obligations.append(ObligationRecord("layout", "unsupported", loc, msg))
+                    continue
                 req_align = inst.operands["align"] or val_layout.abi_align_bytes
-                if origin is not None:
-                    if origin.role == "struct_ptr":
-                        observed_struct_align = max(observed_struct_align, req_align)
-                    elif origin.role == "buffer_data":
-                        observed_elem_align = max(observed_elem_align, req_align)
-                    if not alignment_divides(origin.guaranteed_align, req_align):
-                        msg = (
-                            f"unjustified store align {req_align} on {ptr_name} ({origin.role}): "
-                            f"source guarantees align {origin.guaranteed_align}"
+                observed_alignments.append((loc, origin.guaranteed_align, req_align))
+                if not alignment_divides(origin.guaranteed_align, req_align):
+                    msg = (
+                        f"unjustified store align {req_align} on {ptr_name} ({origin.role}): "
+                        f"source guarantees align {origin.guaranteed_align}"
+                    )
+                    violations.append(msg)
+                    obligations.append(ObligationRecord("alignment", "violated", loc, msg))
+                else:
+                    obligations.append(
+                        ObligationRecord(
+                            "alignment",
+                            "discharged",
+                            loc,
+                            f"store align {req_align} divides guaranteed align {origin.guaranteed_align}",
+                            justified_by=f"{origin.role} alignment guarantee",
                         )
-                        violations.append(msg)
-                        obligations.append(ObligationRecord("alignment", "violated", loc, msg))
-                    else:
-                        obligations.append(
-                            ObligationRecord(
-                                "alignment",
-                                "discharged",
-                                loc,
-                                f"store align {req_align} divides guaranteed align {origin.guaranteed_align}",
-                                justified_by=f"{origin.role} alignment guarantee",
-                            )
-                        )
-                    # Propagate pointer provenance stored into stack slot (-O0)
-                    val_name = inst.operands["value"]
-                    if val_ty.kind == "ptr" and val_name in ptr_origins and origin.role == "stack_slot":
-                        if origin.offset_bytes in (None, 0):
-                            stack_slot_stored_origin[origin.base_name] = ptr_origins[val_name]
-                        if origin.offset_bytes is not None:
-                            stack_struct_field_origin[(origin.base_name, origin.offset_bytes)] = ptr_origins[val_name]
+                    )
+                val_name = inst.operands["value"]
+                if val_ty.kind == "ptr" and val_name in ptr_origins and origin.role == "stack_slot":
+                    if origin.offset_bytes in (None, 0):
+                        stack_slot_stored_origin[origin.base_name] = ptr_origins[val_name]
+                    if origin.offset_bytes is not None:
+                        stack_struct_field_origin[(origin.base_name, origin.offset_bytes)] = ptr_origins[val_name]
 
+            # 6i. load (reject volatile/atomic, fail closed if origin is None!)
             elif inst.opcode == "load" and dl is not None:
+                if "volatile" in inst.flags or "atomic" in inst.flags:
+                    msg = f"unsupported {inst.flags} load at {loc}"
+                    unsupported.append(msg)
+                    obligations.append(ObligationRecord("alignment", "unsupported", loc, msg))
+                    continue
                 ptr_name = inst.operands["ptr"]
                 origin = ptr_origins.get(ptr_name)
-                load_ty = parse_llvm_type(inst.operands["type"])
-                load_layout = compute_type_layout(load_ty, dl, llvm_module.named_types)
+                if origin is None:
+                    msg = f"load through pointer {ptr_name!r} with unknown provenance at {loc}"
+                    unsupported.append(msg)
+                    obligations.append(ObligationRecord("provenance", "unsupported", loc, msg))
+                    continue
+                try:
+                    load_ty = parse_llvm_type(inst.operands["type"])
+                    load_layout = compute_type_layout(load_ty, dl, llvm_module.named_types)
+                except DataLayoutError as exc:
+                    msg = f"unsupported load type at {loc}: {exc}"
+                    unsupported.append(msg)
+                    obligations.append(ObligationRecord("layout", "unsupported", loc, msg))
+                    continue
                 req_align = inst.operands["align"] or load_layout.abi_align_bytes
-                if origin is not None:
-                    if origin.role == "struct_ptr":
-                        observed_struct_align = max(observed_struct_align, req_align)
-                    elif origin.role == "buffer_data":
-                        observed_elem_align = max(observed_elem_align, req_align)
-                    if not alignment_divides(origin.guaranteed_align, req_align):
-                        msg = (
-                            f"unjustified load align {req_align} on {ptr_name} ({origin.role}): "
-                            f"source guarantees align {origin.guaranteed_align}"
+                observed_alignments.append((loc, origin.guaranteed_align, req_align))
+                if not alignment_divides(origin.guaranteed_align, req_align):
+                    msg = (
+                        f"unjustified load align {req_align} on {ptr_name} ({origin.role}): "
+                        f"source guarantees align {origin.guaranteed_align}"
+                    )
+                    violations.append(msg)
+                    obligations.append(ObligationRecord("alignment", "violated", loc, msg))
+                else:
+                    obligations.append(
+                        ObligationRecord(
+                            "alignment",
+                            "discharged",
+                            loc,
+                            f"load align {req_align} divides guaranteed align {origin.guaranteed_align}",
+                            justified_by=f"{origin.role} alignment guarantee",
                         )
-                        violations.append(msg)
-                        obligations.append(ObligationRecord("alignment", "violated", loc, msg))
-                    else:
-                        obligations.append(
-                            ObligationRecord(
-                                "alignment",
-                                "discharged",
-                                loc,
-                                f"load align {req_align} divides guaranteed align {origin.guaranteed_align}",
-                                justified_by=f"{origin.role} alignment guarantee",
-                            )
+                    )
+                if load_ty.kind == "ptr":
+                    if origin.role == "stack_slot":
+                        key = (origin.base_name, origin.offset_bytes or 0)
+                        if key in stack_struct_field_origin:
+                            ptr_origins[inst.dest] = stack_struct_field_origin[key]
+                        elif origin.base_name in stack_slot_stored_origin:
+                            ptr_origins[inst.dest] = stack_slot_stored_origin[origin.base_name]
+                    elif origin.role == "struct_ptr":
+                        if origin.offset_bytes == 0:
+                            observed_field_offsets.add(0)
+                        elem_align = 1
+                        for p in source_spec.parameters:
+                            if p.points_to_struct == origin.struct_name and p.element_align:
+                                elem_align = p.element_align
+                        ptr_origins[inst.dest] = _PtrOrigin(
+                            role="buffer_data",
+                            base_name=f"{origin.base_name}.ptr",
+                            offset_bytes=0,
+                            guaranteed_align=elem_align,
                         )
-                    # Propagate loaded pointer provenance
-                    if load_ty.kind == "ptr":
-                        if origin.role == "stack_slot":
-                            key = (origin.base_name, origin.offset_bytes or 0)
-                            if key in stack_struct_field_origin:
-                                ptr_origins[inst.dest] = stack_struct_field_origin[key]
-                            elif origin.base_name in stack_slot_stored_origin:
-                                ptr_origins[inst.dest] = stack_slot_stored_origin[origin.base_name]
-                        elif origin.role == "struct_ptr":
-                            # Loading field 0 (ptr) of ByteBuf yields buffer_data provenance
-                            if origin.offset_bytes == 0:
-                                observed_field_offsets.add(0)
-                            elem_align = 1
-                            for p in source_spec.parameters:
-                                if p.points_to_struct == origin.struct_name and p.element_align:
-                                    elem_align = p.element_align
-                            ptr_origins[inst.dest] = _PtrOrigin(
-                                role="buffer_data",
-                                base_name=f"{origin.base_name}.ptr",
-                                offset_bytes=0,
-                                guaranteed_align=elem_align,
-                            )
 
-            # Check arithmetic / shift / trunc overflow & poison flags!
-            elif inst.opcode in {"add", "sub", "mul", "udiv", "sdiv", "shl", "lshr", "ashr", "trunc", "or"}:
+            # 6j. Overflow & poison flags on arithmetic / shift / trunc
+            elif inst.opcode in {"add", "sub", "mul", "udiv", "sdiv", "urem", "srem", "shl", "lshr", "ashr", "trunc", "or"}:
                 poison_flags = tuple(f for f in inst.flags if f in {"nuw", "nsw", "exact", "disjoint"})
+                width = _bit_width(
+                    inst.operands["dst_type"] if inst.opcode == "trunc" else inst.operands["type"]
+                )
                 if inst.opcode == "add":
                     observed_add_flags.update(poison_flags)
                 if poison_flags:
-                    width = _bit_width(
-                        inst.operands["dst_type"] if inst.opcode == "trunc" else inst.operands["type"]
-                    )
+                    observed_arith_flags.append((loc, inst.opcode, width, poison_flags))
                     rule = _match_arith_rule(source_spec.arithmetic_rules, inst.opcode, width)
                     for flag in poison_flags:
                         allowed = False
@@ -1425,6 +1674,7 @@ def check_correspondence(
                                 allowed = True
                                 reason = rule.justified_by_precondition
                         if not allowed:
+                            has_forbidden_flag = True
                             msg = (
                                 f"unjustified poison/UB flag `{flag}` on `{inst.opcode} i{width}` at {loc}: "
                                 f"source contract permits wrapping or lacks non-overflow precondition"
@@ -1442,12 +1692,17 @@ def check_correspondence(
                                 )
                             )
 
-            # Check calls, intrinsics, inline asm
+            # 6k. Calls, intrinsics, inline asm, operand bundles
             elif inst.opcode in {"call", "invoke"}:
                 if inst.operands.get("is_inline_asm"):
                     msg = f"inline assembly is unsupported at {loc}: {inst.raw}"
                     unsupported.append(msg)
                     obligations.append(ObligationRecord("intrinsic", "unsupported", loc, msg))
+                    continue
+                if inst.operands.get("has_operand_bundles"):
+                    msg = f"call/invoke operand bundles are unsupported at {loc}: {inst.raw}"
+                    unsupported.append(msg)
+                    obligations.append(ObligationRecord("call", "unsupported", loc, msg))
                     continue
                 callee = inst.operands.get("callee", "")
                 if inst.operands.get("is_intrinsic"):
@@ -1467,14 +1722,14 @@ def check_correspondence(
                                 justified_by="explicitly modeled intrinsic allowlist",
                             )
                         )
-                elif _RUST_PANIC_RE.search(callee):
+                elif source_spec.language == "rust" and RUST_PANIC_SYMBOL_RE.match(callee):
                     obligations.append(
                         ObligationRecord(
                             "call",
                             "discharged",
                             loc,
-                            f"debug panic helper @{callee} (checked unreachable on admitted states)",
-                            justified_by="unreachable on all admitted states",
+                            f"Rust core::panicking helper @{callee} (checked unreachable on admitted paths)",
+                            justified_by="proven unreachable on all admitted symbolic paths",
                         )
                     )
                 else:
@@ -1482,9 +1737,8 @@ def check_correspondence(
                     unsupported.append(msg)
                     obligations.append(ObligationRecord("call", "unsupported", loc, msg))
 
-            # Check ptrtoint provenance restriction (only null-check in debug builds)
+            # 6l. ptrtoint (only read-only null check; inttoptr is not in SUPPORTED_OPCODES)
             elif inst.opcode == "ptrtoint":
-                # Verify it is not laundered via inttoptr (inttoptr is already not in SUPPORTED_OPCODES)
                 obligations.append(
                     ObligationRecord(
                         "provenance",
@@ -1495,10 +1749,12 @@ def check_correspondence(
                     )
                 )
 
-    # 7. Exact LLVM IR behavioral boundary checks (empty + max inputs + poison/alignment enforcement)
-    boundary_checks: list[dict[str, Any]] = []
+    # 7. Path-complete symbolic CFG verification (replaces finite-vector-only testing!)
+    sym_summary = _SymbolicVerificationSummary()
     if not unsupported and llvm_module.datalayout is not None:
-        boundary_checks = _run_boundary_checks(llvm_module, fn, source_spec, obligations, violations)
+        sym_summary = _verify_symbolic_behavior(
+            llvm_module, fn, source_spec, obligations, violations, unsupported
+        )
 
     extracted = ExtractedLlvmFacts(
         function_name=fn.name,
@@ -1508,11 +1764,19 @@ def check_correspondence(
         pointer_width_bits=dl.pointer_width_bits if dl else 0,
         pointer_align_bytes=dl.pointer_align_bytes if dl else 0,
         observed_field_offsets=tuple(sorted(observed_field_offsets)),
-        observed_struct_align=observed_struct_align,
-        observed_elem_align=observed_elem_align,
+        observed_field_roles=dict(sym_summary.observed_field_roles),
+        observed_alignments=tuple(observed_alignments),
         observed_add_flags=tuple(sorted(observed_add_flags)),
+        observed_arith_flags=tuple(observed_arith_flags),
         observed_gep_flags=tuple(sorted(observed_gep_flags)),
         observed_param_attrs=tuple(observed_param_attrs),
+        extracted_sexpr_antt=sym_summary.extracted_sexpr_antt,
+        source_sexpr_antt=sym_summary.source_sexpr_antt,
+        extracted_cmp_pred=sym_summary.extracted_cmp_pred,
+        extracted_oob_sentinel=sym_summary.extracted_oob_sentinel,
+        extracted_inc_op=sym_summary.extracted_inc_op,
+        extracted_has_forbidden_flag=has_forbidden_flag,
+        symbolic_paths_explored=sym_summary.paths_explored,
         llvm_function_digest=fn.canonical_digest(),
         llvm_module_raw_sha256=llvm_module.raw_sha256,
     )
@@ -1525,7 +1789,7 @@ def check_correspondence(
         unsupported,
         inlining={"inlined_callees": inlined, "split_fragments": splits},
         extracted_facts=extracted,
-        boundary_checks=boundary_checks,
+        boundary_checks=[{"kind": "path-complete-symbolic-cfg", "paths_explored": sym_summary.paths_explored, "passed": not violations and not unsupported}],
         dual_kernel_replay=dual_kernel_replay,
     )
 
@@ -1549,37 +1813,51 @@ def _finalize(
     else:
         llvm_refinement = "proved"
 
-    # Strict composition: overall_outcome NEVER collapses dual_kernel_replay or violations/unsupported!
     if llvm_refinement in {"violated", "unsupported", "tool-error"}:
         overall = llvm_refinement
     elif dual_kernel_replay == "tool-error":
         overall = "tool-error"
     elif dual_kernel_replay == "proved":
-        # If upstream source_correspondence is proved, overall is proved; otherwise conditional on source edge!
         overall = "proved" if spec.source_correspondence_status == "proved" else "conditional"
     else:
         overall = "unproved"
 
-    payload = {
+    spec_fp = spec.fingerprint()
+    corr_payload = {
         "function_name": spec.function_name,
         "target_id": spec.target_id,
         "language": spec.language,
         "profile_id": spec.profile.profile_id,
+        "spec_fingerprint": spec_fp,
+        "llvm_refinement": llvm_refinement,
+        "llvm_module_raw_sha256": module.raw_sha256,
+        "extracted_facts": extracted_facts.to_dict() if extracted_facts else None,
+    }
+    corr_fp = _canonical_sha256(corr_payload)
+
+    ev_payload = {
+        "function_name": spec.function_name,
+        "target_id": spec.target_id,
+        "language": spec.language,
+        "profile_id": spec.profile.profile_id,
+        "spec_fingerprint": spec_fp,
         "source_correspondence": spec.source_correspondence_status,
         "llvm_refinement": llvm_refinement,
         "dual_kernel_replay": dual_kernel_replay,
         "overall_outcome": overall,
-        "violations": violations,
-        "unsupported_constructs": unsupported,
+        "violations": list(violations),
+        "unsupported_constructs": list(unsupported),
         "llvm_module_raw_sha256": module.raw_sha256,
+        "correspondence_fingerprint": corr_fp,
     }
-    fp = hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    ev_fp = _canonical_sha256(ev_payload)
 
     return CorrespondenceResult(
         function_name=spec.function_name,
         target_id=spec.target_id,
         language=spec.language,
         profile_id=spec.profile.profile_id,
+        spec_fingerprint=spec_fp,
         source_correspondence=spec.source_correspondence_status,
         llvm_refinement=llvm_refinement,
         dual_kernel_replay=dual_kernel_replay,
@@ -1591,5 +1869,6 @@ def _finalize(
         extracted_facts=extracted_facts,
         boundary_checks=tuple(boundary_checks),
         trust_boundary=TRUST_BOUNDARY_ITEMS,
-        evidence_fingerprint=fp,
+        correspondence_fingerprint=corr_fp,
+        evidence_fingerprint=ev_fp,
     )

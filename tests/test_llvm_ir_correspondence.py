@@ -431,14 +431,20 @@ start:
             self.assertFalse(ok, f"{fake_kind} MUST be rejected")
             self.assertIn("cannot establish preservation", reason)
 
-        # Also reject checked llvm_refinement WITHOUT dual_kernel_replay!
+        # Also reject checked llvm_refinement WITHOUT dual_kernel_replay (even with allowlisted kind)!
         res = check_correspondence(scalar_convert_add_spec("rust", "release"), parse_llvm_ir(SAMPLE_SCALAR_O2_LL))
         self.assertEqual(res.llvm_refinement, "proved")
         self.assertEqual(res.dual_kernel_replay, "not-run")
         self.assertEqual(res.overall_outcome, "unproved")
         ok, reason = validate_preservation_evidence(res.to_dict())
         self.assertFalse(ok)
-        self.assertIn("dual_kernel_replay", reason)
+        self.assertIn("checked-llvm-ir-correspondence", reason)
+
+        # Even if evidence_kind is forged to the allowlisted kind without dual_kernel_replay -> rejected!
+        forged = {**res.to_dict(), "evidence_kind": "checked-llvm-ir-correspondence"}
+        ok2, reason2 = validate_preservation_evidence(forged)
+        self.assertFalse(ok2)
+        self.assertIn("overall_outcome", reason2)
 
     def test_negative_untracked_inlined_callee_and_split_fragment(self):
         inlined_ll = SAMPLE_SCALAR_O2_LL.replace(
@@ -465,11 +471,11 @@ entry:
         self.assertEqual(res_split.inlining_and_splitting["split_fragments"], ["buf_append.cold"])
 
     def test_negative_off_by_one_bounds_check(self):
-        # Change `icmp ult` -> `icmp ule` in slice_lookup -> boundary idx == len dereferences OOB!
+        # Change `icmp ult` -> `icmp ule` in slice_lookup -> caught symbolically!
         buggy = SAMPLE_SLICE_O2_LL.replace("icmp ult i64 %2, %1", "icmp ule i64 %2, %1")
         res = check_correspondence(slice_lookup_spec("cpp", "release"), parse_llvm_ir(buggy))
         self.assertEqual(res.llvm_refinement, "violated")
-        self.assertTrue(any("boundary" in v or "mismatch" in v for v in res.violations))
+        self.assertTrue(any("predicate is 'ule'" in v for v in res.violations))
 
     def test_enum_discriminant_layout_positive_and_negative(self):
         enum_layout = StructLayoutSpec(
@@ -643,13 +649,317 @@ class TestSharedSchemaAdapter(unittest.TestCase):
         self.assertEqual(len(spec.arithmetic_rules), 1)
         self.assertEqual(spec.arithmetic_rules[0].overflow_mode, "wrapping")
 
-        # Valid wrapping LLVM IR passes; injected `nuw` is rejected!
+        # Valid wrapping LLVM IR passes; injected `nuw`, `sub`-for-`add`, and `ret poison` ALL fail closed!
         ok_res = check_correspondence(spec, parse_llvm_ir(SAMPLE_SCALAR_O2_LL))
         self.assertEqual(ok_res.llvm_refinement, "proved")
-        bad_res = check_correspondence(
+        bad_nuw = check_correspondence(
             spec, parse_llvm_ir(SAMPLE_SCALAR_O2_LL.replace("add i32", "add nuw i32"))
         )
-        self.assertEqual(bad_res.llvm_refinement, "violated")
+        self.assertEqual(bad_nuw.llvm_refinement, "violated")
+
+        bad_sub = check_correspondence(
+            spec, parse_llvm_ir(SAMPLE_SCALAR_O2_LL.replace("add i32 %b, %a", "sub i32 %a, %b"))
+        )
+        self.assertEqual(bad_sub.llvm_refinement, "violated")
+        self.assertTrue(any("symbolic mismatch" in v for v in bad_sub.violations))
+
+        bad_poison_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+define i64 @scalar_convert_add(i32 noundef %a, i32 noundef %b) {{
+start:
+  ret i64 poison
+}}
+"""
+        bad_poison = check_correspondence(spec, parse_llvm_ir(bad_poison_ll))
+        self.assertEqual(bad_poison.llvm_refinement, "violated")
+        self.assertTrue(any("poison" in v for v in bad_poison.violations))
+
+        # Unknown behavior_kind MUST fail closed as `unsupported` (never `proved`!)
+        unknown_spec = SourceFunctionSpec(**{**spec.__dict__, "behavior_kind": "unmodeled_custom_kind"})
+        res_unknown = check_correspondence(unknown_spec, parse_llvm_ir(SAMPLE_SCALAR_O2_LL))
+        self.assertEqual(res_unknown.llvm_refinement, "unsupported")
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(ProofReplayError):
+                generate_antt_obligations(res_unknown, unknown_spec, tmp, allow_violated_probe=True)
+
+        # If real toolchain is available, replay shared_scalar_unit through BOTH AnTT kernels (positive + sub-negative)!
+        if TOOLCHAIN_AVAILABLE:
+            with tempfile.TemporaryDirectory(prefix="llvm-m2-shared-") as tmp:
+                gen_ok = generate_antt_obligations(ok_res, spec, Path(tmp) / "ok")
+                rec_ok = verify_antt_obligations(gen_ok, container_image=CONTAINER_IMAGE)
+                self.assertEqual(rec_ok.status, "proved")
+                self.assertTrue(rec_ok.axioms_none and rec_ok.holes_zero)
+
+                gen_sub = generate_antt_obligations(bad_sub, spec, Path(tmp) / "sub", allow_violated_probe=True)
+                rec_sub = verify_antt_obligations(gen_sub, container_image=CONTAINER_IMAGE)
+                self.assertEqual(rec_sub.status, "unproved")
+
+
+class TestAdversarialCycle1Regressions(unittest.TestCase):
+    """Dedicated adversarial regression tests for all 6 Cycle 1 review findings."""
+
+    def test_backdoor_branch_and_loop_rejected(self):
+        spec = scalar_convert_add_spec("rust", "release")
+        # 1. Backdoor branch triggering only on a == 12345 (defeats finite test vectors!)
+        backdoor_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+define i64 @scalar_convert_add(i32 noundef %a, i32 noundef %b) {{
+start:
+  %trap = icmp eq i32 %a, 12345
+  br i1 %trap, label %evil, label %normal
+evil:
+  ret i64 999999
+normal:
+  %s = add i32 %a, %b
+  %r = zext i32 %s to i64
+  ret i64 %r
+}}
+"""
+        res_bd = check_correspondence(spec, parse_llvm_ir(backdoor_ll))
+        self.assertEqual(res_bd.llvm_refinement, "violated")
+        self.assertEqual(res_bd.extracted_facts.symbolic_paths_explored, 2)
+
+        # 2. Cyclic CFG (loop) -> rejected fail-closed as `unsupported`!
+        loop_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+define i64 @scalar_convert_add(i32 noundef %a, i32 noundef %b) {{
+start:
+  br label %loop
+loop:
+  br label %loop
+}}
+"""
+        res_loop = check_correspondence(spec, parse_llvm_ir(loop_ll))
+        self.assertEqual(res_loop.llvm_refinement, "unsupported")
+        self.assertTrue(any("loop" in u or "cyclic" in u for u in res_loop.unsupported_constructs))
+
+    def test_volatile_atomic_samesign_nneg_undef_poison_untaken_branch(self):
+        spec_buf = buf_append_spec("rust", "release")
+        # 1. volatile load & atomic store -> unsupported
+        vol_ll = SAMPLE_BUF_RUST_O2_LL.replace("load i64, ptr %0", "load volatile i64, ptr %0")
+        res_vol = check_correspondence(spec_buf, parse_llvm_ir(vol_ll))
+        self.assertEqual(res_vol.llvm_refinement, "unsupported")
+
+        atom_ll = SAMPLE_BUF_RUST_O2_LL.replace("store i8 %val", "store atomic i8 %val")
+        res_atom = check_correspondence(spec_buf, parse_llvm_ir(atom_ll))
+        self.assertEqual(res_atom.llvm_refinement, "unsupported")
+
+        # 2. icmp samesign and zext nneg -> violated
+        samesign_ll = SAMPLE_SLICE_O2_LL.replace("icmp ult", "icmp samesign ult")
+        res_ss = check_correspondence(slice_lookup_spec("cpp", "release"), parse_llvm_ir(samesign_ll))
+        self.assertEqual(res_ss.llvm_refinement, "violated")
+        self.assertTrue(any("samesign" in v for v in res_ss.violations))
+
+        nneg_ll = SAMPLE_SCALAR_O2_LL.replace("zext i32", "zext nneg i32")
+        res_nneg = check_correspondence(scalar_convert_add_spec("rust", "release"), parse_llvm_ir(nneg_ll))
+        self.assertEqual(res_nneg.llvm_refinement, "violated")
+        self.assertTrue(any("nneg" in v for v in res_nneg.violations))
+
+        # 3. static undef/poison on an untaken branch -> violated
+        undef_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+define i64 @scalar_convert_add(i32 noundef %a, i32 noundef %b) {{
+start:
+  br i1 true, label %ok, label %dead
+dead:
+  %u = add i32 %a, undef
+  %ur = zext i32 %u to i64
+  ret i64 %ur
+ok:
+  %s = add i32 %a, %b
+  %r = zext i32 %s to i64
+  ret i64 %r
+}}
+"""
+        res_undef = check_correspondence(scalar_convert_add_spec("rust", "release"), parse_llvm_ir(undef_ll))
+        self.assertEqual(res_undef.llvm_refinement, "violated")
+        self.assertTrue(any("undef" in v for v in res_undef.violations))
+
+        # 4. shl nuw unjustified -> violated
+        shl_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+define i64 @scalar_convert_add(i32 noundef %a, i32 noundef %b) {{
+start:
+  %s = shl nuw i32 %a, %b
+  %r = zext i32 %s to i64
+  ret i64 %r
+}}
+"""
+        res_shl = check_correspondence(scalar_convert_add_spec("rust", "release"), parse_llvm_ir(shl_ll))
+        self.assertEqual(res_shl.llvm_refinement, "violated")
+        self.assertTrue(any("`nuw`" in v for v in res_shl.violations))
+
+    def test_ub_return_attrs_param_attrs_and_metadata_rejected(self):
+        spec_sc = scalar_convert_add_spec("rust", "release")
+        # Tight/false return range(i64 0, 100)
+        bad_ret_range = SAMPLE_SCALAR_O2_LL.replace("range(i64 0, 4294967296)", "range(i64 0, 100)")
+        self.assertEqual(check_correspondence(spec_sc, parse_llvm_ir(bad_ret_range)).llvm_refinement, "violated")
+
+        # Unjustified return nopoison
+        bad_ret_np = SAMPLE_SCALAR_O2_LL.replace("define noundef ", "define noundef nopoison ")
+        self.assertEqual(check_correspondence(spec_sc, parse_llvm_ir(bad_ret_np)).llvm_refinement, "violated")
+
+        # Unjustified param range / nopoison / dead_on_return / initializes
+        for attr in ("range(i32 0, 10)", "nopoison", "dead_on_return", "initializes((0, 4))"):
+            mut = SAMPLE_SCALAR_O2_LL.replace("i32 noundef %a", f"i32 noundef {attr} %a")
+            res = check_correspondence(spec_sc, parse_llvm_ir(mut))
+            self.assertEqual(res.llvm_refinement, "violated", f"expected param attr {attr} to fail closed")
+
+        # Unjustified load/store UB metadata (!range, !nonnull, !noalias, !alias.scope, !align, !dereferenceable)
+        spec_buf = buf_append_spec("rust", "release")
+        for md in ("!range !9", "!nonnull !9", "!noalias !9", "!alias.scope !9", "!align !9", "!dereferenceable !9"):
+            mut = SAMPLE_BUF_RUST_O2_LL.replace("!noundef !5", md, 1)
+            res = check_correspondence(spec_buf, parse_llvm_ir(mut))
+            self.assertEqual(res.llvm_refinement, "violated", f"expected metadata {md} to fail closed")
+
+        # !noundef rejected when source spec does NOT guarantee initialized loads
+        spec_no_noundef = SourceFunctionSpec(**{**spec_buf.__dict__, "loads_guaranteed_noundef": False})
+        self.assertEqual(check_correspondence(spec_no_noundef, parse_llvm_ir(SAMPLE_BUF_RUST_O2_LL)).llvm_refinement, "violated")
+
+    def test_fake_panic_symbol_landingpad_module_asm_variadic_globals_aliases_vectors_bundles(self):
+        spec_sc = scalar_convert_add_spec("rust", "release")
+        # 1. Fake panic helper @evil_panicking_exfil MUST NOT be whitelisted!
+        evil_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+declare void @evil_panicking_exfil()
+define i64 @scalar_convert_add(i32 noundef %a, i32 noundef %b) {{
+start:
+  call void @evil_panicking_exfil()
+  %s = add i32 %a, %b
+  %r = zext i32 %s to i64
+  ret i64 %r
+}}
+"""
+        self.assertEqual(check_correspondence(spec_sc, parse_llvm_ir(evil_ll)).llvm_refinement, "unsupported")
+
+        # 2. Arbitrary landingpad cleanup -> unsupported
+        lp_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+define i64 @scalar_convert_add(i32 noundef %a, i32 noundef %b) {{
+start:
+  %s = add i32 %a, %b
+  %r = zext i32 %s to i64
+  ret i64 %r
+bad_lp:
+  %lp = landingpad {{ ptr, i32 }} cleanup
+  unreachable
+}}
+"""
+        self.assertEqual(check_correspondence(spec_sc, parse_llvm_ir(lp_ll)).llvm_refinement, "unsupported")
+
+        # 3. module asm -> unsupported
+        asm_mod_ll = 'module asm "nop"\n' + SAMPLE_SCALAR_O2_LL
+        self.assertEqual(check_correspondence(spec_sc, parse_llvm_ir(asm_mod_ll)).llvm_refinement, "unsupported")
+
+        # 4. global alias -> unsupported
+        alias_ll = "@sneaky = alias i64 (i32, i32), ptr @scalar_convert_add\n" + SAMPLE_SCALAR_O2_LL
+        self.assertEqual(check_correspondence(spec_sc, parse_llvm_ir(alias_ll)).llvm_refinement, "unsupported")
+
+        # 5. mutable global -> unsupported
+        glob_ll = "@global_counter = global i64 0, align 8\n" + SAMPLE_SCALAR_O2_LL
+        self.assertEqual(check_correspondence(spec_sc, parse_llvm_ir(glob_ll)).llvm_refinement, "unsupported")
+
+        # 6. variadic function `...` -> unsupported
+        var_ll = SAMPLE_SCALAR_O2_LL.replace("i32 noundef %b)", "i32 noundef %b, ...)")
+        self.assertEqual(check_correspondence(spec_sc, parse_llvm_ir(var_ll)).llvm_refinement, "unsupported")
+
+        # 7. vector type `<4 x i32>` -> cleanly returns unsupported (no DataLayoutError crash!)
+        vec_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+define <4 x i32> @scalar_convert_add(i32 noundef %a, i32 noundef %b) {{
+start:
+  ret <4 x i32> zeroinitializer
+}}
+"""
+        self.assertEqual(check_correspondence(spec_sc, parse_llvm_ir(vec_ll)).llvm_refinement, "unsupported")
+
+        # 8. call with operand bundle `[ "deopt"(i32 0) ]` -> parsed non-greedily & rejected as unsupported
+        bundle_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+declare void @llvm.lifetime.start.p0(i64, ptr)
+define i64 @scalar_convert_add(i32 noundef %a, i32 noundef %b) {{
+start:
+  call void @llvm.lifetime.start.p0(i64 4, ptr null) [ "deopt"(i32 0) ]
+  %s = add i32 %a, %b
+  %r = zext i32 %s to i64
+  ret i64 %r
+}}
+"""
+        mod_b = parse_llvm_ir(bundle_ll)
+        call_inst = mod_b.functions["scalar_convert_add"].blocks[0].instructions[0]
+        self.assertTrue(call_inst.operands["has_operand_bundles"])
+        self.assertEqual(len(call_inst.operands["args"]), 2)
+        self.assertEqual(check_correspondence(spec_sc, mod_b).llvm_refinement, "unsupported")
+
+        # 9. unlabeled entry block with named params defaults to "0"
+        unlabeled_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+define i64 @scalar_convert_add(i32 noundef %a, i32 noundef %b) {{
+  %s = add i32 %a, %b
+  %r = zext i32 %s to i64
+  ret i64 %r
+}}
+"""
+        self.assertEqual(parse_llvm_ir(unlabeled_ll).functions["scalar_convert_add"].blocks[0].label, "0")
+
+        # 10. load from unknown provenance (null) -> unsupported (never skips alignment check!)
+        null_load_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+define i64 @scalar_convert_add(i32 noundef %a, i32 noundef %b) {{
+start:
+  %x = load i32, ptr null, align 16
+  %r = zext i32 %x to i64
+  ret i64 %r
+}}
+"""
+        self.assertEqual(check_correspondence(spec_sc, parse_llvm_ir(null_load_ll)).llvm_refinement, "unsupported")
+
+        # 11. dynamic alloca count -> unsupported
+        dyn_alloca_ll = f"""\
+target datalayout = "{X86_64_LINUX_DATALAYOUT}"
+target triple = "{X86_64_LINUX_TRIPLE}"
+define i64 @scalar_convert_add(i32 noundef %a, i32 noundef %b) {{
+start:
+  %buf = alloca i8, i32 %a, align 1
+  %s = add i32 %a, %b
+  %r = zext i32 %s to i64
+  ret i64 %r
+}}
+"""
+        self.assertEqual(check_correspondence(spec_sc, parse_llvm_ir(dyn_alloca_ll)).llvm_refinement, "unsupported")
+
+    def test_extraction_receipt_compiler_and_flag_tampering_rejected(self):
+        mod = parse_llvm_ir(SAMPLE_SCALAR_O2_LL)
+        rust_dev_spec = scalar_convert_add_spec("rust", "dev")
+        # Forge a receipt claiming rust/dev but running clang++ -O3 -fno-strict-overflow!
+        bad_payload = {
+            "evidence_kind": "llvm-ir-extraction-only",
+            "language": "rust",
+            "profile_id": "dev",
+            "opt_level": 0,
+            "overflow_checks": True,
+            "compiler": {"name": "clang++"},
+            "command": ["clang++", "-O3", "-fno-strict-overflow", "x.cpp", "-o", "x.ll"],
+            "llvm_ir_sha256": mod.raw_sha256,
+            "target_triple": X86_64_LINUX_TRIPLE,
+            "target_datalayout": X86_64_LINUX_DATALAYOUT,
+        }
+        bad_receipt = {**bad_payload, "receipt_fingerprint": canonical_digest(bad_payload)}
+        res = check_correspondence(rust_dev_spec, mod, extraction_receipt=bad_receipt)
+        self.assertEqual(res.llvm_refinement, "violated")
+        self.assertTrue(any("compiler mismatch" in v for v in res.violations))
+        self.assertTrue(any("command" in v for v in res.violations))
 
 
 @unittest.skipUnless(TOOLCHAIN_AVAILABLE, "pinned Clang/rustc/AnTT toolchain container unavailable")
@@ -719,44 +1029,88 @@ class TestRealToolchainExtractionAndDualKernelReplay(unittest.TestCase):
                         self.assertEqual(attached_full["overall_outcome"], "proved")
 
     def test_negative_dual_kernel_refuses_mutated_alignment_offset_and_nuw_obligations(self):
-        """Even if correspondence checks were bypassed, AnTT itself MUST refuse mutated obligations."""
+        """Even if correspondence checks were bypassed, AnTT itself MUST refuse ALL mutated obligations."""
         with tempfile.TemporaryDirectory(prefix="llvm-m2-neg-kernel-") as tmp:
             root = Path(tmp)
+            spec_buf = buf_append_spec("rust", "release")
+            spec_sc = scalar_convert_add_spec("rust", "release")
+            spec_sl = slice_lookup_spec("cpp", "release")
 
             # 1. Mutated alignment: align 8 -> align 16
-            spec_buf = buf_append_spec("rust", "release")
             mut_align = parse_llvm_ir(SAMPLE_BUF_RUST_O2_LL.replace("align 8", "align 16", 1))
             res_align = check_correspondence(spec_buf, mut_align)
             self.assertEqual(res_align.llvm_refinement, "violated")
-            gen_align = generate_antt_obligations(
-                res_align, spec_buf, root / "neg_align", allow_violated_probe=True
-            )
+            gen_align = generate_antt_obligations(res_align, spec_buf, root / "neg_align", allow_violated_probe=True)
             rec_align = verify_antt_obligations(gen_align, container_image=CONTAINER_IMAGE)
             self.assertEqual(rec_align.status, "unproved")
-            self.assertNotEqual(rec_align.elaboration_exit_code, 0)
 
-            # 2. Mutated field offset: 8 -> 12
-            mut_off = parse_llvm_ir(SAMPLE_BUF_RUST_O2_LL.replace("i8, ptr %b, i64 8", "i8, ptr %b, i64 12"))
-            res_off = check_correspondence(spec_buf, mut_off)
-            self.assertEqual(res_off.llvm_refinement, "violated")
-            gen_off = generate_antt_obligations(
-                res_off, spec_buf, root / "neg_offset", allow_violated_probe=True
-            )
-            rec_off = verify_antt_obligations(gen_off, container_image=CONTAINER_IMAGE)
-            self.assertEqual(rec_off.status, "unproved")
-            self.assertNotEqual(rec_off.elaboration_exit_code, 0)
+            # 2. Non-power-of-two alignment: align 3 alongside align 8 -> AnTT power-of-two check rejects!
+            mut_align3 = parse_llvm_ir(SAMPLE_BUF_RUST_O2_LL.replace("load i64, ptr %0, align 8", "load i64, ptr %0, align 3"))
+            res_align3 = check_correspondence(spec_buf, mut_align3)
+            self.assertEqual(res_align3.llvm_refinement, "violated")
+            gen_align3 = generate_antt_obligations(res_align3, spec_buf, root / "neg_align3", allow_violated_probe=True)
+            rec_align3 = verify_antt_obligations(gen_align3, container_image=CONTAINER_IMAGE)
+            self.assertEqual(rec_align3.status, "unproved")
 
-            # 3. Mutated overflow flag: injected `nuw` on wrapping scalar add
-            spec_sc = scalar_convert_add_spec("rust", "release")
-            mut_nuw = parse_llvm_ir(SAMPLE_SCALAR_O2_LL.replace("add i32", "add nuw i32"))
-            res_nuw = check_correspondence(spec_sc, mut_nuw)
-            self.assertEqual(res_nuw.llvm_refinement, "violated")
-            gen_nuw = generate_antt_obligations(
-                res_nuw, spec_sc, root / "neg_nuw", allow_violated_probe=True
-            )
-            rec_nuw = verify_antt_obligations(gen_nuw, container_image=CONTAINER_IMAGE)
-            self.assertEqual(rec_nuw.status, "unproved")
-            self.assertNotEqual(rec_nuw.elaboration_exit_code, 0)
+            # 3. Swapped len (8) and cap (16) field offsets -> role-bound AnTT `field_offsets_ok` rejects!
+            swapped = SAMPLE_BUF_RUST_O2_LL.replace("i64 8", "i64 99").replace("i64 16", "i64 8").replace("i64 99", "i64 16")
+            res_swap = check_correspondence(spec_buf, parse_llvm_ir(swapped))
+            self.assertEqual(res_swap.llvm_refinement, "violated")
+            gen_swap = generate_antt_obligations(res_swap, spec_buf, root / "neg_swap", allow_violated_probe=True)
+            rec_swap = verify_antt_obligations(gen_swap, container_image=CONTAINER_IMAGE)
+            self.assertEqual(rec_swap.status, "unproved")
+
+            # 4. `add nsw` in buf_append -> AnTT `overflow_flag_sound` rejects!
+            mut_nsw = parse_llvm_ir(SAMPLE_BUF_RUST_O2_LL.replace("add nuw i64", "add nsw i64"))
+            res_nsw = check_correspondence(spec_buf, mut_nsw)
+            self.assertEqual(res_nsw.llvm_refinement, "violated")
+            gen_nsw = generate_antt_obligations(res_nsw, spec_buf, root / "neg_nsw", allow_violated_probe=True)
+            rec_nsw = verify_antt_obligations(gen_nsw, container_image=CONTAINER_IMAGE)
+            self.assertEqual(rec_nsw.status, "unproved")
+
+            # 5. `sub`-for-`add` in scalar_convert_add -> AnTT `behavior_refinement` rejects!
+            mut_sub = parse_llvm_ir(SAMPLE_SCALAR_O2_LL.replace("add i32 %b, %a", "sub i32 %a, %b"))
+            res_sub = check_correspondence(spec_sc, mut_sub)
+            self.assertEqual(res_sub.llvm_refinement, "violated")
+            gen_sub = generate_antt_obligations(res_sub, spec_sc, root / "neg_sub", allow_violated_probe=True)
+            rec_sub = verify_antt_obligations(gen_sub, container_image=CONTAINER_IMAGE)
+            self.assertEqual(rec_sub.status, "unproved")
+
+            # 6. `icmp ule` in slice_lookup -> AnTT `behavior_refinement` rejects!
+            mut_ule = parse_llvm_ir(SAMPLE_SLICE_O2_LL.replace("icmp ult i64 %2, %1", "icmp ule i64 %2, %1"))
+            res_ule = check_correspondence(spec_sl, mut_ule)
+            self.assertEqual(res_ule.llvm_refinement, "violated")
+            gen_ule = generate_antt_obligations(res_ule, spec_sl, root / "neg_ule", allow_violated_probe=True)
+            rec_ule = verify_antt_obligations(gen_ule, container_image=CONTAINER_IMAGE)
+            self.assertEqual(rec_ule.status, "unproved")
+
+            # 7. Cross-function and tampered receipt replay MUST fail closed!
+            mod_sc = parse_llvm_ir(SAMPLE_SCALAR_O2_LL)
+            mod_sl = parse_llvm_ir(SAMPLE_SLICE_O2_LL)
+            res_sc_ok = check_correspondence(spec_sc, mod_sc)
+            res_sl_ok = check_correspondence(spec_sl, mod_sl)
+            gen_sc_ok = generate_antt_obligations(res_sc_ok, spec_sc, root / "pos_sc")
+            rec_sc_ok = verify_antt_obligations(gen_sc_ok, container_image=CONTAINER_IMAGE)
+            self.assertEqual(rec_sc_ok.status, "proved")
+
+            # Cross-function replay: attaching scalar receipt to slice_lookup -> raises ProofReplayError!
+            with self.assertRaises(ProofReplayError):
+                attach_dual_kernel_replay(res_sl_ok, rec_sc_ok, spec_sl, mod_sl)
+
+            # Tampering with attached evidence fingerprint or kernel_receipt fails validate_preservation_evidence!
+            attached = attach_dual_kernel_replay(res_sc_ok, rec_sc_ok, spec_sc, mod_sc)
+            self.assertTrue(validate_preservation_evidence(attached)[0])
+
+            tampered_fp = {**attached, "evidence_fingerprint": "0" * 64}
+            self.assertFalse(validate_preservation_evidence(tampered_fp)[0])
+
+            tampered_kr = copy.deepcopy(attached)
+            tampered_kr["kernel_receipt"]["holes_zero"] = False
+            self.assertFalse(validate_preservation_evidence(tampered_kr)[0])
+
+            tampered_fn = copy.deepcopy(attached)
+            tampered_fn["kernel_receipt"]["function_name"] = "other_fn"
+            self.assertFalse(validate_preservation_evidence(tampered_fn)[0])
 
 
 if __name__ == "__main__":

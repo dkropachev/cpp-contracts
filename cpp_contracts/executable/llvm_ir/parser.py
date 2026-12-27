@@ -106,10 +106,12 @@ class LlvmFunction:
     attr_group_refs: tuple[str, ...]
     blocks: tuple[LlvmBasicBlock, ...]
     is_declaration: bool = False
+    is_variadic: bool = False
     linkage: str | None = None
     personality: str | None = None
     metadata: tuple[tuple[str, str], ...] = ()
     raw_header: str = ""
+    unsupported_types: tuple[str, ...] = ()
 
     def all_instructions(self) -> list[LlvmInstruction]:
         out: list[LlvmInstruction] = []
@@ -124,6 +126,7 @@ class LlvmFunction:
         return {
             "name": self.name,
             "is_declaration": self.is_declaration,
+            "is_variadic": self.is_variadic,
             "linkage": self.linkage,
             "calling_conv": self.calling_conv,
             "return_type": self.return_type.format(),
@@ -170,6 +173,10 @@ class LlvmModule:
     subprograms: dict[str, DebugSubprogram]
     debug_locations: dict[str, DebugLocation]
     raw_sha256: str
+    module_asm: tuple[str, ...] = ()
+    globals: dict[str, dict[str, Any]] = field(default_factory=dict)
+    aliases: dict[str, str] = field(default_factory=dict)
+    unsupported_module_items: tuple[str, ...] = ()
 
     def inlined_callees(self, fn_name: str) -> list[dict[str, Any]]:
         """Extract inlined callee provenance from !dbg / !DILocation(inlinedAt: ...) metadata."""
@@ -344,23 +351,33 @@ def _consume_attr_tokens(tokens: list[str], idx: int) -> tuple[list[AttrValue], 
     return attrs, idx
 
 
-def _parse_type_from_tokens(tokens: list[str], idx: int) -> tuple[LlvmType, int]:
+def _safe_parse_type(text: str, unsupported_out: list[str] | None = None) -> LlvmType:
+    try:
+        return parse_llvm_type(text)
+    except DataLayoutError:
+        if unsupported_out is not None:
+            unsupported_out.append(text.strip())
+        return LlvmType(kind="opaque", name=text.strip())
+
+
+def _parse_type_from_tokens(
+    tokens: list[str], idx: int, unsupported_out: list[str] | None = None
+) -> tuple[LlvmType, int]:
     if idx >= len(tokens):
         raise LlvmParseError("expected LLVM type")
     tok = tokens[idx]
     if tok == "ptr" and idx + 1 < len(tokens) and tokens[idx + 1].startswith("addrspace("):
-        return parse_llvm_type(f"{tok} {tokens[idx + 1]}"), idx + 2
-    if tok in {"{", "<{"} or (tok.startswith("{") and not tok.endswith("}")):
-        # Rejoin multi-token struct type if spaces were outside
-        return parse_llvm_type(tok), idx + 1
-    return parse_llvm_type(tok), idx + 1
+        return _safe_parse_type(f"{tok} {tokens[idx + 1]}", unsupported_out), idx + 2
+    return _safe_parse_type(tok, unsupported_out), idx + 1
 
 
-def _parse_param(param_text: str, unnamed_index: int) -> tuple[LlvmParam, int]:
+def _parse_param(
+    param_text: str, unnamed_index: int, unsupported_out: list[str] | None = None
+) -> tuple[LlvmParam, int]:
     tokens = _tokenize_with_parens(param_text.strip())
     if not tokens:
         raise LlvmParseError("empty parameter in LLVM signature")
-    ty, idx = _parse_type_from_tokens(tokens, 0)
+    ty, idx = _parse_type_from_tokens(tokens, 0, unsupported_out)
     attrs, idx = _consume_attr_tokens(tokens, idx)
     if idx < len(tokens) and tokens[idx].startswith("%"):
         name = tokens[idx]
@@ -461,19 +478,22 @@ def _parse_function_header(header_line: str, is_declaration: bool) -> LlvmFuncti
         else:
             break
 
+    unsupported_types: list[str] = []
     ret_attrs, idx = _consume_attr_tokens(tokens, idx)
-    ret_ty, idx = _parse_type_from_tokens(tokens, idx)
+    ret_ty, idx = _parse_type_from_tokens(tokens, idx, unsupported_types)
     more_ret_attrs, idx = _consume_attr_tokens(tokens, idx)
     ret_attrs.extend(more_ret_attrs)
 
-    # Parse parameters
+    # Parse parameters (explicitly tracking variadic `...`!)
     params: list[LlvmParam] = []
     unnamed_counter = 0
+    is_variadic = False
     if params_str:
         for ptxt in _split_top_level(params_str, ","):
             if ptxt == "...":
+                is_variadic = True
                 continue
-            param, unnamed_counter = _parse_param(ptxt, unnamed_counter)
+            param, unnamed_counter = _parse_param(ptxt, unnamed_counter, unsupported_types)
             params.append(param)
 
     # Parse trailing attributes, personality, metadata
@@ -505,10 +525,12 @@ def _parse_function_header(header_line: str, is_declaration: bool) -> LlvmFuncti
         attr_group_refs=tuple(attr_refs),
         blocks=(),
         is_declaration=is_declaration,
+        is_variadic=is_variadic,
         linkage=linkage,
         personality=personality,
         metadata=tuple(fn_meta),
         raw_header=raw,
+        unsupported_types=tuple(unsupported_types),
     )
 
 
@@ -874,9 +896,8 @@ def _parse_instruction(raw_inst: str) -> LlvmInstruction:
     if opcode == "unreachable":
         return LlvmInstruction("unreachable", None, (), {}, metadata, line)
 
-    # 15. call / invoke
+    # 15. call / invoke (non-greedy balanced-paren argument matching, detects operand bundles)
     if opcode in {"call", "invoke"}:
-        # Detect inline assembly immediately
         if " asm " in f" {body_no_meta} ":
             return LlvmInstruction(
                 opcode=opcode,
@@ -886,37 +907,57 @@ def _parse_instruction(raw_inst: str) -> LlvmInstruction:
                 metadata=metadata,
                 raw=line,
             )
-        m_call = re.search(r"(@(?:\"[^\"]+\"|[^\s(]+)|%[^\s(]+)\s*\((.*)\)", body_no_meta, re.DOTALL)
-        if m_call:
-            callee_raw = m_call.group(1)
+        m_callee = re.search(r"(@(?:\"[^\"]+\"|[^\s(]+)|%[^\s(]+)\s*\(", body_no_meta)
+        if m_callee:
+            callee_raw = m_callee.group(1)
             callee = _extract_name(callee_raw) if callee_raw.startswith("@") else callee_raw
-            args_str = m_call.group(2).strip()
-            args = _split_top_level(args_str, ",") if args_str else []
-            before_callee = body_no_meta[:m_call.start()].strip()
-            call_tokens = _tokenize_with_parens(before_callee)
-            # Extract return type (last token before callee)
-            ret_type = call_tokens[-1] if call_tokens else "void"
-            is_intrinsic = callee.startswith("llvm.")
-            ops: dict[str, Any] = {
-                "callee": callee,
-                "return_type": ret_type,
-                "args": args,
-                "is_intrinsic": is_intrinsic,
-                "is_inline_asm": False,
-            }
-            if opcode == "invoke":
-                m_inv = re.search(r"to\s+label\s+%?(\S+)\s+unwind\s+label\s+%?(\S+)", body_no_meta[m_call.end():])
-                if m_inv:
-                    ops["normal_target"] = m_inv.group(1)
-                    ops["unwind_target"] = m_inv.group(2)
-            return LlvmInstruction(
-                opcode=opcode,
-                dest=dest,
-                flags=tuple(prefix_flags),
-                operands=ops,
-                metadata=metadata,
-                raw=line,
-            )
+            open_paren = m_callee.end() - 1
+            depth = 0
+            in_q = False
+            close_paren = -1
+            for ci in range(open_paren, len(body_no_meta)):
+                ch = body_no_meta[ci]
+                if ch == '"' and (ci == 0 or body_no_meta[ci - 1] != "\\"):
+                    in_q = not in_q
+                elif not in_q:
+                    if ch == "(":
+                        depth += 1
+                    elif ch == ")":
+                        depth -= 1
+                        if depth == 0:
+                            close_paren = ci
+                            break
+            if close_paren != -1:
+                args_str = body_no_meta[open_paren + 1:close_paren].strip()
+                after_args = body_no_meta[close_paren + 1:].strip()
+                args = _split_top_level(args_str, ",") if args_str else []
+                before_callee = body_no_meta[:m_callee.start()].strip()
+                call_tokens = _tokenize_with_parens(before_callee)
+                ret_type = call_tokens[-1] if call_tokens else "void"
+                is_intrinsic = callee.startswith("llvm.")
+                has_operand_bundles = "[" in after_args
+                ops: dict[str, Any] = {
+                    "callee": callee,
+                    "return_type": ret_type,
+                    "args": args,
+                    "is_intrinsic": is_intrinsic,
+                    "is_inline_asm": False,
+                    "has_operand_bundles": has_operand_bundles,
+                    "trailing": after_args,
+                }
+                if opcode == "invoke":
+                    m_inv = re.search(r"to\s+label\s+%?(\S+)\s+unwind\s+label\s+%?(\S+)", after_args)
+                    if m_inv:
+                        ops["normal_target"] = m_inv.group(1)
+                        ops["unwind_target"] = m_inv.group(2)
+                return LlvmInstruction(
+                    opcode=opcode,
+                    dest=dest,
+                    flags=tuple(prefix_flags),
+                    operands=ops,
+                    metadata=metadata,
+                    raw=line,
+                )
 
     # 16. landingpad / resume
     if opcode in {"landingpad", "resume"}:
@@ -934,7 +975,7 @@ def _parse_instruction(raw_inst: str) -> LlvmInstruction:
 
 
 def _join_block_lines(raw_lines: list[str]) -> list[str]:
-    """Join multi-line LLVM instructions (landingpad, invoke, switch) cleanly."""
+    """Join multi-line LLVM instructions (landingpad, invoke, switch) structurally."""
     joined: list[str] = []
     bracket_depth = 0
     for raw in raw_lines:
@@ -956,10 +997,7 @@ def _join_block_lines(raw_lines: list[str]) -> list[str]:
             or (
                 joined
                 and not joined[-1].endswith(":")
-                and (
-                    content.startswith(("to label ", "unwind label ", "cleanup", "catch ", "filter "))
-                    or (len(raw) - len(raw.lstrip(" ")) >= 6)
-                )
+                and content.startswith(("to label ", "unwind label ", "cleanup", "catch ", "filter ", "]"))
             )
         )
         if is_continuation and joined:
@@ -973,9 +1011,9 @@ def _join_block_lines(raw_lines: list[str]) -> list[str]:
 
 def _parse_function_body(fn: LlvmFunction, body_lines: list[str]) -> LlvmFunction:
     logical = _join_block_lines(body_lines)
-    # Compute LLVM implicit entry block label (count of unnamed numeric params, e.g., %0, %1 -> "2")
+    # LLVM implicit entry block label is next unnamed numeric slot ("0" when no unnamed numeric params exist)
     unnamed_param_nums = [int(p.name[1:]) for p in fn.params if p.name.startswith("%") and p.name[1:].isdigit()]
-    implicit_entry = str(max(unnamed_param_nums) + 1) if unnamed_param_nums else "entry"
+    implicit_entry = str(max(unnamed_param_nums) + 1) if unnamed_param_nums else "0"
 
     blocks: list[LlvmBasicBlock] = []
     cur_label: str | None = None
@@ -1004,10 +1042,12 @@ def _parse_function_body(fn: LlvmFunction, body_lines: list[str]) -> LlvmFunctio
         attr_group_refs=fn.attr_group_refs,
         blocks=tuple(blocks),
         is_declaration=False,
+        is_variadic=fn.is_variadic,
         linkage=fn.linkage,
         personality=fn.personality,
         metadata=fn.metadata,
         raw_header=fn.raw_header,
+        unsupported_types=fn.unsupported_types,
     )
 
 
@@ -1027,6 +1067,10 @@ def parse_llvm_ir(text: str) -> LlvmModule:
     metadata_nodes: dict[str, str] = {}
     subprograms: dict[str, DebugSubprogram] = {}
     debug_locations: dict[str, DebugLocation] = {}
+    module_asm: list[str] = []
+    globals_map: dict[str, dict[str, Any]] = {}
+    aliases_map: dict[str, str] = {}
+    unsupported_items: list[str] = []
 
     lines = text.splitlines()
     i = 0
@@ -1035,6 +1079,10 @@ def parse_llvm_ir(text: str) -> LlvmModule:
         stripped = _strip_comment(raw).strip()
         i += 1
         if not stripped:
+            continue
+
+        if stripped.startswith("module asm "):
+            module_asm.append(stripped)
             continue
 
         m_src = re.fullmatch(r'source_filename\s*=\s*"([^"]*)"', stripped)
@@ -1054,7 +1102,21 @@ def parse_llvm_ir(text: str) -> LlvmModule:
 
         m_type = re.fullmatch(r"(%[^\s=]+)\s*=\s*type\s+(.+)", stripped)
         if m_type:
-            named_types[m_type.group(1)] = parse_llvm_type(m_type.group(2))
+            named_types[m_type.group(1)] = _safe_parse_type(m_type.group(2), unsupported_items)
+            continue
+
+        m_glob = re.match(r"^(@(?:\"[^\"]+\"|[^\s=]+))\s*=\s*(.+)$", stripped)
+        if m_glob:
+            gname = _extract_name(m_glob.group(1))
+            grhs = m_glob.group(2).strip()
+            if re.search(r"\balias\b", grhs) or re.search(r"\bifunc\b", grhs):
+                aliases_map[gname] = grhs
+            else:
+                is_private_const = (
+                    re.search(r"\bprivate\b", grhs) is not None
+                    and re.search(r"\bconstant\b", grhs) is not None
+                )
+                globals_map[gname] = {"raw": grhs, "is_private_const": is_private_const}
             continue
 
         m_attr = re.fullmatch(r"attributes\s+(#\d+)\s*=\s*\{(.*)\}", stripped)
@@ -1132,4 +1194,8 @@ def parse_llvm_ir(text: str) -> LlvmModule:
         subprograms=subprograms,
         debug_locations=debug_locations,
         raw_sha256=raw_sha256,
+        module_asm=tuple(module_asm),
+        globals=globals_map,
+        aliases=aliases_map,
+        unsupported_module_items=tuple(unsupported_items),
     )

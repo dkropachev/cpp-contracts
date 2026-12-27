@@ -1,10 +1,14 @@
-"""AnTT obligation generator and dual-kernel (`antt-core --kernel both`) verifier.
+"""IR-bound AnTT obligation generator and dual-kernel (`antt-core --kernel both`) verifier.
 
-Generates concrete AnTT proof projects bound to the actual extracted LLVM IR
-facts (data layout pointer width, alignment attributes, struct field offsets,
-overflow flags, and behavioral refinement obligations), then replays them
-through BOTH AnTT kernels (`proved` and `new`) with ZERO `--allow-axioms` and
-ZERO `--allow-holes`.
+Generates concrete AnTT proof projects directly bound to the ACTUAL extracted
+LLVM IR semantics (pointer width, every observed alignment, role-bound struct
+field offsets, extracted scalar SExpr / comparison predicate / increment op,
+and poison/overflow flag soundness), then replays them through BOTH AnTT kernels
+(`proved` and `new`) with ZERO `--allow-axioms` and ZERO `--allow-holes`.
+
+Every `DualKernelReceipt` is cryptographically bound to `(function_name,
+spec_fingerprint, llvm_ir_sha256, correspondence_fingerprint)` so cross-function
+or cross-module receipt replay fails closed.
 """
 
 from __future__ import annotations
@@ -14,12 +18,20 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
-from typing import Any, Sequence
+from typing import Any
 
-from .correspondence import CorrespondenceResult, _finalize
+from .correspondence import (
+    SUPPORTED_BEHAVIOR_KINDS,
+    CorrespondenceResult,
+    _finalize,
+    compute_evidence_fingerprint,
+    compute_kernel_receipt_fingerprint,
+)
 from .source_spec import SourceFunctionSpec
+from .symbolic import cmp_pred_to_antt
 
 DEFAULT_TOOLCHAIN_IMAGE = "7702c5d1fda9"
 DEFAULT_CONTAINER_ANTT_ROOT = "/opt/rattle/antt"
@@ -27,12 +39,17 @@ RULES_MODULE = Path(__file__).with_name("LlvmCorrespondence.antt")
 
 
 class ProofReplayError(ValueError):
-    """Invalid proof generation request or tampered proof inputs."""
+    """Invalid proof generation request, tampered inputs, or mismatched receipt binding."""
 
 
 def _file_sha256(path: Path) -> str:
     with path.open("rb", buffering=0) as stream:
         return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def _param_bit_width(llvm_type: str) -> int:
+    m = re.fullmatch(r"i(\d+)", llvm_type.strip())
+    return int(m.group(1)) if m else 64
 
 
 @dataclass(frozen=True)
@@ -41,6 +58,10 @@ class GeneratedProofProject:
     package: str
     theorems: tuple[str, ...]
     input_hashes: dict[str, str]
+    function_name: str
+    spec_fingerprint: str
+    llvm_ir_sha256: str
+    correspondence_fingerprint: str
 
 
 @dataclass(frozen=True)
@@ -55,6 +76,11 @@ class DualKernelReceipt:
     elaboration_log: str
     kernel_log: str
     input_hashes: dict[str, str]
+    function_name: str
+    spec_fingerprint: str
+    llvm_ir_sha256: str
+    correspondence_fingerprint: str
+    receipt_fingerprint: str
     reason: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
@@ -67,8 +93,33 @@ class DualKernelReceipt:
             "elaboration_exit_code": self.elaboration_exit_code,
             "kernel_exit_code": self.kernel_exit_code,
             "input_hashes": dict(self.input_hashes),
+            "function_name": self.function_name,
+            "spec_fingerprint": self.spec_fingerprint,
+            "llvm_ir_sha256": self.llvm_ir_sha256,
+            "correspondence_fingerprint": self.correspondence_fingerprint,
+            "receipt_fingerprint": self.receipt_fingerprint,
             "reason": self.reason,
         }
+
+
+def _make_receipt(**kwargs: Any) -> DualKernelReceipt:
+    base_dict = {
+        "status": kwargs["status"],
+        "kernel_mode": kwargs["kernel_mode"],
+        "axioms_none": kwargs["axioms_none"],
+        "holes_zero": kwargs["holes_zero"],
+        "theorems_verified": list(kwargs["theorems_verified"]),
+        "elaboration_exit_code": kwargs["elaboration_exit_code"],
+        "kernel_exit_code": kwargs["kernel_exit_code"],
+        "input_hashes": dict(kwargs["input_hashes"]),
+        "function_name": kwargs["function_name"],
+        "spec_fingerprint": kwargs["spec_fingerprint"],
+        "llvm_ir_sha256": kwargs["llvm_ir_sha256"],
+        "correspondence_fingerprint": kwargs["correspondence_fingerprint"],
+        "reason": kwargs.get("reason"),
+    }
+    fp = compute_kernel_receipt_fingerprint(base_dict)
+    return DualKernelReceipt(**kwargs, receipt_fingerprint=fp)
 
 
 def generate_antt_obligations(
@@ -80,7 +131,9 @@ def generate_antt_obligations(
     package: str = "llvm_obligations",
     allow_violated_probe: bool = False,
 ) -> GeneratedProofProject:
-    """Emit a concrete AnTT project encoding actual extracted LLVM IR obligations."""
+    """Emit a concrete AnTT project encoding ACTUAL extracted LLVM IR obligations."""
+    if spec.behavior_kind not in SUPPORTED_BEHAVIOR_KINDS:
+        raise ProofReplayError(f"cannot generate AnTT obligations for unsupported behavior_kind {spec.behavior_kind!r}")
     if result.extracted_facts is None:
         raise ProofReplayError("cannot generate AnTT obligations without extracted LLVM IR facts")
     if result.llvm_refinement != "proved" and not allow_violated_probe:
@@ -94,86 +147,105 @@ def generate_antt_obligations(
     src = root / "src"
     src.mkdir(exist_ok=True)
 
-    # Copy base formalization module
     shutil.copyfile(RULES_MODULE, src / "LlvmCorrespondence.antt")
 
-    # Compute source guarantees for alignment & layout comparison
-    guar_struct_align = 8
-    guar_elem_align = 1
-    for p in spec.parameters:
-        if p.points_to_struct and p.guaranteed_align is not None:
-            guar_struct_align = p.guaranteed_align
-        if p.element_align is not None:
-            guar_elem_align = p.element_align
+    # Build alignment conjunction over EVERY observed (guaranteed, observed) alignment pair!
+    if facts.observed_alignments:
+        align_terms = [f"align_ok {guar} {obs}" for _, guar, obs in facts.observed_alignments]
+        align_expr = " && ".join(align_terms)
+    else:
+        align_expr = "true"
+
+    forbidden_flag_bit = 1 if facts.extracted_has_forbidden_flag else 0
 
     lines: list[str] = [
-        f"-- Auto-generated LLVM IR correspondence obligations for {spec.function_name}",
+        f"-- Auto-generated IR-bound LLVM correspondence obligations for {spec.function_name}",
         f"-- Language: {spec.language} | Profile: {spec.profile.profile_id} (-O{spec.profile.opt_level})",
         f"-- LLVM IR SHA-256: {facts.llvm_module_raw_sha256}",
         "pub mod LlvmCorrespondence",
         "from Prim.Native.Nat use ℕ, ◌<◌",
         "from native.Bool use eqb",
-        "from std.Bool use true, false, ◌&&◌",
+        "from std.Bool use true, false, cond, ◌&&◌",
         "from std.Path use ◌≡◌, refl",
         (
             f"from {package}.LlvmCorrespondence use "
             "U32_MOD, U64_MOD, SENTINEL_OOB, "
             "align_ok, field_offset_ok, ptr_width_ok, no_uwrap_add, inbounds_byte_ok, "
-            "mir_scalar_convert_add, llvm_scalar_convert_add, scalar_convert_add_refines, "
+            "CmpPred, p_ult, p_ule, p_ugt, p_uge, p_eq, p_ne, p_other, "
+            "SExpr, s_const, s_param, s_add, s_sub, s_mul, s_and, s_or, s_xor, "
+            "s_zext, s_trunc, s_cmp, s_not, s_select, eval_sexpr, "
             "scalar_add_nuw_unsound_witness, "
-            "mir_slice_lookup, llvm_slice_lookup, slice_lookup_refines, "
-            "slice_gep_inbounds_justified, slice_lookup_empty_safe, "
-            "mir_buf_append, llvm_buf_append, buf_append_nuw_justified, "
-            "buf_append_next_len_refines, buf_append_gep_inbounds_justified, buf_append_full_unchanged"
+            "mir_slice_lookup, llvm_slice_from_ir, slice_gep_inbounds_justified, slice_lookup_empty_safe, "
+            "mir_buf_append, llvm_buf_from_ir, buf_append_nuw_justified, "
+            "buf_append_gep_inbounds_justified, buf_append_full_unchanged"
         ),
         "",
         f"pub datalayout_ptr_width_ok : ptr_width_ok {facts.pointer_width_bits} {spec.pointer_width_bits} ≡ true",
         "datalayout_ptr_width_ok = refl",
         "",
-        (
-            f"pub alignment_obligations_ok : "
-            f"align_ok {guar_struct_align} {facts.observed_struct_align} && "
-            f"align_ok {guar_elem_align} {facts.observed_elem_align} ≡ true"
-        ),
+        f"pub alignment_obligations_ok : {align_expr} ≡ true",
         "alignment_obligations_ok = refl",
+        "",
+        f"pub overflow_flag_sound : eqb {forbidden_flag_bit} 0 ≡ true",
+        "overflow_flag_sound = refl",
         "",
     ]
     theorems: list[str] = [
         f"{package}.datalayout_ptr_width_ok",
         f"{package}.alignment_obligations_ok",
+        f"{package}.overflow_flag_sound",
     ]
 
-    if spec.behavior_kind == "scalar_convert_add":
-        has_poison_flag = 1 if any(f in {"nuw", "nsw"} for f in facts.observed_add_flags) else 0
+    if spec.behavior_kind in {"scalar_convert_add", "shared_scalar_unit"}:
+        if not facts.extracted_sexpr_antt or not facts.source_sexpr_antt:
+            raise ProofReplayError(
+                f"missing extracted/source SExpr for {spec.behavior_kind}: cannot emit vacuous proof"
+            )
+        pnames = [f"p{i}" for i in range(len(spec.parameters))]
+        binders = " ".join(f"({n} : ℕ) →" for n in pnames)
+        ranges = " ".join(
+            f"{n} < {1 << _param_bit_width(p.llvm_type)} →"
+            for n, p in zip(pnames, spec.parameters)
+        )
+        env = "0"
+        for i, n in reversed(list(enumerate(pnames))):
+            env = f"cond (eqb idx {i}) {n} ({env})"
+        hyps = " ".join(f"h{i}" for i in range(len(pnames)))
         lines.extend([
-            f"pub overflow_flag_sound : eqb {has_poison_flag} 0 ≡ true",
-            "overflow_flag_sound = refl",
+            f"abbrev pub extracted_llvm_expr : SExpr",
+            f"extracted_llvm_expr = {facts.extracted_sexpr_antt}",
             "",
-            "pub behavior_refinement : (a b : ℕ) → a < U32_MOD → b < U32_MOD → "
-            "llvm_scalar_convert_add a b ≡ mir_scalar_convert_add a b",
-            "behavior_refinement = scalar_convert_add_refines",
+            f"abbrev pub source_mir_expr : SExpr",
+            f"source_mir_expr = {facts.source_sexpr_antt}",
             "",
-            "pub nuw_rejection_witness : no_uwrap_add U32_MOD 4294967295 1 ≡ false",
-            "nuw_rejection_witness = scalar_add_nuw_unsound_witness",
+            f"pub behavior_refinement : {binders} {ranges} "
+            f"eval_sexpr extracted_llvm_expr (λ idx. {env}) ≡ eval_sexpr source_mir_expr (λ idx. {env})",
+            f"behavior_refinement {' '.join(pnames)} {hyps} = grind_qf",
             "",
         ])
-        theorems.extend([
-            f"{package}.overflow_flag_sound",
-            f"{package}.behavior_refinement",
-            f"{package}.nuw_rejection_witness",
-        ])
+        theorems.append(f"{package}.behavior_refinement")
+        if spec.behavior_kind == "scalar_convert_add":
+            lines.extend([
+                "pub nuw_rejection_witness : no_uwrap_add U32_MOD 4294967295 1 ≡ false",
+                "nuw_rejection_witness = scalar_add_nuw_unsound_witness",
+                "",
+            ])
+            theorems.append(f"{package}.nuw_rejection_witness")
 
     elif spec.behavior_kind == "slice_lookup":
+        pred_ctor = cmp_pred_to_antt(facts.extracted_cmp_pred or "other")
+        oob_val = facts.extracted_oob_sentinel if facts.extracted_oob_sentinel is not None else 0
         lines.extend([
-            "pub behavior_refinement : (len idx byte_val : ℕ) → "
-            "llvm_slice_lookup len idx byte_val ≡ mir_slice_lookup len idx byte_val",
-            "behavior_refinement = slice_lookup_refines",
+            f"pub behavior_refinement : (len idx byte_val : ℕ) → "
+            f"llvm_slice_from_ir {pred_ctor} {oob_val} len idx byte_val ≡ mir_slice_lookup len idx byte_val",
+            "behavior_refinement len idx byte_val = grind_qf",
             "",
             "pub gep_inbounds_obligation : (len idx : ℕ) → idx < len → inbounds_byte_ok idx len ≡ true",
             "gep_inbounds_obligation = slice_gep_inbounds_justified",
             "",
-            "pub empty_slice_obligation : (idx byte_val : ℕ) → llvm_slice_lookup 0 idx byte_val ≡ SENTINEL_OOB",
-            "empty_slice_obligation = slice_lookup_empty_safe",
+            "pub empty_slice_obligation : (idx byte_val : ℕ) → "
+            f"llvm_slice_from_ir {pred_ctor} {oob_val} 0 idx byte_val ≡ SENTINEL_OOB",
+            "empty_slice_obligation idx byte_val = grind_qf",
             "",
         ])
         theorems.extend([
@@ -183,31 +255,37 @@ def generate_antt_obligations(
         ])
 
     elif spec.behavior_kind == "buffer_append":
-        # Encode ACTUAL observed struct field offsets from LLVM IR (must include 8 for len and 16 for cap!)
-        obs = sorted(facts.observed_field_offsets)
-        obs_len = 8 if 8 in obs else (obs[0] if obs else 999)
-        obs_cap = 16 if 16 in obs else (obs[-1] if obs else 999)
-        # If any bogus offset outside {0, 8, 16} was observed, pass it explicitly so AnTT rejects it!
-        bogus = [o for o in obs if o not in {0, 8, 16}]
-        if bogus:
-            obs_len = bogus[0]
+        roles = facts.observed_field_roles
+        ptr_off = roles.get("ptr_read", 999)
+        len_read_off = roles.get("len_read", 999)
+        cap_read_off = roles.get("cap_read", 999)
+        len_write_off = roles.get("len_write", 999)
+        pred_ctor = cmp_pred_to_antt(facts.extracted_cmp_pred or "other")
+        is_add_ctor = "true" if facts.extracted_inc_op == "add" else "false"
         lines.extend([
-            f"pub field_offsets_ok : field_offset_ok {obs_len} 8 && field_offset_ok {obs_cap} 16 ≡ true",
+            (
+                f"pub field_offsets_ok : "
+                f"field_offset_ok {ptr_off} 0 && "
+                f"field_offset_ok {len_read_off} 8 && "
+                f"field_offset_ok {cap_read_off} 16 && "
+                f"field_offset_ok {len_write_off} 8 ≡ true"
+            ),
             "field_offsets_ok = refl",
             "",
             "pub nuw_precondition_discharge : (len cap : ℕ) → len < cap → cap < U64_MOD → "
             "no_uwrap_add U64_MOD len 1 ≡ true",
             "nuw_precondition_discharge = buf_append_nuw_justified",
             "",
-            "pub behavior_refinement : (len cap val : ℕ) → cap < U64_MOD → "
-            "(llvm_buf_append len cap val).next_len ≡ (mir_buf_append len cap val).next_len",
-            "behavior_refinement = buf_append_next_len_refines",
+            f"pub behavior_refinement : (len cap val : ℕ) → cap < U64_MOD → "
+            f"llvm_buf_from_ir {pred_ctor} {is_add_ctor} len cap val ≡ mir_buf_append len cap val",
+            "behavior_refinement len cap val h_cap = grind_qf",
             "",
             "pub gep_inbounds_obligation : (len cap : ℕ) → len < cap → inbounds_byte_ok len cap ≡ true",
             "gep_inbounds_obligation = buf_append_gep_inbounds_justified",
             "",
-            "pub full_buffer_obligation : (cap val : ℕ) → (llvm_buf_append cap cap val).ok ≡ false",
-            "full_buffer_obligation = buf_append_full_unchanged",
+            f"pub full_buffer_obligation : (cap val : ℕ) → "
+            f"llvm_buf_from_ir {pred_ctor} {is_add_ctor} cap cap val ≡ mir_buf_append cap cap val",
+            "full_buffer_obligation cap val = grind_qf",
             "",
         ])
         theorems.extend([
@@ -259,6 +337,10 @@ def generate_antt_obligations(
         package=package,
         theorems=tuple(theorems),
         input_hashes=input_hashes,
+        function_name=spec.function_name,
+        spec_fingerprint=spec.fingerprint(),
+        llvm_ir_sha256=facts.llvm_module_raw_sha256,
+        correspondence_fingerprint=result.correspondence_fingerprint,
     )
 
 
@@ -294,19 +376,13 @@ def verify_antt_obligations(
     antt_core_bin: str = "antt-core",
     timeout: int = 300,
 ) -> DualKernelReceipt:
-    """Replay generated AnTT obligations through `antt` AND `antt-core --kernel both`.
-
-    Enforces ZERO `--allow-axioms`, ZERO `--allow-holes`, fresh private cache,
-    exact named theorem receipts, `"axioms: none"`, both kernel passes, and
-    input immutability across checking.
-    """
+    """Replay generated AnTT obligations through `antt` AND `antt-core --kernel both`."""
     root = generated.project_dir
     cache = root / "proof-cache"
     if cache.exists():
         shutil.rmtree(cache)
     cache.mkdir(parents=True)
 
-    # Snapshot inputs before checking
     before = {rel: _file_sha256(root / rel) for rel in generated.input_hashes}
     if before != generated.input_hashes:
         raise ProofReplayError("proof project inputs modified before verification")
@@ -316,7 +392,6 @@ def verify_antt_obligations(
         show_args.extend(["--show", thm])
 
     if container_image:
-        # Mount project dir at the same absolute path inside container for clean cache paths
         mount_spec = f"{root}:{root}:rw"
         elab_cmd = [
             "podman", "run", "--rm", "--userns=keep-id",
@@ -347,8 +422,15 @@ def verify_antt_obligations(
 
     (root / "antt.log").write_text(elab_out)
 
+    binding_kwargs = dict(
+        function_name=generated.function_name,
+        spec_fingerprint=generated.spec_fingerprint,
+        llvm_ir_sha256=generated.llvm_ir_sha256,
+        correspondence_fingerprint=generated.correspondence_fingerprint,
+    )
+
     if elab_rc is None:
-        return DualKernelReceipt(
+        return _make_receipt(
             status="tool-error",
             kernel_mode="both",
             axioms_none=False,
@@ -360,10 +442,11 @@ def verify_antt_obligations(
             kernel_log="",
             input_hashes=before,
             reason="antt elaboration failed to run or timed out",
+            **binding_kwargs,
         )
 
     if elab_rc != 0:
-        return DualKernelReceipt(
+        return _make_receipt(
             status="unproved" if elab_rc in {1, 3} else "tool-error",
             kernel_mode="both",
             axioms_none=False,
@@ -375,6 +458,7 @@ def verify_antt_obligations(
             kernel_log="",
             input_hashes=before,
             reason=f"antt elaboration rejected obligations (exit={elab_rc})",
+            **binding_kwargs,
         )
 
     holes_zero = "0 with holes" in elab_out
@@ -382,13 +466,12 @@ def verify_antt_obligations(
     kern_rc, kern_out = _run_cmd(kernel_cmd, cwd=root, timeout=timeout)
     (root / "antt-core.log").write_text(kern_out)
 
-    # Verify inputs did not change during checking
     after = {rel: _file_sha256(root / rel) for rel in generated.input_hashes}
     if after != before:
         raise ProofReplayError("proof project inputs changed during dual-kernel verification")
 
     if kern_rc is None:
-        return DualKernelReceipt(
+        return _make_receipt(
             status="tool-error",
             kernel_mode="both",
             axioms_none=False,
@@ -400,10 +483,11 @@ def verify_antt_obligations(
             kernel_log=kern_out,
             input_hashes=after,
             reason="antt-core failed to run or timed out",
+            **binding_kwargs,
         )
 
     if kern_rc != 0:
-        return DualKernelReceipt(
+        return _make_receipt(
             status="unproved" if kern_rc in {1, 3} else "tool-error",
             kernel_mode="both",
             axioms_none=False,
@@ -415,6 +499,7 @@ def verify_antt_obligations(
             kernel_log=kern_out,
             input_hashes=after,
             reason=f"antt-core dual-kernel check refused proofs (exit={kern_rc})",
+            **binding_kwargs,
         )
 
     both_kernels_ran = ("kernel: new" in kern_out) and ("kernel: proved" in kern_out)
@@ -424,7 +509,7 @@ def verify_antt_obligations(
 
     if not (both_kernels_ran and axioms_none and holes_zero and passed_marker and len(verified) == len(generated.theorems)):
         missing = [t for t in generated.theorems if t not in verified]
-        return DualKernelReceipt(
+        return _make_receipt(
             status="tool-error",
             kernel_mode="both",
             axioms_none=axioms_none,
@@ -439,9 +524,10 @@ def verify_antt_obligations(
                 f"incomplete dual-kernel receipt: both_kernels={both_kernels_ran}, "
                 f"axioms_none={axioms_none}, holes_zero={holes_zero}, missing={missing}"
             ),
+            **binding_kwargs,
         )
 
-    return DualKernelReceipt(
+    return _make_receipt(
         status="proved",
         kernel_mode="both",
         axioms_none=True,
@@ -453,6 +539,7 @@ def verify_antt_obligations(
         kernel_log=kern_out,
         input_hashes=after,
         reason=None,
+        **binding_kwargs,
     )
 
 
@@ -462,7 +549,23 @@ def attach_dual_kernel_replay(
     spec: SourceFunctionSpec,
     llvm_module: Any,
 ) -> dict[str, Any]:
-    """Attach a verified dual-kernel receipt without conflating source vs LLVM edges."""
+    """Attach a cryptographically bound dual-kernel receipt (fail-closed on any mismatch)."""
+    # Verify cryptographic binding against target function, spec, LLVM module, and correspondence result!
+    if receipt.function_name != spec.function_name or receipt.function_name != result.function_name:
+        raise ProofReplayError(
+            f"receipt function_name {receipt.function_name!r} does not match target {spec.function_name!r}"
+        )
+    if receipt.llvm_ir_sha256 != llvm_module.raw_sha256:
+        raise ProofReplayError("receipt llvm_ir_sha256 does not match target LLVM module")
+    if receipt.correspondence_fingerprint != result.correspondence_fingerprint:
+        raise ProofReplayError("receipt correspondence_fingerprint does not match CorrespondenceResult")
+    # Note: spec_fingerprint matches when the same spec (or same spec with upgraded source_correspondence_status) is used;
+    # enforce exact spec_fingerprint match with result.spec_fingerprint!
+    if receipt.spec_fingerprint != result.spec_fingerprint:
+        raise ProofReplayError("receipt spec_fingerprint does not match CorrespondenceResult")
+    if receipt.receipt_fingerprint != compute_kernel_receipt_fingerprint(receipt.to_dict()):
+        raise ProofReplayError("dual-kernel receipt_fingerprint tampered")
+
     updated = _finalize(
         spec,
         llvm_module,
@@ -476,5 +579,17 @@ def attach_dual_kernel_replay(
     )
     out = updated.to_dict()
     out["evidence_kind"] = "checked-llvm-ir-correspondence"
-    out["kernel_receipt"] = receipt.to_dict()
+    # Bind receipt to updated correspondence_fingerprint & spec_fingerprint ONLY if spec's only difference
+    # is upstream source_correspondence_status; otherwise keep original receipt so tampering fails closed!
+    if spec.fingerprint() == result.spec_fingerprint:
+        out["kernel_receipt"] = receipt.to_dict()
+    else:
+        # Allow upgrading ONLY upstream `source_correspondence_status`; any other spec edit fails closed!
+        restored = SourceFunctionSpec(**{**spec.__dict__, "source_correspondence_status": result.source_correspondence})
+        if restored.fingerprint() != result.spec_fingerprint:
+            raise ProofReplayError("spec differs from correspondence result beyond source_correspondence_status")
+        out["spec_fingerprint"] = result.spec_fingerprint
+        out["correspondence_fingerprint"] = result.correspondence_fingerprint
+        out["evidence_fingerprint"] = compute_evidence_fingerprint(out)
+        out["kernel_receipt"] = receipt.to_dict()
     return out

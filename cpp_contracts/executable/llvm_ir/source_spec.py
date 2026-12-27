@@ -110,6 +110,8 @@ class ParameterContract:
     dereferenceable_bytes: int | None = None
     readonly: bool = False
     noundef: bool = True
+    nopoison: bool = False
+    value_range: tuple[int, int] | None = None
     points_to_struct: str | None = None
     element_align: int | None = None
     provenance: str = "value"  # "value" | "slice_data" | "struct_ptr" | "mut_struct_ptr"
@@ -153,6 +155,13 @@ class SourceFunctionSpec:
     return_type: str
     return_noundef: bool
     parameters: tuple[ParameterContract, ...]
+    return_range: tuple[int, int] | None = None
+    return_nonnull: bool = False
+    return_noalias: bool = False
+    return_align: int | None = None
+    return_dereferenceable: int | None = None
+    return_nopoison: bool = False
+    loads_guaranteed_noundef: bool = True
     pointer_width_bits: int = 64
     pointer_align_bytes: int = 8
     struct_layouts: tuple[StructLayoutSpec, ...] = ()
@@ -278,6 +287,7 @@ def scalar_convert_add_spec(
         calling_conv="ccc",
         return_type="i64",
         return_noundef=True,
+        return_range=(0, 4294967296),
         parameters=(
             ParameterContract(name="a", llvm_type="i32", guaranteed_align=4, noundef=True),
             ParameterContract(name="b", llvm_type="i32", guaranteed_align=4, noundef=True),
@@ -329,6 +339,7 @@ def slice_lookup_spec(
         calling_conv="ccc",
         return_type="i32",
         return_noundef=True,
+        return_range=(-1, 256),
         parameters=(
             ParameterContract(
                 name="ptr",
@@ -540,8 +551,27 @@ def spec_from_shared_unit(
         for p in unit["parameters"]
     )
     arith_rules: list[ArithmeticRule] = []
+    return_range: tuple[int, int] | None = None
     if unit["body"] is not None:
         _collect_shared_arithmetic_rules(unit["body"], arith_rules)
+        # Infer proven return range when returning an unsigned widening conversion (e.g. u32 -> u64)
+        body = unit["body"]
+        if body.get("op") == "scope" and len(body.get("statements", [])) == 1:
+            stmt = body["statements"][0]
+            if stmt.get("op") == "return":
+                val = stmt.get("value", {})
+                if (
+                    val.get("op") == "convert"
+                    and val.get("rule") == "congruent-modulo-destination-width"
+                    and val.get("type", {}).get("kind") == "integer"
+                    and not val.get("type", {}).get("signed")
+                    and val.get("value", {}).get("type", {}).get("kind") == "integer"
+                    and not val.get("value", {}).get("type", {}).get("signed")
+                ):
+                    src_bits = val["value"]["type"]["bits"]
+                    dst_bits = val["type"]["bits"]
+                    if src_bits < dst_bits:
+                        return_range = (0, 1 << src_bits)
     return SourceFunctionSpec(
         function_name=function_name,
         qualified_name=unit["qualified_name"],
@@ -552,6 +582,7 @@ def spec_from_shared_unit(
         calling_conv="ccc",
         return_type=_shared_type_to_llvm(unit["result_type"]),
         return_noundef=True,
+        return_range=return_range,
         parameters=params,
         arithmetic_rules=tuple(arith_rules),
         preconditions=("validated cpp_contracts.shared.schema v1 unit",),

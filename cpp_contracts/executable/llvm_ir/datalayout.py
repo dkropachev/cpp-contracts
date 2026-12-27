@@ -433,7 +433,8 @@ def compute_type_layout(
 @dataclass(frozen=True)
 class GepOffsetResult:
     const_offset_bytes: int
-    dynamic_terms: tuple[tuple[str, int], ...]  # ((operand_name, stride_bytes), ...)
+    # ((operand_name, index_bits, stride_bytes), ...)
+    dynamic_terms: tuple[tuple[str, int, int], ...]
     result_element_type: LlvmType
 
     @property
@@ -441,10 +442,17 @@ class GepOffsetResult:
         return not self.dynamic_terms
 
 
-def _parse_int_literal(token: str) -> int | None:
+def _parse_int_literal(token: str, bits: int | None = None) -> int | None:
     s = token.strip()
     if re.fullmatch(r"-?\d+", s):
-        return int(s)
+        val = int(s)
+        if bits is not None and bits > 0:
+            mask = (1 << bits) - 1
+            val &= mask
+            sign = 1 << (bits - 1)
+            if val & sign:
+                val -= 1 << bits
+        return val
     return None
 
 
@@ -454,25 +462,30 @@ def compute_gep_offset(
     datalayout: DataLayout,
     named_types: Mapping[str, LlvmType] | None = None,
 ) -> GepOffsetResult:
-    """Compute exact byte offset (constant + dynamic stride terms) of an LLVM GEP."""
+    """Compute exact byte offset (constant + typed dynamic stride terms) of an LLVM GEP."""
     if not indices:
         raise DataLayoutError("GEP requires at least one index")
     named = named_types or {}
     const_offset = 0
-    dynamic_terms: list[tuple[str, int]] = []
+    dynamic_terms: list[tuple[str, int, int]] = []
 
-    # First index steps over base_type elements.
+    # First index steps over base_type elements (signed index per LLVM LangRef).
+    first_ty, first_tok = indices[0]
+    if first_ty.kind != "int" or first_ty.bits is None:
+        raise DataLayoutError(f"GEP index must have integer type, got {first_ty.format()!r}")
     first_layout = compute_type_layout(base_type, datalayout, named)
     first_stride = align_up(first_layout.size_bytes, first_layout.abi_align_bytes)
-    first_val = _parse_int_literal(indices[0][1])
+    first_val = _parse_int_literal(first_tok, first_ty.bits)
     if first_val is not None:
         const_offset += first_val * first_stride
     else:
-        dynamic_terms.append((indices[0][1].strip(), first_stride))
+        dynamic_terms.append((first_tok.strip(), first_ty.bits, first_stride))
 
     current_ty = resolve_type(base_type, named)
-    for _, idx_operand in indices[1:]:
-        idx_val = _parse_int_literal(idx_operand)
+    for idx_ty, idx_operand in indices[1:]:
+        if idx_ty.kind != "int" or idx_ty.bits is None:
+            raise DataLayoutError(f"GEP index must have integer type, got {idx_ty.format()!r}")
+        idx_val = _parse_int_literal(idx_operand, idx_ty.bits)
         if current_ty.kind == "struct":
             if idx_val is None or idx_val < 0 or idx_val >= len(current_ty.fields):
                 raise DataLayoutError(
@@ -488,7 +501,7 @@ def compute_gep_offset(
             if idx_val is not None:
                 const_offset += idx_val * stride
             else:
-                dynamic_terms.append((idx_operand.strip(), stride))
+                dynamic_terms.append((idx_operand.strip(), idx_ty.bits, stride))
             current_ty = resolve_type(current_ty.element, named)
         else:
             raise DataLayoutError(
