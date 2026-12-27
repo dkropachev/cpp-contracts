@@ -18,7 +18,7 @@ from cpp_contracts.reports import summarize
 from cpp_contracts.runs import Run, RunError, fingerprint, load_run
 
 
-def store(directory, source):
+def store(directory, source, *, selected="c++23-dev"):
     """An archival byte-validation fixture, deliberately not an actual SQLite inventory."""
     directory.mkdir()
     for name, data in {"records.sqlite": b"raw database fixture", "inventory.json.gz": b"raw archive fixture",
@@ -28,11 +28,12 @@ def store(directory, source):
               "source_revision": "a" * 40, "source_dirty": False, "scope": {"whole_library_status": "scoped"},
               "profile_definitions": {"dialects": ["c++23", "c++26"]},
               "toolchain": {"lock_fingerprint": "b" * 64}, "profiles": []}
-    for index, name in enumerate(("c++23-dev", "c++23-debug", "c++23-release", "c++26-dev", "c++26-debug", "c++26-release")):
-        report["profiles"].append({"id": name, "status": "inventoried" if index == 0 else "unexamined",
-                                   "reason": None if index == 0 else "not selected", "functions": None if index == 0 else []})
+    for name in ("c++23-dev", "c++23-debug", "c++23-release", "c++26-dev", "c++26-debug", "c++26-release"):
+        report["profiles"].append({"id": name, "status": "inventoried" if name == selected else "unexamined",
+                                   "reason": None if name == selected else "not selected",
+                                   "functions": None if name == selected else []})
     manifest = {"schema_version": 1, "kind": "durable-source-inventory", "implementation": {"python": "historical"},
-                "inputs": {}, "input_files": {}, "report": report, "collections": {"c++23-dev:functions": 9011},
+                "inputs": {}, "input_files": {}, "report": report, "collections": {selected + ":functions": 9011},
                 "logical_report_sha256": "c" * 64,
                 "files": {name: hashlib.sha256((directory / name).read_bytes()).hexdigest()
                           for name in durable_runs.FILES - {"manifest.json"}}}
@@ -181,6 +182,24 @@ class DurableRunTests(unittest.TestCase):
         with self.assertRaises(RunError):
             durable_runs.inventory_metadata(self.directory)
 
+    def test_multi_profile_owned_references_validate_and_reject_tampering(self):
+        multi_run = Run(self.root / "build/multi-run", self.root, "inventory")
+        dir0 = multi_run.directory / "inventory-profile-0"
+        dir1 = multi_run.directory / "inventory-profile-1"
+        store(dir0, self.root, selected="c++23-debug")
+        store(dir1, self.root, selected="c++23-dev")
+        durable_runs.retain_inventory(multi_run, dir0, owned=True, artifact_name="durable-inventory-profile-0.json")
+        durable_runs.retain_inventory(multi_run, dir1, owned=True, artifact_name="durable-inventory-profile-1.json")
+        multi_run.finish(0)
+        report = summarize(multi_run.directory)
+        self.assertEqual(report["provenance"]["examined_profiles"], ["c++23-debug", "c++23-dev"])
+        self.assertEqual(report["provenance"]["unexamined_profiles"],
+                         ["c++23-release", "c++26-dev", "c++26-debug", "c++26-release"])
+        self.assertEqual(report["current_proof_status"], "unproved")
+        (dir1 / "records.sqlite").write_bytes(b"tampered")
+        with self.assertRaises(RunError):
+            load_run(multi_run.directory)
+
 
 class DurableCliTests(unittest.TestCase):
     def setUp(self):
@@ -289,7 +308,7 @@ class DurableCliTests(unittest.TestCase):
                 self.assertEqual(manifest["durable_inventory_request"]["path"], str(directory))
                 self.assertIn("durable-inventory.json", artifacts)
 
-    def test_json_default_stays_ordinary_and_durable_multi_configuration_refuses(self):
+    def test_json_default_stays_ordinary(self):
         report = {"schema_version": 1, "kind": "source-inventory", "source_root": str(self.root),
                   "profiles": [{"id": "c++23-dev", "status": "inventoried", "functions": []}]}
         with patch("cpp_contracts.inventory.inventory", return_value=report) as ordinary, \
@@ -297,12 +316,119 @@ class DurableCliTests(unittest.TestCase):
             self.assertEqual(self.invoke(self.arguments("inventory")), 0)
         ordinary.assert_called_once()
         self.assertEqual(load_run(self.output)[1]["inventory.json"], report)
-        shutil.rmtree(self.output)
-        arguments = self.arguments("inventory")
-        index = arguments.index("--compilation-database")
-        arguments[index:index + 2] = ["--configuration", "c++23-dev=commands.json"]
-        self.assertEqual(self.invoke(arguments + ["--durable"]), 2)
-        self.assertFalse(self.output.exists())
+
+    def test_durable_multi_configuration_inventory_and_check_dispatch_and_retain(self):
+        def extract_profile(directory, *_args, **options):
+            selected = options["selected_profiles"][0]
+            store(directory, self.root, selected=selected)
+            return directory / "manifest.json"
+
+        combined_report = {"profiles": [
+            {"id": "c++23-dev", "status": "inventoried"},
+            {"id": "c++23-debug", "status": "inventoried"},
+            {"id": "c++23-release", "status": "unexamined"},
+        ]}
+        reader = self.reader(combined_report)
+        args = ["inventory", "--source-root", str(self.root),
+                "--configuration", "c++23-dev=dev.json",
+                "--configuration", "c++23-debug=debug.json",
+                "--profiles", "profiles.json", "--toolchain-lock", "lock.json",
+                "--profile", "c++23-dev", "--profile", "c++23-debug",
+                "--durable", "--output-directory", str(self.output)]
+        with patch("cpp_contracts.inventory.durable.inventory_durable", side_effect=extract_profile) as extract, \
+                patch("cpp_contracts.inventory.durable.open_inventories", return_value=reader) as opened, \
+                patch("cpp_contracts.inventory.inventory", side_effect=AssertionError("not JSON mode")):
+            self.assertEqual(self.invoke(args), 0)
+        self.assertEqual(extract.call_count, 2)
+        opened.assert_called_once_with({
+            "c++23-debug": self.output / "inventory-profile-0",
+            "c++23-dev": self.output / "inventory-profile-1",
+        })
+        manifest, artifacts = load_run(self.output)
+        self.assertEqual(manifest["durable_inventory_request"]["kind"], "owned-multi")
+        self.assertIn("durable-inventory-profile-0.json", artifacts)
+        self.assertIn("durable-inventory-profile-1.json", artifacts)
+
+        # Multi-configuration check --durable dispatches combined reader to coverage.check once.
+        self.output = self.root / "build/cli-check-multi"
+        covered = {"schema_version": 1, "kind": "annotation-coverage", "status": "passed",
+                   "diagnostics": [], "proof_status": "unproved"}
+        baseline = {"immutable": "multi-fixture"}
+        check_reader = self.reader(combined_report)
+        check_args = ["check", "--source-root", str(self.root),
+                      "--configuration", "c++23-dev=dev.json",
+                      "--configuration", "c++23-debug=debug.json",
+                      "--profiles", "profiles.json", "--toolchain-lock", "lock.json",
+                      "--profile", "c++23-dev", "--profile", "c++23-debug",
+                      "--durable", "--base-revision", "a" * 40,
+                      "--baseline-path", "initial-backlog.json",
+                      "--output-directory", str(self.output)]
+        with patch("cpp_contracts.inventory.durable.inventory_durable", side_effect=extract_profile), \
+                patch("cpp_contracts.inventory.durable.open_inventories", return_value=check_reader), \
+                patch("cpp_contracts.cli.trusted_baseline", return_value=(baseline, {"kind": "ci-baseline"})), \
+                patch("cpp_contracts.coverage.check", return_value=covered) as checked, \
+                patch("cpp_contracts.contracts.lint", side_effect=AssertionError("duplicate recovery")):
+            self.assertEqual(self.invoke(check_args), 0)
+        dispatch = check_reader.__enter__.return_value._dispatch_report
+        dispatch.assert_called_once_with()
+        checked.assert_called_once_with(dispatch.return_value.__enter__.return_value, baseline, library=None)
+        self.assertEqual(load_run(self.output)[1]["coverage.json"], covered)
+
+    def test_durable_multi_configuration_mismatched_profiles_refuses(self):
+        args = ["inventory", "--source-root", str(self.root),
+                "--configuration", "c++23-dev=dev.json",
+                "--profiles", "profiles.json", "--toolchain-lock", "lock.json",
+                "--profile", "c++23-dev", "--profile", "c++23-debug",
+                "--durable", "--output-directory", str(self.output)]
+        with patch("cpp_contracts.inventory.durable.inventory_durable", side_effect=AssertionError("must fail before extract")):
+            self.assertEqual(self.invoke(args), 2)
+        manifest, _ = load_run(self.output)
+        self.assertEqual(manifest["state"], "tool-error")
+
+    def test_scaffold_and_lint_with_configuration_directories(self):
+        dev_dir = self.root / "store-dev"
+        debug_dir = self.root / "store-debug"
+        store(dev_dir, self.root, selected="c++23-dev")
+        store(debug_dir, self.root, selected="c++23-debug")
+        combined_report = {"profiles": [
+            {"id": "c++23-dev", "status": "inventoried"},
+            {"id": "c++23-debug", "status": "inventoried"},
+        ]}
+        for command, outcome in (("scaffold", ["created.contracts.hpp"]),
+                                 ("lint", {"schema_version": 1, "kind": "contract-lint", "status": "passed", "diagnostics": []})):
+            with self.subTest(command=command):
+                self.output = self.root / "build" / ("multi-" + command)
+                reader = self.reader(combined_report)
+                with patch("cpp_contracts.contracts." + command, return_value=outcome) as consumer, \
+                        patch("cpp_contracts.inventory.durable.open_inventories", return_value=reader) as opened:
+                    self.assertEqual(self.invoke([
+                        command,
+                        "--configuration-directory", f"c++23-dev={dev_dir}",
+                        "--configuration-directory", f"c++23-debug={debug_dir}",
+                        "--output-directory", str(self.output),
+                    ]), 0)
+                opened.assert_called_once_with({"c++23-debug": debug_dir, "c++23-dev": dev_dir})
+                dispatch = reader.__enter__.return_value._dispatch_report
+                dispatch.assert_called_once_with()
+                consumer.assert_called_once_with(dispatch.return_value.__enter__.return_value, library=None)
+                manifest, artifacts = load_run(self.output)
+                self.assertEqual(manifest["durable_inventory_request"]["kind"], "external-multi")
+                self.assertEqual(artifacts["durable-inventory-profile-0.json"]["location"]["kind"], "external")
+                self.assertEqual(artifacts["durable-inventory-profile-1.json"]["location"]["kind"], "external")
+
+        # Mismatched source_root across configuration directories refuses before creating run.
+        other_root = self.root / "other-source"
+        other_root.mkdir()
+        other_dir = self.root / "store-other"
+        store(other_dir, other_root, selected="c++23-release")
+        rejected_out = self.root / "build/multi-mismatch"
+        self.assertEqual(self.invoke([
+            "lint",
+            "--configuration-directory", f"c++23-dev={dev_dir}",
+            "--configuration-directory", f"c++23-release={other_dir}",
+            "--output-directory", str(rejected_out),
+        ]), 2)
+        self.assertFalse(rejected_out.exists())
 
     def test_interrupted_durable_extraction_retains_incomplete_state(self):
         def interrupted(directory, *_arguments, **_options):

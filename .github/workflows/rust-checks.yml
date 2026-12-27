@@ -9,6 +9,7 @@ on:
       - "cpp_contracts/suites/**"
       - "cpp_contracts/verification/**"
       - "cpp_contracts/incremental/**"
+      - "cpp_contracts/coverage_gate.py"
       - "cpp_contracts/cli.py"
       - "cpp_contracts/reports.py"
       - "examples/downstream-rust/**"
@@ -47,6 +48,7 @@ on:
       - "tests/test_rust_suites.py"
       - "tests/test_cross_language_verification.py"
       - "tests/test_incremental_verification.py"
+      - "tests/test_complete_coverage_gate.py"
       - "tests/test_incremental_rust.py"
       - "tests/test_packaging_and_examples.py"
       - "pyproject.toml"
@@ -64,6 +66,7 @@ on:
       - "cpp_contracts/suites/**"
       - "cpp_contracts/verification/**"
       - "cpp_contracts/incremental/**"
+      - "cpp_contracts/coverage_gate.py"
       - "cpp_contracts/cli.py"
       - "cpp_contracts/reports.py"
       - "examples/downstream-rust/**"
@@ -102,6 +105,7 @@ on:
       - "tests/test_rust_suites.py"
       - "tests/test_cross_language_verification.py"
       - "tests/test_incremental_verification.py"
+      - "tests/test_complete_coverage_gate.py"
       - "tests/test_incremental_rust.py"
       - "tests/test_packaging_and_examples.py"
       - "pyproject.toml"
@@ -173,6 +177,7 @@ jobs:
           python3 -m unittest \
             tests/test_shared_interface.py \
             tests/test_incremental_verification.py \
+            tests/test_complete_coverage_gate.py \
             tests/test_incremental_rust.py \
             tests/test_packaging_and_examples.py -v
 
