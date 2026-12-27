@@ -72,6 +72,7 @@ def rust_frontend_identity(driver_path=None):
         "driver/src/reader.rs": _file_sha256(REPO_ROOT / "rust/driver/src/reader.rs"),
         "driver/src/effects.rs": _file_sha256(REPO_ROOT / "rust/driver/src/effects.rs"),
         "rust_frontend/collections.py": _file_sha256(here / "collections.py"),
+        "driver/src/lowering.rs": _file_sha256(REPO_ROOT / "rust/driver/src/lowering.rs"),
         "driver/src/preservation.rs": _file_sha256(REPO_ROOT / "rust/driver/src/preservation.rs"),
         "rust_frontend/exits.py": _file_sha256(here / "exits.py"),
         "rust_frontend/effects.py": _file_sha256(here / "effects.py"),
@@ -271,6 +272,7 @@ def extract_rust_shared_input(
     include_uncontracted=False,
     exit_roots=(),
     preservation_roots=(),
+    codegen=False,
     panic=None,
 ):
     """Run Cargo with our pinned rustc_driver wrapper and return a validated shared bundle.
@@ -347,7 +349,7 @@ def extract_rust_shared_input(
         cargo_cmd = [
             "cargo",
             f"+{toolchain}",
-            "check",
+            "build" if codegen else "check",
             "--manifest-path",
             str(manifest),
             "--target-dir",
@@ -374,6 +376,9 @@ def extract_rust_shared_input(
             "CPP_CONTRACTS_RUST_TARGET_CRATE": crate_name,
             "CPP_CONTRACTS_RUST_EXTRACT_NONCE": nonce,
         }
+        wrapper_env.pop("CPP_CONTRACTS_RUST_CODEGEN", None)
+        if codegen:
+            wrapper_env["CPP_CONTRACTS_RUST_CODEGEN"] = "1"
         if panic is not None:
             if panic not in ("abort", "unwind"):
                 raise RustExtractionError("expected abort or unwind")

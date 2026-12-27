@@ -9,6 +9,9 @@ expands each supported successor without deciding which branch executes.
 Each side retains its own local bindings. The proof checks executions of
 the two resulting programs.
 
+For a proof through the MIR consumed by code generation, see
+[optimized MIR preservation](rust-lowering.md) and pass `codegen=True`.
+
 ## Run and replay
 
 In the pinned proof image run
@@ -93,7 +96,9 @@ whole-program conclusion.
   entry contract. Its body executes in a separate frame and must return
   normally. The proof checks the leaf independently and at the call.
 * The heap fragment admits outer-scope `let` bindings initialized by
-  `Box::new` on a byte. Owners cannot escape, move or alias. Unknown
+  `Box::new` on a byte. A pair of byte boxes may have one field moved into
+  a new binding immediately after initialization. Other owner moves,
+  escaping owners and aliases are unsupported. Unknown
   destructors, indirect calls, generics, reborrows, unsafe code, opaque
   adjustments, nested effectful expressions, loops and expansions exceeding
   4096 MIR block visits are blockers. This fragment is narrower than the

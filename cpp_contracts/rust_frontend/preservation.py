@@ -7,6 +7,7 @@ from .extract import extract_rust_shared_input
 
 STAGE = "mir_drops_elaborated_and_const_checked"
 BOX = "std::boxed::Box<u8>"
+BOX_PAIR = f"({BOX}, {BOX})"
 NEW = ("alloc", "std::boxed::Box::<T>::new")
 UNWRAP = ("core", "std::option::Option::<T>::unwrap")
 ARITHMETIC = {"Add": "add", "Sub": "subtract", "Mul": "multiply"}
@@ -148,6 +149,13 @@ class _Source(_Tree):
         result, fits = arithmetic(ARITHMETIC[op.title()], ty, a, b, word(ty, self.width)["bits"])
         return ("choose", fits, save(result), self.panic()) if unwrap else save(result)
 
+    def allocation(self, call, slot, following):
+        if self.leaf or call["type"] != BOX or call.get("internal", True) or _provider(call) != NEW:
+            raise ValueError("expected an owned Box<u8> from alloc")
+        self.observe(call)
+        arg, = call["args"]
+        return ("allocate", slot, self.pure(arg), following)
+
     def block(self, block, after=None, *, outer=False):
         if "statements" not in block:
             raise ValueError("expected a source block")
@@ -164,7 +172,20 @@ class _Source(_Tree):
                 if after is not None:
                     raise ValueError("unsupported non-terminal source expression")
                 following = self.value(tail, None, None)
+        # With an immediate partial move the moved field is the newest
+        # binding. The one remaining field is dropped with the tuple.
+        pending = None
         for stmt in reversed(block["statements"]):
+            if pending is not None:
+                local, field, dest = pending
+                if stmt["let"]["local"] != local or stmt["init"]["type"] != BOX_PAIR:
+                    raise ValueError("expected an immediately preceding pair of boxes")
+                left, right = stmt["init"]["tuple"]
+                slot = _slot(local)
+                following = ("relocate", slot + field, dest, following)
+                following = self.allocation(left, slot, self.allocation(right, slot + 1, following))
+                pending = None
+                continue
             if "return" in stmt:
                 following = self.value(stmt["return"], None, None)
             elif following is None:
@@ -175,11 +196,12 @@ class _Source(_Tree):
                 x = stmt["init"]
                 slot = _slot(stmt["let"]["local"])
                 if x["type"] == BOX:
-                    if self.leaf or not outer or x.get("internal", True) or _provider(x) != NEW:
-                        raise ValueError("expected a scope-local Box<u8> initialized by alloc")
-                    self.observe(x)
-                    arg, = x["args"]
-                    following = ("allocate", slot, self.pure(arg), following)
+                    if self.leaf or not outer:
+                        raise ValueError("expected a scope-local Box<u8>")
+                    if x.get("field") in (0, 1) and x["base"]["type"] == BOX_PAIR:
+                        pending = (x["base"]["local"], x["field"], slot)
+                    else:
+                        following = self.allocation(x, slot, following)
                 else:
                     word(x["type"], self.width)
                     following = self.value(x, slot, following)
@@ -187,8 +209,8 @@ class _Source(_Tree):
                 following = self.value(stmt["value"], 0, following)
             else:
                 raise ValueError("unsupported source statement")
-        if following is None:
-            raise ValueError("expected a scalar return")
+        if pending is not None or following is None:
+            raise ValueError("expected a scalar return and complete owner initialization")
         return following
 
     def program(self):
@@ -199,6 +221,16 @@ class _Source(_Tree):
 
 class _Mir(_Tree):
     """Expand the acyclic CFG without resolving any condition or substituting values."""
+
+    stage = "mir"
+
+    def owner(self, place):
+        local, *path = place
+        if not path and self.types[local] == BOX:
+            return _slot(local)
+        if path in ([0], [1]) and self.types[local] == BOX_PAIR:
+            return _slot(local) + path[0]
+        raise ValueError("unsupported box owner place")
 
     def operand(self, x, live):
         if type(x) is bool:
@@ -215,6 +247,8 @@ class _Mir(_Tree):
             raise ValueError("uninitialized MIR read")
         if local == self.borrow and projection == ["*"]:
             return ("parameter", 0)
+        if projection == ["Some", 0] and (local, "Some") in live:
+            return _read(local)
         if projection in ([0], [1]) and self.types[local].endswith(", bool)"):
             return ("parameter", _slot(local) + projection[0])
         if projection:
@@ -225,6 +259,10 @@ class _Mir(_Tree):
     def statement(self, stmt, live):
         if "clear" in stmt:
             live.discard(stmt["clear"])
+            live.discard((stmt["clear"], "Some"))
+            ty = self.types[stmt["clear"]]
+            if ty in (BOX, BOX_PAIR):
+                return ("vacant", _slot(stmt["clear"]), int(ty == BOX_PAIR))
             return None
         dest, *path = stmt["dest"]
         x = stmt["value"]
@@ -232,13 +270,32 @@ class _Mir(_Tree):
             if path or self.types[dest] != "()":
                 raise ValueError("unexpected unit assignment")
             return None
+        if not path and self.types[dest] == BOX_PAIR:
+            left, right = x["tuple"]
+            return ("pack", self.owner(left["move"]), self.owner(right["move"]), _slot(dest))
+        if not path and self.types[dest] == BOX:
+            return ("relocate", self.owner(x["move"]), _slot(dest))
+        if not path and isinstance(x, dict) and x.get("variant") == "Some":
+            if x["type"] != "std::option::Option" or self.types[dest] != "std::option::Option<u8>":
+                raise ValueError("unsupported optimized Option representation")
+            arg, = x["fields"]
+            value = self.operand(arg, live)
+            live.update((dest, (dest, "Some")))
+            return ("pair", _slot(dest), value, literal(1))
+        if not path:
+            live.discard((dest, "Some"))
         pair = None
         if isinstance(x, dict) and "operation" in x:
             op, ty = x["operation"], x["type"]
             args = [self.operand(a, live) for a in x["args"]]
-            base = op.removesuffix("WithOverflow")
+            base = op.removesuffix("WithOverflow").removesuffix("Unchecked")
             if base in ARITHMETIC:
                 value, fits = arithmetic(ARITHMETIC[base], ty, *args, word(ty, self.width)["bits"])
+                if op == base + "Unchecked":
+                    if path:
+                        raise ValueError("unsupported unchecked arithmetic destination")
+                    live.add(dest)
+                    return ("guarded", fits, _slot(dest), value)
                 if base != op:
                     pair = ("negate", fits)
             else:
@@ -260,6 +317,8 @@ class _Mir(_Tree):
         if self.budget < 0 or bb in prefix:
             raise ValueError("cyclic MIR or path budget exceeded")
         live = set(live)
+        if type(bb) is not int or not 0 <= bb < len(self.blocks):
+            raise ValueError("missing MIR block")
         block = self.blocks[bb]
         statements = [self.statement(stmt, live) for stmt in block["statements"]]
 
@@ -288,20 +347,37 @@ class _Mir(_Tree):
             cases = {a["value"]: a["target"] for a in block["cases"]}
             node = ("choose", self.operand(block["discr"], live),
                     *(follow(cases.get(i, block["otherwise"])) for i in (1, 0)))
+        elif kind == "switch" and "integer" in block:
+            width = block["integer"]["width"]
+            if width != word(block["integer"]["type"], self.width)["bits"]:
+                raise ValueError("invalid switch width")
+            discr = self.operand(block["discr"], live)
+            node = follow(block["otherwise"])
+            for case in reversed(block["cases"]):
+                if not 0 <= case["value"] < 1 << width:
+                    raise ValueError("switch value out of range")
+                node = ("choose", ("equal", discr, literal(case["value"])), follow(case["target"]), node)
+        elif kind == "unreachable":
+            node = "invalid"
         elif kind == "assert":
             test = self.operand(block["condition"], live)
             node = ("choose", test if block["expected"] else ("negate", test),
                     follow(block["normal"]), panic())
         elif kind == "drop" and block["drop_type"] == BOX:
-            local, = block["place"]
-            node = ("destroy", _slot(local), follow(block["normal"]))
+            node = ("destroy", self.owner(block["place"]), follow(block["normal"]))
         elif kind == "call":
             dest = block["dest"]
+            live.discard((dest, "Some"))
             slot = _slot(dest)
             args = block["args"]
             if not block["internal"]:
                 self.observe(block)
-            if not block["internal"] and _provider(block) == UNWRAP:
+            if not block["internal"] and _provider(block) == ("core", "std::intrinsics::cold_path") and not args:
+                node = follow(block["normal"])
+            elif (not block["internal"] and _provider(block) == ("core", "std::option::unwrap_failed")
+                  and not args and block["normal"] is None):
+                node = panic()
+            elif not block["internal"] and _provider(block) == UNWRAP:
                 arg, = args
                 local, = arg["move"]
                 if local not in live or self.types[local] != f"std::option::Option<{self.types[dest]}>":
@@ -328,12 +404,20 @@ class _Mir(_Tree):
         else:
             raise ValueError(f"unsupported MIR terminator {kind}")
         for stmt in reversed(statements):
-            if stmt is not None:
+            if stmt is None:
+                continue
+            if stmt[0] == "pack":
+                _, left, right, dst = stmt
+                node = ("relocate", left, dst, ("relocate", right, dst + 1, node))
+            elif stmt[0] == "guarded":
+                _, fits, dst, value = stmt
+                node = ("choose", fits, ("assign", dst, value, node), "invalid")
+            else:
                 node = (*stmt, node)
         return node
 
     def program(self):
-        graph = self.input["mir"]
+        graph = self.input[self.stage]
         self.blocks = graph["blocks"]
         self.types = graph["types"]
         self.budget = 4096
@@ -380,7 +464,7 @@ def _validate(unit, config, witness):
 
 
 def derive_preservation(manifest_path, *, package, roots, witnesses=None, profile="dev",
-                        panic="unwind", target_dir=None, features=(), no_default_features=False):
+                        panic="unwind", target_dir=None, features=(), no_default_features=False, codegen=False):
     """Select contracted monomorphic roots, including every local leaf."""
     if not isinstance(roots, (list, tuple)) or not roots or any(type(x) is not str or not x for x in roots):
         raise ValueError("expected qualified preservation roots")
@@ -390,7 +474,7 @@ def derive_preservation(manifest_path, *, package, roots, witnesses=None, profil
         raise ValueError("unexpected witness or duplicate preservation root")
     bundle = extract_rust_shared_input(
         manifest_path, package=package, profile=profile, target_dir=target_dir, panic=panic,
-        features=features, no_default_features=no_default_features, preservation_roots=roots,
+        features=features, no_default_features=no_default_features, preservation_roots=roots, codegen=codegen,
     )
     selected, = bundle["profiles"]
     config = {**selected["configuration"], "unwinds": panic == "unwind"}
@@ -413,5 +497,9 @@ def derive_preservation(manifest_path, *, package, roots, witnesses=None, profil
             inputs=unit["freshness"], trees=receipt["preservation"],
             contract_metadata=receipt["contract_metadata_sha256"],
         )
-    return {"profile": config, "stage": STAGE, "compiler": bundle["frontend"],
+    spec = {"profile": config, "stage": STAGE, "compiler": bundle["frontend"],
             "toolchain": bundle["toolchain"], "input": selected["input_fingerprint"], "claims": claims}
+    if codegen:
+        from .lowering import add_codegen
+        add_codegen(spec, units)
+    return spec

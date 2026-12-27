@@ -84,6 +84,18 @@ impl<'tcx> Source<'tcx> {
                     ),
                 ]
             }
+            ExprKind::Tup(fields) => vec![(
+                "tuple",
+                Json::Arr(fields.iter().map(|x| self.expr(x)).collect::<Option<_>>()?),
+            )],
+            ExprKind::Field(x, field)
+                if matches!(self.types.expr_ty(x).kind(), TyKind::Tuple(_)) =>
+            {
+                vec![
+                    ("base", self.expr(x)?),
+                    ("field", Json::Uint(field.name.as_str().parse().ok()?)),
+                ]
+            }
             ExprKind::DropTemps(x) => vec![("temporary", self.expr(x)?)],
             ExprKind::If(c, t, f) => vec![
                 ("if", self.expr(c)?),
