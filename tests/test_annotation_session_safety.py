@@ -21,7 +21,7 @@ class ReceiptBoundTests(unittest.TestCase):
         writer = adapter.AnnotationSession('unused-unit-fixture', directory)
         writer.output.mkdir()
         writer._identity = adapter.adapter_identity()
-        writer._stored = SimpleNamespace(manifest_hash='a' * 64)
+        writer._stored = SimpleNamespace(artifact_identity='a' * 64)
         writer._report_hash = 'b' * 64
         return writer
 
