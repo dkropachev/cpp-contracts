@@ -615,13 +615,15 @@ def _entry_symbols(node, entry=False):
     return {k: _entry_symbols(v, entry) for k, v in node.items()}
 
 
-def _contract_boolean(unit, kind, names, result):
+def _contract_boolean(unit, kind, names, result, *, post_state=None):
     contract = unit["contract"]
     if kind == "ensures":
         arguments = " ".join(names.values())
         names = {**names, **{"@entry." + key: value for key, value in names.items()}}
         for i, parameter in enumerate(_mutable_inputs(unit)):
             names[parameter["name"]] = f"(state_{i} {arguments})"
+        if post_state is not None:
+            names.update(post_state)
     # Division in an assertion must be defined. Never let a partial
     # precondition silently shrink the domain of a proof.
     clauses = []
