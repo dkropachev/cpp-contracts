@@ -6,6 +6,8 @@ completed. The whole-driver result is always **unproved**. No proof verdict is
 imported, even if another run proved a contract with the same name.
 [Checking dev and release profiles](rust-profiles.md) binds selected exit
 proofs to the same compiler invocations.
+[Checking feature combinations](rust-features.md) counts requests and
+compares resolved dependency graphs with compiled artifacts.
 See [checking concrete Rust call targets](rust-dispatch.md) for separate
 proofs of selected generic, trait and generated implementations.
 [Unsafe Rust and external contracts](rust-boundaries.md) explains how to
