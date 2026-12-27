@@ -399,6 +399,12 @@ def _canon_mnode(n: MNode) -> MNode:
         return MNode(op, (w, l, r))
     if op in ("and", "or", "xor"):
         l, r = sorted([_canon_mnode(a[0]), _canon_mnode(a[1])], key=_mnode_key)
+        if l.op == "const" and r.op == "const":
+            if op == "and":
+                return _m_const(l.args[0] & r.args[0])
+            if op == "or":
+                return _m_const(l.args[0] | r.args[0])
+            return _m_const(l.args[0] ^ r.args[0])
         if op == "and" and r.op == "const" and r.args[0] == 1 and l.op in ("cmp", "add_of", "not", "andb", "orb"):
             return l
         return MNode(op, (l, r))
@@ -564,6 +570,26 @@ def _sym_expr_to_mnode(e: SymExpr, *, expect_bits: int | None = None) -> MNode:
     raise SymbolicUnsupportedError(f"cannot lower SymExpr {e!r} to MNode")
 
 
+def _has_undef_xexpr(e: XExpr) -> bool:
+    if isinstance(e, XUndefReg):
+        return True
+    if isinstance(e, XPartialMerge):
+        return _has_undef_xexpr(e.upper) or _has_undef_xexpr(e.low)
+    if isinstance(e, XBinOp):
+        return _has_undef_xexpr(e.lhs) or _has_undef_xexpr(e.rhs)
+    if isinstance(e, (XUnaryOp, XCast)):
+        return _has_undef_xexpr(e.val)
+    if isinstance(e, XCond):
+        return _has_undef_xexpr(e.lhs) or _has_undef_xexpr(e.rhs)
+    if isinstance(e, XSelect):
+        return _has_undef_xexpr(e.cond) or _has_undef_xexpr(e.tval) or _has_undef_xexpr(e.fval)
+    if isinstance(e, XCallResult):
+        return any(_has_undef_xexpr(a) for a in e.args)
+    if isinstance(e, (XPtr, XMemLoad)):
+        return _has_undef_xexpr(e.offset)
+    return False
+
+
 def _xexpr_to_mnode(e: XExpr) -> MNode:
     if isinstance(e, XConst):
         return _m_const(e.value & ((1 << e.bits) - 1))
@@ -572,10 +598,21 @@ def _xexpr_to_mnode(e: XExpr) -> MNode:
     if isinstance(e, XUndefReg):
         return MNode("undef", (abs(hash(e.reg)) % 1000 + 1,))
     if isinstance(e, XPartialMerge):
-        # Reading a partial merge whose upper bits are undef is UNDEFINED!
-        if isinstance(e.upper, XUndefReg):
-            return MNode("undef", (abs(hash(e.upper.reg)) % 1000 + 1001,))
-        return _xexpr_to_mnode(e.low)
+        # Recursively propagate ANY undefined upper/low bits (including nested XPartialMerge)!
+        if _has_undef_xexpr(e.upper) or _has_undef_xexpr(e.low):
+            return MNode("undef", (abs(hash(repr(e))) % 1000 + 1001,))
+        # Faithfully preserve upper bits: (upper & ~mask_low) | (low & mask_low)!
+        mask_low = (1 << e.low_bits) - 1
+        mask_high = ((1 << 64) - 1) ^ mask_low
+        u_node = _xexpr_to_mnode(e.upper)
+        l_node = _xexpr_to_mnode(e.low)
+        return MNode(
+            "or",
+            (
+                MNode("and", (u_node, _m_const(mask_high))),
+                MNode("and", (l_node, _m_const(mask_low))),
+            ),
+        )
     if isinstance(e, XFieldLoad):
         pidx = int(e.region.split(":")[1]) if e.region.startswith("param:") else 99
         return MNode("field", (pidx, e.offset))
@@ -852,12 +889,19 @@ def _explore_llvm_ir_generic(llvm_fn: LlvmFunction, spec: "TargetFunctionSpec") 
     ret_tree = _build_decision_tree([(c, rv) for c, rv, _, _ in paths])
 
     if spec.scenario == "signed_add_checked":
+        for _, _, st, _ in paths:
+            if len(st) > 1:
+                raise SymbolicViolationError(
+                    f"LLVM IR signed_add_checked path performs {len(st)} external stores (expected at most 1)"
+                )
         wrote_tree = _build_decision_tree([(c, _m_const(1 if st else 0)) for c, _, st, _ in paths])
         store_val_tree = _build_decision_tree([(c, st[0][2] if st else _m_const(0)) for c, _, st, _ in paths])
         all_stores = [s for _, _, st, _ in paths for s in st]
         ws = {s[1] for s in all_stores}
         dsts = {s[0] for s in all_stores}
-        out_w = next(iter(ws)) if len(ws) == 1 else (max(ws) if ws else 0)
+        if len(ws) > 1:
+            raise SymbolicViolationError(f"LLVM IR signed_add_checked has mixed store widths across paths: {sorted(ws)}")
+        out_w = next(iter(ws)) if len(ws) == 1 else 0
         out_dst = next(iter(dsts)) if len(dsts) == 1 else -1
         return ExtractedIrModel(
             ret_mnode=ret_tree,
@@ -947,8 +991,16 @@ def _extract_llvm_ir_model(
 
         for p in ret_paths:
             cs = [_sym_expr_to_mnode(c) for c in p.path_conds]
-            d_eff = next((w for w in p.writes if w.kind == "byte"), None)
-            l_eff = next((w for w in p.writes if w.kind == "field"), None)
+            d_effs = [w for w in p.writes if w.kind == "byte"]
+            l_effs = [w for w in p.writes if w.kind == "field"]
+            other_effs = [w for w in p.writes if w.kind not in ("byte", "field")]
+            if other_effs or len(d_effs) > 1 or len(l_effs) > 1:
+                raise SymbolicViolationError(
+                    f"LLVM IR buf_append path has unexpected/multiple writes "
+                    f"(byte={len(d_effs)}, field={len(l_effs)}, other={len(other_effs)})"
+                )
+            d_eff = d_effs[0] if d_effs else None
+            l_eff = l_effs[0] if l_effs else None
             wrote_items.append((cs, _m_const(1 if (d_eff or l_eff) else 0)))
             if d_eff is not None:
                 data_ws.add(max(1, d_eff.bits // 8))
@@ -965,15 +1017,19 @@ def _extract_llvm_ir_model(
             else:
                 len_val_items.append((cs, _m_const(0)))
 
+        if len(data_ws) > 1 or len(len_ws) > 1:
+            raise SymbolicViolationError(
+                f"LLVM IR buf_append has mixed store widths across paths (data={sorted(data_ws)}, len={sorted(len_ws)})"
+            )
         return ExtractedIrModel(
             ret_mnode=ret_tree,
             wrote_mnode=_build_decision_tree(wrote_items),
             data_off_mnode=_build_decision_tree(data_off_items),
             data_val_mnode=_build_decision_tree(data_val_items),
-            data_store_width=next(iter(data_ws)) if len(data_ws) == 1 else (max(data_ws) if data_ws else 0),
+            data_store_width=next(iter(data_ws)) if len(data_ws) == 1 else 0,
             len_off=next(iter(len_offs)) if len(len_offs) == 1 else -1,
             len_val_mnode=_build_decision_tree(len_val_items),
-            len_store_width=next(iter(len_ws)) if len(len_ws) == 1 else (max(len_ws) if len_ws else 0),
+            len_store_width=next(iter(len_ws)) if len(len_ws) == 1 else 0,
         )
 
     raise SymbolicUnsupportedError(f"unsupported scenario {spec.scenario!r}")
@@ -1031,6 +1087,8 @@ def _extract_x86_model(summary: X86SymbolicSummary, spec: "TargetFunctionSpec") 
                     dsts.add(99)
                 val_items.append((cs, _xexpr_to_mnode(st0.value)))
             elif len(p.stores) > 1:
+                for st in p.stores:
+                    ws.add(st.width_bytes)
                 dsts.add(99)
                 val_items.append((cs, MNode("undef", (50,))))
             else:
@@ -1039,7 +1097,7 @@ def _extract_x86_model(summary: X86SymbolicSummary, spec: "TargetFunctionSpec") 
             ret_mnode=ret_tree,
             wrote_mnode=_build_decision_tree(wrote_items),
             out_store_val_mnode=_build_decision_tree(val_items),
-            out_store_width=next(iter(ws)) if len(ws) == 1 else (max(ws) if ws else 0),
+            out_store_width=next(iter(ws)) if len(ws) == 1 else 0,
             out_store_dst_param=next(iter(dsts)) if len(dsts) == 1 else -1,
         )
 
@@ -1065,12 +1123,21 @@ def _extract_x86_model(summary: X86SymbolicSummary, spec: "TargetFunctionSpec") 
             cs = [_xexpr_to_mnode(c) for c in p.conditions]
             d_st = [s for s in p.stores if s.region == "field_ptr:param:0@0"]
             l_st = [s for s in p.stores if s.region == "param:0"]
+            extra_st = [s for s in p.stores if s.region not in ("field_ptr:param:0@0", "param:0")]
+            if extra_st:
+                wrote_items.append((cs, MNode("undef", (54,))))
+                data_off_items.append((cs, MNode("undef", (54,))))
+                data_val_items.append((cs, MNode("undef", (54,))))
+                len_val_items.append((cs, MNode("undef", (54,))))
+                continue
             wrote_items.append((cs, _m_const(1 if p.stores else 0)))
             if len(d_st) == 1:
                 data_ws.add(d_st[0].width_bytes)
                 data_off_items.append((cs, _xexpr_to_mnode(d_st[0].offset)))
                 data_val_items.append((cs, _xexpr_to_mnode(d_st[0].value)))
             else:
+                for st in d_st:
+                    data_ws.add(st.width_bytes)
                 data_off_items.append((cs, _m_const(0) if not d_st else MNode("undef", (51,))))
                 data_val_items.append((cs, _m_const(0) if not d_st else MNode("undef", (52,))))
             if len(l_st) == 1:
@@ -1079,16 +1146,18 @@ def _extract_x86_model(summary: X86SymbolicSummary, spec: "TargetFunctionSpec") 
                     len_offs.add(l_st[0].offset.value)
                 len_val_items.append((cs, _xexpr_to_mnode(l_st[0].value)))
             else:
+                for st in l_st:
+                    len_ws.add(st.width_bytes)
                 len_val_items.append((cs, _m_const(0) if not l_st else MNode("undef", (53,))))
         return ExtractedX86Model(
             ret_mnode=ret_tree,
             wrote_mnode=_build_decision_tree(wrote_items),
             data_off_mnode=_build_decision_tree(data_off_items),
             data_val_mnode=_build_decision_tree(data_val_items),
-            data_store_width=next(iter(data_ws)) if len(data_ws) == 1 else (max(data_ws) if data_ws else 0),
+            data_store_width=next(iter(data_ws)) if len(data_ws) == 1 else 0,
             len_off=next(iter(len_offs)) if len(len_offs) == 1 else -1,
             len_val_mnode=_build_decision_tree(len_val_items),
-            len_store_width=next(iter(len_ws)) if len(len_ws) == 1 else (max(len_ws) if len_ws else 0),
+            len_store_width=next(iter(len_ws)) if len(len_ws) == 1 else 0,
         )
 
     if spec.scenario == "spill_and_call":
@@ -1909,7 +1978,13 @@ def _classify_relocations(
                 violations.append(f"live panic relocation {sym!r} at 0x{owner.offset:x}")
             out.append(RelocationObligation(rel.offset_in_function, rel.r_type_name, sym, rel.addend, rel.is_undefined, "dead-panic-call", True))
         elif sym.startswith(".data.rel.ro") or sym.startswith(".rodata") or sym.startswith(".Lanon"):
-            out.append(RelocationObligation(rel.offset_in_function, rel.r_type_name, sym, rel.addend, rel.is_undefined, "dead-panic-rodata", False))
+            if owner.offset in summary.live_executed_offsets:
+                violations.append(
+                    f"live execution of .rodata/.Lanon relocation {rel.r_type_name}->{sym!r} at 0x{owner.offset:x}"
+                )
+                out.append(RelocationObligation(rel.offset_in_function, rel.r_type_name, sym, rel.addend, rel.is_undefined, "unexpected", True))
+            else:
+                out.append(RelocationObligation(rel.offset_in_function, rel.r_type_name, sym, rel.addend, rel.is_undefined, "dead-panic-rodata", False))
         else:
             violations.append(f"unrecorded/unexpected ELF relocation {rel.r_type_name}->{sym!r} at 0x{rel.offset_in_function:x}")
             out.append(RelocationObligation(rel.offset_in_function, rel.r_type_name, sym, rel.addend, rel.is_undefined, "unexpected", True))
