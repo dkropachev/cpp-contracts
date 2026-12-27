@@ -1,5 +1,6 @@
 #![feature(rustc_private)]
 
+mod boundaries;
 mod atomic;
 mod coverage;
 mod dispatch;
