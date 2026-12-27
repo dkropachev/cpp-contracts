@@ -279,10 +279,11 @@ checker logs, generated obligations and fresh checker outputs. A source-contract
 AnTT theorem alone is insufficient for a source-linked proved outcome. Without
 `--evidence-store`, no old proof directory or successful report is reused.
 
-### Incremental verification and checked evidence reuse
+### Incremental verification, conservative widening, and independent replay
 
-Both `verify` (with `--strategy scalar` or `--strategy shared`) and `verify-rust`
-accept opt-in incremental verification flags:
+Both `verify` (across all five installed strategies: `scalar`, `shared`,
+`lifetime`, `async`, and `state-preservation`) and `verify-rust` accept opt-in
+incremental verification flags:
 
 ```sh
 python3 -m cpp_contracts verify \
@@ -290,6 +291,8 @@ python3 -m cpp_contracts verify \
   --compilation-database /work/project/build/compile_commands.json \
   --profiles environment/profiles.json --toolchain-lock environment/toolchain.lock.json \
   --profile c++23-dev --include-prefix src \
+  --strategy async \
+  --progress-premise fair-scheduler \
   --rattle-root /opt/rattle/rattle \
   --antt /usr/local/bin/antt --antt-core /usr/local/bin/antt-core \
   --bazel /usr/local/bin/bazel \
@@ -301,24 +304,81 @@ python3 -m cpp_contracts verify \
 
 - `--evidence-store PATH` selects a separate immutable checked-evidence directory.
   It must not be a symlink and must not overlap `--output-directory` or a Rust
-  `--target-dir`. In C++ `verify`, it currently requires `--strategy scalar` or
-  `--strategy shared` and cannot be combined with `--suite`, `--checked-target`
-  or `--selected-definition`.
+  `--target-dir`. In C++ `verify`, it supports `scalar`, `shared`, `lifetime`,
+  `async`, and `state-preservation`, and cannot be combined with `--suite`,
+  `--checked-target` or `--selected-definition`.
 - `--previous-index PATH` supplies a prior run's `index.json` (`incremental-verification-index`)
   for conservative affected-contract selection across callers and callees. It
-  requires `--evidence-store`. Corrupt or missing index files fall back
-  conservatively to full scope.
+  requires `--evidence-store`. Corrupt, symlinked, or missing index files fall
+  back conservatively to full scope.
 - `--max-workers N` bounds concurrent prover jobs (`1..16`, default `2`).
+- `--progress-premise PREMISE` (repeatable, global or `TARGET_ID=PREMISE`)
+  records explicit fairness/progress premises bound into `proof_input_key`,
+  `theorem_digest`, and `replay-bundle.json`. Progress remains strictly separate
+  from safety (`progress.discharged_by_safety: false`); altering any premise
+  invalidates affected obligations and transitive callers.
 
-Every incremental run still performs fresh source/IR extraction and revalidates
-source, contract, dependency, profile, compiler, verifier and proof-tool
-identities before and after checking. Each evidence entry is strictly keyed by
-its versioned `proof_input_key` and integrity digest; any change in source,
-contract, dependency, semantic model, profile, compiler or proof tool causes a
-cache miss and fresh re-verification. Tampered, corrupt, symlinked, wrong-scope
-or non-passing records are rejected, and failed or interrupted runs never
-persist or surface stale cached success. Each incremental run retains
-`shared-input.json`, `index.json` and `verification.json` (`shared-verification-report`).
+Every incremental run performs fresh source/IR extraction and revalidates
+source, contract, dependency, profile/configuration, feature/macro/template
+expansion, model/strategy, fairness/progress premise, compiler/frontend,
+verifier, and proof-tool identities before and after checking. Whenever a
+dependency closure is incomplete (unknown or dangling internal callees, missing
+dependency edges, incomplete extraction/closure, or inconsistent previous graph
+edges), selection **conservatively widens** to re-verify all potentially
+affected targets with explicit `widened_reasons` rather than reusing cached
+evidence.
+
+Each evidence entry is strictly keyed by its versioned `proof_input_key`,
+`theorem_digest`, `strategy`, `profile_id`, `profile_configuration_fingerprint`,
+`assumptions`, `progress_premises`, and integrity digest. Tampered, corrupt,
+symlinked, weaker, wrong-scope, cross-profile, cross-configuration,
+cross-strategy, or non-passing records fail closed, and simulated or real
+kernel failures never reuse prior cached success. Each incremental run retains
+`index.json`, `replay-bundle.json` (`verification-replay-bundle`),
+`verification.json`, and its strategy inputs (`shared-input.json` for
+`scalar`/`shared`/Rust, or `ir.json` and `verified-contracts.json` for
+`lifetime`/`async`/`state-preservation`), along with structured cost telemetry
+in `verification.json` (`incremental.run_mode`, `incremental.metrics` covering
+extraction/selection/proof/total wall time, peak RSS, worker concurrency,
+selected and reused obligations, hits/misses, and `widened_reasons`).
+
+#### Independent replay and clean-vs-incremental equivalence (`replay`)
+
+`replay` independently validates a packaged `replay-bundle.json` (or run
+directory) in two strictly separated phases—`source_correspondence` and
+`model_proof_validity`—and optionally checks clean-vs-incremental verdict
+equivalence:
+
+```sh
+python3 -m cpp_contracts replay \
+  --bundle /work/project/build/contracts/verify-002 \
+  --compare-bundle /work/project/build/contracts/verify-clean \
+  --evidence-store /work/cache/contracts-evidence \
+  --fresh-input /work/project/build/contracts/verify-clean/shared-input.json \
+  --expected-strategy shared \
+  --expected-proof-scope full \
+  --format json
+```
+
+- `--bundle PATH` accepts a `replay-bundle.json` file or run directory.
+- `--compare-bundle PATH` compares coverage, per-claim verdicts, theorem
+  digests, proof input keys, assumptions, fairness/progress premises, and
+  counterexamples against a reference clean run.
+- `--evidence-store PATH` cross-verifies reused and passing receipts directly
+  against the immutable evidence store (failing closed on missing, tampered,
+  symlinked, cross-profile, or cross-strategy records).
+- `--fresh-input PATH` (optionally paired with `--fresh-contracts PATH` for C++
+  IR strategies) checks `source_correspondence` independently against fresh
+  extraction without conflating it with `model_proof_validity`.
+- `--expected-strategy`, `--expected-proof-scope`, and repeatable
+  `--progress-premise` enforce exact strategy, scope, and premise correspondence.
+
+`replay` exits `0` only when integrity, `source_correspondence`,
+`model_proof_validity`, whole-driver coverage, and (if requested)
+clean-vs-incremental `equivalence` all pass; `1` for validly recorded
+incomplete/unproved/conditional runs or equivalence discrepancies; and `2` for
+tampered digests, corrupt/missing/cross-configuration evidence, source drift,
+or invalid inputs.
 
 ### Rust contract verification (`verify-rust`)
 
@@ -370,9 +430,10 @@ Pass `--require-completed` to fail closed (exit 2, no report output) if the run
 is `running`, `interrupted` or `tool-error`, or `--require-success` to fail
 closed unless the run completed with exit code `0`.
 An unfinished, interrupted or tool-error run remains incomplete and omits any
-retained partial proof, incremental-index or Wave 1 assessment artifacts
+retained partial proof, incremental-index, replay-bundle or Wave 1 assessment artifacts
 (`checked-verification`, `source-contract-assessment`, `source-proof-suite`,
 `shared-verification-report`, `incremental-verification-index`,
+`verification-replay-bundle`,
 `async-entry-assessment`, `async-suite-assessment`,
 `preservation-evidence-summary`, `preservation-to-codegen-bridge`,
 `abi-linking-boundary-assessment`) from display; changed/missing registered
