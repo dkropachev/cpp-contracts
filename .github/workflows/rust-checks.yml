@@ -19,6 +19,9 @@ on:
       - "docs/rust-preservation.md"
       - "docs/rust-lowering.md"
       - "tests/test_rust_lowering.py"
+      - "tests/test_rust_llvm.py"
+      - "docs/rust-llvm.md"
+      - "cpp_contracts/executable/llvm_ir/**"
       - "tests/test_rust_profiles.py"
       - "tests/test_rust_features.py"
       - "tests/test_rust_replay.py"
@@ -81,6 +84,9 @@ on:
       - "docs/rust-preservation.md"
       - "docs/rust-lowering.md"
       - "tests/test_rust_lowering.py"
+      - "tests/test_rust_llvm.py"
+      - "docs/rust-llvm.md"
+      - "cpp_contracts/executable/llvm_ir/**"
       - "tests/test_rust_profiles.py"
       - "tests/test_rust_features.py"
       - "tests/test_rust_replay.py"
@@ -181,7 +187,7 @@ jobs:
           cargo +stable test --locked --manifest-path tests/fixtures/exits/Cargo.toml
           cargo +stable test --locked --release --manifest-path tests/fixtures/exits/Cargo.toml
           cargo +nightly-2026-08-20 miri test --locked --manifest-path tests/fixtures/exits/Cargo.toml
-          python3 -m unittest tests.test_rust_exits tests.test_rust_preservation tests.test_rust_lowering tests.test_rust_profiles tests.test_rust_features tests.test_rust_replay -v
+          python3 -m unittest tests.test_rust_exits tests.test_rust_preservation tests.test_rust_lowering tests.test_rust_llvm tests.test_rust_profiles tests.test_rust_features tests.test_rust_replay -v
       - name: Run shared schema, incremental, and packaging tests (no Clang)
         run: |
           python3 -m unittest \
@@ -193,7 +199,7 @@ jobs:
 
   rust-bounded-proof:
     runs-on: ubuntu-24.04
-    timeout-minutes: 105
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -233,7 +239,7 @@ jobs:
           PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}
         run: |
           # Allocate independent deadlines to the core fixtures, MIR
-          # preservation, profile checks and replay. Any failure stops the job.
+          # preservation, LLVM, profile checks and replay. Any failure stops the job.
           mkdir -p build/ci/rust-replay
           run_rust_proof_suite() {
             local budget="$1"
@@ -256,6 +262,7 @@ jobs:
           }
           run_rust_proof_suite 1200s tests.test_rust_source_proofs tests.test_rust_dispatch tests.test_temporal_models tests.test_rust_transfer tests.test_rust_frame tests.test_rust_concurrent tests.test_rust_interference tests.test_rust_nested tests.test_rust_collections tests.test_rust_waker tests.test_rust_boundaries tests.test_rust_exits
           run_rust_proof_suite 900s tests.test_rust_preservation tests.test_rust_lowering
+          run_rust_proof_suite 900s tests.test_rust_llvm
           run_rust_proof_suite 900s tests.test_rust_profiles tests.test_rust_features
           run_rust_proof_suite 900s tests.test_rust_replay
       - name: Run bounded Rust proof path without Clang or C++ extraction

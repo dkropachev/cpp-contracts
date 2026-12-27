@@ -1,0 +1,135 @@
+# Rust codegen MIR to LLVM IR
+
+Pass `codegen=True, llvm=True` to
+[`verify_preservation`](rust-preservation.md) with the selected roots and
+Cargo profile. The proof image runs the suite with
+`python3 -m unittest -v tests.test_rust_llvm`. A successful report has
+`source_correspondence`, `lowering` and `llvm` checked. The executable claim
+remains open.
+
+## Compiler observations
+
+The [codegen MIR capture](rust-lowering.md) reads the actual
+`instance_mir` query and the codegen partition inventory. The same compiler
+process emits LLVM text for those partitions. The driver adds the LLVM
+output to the session after rustc parses the Cargo options. Asking for
+`--emit=llvm-ir` on the command line can force a single codegen unit and
+disable local ThinLTO. This adapter retains the selected partitioning and
+optimization settings. It supports no LTO and local ThinLTO. It never changes
+inlining or rewrites production sources.
+
+The adapter reads only fresh outputs named by rustc under this build's
+target directory. It checks the target, module identity, compiler-selected
+symbols and all matching inline domains. Missing files, missing scopes,
+unexpected copies, split symbols, aliases and cross-crate LTO block the
+proof. `spec.json` holds the emitted bodies and their module context, the
+source and both MIR observations, the typed programs for replay and the
+transformation settings. The checker repeats extraction after replay.
+Hashes bind the inputs and checked tools. The semantic argument comes
+from the generated AnTT project.
+
+## What the kernels check
+
+The project retains the source, input MIR and codegen MIR theorems and
+adds the following obligations. Every goal belongs to the certificate
+checked by both kernels with native natural arithmetic and no axioms.
+
+| Goal | Statement |
+| --- | --- |
+| `llvmLayout` | The observed Rust and LLVM geometries, parameter guarantees and access alignments agree with the storage model. |
+| `emits` | On every input satisfying the typed source contract, execution of `instance_mir` and execution of the emitted body terminate validly and agree on all external observations. |
+| `llvmLaw` | The LLVM body returns normally and satisfies the source postcondition and memory updates directly. |
+| `llvmBound` | Arithmetic adjacent to a selected inline interval is defined on all typed inputs and establishes the bound needed at the interval. |
+| `emitsInline` | On the entire live input range the emitted scalar interval agrees with the actual MIR fragment, including specialized entries. |
+
+The standalone translator reuses the
+[shared LLVM parser and data layout engine](executable/llvm-ir.md).
+It follows both successors of every branch, resolves phi inputs at their
+predecessor and freezes each SSA read in a fresh register. It preserves the
+ordered history of writes, final storage and returned value. Unsupported
+calls, memory effects, cycles, unvisited blocks, unknown intrinsics, volatile
+or atomic operations and unrecognized metadata block translation. A
+recognized bounds or arithmetic panic call ending in `unreachable` generates
+an invalid execution. AnTT must show this path cannot occur on admitted
+inputs. Tests include a direct read where this follows from a nontrivial
+contract precondition.
+
+The target is little-endian Linux x86-64 with the pinned Rust ABI and LLVM
+default calling convention. LLVM integers denote fixed-width bit patterns.
+A Rust boolean result uses the zero-extended i1 ABI. On a byte spill its
+discriminant must be 0 or 1 before a `trunc nuw`. Other enum ABIs are
+unsupported here. Addition wraps unless flags require unsigned or signed
+representability. Range attributes and poison-generating flags become
+validity checks. The modeled `llvm.umax.i64` intrinsic performs an unsigned
+comparison. Dead or unchosen computations do not license new assumptions
+about the selected result.
+
+## Byte storage and observations
+
+A shared byte slice carries one data pointer and a capacity. Its length
+cannot exceed `isize::MAX`. Its data pointer is non-null even when empty.
+A mutable buffer has Rust type `&mut (&mut [u8], usize)`. The wrapper reads
+its referent and field layouts. The verified tuple has data, capacity and
+logical length at byte offsets 0, 8 and 16. A safe mutable borrow supplies
+exclusive access to live, initialized, disjoint storage with no concurrent
+observer. Those premises justify the supported parameter attributes
+including `noalias`, alignment, dereferenceability and read-only access
+where applicable. Non-capture follows from the closed pointer operations.
+An instruction-level alias promise needs its own rule and blocks the
+standalone adapter.
+
+Pointers retain their allocation and byte offset. A private stack object
+allows whole, consistently typed accesses. A buffer data pointer can only
+come from the indicated header field. Byte GEPs must have an index below
+capacity on each executed path. Together with a valid non-wrapping
+allocation this justifies the observed `inbounds` and `nuw` promises.
+Uninitialized loads, pointer fabrication, offset mismatches, indirect
+pointer stores and escaping stack references are unsupported.
+
+The selected two-argument lookup and append signatures expose one
+arbitrary byte in the contract. For lookup, `bytes.byte` denotes the
+initial byte at the supplied index. For append, `buf.byte` follows the
+byte at the entry logical length even after `buf.len` changes. Out of range
+it is an arbitrary unchanged input that cannot be dereferenced. The
+interpreters check that every actual byte access has this same frozen
+index and is in bounds. Every store records its index and value. Hence the
+rest of the allocation stays unchanged for arbitrary initial contents.
+Capacity ranges from empty to the largest safe byte allocation. The
+logical length and index range independently over all 64-bit patterns.
+The suite checks empty and maximum witnesses as well as the universal goals.
+
+## Inline scope and limits
+
+The inline mode follows pure unary scalar MIR sites and further LLVM copies
+of their owners. It uses the exact rustc symbol, scope domains emitted by
+LLVM for inlined noalias arguments, SSA names derived from MIR locals,
+instruction order, use sites and domain counts. These identities are
+trusted attribution. The arithmetic equivalence is checked independently
+for every copy. Only two transformations currently have rules.
+
+* A live wrapping add can become XOR followed by a shift consumer.
+  AnTT checks XOR against the actual MIR addition for all input bits. The
+  adjacent mask and zero extension must leave a defined shift count.
+* A guarded wide narrowing and a constant bypass can become nested LLVM
+  selects. The adapter binds both incoming MIR edges, the producer and
+  the output operand. It proves the widened scale and division fit before
+  the sign-sensitive comparison. A speculative `trunc nuw` can be poison
+  when the input exceeds the narrow type. Its only use must reach the
+  masking select. Definedness is required whenever it contributes to the
+  output. The result reaches a specific store operand, possibly through
+  matching value and pointer phi edges.
+
+The inline claim starts at the selected live input and ends at the
+consumer operand. It excludes the enclosing function's other instructions,
+the caller's loads and stores, later uses, progress and external effects.
+A downstream gate can require the exact reviewed input and destination for
+each copy. Full-body mode instead accounts for all instructions of its
+selected standalone symbol. It makes no claim for independently optimized
+copies in other crates.
+
+The trusted boundary includes rustc typing and borrow checking, faithful
+compiler serialization and attribution, well-formed LLVM SSA, the shared
+parser, the translation rules, the target ABI, adequate stack and AnTT's
+native arithmetic. A changed compiler or profile requires new evidence.
+The relation stops at optimized LLVM IR. Instruction selection, object
+code, linking and execution are separate obligations.
