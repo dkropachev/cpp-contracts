@@ -332,8 +332,18 @@ class ProofTools:
                 **({"build_resources": resources} if self.build_resources != DEFAULT_BUILD_RESOURCES else {})}
 
 
+def _copy_scalar_identity(identity):
+    """Copy the mutable maps in the built-in strategy identity, sharing immutable leaves."""
+    implementation = identity["implementation"]
+    return {**identity, "implementation_source": identity["implementation_source"].copy(),
+            "implementation": {**implementation, "files": implementation["files"].copy()}}
+
+
 def provenance(ir, profile, function, contract, contracts, tools, *, strategy=None, source_evidence=None,
-               checked_targets=None):
+               checked_targets=None, backend_snapshot=None, strategy_snapshot=None):
+    """Bind one target. Callers supplying verifier or scalar snapshots must recheck them."""
+    backend = (implementation_identity() if backend_snapshot is None
+               else {**backend_snapshot, "files": backend_snapshot["files"].copy()})
     data = {"source_revision": ir["source_revision"], "source_dirty": ir["source_dirty"],
             "target_id": function["id"], "source_fingerprint": function["source_fingerprint"],
             "dependency_fingerprint": function["dependency_fingerprint"], "ir_fingerprint": function["ir_fingerprint"],
@@ -341,9 +351,10 @@ def provenance(ir, profile, function, contract, contracts, tools, *, strategy=No
             "type_contracts": contracts["types"], "profile_id": profile["id"],
             "profile_input_fingerprint": profile["input_fingerprint"], "profile_definitions": ir["profile_definitions"],
             "toolchain": ir["toolchain"], "tools": tools, "extractor": ir["implementation"],
-            "backend": implementation_identity(), "external_assumptions": function["assumptions"]}
+            "backend": backend, "external_assumptions": function["assumptions"]}
     if strategy is not None:
-        data["strategy"] = strategy_identity(strategy)
+        data["strategy"] = (strategy_identity(strategy) if strategy_snapshot is None
+                            else _copy_scalar_identity(strategy_snapshot))
         data["external_assumptions"] = sorted(set(data["external_assumptions"]) | set(data["strategy"]["external_assumptions"]))
     if source_evidence is not None:
         data["source_evidence"] = source_evidence
@@ -480,8 +491,12 @@ def _verify(source_root, compilation_database, profiles, toolchain_lock, output_
     checked_targets = _checked_target_selection(checked_targets)
     checked_target_set = None if checked_targets is None else frozenset(checked_targets)
     backend_before = implementation_identity()
-    strategy = ScalarStrategy() if strategy is None else strategy
+    default_scalar = strategy is None
+    if default_scalar:
+        strategy = ScalarStrategy()
     strategy_before = strategy_identity(strategy)
+    # Injected strategies can have mutable configuration and need per-target validation.
+    snapshots = {"backend_snapshot": backend_before, "strategy_snapshot": strategy_before} if default_scalar else {}
     native_lifecycle_owners = () if native_lifecycle_owners is None else copy.deepcopy(native_lifecycle_owners)
     selected_definitions = None if selected_definitions is None else copy.deepcopy(selected_definitions)
     current_implementation(extension=getattr(strategy, 'extension', None),
@@ -532,7 +547,7 @@ def _verify(source_root, compilation_database, profiles, toolchain_lock, output_
         for function in profile["functions"]:
             contract = joined[profile["id"], function["id"]]
             binding = provenance(ir, profile, function, contract, contracts, identity, strategy=strategy,
-                                 source_evidence=initial_evidence, checked_targets=checked_targets)
+                                 source_evidence=initial_evidence, checked_targets=checked_targets, **snapshots)
             item = {"target_id": function["id"], "qualified_name": function["qualified_name"],
                     "source": function["owner"], "annotation_status": contract["status"],
                     "binding": binding, "outcome": "unproved", "checks": {}}

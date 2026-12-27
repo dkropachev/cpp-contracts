@@ -126,6 +126,47 @@ class CheckedTargetProtocolTests(FreshSourceFixture):
         self.assertTrue(all("checked_targets" not in row["binding"] for row in first["profiles"][0]["functions"]))
         self.assertEqual(len(first["profiles"][0]["functions"]), 3)
 
+    def test_default_scalar_reuses_only_run_boundary_identities(self):
+        selection = [self.targets["first"]]
+        with patch.object(ScalarStrategy, "generate", side_effect=Unsupported("unit-only refusal")), \
+             patch.object(check, "implementation_identity", wraps=check.implementation_identity) as backend, \
+             patch.object(check, "strategy_identity", wraps=check.strategy_identity) as strategy:
+            report = self.run_protocol(None, checked_targets=selection)
+            self.assertEqual((backend.call_count, strategy.call_count), (2, 2))
+            backend.reset_mock()
+            strategy.reset_mock()
+            fresh = self.run_protocol(ScalarStrategy(), checked_targets=selection)
+            self.assertEqual((backend.call_count, strategy.call_count), (5, 5))
+        self.assertEqual(report, fresh)
+        first, second, _ = [row["binding"] for row in report["profiles"][0]["functions"]]
+        first["backend"]["files"].clear()
+        first["strategy"]["implementation_source"].clear()
+        first["strategy"]["implementation"]["files"].clear()
+        self.assertEqual(second, fresh["profiles"][0]["functions"][1]["binding"])
+        self.assertEqual(report["strategy"], fresh["strategy"])
+
+    def test_default_scalar_rejects_final_identity_drift(self):
+        for name, initial in (("implementation_identity", check.implementation_identity()),
+                              ("strategy_identity", check.strategy_identity(ScalarStrategy()))):
+            with self.subTest(name=name), \
+                 patch.object(check, name, side_effect=[initial, {**initial, "changed": True}]), \
+                 patch.object(ScalarStrategy, "generate", side_effect=Unsupported("unit-only refusal")), \
+                 self.assertRaisesRegex(VerificationError, "changed during verification"):
+                self.run_protocol(None)
+
+    def test_backend_snapshot_without_a_strategy_matches_fresh_provenance(self):
+        ir, contracts, joined = self.fresh
+        profile = ir["profiles"][0]
+        function = profile["functions"][0]
+        args = ir, profile, function, joined[profile["id"], function["id"]], contracts, {}
+        snapshot = check.implementation_identity()
+        with patch.object(check, "implementation_identity", wraps=check.implementation_identity) as backend:
+            binding = check.provenance(*args, backend_snapshot=snapshot)
+            backend.assert_not_called()
+            self.assertEqual(binding, check.provenance(*args))
+            backend.assert_called_once_with()
+        self.assertIsNot(binding["backend"]["files"], snapshot["files"])
+
     def test_entire_selection_rejected_before_identity_generator_or_tools(self):
         profile, first = self.targets["first"]
         invalid = [((profile, "clang:" + "0" * 64),), (("unknown-profile", first),),

@@ -204,6 +204,13 @@ installed proof binary identities, extractor/semantics implementation identity,
 backend/semantics source hashes and explicit assumptions. Per-node source
 locations are retained in the input IR and sidecar predicate locations.
 
+The default scalar verifier captures the installed backend and strategy
+identities at the start of each run. Each target gets its own copy, including
+unselected targets. The verifier reads both identities again before publishing
+the report and rejects a mismatch. These boundary checks cannot detect a change
+that is restored between reads. Caller-supplied strategies still trigger fresh
+identity reads for each target.
+
 Run with the completed pinned environment:
 
 ```sh
