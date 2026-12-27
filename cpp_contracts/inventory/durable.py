@@ -418,6 +418,24 @@ def inventory_durable(directory, source_root, compilation_database, profiles, to
             guards.close()
 
 
+def _observe_functions(functions, position, order_errors):
+    # Finish hashing even malformed entries. Report their first error only
+    # after the archive and profile fingerprint have been verified.
+    previous = None
+    error = None
+    for entry in functions:
+        if error is None:
+            try:
+                identifier = entry["id"]
+                if not isinstance(identifier, str) or (previous is not None and identifier <= previous):
+                    raise DurableError("duplicate or unordered canonical function identity")
+                previous = identifier
+            except (KeyError, TypeError, DurableError) as exc:
+                error = exc.with_traceback(None)
+        yield entry
+    order_errors[position] = error
+
+
 class DurableInventory:
     """Explicit validated access; no current-source or native replay is waived."""
 
@@ -441,7 +459,11 @@ class DurableInventory:
                 raise DurableError("durable database integrity failure")
             self.report = json.loads(json.dumps(m["report"]))
             observed = {}
-            for profile in self.report["profiles"]:
+            order_errors = {}
+            # Only the digest view consumes one-shot iterators. Keep the report
+            # backed by the original arrays for projection and indexed reads.
+            digest_profiles = copy.copy(self.report["profiles"])
+            for position, profile in enumerate(self.report["profiles"]):
                 for key in ("functions", "translation_units"):
                     if profile[key] is None:
                         name = profile["id"] + ":" + key
@@ -450,7 +472,12 @@ class DurableInventory:
                             raise DurableError("durable journal count mismatch")
                         observed[name] = len(value)
                         profile[key] = value
-            if observed != m["collections"] or stream_digest(self.report) != m["logical_report_sha256"]:
+                functions = profile["functions"]
+                if profile.get("status") == "inventoried" and isinstance(functions, _DiskList):
+                    checked = _observe_functions(functions, position, order_errors)
+                    digest_profiles[position] = {**profile, "functions": _Array(checked)}
+            digest_report = {**self.report, "profiles": digest_profiles}
+            if observed != m["collections"] or stream_digest(digest_report) != m["logical_report_sha256"]:
                 raise DurableError("durable logical report mismatch")
             archive_hash = hashlib.sha256()
             with _regular(self.directory / "inventory.json.gz") as raw:
@@ -459,13 +486,13 @@ class DurableInventory:
                         archive_hash.update(chunk)
             if archive_hash.hexdigest() != m["logical_report_sha256"]:
                 raise DurableError("durable full JSON archive differs from records")
-            self._validate_profiles()
+            self._validate_profiles(order_errors=order_errors)
             self.check_current()
         except BaseException:
             self.close()
             raise
 
-    def _validate_profiles(self, *, commands_only=False):
+    def _validate_profiles(self, *, commands_only=False, order_errors=None):
         report, inputs = self.report, self.manifest["inputs"]
         if (report.get("kind") != "source-inventory" or report.get("schema_version") != 1
                 or not isinstance(report.get("source_root"), str)
@@ -483,7 +510,8 @@ class DurableInventory:
                         exclude_prefixes=report["scope"].get("exclude_prefixes", ()))
         if report["profile_definitions"] != inputs["profiles"] or report["toolchain"]["lock_fingerprint"] != digest(inputs["lock"]):
             raise DurableError("durable profile/toolchain inputs differ")
-        for profile in report["profiles"]:
+
+        def checked_commands(profile):
             if profile["status"] not in {"inventoried", "unexamined", "unsupported", "tool-error"}:
                 raise DurableError("invalid durable profile status")
             excluded_only = profile["status"] == "unexamined" and bool(profile["translation_units"])
@@ -493,6 +521,8 @@ class DurableInventory:
                     or report["scope"].get("parse_excluded_translation_units") is not False
                     or len(profile["translation_units"]) != len(inputs["commands"])):
                 raise DurableError("invalid excluded-only unexamined profile")
+            if not isinstance(profile["translation_units"], (list, _DiskList)):
+                raise DurableError("invalid durable translation units")
             dialect, flags = declared[profile["id"]]
             for index, evidence in enumerate(profile["translation_units"]):
                 if index >= len(inputs["commands"]):
@@ -512,22 +542,27 @@ class DurableInventory:
                     if (evidence["status"] != "excluded" or not exclusion
                             or evidence.get("reason") != exclusion):
                         raise DurableError("unexamined command does not match its source exclusion")
-            if profile["status"] != "inventoried":
-                continue
-            if len(profile["translation_units"]) != len(inputs["commands"]):
+                yield evidence
+            if profile["status"] == "inventoried" and len(profile["translation_units"]) != len(inputs["commands"]):
                 raise DurableError("incomplete inventoried profile journal")
-            # Only the sealed records participate in the remaining checks.
-            if commands_only:
+
+        if order_errors is None:
+            order_errors = {}
+        for position, profile in enumerate(report["profiles"]):
+            commands = checked_commands(profile)
+            if commands_only or profile["status"] != "inventoried":
+                for _ in commands:
+                    pass
                 continue
             expected = stream_digest({"profile": report["profile_definitions"], "lock": inputs["lock"],
-                                      "toolchain": report["toolchain"], "translation_units": profile["translation_units"]})
+                                      "toolchain": report["toolchain"], "translation_units": _Array(commands)})
             if expected != profile["input_fingerprint"]:
                 raise DurableError("durable full-profile input fingerprint differs")
-            previous = None
-            for entry in profile["functions"]:
-                if not isinstance(entry["id"], str) or (previous is not None and entry["id"] <= previous):
-                    raise DurableError("duplicate or unordered canonical function identity")
-                previous = entry["id"]
+            if position not in order_errors:
+                for _ in _observe_functions(profile["functions"], position, order_errors):
+                    pass
+            if order_errors[position] is not None:
+                raise order_errors[position]
 
     def check_current(self):
         if set(p.name for p in self.directory.iterdir()) != {*self.manifest["files"], "manifest.json"}:

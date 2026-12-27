@@ -265,10 +265,62 @@ class DurableInventoryTests(unittest.TestCase):
         picks = [f for f in actual['profiles'][0]['functions'] if f['qualified_name'] == 'pick']
         self.assertEqual(len(picks), 2)
         self.assertNotEqual(picks[0]['id'], picks[1]['id'])
-        with open_inventory(self.output) as stored:
+        with patch.object(_Database, 'get', autospec=True, side_effect=_Database.get) as get, \
+                open_inventory(self.output) as stored:
+            reads = [collection for (_, collection, _), _ in get.call_args_list]
+            profile = expected['profiles'][0]
+            self.assertEqual(reads.count('c++23-dev:functions'), len(profile['functions']))
+            self.assertEqual(reads.count('c++23-dev:translation_units'), 2 * len(self.commands))
             self.assertEqual(stream_digest(stored.report), digest(expected))
         with self.assertRaises(FileExistsError):
             self.extract(durable=True)
+
+    def test_open_defers_function_errors_until_after_profile_validation(self):
+        report = self.extract()
+
+        def invalid_report(*args, _storage, **options):
+            # Seal malformed records so the reader reaches profile validation.
+            result = copy.deepcopy(report)
+            profile = result['profiles'][0]
+            functions = profile['functions']
+            functions[1]['id'] = functions[0]['id']
+            if case == 'missing':
+                del functions[0]['id']
+            elif case == 'nonstring':
+                functions[1]['id'] = None
+            elif case == 'command':
+                profile['translation_units'][0]['arguments'] = []
+            elif case == 'incomplete':
+                profile['translation_units'].pop()
+            elif case == 'extra':
+                profile['translation_units'].append(profile['translation_units'][0])
+            elif case == 'fingerprint':
+                profile['input_fingerprint'] = 'stale'
+            if case != 'inline':
+                for key in ('functions', 'translation_units'):
+                    rows = profile[key]
+                    profile[key] = _storage.array(profile['id'] + ':' + key)
+                    for entry in rows:
+                        profile[key].append(entry)
+            return result
+
+        for case, message in [('duplicate', 'duplicate or unordered'), ('inline', 'duplicate or unordered'),
+                              ('nonstring', 'duplicate or unordered'), ('command', 'command arguments'),
+                              ('incomplete', 'incomplete inventoried'), ('fingerprint', 'input fingerprint'),
+                              ('extra', 'extra command'), ('missing', 'id'), ('archive', 'full JSON archive')]:
+            with self.subTest(case=case), patch.object(durable, '_inventory', invalid_report):
+                self.output = self.base / case
+                manifest = self.extract(durable=True)
+                if case == 'archive':
+                    archive = self.output / 'inventory.json.gz'
+                    archive.write_bytes(gzip.compress(b'{}'))
+                    data = json.loads(manifest.read_text())
+                    data['files'][archive.name] = hashlib.sha256(archive.read_bytes()).hexdigest()
+                    del data['fingerprint']
+                    data['fingerprint'] = digest(data)
+                    manifest.write_text(json.dumps(data))
+                with self.assertRaisesRegex(KeyError if case == 'missing' else DurableError, message):
+                    open_inventory(self.output)
 
     def test_all_excluded_multitu_roundtrip(self):
         options = {"include_prefixes": ("unobserved-library",)}
@@ -558,6 +610,7 @@ class DurableProfileValidationTests(unittest.TestCase):
                 "parsed": lambda p, r: p["translation_units"][0].update(status="parsed", arguments=[]),
                 "reason": lambda p, r: p.update(reason="not selected"),
                 "parse-excluded": lambda p, r: r["scope"].update(parse_excluded_translation_units=True),
+                "nonarray": lambda p, r: p.update(translation_units={}),
                 "truncated": lambda p, r: p["translation_units"].pop(),
                 "reordered": lambda p, r: p["translation_units"].reverse(),
                 "exclusion": lambda p, r: p["translation_units"][0].update(reason="configured-exclusion"),

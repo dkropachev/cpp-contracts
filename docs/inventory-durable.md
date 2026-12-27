@@ -46,6 +46,11 @@ incomplete profiles, stale installed implementations and concurrent artifact
 changes. Hashes detect changes; they are not signatures or independent source
 attestation. Guarded current-source/native replay remains required.
 
+When opening an inventoried profile, the reader checks the order of disk-backed
+function IDs while hashing the logical report. It validates each command while
+recomputing the profile input fingerprint. CLI dispatch rechecks command paths
+against the live filesystem, including paths for excluded translation units.
+
 ## Annotation and backlog access
 
 Use explicit durable consumers rather than loading a multi-GiB archive:
