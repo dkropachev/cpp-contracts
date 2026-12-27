@@ -77,6 +77,52 @@ class RealToolConstructiveSeplogicTests(unittest.TestCase):
             self.assertIn("Prim.Axiom.ac", neg_res.stderr)
             self.assertIn("Prim.Axiom.lem", neg_res.stderr)
 
+            # End-to-end cache materialization & verification against the REAL /opt/rattle/antt
+            # (including real internal symlinks under /opt/rattle/antt/lib such as
+            # lib/native/src/Laws.antt -> ../../../third_party/lean4/lib/native/src/Laws.antt).
+            real_antt_root = Path("/opt/rattle/antt")
+            real_antt_library = {
+                str(p.relative_to(real_antt_root)): cl.sha256(p)
+                for p in sorted((real_antt_root / "lib").rglob("*"))
+                if p.is_file() and p.suffix in {".antt", ".json"}
+            }
+            self.assertIn("lib/native/src/Laws.antt", real_antt_library)
+            self.assertTrue((real_antt_root / "lib/native/src/Laws.antt").is_symlink())
+
+            core_ident = {"file": str(tools.antt_core.resolve()), "sha256": cl.sha256(tools.antt_core)}
+            antt_ident = {"file": str(tools.antt.resolve()), "sha256": cl.sha256(tools.antt)}
+            orig_caches = ["neg_cache"]
+            rewritten, record = cl.prepare_constructive_caches(
+                td,
+                orig_caches,
+                tools=tools,
+                output_directory=td / "isolated",
+                roots=(
+                    "seplogic.Ra.IProd.inst_ura",
+                    "seplogic.Ra.Constructions.Opt.inst_pcs",
+                    "seplogic.Ra.Share.Defs.PosShare.PosShare",
+                ),
+                jobs=4,
+            )
+            self.assertEqual(len(rewritten), 1)
+            cl.verify_constructive_isolation(
+                record,
+                root=td,
+                original_caches=orig_caches,
+                antt_root=real_antt_root,
+                core_binary=core_ident,
+                antt_binary=antt_ident,
+                expected_antt_library=real_antt_library,
+            )
+            clean_res = subprocess.run(
+                ["/usr/local/bin/antt-core", "--kernel", "both", "-j", "4",
+                 "--allow-native-ext", "nat,list,char,string", str(rewritten[0])],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(clean_res.returncode, 0, msg=clean_res.stdout + clean_res.stderr)
+            self.assertEqual(clean_res.stdout.splitlines()[-1], "passed")
+
 
 if __name__ == "__main__":
     unittest.main()

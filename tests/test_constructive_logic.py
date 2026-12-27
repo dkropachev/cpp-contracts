@@ -519,6 +519,66 @@ class ConstructiveCacheIsolationHostTests(unittest.TestCase):
             finally:
                 (antt_root / "lib/Lib.antt").write_text("-- pinned std lib\n")
 
+            # 1d. Legitimate internal file symlink inside antt_root/lib (matching upstream
+            # antt/lib/native/src/Laws.antt -> ../../../third_party/lean4/...) passes when
+            # its resolved regular file stays strictly inside antt_root and digests match.
+            third_party_laws = antt_root / "third_party/lean4/lib/native/src/Laws.antt"
+            third_party_laws.parent.mkdir(parents=True, exist_ok=True)
+            third_party_laws.write_text("-- upstream internal symlinked law\n")
+            internal_link = antt_root / "lib/native/src/Laws.antt"
+            internal_link.parent.mkdir(parents=True, exist_ok=True)
+            internal_link.symlink_to("../../../third_party/lean4/lib/native/src/Laws.antt")
+            try:
+                expected_with_link = {
+                    **expected_lib,
+                    "lib/native/src/Laws.antt": sha256(third_party_laws),
+                }
+                cl.verify_constructive_isolation(
+                    record, root=exec_root, original_caches=caches, antt_root=antt_root,
+                    core_binary=core_ident, antt_binary=antt_ident,
+                    expected_antt_library=expected_with_link,
+                )
+            finally:
+                internal_link.unlink()
+
+            # 1e. Escaping symlink inside antt_root/lib pointing outside antt_root fails closed.
+            outside_file = td / "outside_lib.antt"
+            outside_file.write_text("-- outside antt_root\n")
+            escaping_link = antt_root / "lib/native/src/Escape.antt"
+            escaping_link.symlink_to(outside_file)
+            try:
+                with self.assertRaisesRegex(ConstructiveIsolationError, "escaping or non-regular symlink inside antt_root/lib"):
+                    cl.verify_constructive_isolation(
+                        record, root=exec_root, original_caches=caches, antt_root=antt_root,
+                        expected_antt_library={**expected_lib, "lib/native/src/Escape.antt": sha256(outside_file)},
+                    )
+            finally:
+                escaping_link.unlink()
+
+            # 1f. Broken symlink inside antt_root/lib fails closed.
+            broken_link = antt_root / "lib/native/src/Broken.antt"
+            broken_link.symlink_to("../../../third_party/does_not_exist.antt")
+            try:
+                with self.assertRaisesRegex(ConstructiveIsolationError, "broken symlink inside antt_root/lib"):
+                    cl.verify_constructive_isolation(
+                        record, root=exec_root, original_caches=caches, antt_root=antt_root,
+                        expected_antt_library=expected_lib,
+                    )
+            finally:
+                broken_link.unlink()
+
+            # 1g. Symlinked directory inside antt_root/lib (even internal) still fails closed.
+            sym_lib_dir = antt_root / "lib/native/linked_dir"
+            sym_lib_dir.symlink_to(antt_root / "third_party")
+            try:
+                with self.assertRaisesRegex(ConstructiveIsolationError, "symlinked directory inside antt_root/lib"):
+                    cl.verify_constructive_isolation(
+                        record, root=exec_root, original_caches=caches, antt_root=antt_root,
+                        expected_antt_library=expected_lib,
+                    )
+            finally:
+                sym_lib_dir.unlink()
+
             # --- Finding 2: overlay_kernel_check, elaboration_checks, and .oantt headers ---
             # 2a. Forged overlay_kernel_check with --allow-axioms
             forged = copy.deepcopy(record)
@@ -548,13 +608,20 @@ class ConstructiveCacheIsolationHostTests(unittest.TestCase):
                     _rehash_isolation(forged), root=exec_root, original_caches=caches, antt_root=antt_root
                 )
 
-            # 2d. Forged overlay_kernel_check with wrong pinned core binary
+            # 2d. Forged overlay_kernel_check with wrong or missing pinned core binary
             other_core = td / "bin/other-core"
             other_core.write_bytes(b"other-core")
             with self.assertRaisesRegex(ConstructiveIsolationError, "disagrees with pinned binary"):
                 cl.verify_constructive_isolation(
                     record, root=exec_root, original_caches=caches, antt_root=antt_root,
                     core_binary={"file": str(other_core), "sha256": sha256(other_core)},
+                )
+            forged_missing_exe = copy.deepcopy(record)
+            forged_missing_exe["overlay"]["overlay_kernel_check"]["command"][0] = str(td / "bin/nonexistent-core")
+            with self.assertRaisesRegex(ConstructiveIsolationError, "missing or unresolvable"):
+                cl.verify_constructive_isolation(
+                    _rehash_isolation(forged_missing_exe), root=exec_root, original_caches=caches,
+                    antt_root=antt_root, core_binary=core_ident,
                 )
 
             # 2e. Forged elaboration check (--allow-holes or non-checked status)

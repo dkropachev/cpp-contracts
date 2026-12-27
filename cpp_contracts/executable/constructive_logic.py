@@ -116,7 +116,12 @@ def _verify_pinned_binary(command_exe, pinned_binary, label):
             raise BackendError(f"pinned {label} binary changed on disk")
     else:
         expected_path = _require_regular_file(pinned_binary, f"pinned {label}").resolve(strict=True)
-    actual_path = Path(command_exe).resolve(strict=True)
+    if not isinstance(command_exe, (str, Path)) or not str(command_exe):
+        raise BackendError(f"{label} command binary is missing or invalid")
+    try:
+        actual_path = Path(command_exe).resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise BackendError(f"{label} command binary is missing or unresolvable: {command_exe}") from error
     if actual_path != expected_path:
         raise BackendError(f"{label} command binary disagrees with pinned binary: {command_exe}")
 
@@ -124,7 +129,8 @@ def _verify_pinned_binary(command_exe, pinned_binary, label):
 def _verify_antt_library(antt_root, expected_antt_library):
     if not isinstance(expected_antt_library, dict) or not expected_antt_library:
         raise BackendError("expected_antt_library must be a nonempty mapping")
-    lib_dir = _require_non_symlink_dir(antt_root / "lib", "pinned antt_root lib directory")
+    resolved_antt_root = _require_non_symlink_dir(antt_root, "pinned antt_root").resolve(strict=True)
+    lib_dir = _require_non_symlink_dir(resolved_antt_root / "lib", "pinned antt_root lib directory")
     actual = {}
     for dirpath, dirnames, filenames in os.walk(lib_dir, followlinks=False):
         dp = Path(dirpath)
@@ -134,9 +140,18 @@ def _verify_antt_library(antt_root, expected_antt_library):
         for fname in sorted(filenames):
             fpath = dp / fname
             if fpath.is_symlink():
-                raise BackendError(f"symlinked file inside antt_root/lib: {fpath}")
-            if fpath.is_file() and fpath.suffix in {".antt", ".json"}:
-                actual[str(fpath.relative_to(antt_root))] = sha256(fpath)
+                try:
+                    target = fpath.resolve(strict=True)
+                except (OSError, RuntimeError) as error:
+                    raise BackendError(f"broken symlink inside antt_root/lib: {fpath}") from error
+                if not target.is_relative_to(resolved_antt_root) or not target.is_file():
+                    raise BackendError(
+                        f"escaping or non-regular symlink inside antt_root/lib: {fpath} -> {target}"
+                    )
+                if fpath.suffix in {".antt", ".json"}:
+                    actual[str(fpath.relative_to(resolved_antt_root))] = sha256(target)
+            elif fpath.is_file() and fpath.suffix in {".antt", ".json"}:
+                actual[str(fpath.relative_to(resolved_antt_root))] = sha256(fpath)
     if actual != expected_antt_library:
         raise BackendError("pinned antt_root/lib digests disagree with tools antt_library")
 
