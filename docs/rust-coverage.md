@@ -376,8 +376,9 @@ links to the profile, invocation digest and actual blocks in `spec.json`.
 
 * Exceptional continuations must have a strictly descending rank on each
   branch to an unwind resume or process abort. This checks routing if the
-  assertion fails or a destructor unwinds. Assertion truth, explicit
-  panic calls and arbitrary callee behavior require separate proofs.
+  assertion fails, a destructor unwinds or another call in that graph
+  unwinds. Assertion truth, explicit panic calls and arbitrary callee
+  behavior require separate proofs.
 * Check generated drop dispatch from the frame discriminant for every
   saved variant. Rank every ordinary and panic successor, including both
   arms of any drop flag. Completed and poisoned states must return directly.

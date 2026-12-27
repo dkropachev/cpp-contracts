@@ -73,8 +73,6 @@ def _routes(graph):
             _require(_at(graph, normal)["cleanup"] == block["cleanup"], "wrong normal continuation")
         elif block["kind"] != "call":
             raise ValueError("missing normal continuation")
-        if block["kind"] == "call" and normal is not None:
-            continue
         sites[str(pc)] = (block["kind"], unwind, visit(unwind))
         if isinstance(unwind, str):
             rules[unwind] = (unwind, 0, ())
