@@ -14,9 +14,11 @@ mod reader;
 mod effects;
 mod preservation;
 mod lowering;
+mod events;
 mod ownership;
 
 extern crate rustc_ast;
+extern crate rustc_abi;
 extern crate rustc_driver;
 extern crate rustc_hir;
 extern crate rustc_interface;
@@ -1939,6 +1941,7 @@ impl Callbacks for ExtractCallbacks {
             ("pointer_width", Json::Uint(tcx.data_layout.pointer_size().bits() as u128)),
             ("rustc_args", Json::Arr(self.rustc_args.iter().cloned().map(Json::Str).collect())),
             (field, records),
+            ("events", events::capture(tcx)),
         ]);
 
         if let Some(parent) = self.out_path.parent() {
