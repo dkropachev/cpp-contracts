@@ -563,6 +563,13 @@ class AnTTTools:
         return {"status": status, "scope": "AST-model-to-IR only", "project": str(project), "checks": checks, "generated_inputs": before}
 
 
+def _require_scalar_model(relation, verification):
+    """The generator can copy a transient edit between verifier identity scans."""
+    expected = verification["files"].get("verification/Scalar.antt")
+    if not expected or relation["generated_inputs"].get("src/Scalar.antt") != expected:
+        raise VerificationError("generated Scalar.antt differs from the bound verifier model")
+
+
 def _assess(source_root, compilation_database, profiles, toolchain_lock, output_directory, tools, *,
             relation_generator, semantics, external_assumptions=(), configuration=None,
             builtin_targets=(), builtin_ir_receipts=None, **options):
@@ -644,6 +651,8 @@ def _assess(source_root, compilation_database, profiles, toolchain_lock, output_
                 try:
                     relation_generator(observation, ir, profile, function, contract, contracts, project, tools.antt_root)
                     relation = tools.check(project)
+                    if semantics == SEMANTICS:
+                        _require_scalar_model(relation, verification)
                     relation["context"] = observation["context"]
                     item["relations"].append(relation)
                     if relation["status"] == "tool-error":
@@ -807,6 +816,8 @@ def require_current_inputs(report, source_root, compilation_database, profiles, 
             for relation in item["relations"]:
                 if snapshot(relation["project"]) != relation["generated_inputs"]:
                     raise VerificationError("generated preservation model or theorem inputs are stale")
+                if report["semantics"] == SEMANTICS:
+                    _require_scalar_model(relation, expected_ver["backend"])
                 checks = relation.get("checks")
                 if not isinstance(checks, dict) or not checks:
                     raise VerificationError("preservation relation lacks checker receipts")

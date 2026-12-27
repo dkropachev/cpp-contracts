@@ -2249,6 +2249,24 @@ class MultiAxisInvalidationTests(unittest.TestCase):
         self.assertEqual(backend, check.verification_identity())
         self.assertEqual(bindings[1:], [backend, backend])
 
+    def test_transient_scalar_model_change_during_generation_aborts_assessment(self):
+        ir, contracts, joined, ast, lock_file, _ = build_assess_fixture(self.root, include_unsupported=False)
+        out = self.root / "assessment"
+        model = Path(verification.__file__).with_name("Scalar.antt")
+        read_bytes = Path.read_bytes
+
+        # Only the generator sees the edit. Both verifier scans see the original file.
+        def transient_read(path):
+            data = read_bytes(path)
+            return data + b"\n-- transient edit\n" if path == model else data
+
+        with patch.object(check, "source_inputs", return_value=(ir, contracts, joined)), \
+             patch.object(check, "capture", return_value=ast), \
+             patch.object(Path, "read_bytes", transient_read), \
+             self.assertRaisesRegex(VerificationError, "Scalar[.]antt"):
+            check.assess(self.root, self.root / "db.json", self.root / "p.json", lock_file, out, FakeAnTTTools(self.root))
+        self.assertFalse((out / "report.json").exists())
+
     def test_verifier_change_before_publication_aborts_assessment(self):
         ir, contracts, joined, ast, lock_file, _ = build_assess_fixture(self.root)
         backend = check.verification_identity()
