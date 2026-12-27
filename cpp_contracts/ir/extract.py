@@ -650,7 +650,7 @@ def _extract_ir(linted, /, source_root, compilation_database, profiles, toolchai
                         if identity in supporting_records and supporting_records[identity] != record:
                             raise IRError("selected native instantiation differs across compilation contexts")
                         supporting_records[identity] = record
-                        entry = _function(clang, cursor, source, [])
+                        entry = _function(clang, cursor, source, {})
                         entry["annotation_required"] = False
                         entry["selected_definition"] = copy.deepcopy(record)
                         entry["owner"] = record["location"]

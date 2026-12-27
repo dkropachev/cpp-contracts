@@ -68,14 +68,18 @@ inline int use_lambda() { return constrained_lambda(1); }
             self.assertTrue(all(observed["constrained"]))
         self.assertIn("native_roles", profile["translation_units"][0])
 
-    def test_constraint_bindings_skip_namespace_siblings_and_keep_template_parameters(self):
+    def test_constraint_bindings_skip_namespace_and_scan_class_only_when_needed(self):
         self.source.write_text('''
 namespace outer::inner {
 void first();
 void second();
 template<class, class> concept Fits = true;
 template<class T, Fits<T> U> void constrained(T, U);
-template<class T> struct Owner { template<Fits<T> U> void member(U); };
+template<class T> struct Owner {
+    void declared();
+    int ordinary(int value) { return value; }
+    template<Fits<T> U, Fits<U> V> void member(U, V);
+};
 }
 ''')
         clang, source = Clang(), SourceContext(self.root, (".",))
@@ -86,9 +90,14 @@ template<class T> struct Owner { template<Fits<T> U> void member(U); };
                 keys = {name: _constraint_key(clang, cursor, source) for name, cursor in functions.items()}
             self.assertEqual(keys["first"], [])
             self.assertEqual(keys["second"], [])
+            self.assertEqual(keys["declared"], [])
+            self.assertEqual(keys["ordinary"], [])
             self.assertIn("$B0", keys["constrained"][0]["tokens"])
             self.assertIn("$C0.0", keys["member"][0]["tokens"])
-            self.assertNotIn("Namespace", [clang.kind(call.args[0]) for call in children.call_args_list])
+            self.assertIn("$B0", keys["member"][1]["tokens"])
+            visited = [clang.kind(call.args[0]) for call in children.call_args_list]
+            self.assertNotIn("Namespace", visited)
+            self.assertEqual(visited.count("ClassTemplate"), 1)
 
     def test_actual_std_contains_return_type_and_shared_ptr_initializer_are_not_constraints(self):
         self.source.write_text('''

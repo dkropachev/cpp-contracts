@@ -143,7 +143,7 @@ class BuiltinLifetimeTests(unittest.TestCase):
             emitter=Emit(self.ir,'c++23-dev',self.functions[name]['id'],self.contracts)
             original=emitter.render()
             choices={'p'+str(i)for i,item in enumerate(emitter.inputs)if item['kind']!='source-parameter'}
-            simplified=simplified_program(original,choices,emitter.address)
+            simplified,_=simplified_program(original,choices,emitter.address)
             def rust(text,symbol):
                 text=text.split('\n#[total]\nfn main()',1)[0].replace('#![targets("x86_64-linux")]','').replace('#[total]','')
                 text=text.replace('pub fn verified(',f'fn {symbol}(')

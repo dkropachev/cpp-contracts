@@ -110,7 +110,7 @@ class ProgramContextTests(unittest.TestCase):
 
             shared = check(dev)
             invoke.assert_not_called()
-            read.assert_called_once_with(self.root, ["cache"], self.mir, dev["run"])
+            read.assert_called_once_with(self.root, ["cache"], self.mir, dev["run"], verdict_cache="cache")
             backend = {"execution_root": str(self.root), "program": shared}
             program.require_current_program(backend, {}, core, self.mir, dev=dev)
             for candidate in (None, dict(dev, run=dict(dev["run"], cwd="/another-root")),

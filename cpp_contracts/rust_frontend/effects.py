@@ -8,6 +8,27 @@ semantics to external code, destructors or synchronization primitives.
 from ..shared.schema import canonical_digest
 
 
+_INTEGERS = frozenset(f"{sign}{width}" for sign in "iu" for width in (8, 16, 32, 64, 128, "size"))
+
+
+def _integer_branches(kind, cases, otherwise):
+    """Keep each integer pattern and the complement as distinct conditions."""
+    ty, width = kind["type"], kind["width"]
+    if ty not in _INTEGERS or width not in (8, 16, 32, 64, 128) or ty[1:] not in (str(width), "size"):
+        raise ValueError("invalid switch width")
+    modulus = 1 << width
+    labels = []
+    for value, target in cases.items():
+        if type(value) is not int or not 0 <= value < modulus:
+            raise ValueError("out-of-range switch pattern")
+        if ty.startswith("i") and value >= modulus // 2:
+            value -= modulus
+        labels.append(value)
+        yield target, (ty, value)
+    if len(labels) < modulus:
+        yield otherwise, ("otherwise", ty, tuple(sorted(labels)))
+
+
 def at(value, *fields):
     """Project an origin through dereferences, downcasts and named or numbered fields."""
     for field in fields:
@@ -38,7 +59,7 @@ def _live_inputs(blocks):
         for key in ("fields", "tuple", "array", "captures", "args"):
             if key in expr:
                 return set().union(*(inputs(e) for e in expr[key]))
-        if expr.keys() & {"opaque", "function", "u64", "usize", "u8", "u32"}:
+        if expr.keys() & {"opaque", "function", "promoted"} or expr.keys() & _INTEGERS:
             return set()
         raise ValueError("unknown expression")
 
@@ -111,19 +132,23 @@ def trace_effects(graph, *, budget=4096, stop_at_backedge=False):
     def read(expr):
         if not isinstance(expr, dict):
             return expr
+        if "promoted" in expr:
+            return ("promoted", *expr["promoted"])
         if "opaque" in expr:
             return ("opaque", *expr["opaque"])
         if "coroutine" in expr:
             return ("coroutine", expr["coroutine"], *(read(a) for a in expr["captures"]))
         if "function" in expr:
             return ("function", expr["function"])
-        for width in ("u8", "u32", "u64", "usize"):
-            if width in expr:
-                return (width, expr[width])
+        if len(expr) == 1 and expr.keys() & _INTEGERS:
+            return next(iter(expr.items()))
         if "repeat" in expr:
             return ("repeat", read(expr["repeat"]), expr["length"])
         if "operation" in expr:
-            return (expr["operation"], *(read(a) for a in expr["args"]))
+            args = tuple(read(a) for a in expr["args"])
+            if "type" in expr:
+                return (expr["operation"], expr["type"], *args)
+            return (expr["operation"], *args)
         if "cast" in expr:
             return ("cast", expr["cast"], expr["type"], read(expr["operand"]))
         if "closure" in expr:
@@ -205,10 +230,20 @@ def trace_effects(graph, *, budget=4096, stop_at_backedge=False):
                 test = read(block["discr"])
                 if block["boolean"]:
                     options = [(test, test)] if type(test) is bool else [(0, False), (1, True)]
-                else:
-                    if test[0] != "tag":
-                        return result
+                elif test[0] == "tag":
                     _, test, options = test
+                elif block.get("integer") is not None:
+                    # Branching on a numeric discriminant is distinct from
+                    # matching an enum. Retain the complement even if it
+                    # leads to the same block as another pattern.
+                    if len(cases) != len(block["cases"]):
+                        return result
+                    for target, label in _integer_branches(block["integer"], cases, block["otherwise"]):
+                        branch = events + (("branch", test, label),)
+                        pending.append((target, locals_.copy(), branch, prefix, tags, entries))
+                    continue
+                else:
+                    return result
                 for value, name in options:
                     known = type(test) is bool or test in tags
                     if test in tags and tags[test] != name:

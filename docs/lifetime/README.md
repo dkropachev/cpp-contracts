@@ -279,6 +279,10 @@ environments and therefore cover the same inputs. There is no strengthened sourc
 The loop emitter traverses the original while and typed invariant independently;
 it expands the selected bound without reading the algebra program. Its final
 store relation retains every cell and all original machine inputs.
+For each combination of environmental choices, the target pass symbolically
+executes the emitted program once. It renders the nonzero cell assignments and
+derives the proof summary from that same state. The executable keeps the original
+cell selector and both arms of each choice even when their summaries coincide.
 The full-store proof uses checked per-cell lemmas to bound each elaboration task,
 then assembles the same universal `source_form` statement. This factoring changes
 neither the serialized evaluator nor the independently emitted executable.

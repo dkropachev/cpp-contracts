@@ -43,16 +43,14 @@ class PilotTests(unittest.TestCase):
         cls.database = cls.root / "compile_commands.json"
         cls.database.write_text(json.dumps([{"directory": str(cls.root), "file": "src/probe.cc",
                                              "arguments": ["clang++", "-c", "src/probe.cc"]}]))
-        # Component bindings require a real source revision.
-        subprocess.run(["git", "init", "-q", cls.root], check=True)
-        subprocess.run(["git", "-C", cls.root, "add", "."], check=True)
-        subprocess.run(["git", "-C", cls.root, "-c", "user.name=Pilot fixture",
-                        "-c", "user.email=pilot@example.invalid", "commit", "--no-gpg-sign",
-                        "-qm", "Record pilot source"], check=True)
         cls.inputs = (cls.root, cls.database, ENVIRONMENT / "profiles.json", ENVIRONMENT / "toolchain.lock.json")
         cls.options = {"selected_profiles": ["c++23-dev"], "include_prefixes": ["src"]}
         cls.sidecar = cls.root / "src/probe.cc.contracts.hpp"
         cls.targets = cls.write_probe_contract(cls.inputs, **cls.options)
+        for args in (["init", "-q"], ["add", "."],
+                     ["-c", "commit.gpgsign=false", "-c", "user.name=PilotFixture",
+                      "-c", "user.email=pilot@example.invalid", "commit", "-qm", "Record pilot fixture"]):
+            subprocess.run(["git", "-C", str(cls.root), *args], check=True, timeout=30)
         cls.tools = ProofTools(RATTLE, ANTT, CORE, Path("/unused-bazel"), timeout=120)
         cls.output = cls.root / "build/pilot"
         cls.report = assess_components(*cls.inputs, cls.output, cls.tools,
