@@ -1,0 +1,100 @@
+-- Observable instructions of an exclusively polled, pinned reservation.
+from Prim.Native.Nat use ℕ, suc, zero
+from native.Bool use eqb
+from std.Bool use Bool, true, false, ◌&&◌
+from std.Path use ◌≡◌, refl
+
+-- The two terminal handle operations are distinct. Successful resolution
+-- releases the reservation. Dropping a live handle calls its destructor.
+pub data Path : Type 0 where
+  stop : Path
+  submit poll take check release restore destroy dispose error request capacity : Path → Path
+  claim slot lock fence observe close scan extract clone replace unlock wake : Path → Path
+
+pub data Exit : Type 0 where
+  pending success failed panicked : Exit
+
+abbrev pub finish : Exit → ℕ → Path → Bool
+finish pending resume (restore stop) = true
+finish success resume (release (dispose stop)) = true
+finish failed resume (release (dispose (error stop))) = true
+finish panicked resume (destroy (dispose stop)) = true
+finish _ _ _ = false
+
+abbrev pub returns : Exit → ℕ → ℕ → Bool
+returns pending resume tag = eqb resume tag
+returns success resume tag = eqb 1 tag
+returns failed resume tag = eqb 1 tag
+returns panicked resume tag = eqb 2 tag
+
+abbrev pub continuation : Exit → ℕ → ℕ → Path → Bool
+continuation e resume tag (poll (take (check p))) = returns e resume tag && finish e resume p
+continuation _ _ _ _ = false
+
+abbrev pub valid : Bool → Exit → ℕ → ℕ → Path → Bool
+valid true e resume tag (submit p) = continuation e resume tag p
+valid true _ _ _ _ = false
+valid false e resume tag p = continuation e resume tag p
+
+pub data Owned : Type 0 where
+  capture boxed live spent : Owned
+
+abbrev pub cancel : Owned → Path → Bool
+cancel capture (request stop) = true
+cancel boxed (capacity stop) = true
+cancel live (dispose (destroy stop)) = true
+cancel spent stop = true
+cancel _ _ = false
+
+-- Mutex exclusion and normal returns are premises. No notification can
+-- move before unlock, disappear on Some or be fabricated on None.
+abbrev pub register : Bool → Path → Bool
+register false (slot (lock (clone (unlock stop)))) = true
+register true (slot (lock (replace (unlock stop)))) = true
+register _ _ = false
+
+abbrev pub receive : Path → Bool
+receive (slot (lock (extract (unlock stop)))) = true
+receive _ = false
+
+abbrev pub install : Path → Bool
+install (claim (slot (lock (fence (observe (unlock stop)))))) = true
+install _ = false
+
+abbrev pub deliver : Bool → Path → Bool
+deliver false (lock (extract (unlock stop))) = true
+deliver true (lock (extract (unlock (wake stop)))) = true
+deliver _ _ = false
+
+abbrev pub resolve : Bool → Bool → Path → Bool
+resolve false w p = deliver w p
+resolve true w (close (fence (scan p))) = deliver w p
+resolve true _ _ = false
+
+abbrev pub duplicate : Bool → Path → Bool
+duplicate false (lock (extract (unlock stop))) = true
+duplicate true (close (fence (scan (lock (unlock stop))))) = true
+duplicate _ _ = false
+
+-- One failed strong CAS observes a change after its compare value was
+-- read. In the second iteration the compare value is the prior failure's
+-- observed word. Thus failures spend distinct interfering modifications.
+pub data Attempt : Type 0 where
+  failedCAS successfulCAS : Attempt
+
+pub data Succeeds (run : ℕ → Attempt) : ℕ → Type 0 where
+  done : {i : ℕ} → run i ≡ successfulCAS → Succeeds run i
+  retry : {i : ℕ} → run i ≡ failedCAS → Succeeds run (suc i) → Succeeds run i
+
+abbrev pub Bounded : (ℕ → Attempt) → ℕ → ℕ → Type 0
+Bounded run zero i = run i ≡ failedCAS → ⊥
+Bounded run (suc n) i = run i ≡ failedCAS → Bounded run n (suc i)
+
+split : (run : ℕ → Attempt) → (i : ℕ) → (run i ≡ failedCAS → Succeeds run (suc i)) →
+  (x : Attempt) → run i ≡ x → Succeeds run i
+split run i advance failedCAS e = retry e (advance e)
+split run i advance successfulCAS e = done e
+
+pub progress : (run : ℕ → Attempt) → (bound i : ℕ) → Bounded run bound i → Succeeds run i
+progress run zero i h = split run i (λ p. absurd (h p)) (run i) refl
+progress run (suc n) i h = split run i (λ p. progress run n (suc i) (h p)) (run i) refl
