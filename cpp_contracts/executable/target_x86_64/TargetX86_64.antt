@@ -1,0 +1,267 @@
+-- Formal Linux x86-64 LLVM-IR-to-machine-code refinement theory (#203).
+-- Unifies Rust (`rustc`) and C++/Seastar (`clang++`) Linux x86-64 ELF64
+-- object code verification across scalars, signed overflow boundaries,
+-- slice lookup, stateful buffer append, and callee-saved spills with
+-- external call relocations.
+from Prim.Native.Nat use ℕ, bit_and, ◌+◌, ◌-◌, ◌*◌, ◌%◌, ◌<◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌, refl
+
+abbrev pub U8_MOD : ℕ
+U8_MOD = 256
+
+abbrev pub I32_SIGN_BIT : ℕ
+I32_SIGN_BIT = 2147483648
+
+abbrev pub U32_MOD : ℕ
+U32_MOD = 4294967296
+
+abbrev pub U64_MOD : ℕ
+U64_MOD = 18446744073709551616
+
+abbrev pub SENTINEL_OOB : ℕ
+SENTINEL_OOB = 4294967295
+
+-- System V AMD64 ABI obligations
+-- Callee-saved register bitmask: rbx(1) | rbp(2) | r12(4) | r13(8) | r14(16) | r15(32) = 63.
+abbrev pub abi_callee_saved_ok : ℕ → Bool
+abi_callee_saved_ok mask = eqb mask 63
+
+-- Balanced stack at `ret`: |rsp_delta| == 0.
+abbrev pub abi_stack_balanced_ok : ℕ → Bool
+abi_stack_balanced_ok rsp_abs_delta = eqb rsp_abs_delta 0
+
+-- 16-byte stack alignment before `call`: entry rsp ≡ 8 (mod 16), so (8 + rsp_sub) % 16 == 0.
+abbrev pub abi_call_stack_aligned_ok : ℕ → Bool
+abi_call_stack_aligned_ok rsp_sub = eqb ((8 + rsp_sub) % 16) 0
+
+-- CPU target feature subset containment: every decoded ISA feature bit must be declared.
+abbrev pub feature_subset_ok : ℕ → ℕ → Bool
+feature_subset_ok used_mask declared_mask = eqb (bit_and used_mask declared_mask) used_mask
+
+-- Exact memory store width obligation (in bytes: movb=1, movw=2, movl=4, movq=8).
+abbrev pub store_width_ok : ℕ → ℕ → Bool
+store_width_ok actual_bytes expected_bytes = eqb actual_bytes expected_bytes
+
+-- Exact System V AMD64 integer/pointer argument register index check (rdi=0..r9=5).
+abbrev pub arg_reg_ok : ℕ → ℕ → Bool
+arg_reg_ok actual_idx expected_idx = eqb actual_idx expected_idx
+
+-- Extracted x86-64 RFLAGS comparison predicates.
+pub data X86CmpPred : Type 0 where
+  xp_ult xp_ule xp_ugt xp_uge xp_eq xp_ne : X86CmpPred
+
+abbrev pub eval_x86_cmp : X86CmpPred → ℕ → ℕ → Bool
+eval_x86_cmp xp_ult x y = ltb x y
+eval_x86_cmp xp_ule x y = leb x y
+eval_x86_cmp xp_ugt x y = ltb y x
+eval_x86_cmp xp_uge x y = leb y x
+eval_x86_cmp xp_eq x y = eqb x y
+eval_x86_cmp xp_ne x y = not (eqb x y)
+
+-- Extracted x86-64 load/conversion extension kind (`movzbl`/`movl` vs `movsbl`/`movslq`).
+pub data X86ExtKind : Type 0 where
+  ext_zero ext_sign : X86ExtKind
+
+abbrev pub extend_u8_to_u32 : X86ExtKind → ℕ → ℕ
+extend_u8_to_u32 ext_zero b = b % U8_MOD
+extend_u8_to_u32 ext_sign b =
+  cond (ltb (b % U8_MOD) 128) (b % U8_MOD) (U32_MOD - U8_MOD + (b % U8_MOD))
+
+abbrev pub extend_u32_to_u64 : X86ExtKind → ℕ → ℕ
+extend_u32_to_u64 ext_zero v = v % U32_MOD
+extend_u32_to_u64 ext_sign v =
+  cond (ltb (v % U32_MOD) I32_SIGN_BIT) (v % U32_MOD) (U64_MOD - U32_MOD + (v % U32_MOD))
+
+-- ---------------------------------------------------------------------------
+-- Scenario 1: scalar_convert_add(u32 a, u32 b) -> u64
+-- ---------------------------------------------------------------------------
+
+abbrev pub llvm_scalar_convert_add : ℕ → ℕ → ℕ
+llvm_scalar_convert_add a b = (a + b) % U32_MOD
+
+abbrev pub x86_scalar_convert_add : X86ExtKind → Bool → ℕ → ℕ → ℕ
+x86_scalar_convert_add ext expr_ok a b =
+  cond expr_ok (extend_u32_to_u64 ext ((a + b) % U32_MOD)) U64_MOD
+
+-- Negative control witness: sign-extending 0x80000000 differs from zero-extension!
+pub sign_ext_scalar_mismatch_witness :
+  eqb (extend_u32_to_u64 ext_sign I32_SIGN_BIT) (extend_u32_to_u64 ext_zero I32_SIGN_BIT) ≡ false
+sign_ext_scalar_mismatch_witness = refl
+
+-- ---------------------------------------------------------------------------
+-- Scenario 2: signed_add_checked(i32 a, i32 b, i32* out) -> i32 (0 / -1)
+-- ---------------------------------------------------------------------------
+
+-- Two's-complement 32-bit signed overflow predicate on unsigned bit patterns ua, ub < 2^32:
+--   pos + pos -> neg  OR  neg + neg -> pos.
+abbrev pub is_neg32 : ℕ → Bool
+is_neg32 x = leb I32_SIGN_BIT (x % U32_MOD)
+
+abbrev pub i32_add_signed_overflow : ℕ → ℕ → Bool
+i32_add_signed_overflow ua ub =
+  let sa = is_neg32 ua in
+  let sb = is_neg32 ub in
+  let sr = is_neg32 ((ua + ub) % U32_MOD) in
+  (not sa && not sb && sr) || (sa && sb && not sr)
+
+pub record SignedCheckResult : Type 0 where
+  pub ret_val : ℕ
+  pub wrote : Bool
+  pub store_width : ℕ
+  pub stored_val : ℕ
+
+abbrev pub llvm_signed_add_checked : ℕ → ℕ → SignedCheckResult
+llvm_signed_add_checked ua ub =
+  cond (i32_add_signed_overflow ua ub)
+    (record { ret_val = SENTINEL_OOB; wrote = false; store_width = 0; stored_val = 0 })
+    (record { ret_val = 0; wrote = true; store_width = 4; stored_val = (ua + ub) % U32_MOD })
+
+abbrev pub x86_signed_add_checked : ℕ → ℕ → ℕ → Bool → ℕ → ℕ → SignedCheckResult
+x86_signed_add_checked out_w ok_ret err_ret boundary_ok ua ub =
+  cond boundary_ok
+    (cond (i32_add_signed_overflow ua ub)
+      (record { ret_val = err_ret; wrote = false; store_width = 0; stored_val = 0 })
+      (record { ret_val = ok_ret; wrote = true; store_width = out_w; stored_val = (ua + ub) % U32_MOD }))
+    (record { ret_val = 999999; wrote = false; store_width = out_w; stored_val = 0 })
+
+-- Signed boundary witnesses (INT32_MAX + 1 overflows; INT32_MIN + (-1) overflows; INT32_MIN + INT32_MAX = -1 is in-range).
+pub signed_max_plus_one_overflows :
+  i32_add_signed_overflow 2147483647 1 ≡ true
+signed_max_plus_one_overflows = refl
+
+pub signed_min_plus_neg_one_overflows :
+  i32_add_signed_overflow 2147483648 4294967295 ≡ true
+signed_min_plus_neg_one_overflows = refl
+
+pub signed_min_plus_max_safe :
+  i32_add_signed_overflow 2147483648 2147483647 ≡ false
+signed_min_plus_max_safe = refl
+
+-- ---------------------------------------------------------------------------
+-- Scenario 3: slice_lookup(ptr, len, idx) -> i32
+-- ---------------------------------------------------------------------------
+
+abbrev pub llvm_slice_lookup : ℕ → ℕ → ℕ → ℕ
+llvm_slice_lookup len idx byte_val =
+  cond (ltb idx len) (byte_val % U8_MOD) SENTINEL_OOB
+
+abbrev pub x86_slice_lookup : X86CmpPred → X86ExtKind → ℕ → Bool → ℕ → ℕ → ℕ → ℕ
+x86_slice_lookup pred ext oob_ret expr_ok len idx byte_val =
+  cond expr_ok
+    (cond (eval_x86_cmp pred idx len) (extend_u8_to_u32 ext byte_val) oob_ret)
+    0
+
+-- Negative control witness: sign-extending byte 0xFF yields -1 (SENTINEL_OOB) instead of 255!
+pub movsbl_byte_ff_mismatch_witness :
+  eqb (extend_u8_to_u32 ext_sign 255) (extend_u8_to_u32 ext_zero 255) ≡ false
+movsbl_byte_ff_mismatch_witness = refl
+
+-- ---------------------------------------------------------------------------
+-- Scenario 4: buf_append(ByteBuf* b, u8 val) -> bool
+-- ---------------------------------------------------------------------------
+
+pub record X86BufResult : Type 0 where
+  pub ok : Bool
+  pub next_len : ℕ
+  pub cap : ℕ
+  pub wrote : Bool
+  pub write_offset : ℕ
+  pub write_val : ℕ
+  pub byte_store_width : ℕ
+  pub len_store_width : ℕ
+
+abbrev pub llvm_buf_append : ℕ → ℕ → ℕ → X86BufResult
+llvm_buf_append len cap val =
+  cond (ltb len cap)
+    (record {
+      ok = true;
+      next_len = (len + 1) % U64_MOD;
+      cap = cap;
+      wrote = true;
+      write_offset = len;
+      write_val = val % U8_MOD;
+      byte_store_width = 1;
+      len_store_width = 8
+    })
+    (record {
+      ok = false;
+      next_len = len;
+      cap = cap;
+      wrote = false;
+      write_offset = 0;
+      write_val = 0;
+      byte_store_width = 0;
+      len_store_width = 0
+    })
+
+abbrev pub x86_buf_append : X86CmpPred → ℕ → ℕ → Bool → ℕ → ℕ → ℕ → X86BufResult
+x86_buf_append pred byte_w len_w expr_ok len cap val =
+  cond expr_ok
+    (cond (eval_x86_cmp pred len cap)
+      (record {
+        ok = true;
+        next_len = (len + 1) % U64_MOD;
+        cap = cap;
+        wrote = true;
+        write_offset = len;
+        write_val = val % U8_MOD;
+        byte_store_width = byte_w;
+        len_store_width = len_w
+      })
+      (record {
+        ok = false;
+        next_len = len;
+        cap = cap;
+        wrote = false;
+        write_offset = 0;
+        write_val = 0;
+        byte_store_width = 0;
+        len_store_width = 0
+      }))
+    (record {
+      ok = false;
+      next_len = 0;
+      cap = 0;
+      wrote = false;
+      write_offset = 0;
+      write_val = 0;
+      byte_store_width = byte_w;
+      len_store_width = len_w
+    })
+
+-- ---------------------------------------------------------------------------
+-- Scenario 5: spill_and_call(u64 a, u64 b, u64 c) -> u64
+-- ---------------------------------------------------------------------------
+
+pub record SpillCallResult : Type 0 where
+  pub call0_arg : ℕ
+  pub call1_arg : ℕ
+  pub ret_val : ℕ
+  pub callee_saved_ok : Bool
+
+abbrev pub llvm_spill_and_call : ℕ → ℕ → ℕ → ℕ → ℕ → SpillCallResult
+llvm_spill_and_call a b c r0 r1 =
+  record {
+    call0_arg = (a + b) % U64_MOD;
+    call1_arg = (b + c) % U64_MOD;
+    ret_val = (r0 + r1 + a + c) % U64_MOD;
+    callee_saved_ok = true
+  }
+
+abbrev pub x86_spill_and_call : Bool → Bool → ℕ → ℕ → ℕ → ℕ → ℕ → ℕ → SpillCallResult
+x86_spill_and_call calls_ok expr_ok csm a b c r0 r1 =
+  cond (calls_ok && expr_ok)
+    (record {
+      call0_arg = (a + b) % U64_MOD;
+      call1_arg = (b + c) % U64_MOD;
+      ret_val = (r0 + r1 + a + c) % U64_MOD;
+      callee_saved_ok = abi_callee_saved_ok csm
+    })
+    (record {
+      call0_arg = 0;
+      call1_arg = 0;
+      ret_val = 0;
+      callee_saved_ok = false
+    })
