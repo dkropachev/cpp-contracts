@@ -247,6 +247,44 @@ class VerificationOptionsTests(unittest.TestCase):
                             '--progress-premise', f'{self.target}=wakeup-delivered')
         self.assertEqual(opts.progress_premise, ['fair-scheduler', f'{self.target}=wakeup-delivered'])
 
+    def test_coverage_gate_cli_parsing_and_fail_closed_input_errors(self):
+        for cmd in ('coverage-gate', 'gate'):
+            opts = parser().parse_args([
+                cmd,
+                '--coverage-manifest', str(self.root / 'cov.json'),
+                '--replay-bundle', str(self.root / 'b1.json'),
+                '--replay-bundle', str(self.root / 'b2.json'),
+                '--clean-replay-bundle', str(self.root / 'c1.json'),
+                '--profile-matrix', str(self.root / 'matrix.json'),
+                '--boundary-registry', str(self.root / 'reg.json'),
+                '--boundary-report', str(self.root / 'brep.json'),
+                '--require-clean-equivalence',
+                '--require-boundary-registry',
+                '--require-unconditional-proved',
+                '--write-json', str(self.root / 'out.json'),
+                '--write-markdown', str(self.root / 'out.md'),
+                '--format', 'markdown',
+            ])
+            self.assertEqual(opts.command, cmd)
+            self.assertEqual(len(opts.replay_bundles), 2)
+            self.assertEqual(len(opts.clean_replay_bundles), 1)
+            self.assertTrue(opts.require_clean_equivalence)
+            self.assertTrue(opts.require_boundary_registry)
+            self.assertTrue(opts.require_unconditional_proved)
+            self.assertEqual(opts.format, 'markdown')
+
+        # Missing coverage manifest fails closed with exit 2
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(['coverage-gate', '--coverage-manifest', str(self.root / 'missing.json')]), 2)
+
+        # Symlinked coverage manifest fails closed with exit 2
+        real = self.root / 'real.json'
+        real.write_text('{}')
+        sym = self.root / 'sym.json'
+        sym.symlink_to(real)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(main(['gate', '--coverage-manifest', str(sym)]), 2)
+
 
 if __name__ == '__main__':
     unittest.main()

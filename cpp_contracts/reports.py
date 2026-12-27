@@ -20,10 +20,15 @@ KINDS = {
     "source-suite-plan", "source-proof-suite", "proof-resource-preflight", "durable-inventory-reference",
     "shared-verification-input", "shared-verification-report", "incremental-verification-index",
     "verification-replay-bundle", "replay-verification-report", "incremental-equivalence-report",
+    "complete-coverage-gate-report",
     "rust-function-inventory", "rust-proof-suite", "rust-workspace-coverage",
 } | WAVE1_ASSESSMENT_KINDS
 PROOF_KINDS = {"rust-proof-suite", "checked-verification", "source-contract-assessment", "source-proof-suite", "shared-verification-report"}
-INCOMPLETE_OMITTED_KINDS = PROOF_KINDS | {"incremental-verification-index", "verification-replay-bundle"} | WAVE1_ASSESSMENT_KINDS
+INCOMPLETE_OMITTED_KINDS = (
+    PROOF_KINDS
+    | {"incremental-verification-index", "verification-replay-bundle", "complete-coverage-gate-report"}
+    | WAVE1_ASSESSMENT_KINDS
+)
 
 _OUTCOME_RANK = {
     "tool-error": 0,
@@ -374,6 +379,42 @@ def overview(report, ir=None, shared_input=None):
                     "discrepancies"):
             if key in report:
                 result[key] = report[key]
+        return result
+    if kind == "complete-coverage-gate-report":
+        from .coverage_gate import CoverageGateError, validate_gate_report
+        try:
+            validate_gate_report(report)
+        except CoverageGateError as error:
+            raise RunError(str(error)) from error
+        scope = report.get("scope") or {}
+        profiles = objects(report.get("profiles"), "gate report profiles")
+        result.update(
+            status=report["status"],
+            overall_verdict=report["overall_verdict"],
+            unconditional_proved=report["unconditional_proved"],
+            exit_code=report.get("exit_code"),
+            language=report.get("language"),
+            source_revision=report.get("source_revision"),
+            source_dirty=report.get("source_dirty"),
+            scope=scope,
+            coverage=report.get("coverage"),
+            profiles=profiles,
+            declared_profiles=list(scope.get("declared_profiles", ())),
+            examined_profiles=list(scope.get("examined_profiles", ())),
+            unexamined_profiles=list(scope.get("unexamined_profiles", ())),
+            active_assumptions=report.get("active_assumptions"),
+            trusted_assumptions={
+                "trusted_components": list((report.get("active_assumptions") or {}).get("trusted_components", ())),
+                "external_assumptions": list((report.get("active_assumptions") or {}).get("ids", ())),
+            },
+            progress=report["progress"],
+            boundaries=report.get("boundaries"),
+            clean_incremental_equivalence=report.get("clean_incremental_equivalence"),
+            telemetry=report.get("telemetry"),
+            replay_commands=report.get("replay_commands"),
+            blockers=list(report.get("blockers", ())),
+            report_sha256=report["report_sha256"],
+        )
         return result
     if kind == "contract-scaffold":
         result["created"] = report.get("created", [])
@@ -947,6 +988,35 @@ def render_text(report):
                 f"  replay bundle: strategy={stage.get('strategy')}, scope={stage.get('proof_scope')}, "
                 f"targets={cov.get('total_targets', 0)}, complete={cov.get('complete')}"
             )
+        if stage["kind"] == "complete-coverage-gate-report":
+            cov = stage.get("coverage") or {}
+            anns = cov.get("annotations") or {}
+            outs = cov.get("proof_outcomes") or {}
+            telem = stage.get("telemetry") or {}
+            lines.append(
+                f"  gate verdict: {stage.get('overall_verdict')} "
+                f"(unconditional_proved={stage.get('unconditional_proved')}, exit={stage.get('exit_code')})"
+            )
+            lines.append(
+                f"  gate coverage: annotations ready={anns.get('ready', 0)} pending={anns.get('pending', 0)}; "
+                + ", ".join(f"{o}={outs.get(o, 0)}" for o in OUTCOMES)
+            )
+            lines.append(
+                f"  gate profiles: declared={len(stage.get('declared_profiles', ()))}, "
+                f"examined={len(stage.get('examined_profiles', ()))}, "
+                f"unexamined={', '.join(stage.get('unexamined_profiles', ())) or 'none'}"
+            )
+            lines.append(
+                f"  gate telemetry: total={telem.get('total_wall_seconds', 0.0)}s, "
+                f"proof={telem.get('proof_wall_seconds', 0.0)}s, "
+                f"peak_rss={telem.get('peak_rss_kib', 0)}KiB, "
+                f"hits={telem.get('evidence_hits', 0)}, misses={telem.get('evidence_misses', 0)}"
+            )
+            blockers = stage.get("blockers") or []
+            if blockers:
+                lines.append(f"  gate blockers: {len(blockers)}")
+                for blk in blockers:
+                    lines.append(f"    blocker {blk.get('code')}: {blk.get('message')}")
         for profile, target in stage.get("checked_targets", []):
             lines.append("  selected proof target: " + profile + "=" + target)
         for key in ("selected_definitions", "native_lifecycle_owners"):

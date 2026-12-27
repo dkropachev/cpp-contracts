@@ -145,6 +145,48 @@ def parser():
     sub.add_argument("--expected-proof-scope", choices=("full", "source-contracts"))
     sub.add_argument("--progress-premise", action="append", default=[])
     sub.add_argument("--format", choices=("text", "json"), default="text")
+    sub = commands.add_parser(
+        "coverage-gate",
+        aliases=("gate",),
+        help="enforce complete multi-profile coverage, replay soundness, and boundary compliance (#189)",
+    )
+    sub.add_argument("--coverage-manifest", type=Path, required=True,
+                     help="annotation-coverage, rust-workspace-coverage, or rust-function-inventory JSON")
+    sub.add_argument("--replay-bundle", dest="replay_bundles", type=Path, action="append", default=[],
+                     help="repeatable verification-replay-bundle JSON or run directory")
+    sub.add_argument("--clean-replay-bundle", dest="clean_replay_bundles", type=Path, action="append", default=[],
+                     help="repeatable clean reference replay bundle or run directory for equivalence checking")
+    sub.add_argument("--verification-report", dest="verification_reports", type=Path, action="append", default=[],
+                     help="optional verification report JSON to reconcile against replay bundles")
+    sub.add_argument("--profile-matrix", type=Path,
+                     help="profile-matrix JSON or environment/profiles.json defining required configurations")
+    sub.add_argument("--boundary-registry", type=Path,
+                     help="boundary registry JSON (e.g. Seastar impossible-and-trusted.json)")
+    sub.add_argument("--boundary-report", type=Path,
+                     help="boundary accounting report JSON matching --boundary-registry")
+    sub.add_argument("--evidence-store", type=Path,
+                     help="immutable checked-evidence directory to cross-verify reused receipts")
+    sub.add_argument("--fresh-input", type=Path,
+                     help="optional fresh shared-input.json to verify source correspondence")
+    sub.add_argument("--expected-strategy", choices=("scalar", "shared", "lifetime", "async", "state-preservation"))
+    sub.add_argument("--progress-premise", action="append", default=[])
+    sub.add_argument("--require-clean-equivalence", action="store_true",
+                     help="require clean-vs-incremental equivalence verification for every replay bundle")
+    sub.add_argument("--require-boundary-registry", action="store_true",
+                     help="fail closed unless --boundary-registry is provided and compliant")
+    sub.add_argument("--require-unconditional-proved", action="store_true",
+                     help="fail closed unless consolidated overall_verdict is unconditional 'proved'")
+    sub.add_argument("--allow-dirty", action="store_true",
+                     help="do not fail solely because source_dirty is true")
+    sub.add_argument("--repo-root", type=Path,
+                     help="optional repository root for boundary source path normalization/validation")
+    sub.add_argument("--validate-boundary-paths", action="store_true",
+                     help="validate non-generated boundary registry source paths exist under --repo-root")
+    sub.add_argument("--write-json", type=Path,
+                     help="atomically write consolidated machine-readable JSON gate report to this path")
+    sub.add_argument("--write-markdown", type=Path,
+                     help="atomically write consolidated Markdown gate report to this path")
+    sub.add_argument("--format", choices=("text", "json", "markdown"), default="text")
     return result
 
 
@@ -877,6 +919,51 @@ def run_replay(options):
     return 0 if result["status"] == "passed" else 1
 
 
+def run_coverage_gate(options):
+    from .coverage_gate import (
+        evaluate_coverage_gate,
+        render_gate_markdown,
+        render_gate_text,
+        write_atomic_text,
+    )
+
+    report = evaluate_coverage_gate(
+        coverage_manifest=options.coverage_manifest,
+        replay_bundles=options.replay_bundles,
+        clean_replay_bundles=options.clean_replay_bundles,
+        verification_reports=options.verification_reports,
+        profile_matrix=options.profile_matrix,
+        boundary_registry=options.boundary_registry,
+        boundary_report=options.boundary_report,
+        evidence_store=options.evidence_store,
+        fresh_inputs=options.fresh_input,
+        expected_strategy=options.expected_strategy,
+        expected_progress_premises=options.progress_premise or None,
+        require_clean_equivalence=options.require_clean_equivalence,
+        require_boundary_registry=options.require_boundary_registry,
+        require_unconditional_proved=options.require_unconditional_proved,
+        allow_dirty=options.allow_dirty,
+        repo_root=options.repo_root,
+        validate_boundary_paths=options.validate_boundary_paths,
+    )
+
+    json_text = json.dumps(report, indent=2, sort_keys=True) + "\n"
+    md_text = render_gate_markdown(report)
+    if options.write_json is not None:
+        write_atomic_text(options.write_json, json_text)
+    if options.write_markdown is not None:
+        write_atomic_text(options.write_markdown, md_text)
+
+    if options.format == "json":
+        print(json_text, end="")
+    elif options.format == "markdown":
+        print(md_text, end="")
+    else:
+        print(render_gate_text(report), end="")
+
+    return int(report["exit_code"])
+
+
 def main(argv=None):
     options = parser().parse_args(argv)
     run = None
@@ -889,6 +976,8 @@ def main(argv=None):
             return result["run"].get("exit_code", 2)
         if options.command == "replay":
             return run_replay(options)
+        if options.command in {"coverage-gate", "gate"}:
+            return run_coverage_gate(options)
         original = None
         if options.command in {"lint", "scaffold"}:
             if options.inventory_directory:

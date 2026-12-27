@@ -397,6 +397,63 @@ incomplete/unproved/conditional runs or equivalence discrepancies; and `2` for
 tampered digests, corrupt/missing/cross-configuration evidence, source drift,
 or invalid inputs.
 
+#### Complete-coverage CI gate and consolidated reporting (`coverage-gate` / `gate`)
+
+`coverage-gate` (also available via the `gate` alias) enforces complete
+functional coverage, independent replay soundness (#186), configuration-matrix
+completeness, and boundary-registry compliance (#219) across multi-profile C++
+and Rust CI runs, publishing consolidated machine-readable JSON
+(`complete-coverage-gate-report`) and human-readable Markdown reports:
+
+```sh
+python3 -m cpp_contracts coverage-gate \
+  --coverage-manifest build/ci/coverage.json \
+  --replay-bundle build/ci/c++23-dev/replay-bundle.json \
+  --replay-bundle build/ci/c++26-release/replay-bundle.json \
+  --clean-replay-bundle build/ci/clean/c++23-dev/replay-bundle.json \
+  --clean-replay-bundle build/ci/clean/c++26-release/replay-bundle.json \
+  --profile-matrix environment/profiles.json \
+  --boundary-registry contracts/boundaries/impossible-and-trusted.json \
+  --boundary-report build/ci/boundary-report.json \
+  --evidence-store .cache/contracts-evidence \
+  --require-clean-equivalence \
+  --require-boundary-registry \
+  --write-json build/ci/gate-report.json \
+  --write-markdown build/ci/gate-report.md \
+  --format text
+```
+
+- **Manifest join**: joins (1) an inventory/coverage manifest
+  (`annotation-coverage`, `rust-workspace-coverage`, or
+  `rust-function-inventory`), (2) one or more `verification-replay-bundle`
+  artifacts (verified independently via `verify_replay_bundle` and paired with
+  `--clean-replay-bundle` via `compare_clean_and_incremental`), (3) an optional
+  `--profile-matrix` (`profile-matrix` JSON or `environment/profiles.json`),
+  and (4) an optional/required `--boundary-registry` + `--boundary-report`
+  compatible with Seastar's `impossible-and-trusted.json` schema.
+- **Strict taxonomy and non-conflation**: proof outcomes (`proved`,
+  `conditional`, `violated`, `unproved`, `unsupported`, `tool-error`) are
+  strictly separated from annotation readiness (`ready`/`pending`) and from
+  conditional progress (`progress.discharged_by_safety: false`).
+- **Fail-closed whole-project completeness**: any missing or unexamined
+  profile, `pending > 0`, non-empty `unobserved_source_files`, unchecked
+  reachable helper or internal callee treated as an axiom, stale/unreplayed
+  proof, dirty source tree (unless `--allow-dirty`), unverified
+  clean-vs-incremental equivalence, clean-vs-incremental disagreement, or
+  dropped/weakened/unconditionally promoted boundary blocks a passing verdict.
+  Conditional targets, active assumptions, or cataloged boundaries preserve all
+  explicit premises and can never promote the consolidated verdict to
+  unconditional `proved` (`unconditional_proved: false`, rejected under
+  `--require-unconditional-proved`).
+- **Exit codes**:
+  - `0`: whole-project complete gate passed (`overall_verdict` is `proved` or
+    `conditional` with `report_sha256` integrity digest).
+  - `1`: policy, coverage, completeness, proof (`violated`/`unproved`/uncataloged
+    `unsupported`), staleness, equivalence, or boundary/progress-separation
+    failure.
+  - `2`: `tool-error`, tampered integrity digest, corrupt evidence store, or
+    invalid/symlinked/missing input path.
+
 ### Rust contract verification (`verify-rust`)
 
 `verify-rust` verifies a Rust crate's `#[contract(...)]` annotations through the
@@ -450,7 +507,7 @@ An unfinished, interrupted or tool-error run remains incomplete and omits any
 retained partial proof, incremental-index, replay-bundle or Wave 1 assessment artifacts
 (`checked-verification`, `source-contract-assessment`, `source-proof-suite`,
 `shared-verification-report`, `incremental-verification-index`,
-`verification-replay-bundle`,
+`verification-replay-bundle`, `complete-coverage-gate-report`,
 `async-entry-assessment`, `async-suite-assessment`,
 `preservation-evidence-summary`, `preservation-to-codegen-bridge`,
 `abi-linking-boundary-assessment`) from display; changed/missing registered
