@@ -204,10 +204,13 @@ installed proof binary identities, extractor/semantics implementation identity,
 backend/semantics source hashes and explicit assumptions. Per-node source
 locations are retained in the input IR and sidecar predicate locations.
 
-The default scalar verifier captures the installed backend and strategy
-identities at the start of each run. Each target gets its own copy, including
-unselected targets. Before invoking the proof tools, the verifier checks that
-both generated copies of `Scalar.antt` match the hashes in both identities.
+The default scalar verifier loads the shared C++ adapter and scalar generator
+before capturing the installed backend and strategy identities at the start
+of each run. Each target gets its own copy of the identities, including
+unselected targets. The verifier checks the raw `Scalar.antt` bytes used for
+generation against both identities. AnTT requires LF line endings, so the
+verifier checks both generated copies against those same bytes with only
+line endings normalized to LF before invoking the proof tools.
 It rejects a checker receipt for different project inputs. The verifier reads
 both installed identities again before publishing the report and rejects a
 mismatch. These boundary reads alone cannot detect changes restored between

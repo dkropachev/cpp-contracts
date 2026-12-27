@@ -736,7 +736,7 @@ from std.Path use ◌≡◌
 SCALAR_RULES = "from Scalar use Expr, literal, parameter, convert, extend, nonzero, add, subtract, multiply, shift_left, shift_right, arithmetic_right, divide, modulo, signed_div, signed_rem, signed_add_ok, signed_sub_ok, signed_mul_ok, mask, union_bits, xor_bits, fits_add, fits_mul, equal, less, less_equal, negate, both, either, select, Code, scope, returns, branch, guard, run, succeeds\n\n"
 
 
-def generate_from_unit(unit, directory, rattle_root, antt_root, *, callee_proofs=None):
+def generate_from_unit(unit, directory, rattle_root, antt_root, *, callee_proofs=None, validate_scalar=None):
     """Write a fresh Rattle + AnTT project for a validated shared VerificationUnit."""
     check_unit_supported(unit, callee_proofs=callee_proofs)
     serialized = SharedSerialize(unit).code(unit["body"])
@@ -826,7 +826,11 @@ clear_flags x y m = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
     program += "#[total]\nfn main() {}\n"
 
     from cpp_contracts.verification.backend import RATTLE_BUILD_FILE, rattle_module_file
-    scalar_antt = SCALAR_ANTT_PATH.read_text()
+    # AnTT rejects carriage returns, including CRLF in an installed source file.
+    scalar_antt = SCALAR_ANTT_PATH.read_bytes()
+    if validate_scalar is not None:
+        validate_scalar(scalar_antt)
+    scalar_antt = scalar_antt.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
     files = {
         "src/main.rt": program,
         "specs/Lib.antt": "pub mod Scalar\n" + specs.replace("from Scalar use", "from Rattle.checked.specs.Scalar use"),
@@ -861,7 +865,7 @@ clear_flags x y m = eq_of_test_bit-eq _ _ λ i. simp digit_laws grind_qf
     for name, content in files.items():
         path = directory / name
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(content)
+        path.write_text(content, encoding="utf-8", newline="")
     return sorted(files)
 
 

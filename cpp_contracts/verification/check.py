@@ -497,6 +497,20 @@ def _verify(source_root, compilation_database, profiles, toolchain_lock, output_
     strategy_before = strategy_identity(strategy)
     # Injected strategies can have mutable configuration and need per-target validation.
     snapshots = {"backend_snapshot": backend_before, "strategy_snapshot": strategy_before} if default_scalar else {}
+
+    def validate_scalar(source):
+        # Check the actual bytes read by the generator before AnTT's required LF normalization.
+        nonlocal expected_scalar
+        installed = hashlib.sha256(source).hexdigest()
+        if (backend_before["files"].get("verification/Scalar.antt") != installed
+                or strategy_before["implementation"]["files"]["Scalar.antt"] != installed):
+            raise VerificationError("installed Scalar.antt does not match the captured identities")
+        expected_scalar = installed
+        if b"\r" in source:
+            normalized = source.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+            expected_scalar = hashlib.sha256(normalized).hexdigest()
+
+    generator_options = {"validate_scalar": validate_scalar} if default_scalar else {}
     native_lifecycle_owners = () if native_lifecycle_owners is None else copy.deepcopy(native_lifecycle_owners)
     selected_definitions = None if selected_definitions is None else copy.deepcopy(selected_definitions)
     current_implementation(extension=getattr(strategy, 'extension', None),
@@ -574,8 +588,9 @@ def _verify(source_root, compilation_database, profiles, toolchain_lock, output_
                     generator = getattr(strategy, "generate_source_contracts", generator)
                 if not callable(generator):
                     raise VerificationError("selected strategy has no generator for this proof scope")
+                expected_scalar = None
                 manifest = generator(ir, profile["id"], function["id"], contract, contracts,
-                                     project, tools.rattle_root, tools.antt_root)
+                                     project, tools.rattle_root, tools.antt_root, **generator_options)
                 manifest = select_backend(manifest, backend=tools.backend, semantics=ir["semantics"], project=project,
                                   proof_scope=proof_scope,
                                   input_fingerprint=verification_input_fingerprint(
@@ -583,13 +598,12 @@ def _verify(source_root, compilation_database, profiles, toolchain_lock, output_
                 generated_inputs = snapshot(project, proof_scope=proof_scope)
                 if set(manifest.files) != set(generated_inputs):
                     raise VerificationError("manifest does not enumerate the generated proof inputs")
-                if default_scalar:
-                    # Generation reads the installed semantics after the run's identity capture.
-                    expected = strategy_before["implementation"]["files"]["Scalar.antt"]
-                    if (backend_before["files"].get("verification/Scalar.antt") != expected
-                            or generated_inputs.get("specs/Scalar.antt") != expected
-                            or generated_inputs.get("specification/src/Scalar.antt") != expected):
-                        raise VerificationError("generated Scalar.antt does not match the captured identities")
+                if default_scalar and (
+                    expected_scalar is None
+                    or generated_inputs.get("specs/Scalar.antt") != expected_scalar
+                    or generated_inputs.get("specification/src/Scalar.antt") != expected_scalar
+                ):
+                    raise VerificationError("generated Scalar.antt does not match the captured identities")
                 if digest({"ir": ir, "contracts": contracts}) != inputs_fingerprint:
                     raise VerificationError("generator modified its actual source inputs")
             except Unsupported as error:

@@ -136,10 +136,11 @@ class ScalarStrategy:
         return {**value, "fingerprint": digest(value)}
 
     @staticmethod
-    def generate(ir, profile_id, function_id, contract, contracts, directory, rattle_root, antt_root):
+    def generate(ir, profile_id, function_id, contract, contracts, directory, rattle_root, antt_root, *,
+                 validate_scalar=None):
         profile = next(p for p in ir["profiles"] if p["id"] == profile_id)
         function = next(f for f in profile["functions"] if f["id"] == function_id)
-        files = generate(function, contract, directory, rattle_root, antt_root)
+        files = generate(function, contract, directory, rattle_root, antt_root, validate_scalar=validate_scalar)
         return GeneratedProject(PROTOCOL_VERSION, SEMANTICS,
                                 verification_input_fingerprint(ir, profile_id, function_id, contract, contracts),
                                 tuple(files))
