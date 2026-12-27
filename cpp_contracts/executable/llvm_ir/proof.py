@@ -171,7 +171,7 @@ def generate_antt_obligations(
             f"from {package}.LlvmCorrespondence use "
             "U32_MOD, U64_MOD, SENTINEL_OOB, "
             "align_ok, field_offset_ok, ptr_width_ok, no_uwrap_add, inbounds_byte_ok, "
-            "CmpPred, p_ult, p_ule, p_ugt, p_uge, p_eq, p_ne, p_other, "
+            "CmpPred, p_ult, p_ule, p_ugt, p_uge, p_eq, p_ne, "
             "SExpr, s_const, s_param, s_add, s_sub, s_mul, s_and, s_or, s_xor, "
             "s_zext, s_trunc, s_cmp, s_not, s_select, eval_sexpr, "
             "scalar_add_nuw_unsound_witness, "
@@ -233,7 +233,9 @@ def generate_antt_obligations(
             theorems.append(f"{package}.nuw_rejection_witness")
 
     elif spec.behavior_kind == "slice_lookup":
-        pred_ctor = cmp_pred_to_antt(facts.extracted_cmp_pred or "other")
+        if not facts.extracted_cmp_pred:
+            raise ProofReplayError("missing extracted_cmp_pred for slice_lookup")
+        pred_ctor = cmp_pred_to_antt(facts.extracted_cmp_pred)
         oob_val = facts.extracted_oob_sentinel if facts.extracted_oob_sentinel is not None else 0
         lines.extend([
             f"pub behavior_refinement : (len idx byte_val : ℕ) → "
@@ -260,7 +262,9 @@ def generate_antt_obligations(
         len_read_off = roles.get("len_read", 999)
         cap_read_off = roles.get("cap_read", 999)
         len_write_off = roles.get("len_write", 999)
-        pred_ctor = cmp_pred_to_antt(facts.extracted_cmp_pred or "other")
+        if not facts.extracted_cmp_pred:
+            raise ProofReplayError("missing extracted_cmp_pred for buffer_append")
+        pred_ctor = cmp_pred_to_antt(facts.extracted_cmp_pred)
         is_add_ctor = "true" if facts.extracted_inc_op == "add" else "false"
         lines.extend([
             (

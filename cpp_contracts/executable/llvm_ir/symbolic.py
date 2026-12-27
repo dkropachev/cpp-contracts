@@ -87,7 +87,8 @@ class SymParam(SymExpr):
 class SymPtr(SymExpr):
     region: str  # e.g. "param:0", "alloca:%3", "field_ptr:param:0@0", "null"
     offset: SymExpr
-    nonnull_on_admitted: bool = False
+    # "always" (stack alloca / nonnull param) | "guarded_slice" | "guarded_buf_data" | "none"
+    nonnull_kind: str = "none"
 
 
 @dataclass(frozen=True)
@@ -163,11 +164,23 @@ class SymWrite:
 
 
 @dataclass(frozen=True)
+class SymEffect:
+    """Execution-site side effect or poison obligation recorded with its active path_conds."""
+    kind: str  # "gep_inbounds" | "byte_load" | "byte_store" | "poison_arith"
+    target: str  # region name or opcode
+    expr: SymExpr  # offset or operand tuple/value
+    flags: tuple[str, ...]
+    path_conds: tuple[SymExpr, ...]
+    location: str
+
+
+@dataclass(frozen=True)
 class SymPath:
     outcome: str  # "return" | "panic" | "unreachable"
     path_conds: tuple[SymExpr, ...]
     return_val: SymExpr | None
     writes: tuple[SymWrite, ...]
+    effects: tuple[SymEffect, ...] = ()
     panic_callee: str | None = None
 
 
@@ -264,20 +277,28 @@ def _condition_truth_under(
     if sym_negate(c) in path_conds:
         return False
 
-    # 1. Rust -O0 null-pointer check on admitted non-null buffer/slice pointer under bounds guard:
-    #    `not(SymPtrIsNull(SymPtr(reg, idx, nonnull_on_admitted=True)))` is True when bounds guard holds!
+    # 1. Rust -O0 null-pointer check on admitted pointers:
+    #    - "always" (alloca / unconditionally nonnull param like &mut ByteBuf) is never null.
+    #    - "guarded_slice" (slice data ptr) is non-null ONLY under exact guard `ult(idx, len)`.
+    #    - "guarded_buf_data" (ByteBuf.ptr) is non-null ONLY under exact guard `ult(len, cap)`.
     if isinstance(c, SymNot) and isinstance(c.val, SymPtrIsNull):
         inner = _condition_truth_under(c.val, path_conds, spec)
         return (not inner) if inner is not None else None
     if isinstance(c, SymPtrIsNull):
         ptr = c.ptr
-        if isinstance(ptr, SymPtr) and ptr.nonnull_on_admitted:
-            # Slice/buffer data pointer is guaranteed non-null whenever a bounds guard (idx < len or len < cap) holds!
-            has_bounds_guard = any(
-                isinstance(pc, SymICmp) and pc.pred == "ult" for pc in path_conds
-            )
-            if has_bounds_guard or spec.behavior_kind == "buffer_append":
+        if isinstance(ptr, SymPtr):
+            if ptr.nonnull_kind == "always":
                 return False
+            if ptr.nonnull_kind == "guarded_slice":
+                exact_slice_guard = SymICmp("ult", 64, SymParam(2, "idx", 64), SymParam(1, "len", 64))
+                if exact_slice_guard in path_conds:
+                    return False
+            if ptr.nonnull_kind == "guarded_buf_data":
+                exact_buf_guard = SymICmp(
+                    "ult", 64, SymFieldLoad("param:0", 8, 64), SymFieldLoad("param:0", 16, 64)
+                )
+                if exact_buf_guard in path_conds:
+                    return False
 
     # 2. Rust -O0 unsigned overflow check for `x + 1`:
     #    `icmp ult (add(x, 1)), x` is FALSE whenever `ult(x, y)` holds in `path_conds`
@@ -296,17 +317,23 @@ def _condition_truth_under(
     return None
 
 
+_TERMINATOR_OPCODES = frozenset({"ret", "br", "switch", "unreachable", "invoke"})
+
+
 def _check_acyclic_cfg(fn: LlvmFunction) -> None:
-    """Fail closed with SymbolicUnsupportedError if any cycle is reachable from entry."""
+    """Fail closed if any block lacks a valid terminator or any cycle is reachable from entry."""
     if not fn.blocks:
         raise SymbolicUnsupportedError("function has no basic blocks")
+    for bb in fn.blocks:
+        if not bb.instructions or bb.instructions[-1].opcode not in _TERMINATOR_OPCODES:
+            raise SymbolicViolationError(
+                f"basic block {bb.label!r} lacks a valid terminator instruction"
+            )
     block_map = {b.label: b for b in fn.blocks}
     WHITE, GRAY, BLACK = 0, 1, 2
     color: dict[str, int] = {b.label: WHITE for b in fn.blocks}
 
     def successors(bb: LlvmBasicBlock) -> list[str]:
-        if not bb.instructions:
-            return []
         term = bb.instructions[-1]
         if term.opcode == "br":
             if term.operands["conditional"]:
@@ -356,10 +383,17 @@ def explore_symbolic_cfg(
     init_env: dict[str, SymExpr] = {}
     for idx, (lp, sp) in enumerate(zip(fn.params, spec.parameters)):
         if lp.ty.kind == "ptr":
+            nn_kind = (
+                "always"
+                if sp.nonnull
+                else "guarded_slice"
+                if sp.provenance == "slice_data"
+                else "none"
+            )
             init_env[lp.name] = SymPtr(
                 region=f"param:{idx}",
                 offset=SymConst(0, 64),
-                nonnull_on_admitted=(sp.nonnull or sp.provenance in {"slice_data", "mut_struct_ptr"}),
+                nonnull_kind=nn_kind,
             )
         else:
             bits = lp.ty.bits or 64
@@ -376,7 +410,7 @@ def explore_symbolic_cfg(
         if t == "false":
             return SymConst(0, 1)
         if t == "null":
-            return SymPtr("null", SymConst(0, 64), nonnull_on_admitted=False)
+            return SymPtr("null", SymConst(0, 64), nonnull_kind="none")
         if t in {"undef", "poison"}:
             raise SymbolicViolationError(f"encountered {t} operand during symbolic execution")
         if re.fullmatch(r"-?\d+", t):
@@ -391,6 +425,7 @@ def explore_symbolic_cfg(
         stack_mem: dict[tuple[str, int], SymExpr],
         field_mem: dict[tuple[str, int], SymExpr],
         writes: tuple[SymWrite, ...],
+        effects: tuple[SymEffect, ...],
         path_conds: tuple[SymExpr, ...],
     ) -> None:
         if len(paths) >= max_paths:
@@ -420,12 +455,13 @@ def explore_symbolic_cfg(
 
         for inst in bb.instructions[inst_start:]:
             op = inst.opcode
+            loc = f"{fn.name}:{bb_label}:{inst.dest or op}"
 
             if op == "alloca":
                 env[inst.dest] = SymPtr(
                     region=f"alloca:{inst.dest}",
                     offset=SymConst(0, 64),
-                    nonnull_on_admitted=True,
+                    nonnull_kind="always",
                 )
 
             elif op == "getelementptr":
@@ -449,7 +485,6 @@ def explore_symbolic_cfg(
                         )
                 for sym_tok, idx_bits, stride in gep_res.dynamic_terms:
                     idx_expr = resolve(sym_tok, f"i{idx_bits}", env)
-                    # Sign-extend index to 64 bits unless GEP has `nuw` (unsigned extension)
                     if idx_bits < 64:
                         cast_kind = "zext" if "nuw" in inst.flags else "sext"
                         idx_expr = _simplify_expr(SymCast(cast_kind, idx_bits, 64, idx_expr))
@@ -460,10 +495,16 @@ def explore_symbolic_cfg(
                         new_off = term
                     else:
                         new_off = _simplify_expr(SymBinOp("add", 64, new_off, term))
+                if not gep_res.is_constant and not base.region.startswith("alloca:") and any(
+                    f in {"inbounds", "nuw", "nusw"} for f in inst.flags
+                ):
+                    effects = effects + (
+                        SymEffect("gep_inbounds", base.region, new_off, inst.flags, path_conds, loc),
+                    )
                 env[inst.dest] = SymPtr(
                     region=base.region,
                     offset=new_off,
-                    nonnull_on_admitted=base.nonnull_on_admitted,
+                    nonnull_kind=base.nonnull_kind,
                 )
 
             elif op == "store":
@@ -481,6 +522,9 @@ def explore_symbolic_cfg(
                     writes = writes + (SymWrite("field", ptr.region, ptr.offset, val_bits, val),)
                 else:
                     writes = writes + (SymWrite("byte", ptr.region, ptr.offset, val_bits, val),)
+                    effects = effects + (
+                        SymEffect("byte_store", ptr.region, ptr.offset, inst.flags, path_conds, loc),
+                    )
 
             elif op == "load":
                 ptr = resolve(inst.operands["ptr"], "ptr", env)
@@ -500,29 +544,37 @@ def explore_symbolic_cfg(
                     if key in field_mem:
                         env[inst.dest] = field_mem[key]
                     elif load_ty_str.strip() == "ptr":
+                        # ByteBuf.ptr is ONLY guaranteed non-null under capacity guard len < cap!
                         env[inst.dest] = SymPtr(
                             region=f"field_ptr:{ptr.region}@{ptr.offset.value}",
                             offset=SymConst(0, 64),
-                            nonnull_on_admitted=True,
+                            nonnull_kind="guarded_buf_data",
                         )
                     else:
                         env[inst.dest] = SymFieldLoad(ptr.region, ptr.offset.value, load_bits)
                 else:
                     if load_bits != 8:
                         raise SymbolicUnsupportedError(f"non-byte dynamic buffer load of type {load_ty_str!r}")
+                    effects = effects + (
+                        SymEffect("byte_load", ptr.region, ptr.offset, inst.flags, path_conds, loc),
+                    )
                     env[inst.dest] = SymByteLoad(ptr.region, ptr.offset)
 
-            elif op in {"add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv", "urem", "srem"}:
+            elif op in {"add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr"}:
                 bits = _bit_width(inst.operands["type"])
                 lhs = resolve(inst.operands["lhs"], inst.operands["type"], env)
                 rhs = resolve(inst.operands["rhs"], inst.operands["type"], env)
+                poison_flags = tuple(f for f in inst.flags if f in {"nuw", "nsw", "exact", "disjoint"})
+                if poison_flags:
+                    effects = effects + (
+                        SymEffect("poison_arith", op, SymTuple((lhs, rhs)), poison_flags, path_conds, loc),
+                    )
                 env[inst.dest] = _simplify_expr(SymBinOp(op, bits, lhs, rhs, inst.flags))
 
             elif op == "icmp":
                 bits = _bit_width(inst.operands["type"])
                 lhs = resolve(inst.operands["lhs"], inst.operands["type"], env)
                 rhs = resolve(inst.operands["rhs"], inst.operands["type"], env)
-                # Recognize null check `icmp eq (ptrtoint p), 0`
                 if (
                     inst.operands["predicate"] in {"eq", "ne"}
                     and isinstance(lhs, SymPtrIsNull)
@@ -537,6 +589,11 @@ def explore_symbolic_cfg(
                 src_b = _bit_width(inst.operands["src_type"])
                 dst_b = _bit_width(inst.operands["dst_type"])
                 val = resolve(inst.operands["value"], inst.operands["src_type"], env)
+                poison_flags = tuple(f for f in inst.flags if f in {"nuw", "nsw", "nneg"})
+                if poison_flags:
+                    effects = effects + (
+                        SymEffect("poison_arith", op, val, poison_flags, path_conds, loc),
+                    )
                 env[inst.dest] = _simplify_expr(SymCast(op, src_b, dst_b, val, inst.flags))
 
             elif op == "bitcast":
@@ -547,7 +604,6 @@ def explore_symbolic_cfg(
                 ptr = resolve(inst.operands["value"], "ptr", env)
                 if not isinstance(ptr, SymPtr):
                     raise SymbolicUnsupportedError("ptrtoint on non-pointer")
-                # Represent null-check sentinel; only consumed by `icmp eq/ne ..., 0`
                 env[inst.dest] = SymPtrIsNull(ptr)
 
             elif op == "select":
@@ -584,6 +640,8 @@ def explore_symbolic_cfg(
 
             elif op in {"call", "invoke"}:
                 callee = inst.operands.get("callee", "")
+                if op == "invoke" and inst.operands.get("is_intrinsic"):
+                    raise SymbolicUnsupportedError(f"invoke targeting LLVM intrinsic @{callee} is unsupported")
                 if callee.startswith(("llvm.lifetime.start.", "llvm.lifetime.end.")):
                     continue
                 if callee.startswith("llvm.expect."):
@@ -592,7 +650,9 @@ def explore_symbolic_cfg(
                         t0, v0 = args[0].split(None, 1)
                         env[inst.dest] = resolve(v0, t0, env)
                     continue
-                m_ov = re.fullmatch(r"llvm\.(uadd|sadd|usub|ssub)\.with\.overflow\.i(\d+)", callee)
+                # Only unsigned overflow intrinsics are modeled (exact unsigned formulas);
+                # signed sadd/ssub fail closed as unsupported rather than pruning overflow!
+                m_ov = re.fullmatch(r"llvm\.(uadd|usub)\.with\.overflow\.i(\d+)", callee)
                 if m_ov:
                     ov_kind = m_ov.group(1)
                     bits = int(m_ov.group(2))
@@ -603,19 +663,17 @@ def explore_symbolic_cfg(
                     t1, v1 = args[1].split(None, 1)
                     lhs = resolve(v0, t0, env)
                     rhs = resolve(v1, t1, env)
-                    base_op = "add" if ov_kind in {"uadd", "sadd"} else "sub"
+                    base_op = "add" if ov_kind == "uadd" else "sub"
                     res_val = _simplify_expr(SymBinOp(base_op, bits, lhs, rhs))
                     ov_flag = (
                         SymICmp("ult", bits, res_val, lhs)
                         if ov_kind == "uadd"
                         else SymICmp("ult", bits, lhs, rhs)
-                        if ov_kind == "usub"
-                        else SymConst(0, 1)
                     )
                     env[inst.dest] = SymTuple((res_val, ov_flag))
                     continue
                 if spec.language == "rust" and RUST_PANIC_SYMBOL_RE.match(callee):
-                    paths.append(SymPath("panic", path_conds, None, writes, panic_callee=callee))
+                    paths.append(SymPath("panic", path_conds, None, writes, effects, panic_callee=callee))
                     return
                 raise SymbolicUnsupportedError(f"cannot symbolically execute call @{callee}")
 
@@ -624,9 +682,9 @@ def explore_symbolic_cfg(
                     cond = resolve(inst.operands["condition"], "i1", env)
                     truth = _condition_truth_under(cond, path_conds, spec)
                     if truth is True:
-                        step_block(inst.operands["true_target"], bb_label, env, stack_mem, field_mem, writes, path_conds)
+                        step_block(inst.operands["true_target"], bb_label, env, stack_mem, field_mem, writes, effects, path_conds)
                     elif truth is False:
-                        step_block(inst.operands["false_target"], bb_label, env, stack_mem, field_mem, writes, path_conds)
+                        step_block(inst.operands["false_target"], bb_label, env, stack_mem, field_mem, writes, effects, path_conds)
                     else:
                         step_block(
                             inst.operands["true_target"],
@@ -635,6 +693,7 @@ def explore_symbolic_cfg(
                             stack_mem,
                             field_mem,
                             writes,
+                            effects,
                             path_conds + (cond,),
                         )
                         step_block(
@@ -644,10 +703,11 @@ def explore_symbolic_cfg(
                             stack_mem,
                             field_mem,
                             writes,
+                            effects,
                             path_conds + (sym_negate(cond),),
                         )
                 else:
-                    step_block(inst.operands["target"], bb_label, env, stack_mem, field_mem, writes, path_conds)
+                    step_block(inst.operands["target"], bb_label, env, stack_mem, field_mem, writes, effects, path_conds)
                 return
 
             elif op == "switch":
@@ -664,6 +724,7 @@ def explore_symbolic_cfg(
                         stack_mem,
                         field_mem,
                         writes,
+                        effects,
                         path_conds + (eq_c,),
                     )
                     neg_cases.append(SymICmp("ne", bits, val, cval))
@@ -674,6 +735,7 @@ def explore_symbolic_cfg(
                     stack_mem,
                     field_mem,
                     writes,
+                    effects,
                     path_conds + tuple(neg_cases),
                 )
                 return
@@ -684,17 +746,19 @@ def explore_symbolic_cfg(
                     if inst.operands["value"] is None
                     else resolve(inst.operands["value"], inst.operands["type"], env)
                 )
-                paths.append(SymPath("return", path_conds, rval, writes))
+                paths.append(SymPath("return", path_conds, rval, writes, effects))
                 return
 
             elif op == "unreachable":
-                paths.append(SymPath("unreachable", path_conds, None, writes))
+                paths.append(SymPath("unreachable", path_conds, None, writes, effects))
                 return
 
             else:
                 raise SymbolicUnsupportedError(f"symbolic CFG does not support opcode {op!r}")
 
-    step_block(fn.blocks[0].label, None, init_env, {}, {}, (), ())
+        raise SymbolicViolationError(f"basic block {bb_label!r} fell through without a terminator")
+
+    step_block(fn.blocks[0].label, None, init_env, {}, {}, (), (), ())
     return paths
 
 
@@ -703,14 +767,20 @@ def explore_symbolic_cfg(
 # ---------------------------------------------------------------------------
 
 def cmp_pred_to_antt(pred: str) -> str:
-    return {
+    """Strictly injective mapping to AnTT CmpPred (never collapses signed/unknown preds!)."""
+    mapping = {
         "ult": "p_ult",
         "ule": "p_ule",
         "ugt": "p_ugt",
         "uge": "p_uge",
         "eq": "p_eq",
         "ne": "p_ne",
-    }.get(pred, "p_other")
+    }
+    if pred not in mapping:
+        raise SymbolicUnsupportedError(
+            f"comparison predicate {pred!r} is not modeled in AnTT CmpPred (signed/unknown predicates fail closed)"
+        )
+    return mapping[pred]
 
 
 def sym_expr_to_antt(expr: SymExpr) -> str:
@@ -797,7 +867,8 @@ def lower_shared_unit_body_to_sym(unit: dict[str, Any]) -> SymExpr:
             rule = node["rule"]
             if rule == "congruent-modulo-destination-width":
                 if bits > src_bits:
-                    return SymCast("zext", src_bits, bits, inner)
+                    cast_op = "sext" if src_ty.get("signed") else "zext"
+                    return SymCast(cast_op, src_bits, bits, inner)
                 if bits < src_bits:
                     return SymCast("trunc", src_bits, bits, inner)
                 return inner

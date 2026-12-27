@@ -40,9 +40,9 @@ no_uwrap_add modulus x y = ltb (x + y) modulus
 abbrev pub inbounds_byte_ok : ℕ → ℕ → Bool
 inbounds_byte_ok idx len = ltb idx len && leb (idx + 1) len
 
--- Extracted LLVM IR comparison predicates.
+-- Extracted LLVM IR comparison predicates (exact unsigned/equality; no lossy fallback).
 pub data CmpPred : Type 0 where
-  p_ult p_ule p_ugt p_uge p_eq p_ne p_other : CmpPred
+  p_ult p_ule p_ugt p_uge p_eq p_ne : CmpPred
 
 abbrev pub eval_cmp : CmpPred → ℕ → ℕ → Bool
 eval_cmp p_ult x y = ltb x y
@@ -51,7 +51,6 @@ eval_cmp p_ugt x y = ltb y x
 eval_cmp p_uge x y = leb y x
 eval_cmp p_eq x y = eqb x y
 eval_cmp p_ne x y = not (eqb x y)
-eval_cmp p_other x y = false
 
 -- Extracted IR-bound scalar expression AST for universal scalar/shared-unit proofs.
 pub data SExpr : Type 0 where

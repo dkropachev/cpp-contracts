@@ -42,12 +42,14 @@ from .symbolic import (
     SymByteLoad,
     SymCast,
     SymConst,
+    SymEffect,
     SymExpr,
     SymFieldLoad,
     SymICmp,
     SymParam,
     SymPath,
     SymPtr,
+    SymTuple,
     SymbolicUnsupportedError,
     SymbolicViolationError,
     combine_scalar_paths_to_sym,
@@ -66,18 +68,18 @@ SUPPORTED_BEHAVIOR_KINDS = frozenset({
     "shared_scalar_unit",
 })
 
+# Only unsigned overflow intrinsics have exact formulas here; signed sadd/ssub fail closed as unsupported.
 MODELED_INTRINSIC_PREFIXES = (
     "llvm.lifetime.start.",
     "llvm.lifetime.end.",
     "llvm.expect.",
     "llvm.uadd.with.overflow.",
-    "llvm.sadd.with.overflow.",
     "llvm.usub.with.overflow.",
-    "llvm.ssub.with.overflow.",
 )
 
+# Immediate-UB division/remainder opcodes (udiv/sdiv/urem/srem) are excluded and fail closed as unsupported.
 SUPPORTED_OPCODES = frozenset({
-    "add", "sub", "mul", "udiv", "sdiv", "urem", "srem",
+    "add", "sub", "mul",
     "shl", "lshr", "ashr", "and", "or", "xor",
     "icmp", "zext", "sext", "trunc", "bitcast", "ptrtoint",
     "alloca", "load", "store", "getelementptr",
@@ -86,8 +88,9 @@ SUPPORTED_OPCODES = frozenset({
     "call", "invoke", "landingpad", "ret", "unreachable",
 })
 
+# `returned` is excluded so it fails closed unless explicitly modeled/justified.
 _BENIGN_PARAM_ATTRS = frozenset({
-    "zeroext", "signext", "nofree", "nocapture", "captures", "inreg", "returned",
+    "zeroext", "signext", "nofree", "nocapture", "captures", "inreg",
 })
 _BENIGN_RETURN_ATTRS = frozenset({"zeroext", "signext", "inreg"})
 _FORBIDDEN_UB_METADATA = frozenset({
@@ -257,6 +260,22 @@ def compute_kernel_receipt_fingerprint(receipt: dict[str, Any]) -> str:
     return _canonical_sha256(payload)
 
 
+def compute_correspondence_fingerprint(evidence: dict[str, Any]) -> str:
+    extracted = evidence.get("extracted_facts")
+    llvm_sha = extracted.get("llvm_module_raw_sha256") if isinstance(extracted, dict) else None
+    payload = {
+        "function_name": evidence.get("function_name"),
+        "target_id": evidence.get("target_id"),
+        "language": evidence.get("language"),
+        "profile_id": evidence.get("profile_id"),
+        "spec_fingerprint": evidence.get("spec_fingerprint"),
+        "llvm_refinement": evidence.get("llvm_refinement"),
+        "llvm_module_raw_sha256": llvm_sha,
+        "extracted_facts": extracted,
+    }
+    return _canonical_sha256(payload)
+
+
 def validate_preservation_evidence(evidence: dict[str, Any]) -> tuple[bool, str]:
     """Fail-closed allowlist validator with cryptographic fingerprint & receipt binding."""
     if not isinstance(evidence, dict):
@@ -279,7 +298,7 @@ def validate_preservation_evidence(evidence: dict[str, Any]) -> tuple[bool, str]
     if evidence.get("unsupported_constructs"):
         return False, "evidence contains unsupported constructs"
 
-    # Recompute and verify evidence_fingerprint
+    # Recompute and verify BOTH evidence_fingerprint AND correspondence_fingerprint (covers extracted_facts!)
     expected_fp = compute_evidence_fingerprint(evidence)
     if evidence.get("evidence_fingerprint") != expected_fp:
         return False, "evidence_fingerprint mismatch (evidence payload tampered)"
@@ -287,6 +306,10 @@ def validate_preservation_evidence(evidence: dict[str, Any]) -> tuple[bool, str]
     extracted = evidence.get("extracted_facts")
     if not isinstance(extracted, dict) or not extracted.get("llvm_module_raw_sha256"):
         return False, "missing extracted_facts.llvm_module_raw_sha256 binding"
+
+    expected_corr_fp = compute_correspondence_fingerprint(evidence)
+    if evidence.get("correspondence_fingerprint") != expected_corr_fp:
+        return False, "correspondence_fingerprint mismatch (extracted_facts tampered)"
 
     kr = evidence.get("kernel_receipt")
     if not isinstance(kr, dict):
@@ -429,29 +452,26 @@ def _check_extraction_receipt(
         obligations.append(ObligationRecord("profile", "violated", "receipt", msg))
 
     command = receipt.get("command")
-    if not isinstance(command, list) or not command or command[0] != spec.profile.compiler_name:
-        msg = f"receipt command missing or compiler argv[0] != {spec.profile.compiler_name!r}"
+    src_path = receipt.get("source_path")
+    out_path = receipt.get("llvm_ir_path")
+    if (
+        not isinstance(command, list)
+        or not isinstance(src_path, str)
+        or not src_path
+        or src_path.startswith("-")
+        or not isinstance(out_path, str)
+        or not out_path
+        or out_path.startswith("-")
+    ):
+        msg = "receipt missing valid command, source_path, or llvm_ir_path"
         violations.append(msg)
         obligations.append(ObligationRecord("profile", "violated", "receipt", msg))
     else:
-        # Every expected profile flag must appear in order, and no conflicting opt/semantic flags may be injected!
-        cmd_flags = list(command[1:])
-        expected_flags = list(spec.profile.flags)
-        if cmd_flags[:len(expected_flags)] != expected_flags:
-            msg = f"receipt command flags {cmd_flags!r} do not match profile flags {expected_flags!r}"
+        expected_cmd = [spec.profile.compiler_name, *spec.profile.flags, src_path, "-o", out_path]
+        if command != expected_cmd:
+            msg = f"receipt command {command!r} does not match exact profile command {expected_cmd!r}"
             violations.append(msg)
             obligations.append(ObligationRecord("profile", "violated", "receipt", msg))
-        # Reject extra flags beyond the source file and `-o <out>`
-        extra_tail = cmd_flags[len(expected_flags):]
-        forbidden_extra = {
-            "-O0", "-O1", "-O2", "-O3", "-Os", "-Oz", "-Ofast",
-            "-fno-strict-overflow", "-fwrapv", "-ffast-math", "-funsafe-math-optimizations",
-        }
-        for tok in extra_tail:
-            if tok in forbidden_extra or tok.startswith(("opt-level=", "overflow-checks=")):
-                msg = f"receipt command contains unauthorized extra flag {tok!r}"
-                violations.append(msg)
-                obligations.append(ObligationRecord("profile", "violated", "receipt", msg))
 
     if receipt.get("llvm_ir_sha256") != module.raw_sha256:
         msg = "LLVM IR SHA-256 differs from extraction receipt digest"
@@ -729,6 +749,80 @@ class _SymbolicVerificationSummary:
     extracted_oob_sentinel: int | None = None
     extracted_inc_op: str | None = None
     observed_field_roles: dict[str, int] = field(default_factory=dict)
+    per_site_forbidden_flag: bool = False
+
+
+def _check_per_site_effects(
+    paths: list[SymPath],
+    spec: SourceFunctionSpec,
+    obligations: list[ObligationRecord],
+    violations: list[str],
+    summary: _SymbolicVerificationSummary,
+) -> None:
+    """Verify execution-site guards for EVERY dynamic GEP inbounds, byte load/store, and poison flag."""
+    exact_slice_guard = SymICmp("ult", 64, SymParam(2, "idx", 64), SymParam(1, "len", 64))
+    exact_buf_guard = SymICmp("ult", 64, SymFieldLoad("param:0", 8, 64), SymFieldLoad("param:0", 16, 64))
+    expected_len = SymFieldLoad("param:0", 8, 64)
+    expected_one = SymConst(1, 64)
+
+    for p in paths:
+        for eff in p.effects:
+            if eff.kind in {"gep_inbounds", "byte_load", "byte_store"}:
+                if spec.behavior_kind == "slice_lookup":
+                    if exact_slice_guard not in eff.path_conds:
+                        msg = (
+                            f"speculative/unguarded {eff.kind} at {eff.location}: "
+                            "not dominated by bounds check `idx < len`"
+                        )
+                        violations.append(msg)
+                        obligations.append(ObligationRecord("gep", "violated", eff.location, msg))
+                    elif not sym_expr_structurally_equiv(eff.expr, SymParam(2, "idx", 64)):
+                        msg = f"{eff.kind} offset {eff.expr} at {eff.location} does not match idx"
+                        violations.append(msg)
+                        obligations.append(ObligationRecord("gep", "violated", eff.location, msg))
+                elif spec.behavior_kind == "buffer_append":
+                    if exact_buf_guard not in eff.path_conds:
+                        msg = (
+                            f"speculative/unguarded {eff.kind} at {eff.location}: "
+                            "not dominated by capacity check `len < cap`"
+                        )
+                        violations.append(msg)
+                        obligations.append(ObligationRecord("gep", "violated", eff.location, msg))
+                    elif not sym_expr_structurally_equiv(eff.expr, expected_len):
+                        msg = f"{eff.kind} offset {eff.expr} at {eff.location} does not match ByteBuf.len"
+                        violations.append(msg)
+                        obligations.append(ObligationRecord("gep", "violated", eff.location, msg))
+                else:
+                    msg = f"unexpected {eff.kind} at {eff.location} for {spec.behavior_kind}"
+                    violations.append(msg)
+                    obligations.append(ObligationRecord("gep", "violated", eff.location, msg))
+
+            elif eff.kind == "poison_arith":
+                # Per-site justification of EVERY poison flag (nuw/nsw/exact/disjoint) under active path_conds!
+                op = eff.target
+                flags = eff.flags
+                site_ok = False
+                if spec.behavior_kind == "buffer_append":
+                    if op == "add" and flags == ("nuw",) and isinstance(eff.expr, SymTuple) and len(eff.expr.elements) == 2:
+                        l_op, r_op = eff.expr.elements
+                        is_len_plus_1 = (
+                            (sym_expr_structurally_equiv(l_op, expected_len) and r_op == expected_one)
+                            or (sym_expr_structurally_equiv(r_op, expected_len) and l_op == expected_one)
+                        )
+                        if is_len_plus_1 and exact_buf_guard in eff.path_conds:
+                            site_ok = True
+                    elif op == "trunc" and flags == ("nuw",):
+                        # Rust -O0 boolean return slot (`trunc nuw i8 %3 to i1`) where value is provably 0 or 1
+                        if isinstance(eff.expr, SymConst) and eff.expr.value in {0, 1}:
+                            site_ok = True
+                if not site_ok:
+                    summary.per_site_forbidden_flag = True
+                    msg = (
+                        f"unjustified per-site poison flag(s) {list(flags)} on `{op}` at {eff.location}: "
+                        f"not discharged by active path conditions {eff.path_conds}"
+                    )
+                    violations.append(msg)
+                    obligations.append(ObligationRecord("overflow", "violated", eff.location, msg))
 
 
 def _verify_symbolic_behavior(
@@ -761,6 +855,9 @@ def _verify_symbolic_behavior(
         return summary
 
     summary.paths_explored = len(paths)
+
+    # Check per-site execution guards for EVERY dynamic GEP inbounds, byte load/store, and poison flag!
+    _check_per_site_effects(paths, spec, obligations, violations, summary)
 
     # Reject ANY reachable panic or unreachable path on admitted inputs!
     for p in paths:
@@ -886,23 +983,26 @@ def _verify_symbolic_behavior(
         assert isinstance(oob_path.return_val, SymConst)
         summary.extracted_oob_sentinel = oob_path.return_val.value
 
-        # Check the exact guard predicate on the in-bounds path
-        guard_cmps = [c for c in in_bounds_path.path_conds if isinstance(c, SymICmp)]
-        if len(guard_cmps) != 1:
-            msg = f"slice_lookup in-bounds path must have single bounds icmp, found {in_bounds_path.path_conds}"
+        # Check the exact guard predicate on the in-bounds path (strictly single 64-bit guard!)
+        if len(in_bounds_path.path_conds) != 1 or not isinstance(in_bounds_path.path_conds[0], SymICmp):
+            msg = f"slice_lookup in-bounds path must have exact single bounds icmp, found {in_bounds_path.path_conds}"
             violations.append(msg)
             obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
             return summary
-        g = guard_cmps[0]
+        g = in_bounds_path.path_conds[0]
+        if g.bits != 64:
+            msg = f"slice_lookup bounds check width is i{g.bits}, expected i64"
+            violations.append(msg)
+            obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
         p_idx = SymParam(2, "idx", 64)
         p_len = SymParam(1, "len", 64)
         if g.lhs == p_idx and g.rhs == p_len:
             summary.extracted_cmp_pred = g.pred
         elif g.lhs == p_len and g.rhs == p_idx:
             flip = {"ult": "ugt", "ugt": "ult", "ule": "uge", "uge": "ule", "eq": "eq", "ne": "ne"}
-            summary.extracted_cmp_pred = flip.get(g.pred, "other")
+            summary.extracted_cmp_pred = flip.get(g.pred, g.pred)
         else:
-            summary.extracted_cmp_pred = "other"
+            summary.extracted_cmp_pred = g.pred
 
         if summary.extracted_cmp_pred != "ult":
             msg = f"slice_lookup bounds check predicate is {summary.extracted_cmp_pred!r}, expected 'ult' (idx < len)"
@@ -959,21 +1059,32 @@ def _verify_symbolic_behavior(
             violations.append(msg)
             obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
 
-        # Inspect guard icmp on append_path to extract ACTUAL role-bound len/cap offsets & predicate!
-        guard_cmps = [c for c in append_path.path_conds if isinstance(c, SymICmp)]
-        if len(guard_cmps) != 1:
-            msg = f"buf_append append path must have single capacity guard icmp, found {append_path.path_conds}"
+        # Inspect guard icmp on append_path (strictly single 64-bit guard!) to extract role-bound offsets & pred!
+        if len(append_path.path_conds) != 1 or not isinstance(append_path.path_conds[0], SymICmp):
+            msg = f"buf_append append path must have exact single capacity guard icmp, found {append_path.path_conds}"
             violations.append(msg)
             obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
             return summary
-        g = guard_cmps[0]
+        g = append_path.path_conds[0]
         summary.extracted_cmp_pred = g.pred
+        if g.bits != 64:
+            msg = f"buf_append capacity check width is i{g.bits}, expected i64"
+            violations.append(msg)
+            obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
         if isinstance(g.lhs, SymFieldLoad) and g.lhs.region == "param:0":
+            if g.lhs.bits != 64:
+                msg = f"buf_append len field load width is i{g.lhs.bits}, expected i64"
+                violations.append(msg)
+                obligations.append(ObligationRecord("layout", "violated", fn.name, msg))
             summary.observed_field_roles["len_read"] = g.lhs.offset
         if isinstance(g.rhs, SymFieldLoad) and g.rhs.region == "param:0":
+            if g.rhs.bits != 64:
+                msg = f"buf_append cap field load width is i{g.rhs.bits}, expected i64"
+                violations.append(msg)
+                obligations.append(ObligationRecord("layout", "violated", fn.name, msg))
             summary.observed_field_roles["cap_read"] = g.rhs.offset
 
-        # Inspect writes on append_path (must be 1 byte write to *ptr[len] and 1 field write len' = len + 1)
+        # Inspect writes on append_path (must be 1 i8 byte write to *ptr[len] and 1 i64 field write len' = len + 1)
         byte_writes = [w for w in append_path.writes if w.kind == "byte"]
         field_writes = [w for w in append_path.writes if w.kind == "field"]
 
@@ -988,6 +1099,14 @@ def _verify_symbolic_behavior(
 
         bw = byte_writes[0]
         fw = field_writes[0]
+        if bw.bits != 8:
+            msg = f"buf_append byte write width is i{bw.bits}, expected i8"
+            violations.append(msg)
+            obligations.append(ObligationRecord("behavior", "violated", fn.name, msg))
+        if fw.bits != 64:
+            msg = f"buf_append len field write width is i{fw.bits}, expected i64"
+            violations.append(msg)
+            obligations.append(ObligationRecord("layout", "violated", fn.name, msg))
 
         # Extract ptr_read offset from bw.region ("field_ptr:param:0@<off>")
         m_ptr_reg = re.fullmatch(r"field_ptr:param:0@(\d+)", bw.region)
@@ -1650,7 +1769,7 @@ def check_correspondence(
                         )
 
             # 6j. Overflow & poison flags on arithmetic / shift / trunc
-            elif inst.opcode in {"add", "sub", "mul", "udiv", "sdiv", "urem", "srem", "shl", "lshr", "ashr", "trunc", "or"}:
+            elif inst.opcode in {"add", "sub", "mul", "shl", "lshr", "ashr", "trunc", "or"}:
                 poison_flags = tuple(f for f in inst.flags if f in {"nuw", "nsw", "exact", "disjoint"})
                 width = _bit_width(
                     inst.operands["dst_type"] if inst.opcode == "trunc" else inst.operands["type"]
@@ -1705,6 +1824,11 @@ def check_correspondence(
                     obligations.append(ObligationRecord("call", "unsupported", loc, msg))
                     continue
                 callee = inst.operands.get("callee", "")
+                if inst.opcode == "invoke" and inst.operands.get("is_intrinsic"):
+                    msg = f"invoke targeting LLVM intrinsic @{callee} is unsupported at {loc}"
+                    unsupported.append(msg)
+                    obligations.append(ObligationRecord("intrinsic", "unsupported", loc, msg))
+                    continue
                 if inst.operands.get("is_intrinsic"):
                     modeled = any(callee.startswith(p) for p in MODELED_INTRINSIC_PREFIXES)
                     permitted = any(callee.startswith(p) for p in source_spec.allowed_intrinsics)
@@ -1775,7 +1899,7 @@ def check_correspondence(
         extracted_cmp_pred=sym_summary.extracted_cmp_pred,
         extracted_oob_sentinel=sym_summary.extracted_oob_sentinel,
         extracted_inc_op=sym_summary.extracted_inc_op,
-        extracted_has_forbidden_flag=has_forbidden_flag,
+        extracted_has_forbidden_flag=(has_forbidden_flag or sym_summary.per_site_forbidden_flag),
         symbolic_paths_explored=sym_summary.paths_explored,
         llvm_function_digest=fn.canonical_digest(),
         llvm_module_raw_sha256=llvm_module.raw_sha256,

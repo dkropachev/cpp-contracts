@@ -195,10 +195,92 @@ class SourceFunctionSpec:
             "calling_conv": self.calling_conv,
             "return_type": self.return_type,
             "return_noundef": self.return_noundef,
+            "return_range": list(self.return_range) if self.return_range is not None else None,
+            "return_nonnull": self.return_nonnull,
+            "return_noalias": self.return_noalias,
+            "return_align": self.return_align,
+            "return_dereferenceable": self.return_dereferenceable,
+            "return_nopoison": self.return_nopoison,
+            "loads_guaranteed_noundef": self.loads_guaranteed_noundef,
+            "parameters": [
+                {
+                    "name": p.name,
+                    "llvm_type": p.llvm_type,
+                    "guaranteed_align": p.guaranteed_align,
+                    "nonnull": p.nonnull,
+                    "noalias": p.noalias,
+                    "dereferenceable_bytes": p.dereferenceable_bytes,
+                    "readonly": p.readonly,
+                    "noundef": p.noundef,
+                    "nopoison": p.nopoison,
+                    "value_range": list(p.value_range) if p.value_range is not None else None,
+                    "points_to_struct": p.points_to_struct,
+                    "element_align": p.element_align,
+                    "provenance": p.provenance,
+                }
+                for p in self.parameters
+            ],
             "pointer_width_bits": self.pointer_width_bits,
             "pointer_align_bytes": self.pointer_align_bytes,
+            "struct_layouts": [
+                {
+                    "name": s.name,
+                    "llvm_type_names": list(s.llvm_type_names),
+                    "size_bytes": s.size_bytes,
+                    "align_bytes": s.align_bytes,
+                    "fields": [
+                        {
+                            "name": f.name,
+                            "index": f.index,
+                            "offset_bytes": f.offset_bytes,
+                            "size_bytes": f.size_bytes,
+                            "align_bytes": f.align_bytes,
+                            "llvm_type": f.llvm_type,
+                        }
+                        for f in s.fields
+                    ],
+                    "discriminant": (
+                        {
+                            "tag_offset_bytes": s.discriminant.tag_offset_bytes,
+                            "tag_bits": s.discriminant.tag_bits,
+                            "signed": s.discriminant.signed,
+                            "valid_tags": list(s.discriminant.valid_tags),
+                            "niche_encoding": s.discriminant.niche_encoding,
+                        }
+                        if s.discriminant is not None
+                        else None
+                    ),
+                }
+                for s in self.struct_layouts
+            ],
+            "arithmetic_rules": [
+                {
+                    "op": r.op,
+                    "width_bits": r.width_bits,
+                    "overflow_mode": r.overflow_mode,
+                    "justified_by_precondition": r.justified_by_precondition,
+                }
+                for r in self.arithmetic_rules
+            ],
+            "gep_rules": [
+                {
+                    "base_role": g.base_role,
+                    "allowed_const_offsets": list(g.allowed_const_offsets),
+                    "allow_dynamic_index": g.allow_dynamic_index,
+                    "element_stride_bytes": g.element_stride_bytes,
+                    "inbounds_justified_by": g.inbounds_justified_by,
+                    "nuw_justified_by": g.nuw_justified_by,
+                }
+                for g in self.gep_rules
+            ],
+            "allowed_intrinsics": list(self.allowed_intrinsics),
+            "allowed_inlined_callees": list(self.allowed_inlined_callees),
+            "allowed_split_fragments": list(self.allowed_split_fragments),
             "preconditions": list(self.preconditions),
             "source_correspondence_status": self.source_correspondence_status,
+            "source_unit_fingerprint": (
+                self.source_unit.get("unit_fingerprint") if isinstance(self.source_unit, dict) else None
+            ),
         }
 
     def fingerprint(self) -> str:
