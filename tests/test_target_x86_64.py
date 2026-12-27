@@ -772,6 +772,164 @@ class TestTargetX86_64Verification(unittest.TestCase):
         gen_swapped = generate_x86_antt_obligations(res_swapped, spec_sp, self._work_dir / "adv_swap_spill", allow_violated_probe=True)
         self.assertNotEqual(verify_x86_antt_obligations(gen_swapped).status, "proved")
 
+    # ------------------------------------------------------------------
+    # Review Cycle 2 Adversarial Regression Controls (All 6 Findings!)
+    # ------------------------------------------------------------------
+
+    def test_17_adversarial_partial_merge_xorb_ff_rip_reloc_and_64bit_of(self) -> None:
+        ext = self._fixtures[("cpp", "release")]
+        spec_sa = target_spec_for("signed_add_checked", "cpp", "release", declared_features=ext.target_features)
+        spec_sc = target_spec_for("scalar_convert_add", "cpp", "release", declared_features=ext.target_features)
+        spec_ba = target_spec_for("buf_append", "cpp", "release", declared_features=ext.target_features)
+
+        # 1. XPartialMerge upper-bit preservation: `movl $0xdeadbe00, %eax; movb $0, %al; ret`
+        #    Must produce 0xdeadbe00, NOT 0! Fails BOTH Python refinement AND real AnTT!
+        orig_sa = ext.elf_object.get_function("signed_add_checked").raw_bytes
+        # Replace `xorl %eax, %eax` (31 c0) on ok path with `movl $0xdeadbe00, %eax; movb $0, %al` (b8 00 be ad de b0 00)
+        # Adjust `jne +4` -> `jne +9` (from 4 bytes to 9 bytes before ret)
+        mut_pm = orig_sa.replace(b"\x75\x04\x89\x0a\x31\xc0", b"\x75\x09\x89\x0a\xb8\x00\xbe\xad\xde\xb0\x00", 1)
+        self.assertNotEqual(mut_pm, orig_sa)
+        res_pm = check_x86_64_refinement(ext.llvm_module, _patch_function_bytes(ext.elf_object, "signed_add_checked", mut_pm), spec_sa, target_features=ext.target_features)
+        self.assertEqual(res_pm.x86_64_refinement, "violated")
+        gen_pm = generate_x86_antt_obligations(res_pm, spec_sa, self._work_dir / "adv2_partial_merge", allow_violated_probe=True)
+        self.assertNotEqual(verify_x86_antt_obligations(gen_pm).status, "proved")
+
+        # 1b. Nested XPartialMerge with undefined upper bits:
+        #     `40 b7 00` (movb $0, %dil) + `66 bf 01 00` (movw $1, %di) + `48 89 f8` (movq %rdi, %rax) + `c3` (ret)
+        nested_pm = b"\x40\xb7\x00\x66\xbf\x01\x00\x48\x89\xf8\xc3"
+        res_npm = check_x86_64_refinement(ext.llvm_module, _patch_function_bytes(ext.elf_object, "scalar_convert_add", nested_pm), spec_sc, target_features=ext.target_features)
+        self.assertEqual(res_npm.x86_64_refinement, "violated")
+        self.assertIn("m_undef", res_npm.extracted_facts.x86_ret_antt)
+        gen_npm = generate_x86_antt_obligations(res_npm, spec_sc, self._work_dir / "adv2_nested_pm", allow_violated_probe=True)
+        self.assertNotEqual(verify_x86_antt_obligations(gen_npm).status, "proved")
+
+        # 2. `xorb $-1, %al` produces {0xFF, 0xFE} (NOT {0, 1}!) when returned without `& 1`!
+        #    In buf_append: replace `setb %al` (0f 92 c0) with `setae %al; xorb $-1, %al` (0f 93 c0 34 ff)
+        orig_ba = ext.elf_object.get_function("buf_append").raw_bytes
+        self.assertIn(b"\x0f\x92\xc0", orig_ba)
+        mut_xor = orig_ba.replace(b"\x0f\x92\xc0", b"\x0f\x93\xc0\x34\xff", 1)
+        res_xor = check_x86_64_refinement(ext.llvm_module, _patch_function_bytes(ext.elf_object, "buf_append", mut_xor), spec_ba, target_features=ext.target_features)
+        self.assertEqual(res_xor.x86_64_refinement, "violated")
+        gen_xor = generate_x86_antt_obligations(res_xor, spec_ba, self._work_dir / "adv2_xorb_ff", allow_violated_probe=True)
+        self.assertNotEqual(verify_x86_antt_obligations(gen_xor).status, "proved")
+
+        # 3. Live store to `.Lanon.0(%rip)` -> rejected as violated (NOT silently ignored / dead-panic-rodata)!
+        #    48 89 3d 00 00 00 00   movq %rdi, 0(%rip)  [R_X86_64_PC32 .Lanon.0-4]
+        #    8d 04 37               leal (%rdi,%rsi), %eax
+        #    c3                     ret
+        lanon_reloc = ElfRelocation(
+            offset_in_function=3, section_offset=3, r_type=2, r_type_name="R_X86_64_PC32",
+            symbol_index=1, symbol_name=".Lanon.0", symbol_bind="LOCAL",
+            symbol_type="OBJECT", symbol_section=".rodata", is_undefined=False, addend=-4, patch_width=4,
+        )
+        live_ro_store = b"\x48\x89\x3d\x00\x00\x00\x00\x8d\x04\x37\xc3"
+        res_ros = check_x86_64_refinement(
+            ext.llvm_module,
+            _patch_function_bytes(ext.elf_object, "scalar_convert_add", live_ro_store, relocations=(lanon_reloc,)),
+            spec_sc,
+            target_features=ext.target_features,
+        )
+        self.assertEqual(res_ros.x86_64_refinement, "violated")
+
+        # 3b. Live `leaq .Lanon.0(%rip), %rcx` executed on live path -> MUST NOT be classified as dead-panic-rodata!
+        live_ro_lea = b"\x48\x8d\x0d\x00\x00\x00\x00\x8d\x04\x37\xc3"
+        res_rol = check_x86_64_refinement(
+            ext.llvm_module,
+            _patch_function_bytes(ext.elf_object, "scalar_convert_add", live_ro_lea, relocations=(lanon_reloc,)),
+            spec_sc,
+            target_features=ext.target_features,
+        )
+        self.assertEqual(res_rol.x86_64_refinement, "violated")
+        self.assertTrue(any("live execution of .rodata/.Lanon" in v for v in res_rol.violations))
+
+        # 4. 64-bit `addq %rcx, %rax; jo` (m_add_of 64) vs 32-bit `signed_add_checked_of` (m_add_of 32)!
+        #    48 63 c7  movslq %edi, %rax
+        #    48 63 ce  movslq %esi, %rcx
+        #    48 01 c8  addq %rcx, %rax   (sets 64-bit OF — NEVER overflows for two 32-bit sign-extended values!)
+        #    70 05     jo +5
+        #    89 02     movl %eax, (%rdx)
+        #    31 c0     xorl %eax, %eax
+        #    c3        ret
+        #    b8 ff ff ff ff  movl $-1, %eax
+        #    c3        ret
+        of64_bytes = b"\x48\x63\xc7\x48\x63\xce\x48\x01\xc8\x70\x05\x89\x02\x31\xc0\xc3\xb8\xff\xff\xff\xff\xc3"
+        ext_of = self._rust_of_fixture
+        spec_of = target_spec_for("signed_add_checked", "rust", "release", symbol_name="signed_add_checked_of", declared_features=ext_of.target_features)
+        res_of64 = check_x86_64_refinement(
+            ext_of.llvm_module,
+            _patch_function_bytes(ext_of.elf_object, "signed_add_checked_of", of64_bytes),
+            spec_of,
+            target_features=ext_of.target_features,
+        )
+        self.assertEqual(res_of64.x86_64_refinement, "violated")
+        self.assertIn("m_add_of 64", res_of64.extracted_facts.x86_ret_antt)
+        gen_of64 = generate_x86_antt_obligations(res_of64, spec_of, self._work_dir / "adv2_of64", allow_violated_probe=True)
+        self.assertNotEqual(verify_x86_antt_obligations(gen_of64).status, "proved")
+
+    def test_18_adversarial_multistore_ir_mixed_widths_66_movsxd_and_dbg_feature_scoping(self) -> None:
+        from cpp_contracts.executable.llvm_ir import parse_llvm_ir
+
+        ext = self._fixtures[("cpp", "release")]
+
+        # 1. Multi-store LLVM IR in signed_add_checked (extra store i32 to %2) -> rejected!
+        dup_sa_ir = ext.llvm_ir_text.replace(
+            "store i32 %10, ptr %2, align 4",
+            "store i32 %10, ptr %2, align 4\n  store i32 99, ptr %2, align 4",
+            1,
+        )
+        self.assertNotEqual(dup_sa_ir, ext.llvm_ir_text)
+        spec_sa = target_spec_for("signed_add_checked", "cpp", "release", declared_features=ext.target_features)
+        res_dupsa = check_x86_64_refinement(parse_llvm_ir(dup_sa_ir), ext.elf_object, spec_sa, target_features=ext.target_features)
+        self.assertEqual(res_dupsa.x86_64_refinement, "violated")
+
+        # 2. Mixed store widths {1, 4} across x86-64 paths in signed_add_checked -> NEVER collapse via max(ws) to 4!
+        #    Two in-range branches: if edi == 0 store 1 byte (`movb %cl, (%rdx)`), else store 4 bytes (`movl %ecx, (%rdx)`):
+        #    01 f7        addl %esi, %edi
+        #    70 0e        jo +14 (to err)
+        #    85 ff        testl %edi, %edi
+        #    74 05        je +5 (to byte_store)
+        #    89 3a        movl %edi, (%rdx)
+        #    31 c0        xorl %eax, %eax
+        #    c3           ret
+        #    40 88 3a     movb %dil, (%rdx)
+        #    31 c0        xorl %eax, %eax
+        #    c3           ret
+        #    b8 ff ff ff ff  movl $-1, %eax
+        #    c3           ret
+        mixed_w_bytes = b"\x01\xf7\x70\x0f\x85\xff\x74\x05\x89\x3a\x31\xc0\xc3\x40\x88\x3a\x31\xc0\xc3\xb8\xff\xff\xff\xff\xc3"
+        res_mw = check_x86_64_refinement(ext.llvm_module, _patch_function_bytes(ext.elf_object, "signed_add_checked", mixed_w_bytes), spec_sa, target_features=ext.target_features)
+        self.assertEqual(res_mw.x86_64_refinement, "violated")
+        self.assertEqual(res_mw.extracted_facts.x86_out_store_width, 0)
+
+        # 3. `66 63` movsxd and non-REX.W `63` movsxd -> DecodeError!
+        with self.assertRaises(DecodeError):
+            decode_function_bytes(b"\x66\x63\xc7\xc3")
+        with self.assertRaises(DecodeError):
+            decode_function_bytes(b"\x63\xc7\xc3")
+
+        # 4. Per-function feature scoping with `!dbg !1` metadata AND module-level intersection NOT bleeding `+avx2`!
+        dbg_ir = (
+            'target triple = "x86_64-unknown-linux-gnu"\n'
+            'define i64 @scalar_convert_add(i32 %0, i32 %1) #0 !dbg !1 {\n'
+            '  %3 = add i32 %0, %1\n'
+            '  %4 = zext i32 %3 to i64\n'
+            '  ret i64 %4\n'
+            '}\n'
+            'define void @other_avx() #1 !dbg !2 {\n'
+            '  ret void\n'
+            '}\n'
+            'attributes #0 = { "target-cpu"="x86-64" "target-features"="+cmov,+sse2" }\n'
+            'attributes #1 = { "target-cpu"="x86-64" "target-features"="+cmov,+sse2,+avx2" }\n'
+            '!1 = distinct !DISubprogram(name: "scalar_convert_add")\n'
+            '!2 = distinct !DISubprogram(name: "other_avx")\n'
+        )
+        _c0, f_mod = extract_target_features_from_ir(dbg_ir, ext.elf_object)
+        _c1, f_sc = extract_target_features_from_ir(dbg_ir, ext.elf_object, function_name="scalar_convert_add")
+        _c2, f_avx = extract_target_features_from_ir(dbg_ir, ext.elf_object, function_name="other_avx")
+        self.assertNotIn("avx2", f_mod)
+        self.assertNotIn("avx2", f_sc)
+        self.assertIn("avx2", f_avx)
+
 
 if __name__ == "__main__":
     unittest.main()

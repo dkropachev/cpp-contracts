@@ -6,7 +6,9 @@ import json
 import unittest
 from unittest.mock import patch
 
+from cpp_contracts.executable.target_x86_64 import X86_64_BASELINE_FEATURES
 from cpp_contracts.rust_frontend import extract_rust_shared_input
+from cpp_contracts.rust_frontend.machine_inline import check_regions
 from cpp_contracts.rust_frontend.rlib import members
 from tests.test_rust_llvm import CASES, NAMES, PROOFS
 from tests.test_rust_preservation import Fixture, qualified
@@ -21,6 +23,29 @@ pub fn signed(x: i32) -> i64 { x as i64 }
 #[no_mangle]
 pub fn caller(x: u64) -> u64 { floor(x) }
 """
+
+
+class InlineMachine(unittest.TestCase):
+    def test_mask_copied_before_live_input(self):
+        # movabs rdx, 1<<63 / mov r12, rdx / xor rbx, r12
+        owner = dict(unit="cgu", symbol="fn", object=dict(features=sorted(X86_64_BASELINE_FEATURES)))
+        region = dict(unit="cgu", symbol="fn", input="%x", limits=[1 << 64])
+        claim = dict(trees=dict(llvm=[owner]), llvm_regions=[region])
+        site = dict(symbol="fn", input="%x", constants=[(0, 10)], copy=(10, 13), ranges=[(13, 16)],
+                    low="rbx", out="rbx", clobbers=["rdx", "r12", "rbx"])
+
+        def check(copy):
+            raw = bytes.fromhex("48ba0000000000000080" + copy + "4c31e3")
+            check_regions(claim, [site], lambda _: (raw, ()))
+
+        check("4989d4")
+        self.assertEqual(region["machine"]["instructions"], 3)
+        self.assertEqual(region["machine"]["program"],
+                         ("mirExit", 0, ("xor_bits", ("parameter", 1), ("literal", 1 << 63))))
+        for copy, reason in (("4989cc", "constant copy"), ("4189d4", "constant copy"),
+                             ("4989d5", "undeclared"), ("4889d3", "overlaps")):
+            with self.subTest(copy=copy), self.assertRaisesRegex(ValueError, reason):
+                check(copy)
 
 
 class Machine(Fixture):
