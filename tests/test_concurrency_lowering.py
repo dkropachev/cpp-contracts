@@ -356,6 +356,164 @@ class TestConcurrencyLoweringEndToEnd(unittest.TestCase):
         self.assertEqual(coro.safety_status, "violated")
         self.assertIs(coro.progress["discharged_by_safety"], False)
 
+    def test_negative_x86_only_mutations_rejected_by_checker_and_antt(self) -> None:
+        # 1. Delete `incq 0x8(%rcx)` in x86-64 `<rust_stream_future_poll>` (IR untouched!)
+        mut_rust_drop = self.rust_art.disassembly_text.replace("incq\t0x8(%rcx)", "nop", 1)
+        self.assertNotEqual(mut_rust_drop, self.rust_art.disassembly_text)
+        c1 = check_coroutine_lowering(rust_stream_future_spec(), self.rust_art.llvm_ir_text, mut_rust_drop)
+        self.assertEqual(c1.safety_status, "violated")
+        self.assertTrue(any("extracted x86-64 drop count=0" in v for v in c1.violations))
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(self.rust_art, self.rust_mem, c1), "x86_rust_omit_drop"
+        )
+
+        # 2. Shift drop-flag clear offset `movb $0x0, 0x1(%rdi)` -> `movb $0x0, 0x2(%rdi)` in `<rust_stream_future_drop>`
+        mut_rust_flag = self.rust_art.disassembly_text.replace("movb\t$0x0, 0x1(%rdi)", "movb\t$0x0, 0x2(%rdi)", 1)
+        self.assertNotEqual(mut_rust_flag, self.rust_art.disassembly_text)
+        c2 = check_coroutine_lowering(rust_stream_future_spec(), self.rust_art.llvm_ir_text, mut_rust_flag)
+        self.assertEqual(c2.safety_status, "violated")
+        self.assertTrue(any("double/multi drop" in v for v in c2.violations))
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(self.rust_art, self.rust_mem, c2), "x86_rust_bad_flag_off"
+        )
+
+        # 3. Weaken terminal-state check `cmpl $0x2, %eax` -> `cmpl $0x4, %eax` in `<rust_stream_future_poll>`
+        mut_rust_term = self.rust_art.disassembly_text.replace("cmpl\t$0x2, %eax", "cmpl\t$0x4, %eax", 1)
+        self.assertNotEqual(mut_rust_term, self.rust_art.disassembly_text)
+        c3 = check_coroutine_lowering(rust_stream_future_spec(), self.rust_art.llvm_ir_text, mut_rust_term)
+        self.assertEqual(c3.safety_status, "violated")
+        self.assertTrue(any("terminal state" in v for v in c3.violations))
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(self.rust_art, self.rust_mem, c3), "x86_rust_term_cmpl"
+        )
+
+        # 4. Delete `incq (%rax)` in C++23 `<seastar_coro_stream_op.resume>` AND `.destroy`
+        mut_cpp_drop = self.cpp_art.disassembly_text.replace("incq\t(%rax)", "nop")
+        self.assertNotEqual(mut_cpp_drop, self.cpp_art.disassembly_text)
+        c4 = check_coroutine_lowering(cpp_seastar_coroutine_spec(), self.cpp_art.llvm_ir_text, mut_cpp_drop)
+        self.assertEqual(c4.safety_status, "violated")
+        self.assertTrue(any("extracted x86-64 drop count=0" in v for v in c4.violations))
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(self.cpp_art, self.cpp_mem, c4), "x86_cpp_omit_drop"
+        )
+
+        # 5. Delete final-suspend resume-pointer nulling `movq $0x0, (%rbx)` in `<seastar_coro_stream_op.resume>`
+        mut_cpp_null = self.cpp_art.disassembly_text.replace("movq\t$0x0, (%rbx)", "nop", 1)
+        self.assertNotEqual(mut_cpp_null, self.cpp_art.disassembly_text)
+        c5 = check_coroutine_lowering(cpp_seastar_coroutine_spec(), self.cpp_art.llvm_ir_text, mut_cpp_null)
+        self.assertEqual(c5.safety_status, "violated")
+        self.assertTrue(any("did not null resume pointer" in v for v in c5.violations))
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(self.cpp_art, self.cpp_mem, c5), "x86_cpp_no_final_null"
+        )
+
+    def test_negative_halo_taint_escape_and_external_call_rejected(self) -> None:
+        # 1. GEP-derived stack pointer returned + passed to external call -> MUST fail closed!
+        ir_escape = """\
+define ptr @bad_halo_escape() {
+start:
+  %frame = alloca [16 x i8], align 8
+  %p = getelementptr inbounds i8, ptr %frame, i64 8
+  call void @external_escape(ptr %frame)
+  ret ptr %p
+}
+"""
+        asm_escape = "0000000000000000 <bad_halo_escape>:\n       0:\tretq\n"
+        ok1, reason1 = check_halo_elision(ir_escape, asm_escape, "bad_halo_escape")
+        self.assertFalse(ok1)
+        self.assertIn("escapes", reason1)
+
+        # 2. Unmodeled external call even without alloca -> MUST fail closed!
+        ir_ext = """\
+define i64 @bad_halo_ext(i64 %x) {
+start:
+  call void @opaque_external_fn(i64 %x)
+  ret i64 %x
+}
+"""
+        asm_ext = "0000000000000000 <bad_halo_ext>:\n       0:\tretq\n"
+        ok2, reason2 = check_halo_elision(ir_ext, asm_ext, "bad_halo_ext")
+        self.assertFalse(ok2)
+        self.assertIn("unmodeled external call", reason2)
+
+    def test_compiled_rust_saved_loan_corruption_rejected(self) -> None:
+        bad_src = RUST_CONCURRENCY_FIXTURE.replace(
+            "(*fut).state = 2; // Suspended",
+            "(*fut).loaned_slot = std::ptr::null();\n            (*fut).state = 2; // MUTATION: clobbered saved loan!",
+            1,
+        )
+        self.assertNotEqual(bad_src, RUST_CONCURRENCY_FIXTURE)
+        art = self._compile_mutated("rust_clobber_loan", "rust", bad_src)
+        coro = check_coroutine_lowering(rust_stream_future_spec(), art.llvm_ir_text, art.disassembly_text)
+        self.assertEqual(coro.safety_status, "violated")
+        self.assertFalse(coro.extracted_facts.pin_halo.saved_loans_live_across_suspend)
+        self.assertTrue(any("saved loan" in v for v in coro.violations))
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(art, self.rust_mem, coro), "compiled_rust_clobber_loan"
+        )
+
+    def test_negative_early_peer_load_before_seqcst_store_rejected(self) -> None:
+        # Insert an early peer load `movq (%rsi), %rax` BEFORE `xchgb` and `lock orl`!
+        sc_pat = re.compile(
+            r"(<rust_stream_seqcst_publish>:\n)(.*?)(\n\s*[0-9a-f]+:\s+retq)",
+            re.DOTALL,
+        )
+        m = sc_pat.search(self.rust_art.disassembly_text)
+        self.assertIsNotNone(m)
+        bad_seqcst = (
+            "       0:      \tmovq\t(%rsi), %rax\n"
+            "       3:      \tmovq\t%rdx, (%rdi)\n"
+            "       6:      \tmovb\t$0x1, %al\n"
+            "       8:      \txchgb\t%al, 0x8(%rdi)\n"
+            "       b:      \tlock\n"
+            "       c:      \torl\t$0x0, -0x40(%rsp)\n"
+            "      11:      \tmovq\t(%rsi), %rax"
+        )
+        mutated_asm = (
+            self.rust_art.disassembly_text[: m.start(2)]
+            + bad_seqcst
+            + self.rust_art.disassembly_text[m.end(2) :]
+        )
+        mem = check_publication_protocol(
+            rust_stream_protocol_spec(), self.rust_art.llvm_ir_text, mutated_asm
+        )
+        self.assertEqual(mem.status, "violated")
+        self.assertIsNotNone(mem.dekker_counterexample)
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(self.rust_art, mem, self.rust_coro), "early_peer_load"
+        )
+
+    def test_negative_ir_evaluator_fails_closed_on_unknown_op_and_unbound_ssa(self) -> None:
+        # 1. Unrecognized instruction opcode (`sdiv`) inside `rust_stream_future_drop`
+        bad_op_ir = self.rust_art.llvm_ir_text.replace(
+            "define void @rust_stream_future_drop",
+            "define void @rust_stream_future_drop_orig",
+            1,
+        ) + "\ndefine void @rust_stream_future_drop(ptr %fut) {\nstart:\n  %x = sdiv i64 42, 2\n  store i8 4, ptr %fut, align 1\n  ret void\n}\n"
+        c_op = check_coroutine_lowering(
+            rust_stream_future_spec(), bad_op_ir, self.rust_art.disassembly_text
+        )
+        self.assertEqual(c_op.safety_status, "violated")
+        self.assertTrue(any("unsupported LLVM IR instruction" in v for v in c_op.violations))
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(self.rust_art, self.rust_mem, c_op), "ir_unknown_op"
+        )
+
+        # 2. Unbound SSA register (`%ghost`) inside `rust_stream_future_drop`
+        bad_ssa_ir = self.rust_art.llvm_ir_text.replace(
+            "define void @rust_stream_future_drop",
+            "define void @rust_stream_future_drop_orig",
+            1,
+        ) + "\ndefine void @rust_stream_future_drop(ptr %fut) {\nstart:\n  %x = add i8 %ghost, 1\n  store i8 %x, ptr %fut, align 1\n  ret void\n}\n"
+        c_ssa = check_coroutine_lowering(
+            rust_stream_future_spec(), bad_ssa_ir, self.rust_art.disassembly_text
+        )
+        self.assertEqual(c_ssa.safety_status, "violated")
+        self.assertTrue(any("unbound SSA register" in v for v in c_ssa.violations))
+        self._assert_dual_kernel_rejected(
+            build_concurrency_analysis(self.rust_art, self.rust_mem, c_ssa), "ir_unbound_ssa"
+        )
+
     def test_negative_swapped_dummy_ir_rejected(self) -> None:
         # Dummy IR with switch + wake call + store but no real state transitions or drops
         # MUST be rejected by real IR evaluation AND real dual-kernel AnTT!

@@ -1025,38 +1025,42 @@ def check_publication_protocol(
         sc_x86_peer_loads = [e for e in sc_x86_loads if e.event == "x86_mov_load"] or sc_x86_loads
 
         sc_state_store = sc_x86_state_stores[-1] if sc_x86_state_stores else None
-        sc_peer_load = sc_x86_peer_loads[-1] if sc_x86_peer_loads else None
+        sc_peer_load = sc_x86_peer_loads[0] if sc_x86_peer_loads else None
 
         sc_x86_store_ev = sc_state_store.event if sc_state_store else "x86_none"
         sc_x86_load_ev = sc_peer_load.event if sc_peer_load else "x86_none"
 
+        max_state_store_idx = max((e.index for e in sc_x86_state_stores), default=-1)
+        min_peer_load_idx = min((e.index for e in sc_x86_peer_loads), default=-1)
+
         x86_payload_before_store = bool(
             sc_x86_payload_stores
-            and sc_state_store is not None
-            and max(e.index for e in sc_x86_payload_stores) < sc_state_store.index
+            and sc_x86_state_stores
+            and max(e.index for e in sc_x86_payload_stores) < min(e.index for e in sc_x86_state_stores)
         )
+        # EVERY peer load must occur strictly AFTER EVERY state store (rejecting early peer load!)
         x86_store_before_load = bool(
-            sc_state_store is not None
-            and sc_peer_load is not None
-            and sc_state_store.index < sc_peer_load.index
+            sc_x86_state_stores
+            and sc_x86_peer_loads
+            and max_state_store_idx < min_peer_load_idx
         )
-        # Only fences STRICTLY BETWEEN state_store and peer_load count!
+        # Only fences STRICTLY BETWEEN max(state_stores) and min(peer_loads) count!
         between_fences = (
             [
                 e
                 for e in sc_x86
                 if e.event in STANDALONE_FULL_FENCE_EVENTS
-                and sc_state_store.index < e.index < sc_peer_load.index
+                and max_state_store_idx < e.index < min_peer_load_idx
             ]
-            if x86_store_before_load and sc_state_store is not None and sc_peer_load is not None
+            if x86_store_before_load
             else []
         )
         sc_x86_fence_ev = between_fences[0].event if between_fences else "x86_none"
 
         barrier_between_store_and_load = bool(
             x86_store_before_load
-            and sc_state_store is not None
-            and (sc_state_store.event in LOCKED_RMW_EVENTS or bool(between_fences))
+            and all(e.event in LOCKED_RMW_EVENTS for e in sc_x86_state_stores)
+            or (x86_store_before_load and bool(between_fences))
         )
 
         if not x86_payload_before_store:
