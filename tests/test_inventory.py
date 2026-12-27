@@ -486,6 +486,37 @@ inline std::function<void()> callback([] {});
                               for node, owner, _ in nodes if clang.kind(node) in {"IntegerLiteral", "DeclRefExpr"}],
                              [("IntegerLiteral", None), ("DeclRefExpr", "twice"), ("DeclRefExpr", "twice")])
 
+    def test_extract_skips_unused_body_locations_and_keeps_call_site(self):
+        from cpp_contracts.inventory.extract import _extract
+
+        (self.root / "include/other.hh").write_text("int other(int);\n")
+        file = self.root / "src/first.cc"
+        code = '''#include "other.hh"
+int f(int x) {
+    x += 1;
+    return other(x);
+}
+'''
+        file.write_text(code)
+        clang, source = Clang(), SourceContext(self.root, ["src"])
+        location, decoded = clang.location, []
+
+        def record_location(*args, **kwargs):
+            result = location(*args, **kwargs)
+            decoded.append((result["file"], result["line"]))
+            return result
+
+        with clang.parse(file, ["-I" + str(self.root / "include"), "-std=c++23"]) as tu:
+            with patch.object(clang, "location", record_location):
+                entries, excluded = _extract(clang, tu, source, "src/first.cc")
+        self.assertNotIn((str(file), 3), decoded)  # x += 1 has no function references.
+        self.assertEqual(excluded, {"outside-library-prefixes": 1})
+        entry, = entries.values()
+        reference, = entry["references"]
+        self.assertTrue(reference["external"])
+        self.assertEqual(reference["location"]["file"], "src/first.cc")
+        self.assertEqual(reference["location"]["offset"], code.index("other(x)"))
+
     def test_source_walk_propagates_later_scope_resolution_failure(self):
         file = self.root / "src/first.cc"
         file.write_text("void f() { auto local = [] {}; }\n")
