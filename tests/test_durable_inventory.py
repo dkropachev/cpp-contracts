@@ -52,6 +52,41 @@ class DurableStorageTests(unittest.TestCase):
         with self.assertRaisesRegex(DurableError, 'order'):
             list(array)
 
+    def test_small_string_records_encode_together_across_buffer_boundary(self):
+        row = {'sha256': 'a' * 64, 'path': 'dir/"é😀\\\n.hh'}
+        encoded = json.dumps(row, sort_keys=True, separators=(',', ':')).encode()
+        self.assertEqual(list(canonical_chunks(row)), [encoded])
+        rows = [row] * (65536 // len(encoded) + 1)
+        chunks = list(_buffered_chunks({'dependencies': _Array(iter(rows))}))
+        self.assertGreater(len(chunks), 1)
+        expected = json.dumps({'dependencies': rows}, sort_keys=True, separators=(',', ':')).encode()
+        self.assertEqual(b''.join(chunks), expected)
+
+    def test_large_or_custom_records_still_stream_and_validate(self):
+        class Record(dict):
+            def __getitem__(self, key):
+                return 'observed'
+
+        class Text(str):
+            def __len__(self):
+                raise AssertionError('custom text must bypass the size check')
+
+        self.assertEqual(b''.join(canonical_chunks(Record(path='stored'))), b'{"path":"observed"}')
+        for row in ({'path': 'x' * 257}, {'k' * 257: ''}, {str(i): '' for i in range(9)},
+                    {Text('path'): 'file'}, {'path': Text('file')}):
+            with self.subTest(row=row):
+                chunks = list(canonical_chunks(row))
+                self.assertGreater(len(chunks), 1)
+                self.assertEqual(b''.join(chunks), json.dumps(row, sort_keys=True, separators=(',', ':')).encode())
+
+    def test_invalid_records_fail_during_streaming(self):
+        for row in ({1: 'path'}, {'path': object()}):
+            with self.assertRaises(DurableError):
+                stream_digest([row])
+        for number in (float('nan'), float('inf'), float('-inf')):
+            with self.assertRaises(ValueError):
+                stream_digest([{'sha256': number}])
+
     def test_finalize_reuses_rows_across_key_pages_and_profiles(self):
         storage = _Storage(self.database)
         entries, _ = storage.profile('dev', {})
