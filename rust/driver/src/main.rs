@@ -793,10 +793,12 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
         }
     }
 
+    // Each path owns its symbolic state. Move it along single successors
+    // and clone only where sibling paths need independent bindings.
     fn lower_block(
         &mut self,
         bb: BasicBlock,
-        env: &HashMap<Local, SymVal>,
+        mut local_env: HashMap<Local, SymVal>,
         visiting: &mut HashSet<BasicBlock>,
     ) -> Result<Json, String> {
         let backedge = !visiting.insert(bb);
@@ -806,7 +808,6 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             }
             self.unrolled += 1;
         }
-        let mut local_env = env.clone();
         let data = &self.body.basic_blocks[bb];
         for stmt in &data.statements {
             match &stmt.kind {
@@ -937,13 +938,13 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
             if let TerminatorKind::SwitchInt { discr, targets } = &term.kind {
                 let condition = self.eval_operand(discr, &local_env, term.source_info.span)?;
                 if let Some(value) = constant_test(&condition) {
-                    return self.lower_block(targets.target_for_value(value as u128), &local_env, &mut HashSet::from([bb]));
+                    return self.lower_block(targets.target_for_value(value as u128), local_env, &mut HashSet::from([bb]));
                 }
             }
             return Err("loop header requires an inductive invariant".into());
         }
         let result = match &term.kind {
-            TerminatorKind::Goto { target } => self.lower_block(*target, &local_env, visiting),
+            TerminatorKind::Goto { target } => self.lower_block(*target, local_env, visiting),
             TerminatorKind::Return => {
                 if local_env.values().any(|value| matches!(value, SymVal::Loan(_) | SymVal::Guard(_))) {
                     return Err("a live loan or guard escaped cleanup".into());
@@ -1004,7 +1005,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                                 *active = Some(bits as usize);
                             }
                         }
-                        this.lower_block(target, &branch, visiting)
+                        this.lower_block(target, branch, visiting)
                     };
                     let mut cases = if source.is_some() {
                         let (bits, target) = arms.pop().ok_or("empty enum")?;
@@ -1056,7 +1057,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 } else {
                     let cond = self.eval_operand(discr, &local_env, term.source_info.span)?;
                     if let Some(value) = constant_test(&cond) {
-                        let next = self.lower_block(targets.target_for_value(value as u128), &local_env, visiting);
+                        let next = self.lower_block(targets.target_for_value(value as u128), local_env, visiting);
                         visiting.remove(&bb);
                         return next;
                     }
@@ -1079,11 +1080,11 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                         let mut done = local_env.clone();
                         let value = self.eval_place(&Place::from(bound), &local_env, term.source_info.span)?;
                         done.insert(counter, SymVal::Expr(value));
-                        self.lower_block(else_bb, &done, visiting)?
+                        self.lower_block(else_bb, done, visiting)?
                     } else {
-                        self.lower_block(then_bb, &local_env, visiting)?
+                        self.lower_block(then_bb, local_env.clone(), visiting)?
                     };
-                    let else_stmt = self.lower_block(else_bb, &local_env, visiting)?;
+                    let else_stmt = self.lower_block(else_bb, local_env, visiting)?;
                     Ok(Json::obj(vec![
                         ("id", Json::Str(self.fresh_id())),
                         ("op", Json::Str("if".into())),
@@ -1147,7 +1148,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                     }
                     other => return Err(format!("abnormal runtime assert `{other:?}` is outside the scalar subset")),
                 };
-                let next = self.lower_block(*target, &local_env, visiting)?;
+                let next = self.lower_block(*target, local_env, visiting)?;
                 Ok(Json::obj(vec![
                     ("id", Json::Str(self.fresh_id())),
                     ("op", Json::Str("assert".into())),
@@ -1190,19 +1191,19 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             ("type", ty_to_json(self.tcx, self.tcx.types.u8)),
                             ("value", Json::Uint(0)),
                         ])));
-                        self.lower_block(target.ok_or("missing drop continuation")?, &local_env, visiting)
+                        self.lower_block(target.ok_or("missing drop continuation")?, local_env, visiting)
                     } else if nonzero_get(self.tcx, self.body, &term.kind) {
                         let dest = destination.as_local().ok_or("projected NonZero result")?;
                         let value = self.eval_operand(&args[0].node, &local_env, term.source_info.span)?;
                         local_env.insert(dest, SymVal::Expr(value));
-                        self.lower_block(target.ok_or("missing NonZero continuation")?, &local_env, visiting)
+                        self.lower_block(target.ok_or("missing NonZero continuation")?, local_env, visiting)
                     } else if Some(*callee_def_id) == self.tcx.lang_items().slice_len_fn() {
                         if args.len() != 1 || !destination.projection.is_empty() {
                             return Err("unexpected slice length call".into());
                         }
                         let length = Self::slice_length(&args[0].node, &local_env)?;
                         local_env.insert(destination.local, SymVal::Expr(length));
-                        self.lower_block(target.ok_or("missing slice length continuation")?, &local_env, visiting)
+                        self.lower_block(target.ok_or("missing slice length continuation")?, local_env, visiting)
                     } else if let (Some(op_str), Some(next_bb)) = (wrapping_op, *target) {
                         if args.len() != 2 || !destination.projection.is_empty() {
                             Err(format!("unexpected wrapping call shape for `{callee_path}`"))
@@ -1234,7 +1235,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                                     ("outcomes", Json::Arr(vec![Json::Str("normal".into())])),
                                 ]);
                                 local_env.insert(destination.local, SymVal::Expr(expr));
-                                self.lower_block(next_bb, &local_env, visiting)
+                                self.lower_block(next_bb, local_env, visiting)
                             }
                         }
                     } else if callee_def_id.as_local().is_some_and(|local| {
@@ -1268,7 +1269,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                             ("arguments", Json::Arr(values)),
                             ("source", span_to_json(self.tcx, span)),
                             ("type", ty),
-                            ("then", self.lower_block(next, &local_env, visiting)?),
+                            ("then", self.lower_block(next, local_env, visiting)?),
                         ]))
                     } else {
                         let dep_kind = if callee_def_id.is_local() { "internal" } else { "external" };
@@ -1293,7 +1294,7 @@ impl<'a, 'tcx> MirLowerer<'a, 'tcx> {
                 } else if ty.needs_drop(self.tcx, typing_env) {
                     return Err(format!("destruction of `{ty}` requires a checked cleanup model"));
                 }
-                self.lower_block(*target, &local_env, visiting)
+                self.lower_block(*target, local_env, visiting)
             }
             other => Err(format!("unsupported MIR terminator `{other:?}`")),
         };
@@ -1720,7 +1721,7 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
                     stmt
                 })
             } else {
-                lowerer.lower_block(BasicBlock::from_usize(0), &entry, &mut visiting)
+                lowerer.lower_block(BasicBlock::from_usize(0), entry, &mut visiting)
             };
             match lowered {
                 Ok(stmt) => {

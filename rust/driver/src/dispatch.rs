@@ -209,7 +209,7 @@ fn lower<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, def: DefId) -> Result<Json,
     };
     let mut code = lowerer.lower_block(
         BasicBlock::from_usize(0),
-        &HashMap::new(),
+        HashMap::new(),
         &mut HashSet::new(),
     )?;
     if !lowerer.deps.is_empty() || !lowerer.cleanups.is_empty() {
