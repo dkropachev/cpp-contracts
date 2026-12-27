@@ -36,6 +36,7 @@ on:
       - "tests/test_rust_dispatch.py"
       - "tests/test_rust_structured.py"
       - "tests/test_rust_origins.py"
+      - "tests/test_rust_external.py"
       - "tests/test_rust_loans.py"
       - "tests/test_rust_specialization.py"
       - "tests/test_rust_integers.py"
@@ -108,6 +109,7 @@ on:
       - "tests/test_rust_dispatch.py"
       - "tests/test_rust_structured.py"
       - "tests/test_rust_origins.py"
+      - "tests/test_rust_external.py"
       - "tests/test_rust_loans.py"
       - "tests/test_rust_specialization.py"
       - "tests/test_rust_integers.py"
@@ -189,7 +191,7 @@ jobs:
       - name: Build pinned rustc_driver helper
         run: cargo +nightly-2026-08-20 build --manifest-path rust/driver/Cargo.toml
       - name: Run Rust MIR extraction test in clean interpreter (no Clang or C++ inventory import)
-        run: python3 -m unittest tests/test_rust_extractor.py tests/test_rust_coverage.py tests/test_rust_dispatch.py tests/test_rust_structured.py tests/test_rust_origins.py tests/test_rust_loans.py tests/test_rust_specialization.py tests/test_rust_integers.py tests/test_rust_data.py tests/test_rust_atomics.py tests/test_rust_suspension.py tests/test_rust_refinement.py tests/test_rust_synchronization.py tests/test_rust_effects.py tests/test_rust_ownership.py tests/test_rust_cursor.py tests/test_rust_composition.py tests/test_rust_suites.py -v
+        run: python3 -m unittest tests/test_rust_extractor.py tests/test_rust_coverage.py tests/test_rust_dispatch.py tests/test_rust_structured.py tests/test_rust_origins.py tests/test_rust_external.py tests/test_rust_loans.py tests/test_rust_specialization.py tests/test_rust_integers.py tests/test_rust_data.py tests/test_rust_atomics.py tests/test_rust_suspension.py tests/test_rust_refinement.py tests/test_rust_synchronization.py tests/test_rust_effects.py tests/test_rust_ownership.py tests/test_rust_cursor.py tests/test_rust_composition.py tests/test_rust_suites.py -v
       - name: Check the borrowed buffer and C ABI mock
         run: |
           cargo +stable test --locked --manifest-path tests/fixtures/boundaries/Cargo.toml
@@ -274,7 +276,7 @@ jobs:
               "$PROOF_IMAGE" \
               sh -ec 'test -x /usr/local/bin/antt && test -x /usr/local/bin/antt-core && exec python3 -m unittest "$@" -v' sh "$@"
           }
-          run_rust_proof_suite 1200s tests.test_rust_source_proofs tests.test_rust_dispatch tests.test_rust_structured tests.test_rust_origins tests.test_rust_loans tests.test_rust_specialization tests.test_temporal_models tests.test_rust_transfer tests.test_rust_frame tests.test_rust_concurrent tests.test_rust_interference tests.test_rust_nested tests.test_rust_collections tests.test_rust_waker tests.test_rust_boundaries tests.test_rust_exits
+          run_rust_proof_suite 1200s tests.test_rust_source_proofs tests.test_rust_dispatch tests.test_rust_structured tests.test_rust_origins tests.test_rust_external tests.test_rust_loans tests.test_rust_specialization tests.test_temporal_models tests.test_rust_transfer tests.test_rust_frame tests.test_rust_concurrent tests.test_rust_interference tests.test_rust_nested tests.test_rust_collections tests.test_rust_waker tests.test_rust_boundaries tests.test_rust_exits
           run_rust_proof_suite 900s tests.test_rust_preservation tests.test_rust_lowering
           run_rust_proof_suite 900s tests.test_rust_llvm
           run_rust_proof_suite 900s tests.test_rust_machine
