@@ -213,3 +213,61 @@ instance correspondence or whole-program verification.
 Run `python3 -m unittest tests.test_rust_structured` with the pinned
 compiler and proof tools. The tests include changed constant operands,
 an error returned as success and a false move equation.
+
+## Rust argument loans and projected writes
+
+The optional `loans` record in each function definition retains the supported
+prefix of the entry block of drop-elaborated MIR. It distinguishes storage
+birth and death, moves, copies, shared and mutable borrows, and stores. Its
+argument layouts give the target ABI size, alignment and declaration-indexed
+field offsets from the same rustc invocation. A nested struct layout is
+included when used by a two-field projection. Never infer offsets from source
+order. A missing end marker means the path stops before an operation we
+cannot interpret.
+
+After clean inventory replay, select definition IDs separately for each
+profile. For example, to check a selection of ordinary synchronous functions
+in a project with the pinned proof tools, use the following Python calls.
+
+```python
+from cpp_contracts.verification.loans import verify_loans
+from cpp_contracts.verification.transfer import certificate_digest
+
+keys = [key for key, row in profile["definitions"].items()
+        if row["name"] in selected_names]
+report = verify_loans(profile, keys, lock, folder, tools)
+digest = certificate_digest(folder, report, "loans")
+```
+
+`spec.json` records the definition digest, checked accesses, stopping point
+and result origin when available. A selected body without a checked projection
+stays in `open_sites`. Retain the original coverage graph for callers, missing
+reachability and provider obligations. `report.json` binds the plan and both
+kernel receipts. The same geometry can occur in many bodies. Each claim
+identifies the batches proving its actual intervals, permissions and
+separation constraints. The generic lemmas cover allocation bounds, sibling
+preservation, a copy-only Clone, initialized buffer views and retention of
+an owning share.
+
+The source checker assumes well-typed initialized arguments and live,
+aligned storage on the owning thread through the selected steps. Mutable
+inputs must already exclude competing access. The checker rejects field
+overlap, stale local origins, reads after moves and reuse of a borrowed
+place with incompatible permission. A unique reborrow consumes the local
+permission. Loans conservatively remain active to the end of the prefix.
+Typed initialization gives no permission to read padding as bytes.
+
+`check_delegate` can additionally follow a shared field through one resolved
+Deref, Clone or full-range Index call to a normal return. Supply the concrete
+implementation and pin the provider separately. A replacing drop requires an
+immediate write to exactly the dropped field and assumes normal destruction
+within that field. The adapter does not prove arbitrary callees, unwind,
+interference, validity after return, arbitrary raw accesses or two-phase
+activation. `copy_implementations` returns only direct Clone copies with a
+matching nominal input and output. Join marker obligations by compiler unit
+and nominal ADT separately from the callable graph. Types with type or const
+substitutions need stronger evidence.
+
+Run `python3 -m unittest tests.test_rust_loans -v` in the pinned proof image.
+The tests include nested field writes, disjoint mutable reborrows, a borrowed
+buffer and a rejected out-of-bounds kernel obligation.

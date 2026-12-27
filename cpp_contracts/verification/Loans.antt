@@ -1,0 +1,70 @@
+-- The interval is relative to the originating loan, in bytes. The typed
+-- value may have padding. Only a byte slice permits individual byte reads.
+from Prim.Native.Nat use ℕ, suc, ◌+◌, ◌≤◌, ◌<◌
+from native.Bool use eqb, leb
+from std.Bool use Bool, true, false, cond, ◌&&◌, ◌||◌
+from std.Path use ◌≡◌, refl, ap
+
+abbrev pub admits : ℕ → ℕ → ℕ → Bool → Bool → Bool
+admits size start width writable exclusive =
+  leb (start + width) size && cond exclusive writable true
+
+pub access : (size start width base allocation issued step until : ℕ) →
+  (writable exclusive : Bool) → admits size start width writable exclusive ≡ true →
+  base + size ≤ allocation → issued ≤ step → step < until →
+  (base + start + width ≤ allocation) × (exclusive ≡ true → writable ≡ true) ×
+  (issued < until)
+access size start width base allocation issued step until writable true h cap a b =
+  (grind, λ needs. grind, omega)
+access size start width base allocation issued step until writable false h cap a b =
+  (grind, λ needs. grind, omega)
+
+-- Exclusive simultaneous accesses to one owner require disjoint places.
+abbrev pub apart : ℕ → ℕ → ℕ → ℕ → Bool
+apart a n b m = leb (a + n) b || leb (b + m) a
+
+pub separate : (a n b m i : ℕ) → apart a n b m ≡ true →
+  a ≤ i → i < a + n → b ≤ i → i < b + m → ⊥
+separate a n b m i ok l r x y = grind
+
+-- Opaque typed values indexed by leaf field. Writing a field consumes
+-- the new token and leaves the observation at every other slot unchanged.
+abbrev pub store : (ℕ → ℕ) → ℕ → ℕ → ℕ → ℕ
+store old slot incoming field = cond (eqb slot field) incoming (old field)
+
+pub frame : (old : ℕ → ℕ) → (slot incoming other : ℕ) → eqb slot other ≡ false →
+  (store old slot incoming slot ≡ incoming) × (store old slot incoming other ≡ old other)
+frame old slot incoming other disjoint =
+  let same : eqb slot slot ≡ true = grind in
+  (ap (λ b. cond b incoming (old slot)) same,
+   ap (λ b. cond b incoming (old other)) disjoint)
+
+-- MIR return local 0, shared self argument 1.
+pub copied : (old : ℕ → ℕ) →
+  (store old 0 (old 1) 0 ≡ old 1) × (store old 0 (old 1) 1 ≡ old 1)
+copied old = frame old 0 (old 1) 1 refl
+
+-- A retained view owns a share of the same allocation and generation.
+pub data View : Type 0 where
+  view : ℕ → ℕ → ℕ → ℕ → View
+
+pub data Handle : Type 0 where
+  hold : View → ℕ → Handle
+
+abbrev pub borrow : Handle → View
+borrow (hold v n) = v
+
+abbrev pub retain : Handle → Handle
+retain (hold v n) = hold v (suc n)
+
+pub cart : (a epoch pos len owners : ℕ) →
+  (borrow (retain (hold (view a epoch pos len) (suc owners))) ≡ view a epoch pos len) ×
+  (retain (hold (view a epoch pos len) (suc owners)) ≡ hold (view a epoch pos len) (suc (suc owners)))
+cart a epoch pos len owners = (refl, refl)
+
+pub buffer : (a epoch pos len owners initialized capacity : ℕ) →
+  pos + len ≤ initialized → initialized ≤ capacity →
+  (borrow (hold (view a epoch pos len) (suc owners)) ≡ view a epoch pos len) ×
+  ((i : ℕ) → i < len → (pos + i < initialized) × (pos + i < capacity))
+buffer a epoch pos len owners initialized capacity ok cap =
+  (refl, λ i h. (omega, omega))
