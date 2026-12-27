@@ -21,6 +21,9 @@ import tempfile
 from .extract import InventoryError, Source, _arguments, _inventory, digest
 
 
+_canonical_json = json.JSONEncoder(sort_keys=True, separators=(",", ":"), allow_nan=False).encode
+
+
 class DurableError(InventoryError):
     pass
 
@@ -40,20 +43,35 @@ class _Array:
         self.values = values
 
 
+def _small_string_object(value):
+    # Encode dependency records in one call. Even at 12 escaped bytes per
+    # character, the keys and values together occupy at most 48 KiB.
+    if type(value) is not dict or len(value) > 8:
+        return False
+    for key, item in value.items():
+        if type(key) is not str or type(item) is not str or len(key) > 256 or len(item) > 256:
+            return False
+    return True
+
+
 def canonical_chunks(value):
-    """Emit exactly json.dumps(sort_keys=True, separators=(',', ':')) bytes.
+    """Stream compact, sorted JSON with ASCII escapes and finite numbers.
 
     In addition to ordinary lists and tuples, only _DiskList and _Array
     represent JSON arrays. Arbitrary lazy mappings/objects are not accepted.
+    Chunk boundaries need not coincide with individual JSON tokens.
     """
     if isinstance(value, dict):
+        if _small_string_object(value):
+            yield _canonical_json(value).encode()
+            return
         yield b"{"
         for index, key in enumerate(sorted(value)):
             if not isinstance(key, str):
                 raise DurableError("JSON object keys must be strings")
             if index:
                 yield b","
-            yield json.dumps(key).encode()
+            yield _canonical_json(key).encode()
             yield b":"
             yield from canonical_chunks(value[key])
         yield b"}"
@@ -66,7 +84,7 @@ def canonical_chunks(value):
             yield from canonical_chunks(item)
         yield b"]"
     elif value is None or isinstance(value, (str, bool, int, float)):
-        yield json.dumps(value, allow_nan=False).encode()
+        yield _canonical_json(value).encode()
     else:
         raise DurableError("not a supported logical JSON value")
 
