@@ -571,6 +571,8 @@ def _assess(source_root, compilation_database, profiles, toolchain_lock, output_
     This development API never emits a proved executable/source-preservation
     result. Its successful checks cover only the stated AST-model→IR relation.
     Source contracts are retained/bound, not established by this equality check.
+    Each binding uses the report's initial verifier identity. Recheck that
+    identity independently before publishing the report.
     """
     directory = Path(output_directory).resolve()
     directory.mkdir(parents=True, exist_ok=False)
@@ -625,7 +627,8 @@ def _assess(source_root, compilation_database, profiles, toolchain_lock, output_
             fn_assumptions = sorted(set(external_assumptions) | set(function.get("assumptions", ())))
             item = {"target_id": function["id"], "qualified_name": function["qualified_name"], "outcome": "unproved",
                     "source_location": source_location, "compiler_flags": compiler_flags, "assumptions": fn_assumptions,
-                    "binding": {"verification": provenance(ir, profile, function, contract, contracts, tool_identity),
+                    "binding": {"verification": provenance(ir, profile, function, contract, contracts, tool_identity,
+                                                           backend_snapshot=verification),
                                 "preservation": implementation, "ast_observations": observation_digest}, "relations": []}
             result["functions"].append(item)
             if function["closure_status"] != "extracted":
