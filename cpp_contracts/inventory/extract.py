@@ -663,7 +663,7 @@ def _merge(entries, incoming):
     entries[incoming["id"]] = previous
 
 
-def _source_nodes(clang, tu, source):
+def _source_nodes(clang, tu, source, *, child_replay=None):
     """Yield actual source AST nodes with their callable owner and lambda flag."""
     root = clang.getTranslationUnitCursor(tu.handle)
     visited_lambdas, visited_functions = set(), set()
@@ -711,7 +711,12 @@ def _source_nodes(clang, tu, source):
                     yield from walk(child, owner)
             return
         yield cursor, owner, is_lambda
-        for child in clang.children(cursor):
+        # Different pruning or a nested callable can break preorder alignment.
+        # Only the very same parent object can supply this expansion.
+        if child_replay and child_replay[0][0] is not cursor:
+            child_replay.clear()
+        children = child_replay.popleft()[1] if child_replay else clang.children(cursor)
+        for child in children:
             # Preprocessor records are handled above, avoiding predefined macros.
             if clang.kind(child) not in {"macro definition", "macro expansion", "inclusion directive"}:
                 yield from walk(child, owner)
@@ -721,13 +726,15 @@ def _source_nodes(clang, tu, source):
             yield from walk(cursor)
 
 
-def function_cursors(clang, tu, source):
+def function_cursors(clang, tu, source, *, child_replay=None):
     """Yield (cursor, is_lambda) under the same source policy as the inventory.
 
     Use only while ``tu`` is live. This includes hidden capture-initializer
     lambdas and never generates a parallel identity/traversal interpretation.
+    Type recovery can supply a TU-local deque of (parent, children) pairs
+    from its preorder loop walk while this iterator is suspended at a yield.
     """
-    for cursor, owner, is_lambda in _source_nodes(clang, tu, source):
+    for cursor, owner, is_lambda in _source_nodes(clang, tu, source, child_replay=child_replay):
         if clang.kind(cursor) in FUNCTION_KINDS and not source.exclusion(clang.location(clang.getCursorLocation(cursor))["file"]):
             yield cursor, is_lambda
 

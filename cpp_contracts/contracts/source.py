@@ -1,5 +1,6 @@
 """Recover specification types from the original AST, including private fields."""
 
+from collections import deque
 import ctypes as C
 import hashlib
 from pathlib import Path
@@ -13,6 +14,7 @@ from cpp_contracts.inventory.native_replay import NativeReplayError
 
 
 RECORDS = {"StructDecl", "ClassDecl", "UnionDecl", "ClassTemplate", "ClassTemplatePartialSpecialization"}
+_REPLAY_LIMIT = 4096
 
 
 class SourceError(ValueError):
@@ -133,7 +135,8 @@ def source_types(report, library=None):
                 raise SourceError(str(error)) from error
             if identifier in entries:
                 entry = entries[identifier]
-                parameters = [type_data(clang.getCursorType(c)) for c in clang.children(cursor) if clang.kind(c) == "ParmDecl"]
+                children = clang.children(cursor)
+                parameters = [type_data(clang.getCursorType(c)) for c in children if clang.kind(c) == "ParmDecl"]
                 result_type = clang.getCanonicalType(clang.getCursorResultType(cursor))
                 result = type_data(result_type)
                 result_category = "lvalue" if clang.string(clang.getTypeKindSpelling(result_type.kind)) == "LValueReference" else "rvalue"
@@ -160,14 +163,21 @@ def source_types(report, library=None):
                     methods = records[self_type["id"]]["methods"].setdefault(clang.string(clang.getCursorSpelling(cursor)), [])
                     if not any(m["target_id"] == identifier for m in methods):
                         methods.append(method)
-                def loops(child):
-                    if child is not cursor and clang.kind(child) in FUNCTION_KINDS | {"LambdaExpr"}:
-                        return
-                    if clang.kind(child) in {"ForStmt", "WhileStmt", "DoStmt", "CXXForRangeStmt"}:
-                        data["loops"].append(source.location(clang.location(clang.getCursorLocation(child))))
-                    for nested in clang.children(child):
-                        loops(nested)
-                loops(cursor)
+                # Callable discovery is suspended at this function. Keep a
+                # prefix of our preorder traversal for it, never evict the root.
+                child_replay.clear()
+
+                def loops(parent, children):
+                    if len(child_replay) < _REPLAY_LIMIT:
+                        child_replay.append((parent, children))
+                    for child in children:
+                        kind = clang.kind(child)
+                        if kind in FUNCTION_KINDS or kind == "LambdaExpr":
+                            continue
+                        if kind in {"ForStmt", "WhileStmt", "DoStmt", "CXXForRangeStmt"}:
+                            data["loops"].append(source.location(clang.location(clang.getCursorLocation(child))))
+                        loops(child, clang.children(child))
+                loops(cursor, children)
         if only_records:
             for child in clang.children(cursor):
                 if clang.kind(child) not in {"macro definition", "macro expansion", "inclusion directive"}:
@@ -203,8 +213,12 @@ def source_types(report, library=None):
                     except NativeReplayError as error:
                         raise SourceError(str(error)) from error
                 visit(clang.getTranslationUnitCursor(tu.handle), entries, only_records=True)
-                for cursor, _ in function_cursors(clang, tu, source):
-                    visit(cursor, entries)
+                child_replay = deque()
+                try:
+                    for cursor, _ in function_cursors(clang, tu, source, child_replay=child_replay):
+                        visit(cursor, entries)
+                finally:
+                    child_replay.clear()
                 actual_roles = getattr(tu, "native_role_receipt", {"status": "not-needed; no role-sensitive declarations"})
                 if actual_roles != command.get("native_roles"):
                     raise SourceError("native source-role evidence differs from inventory; regenerate inventory")
