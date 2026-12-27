@@ -142,6 +142,8 @@ class Function:
             safe.add("memory(write, argmem: readwrite, inaccessiblemem: none, target_mem: none)")
         elif mem == "slice":
             safe.add("memory(argmem: read)")
+        elif "cell" in self.allocations:
+            safe.add("memory(argmem: readwrite)")
         elif not self.allocations:
             safe.add("memory(none)")
         unsupported = set(self.module.attribute_groups["#" + prefix.group(2)]) - safe
@@ -252,6 +254,8 @@ class Function:
             return self._walk(target, (*path, label), env, stack, result)
 
         instructions = self.blocks[label]
+        if not instructions:
+            raise ValueError("empty LLVM basic block")
         for pos, inst in enumerate(instructions):
             op, a, flags = inst.opcode, inst.operands, set(inst.flags)
             if op == "unknown" and re.fullmatch(r"#dbg_declare\(ptr %[^,]+, !\d+, !DIExpression\(\), !\d+\)", inst.raw):

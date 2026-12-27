@@ -159,7 +159,9 @@ class _Source(_Tree):
             return ("write", value, next_) if dest == 0 else ("assign", dest, value, next_)
 
         if "slice" in x and self.data(x["slice"]):
-            return ("fetch", self.pure(x["index"]), 1, save(("parameter", 1)))
+            index = self.pure(x["index"])
+            return ("choose", ("less", index, ("parameter", CAPACITY)),
+                    ("fetch", index, 1, save(("parameter", 1))), self.panic())
         if x.get("binary") in ("+", "-", "*"):
             op = {"+": "add", "-": "subtract", "*": "multiply"}[x["binary"]]
             ty = x["type"]
@@ -246,7 +248,9 @@ class _Source(_Tree):
                 following = self.value(stmt["value"], 0, following)
             elif ("assign" in stmt and self.buffer is not None
                   and self.field(stmt["assign"]["slice"], 0)):
-                following = ("deposit", self.pure(stmt["assign"]["index"]), self.pure(stmt["value"]), following)
+                index = self.pure(stmt["assign"]["index"])
+                following = ("choose", ("less", index, ("parameter", CAPACITY)),
+                             ("deposit", index, self.pure(stmt["value"]), following), self.panic())
             else:
                 raise ValueError("unsupported source statement")
         if pending is not None or following is None:
@@ -338,9 +342,7 @@ class _Mir(_Tree):
                     raise ValueError("unknown slice metadata")
                 live.add(dest)
                 return ("assign", _slot(dest), ("parameter", CAPACITY))
-            if path and dest == self.buffer and path == ["*", 1]:
-                path = ["*"]
-            elif path and self.types[dest] == "&mut [u8]":
+            if path and self.types[dest] == "&mut [u8]":
                 return ("deposit", self.indexed(stmt["dest"], live), self.operand(x, live))
             elif not path and isinstance(x, dict) and len(x.get("copy", [])) == 3 and isinstance(x["copy"][-1], dict):
                 index = self.indexed(x["copy"], live)
@@ -386,7 +388,8 @@ class _Mir(_Tree):
         else:
             value = self.operand(x, live)
         if path:
-            if dest not in (self.borrow, self.buffer) or path != ["*"] or pair:
+            if pair or not ((dest == self.borrow and path == ["*"]) or
+                            (dest == self.buffer and path == ["*", 1])):
                 raise ValueError("unsupported MIR write")
             return ("write", value)
         live.add(dest)

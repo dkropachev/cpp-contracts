@@ -51,6 +51,10 @@ def _fallthrough(site, paths, lines, count):
         a = _instruction(op, "xor", type="i64")
         if not a["lhs"].startswith("%") or _uses(lines, op.dest) != [shift.raw]:
             raise ValueError("lost scalar LLVM live-in or additional live-out")
+        identity = re.escape(a["lhs"])
+        if not (re.search(r"i64 noundef " + identity + r"[,)]", lines[0]) or any(
+                re.fullmatch(identity + r" = load i64, ptr %\S+, align 8, !noundef !\d+", s) for s in lines)):
+            raise ValueError("unidentified inline scalar live-in")
         m = _instruction(mask, "and", type="i8", rhs="63")
         if not m["lhs"].startswith("%"):
             raise ValueError("missing shift-count input")
@@ -96,6 +100,46 @@ def _scale(group):
                  ("fits_add", WIDE // 2, product, quotient)):
         bounded = guarded(test, bounded)
     return dict(entry=[1, 2], limits=[WORD, 1 << 32], program=bounded, limit=WIDE // 2)
+
+
+def _handoff(lines, i, output):
+    """Follow a live SSA result, possibly through one matching phi edge.
+
+    This binds the concrete consumer and address. The proof ends at the
+    store operand and does not execute the caller's store.
+    """
+    uses = _uses(lines, output)
+    if not uses:
+        raise ValueError("missing LLVM inline consumer")
+    edge, value = None, output
+    if " = phi i64 " in uses[0]:
+        phi = _parse_instruction(uses[0])
+        edge, = [v["block"] for v in phi.operands["incoming"] if v["value"] == output]
+        previous = next(s.split(":")[0] for s in reversed(lines[:i]) if re.match(r"^\S+:", s))
+        if previous != edge:
+            raise ValueError("wrong LLVM field phi predecessor")
+        value = phi.dest
+    store, = [s for s in _uses(lines, value) if s.startswith(f"store i64 {value}, ptr %")]
+    ptr = _instruction(_parse_instruction(store), "store", ptr_type="ptr", align=8)["ptr"]
+
+    def definition(name):
+        line, = [s for s in lines if s.startswith(name + " = ")]
+        return _parse_instruction(line)
+
+    address = definition(ptr)
+    if address.opcode == "phi":
+        ptr, = [v["value"] for v in address.operands["incoming"] if v["block"] == edge]
+        address = definition(ptr)
+    offset = 0
+    if address.opcode == "getelementptr":
+        a = _instruction(address, "getelementptr", ("inbounds", "nuw"), base_type="i8", ptr_type="ptr")
+        index, = a["indices"]
+        if index["type"] != "i64":
+            raise ValueError("unexpected LLVM field offset")
+        ptr, offset = a["ptr"], constant(index["value"], 64)
+        address = definition(ptr)
+    allocation = _instruction(address, "alloca", align=8)
+    return dict(base=ptr, offset=offset, allocation=allocation["type"], store=store, edge=edge)
 
 
 def _narrow(site, paths, lines, count):
@@ -151,7 +195,8 @@ def _narrow(site, paths, lines, count):
         result = guarded(("both", ("less", x, literal(WIDE // 2)),
                           ("less", literal(limit), literal(WIDE // 2))), result)
         found.append(dict(
-            input=producer.dest, output=out.dest, consumer=uses[0], instructions=lines[i-9:i+1],
+            input=producer.dest, output=out.dest, consumer=uses[0], handoff=_handoff(lines, i, out.dest),
+            instructions=lines[i-9:i+1],
             entry=[1], limits=[bound["limit"]], lowered=lowered, lowered_entry=[1], program=result, auxiliary=bound,
         ))
     if len(found) != count:

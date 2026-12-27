@@ -47,6 +47,7 @@ def observe(raw, target, since):
         owners = {s["symbol"] for s in trees.get("sites", [])}
         names[symbol] = owners or {symbol}
         trees["llvm"] = []
+        trees["llvm_inventory"] = []
     wanted = set.union(*names.values())
     if len(set(units)) != len(units) or not paths:
         raise ValueError("invalid codegen partition inventory")
@@ -82,6 +83,8 @@ def observe(raw, target, since):
                     raise ValueError("unexpected standalone LLVM copy")
                 if not owners:
                     continue
+                trees["llvm_inventory"].extend([unit, name, owner, domain]
+                                               for owner, domains in owners.items() for domain in domains)
                 attributes = re.findall(r'^attributes #\d+ = .*$', ir, re.M)
                 empty = re.findall(r'^!\d+ = !\{\}$', ir, re.M)
                 trees["llvm"].append(dict(unit=unit, symbol=name, owners=owners, body=body,
@@ -116,6 +119,13 @@ def add_llvm(spec):
         trees = claim["trees"]
         if trees["abi"] != "Rust" or not trees["llvm"]:
             raise ValueError(f"{name}: unsupported ABI or absent emitted LLVM definition")
+        actual = [(e["unit"], e["symbol"], owner, ref) for e in trees["llvm"]
+                  for owner, domains in e["owners"].items() for ref in domains]
+        if (len(actual) != len(set(actual))
+                or sorted(actual) != sorted(tuple(k) for k in trees["llvm_inventory"])):
+            raise ValueError("missing or duplicated LLVM symbol or inline domain")
+        if (claim["memory"] == "buffer") != ("referent" in trees):
+            raise ValueError("missing or unsupported LLVM referent layout")
         for emitted in trees["llvm"]:
             module = parse_llvm_ir(emitted["context"])
             if (module.target_datalayout != X86_64_LINUX_DATALAYOUT or module.target_triple != X86_64_LINUX_TRIPLE

@@ -73,6 +73,7 @@ def rust_frontend_identity(driver_path=None):
         "driver/src/effects.rs": _file_sha256(REPO_ROOT / "rust/driver/src/effects.rs"),
         "rust_frontend/collections.py": _file_sha256(here / "collections.py"),
         "driver/src/lowering.rs": _file_sha256(REPO_ROOT / "rust/driver/src/lowering.rs"),
+        "rust_frontend/llvm.py": _file_sha256(here / "llvm.py"),
         "driver/src/preservation.rs": _file_sha256(REPO_ROOT / "rust/driver/src/preservation.rs"),
         "rust_frontend/exits.py": _file_sha256(here / "exits.py"),
         "rust_frontend/effects.py": _file_sha256(here / "effects.py"),
