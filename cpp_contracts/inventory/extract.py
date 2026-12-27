@@ -1,5 +1,6 @@
 """Extract source identities and conservative invalidation inputs, never proofs."""
 
+from collections import defaultdict
 import hashlib
 from functools import cache, lru_cache
 import json
@@ -559,7 +560,7 @@ def source_function_type(clang, cursor, source):
     return dict(_source_type(clang, _source_pattern(clang, cursor, source), source))
 
 
-def _function(clang, cursor, source, macros, is_lambda=False):
+def _function(clang, cursor, source, macros_by_file, is_lambda=False):
     identifier, usr, contexts = _identity(clang, cursor, source)
     kind = clang.kind(cursor)
     name = clang.string(clang.getCursorSpelling(cursor))
@@ -604,8 +605,8 @@ def _function(clang, cursor, source, macros, is_lambda=False):
     declaration = {"location": location, "spelling_location": spelling, "extent": extent,
                    "is_definition": bool(clang.isCursorDefinition(cursor)) or classification in {"defaulted", "deleted"},
                    "classification": classification}
-    provenance = [macro for macro in macros if macro["expansion"]["file"] == location["file"]
-                  and macro["begin"] <= location["offset"] <= macro["end"]]
+    provenance = [macro for macro in macros_by_file.get(location["file"], ())
+                  if macro["begin"] <= location["offset"] <= macro["end"]]
     return {"id": identifier, "usr": usr, "kind": "LambdaCallOperator" if is_lambda else kind,
             "qualified_name": source.normalize(qualified),
             "display_name": source.normalize(clang.string(clang.getCursorDisplayName(cursor))),
@@ -816,7 +817,8 @@ def selected_definition_cursors(clang, tu, source, selected_definitions):
 
 def _extract(clang, tu, source, translation_unit):
     root = clang.getTranslationUnitCursor(tu.handle)
-    macros, entries, excluded, owners = [], _Entries(), {}, {}
+    entries, excluded, owners = _Entries(), {}, {}
+    macros_by_file = defaultdict(list)
     macro_exclusion = cache(source.exclusion)
     for cursor in clang.children(root):
         if clang.kind(cursor) == "macro expansion":
@@ -825,10 +827,11 @@ def _extract(clang, tu, source, translation_unit):
                 continue
             extent = source.extent(clang, cursor)
             referenced = clang.getCursorReferenced(cursor)
-            macros.append({"name": clang.string(clang.getCursorSpelling(cursor)),
-                           "expansion": source.location(location),
-                           "definition": source.location(clang.location(clang.getCursorLocation(referenced))),
-                           "begin": extent["begin"]["offset"], "end": extent["end"]["offset"]})
+            macro = {"name": clang.string(clang.getCursorSpelling(cursor)),
+                     "expansion": source.location(location),
+                     "definition": source.location(clang.location(clang.getCursorLocation(referenced))),
+                     "begin": extent["begin"]["offset"], "end": extent["end"]["offset"]}
+            macros_by_file[macro["expansion"]["file"]].append(macro)
     for cursor, owner, is_lambda in _source_nodes(clang, tu, source):
         kind = clang.kind(cursor)
         physical = clang.location(clang.getCursorLocation(cursor))
@@ -837,7 +840,7 @@ def _extract(clang, tu, source, translation_unit):
             if exclusion:
                 excluded[exclusion] = excluded.get(exclusion, 0) + 1
                 continue
-            entry = _function(clang, cursor, source, macros, is_lambda)
+            entry = _function(clang, cursor, source, macros_by_file, is_lambda)
             entry["translation_units"] = [translation_unit]
             for observation in entry["type_observations"]:
                 observation["translation_unit"] = translation_unit

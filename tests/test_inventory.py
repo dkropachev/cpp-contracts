@@ -203,6 +203,25 @@ class InventoryTests(InventoryFixture):
                                   selected_profiles=["c++23-dev"])["profiles"][0]
             self.assertEqual({entry["id"] for entry in after["functions"]}, {entry["id"] for entry in relocated["functions"]})
 
+    def test_macro_provenance_uses_expansion_file_at_matching_offsets(self):
+        (self.root / "include/z.hh").write_text("DECLARE(shared)\nDECLARE(first)\n")
+        (self.root / "include/a.hh").write_text("DECLARE(shared)\nDECLARE(other)\n")
+        (self.root / "include/plain.hh").write_text("int plain();\n")
+        (self.root / "src/first.cc").write_text('''\
+#define DECLARE(name) int name();
+#include "z.hh"
+#include "a.hh"
+#include "plain.hh"
+''')
+        (self.root / "src/second.cc").write_text("")
+        profile = self.selected()
+        self.assertEqual(profile["status"], "inventoried", profile)
+        names = self.by_name(profile)
+        for name, files in (("shared", ["include/z.hh", "include/a.hh"]),
+                            ("first", ["include/z.hh"]), ("other", ["include/a.hh"]), ("plain", [])):
+            provenance = names[name]["macro_provenance"]
+            self.assertEqual([macro["expansion"]["file"] for macro in provenance], files, name)
+
     def test_macro_dependency_edit_invalidates_without_source_change(self):
         before = self.selected()
         header = self.root / "include/detail.hh"
