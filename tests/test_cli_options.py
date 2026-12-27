@@ -10,6 +10,7 @@ from unittest.mock import patch
 
 from cpp_contracts.cli import main, parser, run_source, run_verify, verification_selection, verification_strategy
 from cpp_contracts.runs import Run, RunError, load_run
+from tests.test_shared_interface import make_bundle, make_min_unit
 
 
 class VerificationOptionsTests(unittest.TestCase):
@@ -198,13 +199,11 @@ class VerificationOptionsTests(unittest.TestCase):
     def test_verify_rust_checked_target_rejects_bad_profile_unknown_target_and_duplicates(self):
         manifest_path = self.root / 'Cargo.toml'
         manifest_path.write_text('[package]\nname = "demo"\nversion = "0.1.0"\n')
-        tid = 'rustc:' + 'a' * 64
-        preview = {
-            'profiles': [
-                {'id': 'rust-dev', 'status': 'extracted', 'units': [{'qualified_name': 'demo::f', 'target_id': tid}]},
-                {'id': 'rust-release', 'status': 'unexamined', 'units': []},
-            ]
-        }
+        unit = make_min_unit('rust')
+        tid = unit['target_id']
+        bundle = make_bundle(unit)
+        bundle['profiles'].append({'id': 'rust-release', 'status': 'unexamined', 'units': [],
+                                   'reason': 'not selected', 'configuration': {}, 'input_fingerprint': None})
         rust_base = [
             'verify-rust', '--manifest-path', str(manifest_path), '--package', 'demo',
             '--toolchain-lock', str(self.root / 'lock.json'),
@@ -212,20 +211,24 @@ class VerificationOptionsTests(unittest.TestCase):
             '--antt-core', str(self.root / 'core'), '--bazel', str(self.root / 'bazel'),
         ]
         bad_cases = [
-            ('no-sep', ['--checked-target', 'rust-dev']),
-            ('empty-target', ['--checked-target', 'rust-dev=']),
-            ('unextracted-profile', ['--checked-target', 'rust-release=' + tid]),
-            ('unknown-name', ['--checked-target', 'rust-dev=demo::missing']),
-            ('duplicate-id', ['--checked-target', 'rust-dev=' + tid, '--checked-target', 'rust-dev=demo::f']),
+            ('no-sep', 'require PROFILE=', ['--checked-target', 'rust-dev']),
+            ('empty-target', 'require PROFILE=', ['--checked-target', 'rust-dev=']),
+            ('unextracted-profile', 'is not extracted', ['--checked-target', 'rust-release=' + tid]),
+            ('unknown-name', 'unknown Rust checked target', ['--checked-target', 'rust-dev=demo::missing']),
+            ('duplicate-id', 'must be distinct', ['--checked-target', 'rust-dev=' + tid,
+                                                  '--checked-target', 'rust-dev=' + unit['qualified_name']]),
         ]
-        for label, extra in bad_cases:
+        for label, diagnostic, extra in bad_cases:
             with self.subTest(case=label), \
-                    patch('cpp_contracts.rust_frontend.extract_rust_shared_input', return_value=preview), \
+                    patch('cpp_contracts.rust_frontend.extract_rust_shared_input', return_value=bundle) as extract, \
                     contextlib.redirect_stderr(io.StringIO()):
                 out = self.root / 'build' / ('rust-' + label)
                 self.assertEqual(main([*rust_base, '--output-directory', str(out), *extra]), 2)
                 manifest, _ = load_run(out)
                 self.assertEqual(manifest['state'], 'tool-error')
+                self.assertIn(diagnostic, manifest['diagnostic'])
+                extract.assert_called_once()
+                self.assertFalse((out / 'proofs').exists())
 
     def test_replay_cli_rejects_missing_symlinked_and_unpaired_contracts(self):
         missing = self.root / 'missing-bundle.json'

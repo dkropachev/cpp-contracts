@@ -259,6 +259,30 @@ def make_bundle(unit):
     }
 
 
+class SharedSelectionTests(unittest.TestCase):
+    def test_resolver_is_exclusive_and_cannot_mutate_or_clear_the_selection(self):
+        from cpp_contracts.shared import SharedVerificationError, verify_shared_source
+        from cpp_contracts.verification import ProofTools
+
+        unit = make_min_unit("rust")
+        bundle = make_bundle(unit)
+        tools = ProofTools(*(Path("/bin/false") for _ in range(4)))
+
+        def resolve(profiles):
+            with self.assertRaises(TypeError):
+                profiles["rust-dev"][unit["qualified_name"]] = "changed"
+            return ()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "proofs"
+            with self.assertRaisesRegex(SharedVerificationError, "cannot combine"):
+                verify_shared_source(lambda: self.fail("unexpected extraction"), None, output, tools,
+                                     checked_targets=[("rust-dev", unit["target_id"])], resolve_checked_targets=resolve)
+            with self.assertRaisesRegex(SharedVerificationError, "nonempty distinct"):
+                verify_shared_source(lambda: bundle, None, output, tools, resolve_checked_targets=resolve)
+            self.assertFalse(output.exists())
+
+
 class SharedProofCacheTests(unittest.TestCase):
     def test_only_sibling_builds_share_dependencies_and_each_failure_is_visible(self):
         from cpp_contracts.shared import verify_shared_source

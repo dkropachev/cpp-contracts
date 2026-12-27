@@ -10,6 +10,7 @@ from contextlib import nullcontext
 import hashlib
 import json
 from pathlib import Path
+from types import MappingProxyType
 
 from .scalar import (
     SharedUnsupported,
@@ -193,6 +194,13 @@ def _local_call_proofs(unit, completed, proof_scope):
     return proofs
 
 
+def _checked_target_pairs(targets):
+    pairs = tuple((str(p), str(t)) for p, t in targets)
+    if not pairs or len(set(pairs)) != len(pairs):
+        raise SharedVerificationError("checked_targets must be nonempty distinct (profile_id, target_id) pairs")
+    return pairs
+
+
 def verify_shared_source(
     extract_fn,
     toolchain_lock,
@@ -202,12 +210,15 @@ def verify_shared_source(
     proof_scope="full",
     counterexamples=None,
     checked_targets=None,
+    resolve_checked_targets=None,
     suite_workspace=False,
 ):
     """Run fresh shared scalar verification for either C++ or Rust.
 
     extract_fn() must freshly extract and return a validated shared-verification-input
     bundle. It is called both before and after proof execution to reject stale inputs.
+    Instead of fixed checked_targets, resolve_checked_targets may return pairs
+    from a read-only map of extracted profile IDs to qualified names and target IDs.
     """
     from cpp_contracts.verification.backend import backend_identity
     from cpp_contracts.verification.check import ProofTools, _fresh_dependency_cache
@@ -220,20 +231,27 @@ def verify_shared_source(
         or any(not isinstance(k, str) or not isinstance(v, list) for k, v in counterexamples.items())
     ):
         raise SharedVerificationError("counterexamples must map canonical target IDs to argument lists")
-    checked_target_set = None
     if checked_targets is not None:
-        checked_targets = tuple((str(p), str(t)) for p, t in checked_targets)
-        if not checked_targets or len(set(checked_targets)) != len(checked_targets):
-            raise SharedVerificationError("checked_targets must be nonempty distinct (profile_id, target_id) pairs")
-        checked_target_set = frozenset(checked_targets)
+        if resolve_checked_targets is not None:
+            raise SharedVerificationError("cannot combine checked_targets and resolve_checked_targets")
+        checked_targets = _checked_target_pairs(checked_targets)
 
     directory = Path(output_directory).resolve()
     if directory.exists():
         raise SharedVerificationError("output directory must be fresh")
-    directory.mkdir(parents=True)
+    if resolve_checked_targets is None:
+        directory.mkdir(parents=True)
 
     verifier_before = shared_verifier_identity()
     bundle = validate_shared_input(extract_fn())
+    if resolve_checked_targets is not None:
+        profiles = MappingProxyType({
+            p["id"]: MappingProxyType({u["qualified_name"]: u["target_id"] for u in p["units"]})
+            for p in bundle["profiles"] if p["status"] == "extracted"
+        })
+        checked_targets = _checked_target_pairs(resolve_checked_targets(profiles))
+        directory.mkdir(parents=True)
+    checked_target_set = frozenset(checked_targets) if checked_targets is not None else None
     inputs_fingerprint = canonical_digest(bundle)
     (directory / "shared-input.json").write_text(json.dumps(bundle, indent=2) + "\n")
 
