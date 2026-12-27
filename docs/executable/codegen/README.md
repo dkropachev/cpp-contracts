@@ -97,6 +97,15 @@ caller JSON nor certifies its semantic claims. New source assessment requires a
 fresh run. Parser and byte-mutation tests use synthetic metadata and inert
 files; they establish no optimization proof or successful Rattle invocation.
 
+`assess` checks the entire report with the driver's pinned AnTT root before
+building bridges for examined dev targets. Each bridge still checks its own
+source binding and evidence across both presets. Before publishing a nonempty
+batch, `assess` checks the report and staged bridges together, deriving the
+AnTT root from Rattle as a standalone consumer would. Failure leaves the
+bridge list off the report. These checks sample retained files at the batch
+boundaries and cannot detect every transient write. Standalone bridge creation
+and revalidation each check the entire report on every call.
+
 `kernel_cache_closure(graph, target="//:checked")` derives every proof-cache
 output from the transitive producer DAG of the selected actual verdict. It
 retains library contract and theorem caches, checked logic and verdict caches;
