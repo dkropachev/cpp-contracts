@@ -29,9 +29,11 @@ comparison certifies source correspondence.
 
 Async extraction validates the lifetime IR once through the shared extractor,
 then checks the artifact fingerprint, implementation identity and coroutine
-evidence. Each reference trace revalidates the entire artifact and passes that
-same IR object to the lifetime machine. No validation result carries over to
-the next trace.
+evidence. Inspection, assessment and reference traces each revalidate the
+entire artifact and use the result returned by `validate`. It reads an outer
+dictionary subclass once per field and requires plain JSON values inside the
+artifact so nested lookups cannot substitute different data after validation.
+Each trace passes the checked IR directly to the lifetime machine.
 
 Actual C++ coroutine fixtures use `co_await`, `co_return`,
 `std::coroutine_handle`, initial and final suspension, and a guard whose lifetime

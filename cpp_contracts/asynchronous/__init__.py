@@ -102,23 +102,35 @@ def extract_async(*arguments, **options):
 
 
 def validate(analysis):
-    _validated_analysis(analysis)
-    return analysis
-
-
-def _validated_analysis(analysis):
+    """Return the checked artifact, capturing outer mapping fields once."""
     from cpp_contracts.lifetime.schema import validate as lifetime_validate
     analysis = _validate_envelope(analysis)
     lifetime_validate(analysis["ir"])
     return _validate_evidence(analysis)
 
 
+def _require_plain_data(value):
+    # Repeated reads during hashing, schema validation and dispatch must agree.
+    kind = type(value)
+    if kind is dict:
+        for key, child in value.items():
+            if type(key) is not str:
+                raise IRError("async artifact requires plain string keys")
+            _require_plain_data(child)
+    elif kind is list:
+        for child in value:
+            _require_plain_data(child)
+    elif kind is not str and kind is not int and kind is not bool and kind is not float and value is not None:
+        raise IRError("async artifact requires plain JSON data")
+
+
 def _validate_envelope(analysis):
     fields = ("kind", "schema_version", "proof_status", "ir", "coroutine_evidence", "fingerprint")
     if not isinstance(analysis, dict) or set(analysis) != set(fields):
         raise IRError("invalid async source development artifact")
-    # Bind each value once, even for dict subclasses with changing lookups.
-    analysis = {key: analysis[key] for key in fields}
+    if type(analysis) is not dict:
+        analysis = {key: analysis[key] for key in fields}
+    _require_plain_data(analysis)
     if (analysis["kind"] != "async-source-development" or type(analysis["schema_version"]) is not int
             or analysis["schema_version"] != 1 or analysis["proof_status"] != "unproved"):
         raise IRError("invalid async source development artifact")
@@ -202,7 +214,7 @@ def inspect_entry(analysis, profile_id, function_id, *, progress_assumptions=(),
     are reported, never discharged or used to upgrade safety. Incomplete and
     unsupported transitive dependencies propagate strictly to the caller.
     """
-    validate(analysis)
+    analysis = validate(analysis)
     profile = next((item for item in analysis["ir"]["profiles"] if item["id"] == profile_id), None)
     if profile is None or profile["status"] != "extracted":
         raise IRError("profile was not extracted")
@@ -240,7 +252,7 @@ def inspect_entry(analysis, profile_id, function_id, *, progress_assumptions=(),
 def execute(analysis, profile_id, function_id, arguments, **options):
     """A bounded reference trace, explicitly unproved, with no progress claim."""
     from cpp_contracts.lifetime.execute import execute_with_machine
-    analysis = _validated_analysis(analysis)
+    analysis = validate(analysis)
     ir = analysis["ir"]
 
     def require_validated_ir(report):

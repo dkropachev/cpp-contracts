@@ -12,7 +12,9 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from cpp_contracts.asynchronous import extract_async, execute, inspect_entry, validate
+from cpp_contracts.asynchronous import (
+    assess_async_entry, current_implementation, execute, extract_async, inspect_entry, validate,
+)
 from cpp_contracts.inventory import inventory
 from cpp_contracts.inventory.extract import digest
 from cpp_contracts.ir import IRError, validate as scalar_validate
@@ -44,6 +46,82 @@ def prepare(root):
 def extract(root, **options):
     return extract_async(root, root / "compile_commands.json", ENVIRONMENT / "profiles.json",
                          ENVIRONMENT / "toolchain.lock.json", include_prefixes=["src"], **options)
+
+
+class AsyncValidationTests(unittest.TestCase):
+    def setUp(self):
+        self.function = {
+            "id": "f", "extraction_status": "unsupported", "closure_status": "unsupported",
+            "noexcept": False, "ir_fingerprint": "original", "source_fingerprint": "source",
+            "dependency_fingerprint": "dependency", "observing_contexts": [], "parameters": [],
+            "result_type": None, "body": None, "dependencies": [], "obligations": [], "assumptions": [],
+        }
+        self.profile = {"id": "c++23-debug", "status": "extracted", "functions": [self.function]}
+        self.ir = {
+            "kind": "verification-ir", "semantics": lifetime_schema.SEMANTICS,
+            "schema_version": lifetime_schema.SCHEMA_VERSION, "implementation": current_implementation(),
+            "profiles": [self.profile], "source_revision": "original",
+        }
+        self.analysis = {
+            "kind": "async-source-development", "schema_version": 1, "proof_status": "unproved",
+            "ir": self.ir, "coroutine_evidence": [],
+        }
+        self.analysis["fingerprint"] = digest(self.analysis)
+
+    def test_entry_reports_use_only_the_validated_artifact(self):
+        extracted = dict(self.function, extraction_status="extracted", closure_status="extracted")
+        replacement = dict(self.ir, implementation={}, source_revision="stale",
+                           profiles=[dict(self.profile, functions=[extracted])])
+
+        class ChangingAnalysis(dict):
+            reads = 0
+
+            def __getitem__(self, key):
+                if key == "ir":
+                    self.reads += 1
+                    if self.reads > 1:
+                        return replacement
+                return super().__getitem__(key)
+
+        for operation, options in (
+            (inspect_entry, {}),
+            (assess_async_entry, {"candidate_safety_status": "proved", "mir_correspondence_status": "checked"}),
+        ):
+            with self.subTest(operation=operation.__name__):
+                analysis = ChangingAnalysis(self.analysis)
+                report = operation(analysis, self.profile["id"], "f", **options)
+                self.assertEqual(report["safety"]["status"], "unsupported")
+                self.assertEqual(report["source_revision"], "original")
+                self.assertEqual(report["source_artifact"], self.analysis["fingerprint"])
+                self.assertEqual(analysis.reads, 1)
+
+    def test_trace_rejects_changing_profiles_after_validation(self):
+        replacement = dict(self.function, extraction_status="extracted", closure_status="extracted",
+                           result_type={"kind": "integer"},
+                           body={"op": "return", "id": "r", "value": {"op": "literal", "id": "x", "value": 37}})
+        duplicate = dict(self.profile, functions=[self.function, replacement])
+
+        class ChangingIR(dict):
+            reads = 0
+
+            def __getitem__(self, key):
+                if key == "profiles":
+                    self.reads += 1
+                    if self.reads > 2:
+                        return [duplicate]
+                return super().__getitem__(key)
+
+        self.analysis["ir"] = ChangingIR(self.ir)
+        with self.assertRaisesRegex(IRError, "plain"):
+            execute(self.analysis, self.profile["id"], "f", [])
+
+    def test_rejects_subclasses_deep_in_the_artifact(self):
+        class Functions(list):
+            pass
+
+        self.profile["functions"] = Functions([self.function])
+        with self.assertRaisesRegex(IRError, "plain"):
+            validate(self.analysis)
 
 
 @unittest.skipUnless(os.environ.get("LIBCLANG_LIBRARY"), "pinned libclang required")
