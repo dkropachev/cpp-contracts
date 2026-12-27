@@ -1,7 +1,8 @@
 # Checking Rust dev and release profiles
 
 `verify_profiles` checks the same named [exit contracts](rust-exits.md) in two
-independent, locked Cargo library builds with default features. A passing pair
+independent, locked Cargo library builds. Use default features or select
+[feature combinations](rust-features.md) explicitly. A passing pair
 covers only those claims. Every other operation, open dependency, target and
 feature combination still needs its own evidence. In particular,
 `whole_driver` stays `unproved` and `executable_preservation` stays
@@ -62,7 +63,7 @@ Each output directory contains `pair.json` and separate `dev/` and
 `release/` trees.
 
 * `manifest.json` binds Cargo and rustc versions, the lockfile and manifest
-  hashes, package identities, the command, effective cfg values, compiler
+  hashes, package identities, resolved Cargo unit graph, command, effective cfg values, compiler
   flags, imported artifacts, source files, definition IDs and coverage graph.
 * `spec.json` binds the manifest digest, requested laws, selected MIR,
   lowered programs and any missing, ambiguous or unsupported roots.

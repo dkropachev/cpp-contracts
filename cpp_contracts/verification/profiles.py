@@ -38,10 +38,10 @@ def _check_configuration(profile, packages, incremental):
     return primary
 
 
-def _capture(manifest, packages, contracts, profile, incremental, root, summary, shared):
+def _capture(manifest, packages, contracts, profile, incremental, root, summary, shared, features, defaults):
     _validate_contracts(contracts, "unwind")
-    inventory = coverage._inventory(manifest, packages, (), False, False, (profile,),
-                                    exit_roots=contracts, incremental=incremental)
+    inventory = coverage._inventory(manifest, packages, features, not defaults, False, (profile,),
+                                    exit_roots=contracts, incremental=incremental, unit_graph=True)
     build, = inventory.pop("profiles")
     inventory.pop("fingerprint")
     inventory.update(kind="rust-profile-manifest", profile=build, incremental=incremental,
@@ -93,17 +93,19 @@ def _capture(manifest, packages, contracts, profile, incremental, root, summary,
 
 
 def verify_profiles(manifest_path, toolchain_lock, output, tools, *, packages, contracts,
-                    incremental=False, refute=False):
+                    incremental=False, refute=False, features=(), no_default_features=False):
     """Prove selected claims, re-extracting each locked build after checking both kernels."""
     root = Path(output).resolve()
     root.mkdir(parents=True, exist_ok=False)
     profiles, shared = {}, {}
+    features = tuple(sorted(set(features)))
     for profile in PROFILES:
         summary = profiles[profile] = {}
         folder = root / profile
 
         def derive():
-            return _capture(manifest_path, packages, contracts, profile, incremental, folder, summary, shared)
+            return _capture(manifest_path, packages, contracts, profile, incremental, folder, summary, shared,
+                            features, not no_default_features)
 
         proof = exits._verify(derive, toolchain_lock, folder, tools, None, refute)
         if proof["passed"]:
