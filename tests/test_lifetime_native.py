@@ -192,7 +192,7 @@ class NativeLifetimeTests(unittest.TestCase):
         for name,delta in [('native_normal',1),('native_cancel',0),('native_move',1),('native_exception',1)]:
             emitter=Emit(self.ir,'c++23-dev',self.functions[name]['id'],self.contracts)
             original=emitter.render();choices={'p'+str(i)for i,item in enumerate(emitter.inputs)if item['kind']!='source-parameter'}
-            simplified=simplified_program(original,choices,emitter.address)
+            simplified,_=simplified_program(original,choices,emitter.address)
             def rust(text,symbol):
                 text=text.split('\n#[total]\nfn main()',1)[0]
                 text=text.replace('#![targets("x86_64-linux")]','').replace('#[total]','')

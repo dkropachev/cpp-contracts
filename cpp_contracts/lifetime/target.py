@@ -161,28 +161,29 @@ def parse_program(text, environmental_names):
     return prefix,suffix,statements,names,choices
 
 
-def summarize(text, environmental_names):
-    _,_,statements,names,choices=parse_program(text,environmental_names)
-    def branch(index,facts):
-        if index==len(choices):return execute(statements,names,facts)['$result']
-        name=choices[index];cond=('==',names[name],N(0))
-        return simplify('if',cond,branch(index+1,{**facts,cond:True}),branch(index+1,{**facts,cond:False}))
-    return branch(0,{})
+def simplified_program(text, environmental_names, cells):
+    """Return the simplified executable and its symbolic full-store result.
 
-
-def simplified_program(text,environmental_names,cells):
-    """Constant propagation and guard elimination over the independent target.
-
-    The result still executes scalar store assignments and selects a final cell.
-    It never calls a specification or obtains any value from the serialized V.
+    Both come from the independent target. The executable keeps the original
+    cell selector even when multiple branches have the same symbolic result.
     """
-    prefix,suffix,statements,names,choices=parse_program(text,environmental_names)
-    def branch(index,facts):
-        if index==len(choices):
-            state=execute(statements,names,facts)
-            return '\n'.join('m'+str(i)+' = '+render(state['m'+str(i)])+';'for i in range(cells)if state['m'+str(i)]!=N(0))
-        name=choices[index];cond=('==',names[name],N(0))
-        return 'if '+render(cond)+' {\n'+branch(index+1,{**facts,cond:True})+'\n} else {\n'+branch(index+1,{**facts,cond:False})+'\n}'
-    projection=next(s[1]for s in reversed(statements)if s[0]=='result')
-    declarations='\n'.join('let mut m'+str(i)+' = 0u64;'for i in range(cells))
-    return prefix+'\n{\n'+declarations+'\n'+branch(0,{})+'\n'+render(projection)+'\n}'+suffix
+    prefix, suffix, statements, names, choices = parse_program(text, environmental_names)
+    projection = next(s[1] for s in reversed(statements) if s[0] == 'result')
+    cell_names = [f'm{i}' for i in range(cells)]
+
+    def branch(index, facts):
+        if index == len(choices):
+            state = execute(statements, names, facts)
+            assignments = '\n'.join(f'{cell} = {render(state[cell])};'
+                                    for cell in cell_names if state[cell] != N(0))
+            return assignments, state['$result']
+        cond = ('==', names[choices[index]], N(0))
+        yes, yes_term = branch(index + 1, {**facts, cond: True})
+        no, no_term = branch(index + 1, {**facts, cond: False})
+        body = 'if '+render(cond)+' {\n'+yes+'\n} else {\n'+no+'\n}'
+        return body, simplify('if', cond, yes_term, no_term)
+
+    declarations = '\n'.join(f'let mut {cell} = 0u64;' for cell in cell_names)
+    body, term = branch(0, {})
+    executable = '\n'.join((prefix, '{', declarations, body, render(projection), '}')) + suffix
+    return executable, term
