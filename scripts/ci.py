@@ -81,6 +81,7 @@ PROOF_SHARDS = {
     "source-freshness": (
         "test_verification.VerificationTests.test_actual_during_bazel_build_source_change_invalidates_fresh_report",
         "test_verification.VerificationTests.test_missing_checker_reports_tool_error_without_proof",
+        "test_cpp_replay.HeaderReplay.test_single_header_edit_invalidates_checked_result",
     ),
     "codegen": (
         "test_codegen_native.ObservableEntryProofTests.test_observable_entry_both_presets",
@@ -117,7 +118,8 @@ CLEANUP_INPUTS = ("test_getter_mir.py", "test_getter_proof.py",
                   "fixtures/lifetime-borrowed/src/cases.cc",
                   "fixtures/lifetime-native/src/cases.cc", "fixtures/lifetime-native/support.hh")
 PROOF_SELECTION_INPUTS = {
-    "bounded": CLEANUP_INPUTS,
+    "bounded": (*CLEANUP_INPUTS, "test_cpp_replay.py"),
+    "source-freshness": ("test_cpp_replay.py",),
     "cli-positive": CLEANUP_INPUTS,
     "preservation-exceptional": ("test_preservation_full_mir.py", "test_lifetime_components.py",
         "fixtures/lifetime/driver.cc", "fixtures/lifetime/src/cases.cc",

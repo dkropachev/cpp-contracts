@@ -55,9 +55,9 @@ the verifier first populates a fresh target with `CARGO_INCREMENTAL=1`,
 removes only the selected packages' Cargo fingerprints in that private
 target, then observes the recompiled units with rustc's incremental state
 still present. Both paths require new wrapper observations, fresh
-certificates and an independent rebuild after kernel checking. This
-exercises a warm compiler cache. It does not reuse proof results or establish
-general incremental equivalence.
+certificates and an independent rebuild from an empty target after kernel
+checking. To compare cold and warm runs with the same rustc flags, use
+[workspace replay](rust-replay.md).
 
 Each output directory contains `pair.json` and separate `dev/` and
 `release/` trees.
