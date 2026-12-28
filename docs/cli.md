@@ -318,6 +318,17 @@ contracts --root /path/to/seastar seastar verify-assets [--stage-dir <DIR>] [--j
 | `seastar coverage` | Audits Seastar's 6 declared profiles and 5 known unlisted headers natively. |
 | `seastar verify-assets` | Verifies embedded `.antt`/`.rt` constructive purity, SHA-256 manifests, harnesses, and fixtures (optionally staging them to `--stage-dir`). |
 
+#### Whole-library reports
+
+`seastar verify --output <DIR>` runs the domain controls separately and
+includes the six gate method reports. Unproved full-scope targets remain
+outside the proof cache. `seastar matrix --output <DIR>` reports the 12
+pilot builds and their missing preservation proofs. Both commands return
+exit 1 when coverage is incomplete. Schema 2 separates the matrix evaluation
+from a successful preservation theorem. Without an independent incremental
+matrix, `clean_equals_incremental` is false and the incremental digest is
+empty. The generic `exec matrix` command without a spec uses sample inputs.
+
 #### Alignment return values
 
 The generic pilot receipt (schema 2) checks artifact integrity, HALO and

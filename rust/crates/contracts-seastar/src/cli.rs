@@ -89,7 +89,7 @@ pub enum Command {
     /// Run complete 6-profile source verification, incremental replay equivalence (#186), and coverage gate (#189).
     Verify(VerifyArgs),
 
-    /// Run complete 6-profile 5-stage M2 executable coverage matrix (`align` + `gate` × 6 profiles) & ExecutableMatrix.antt replay (#210).
+    /// Check the 12 Seastar pilot builds and report missing preservation proofs (#210).
     Matrix(MatrixArgs),
 }
 

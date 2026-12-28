@@ -616,6 +616,21 @@ fn matrix_evaluator_positive_and_adversarial_negative_controls() {
     assert!(rep.clean_equals_incremental);
     assert!(!rep.progress.discharged_by_safety);
 
+    let single = evaluate_executable_matrix(&seastar, None).unwrap();
+    assert_eq!(single.overall_verdict, MatrixVerdict::Incomplete);
+    assert!(!single.clean_equals_incremental);
+    assert!(single.incremental_semantic_digest.is_empty());
+
+    let mut missing_proof = seastar.clone();
+    missing_proof.cells[0].stages[1].outcome = ProofStatus::Unproved;
+    missing_proof.cells[0].claimed_outcome = ProofStatus::Unproved;
+    let report = evaluate_executable_matrix(&missing_proof, Some(&missing_proof)).unwrap();
+    assert_eq!(report.overall_verdict, MatrixVerdict::Incomplete);
+    assert!(!report.evaluated_cells[0].stages_sound);
+    missing_proof.cells[0].stages[1].receipt_valid = false;
+    let invalid = evaluate_executable_matrix(&missing_proof, None).unwrap();
+    assert_eq!(invalid.overall_verdict, MatrixVerdict::Violated);
+
     // Positive 2: Rust 2-profile matrix without external boundaries -> CompleteProved
     let rust_m = build_canonical_matrix_fixture(MatrixRepoKind::RustDriver, false);
     let rep_r = evaluate_executable_matrix(&rust_m, Some(&rust_m)).unwrap();
