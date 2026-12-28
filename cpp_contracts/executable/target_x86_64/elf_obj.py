@@ -83,6 +83,7 @@ X86_64_RELOC_NAMES: dict[int, str] = {
     9: "R_X86_64_GOTPCREL",
     10: "R_X86_64_32",
     11: "R_X86_64_32S",
+    19: "R_X86_64_TLSGD",
     24: "R_X86_64_PC64",
     26: "R_X86_64_GOTPC32",
     41: "R_X86_64_GOTPCRELX",
@@ -98,6 +99,7 @@ X86_64_RELOC_WIDTHS: dict[int, int] = {
     9: 4,   # R_X86_64_GOTPCREL
     10: 4,  # R_X86_64_32
     11: 4,  # R_X86_64_32S
+    19: 4,  # R_X86_64_TLSGD
     24: 8,  # R_X86_64_PC64
     26: 4,  # R_X86_64_GOTPC32
     41: 4,  # R_X86_64_GOTPCRELX

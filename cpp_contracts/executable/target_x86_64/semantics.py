@@ -602,6 +602,9 @@ class X86ExecConfig:
     callee_arg_counts: dict[str, int] = field(default_factory=dict)
     max_paths: int = 64
     max_insns_per_path: int = 512
+    # With this option the caller must prove that the guards of the
+    # returning paths cover every admitted input (e.g. slice bounds).
+    require_return_coverage: bool = False
 
 
 # ---------------------------------------------------------------------------
@@ -989,7 +992,7 @@ def explore_x86_64_cfg(decoded: DecodedFunction, cfg: X86ExecConfig) -> X86Symbo
                 rel = insn.operands[0]
                 assert isinstance(rel, RelOp)
                 cond = _eval_flags_to_cond(st.flags, insn.cond)
-                static_truth = _cond_is_statically(cond, tuple(st.conditions))
+                static_truth = None if cfg.require_return_coverage else _cond_is_statically(cond, tuple(st.conditions))
                 if static_truth is True:
                     # Guard is already proved statically true under active path conditions; no redundant guard needed
                     pc = rel.target
@@ -1044,6 +1047,14 @@ def explore_x86_64_cfg(decoded: DecodedFunction, cfg: X86ExecConfig) -> X86Symbo
                 aligned = (8 + rsp_d) % 16 == 0
                 # Check Rust panic helper!
                 if RUST_PANIC_SYMBOL_RE.match(sym):
+                    if cfg.require_return_coverage:
+                        # This path contributes no successful return.
+                        # Count it against the path budget, too.
+                        dead_panic_paths.append(X86Path(
+                            tuple(st.conditions), None, 0, tuple(st.stores), tuple(st.loads),
+                            tuple(st.calls), rsp_d, {}, (sym,), "panic", st.insn_count,
+                        ))
+                        break
                     # If we reached this call on a feasible path, panic is REACHABLE -> VIOLATED!
                     raise X86ViolationError(f"reachable Rust panic call to {sym!r} at 0x{pc:x}")
                 if sym not in cfg.allowed_external_callees:
@@ -1204,6 +1215,18 @@ def explore_x86_64_cfg(decoded: DecodedFunction, cfg: X86ExecConfig) -> X86Symbo
                     st.flags = XFlagsTest(bits=insn.op_bits, result=c)
                 else:
                     st.flags = XFlagsTest(bits=insn.op_bits, result=_bit_expr("and", lhs, rhs, insn.op_bits))
+                pc = insn.next_offset
+                continue
+
+            if m == "adc":
+                lhs = _read_operand(st, insn.operands[0], insn, cfg, op_bits=insn.op_bits)
+                rhs = _read_operand(st, insn.operands[1], insn, cfg, op_bits=insn.op_bits)
+                carry = _eval_flags_to_cond(st.flags, "b")
+                result = _add_expr(_add_expr(lhs, rhs, insn.op_bits), carry, insn.op_bits)
+                _write_operand(st, insn.operands[0], insn, result)
+                # No subsequent flag-dependent instruction may consume
+                # the unmodelled carry or overflow of a three-input sum.
+                st.flags = XFlagsUndef()
                 pc = insn.next_offset
                 continue
 

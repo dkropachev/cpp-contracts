@@ -328,6 +328,13 @@ class Function:
                         and a["return_type"] == "i64" and all(s.startswith("i64 ") for s in a["args"])):
                     x, y = (operand("i64", s[4:]) for s in a["args"])
                     bind("i64", ("select", ("less", x, y), y, x))
+                elif (not flags and not a["is_intrinsic"] and not a["trailing"]
+                      and re.fullmatch(r"%[.\w]+ = call i64 @\w+\(i64 %[.\w]+\)(?:, !dbg !\d+)?", inst.raw)):
+                    key, program = self.leaf(a["callee"])
+                    value, = a["args"]
+                    self.serial += 1
+                    ops.append(("invoke", key, 7, operand("i64", value[4:]), self.serial, program))
+                    bind("i64", parameter(self.serial))
                 elif (re.fullmatch(r"_R\w+4core9panicking(?:18panic_bounds_check|11panic_const24panic_const_add_overflow)", a["callee"])
                       and pos == len(instructions)-2 and instructions[-1].opcode == "unreachable"
                       and not a["has_operand_bundles"]):

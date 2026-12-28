@@ -115,6 +115,7 @@ def add_llvm(spec):
     if (profile["target_triple"] != X86_64_LINUX_TRIPLE or profile["pointer_width"] != 64
             or spec["transformations"]["target_layout"] != X86_64_LINUX_DATALAYOUT):
         raise ValueError("unsupported target triple or data layout")
+    standalone = {}
     for name, claim in spec["claims"].items():
         trees = claim["trees"]
         if trees["abi"] != "Rust" or not trees["llvm"]:
@@ -140,9 +141,32 @@ def add_llvm(spec):
             function, = module.functions.values()
             if function.name != trees["symbol"]:
                 raise ValueError("wrong LLVM function")
-            target = Function(function, module, claim, checks)
-            claim.update(llvm=target.program(), llvm_entry=target.entry, llvm_regions=[])
+            if function.name in standalone:
+                raise ValueError("duplicated LLVM symbol")
+            claim.pop("llvm", None)
+            standalone[function.name] = (name, Function(function, module, claim, checks))
         else:
             claim["llvm_regions"] = regions(claim)
         claim["llvm_layout"] = sorted(set(checks))
+    def leaf(symbol):
+        name, target = standalone[symbol]
+        claim = target.claim
+        graph = claim["trees"]["optimized"]
+        if (graph["arguments"] != 1 or graph["types"][:2] != ["u64", "u64"] or claim["memory"]
+                or claim["writes"] or claim["contract"]["raw_clauses"]["requires"]
+                or any(inst.opcode == "call" for block in target.blocks.values() for inst in block)):
+            raise ValueError("expected a selected total unary LLVM leaf")
+        if "llvm" not in claim:
+            translate(target)
+        return sorted(spec["claims"]).index(name), claim["llvm"]
+
+    def translate(target):
+        target.leaf = leaf
+        body = target.program()
+        target.claim.update(llvm=body, llvm_entry=target.entry, llvm_regions=[],
+                            llvm_layout=sorted(set(target.checks)))
+
+    for _, target in standalone.values():
+        if "llvm" not in target.claim:
+            translate(target)
     spec.update(llvm_stage="post-optimization LLVM IR")
