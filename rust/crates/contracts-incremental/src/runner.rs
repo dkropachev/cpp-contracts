@@ -446,11 +446,6 @@ where
     )?;
 
     let profile_ids: Vec<String> = cfg.profiles.keys().cloned().collect();
-    let graphs = compute_profile_dependencies_from_pinned(
-        &pinned_sources,
-        &profile_ids,
-        &cfg.incomplete_closure_targets,
-    )?;
 
     // Validate distinct per-profile configuration fingerprints.
     let mut profile_cfg_fps: BTreeMap<String, String> = BTreeMap::new();
@@ -490,7 +485,14 @@ where
     let mut bundled_profiles: BTreeMap<String, BundledProfileConfig> = BTreeMap::new();
 
     for pid in &profile_ids {
-        let graph = &graphs[pid];
+        let mut single_graphs = compute_profile_dependencies_from_pinned(
+            &pinned_sources,
+            std::slice::from_ref(pid),
+            &cfg.incomplete_closure_targets,
+        )?;
+        let graph = single_graphs.remove(pid).ok_or_else(|| {
+            IncrementalError::Integrity(format!("missing dependency graph for profile `{pid}`"))
+        })?;
         let pcfg_val = &cfg.profiles[pid];
         let pcfg_fp = &profile_cfg_fps[pid];
         let mut profile_checked_count = 0usize;
@@ -767,9 +769,11 @@ where
         ));
     }
 
+    drop(fresh_sources);
+
     let mut stored_entries = 0u64;
-    for (k_in, entry) in &pending_stores {
-        store.store(k_in, entry)?;
+    for (k_in, entry) in pending_stores {
+        store.store(&k_in, &entry)?;
         stored_entries += 1;
     }
 
@@ -1061,11 +1065,6 @@ where
     )?;
 
     let profile_ids: Vec<String> = cfg.profiles.keys().cloned().collect();
-    let graphs = compute_profile_dependencies_from_pinned(
-        &pinned_sources,
-        &profile_ids,
-        &cfg.incomplete_closure_targets,
-    )?;
 
     // Validate distinct per-profile configuration fingerprints.
     let mut profile_cfg_fps: BTreeMap<String, String> = BTreeMap::new();
@@ -1109,23 +1108,41 @@ where
     }
 
     let mut cache_hits = 0u64;
-    let mut miss_items: Vec<MissWorkItem> = Vec::new();
+    let mut cache_misses = 0u64;
     let mut bundled_targets: Vec<BundledTargetVerdict> = Vec::new();
     let mut checked_by_profile: BTreeMap<String, usize> = BTreeMap::new();
+    let mut pending_stores: Vec<(CacheKeyInputs, CacheEntry)> = Vec::new();
+
+    let pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(max_workers)
+        .build()
+        .map_err(|e| {
+            IncrementalError::Validation(format!(
+                "failed to build rayon thread pool with max_workers={max_workers}: {e}"
+            ))
+        })?;
 
     for pid in &profile_ids {
         checked_by_profile.insert(pid.clone(), 0);
-        let graph = &graphs[pid];
+        let mut single_graphs = compute_profile_dependencies_from_pinned(
+            &pinned_sources,
+            std::slice::from_ref(pid),
+            &cfg.incomplete_closure_targets,
+        )?;
+        let graph = single_graphs.remove(pid).ok_or_else(|| {
+            IncrementalError::Integrity(format!("missing dependency graph for profile `{pid}`"))
+        })?;
         let pcfg_fp = &profile_cfg_fps[pid];
+        let mut miss_items: Vec<MissWorkItem> = Vec::new();
 
-        for (tid, closure) in &graph.targets {
+        for (tid, closure) in graph.targets {
             let unit = &pinned_sources[&closure.source_relpath];
             let tgt_block = unit
                 .sidecar
                 .target_blocks
                 .iter()
                 .find(|t| {
-                    t.bind.id == *tid
+                    t.bind.id == tid
                         && (t.effective_profiles.is_empty()
                             || t.effective_profiles.iter().any(|p| p == pid))
                 })
@@ -1186,18 +1203,18 @@ where
             if tgt_block.status != AnnotationStatus::Ready {
                 bundled_targets.push(BundledTargetVerdict {
                     profile_id: pid.clone(),
-                    target_id: tid.clone(),
-                    qualified_name: closure.qualified_name.clone(),
-                    source_file: closure.source_relpath.clone(),
-                    sidecar_file: closure.sidecar_relpath.clone(),
+                    target_id: tid,
+                    qualified_name: closure.qualified_name,
+                    source_file: closure.source_relpath,
+                    sidecar_file: closure.sidecar_relpath,
                     annotation_status: AnnotationStatus::Pending,
                     outcome: ProofStatus::Unproved,
                     proof_input_key: pik,
                     theorem_digest,
-                    source_sha256: closure.source_sha256.clone(),
-                    sidecar_sha256: closure.sidecar_sha256.clone(),
-                    transitive_headers_sha256: closure.transitive_headers_sha256.clone(),
-                    dependency_fingerprint: closure.dependency_fingerprint.clone(),
+                    source_sha256: closure.source_sha256,
+                    sidecar_sha256: closure.sidecar_sha256,
+                    transitive_headers_sha256: closure.transitive_headers_sha256,
+                    dependency_fingerprint: closure.dependency_fingerprint,
                     assumptions,
                     matched_boundaries,
                     progress: ProgressRecord {
@@ -1215,18 +1232,18 @@ where
             if !closure.closure_complete {
                 bundled_targets.push(BundledTargetVerdict {
                     profile_id: pid.clone(),
-                    target_id: tid.clone(),
-                    qualified_name: closure.qualified_name.clone(),
-                    source_file: closure.source_relpath.clone(),
-                    sidecar_file: closure.sidecar_relpath.clone(),
+                    target_id: tid,
+                    qualified_name: closure.qualified_name,
+                    source_file: closure.source_relpath,
+                    sidecar_file: closure.sidecar_relpath,
                     annotation_status: AnnotationStatus::Ready,
                     outcome: ProofStatus::Unsupported,
                     proof_input_key: pik,
                     theorem_digest,
-                    source_sha256: closure.source_sha256.clone(),
-                    sidecar_sha256: closure.sidecar_sha256.clone(),
-                    transitive_headers_sha256: closure.transitive_headers_sha256.clone(),
-                    dependency_fingerprint: closure.dependency_fingerprint.clone(),
+                    source_sha256: closure.source_sha256,
+                    sidecar_sha256: closure.sidecar_sha256,
+                    transitive_headers_sha256: closure.transitive_headers_sha256,
+                    dependency_fingerprint: closure.dependency_fingerprint,
                     assumptions,
                     matched_boundaries,
                     progress: ProgressRecord {
@@ -1249,18 +1266,18 @@ where
                 }
                 bundled_targets.push(BundledTargetVerdict {
                     profile_id: pid.clone(),
-                    target_id: tid.clone(),
-                    qualified_name: closure.qualified_name.clone(),
-                    source_file: closure.source_relpath.clone(),
-                    sidecar_file: closure.sidecar_relpath.clone(),
+                    target_id: tid,
+                    qualified_name: closure.qualified_name,
+                    source_file: closure.source_relpath,
+                    sidecar_file: closure.sidecar_relpath,
                     annotation_status: AnnotationStatus::Ready,
                     outcome: hit.outcome,
                     proof_input_key: pik,
                     theorem_digest,
-                    source_sha256: closure.source_sha256.clone(),
-                    sidecar_sha256: closure.sidecar_sha256.clone(),
-                    transitive_headers_sha256: closure.transitive_headers_sha256.clone(),
-                    dependency_fingerprint: closure.dependency_fingerprint.clone(),
+                    source_sha256: closure.source_sha256,
+                    sidecar_sha256: closure.sidecar_sha256,
+                    transitive_headers_sha256: closure.transitive_headers_sha256,
+                    dependency_fingerprint: closure.dependency_fingerprint,
                     assumptions: hit.assumptions,
                     matched_boundaries,
                     progress: hit.progress,
@@ -1274,8 +1291,8 @@ where
 
             miss_items.push(MissWorkItem {
                 profile_id: pid.clone(),
-                target_id: tid.clone(),
-                closure: closure.clone(),
+                target_id: tid,
+                closure,
                 key_inputs,
                 pik,
                 theorem_digest,
@@ -1283,97 +1300,90 @@ where
                 matched_boundaries,
             });
         }
-    }
 
-    // Bounded parallel execution over all cache misses via dedicated rayon ThreadPool.
-    let cache_misses = miss_items.len() as u64;
-    let miss_outputs: Vec<Result<TargetCheckOutput, IncrementalError>> = if miss_items.is_empty() {
-        Vec::new()
-    } else {
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(max_workers)
-            .build()
-            .map_err(|e| {
-                IncrementalError::Validation(format!(
-                    "failed to build rayon thread pool with max_workers={max_workers}: {e}"
-                ))
-            })?;
-        pool.install(|| {
-            miss_items
-                .par_iter()
-                .map(|item| checker(&item.closure, &item.key_inputs))
-                .collect()
-        })
-    };
-
-    let mut pending_stores: Vec<(CacheKeyInputs, CacheEntry)> = Vec::new();
-    for (item, out_res) in miss_items.into_iter().zip(miss_outputs) {
-        let mut out = out_res?;
-        if out.outcome == ProofStatus::Proved
-            && (!item.assumptions.is_empty() || !item.matched_boundaries.is_empty())
+        // Bounded parallel execution over this profile's cache misses so only one profile's
+        // dependency closures remain resident in memory at a time.
+        cache_misses += miss_items.len() as u64;
+        let miss_outputs: Vec<Result<TargetCheckOutput, IncrementalError>> = if miss_items.is_empty()
         {
-            out.outcome = ProofStatus::Conditional;
-        }
-        if cfg.proof_scope == ProofScope::SourceContracts
-            && matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional)
-        {
-            return Err(IncrementalError::Validation(format!(
-                "refusing stage conflation: source-contracts checker returned `{}` for `{}`",
-                out.outcome, item.target_id
-            )));
-        }
-
-        let progress = ProgressRecord {
-            outcome: ProofStatus::Unproved,
-            discharged_by_safety: false,
-            premises: premises.clone(),
+            Vec::new()
+        } else {
+            pool.install(|| {
+                miss_items
+                    .par_iter()
+                    .map(|item| checker(&item.closure, &item.key_inputs))
+                    .collect()
+            })
         };
 
-        let storable = match cfg.proof_scope {
-            ProofScope::Full => {
-                matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional)
+        for (item, out_res) in miss_items.into_iter().zip(miss_outputs) {
+            let mut out = out_res?;
+            if out.outcome == ProofStatus::Proved
+                && (!item.assumptions.is_empty() || !item.matched_boundaries.is_empty())
+            {
+                out.outcome = ProofStatus::Conditional;
             }
-            ProofScope::SourceContracts => out.outcome == ProofStatus::Unproved,
-        };
-        if storable {
-            let entry = CacheEntry::build(
-                &item.key_inputs,
-                AnnotationStatus::Ready,
-                out.outcome,
-                progress.clone(),
-                out.checks.clone(),
-                out.obligations.clone(),
-                out.generated_inputs.clone(),
-            )?;
-            pending_stores.push((item.key_inputs, entry));
-        }
+            if cfg.proof_scope == ProofScope::SourceContracts
+                && matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional)
+            {
+                return Err(IncrementalError::Validation(format!(
+                    "refusing stage conflation: source-contracts checker returned `{}` for `{}`",
+                    out.outcome, item.target_id
+                )));
+            }
 
-        if matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
-            *checked_by_profile.entry(item.profile_id.clone()).or_insert(0) += 1;
-        }
+            let progress = ProgressRecord {
+                outcome: ProofStatus::Unproved,
+                discharged_by_safety: false,
+                premises: premises.clone(),
+            };
 
-        bundled_targets.push(BundledTargetVerdict {
-            profile_id: item.profile_id,
-            target_id: item.target_id,
-            qualified_name: item.closure.qualified_name,
-            source_file: item.closure.source_relpath,
-            sidecar_file: item.closure.sidecar_relpath,
-            annotation_status: AnnotationStatus::Ready,
-            outcome: out.outcome,
-            proof_input_key: item.pik,
-            theorem_digest: item.theorem_digest,
-            source_sha256: item.closure.source_sha256,
-            sidecar_sha256: item.closure.sidecar_sha256,
-            transitive_headers_sha256: item.closure.transitive_headers_sha256,
-            dependency_fingerprint: item.closure.dependency_fingerprint,
-            assumptions: item.assumptions,
-            matched_boundaries: item.matched_boundaries,
-            progress,
-            checks: out.checks,
-            generated_inputs: out.generated_inputs,
-            cache_hit: false,
-            target_sha256: String::new(),
-        });
+            let storable = match cfg.proof_scope {
+                ProofScope::Full => {
+                    matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional)
+                }
+                ProofScope::SourceContracts => out.outcome == ProofStatus::Unproved,
+            };
+            if storable {
+                let entry = CacheEntry::build(
+                    &item.key_inputs,
+                    AnnotationStatus::Ready,
+                    out.outcome,
+                    progress.clone(),
+                    out.checks.clone(),
+                    out.obligations.clone(),
+                    out.generated_inputs.clone(),
+                )?;
+                pending_stores.push((item.key_inputs, entry));
+            }
+
+            if matches!(out.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
+                *checked_by_profile.entry(item.profile_id.clone()).or_insert(0) += 1;
+            }
+
+            bundled_targets.push(BundledTargetVerdict {
+                profile_id: item.profile_id,
+                target_id: item.target_id,
+                qualified_name: item.closure.qualified_name,
+                source_file: item.closure.source_relpath,
+                sidecar_file: item.closure.sidecar_relpath,
+                annotation_status: AnnotationStatus::Ready,
+                outcome: out.outcome,
+                proof_input_key: item.pik,
+                theorem_digest: item.theorem_digest,
+                source_sha256: item.closure.source_sha256,
+                sidecar_sha256: item.closure.sidecar_sha256,
+                transitive_headers_sha256: item.closure.transitive_headers_sha256,
+                dependency_fingerprint: item.closure.dependency_fingerprint,
+                assumptions: item.assumptions,
+                matched_boundaries: item.matched_boundaries,
+                progress,
+                checks: out.checks,
+                generated_inputs: out.generated_inputs,
+                cache_hit: false,
+                target_sha256: String::new(),
+            });
+        }
     }
 
     // Deterministically sort output targets by (profile_id, target_id) independent of worker scheduling.
@@ -1426,9 +1436,11 @@ where
         ));
     }
 
+    drop(fresh_sources);
+
     let mut stored_entries = 0u64;
-    for (k_in, entry) in &pending_stores {
-        store.store(k_in, entry)?;
+    for (k_in, entry) in pending_stores {
+        store.store(&k_in, &entry)?;
         stored_entries += 1;
     }
 
@@ -2071,8 +2083,8 @@ where
     }
 
     let mut stored_entries = 0u64;
-    for (k_in, entry) in &pending_stores {
-        store.store(k_in, entry)?;
+    for (k_in, entry) in pending_stores {
+        store.store(&k_in, &entry)?;
         stored_entries += 1;
     }
 

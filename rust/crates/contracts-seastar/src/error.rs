@@ -41,6 +41,12 @@ pub enum SeastarError {
     #[error("verification/suite error: {0}")]
     Verify(#[from] contracts_verify::VerifyError),
 
+    #[error("incremental/replay error: {0}")]
+    Incremental(#[from] contracts_incremental::IncrementalError),
+
+    #[error("coverage gate error: {0}")]
+    Gate(#[from] contracts_gate::GateError),
+
     #[error("embedded Seastar model library error: {0}")]
     Library(String),
 
@@ -50,9 +56,15 @@ pub enum SeastarError {
     #[error("Seastar executable pilot error: {0}")]
     Pilot(String),
 
+    #[error("Seastar executable matrix error: {0}")]
+    Matrix(String),
+
     #[error("Seastar core-suite alignment error: {0}")]
     Suite(String),
 
     #[error("Seastar coverage policy error: {0}")]
     Coverage(String),
+
+    #[error("Seastar full verification error: {0}")]
+    FullVerify(String),
 }
