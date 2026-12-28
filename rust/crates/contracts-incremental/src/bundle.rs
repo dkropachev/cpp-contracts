@@ -11,9 +11,7 @@
 //!   equivalence between clean and incremental replay bundles.
 
 use chrono::Utc;
-use contracts_boundaries::{
-    parse_registry_toml, registry_digest, validate_registry,
-};
+use contracts_boundaries::{parse_registry_toml, registry_digest, validate_registry};
 use contracts_schema::{
     atomic_write_bytes, atomic_write_json, canonical_json_sha256, is_normalized_relpath,
     is_valid_sha256_hex, read_regular_bytes, read_regular_to_string, reject_symlink_ancestors,
@@ -111,6 +109,7 @@ pub enum BundledFileRole {
     ProjectManifest,
     Source,
     Sidecar,
+    InlineSpec,
     TransitiveHeader,
     BoundaryRegistry,
     ToolchainLock,
@@ -582,7 +581,11 @@ pub fn export_replay_bundle_from_run(
     };
     let mut profiles = BTreeMap::new();
 
-    if source_root.is_dir() && !fs::symlink_metadata(&source_root).map(|m| m.file_type().is_symlink()).unwrap_or(true) {
+    if source_root.is_dir()
+        && !fs::symlink_metadata(&source_root)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true)
+    {
         let cfg_rel = "contracts.toml";
         if let Ok(cfg_path) = strict_contained_path(&source_root, cfg_rel) {
             if cfg_path.is_file() {
@@ -609,7 +612,9 @@ pub fn export_replay_bundle_from_run(
                             toolchain.antt_kernel = cfg.toolchain.antt_kernel.clone();
                             toolchain.allow_axioms = cfg.toolchain.allow_axioms;
                             toolchain.allow_holes = cfg.toolchain.allow_holes;
-                            if let Ok(lock_path) = strict_contained_path(&source_root, &cfg.toolchain.lock_file) {
+                            if let Ok(lock_path) =
+                                strict_contained_path(&source_root, &cfg.toolchain.lock_file)
+                            {
                                 if lock_path.is_file() {
                                     if let Ok(lock_bytes) = read_regular_bytes(&lock_path) {
                                         toolchain.lock_sha256 = sha256_bytes(&lock_bytes);
@@ -737,7 +742,9 @@ pub fn export_replay_bundle_from_run(
 
 /// Resolve a replay bundle path (directory containing `bundle.json` or direct
 /// `bundle.json` file), rejecting symlinks at the target or any ancestor.
-pub fn load_replay_bundle(bundle_path: &Path) -> Result<(PathBuf, Option<PathBuf>, BundleManifest), IncrementalError> {
+pub fn load_replay_bundle(
+    bundle_path: &Path,
+) -> Result<(PathBuf, Option<PathBuf>, BundleManifest), IncrementalError> {
     reject_symlink_ancestors(bundle_path, None)?;
     let meta = fs::symlink_metadata(bundle_path).map_err(|source| IncrementalError::Io {
         path: bundle_path.to_path_buf(),
@@ -1015,10 +1022,11 @@ pub fn replay_bundle(
     let mut verified_against_source = false;
     if let Some(ref source_root) = opts.verify_against_source {
         reject_symlink_ancestors(source_root, None)?;
-        let root_meta = fs::symlink_metadata(source_root).map_err(|source| IncrementalError::Io {
-            path: source_root.clone(),
-            source,
-        })?;
+        let root_meta =
+            fs::symlink_metadata(source_root).map_err(|source| IncrementalError::Io {
+                path: source_root.clone(),
+                source,
+            })?;
         if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
             return Err(IncrementalError::Integrity(format!(
                 "verify-against-source root `{}` must be a regular non-symlink directory",
@@ -1027,7 +1035,10 @@ pub fn replay_bundle(
         }
 
         for (relpath, rec) in &manifest.files {
-            if rec.role == BundledFileRole::RunArtifact {
+            if matches!(
+                rec.role,
+                BundledFileRole::RunArtifact | BundledFileRole::InlineSpec
+            ) {
                 continue;
             }
             let live_path = strict_contained_path(source_root, relpath)?;
@@ -1068,7 +1079,10 @@ pub fn replay_bundle(
         // Re-trace transitive #include closure of every bundled source file against live source_root
         // so adding or mutating a transitive header fails closed!
         let inc_dirs: Vec<String> = if opts.include_dirs.is_empty() {
-            DEFAULT_INCLUDE_DIRS.iter().map(|s| (*s).to_string()).collect()
+            DEFAULT_INCLUDE_DIRS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect()
         } else {
             opts.include_dirs.clone()
         };
@@ -1124,7 +1138,9 @@ pub fn replay_bundle(
                 pcfg.configuration_fingerprint
             )));
         }
-        if let Some(prev_pid) = seen_cfg_fps.insert(pcfg.configuration_fingerprint.clone(), pid.clone()) {
+        if let Some(prev_pid) =
+            seen_cfg_fps.insert(pcfg.configuration_fingerprint.clone(), pid.clone())
+        {
             return Err(IncrementalError::Integrity(format!(
                 "cross-profile swap rejected: distinct profiles `{prev_pid}` and `{pid}` share identical configuration_fingerprint `{}`",
                 pcfg.configuration_fingerprint
@@ -1222,11 +1238,15 @@ pub fn replay_bundle(
                 t.sidecar_file, t.target_id
             ))
         })?;
-        if sc_rec.role != BundledFileRole::Sidecar {
-            return Err(IncrementalError::Integrity(format!(
-                "pinned sidecar `{}` for target `{}` has wrong role {:?} (expected Sidecar)",
-                t.sidecar_file, t.target_id, sc_rec.role
-            )));
+        match sc_rec.role {
+            BundledFileRole::Sidecar => {}
+            BundledFileRole::InlineSpec if t.source_file.ends_with(".rs") => {}
+            other => {
+                return Err(IncrementalError::Integrity(format!(
+                    "pinned sidecar `{}` for target `{}` has wrong role {:?} (expected Sidecar, or InlineSpec for Rust sources)",
+                    t.sidecar_file, t.target_id, other
+                )));
+            }
         }
         if sc_rec.sha256 != t.sidecar_sha256 {
             return Err(IncrementalError::Integrity(format!(
@@ -1285,7 +1305,10 @@ pub fn replay_bundle(
 
     // 8. Top-level overall_verdict soundness invariants.
     if manifest.proof_scope == ProofScope::SourceContracts
-        && matches!(manifest.overall_verdict, ProofStatus::Proved | ProofStatus::Conditional)
+        && matches!(
+            manifest.overall_verdict,
+            ProofStatus::Proved | ProofStatus::Conditional
+        )
     {
         return Err(IncrementalError::Replay(format!(
             "scope conflation rejected: source-contracts bundle cannot claim overall_verdict `{}`",
@@ -1298,7 +1321,10 @@ pub fn replay_bundle(
                 .to_string(),
         ));
     }
-    if matches!(manifest.overall_verdict, ProofStatus::Proved | ProofStatus::Conditional) {
+    if matches!(
+        manifest.overall_verdict,
+        ProofStatus::Proved | ProofStatus::Conditional
+    ) {
         let total_checked: usize = checked_by_profile.values().sum();
         if total_checked == 0 || manifest.targets.is_empty() {
             return Err(IncrementalError::Replay(format!(
@@ -1529,11 +1555,8 @@ pub fn compare_clean_and_incremental(
         }
     }
 
-    let all_keys: BTreeSet<(&str, &str)> = clean_map
-        .keys()
-        .chain(inc_map.keys())
-        .copied()
-        .collect();
+    let all_keys: BTreeSet<(&str, &str)> =
+        clean_map.keys().chain(inc_map.keys()).copied().collect();
 
     let mut checked_pairs = 0usize;
     for key in all_keys {

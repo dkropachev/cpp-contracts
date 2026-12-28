@@ -274,7 +274,10 @@ impl CoverageGateRequest {
         Self {
             repo_root,
             declared_profiles: BTreeMap::new(),
-            source_roots: DEFAULT_SOURCE_ROOTS.iter().map(|s| (*s).to_string()).collect(),
+            source_roots: DEFAULT_SOURCE_ROOTS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
             exclude_prefixes: DEFAULT_EXCLUDE_PREFIXES
                 .iter()
                 .map(|s| (*s).to_string())
@@ -502,11 +505,13 @@ fn validate_profile_configuration(
 }
 
 /// Check canonical Seastar `#219` boundary entries when evaluating a Seastar registry.
-fn check_canonical_seastar_boundaries(
-    registry: &BoundaryRegistry,
-) -> Vec<PolicyViolation> {
+fn check_canonical_seastar_boundaries(registry: &BoundaryRegistry) -> Vec<PolicyViolation> {
     let mut violations = Vec::new();
-    let by_id: BTreeMap<&str, _> = registry.entries.iter().map(|e| (e.id.as_str(), e)).collect();
+    let by_id: BTreeMap<&str, _> = registry
+        .entries
+        .iter()
+        .map(|e| (e.id.as_str(), e))
+        .collect();
 
     for req_id in REQUIRED_SEASTAR_BOUNDARY_IDS {
         match by_id.get(*req_id) {
@@ -793,10 +798,8 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     };
 
     // 3. Load and validate #219 boundary registry fail-closed.
-    let reg_path = resolve_boundary_registry_path(
-        &req.repo_root,
-        req.boundary_registry_path.as_deref(),
-    )?;
+    let reg_path =
+        resolve_boundary_registry_path(&req.repo_root, req.boundary_registry_path.as_deref())?;
     let (registry, reg_summary) =
         load_registry(&reg_path, &req.repo_root, req.validate_boundary_paths)?;
     let reg_sha = reg_summary.registry_sha256;
@@ -899,7 +902,10 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                 manifest.boundary_registry_sha256
             )));
         }
-        record_revision(manifest.source_revision.as_deref(), "clean_reference_bundle")?;
+        record_revision(
+            manifest.source_revision.as_deref(),
+            "clean_reference_bundle",
+        )?;
         if manifest.source_dirty {
             any_dirty = true;
         }
@@ -1145,7 +1151,10 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     } else if let Some(bundle) = inc_manifest.as_ref().or(clean_manifest.as_ref()) {
         // Derive per-profile inputs directly from the verified replay bundle.
         for (pid, pcfg) in &bundle.profiles {
-            if !matches!(pcfg.status.as_str(), "checked" | "inventoried" | "unexamined") {
+            if !matches!(
+                pcfg.status.as_str(),
+                "checked" | "inventoried" | "unexamined"
+            ) {
                 return Err(GateError::InvalidInput(format!(
                     "replay bundle profile `{pid}` has invalid status {:?}",
                     pcfg.status
@@ -1328,7 +1337,10 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                 }
             }
             if f.annotation_status == AnnotationStatus::Pending
-                && matches!(f.proof_status, ProofStatus::Proved | ProofStatus::Conditional)
+                && matches!(
+                    f.proof_status,
+                    ProofStatus::Proved | ProofStatus::Conditional
+                )
             {
                 blockers.push(
                     GateBlocker::policy(
@@ -1516,13 +1528,117 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
             );
         }
 
+        // For bundle-backed Rust repositories (which use inline Rust contract
+        // attributes / rustc_driver inventories rather than C++ `.contracts.hpp`
+        // sidecars), reconcile every reported function target directly against
+        // proof-status policy and the `#219` boundary registry.
+        if live_targets.is_empty() && !req.require_seastar_registry && !pr.functions.is_empty() {
+            for rep in &pr.functions {
+                *verdict_counts
+                    .entry(rep.proof_status.to_string())
+                    .or_insert(0) += 1;
+                all_verdicts.insert(rep.proof_status);
+                match rep.proof_status {
+                    ProofStatus::Proved | ProofStatus::Conditional => {
+                        checked_count += 1;
+                    }
+                    ProofStatus::Unproved
+                    | ProofStatus::Violated
+                    | ProofStatus::Unsupported
+                    | ProofStatus::ToolError => {
+                        blockers.push(
+                            GateBlocker::policy(
+                                "proof-not-passing",
+                                format!(
+                                    "target `{}` ({}) in profile `{pid}` has non-passing proof_status `{}`",
+                                    rep.qualified_name, rep.target_id, rep.proof_status
+                                ),
+                            )
+                            .with_profile(pid.clone())
+                            .with_target(rep.target_id.clone()),
+                        );
+                    }
+                }
+                let matched = match_target_boundaries(
+                    &registry,
+                    std::slice::from_ref(&rep.qualified_name),
+                    std::slice::from_ref(&rep.source_file),
+                    None,
+                    &req.repo_root,
+                );
+                if !matched.is_empty() {
+                    let mut req_assumption_meta: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+                    for entry in &matched {
+                        for ra in &entry.required_assumptions {
+                            req_assumption_meta.insert(
+                                ra.id.as_str(),
+                                (ra.category.as_str(), ra.description.as_str()),
+                            );
+                        }
+                    }
+                    let assumption_objs: Vec<Value> = rep
+                        .assumptions
+                        .iter()
+                        .map(|a| {
+                            let (cat, desc) = req_assumption_meta
+                                .get(a.as_str())
+                                .copied()
+                                .unwrap_or(("unrecognized", "Reported assumption"));
+                            json!({
+                                "id": a,
+                                "category": cat,
+                                "description": desc,
+                            })
+                        })
+                        .collect();
+                    all_boundary_audit_targets.push(json!({
+                        "target": rep.qualified_name,
+                        "file": rep.source_file,
+                        "verdict": rep.proof_status.to_string(),
+                        "assumptions": assumption_objs,
+                        "progress": rep.progress.as_ref().map(|p| json!({
+                            "outcome": p.outcome.to_string(),
+                            "discharged_by_safety": p.discharged_by_safety,
+                            "premises": p.premises,
+                        })).unwrap_or_else(|| json!({
+                            "outcome": "unproved",
+                            "discharged_by_safety": false,
+                            "premises": ["safety verification never discharges progress"],
+                        })),
+                    }));
+                }
+            }
+        }
+
+        let effective_expected = if live_targets.is_empty() && !req.require_seastar_registry {
+            pr.functions.len()
+        } else {
+            live_targets.len()
+        };
+        let effective_ready = if live_targets.is_empty() && !req.require_seastar_registry {
+            pr.functions
+                .iter()
+                .filter(|f| f.annotation_status == AnnotationStatus::Ready)
+                .count()
+        } else {
+            live_ready
+        };
+        let effective_pending = if live_targets.is_empty() && !req.require_seastar_registry {
+            pr.functions
+                .iter()
+                .filter(|f| f.annotation_status == AnnotationStatus::Pending)
+                .count()
+        } else {
+            live_pending
+        };
+
         profile_summaries.push(ProfileGateSummary {
             profile_id: pid.clone(),
             status: pr.status.clone(),
             configuration_fingerprint: pr.configuration_fingerprint.clone(),
-            live_expected_targets: live_targets.len(),
-            ready_targets: live_ready,
-            pending_targets: live_pending,
+            live_expected_targets: effective_expected,
+            ready_targets: effective_ready,
+            pending_targets: effective_pending,
             checked_targets: checked_count,
             missing_live_targets: missing_live,
             unobserved_source_files: pr.unobserved_source_files.clone(),
@@ -1538,7 +1654,10 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         None => {
             let mut tpl = build_compliant_template(&registry, true);
             if let Some(obj) = tpl.as_object_mut() {
-                obj.insert("targets".to_string(), Value::Array(all_boundary_audit_targets));
+                obj.insert(
+                    "targets".to_string(),
+                    Value::Array(all_boundary_audit_targets),
+                );
             }
             tpl
         }
@@ -1713,7 +1832,11 @@ fn compute_gate_overall_verdict(
     if verdicts.contains(&ProofStatus::Unsupported) {
         return ProofStatus::Unsupported;
     }
-    if verdicts.is_empty() || verdicts.contains(&ProofStatus::Unproved) || has_unexamined || has_pending {
+    if verdicts.is_empty()
+        || verdicts.contains(&ProofStatus::Unproved)
+        || has_unexamined
+        || has_pending
+    {
         return ProofStatus::Unproved;
     }
     if has_blockers {
