@@ -249,7 +249,6 @@ dependencies = [
  "contracts-antt",
  "contracts-boundaries",
  "contracts-schema",
- "contracts-verify",
  "hex",
  "regex",
  "serde",
@@ -284,7 +283,6 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "contracts-schema",
- "flate2",
  "hex",
  "serde",
  "serde_json",
