@@ -5,6 +5,7 @@ mod phases;
 mod stable;
 
 pub use phases::phase_summary;
+pub(crate) use phases::targets;
 
 use crate::{io, Result};
 use serde_json::{json, Value};
@@ -108,30 +109,36 @@ fn edit(original: &str) -> Result<String> {
     Ok(original.replace(literal, "bits.wrapping_add(0x8000_0000_0000_0000u64)"))
 }
 
-// Each invocation gives the engine a fresh process for independent RSS
-// accounting. Only warm and edit consult an earlier index. Reference must
+// Each invocation gives the native Rust engine a fresh process for independent
+// RSS accounting. Only warm and edit consult an earlier index. Reference must
 // prove the same edited tree with a completely separate evidence store.
 fn trial(driver: &Path, verifier: &Path, root: &Path, phase: &str) -> Result<()> {
-    let mut command = Command::new("python3");
+    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let mut command = Command::new(exe);
     command
         .current_dir(driver)
-        .arg("-u")
-        .arg(verifier.join("cpp_contracts/scylla/incremental_trial.py"))
+        .args(["scylla", "benchmark-phase", "--verifier"])
         .arg(verifier)
+        .arg("--source")
         .arg(root.join("source"))
+        .arg("--target")
         .arg(root.join("target"))
+        .arg("--output")
         .arg(root.join(phase))
+        .arg("--store")
         .arg(root.join(if phase == "reference" {
             "reference-store"
         } else {
             "store"
-        }));
+        }))
+        .arg("--phase")
+        .arg(phase);
     match phase {
         "warm" => {
-            command.arg(root.join("cold/index.json"));
+            command.arg("--previous").arg(root.join("cold/index.json"));
         }
         "edit" => {
-            command.arg(root.join("warm/index.json"));
+            command.arg("--previous").arg(root.join("warm/index.json"));
         }
         "cold" | "reference" => {}
         _ => return Err(format!("unknown benchmark phase {phase}")),

@@ -187,10 +187,8 @@ impl Catalog {
 }
 
 /// Return the reviewed law, expected error and return shape, and each mode's
-/// effects and progress obligations for every qualified selector.
-pub fn declarations(driver: &Path) -> Result<Value> {
-    let path = driver.join("contracts/public_selectors.tsv");
-    let selectors = fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+/// effects and progress obligations for every qualified selector in `selectors`.
+pub fn declarations_from_str(selectors: &str) -> Result<Value> {
     let catalog: Catalog =
         serde_json::from_str(include_str!("public/laws.json")).map_err(|e| e.to_string())?;
     let laws = catalog.index()?;
@@ -247,4 +245,25 @@ pub fn declarations(driver: &Path) -> Result<Value> {
         return Err("empty public selector table".into());
     }
     Ok(output)
+}
+
+/// Return declarations parsed from the embedded `public_selectors.tsv` asset.
+pub fn embedded_declarations() -> Result<Value> {
+    declarations_from_str(crate::assets::PUBLIC_SELECTORS_TSV)
+}
+
+/// Return the reviewed law, expected error and return shape, and each mode's
+/// effects and progress obligations for every qualified selector.
+///
+/// Reads the embedded `public_selectors.tsv` asset by default; if the caller's
+/// checkout provides a local override at `contracts/public_selectors.tsv`, uses it.
+pub fn declarations(driver: &Path) -> Result<Value> {
+    let path = driver.join("contracts/public_selectors.tsv");
+    if path.is_file() {
+        let selectors =
+            fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        declarations_from_str(&selectors)
+    } else {
+        embedded_declarations()
+    }
 }

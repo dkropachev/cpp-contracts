@@ -75,23 +75,18 @@ impl Checkout<'_> {
         cmd.args(["--kill-after=30s", &seconds.to_string()])
             .current_dir(self.driver)
             .env("SCYLLA_DRIVER", self.driver)
-            .env("CONTRACTS_SCYLLA", &exe)
-            .env("PYTHONDONTWRITEBYTECODE", "1")
-            .env("PYTHONPATH", self.verifier);
+            .env("CONTRACTS_SCYLLA", &exe);
         match task {
             Task::KernelControls => {
-                cmd.current_dir(self.verifier).args([
-                    "python3",
-                    "-m",
-                    "unittest",
-                    "-v",
-                    "tests.test_complete_coverage_gate",
-                ]);
+                cmd.arg(&exe)
+                    .args(["scylla", "native", "kernel-controls", "--verifier"])
+                    .arg(self.verifier);
             }
-            Task::Proof(args) => {
-                let adapters = self.verifier.join("cpp_contracts/scylla");
-                cmd.args(["python3", "-u"])
-                    .arg(adapters.join(format!("{}.py", args[0])));
+            Task::Native(args) => {
+                cmd.arg(&exe)
+                    .args(["scylla", "native", &args[0], "--verifier"])
+                    .arg(self.verifier)
+                    .arg("--");
                 for s in &args[1..] {
                     match s.as_str() {
                         "@lock" => cmd.arg(self.verifier.join("environment/toolchain.lock.json")),

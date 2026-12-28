@@ -102,7 +102,7 @@ reload = (dispatch (remap acquire replacement), omega)
 -- suspended calls. A request wrapper is observed separately from its
 -- children. Cancellation cuts a prefix and creates no completion.
 pub data Point : Type 0 where
-  enter charge admit connect connected skippedTarget shard total clock address
+  enter charge admitRequest connect connected skippedTarget shard total clock address
     start span send elapsed succeeded failed latency success feedbackOk
     failure feedbackErr decide error retrying stop increment finish
     requestStart resultOk resultErr timeout requestSuccess requestError returned : Point
@@ -110,9 +110,9 @@ pub data Point : Type 0 where
 abbrev allowed : Point → Point → Bool
 allowed enter charge = true
 allowed enter finish = true
-allowed charge admit = true
-allowed admit finish = true
-allowed admit connect = true
+allowed charge admitRequest = true
+allowed admitRequest finish = true
+allowed admitRequest connect = true
 allowed connect connected = true
 allowed connect skippedTarget = true
 allowed connected shard = true

@@ -115,6 +115,10 @@ fn samples(mut run: impl FnMut(bool) -> Result<String>) -> Result<Value> {
 }
 
 pub(super) fn measure(root: &Path) -> Result<Value> {
+    measure_with_harness(root, crate::assets::ROUTING_COST_RS)
+}
+
+fn measure_with_harness(root: &Path, routing_cost_rs: &str) -> Result<Value> {
     let source = root.join("source");
     let target = root.join("stable");
     let log = File::create_new(root.join("stable.log")).map_err(|e| e.to_string())?;
@@ -166,13 +170,8 @@ pub(super) fn measure(root: &Path) -> Result<Value> {
     // Build and retain both release binaries before starting the timed runs.
     let examples = source.join("scylla/examples");
     fs::create_dir_all(&examples)
-        .and_then(|_| {
-            fs::copy(
-                source.join("contracts/routing_cost.rs"),
-                examples.join("routing_cost.rs"),
-            )
-        })
-        .map_err(|e| format!("copy routing_cost.rs: {e}"))?;
+        .and_then(|_| fs::write(examples.join("routing_cost.rs"), routing_cost_rs))
+        .map_err(|e| format!("write routing_cost.rs: {e}"))?;
     let build = [
         "cargo",
         "+stable",
@@ -318,12 +317,8 @@ pub fn sample_time() -> u64 {
 }
 "#;
         fs::write(source.join("scylla/src/lib.rs"), input).unwrap();
-        fs::write(
-            source.join("contracts/routing_cost.rs"),
-            r#"fn main() { println!("20 {} 42", scylla::sample_time()); }"#,
-        )
-        .unwrap();
-        let result = measure(tmp.path()).unwrap();
+        let harness = r#"fn main() { println!("20 {} 42", scylla::sample_time()); }"#;
+        let result = measure_with_harness(tmp.path(), harness).unwrap();
         let order: Vec<_> = result["observations"]
             .as_array()
             .unwrap()

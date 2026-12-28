@@ -157,8 +157,8 @@ bind rejected next = rejected
 bind paused next = paused
 bind repeat next = repeat
 
-abbrev admit : Check → Check → Transport → Check → Startup → Check → Exit
-admit translation tcp tls options reply register =
+abbrev admitSetup : Check → Check → Transport → Check → Startup → Check → Exit
+admitSetup translation tcp tls options reply register =
   proceed translation (proceed tcp (bind (handshake tls)
     (proceed options (bind (startup reply) (proceed register completed)))))
 
@@ -181,7 +181,7 @@ registration pending = refl
 -- The REGISTER gate is passed by construction on non-control connections.
 -- The options gate denotes SUPPORTED, with a decoder error counted as denial.
 pub before_handoff : (a t : Check) → (tls : Transport) → (o : Check) → (s : Startup) → (r : Check) →
-  ok (admit a t tls o s r) ≡
+  ok (admitSetup a t tls o s r) ≡
     (accepted a && (accepted t && (verified tls && (accepted o && (authorized s && accepted r)))))
 before_handoff a t tls o s r =
   let reg = proceed r completed in
@@ -201,11 +201,11 @@ abbrev handoff : Exit → Check → Exit
 handoff result live = bind result (proceed live completed)
 
 pub usable : (a t : Check) → (tls : Transport) → (o : Check) → (s : Startup) → (r live : Check) →
-  ok (handoff (admit a t tls o s r) live) ≡
+  ok (handoff (admitSetup a t tls o s r) live) ≡
     ((accepted a && (accepted t && (verified tls && (accepted o && (authorized s && accepted r)))))
       && accepted live)
 usable a t tls o s r live =
-  bind_ok (admit a t tls o s r) (proceed live completed) ∙
+  bind_ok (admitSetup a t tls o s r) (proceed live completed) ∙
     ap₂ (λ x y. x && y) (before_handoff a t tls o s r) (registration live)
 
 pub data Owner : Type 0 where
@@ -264,9 +264,9 @@ missing_provider = refl
 pub rejected_peer : (ok (handshake (rustls denied)) ≡ false) ×
   (ok (handshake (openssl passed denied passed)) ≡ false)
 rejected_peer = (refl, refl)
-pub skipped_register : ok (admit passed passed plain passed ready denied) ≡ false
+pub skipped_register : ok (admitSetup passed passed plain passed ready denied) ≡ false
 skipped_register = refl
-pub late_failure : ok (handoff (admit passed passed plain passed ready passed) denied) ≡ false
+pub late_failure : ok (handoff (admitSetup passed passed plain passed ready passed) denied) ≡ false
 late_failure = refl
 pub leaked : closes publish ≡ false
 leaked = refl
