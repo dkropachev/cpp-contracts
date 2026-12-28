@@ -834,6 +834,7 @@ def selected_definition_cursors(clang, tu, source, selected_definitions):
 def _extract(clang, tu, source, translation_unit):
     root = clang.getTranslationUnitCursor(tu.handle)
     entries, excluded, owners = _Entries(), {}, {}
+    seen_references = set()
     macros_by_file = defaultdict(list)
     macro_exclusion = cache(source.exclusion)
     for cursor in clang.children(root):
@@ -867,11 +868,15 @@ def _extract(clang, tu, source, translation_unit):
             if clang.kind(referenced) in FUNCTION_KINDS:
                 physical = clang.location(clang.getCursorLocation(cursor))
                 identifier, usr, _ = _identity(clang, referenced, source)
-                reference = {"id": identifier, "usr": usr, "location": source.location(physical),
-                             "external": bool(source.exclusion(clang.location(clang.getCursorLocation(referenced))["file"]))}
+                location = source.location(physical)
+                external = bool(source.exclusion(clang.location(clang.getCursorLocation(referenced))["file"]))
                 entry = owners[(owner.kind, owner.xdata, *owner.data)]
-                if reference not in entry["references"]:
-                    entry["references"].append(reference)
+                # Match full reference equality within the merged owner, even at shared macro locations.
+                key = (entry["id"], identifier, usr, location["file"], location["line"],
+                       location["column"], location["offset"], external)
+                if key not in seen_references:
+                    seen_references.add(key)
+                    entry["references"].append({"id": identifier, "usr": usr, "location": location, "external": external})
     return entries, excluded
 
 

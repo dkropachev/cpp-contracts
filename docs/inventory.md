@@ -188,6 +188,10 @@ once across the expansion location, spelling location and both range endpoints.
 Each location retains its own line, column and byte offset. Scope checks and
 subsequent declarations resolve their paths independently.
 
+Each function retains references in first-observed order. Repeated observations
+collapse only when the target ID, USR, full expansion location and `external`
+flag match. Different targets at one macro expansion remain distinct.
+
 Exception-specification values follow Clang's `CXCursor_ExceptionSpecificationKind`:
 0 none, 1 dynamic-empty, 2 dynamic, 3 MS-any, 4 basic `noexcept`, 5 computed
 `noexcept`, 6 unevaluated, 7 uninstantiated, 8 unparsed and 9 no-throw; -1 means

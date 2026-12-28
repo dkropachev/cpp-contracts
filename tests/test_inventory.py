@@ -573,6 +573,55 @@ int f(int x) {
         self.assertEqual(reference["location"]["file"], "src/first.cc")
         self.assertEqual(reference["location"]["offset"], code.index("other(x)"))
 
+    def test_extract_keeps_first_reference_per_merged_owner_and_location(self):
+        from cpp_contracts.inventory.extract import _extract
+
+        header = self.root / "src/calls.hh"
+        code = """int a();
+void b();
+#define CALLS b(); a(); b(); auto nested = [] { b(); };
+void f(int x = a());
+inline void f(int x) { a(); CALLS a(); }
+"""
+        header.write_text(code)
+        clang = Clang()
+        for name in ("src/first.cc", "src/second.cc"):
+            file = self.root / name
+            file.write_text('#include "calls.hh"\n')
+            with clang.parse(file, ["-std=c++23"]) as tu:
+                entries, excluded = _extract(clang, tu, SourceContext(self.root, ["."]), name)
+            self.assertEqual(excluded, {})
+            functions = {entry["qualified_name"]: entry for entry in entries.values()}
+            outer = functions["f"]
+            self.assertEqual(len(outer["declarations"]), 2)
+            macro = code.rindex("CALLS")
+            # Clang visits the inherited default argument again on the definition.
+            self.assertEqual([(ref["id"], ref["location"]["offset"]) for ref in outer["references"]], [
+                (functions["a"]["id"], code.index("a())")),
+                (functions["a"]["id"], code.index("a(); CALLS")),
+                (functions["b"]["id"], macro),
+                (functions["a"]["id"], macro),
+                (functions["a"]["id"], code.rindex("a();")),
+            ])
+            nested, = [entry for entry in entries.values() if entry["kind"] == "LambdaCallOperator"]
+            self.assertEqual(nested["references"], [outer["references"][2]])
+
+    def test_extract_keeps_equal_call_offsets_in_different_files(self):
+        from cpp_contracts.inventory.extract import _extract
+
+        for name in ("one.hh", "two.hh"):
+            (self.root / "src" / name).write_text("target();\n")
+        file = self.root / "src/first.cc"
+        file.write_text('void target();\nvoid f() {\n#include "one.hh"\n#include "two.hh"\n}\n')
+        clang = Clang()
+        with clang.parse(file, ["-std=c++23"]) as tu:
+            entries, _ = _extract(clang, tu, SourceContext(self.root, ["."]), "src/first.cc")
+        owner, = [entry for entry in entries.values() if entry["qualified_name"] == "f"]
+        self.assertEqual([ref["location"] for ref in owner["references"]], [
+            {"file": "src/one.hh", "line": 1, "column": 1, "offset": 0},
+            {"file": "src/two.hh", "line": 1, "column": 1, "offset": 0},
+        ])
+
     def test_source_walk_propagates_later_scope_resolution_failure(self):
         file = self.root / "src/first.cc"
         file.write_text("void f() { auto local = [] {}; }\n")
