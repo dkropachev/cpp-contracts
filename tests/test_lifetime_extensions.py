@@ -24,7 +24,7 @@ from cpp_contracts.lifetime.dispatch import (
     validate_dispatch_contract,
 )
 from cpp_contracts.lifetime.rattle import Emit
-from cpp_contracts.lifetime.schema import SCHEMA_VERSION, SEMANTICS, validate
+from cpp_contracts.lifetime.schema import NodeRule, SCHEMA_VERSION, SEMANTICS, validate
 from cpp_contracts.lifetime.target import execute as execute_rattle, parse_program
 from cpp_contracts.lifetime.templates import (
     build_specialization_receipt,
@@ -234,6 +234,44 @@ def _check_correspondence(testcase, report, fn_id, input_values=()):
         testcase.assertEqual(rattle_val, ("num", alg_mem.get(addr, 0)),
                              f"cell {addr} mismatch: rattle={rattle_val} vs algebra={alg_mem.get(addr, 0)}")
     return model, target, alg_mem
+
+
+class LifetimeRoleTests(unittest.TestCase):
+    def test_extension_roles_are_local_to_each_validation(self):
+        b = _Builder()
+        inner = b.node("observe", type_=U64, operand=b.lit(1))
+        outer = b.node("observe", type_=U64, operand=inner)
+        report = _make_report([{"id": "f", "parameters": [], "result_type": U64,
+                                "body": b.scope(b.ret(outer))}])
+        report["semantics"] = "test-observation"
+        visits = []
+
+        def observe(node, *, function, role):
+            visits.append((node["id"], role))
+
+        def check(role):
+            rule = NodeRule("observe", frozenset({"operand"}), {"operand": "expression"},
+                            frozenset({role}), observe)
+            return validate(report, semantics=report["semantics"], node_rules=(rule,))
+
+        self.assertIs(check("expression"), report)
+        with self.assertRaisesRegex(IRError, "^invalid operation for lifetime expression$"):
+            check("statement")
+        self.assertIs(check("expression"), report)
+        self.assertEqual(visits, [(inner["id"], "expression"), (outer["id"], "expression")] * 2)
+
+    def test_builtin_role_error_precedes_duplicate_identity(self):
+        b = _Builder()
+        wrapper = b.node("full-expression", body=b.node("nop"))
+        report = _make_report([{"id": "f", "parameters": [], "result_type": VOID,
+                                "body": b.scope(wrapper)}])
+        self.assertIs(validate(report), report)
+        wrapper["body"] = {**b.lit(1), "id": wrapper["id"]}
+        with self.assertRaisesRegex(IRError, "^invalid operation for lifetime statement$"):
+            validate(report)
+        wrapper["body"] = {**b.node("nop"), "id": wrapper["id"]}
+        with self.assertRaisesRegex(IRError, "^duplicate lifetime node identity$"):
+            validate(report)
 
 
 class TemplateSpecializationTests(unittest.TestCase):

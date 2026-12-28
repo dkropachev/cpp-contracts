@@ -348,9 +348,12 @@ components and supplies no nonvacuous completion evidence.
 `schema.validate(report, semantics=..., schema_version=..., node_rules=...)`
 supports installed additive `NodeRule(operation, fields, children, roles, validate)`
 descriptors. Additional operations require a distinct dialect identity. A rule
-cannot replace a scalar or lifetime operation. Shared validation still checks
-every node's source, type, identity, child role and all ordinary lifetime rules;
-the callback checks only its new operation. The extension identity must bind the
+cannot replace a scalar or lifetime operation. The validator shares the fixed
+sets of built-in operations for each role across calls. It resolves extension
+rules on each call and checks node identities separately for each function.
+Shared validation still checks every node's source, type, child role and all
+ordinary lifetime rules. The callback checks only its new operation.
+The extension identity must bind the
 registry configuration and callback sources. No source JSON selects callbacks.
 `ComponentAdapter.current_implementation(selected_definitions=...)` and component
 generation bind the report's exact explicit supporting-definition selection.

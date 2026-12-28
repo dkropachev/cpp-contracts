@@ -53,6 +53,20 @@ CHILDREN = {**CHILD_FIELDS, "field": {"receiver": "expression"},
             "full-expression": {"body": "statement"},
             "defaulted-body": {"body": "statement"},
             "initialize-field": {"field": "place", "value": "expression?"}}
+_BUILTIN_OPERATIONS_BY_ROLE = {
+    "statement": STATEMENTS | {
+        "construct", "initialize-field", "construct-subobject", "constructor-body",
+        "destructor-body", "record-return", "full-expression", "defaulted-body",
+        "nrvo-body", "nrvo-return", "record-reference-return",
+    },
+    "expression": EXPRESSIONS | {
+        "record-reference", "destroy", "subobject-reference", "record-result",
+        "record-initializer", "materialize-record", "record-argument",
+        "aggregate-initialize", "trivial-copy", "record-alias-call",
+    },
+    "place": PLACES | {"field"},
+    "handler": {"catch"},
+}
 
 
 def implementation_identity():
@@ -195,11 +209,8 @@ def _roles(value, seen, role="statement", function=None, full_expression=False, 
     if not isinstance(value, dict) or not isinstance(value.get("op"), str):
         raise IRError("lifetime child missing node discriminator")
     op = value["op"]
-    allowed = {"statement": STATEMENTS | {"construct", "initialize-field", "construct-subobject", "constructor-body", "destructor-body", "record-return", "full-expression", "defaulted-body", "nrvo-body", "nrvo-return", "record-reference-return"},
-               "expression": EXPRESSIONS | {"record-reference", "destroy", "subobject-reference", "record-result", "record-initializer", "materialize-record", "record-argument", "aggregate-initialize", "trivial-copy", "record-alias-call"},
-               "place": PLACES | {"field"}, "handler": {"catch"}}
     rule = node_rules.get(op)
-    if op not in allowed.get(role, set()) and not (rule and role in rule.roles):
+    if op not in _BUILTIN_OPERATIONS_BY_ROLE.get(role, ()) and not (rule and role in rule.roles):
         raise IRError("invalid operation for lifetime " + role)
     if value["id"] in seen:
         raise IRError("duplicate lifetime node identity")
