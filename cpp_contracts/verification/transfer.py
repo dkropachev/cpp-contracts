@@ -92,6 +92,33 @@ def check_kernel_log(log, kernel, theorem, project):
         raise VerificationError(f"missing or substituted {kernel} receipt")
 
 
+def certificate_digest(folder, proof, project, *, relocated=False):
+    """Check every retained receipt and compare commands independently of the output location."""
+    if set(proof["kernels"]) != {"new", "proved"} or proof["generated"] != _snapshot(folder):
+        raise ValueError("incomplete certificate")
+    receipts = {"antt": proof["elaboration"], **proof["kernels"]}
+    # A moved package may name its old directory in argv and cwd. Read
+    # files only through the caller-selected package directory.
+    cwd = Path(proof["elaboration"]["cwd"]) if relocated else folder
+    if not cwd.is_absolute() or cwd.name != folder.name:
+        raise ValueError("unexpected certificate location")
+    for name, receipt in receipts.items():
+        log = folder / f"{name}.log"
+        if (receipt["status"] != "checked" or receipt["exit_code"] != 0
+                or Path(receipt["log"]) != cwd / log.name or Path(receipt["cwd"]) != cwd
+                or receipt["log_sha256"] != file_hash(log)):
+            raise ValueError(f"missing or stale {name} receipt")
+        if name != "antt":
+            theorem = proof["theorem"] + "_" + name
+            if receipt["theorem"] != theorem:
+                raise ValueError(f"wrong {name} kernel theorem")
+            check_kernel_log(log, name, theorem, project)
+    stable = {k: v for k, v in proof.items() if k not in ("kernels", "elaboration")}
+    stable["commands"] = {k: [arg.replace(str(cwd), "<proof>") for arg in r["command"]]
+                          for k, r in receipts.items()}
+    return canonical_digest(stable)
+
+
 def check_certificate_freshness(report, root):
     receipts = [report["elaboration"], *report["kernels"].values()]
     if (report["generated"] != _snapshot(root)

@@ -164,9 +164,12 @@ def ensure_driver_built(*, toolchain=PINNED_NIGHTLY, driver_manifest=DRIVER_MANI
         raise RustToolError(
             f"failed to build rustc_driver helper under `{toolchain}`:\n{res.stderr.strip()}"
         )
-    # Record exact toolchain pin alongside the driver binary to catch mismatches.
-    stamp_path = tdir / ".cpp-contracts-driver-toolchain"
-    stamp_path.write_text(info["raw_version"] + "\n")
+    # Cargo releases its build lock before we publish the stamp. A second
+    # extractor sharing this target must see either complete version.
+    with tempfile.TemporaryDirectory(dir=tdir) as temp:
+        stamp = Path(temp) / ".cpp-contracts-driver-toolchain"
+        stamp.write_text(info["raw_version"] + "\n")
+        stamp.replace(tdir / stamp.name)
     return binary, info
 
 
@@ -176,9 +179,11 @@ def _verify_driver_toolchain_match(driver_binary, toolchain_info):
     if not binary.is_file():
         raise RustExtractionError(f"rustc_driver binary not found: {binary}")
     stamp_path = binary.parent.parent / ".cpp-contracts-driver-toolchain"
+    if stamp_path.is_symlink() or (stamp_path.exists() and not stamp_path.is_file()):
+        raise RustExtractionError("invalid driver toolchain stamp")
     if stamp_path.is_file():
-        recorded = stamp_path.read_text().strip()
-        if recorded != toolchain_info["raw_version"]:
+        recorded = stamp_path.read_text(errors="replace")
+        if recorded != toolchain_info["raw_version"] + "\n":
             raise RustExtractionError(
                 f"driver/toolchain mismatch: driver was built with `{recorded}`, "
                 f"but active extraction toolchain is `{toolchain_info['raw_version']}`"
@@ -437,6 +442,8 @@ def extract_rust_shared_input(
         "overflow_checks": raw["overflow_checks"],
         "debug_assertions": raw["debug_assertions"],
         "features": raw["features"],
+        "cfg": raw["cfg"],
+        "panic": raw["panic"],
         "no_default_features": bool(no_default_features),
         "mir_stage": raw["mir_stage"],
     }
@@ -516,6 +523,11 @@ def extract_rust_shared_input(
             "cpp_contracts.rust_frontend contract type-checking and MIR lowering",
         ],
         "profiles": profiles_out,
+        # Group replay needs the full source set, but an unrelated edit
+        # must not change the per-function cache configuration.
+        "metadata": {"workspace_sources": canonical_digest({
+            k: v for k, v in source_file_digests.items() if not Path(k).is_absolute()
+        })},
     }
     if any(u["source_receipt"]["cursor_split"] for u in units):
         bundle["trusted_components"].append(
@@ -526,12 +538,12 @@ def extract_rust_shared_input(
             "Rust core atomic word semantics at one linearization point, without cross-thread ordering guarantees"
         )
     if include_uncontracted:
-        bundle["metadata"] = {
+        bundle["metadata"].update({
             "selection": "all-function-bodies",
             "definition_count": len(raw["functions"]),
             "cargo_command": cargo_cmd,
             "rustc_args": raw["rustc_args"],
-        }
+        })
     return validate_shared_input(bundle)
 
 

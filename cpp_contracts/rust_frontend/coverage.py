@@ -106,11 +106,12 @@ def _capture(raw, root, target, info):
     }
 
 
-def _build(root, manifest, targets, profile, features, defaults, env, info, frontend, work, incremental, unit_graph):
+def _build(root, manifest, targets, profile, features, defaults, env, info, frontend, work, incremental,
+           unit_graph, prime_incremental):
     target = work / "target"
     command = library_command(manifest, target, [t["package"] for t in targets.values()],
                               profile, features, defaults)
-    if incremental:
+    if incremental and prime_incremental:
         # Prime a private Cargo target. Force fresh wrapper observations without
         # deleting rustc's incremental state or touching any workspace source.
         prime = subprocess.run(command, cwd=root, text=True, capture_output=True, env={
@@ -332,7 +333,7 @@ def inventory_workspace(manifest_path, *, packages, features=(), no_default_feat
 
 
 def _inventory(manifest_path, packages, features, no_default_features, dispatch, requested, *,
-               exit_roots=(), incremental=False, unit_graph=False):
+               exit_roots=(), incremental=False, unit_graph=False, prime_incremental=True):
     features = sorted(set(features))
     manifest = Path(manifest_path).resolve(strict=True)
     metadata = _cargo_metadata(manifest, PINNED_NIGHTLY)
@@ -364,7 +365,8 @@ def _inventory(manifest_path, packages, features, no_default_features, dispatch,
         work.mkdir(parents=True)
         try:
             profiles.append(_build(root, manifest, targets, profile, features,
-                                   not no_default_features, env, info, frontend, work, incremental, unit_graph))
+                                   not no_default_features, env, info, frontend, work, incremental,
+                                   unit_graph, prime_incremental))
         finally:
             shutil.rmtree(work)
     if (revision, dirty) != _git_state(root) or any(

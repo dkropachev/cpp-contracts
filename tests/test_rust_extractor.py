@@ -19,6 +19,7 @@ from cpp_contracts.rust_frontend import (
     ensure_driver_built,
     extract_rust_shared_input,
 )
+from cpp_contracts.rust_frontend.extract import _verify_driver_toolchain_match
 from cpp_contracts.rust_frontend.inventory import inventory_rust
 from cpp_contracts.shared.scalar import SharedUnsupported, check_unit_supported, generate_from_unit
 from cpp_contracts.shared.schema import validate_shared_input
@@ -32,6 +33,23 @@ class RustExtractorTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.driver_bin, cls.tc_info = ensure_driver_built(toolchain=PINNED_NIGHTLY)
+
+    def test_toolchain_stamp_publication_keeps_open_readers_consistent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp)
+            stamp = target / ".cpp-contracts-driver-toolchain"
+            stamp.write_text("previous version\n")
+            # This reader has opened the old file before Cargo completes.
+            # It must keep seeing the old bytes after the publication.
+            with stamp.open() as reader:
+                binary, info = ensure_driver_built(target_dir=target)
+                self.assertEqual(reader.read(), "previous version\n")
+            self.assertEqual(stamp.read_text(), info["raw_version"] + "\n")
+            _verify_driver_toolchain_match(binary, info)
+            for invalid in (b"", b"other nightly\n", b"\xff"):
+                stamp.write_bytes(invalid)
+                with self.assertRaisesRegex(RustExtractionError, "driver/toolchain mismatch"):
+                    _verify_driver_toolchain_match(binary, info)
 
     def test_checked_targets_use_initial_capture_and_recheck_dependency_with_restored_mtime(self):
         with tempfile.TemporaryDirectory() as tmp:
