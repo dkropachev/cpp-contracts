@@ -130,6 +130,35 @@ def _function_obligation_locations(profile_id, function):
     return locations
 
 
+def _dependency_lookup(profile, companion, collection, id_key):
+    """Index a profile on first use, after the proof row has been validated."""
+    by_target = None
+
+    def entries():
+        for source in (companion or {}).get("profiles", []):
+            if source.get("id") == profile["id"]:
+                yield from source.get(collection, [])
+
+    def lookup(function):
+        nonlocal by_target
+        target = function.get("target_id")
+        if len(profile["functions"]) == 1 or not isinstance(target, str):
+            # A single query needs no index. Preserve equality and conditional
+            # target_id access for unhashable or missing historical identities.
+            matches = [entry for entry in entries() if entry.get(id_key) == function["target_id"]]
+            return matches[0] if len(matches) == 1 else None
+        if by_target is None:
+            by_target = {}
+            for entry in entries():
+                key = entry.get(id_key)
+                if isinstance(key, str):
+                    # Even a stale duplicate makes the identity ambiguous.
+                    by_target[key] = None if key in by_target else entry
+        return by_target.get(target)
+
+    return lookup
+
+
 def overview(report, ir=None, shared_input=None):
     kind = report.get("kind")
     versions = {1, 2, 4, 5, 6} if kind == "verification-ir" else {1}
@@ -475,6 +504,10 @@ def overview(report, ir=None, shared_input=None):
                 row["proof_outcomes"] = {outcome: 0 for outcome in OUTCOMES}
                 row["annotations"] = {"pending": 0, "ready": 0}
                 row["functions"] = []
+                if kind == "shared-verification-report":
+                    lookup = _dependency_lookup(profile, shared_input, "units", "target_id")
+                else:
+                    lookup = _dependency_lookup(profile, ir, "functions", "id")
                 for function in functions:
                     outcome, annotation = function.get("outcome"), function.get("annotation_status")
                     if outcome not in OUTCOMES or annotation not in {"pending", "ready"}:
@@ -504,41 +537,33 @@ def overview(report, ir=None, shared_input=None):
                     )
                     if "evidence_stages" in function:
                         detail["evidence_stages"] = function["evidence_stages"]
+                    candidate = lookup(function)
                     if kind == "shared-verification-report":
-                        unit_candidates = [
-                            u for p in (shared_input or {}).get("profiles", []) if p.get("id") == profile["id"]
-                            for u in p.get("units", []) if u.get("target_id") == function["target_id"]
-                        ]
                         binding_fresh = binding.get("freshness") if isinstance(binding.get("freshness"), dict) else {}
                         unit_fresh = (
-                            unit_candidates[0].get("freshness")
-                            if len(unit_candidates) == 1 and isinstance(unit_candidates[0].get("freshness"), dict)
+                            candidate.get("freshness")
+                            if candidate is not None and isinstance(candidate.get("freshness"), dict)
                             else {}
                         )
-                        if (
-                            len(unit_candidates) == 1
+                        fresh = (
+                            candidate is not None
                             and _is_hex64(binding.get("unit_fingerprint"))
-                            and unit_candidates[0].get("unit_fingerprint") == binding["unit_fingerprint"]
+                            and candidate.get("unit_fingerprint") == binding["unit_fingerprint"]
                             and all(
                                 _is_hex64(binding_fresh.get(key)) and unit_fresh.get(key) == binding_fresh[key]
                                 for key in ("source_fingerprint", "dependency_fingerprint", "ir_fingerprint")
                             )
-                        ):
-                            detail.update(
-                                dependency_status=unit_candidates[0].get("closure_status"),
-                                dependencies=unit_candidates[0].get("dependencies", []),
-                            )
-                        else:
-                            detail.update(dependency_status="not-recorded", dependencies=[])
+                        )
                     else:
-                        candidates = [f for p in (ir or {}).get("profiles", []) if p.get("id") == profile["id"]
-                                      for f in p.get("functions", []) if f.get("id") == function["target_id"]]
-                        if len(candidates) == 1 and all(_is_hex64(binding.get(key)) and candidates[0].get(key) == binding[key]
-                            for key in ("source_fingerprint", "dependency_fingerprint", "ir_fingerprint")):
-                            detail.update(dependency_status=candidates[0].get("closure_status"),
-                                          dependencies=candidates[0].get("dependencies", []))
-                        else:
-                            detail.update(dependency_status="not-recorded", dependencies=[])
+                        fresh = candidate is not None and all(
+                            _is_hex64(binding.get(key)) and candidate.get(key) == binding[key]
+                            for key in ("source_fingerprint", "dependency_fingerprint", "ir_fingerprint")
+                        )
+                    if fresh:
+                        detail.update(dependency_status=candidate.get("closure_status"),
+                                      dependencies=candidate.get("dependencies", []))
+                    else:
+                        detail.update(dependency_status="not-recorded", dependencies=[])
                     row["functions"].append(detail)
         result["profiles"].append(row)
     partition = _profile_partition(result["profiles"], coverage_mode=(kind == "annotation-coverage"))

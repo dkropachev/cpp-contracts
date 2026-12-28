@@ -546,9 +546,11 @@ shows separate annotation/proof counts and explicit profile statuses,
 coverage/baseline summaries, incremental cache/metrics counts when present,
 then each target's source/revision, outcome, assumptions, dependency closure,
 check statuses and generated obligation paths. The JSON preserves the complete
-underlying artifacts. Missing matching IR or shared-input dependency evidence is
-labelled `not-recorded`; display does not manufacture a closure claim. Digests
-establish identities, not semantic proofs.
+underlying artifacts. The report shows a dependency closure only when exactly
+one IR function or shared-input unit matches the profile and target IDs and its
+source, dependency and IR fingerprints match the proof binding. Shared units
+also require a matching unit fingerprint. Missing, ambiguous or stale evidence
+is labelled `not-recorded`. Digests establish identities, not semantic proofs.
 
 ## Bounded PR regressions and manual full verification
 

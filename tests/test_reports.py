@@ -180,6 +180,71 @@ class HistoricalReportTests(unittest.TestCase):
                 self.assertEqual(function['dependency_status'], 'extracted' if joined else 'not-recorded')
                 self.assertEqual(function['dependencies'], ['internal'] if joined else [])
 
+    def test_dependency_lookup_scans_once_and_requires_unique_targets_per_profile(self):
+        class CountedEntries(list):
+            scans = 0
+
+            def __iter__(self):
+                self.scans += 1
+                return super().__iter__()
+
+        fresh = dict.fromkeys(('source_fingerprint', 'dependency_fingerprint', 'ir_fingerprint'), 'a' * 64)
+        for kind, argument, collection, key in (
+            ('checked-verification', 'ir', 'functions', 'id'),
+            ('source-contract-assessment', 'ir', 'functions', 'id'),
+            ('shared-verification-report', 'shared_input', 'units', 'target_id'),
+        ):
+            with self.subTest(kind=kind):
+                binding = {'unit_fingerprint': 'b' * 64, 'freshness': fresh} if argument == 'shared_input' else fresh
+                unique = {key: 'one', 'closure_status': 'extracted', 'dependencies': ['first', 'second'], **binding}
+                duplicate = {**unique, key: 'twice'}
+                triple = {**unique, key: 'three'}
+                entries = CountedEntries([triple, duplicate, unique, triple, triple])
+                companion = {'profiles': [
+                    {'id': 'p', collection: entries},
+                    {'id': 'q', collection: [{**unique, 'dependencies': ['other']}]},
+                    {'id': 'p', collection: [{key: 'twice'}]},  # Stale but still ambiguous.
+                    {'id': 'unused', collection: None},
+                ]}
+                targets = ['one', 'three', 'twice', 'absent', 'one', 'one']
+                functions = [{'target_id': target, 'outcome': 'unproved', 'annotation_status': 'ready',
+                              'binding': binding, 'evidence_stages': [i]} for i, target in enumerate(targets)]
+                functions[-2]['binding'] = {}  # Each occurrence needs its own freshness check.
+                proof = {'schema_version': 1, 'kind': kind, 'profiles': [
+                    {'id': 'p', 'status': 'checked', 'functions': functions},
+                    {'id': 'q', 'status': 'checked', 'functions': functions[:1]},
+                ]}
+                first, second = overview(proof, **{argument: companion})['profiles']
+                self.assertEqual([f['target_id'] for f in first['functions']], targets)
+                self.assertEqual([f['evidence_stages'] for f in first['functions']], [[i] for i in range(len(targets))])
+                joined = ('extracted', ['first', 'second'])
+                missing = ('not-recorded', [])
+                self.assertEqual([(f['dependency_status'], f['dependencies']) for f in first['functions']],
+                                 [joined, missing, missing, missing, missing, joined])
+                self.assertEqual(second['functions'][0]['dependencies'], ['other'])
+                self.assertEqual(entries.scans, 1)
+
+    def test_dependency_lookup_preserves_non_string_and_missing_target_behavior(self):
+        from cpp_contracts.runs import RunError
+
+        binding = dict.fromkeys(('source_fingerprint', 'dependency_fingerprint', 'ir_fingerprint'), 'a' * 64)
+        entry = {'id': ['target'], 'closure_status': 'extracted', 'dependencies': ['internal'], **binding}
+        ir = {'profiles': [{'id': 'p', 'functions': [entry]}]}
+        function = {'outcome': 'unproved', 'annotation_status': 'ready', 'binding': binding}
+        functions = [{**function, 'target_id': 'other'}, {**function, 'target_id': ['target']}]
+        proof = {'schema_version': 1, 'kind': 'checked-verification',
+                 'profiles': [{'id': 'p', 'status': 'checked', 'functions': functions}]}
+        rows = overview(proof, ir)['profiles'][0]['functions']
+        self.assertEqual([row['dependencies'] for row in rows], [[], ['internal']])
+        functions.append(function)
+        self.assertEqual(overview(proof)['profiles'][0]['functions'][-1]['dependency_status'], 'not-recorded')
+        with self.assertRaisesRegex(KeyError, 'target_id'):
+            overview(proof, ir)
+        ir['profiles'][0]['functions'] = [None]
+        functions[0]['outcome'] = 'invalid'
+        with self.assertRaisesRegex(RunError, 'unknown proof outcome'):
+            overview(proof, ir)
+
     def test_legacy_ir_metadata_and_function_identities_are_checked(self):
         for version in (1, 2):
             original = {'schema_version': version, 'kind': 'verification-ir', 'semantics': 'historical',
