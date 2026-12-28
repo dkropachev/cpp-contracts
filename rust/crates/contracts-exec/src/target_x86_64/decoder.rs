@@ -960,9 +960,13 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
             };
             make("mov", vec![dst, imm], default_bits, None, "x86-64", cur.pos)
         }
-        // Group 2 shifts: C0 (r/m8, imm8), C1 (r/m, imm8), D0/D1 (by 1)
-        0xC0 | 0xC1 | 0xD0 | 0xD1 => {
-            let bits = if op == 0xC0 || op == 0xD0 { 8 } else { default_bits };
+        // Group 2 shifts: C0 (r/m8, imm8), C1 (r/m, imm8), D0/D1 (by 1), D2/D3 (by CL)
+        0xC0 | 0xC1 | 0xD0 | 0xD1 | 0xD2 | 0xD3 => {
+            let bits = if matches!(op, 0xC0 | 0xD0 | 0xD2) {
+                8
+            } else {
+                default_bits
+            };
             let (reg, rm) = decode_modrm(cur, 0, rex_x, rex_b, has_rex, bits, bits, start)?;
             let mnem = match reg & 0x7 {
                 4 => "shl",
@@ -976,12 +980,21 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
                     });
                 }
             };
-            let cnt = if op == 0xC0 || op == 0xC1 {
-                cur.u8()? as i128
+            let shift_op = if op == 0xD2 || op == 0xD3 {
+                reg_op(1, 8, false, start)?
             } else {
-                1
+                let cnt = if op == 0xC0 || op == 0xC1 {
+                    cur.u8()? as i128
+                } else {
+                    1
+                };
+                Operand::Imm {
+                    value: cnt,
+                    bits: 8,
+                    signed: false,
+                }
             };
-            make(mnem, vec![rm, Operand::Imm { value: cnt, bits: 8, signed: false }], bits, None, "x86-64", cur.pos)
+            make(mnem, vec![rm, shift_op], bits, None, "x86-64", cur.pos)
         }
         // `ret`: C3
         0xC3 => make("ret", vec![], 0, None, "x86-64", cur.pos),
@@ -1073,7 +1086,7 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
                 cur.pos,
             )
         }
-        // Group 3: F6 (8-bit), F7 (16/32/64-bit) — test(/0,/1), not(/2), neg(/3)
+        // Group 3: F6 (8-bit), F7 (16/32/64-bit) — test(/0,/1), not(/2), neg(/3), mul(/4), imul(/5), div(/6), idiv(/7)
         0xF6 | 0xF7 => {
             let bits = if op == 0xF6 { 8 } else { default_bits };
             let (reg, rm) = decode_modrm(cur, 0, rex_x, rex_b, has_rex, bits, bits, start)?;
@@ -1090,6 +1103,10 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
                 }
                 2 => make("not", vec![rm], bits, None, "x86-64", cur.pos),
                 3 => make("neg", vec![rm], bits, None, "x86-64", cur.pos),
+                4 => make("mul", vec![rm], bits, None, "x86-64", cur.pos),
+                5 => make("imul", vec![rm], bits, None, "x86-64", cur.pos),
+                6 => make("div", vec![rm], bits, None, "x86-64", cur.pos),
+                7 => make("idiv", vec![rm], bits, None, "x86-64", cur.pos),
                 other => Err(ExecError::Decode {
                     offset: start,
                     message: format!("unsupported Group 3 opcode 0x{op:02x} /{other}"),
