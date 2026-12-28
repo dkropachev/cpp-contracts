@@ -1,0 +1,944 @@
+//! Sound cross-header & intra-header conservative dependency widening using
+//! `contracts-sidecar::includes` and `contracts-sidecar::parser`.
+//!
+//! Guarantees enforced fail-closed:
+//! 1. **Cross-header widening**: folds EVERY transitively included selected
+//!    header's `(source_sha256, sidecar_sha256)` AND ALL repo-contained
+//!    non-selected transitive `#include` headers' `(relpath, sha256)` into
+//!    `transitive_headers_sha256` and `dependency_fingerprint`.
+//! 2. **Per-profile dependency computation**: computes dependencies per active
+//!    profile (never overwriting Dev/Release deps with `#229` Debug-stub
+//!    variants) and enforces cross-file `(target_id, profile)` disjointness
+//!    across all selected sources.
+//! 3. **Intra-header widening**: conservatively widens from edited class
+//!    methods to same-header callers, free-function combinators (e.g.
+//!    `with_gate`), lambdas, nested classes, and derived classes.
+//! 4. **Zero silent internal axioms**: `used_as_axiom` is ALWAYS `false`.
+
+use contracts_schema::{
+    canonical_json_sha256, is_normalized_relpath, read_regular_bytes, read_regular_to_string,
+    reject_symlink_ancestors, sha256_bytes, strict_contained_path,
+};
+use contracts_sidecar::{
+    parse_sidecar_str, trace_transitive_includes, PinnedHeader, SidecarFile, TargetBlock,
+};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::Path;
+use std::sync::OnceLock;
+
+use crate::error::IncrementalError;
+
+/// Single internal or unresolved dependency edge for a verification target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DependencyEdge {
+    pub target_id: String,
+    pub qualified_name: String,
+    pub kind: String,
+    pub status: String,
+    pub used_as_axiom: bool,
+}
+
+/// Complete dependency closure and freshness digests for one `(profile_id, target_id)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetDependencyClosure {
+    pub profile_id: String,
+    pub target_id: String,
+    pub qualified_name: String,
+    pub source_relpath: String,
+    pub sidecar_relpath: String,
+    pub source_sha256: String,
+    pub sidecar_sha256: String,
+    pub preamble_sha256: String,
+    pub block_sha256: String,
+    pub transitive_headers_sha256: String,
+    pub dependency_fingerprint: String,
+    pub transitive_selected_includes: Vec<String>,
+    pub transitive_all_headers: Vec<PinnedHeader>,
+    pub dependencies: Vec<DependencyEdge>,
+    pub closure_complete: bool,
+}
+
+/// Per-profile forward/reverse dependency graph and target closures.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileDependencyGraph {
+    pub profile_id: String,
+    /// Caller `target_id` -> sorted callee `target_id`s.
+    pub forward: BTreeMap<String, Vec<String>>,
+    /// Callee `target_id` -> sorted caller `target_id`s.
+    pub reverse: BTreeMap<String, Vec<String>>,
+    /// Per-target closure keyed by `target_id`.
+    pub targets: BTreeMap<String, TargetDependencyClosure>,
+}
+
+/// Parsed source + sidecar pair with pinned digests and transitive includes.
+#[derive(Debug, Clone)]
+pub struct ParsedSourceUnit {
+    pub source_relpath: String,
+    pub sidecar_relpath: String,
+    pub source_sha256: String,
+    pub sidecar_sha256: String,
+    pub source_size_bytes: u64,
+    pub sidecar_size_bytes: u64,
+    pub source_text: String,
+    pub sidecar: SidecarFile,
+    pub transitive_selected_includes: Vec<String>,
+    pub transitive_all_headers: Vec<PinnedHeader>,
+    pub transitive_headers_sha256: String,
+}
+
+fn dot_method_call_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\b[A-Za-z_][A-Za-z0-9_]*(?:\.|->)([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^()>;]*>)?\s*\(")
+            .unwrap()
+    })
+}
+
+fn ident_call_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^()>;{}\n]*>)?\s*\(").unwrap()
+    })
+}
+
+fn class_inherit_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\b(?:class|struct)\s+([A-Za-z_][A-Za-z0-9_]*)\s*:\s*([^{;]+)\{").unwrap()
+    })
+}
+
+fn ident_word_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"[A-Za-z_][A-Za-z0-9_]*").unwrap())
+}
+
+fn method_short_name(qualified_name: &str) -> &str {
+    let stem = qualified_name.split('(').next().unwrap_or("").trim();
+    match stem.rsplit_once("::") {
+        Some((_, short)) => short,
+        None => stem,
+    }
+}
+
+fn owner_class_prefix(qualified_name: &str) -> &str {
+    let stem = qualified_name.split('(').next().unwrap_or("").trim();
+    match stem.rsplit_once("::") {
+        Some((prefix, _)) => prefix,
+        None => "",
+    }
+}
+
+fn is_namespace_only_prefix(prefix: &str) -> bool {
+    matches!(
+        prefix,
+        "" | "seastar" | "seastar::internal" | "seastar::compat" | "seastar::memory"
+    )
+}
+
+/// Extract brace-balanced C++ function body starting near byte `offset`.
+fn extract_cpp_body_slice(src_text: &str, offset: usize) -> &str {
+    const MAX_SCAN: usize = 16_384;
+    if offset >= src_text.len() || !src_text.is_char_boundary(offset) {
+        return "";
+    }
+    let bytes = src_text.as_bytes();
+    let end_limit = (offset + MAX_SCAN).min(bytes.len());
+    let mut i = offset;
+    let mut depth = 0usize;
+    let mut started = false;
+    let mut start_idx = offset;
+
+    while i < end_limit {
+        let ch = bytes[i];
+        let nxt = if i + 1 < end_limit { bytes[i + 1] } else { 0 };
+
+        // Line comment
+        if ch == b'/' && nxt == b'/' {
+            i += 2;
+            while i < end_limit && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment
+        if ch == b'/' && nxt == b'*' {
+            i += 2;
+            while i + 1 < end_limit && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(end_limit);
+            continue;
+        }
+        // C++14 numeric digit separator (e.g. `1'000'000`, `0xFF'FF`), excluding `u8'a'`.
+        if ch == b'\'' {
+            let is_u8_char_prefix = i >= 2
+                && bytes[i - 2] == b'u'
+                && bytes[i - 1] == b'8'
+                && (i == 2 || !(bytes[i - 3].is_ascii_alphanumeric() || bytes[i - 3] == b'_'));
+            if !is_u8_char_prefix
+                && i > 0
+                && i + 1 < end_limit
+                && bytes[i - 1].is_ascii_hexdigit()
+                && bytes[i + 1].is_ascii_hexdigit()
+            {
+                i += 1;
+                continue;
+            }
+        }
+        // String or char literal
+        if ch == b'"' || ch == b'\'' {
+            let quote = ch;
+            i += 1;
+            while i < end_limit {
+                if bytes[i] == b'\\' {
+                    i = (i + 2).min(end_limit);
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+
+        if !started {
+            if ch == b';' {
+                let end = i + 1;
+                if src_text.is_char_boundary(end) {
+                    return &src_text[offset..end];
+                }
+                return "";
+            }
+            if ch == b'{' {
+                started = true;
+                start_idx = i;
+                depth = 1;
+            }
+        } else if ch == b'{' {
+            depth += 1;
+        } else if ch == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                let end = i + 1;
+                if src_text.is_char_boundary(start_idx) && src_text.is_char_boundary(end) {
+                    return &src_text[start_idx..end];
+                }
+                return "";
+            }
+        }
+        i += 1;
+    }
+
+    let mut safe_end = end_limit;
+    while safe_end > offset && !src_text.is_char_boundary(safe_end) {
+        safe_end -= 1;
+    }
+    &src_text[offset..safe_end]
+}
+
+/// Map unqualified derived class name -> set of unqualified base class names in a header.
+fn extract_class_inheritance(src_text: &str) -> BTreeMap<String, BTreeSet<String>> {
+    let mut inherits: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for cap in class_inherit_re().captures_iter(src_text) {
+        let cls_name = cap[1].to_string();
+        let base_clause = &cap[2];
+        let mut bases = BTreeSet::new();
+        for part in base_clause.split(',') {
+            let tokens: Vec<&str> = ident_word_re()
+                .find_iter(part)
+                .map(|m| m.as_str())
+                .filter(|tok| {
+                    !matches!(
+                        *tok,
+                        "public" | "private" | "protected" | "virtual" | "seastar" | "internal"
+                    )
+                })
+                .collect();
+            if let Some(last) = tokens.last() {
+                bases.insert((*last).to_string());
+            }
+        }
+        if !bases.is_empty() {
+            inherits.entry(cls_name).or_default().extend(bases);
+        }
+    }
+    inherits
+}
+
+fn contains_class_reference(searchable: &str, cls_short: &str) -> bool {
+    if cls_short.is_empty() {
+        return false;
+    }
+    let snake_suffix = format!("_{}", cls_short.to_ascii_lowercase());
+    if searchable.to_ascii_lowercase().contains(&snake_suffix) {
+        return true;
+    }
+    // Whole-word identifier match (non-alphanumeric boundaries)
+    let bytes = searchable.as_bytes();
+    let needle = cls_short.as_bytes();
+    let mut pos = 0usize;
+    while let Some(rel) = searchable[pos..].find(cls_short) {
+        let start = pos + rel;
+        let end = start + needle.len();
+        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            return true;
+        }
+        pos = start + 1;
+    }
+    false
+}
+
+/// Load and parse all selected source/sidecar pairs, enforce cross-file
+/// `(target_id, profile)` disjointness, and trace all repo-contained transitive
+/// `#include` headers fail-closed.
+pub fn parse_and_pin_selected_sources(
+    repo_root: &Path,
+    selected_sources: &[String],
+    include_dirs: &[String],
+) -> Result<BTreeMap<String, ParsedSourceUnit>, IncrementalError> {
+    reject_symlink_ancestors(repo_root, None)?;
+    let root_meta = fs::symlink_metadata(repo_root).map_err(|source| IncrementalError::Io {
+        path: repo_root.to_path_buf(),
+        source,
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(IncrementalError::Integrity(format!(
+            "repository root `{}` must be a regular non-symlink directory",
+            repo_root.display()
+        )));
+    }
+    if selected_sources.is_empty() {
+        return Err(IncrementalError::Validation(
+            "selected_sources must contain at least one source path".to_string(),
+        ));
+    }
+
+    let mut selected_set = BTreeSet::new();
+    for rel in selected_sources {
+        if !is_normalized_relpath(rel) {
+            return Err(IncrementalError::Integrity(format!(
+                "source path `{rel}` must be a normalized repository-relative path"
+            )));
+        }
+        if !selected_set.insert(rel.clone()) {
+            return Err(IncrementalError::Validation(format!(
+                "duplicate source path `{rel}` in selected_sources"
+            )));
+        }
+    }
+
+    // Track cross-file (target_id, profile) ownership:
+    // None = unscoped (claims all profiles), Some(set) = profile-scoped (#229).
+    let mut seen_profiles_across_files: BTreeMap<String, Option<BTreeSet<String>>> = BTreeMap::new();
+    let mut seen_sidecar_by_tid: BTreeMap<String, String> = BTreeMap::new();
+
+    // First pass: parse all selected sources & sidecars and enforce cross-file disjointness.
+    struct RawParsed {
+        source_relpath: String,
+        sidecar_relpath: String,
+        source_sha256: String,
+        sidecar_sha256: String,
+        source_size_bytes: u64,
+        sidecar_size_bytes: u64,
+        source_text: String,
+        sidecar: SidecarFile,
+        transitive_all_headers: Vec<PinnedHeader>,
+    }
+
+    let mut raw_map: BTreeMap<String, RawParsed> = BTreeMap::new();
+
+    for rel in &selected_set {
+        let src_path = strict_contained_path(repo_root, rel)?;
+        let src_bytes = read_regular_bytes(&src_path)?;
+        let src_sha = sha256_bytes(&src_bytes);
+        let src_text = String::from_utf8_lossy(&src_bytes).into_owned();
+
+        let sidecar_rel = format!("{rel}.contracts.hpp");
+        let sc_path = strict_contained_path(repo_root, &sidecar_rel)?;
+        let sc_text = read_regular_to_string(&sc_path)?;
+        let sc_bytes_len = sc_text.len() as u64;
+        let sc_sha = sha256_bytes(sc_text.as_bytes());
+        let sidecar = parse_sidecar_str(&sidecar_rel, &sc_text, Some(rel))?;
+
+        // Enforce cross-file (target_id, profile) disjointness across ALL selected files!
+        for tgt in &sidecar.target_blocks {
+            let tid = &tgt.bind.id;
+            let cur_profiles: Option<BTreeSet<String>> = if tgt.effective_profiles.is_empty() {
+                None
+            } else {
+                Some(tgt.effective_profiles.iter().cloned().collect())
+            };
+
+            if let Some(prev_profiles) = seen_profiles_across_files.get_mut(tid) {
+                let prev_file = seen_sidecar_by_tid
+                    .get(tid)
+                    .map(String::as_str)
+                    .unwrap_or("<unknown>");
+                let overlaps = match (&prev_profiles, &cur_profiles) {
+                    (None, _) | (_, None) => true,
+                    (Some(p), Some(c)) => !p.is_disjoint(c),
+                };
+                if overlaps {
+                    return Err(IncrementalError::Integrity(format!(
+                        "{sidecar_rel}: overlapping duplicate target_id `{tid}` across files (previously bound in `{prev_file}`)"
+                    )));
+                }
+                if let (Some(p), Some(c)) = (prev_profiles.as_mut(), &cur_profiles) {
+                    p.extend(c.iter().cloned());
+                }
+            } else {
+                seen_profiles_across_files.insert(tid.clone(), cur_profiles);
+                seen_sidecar_by_tid.insert(tid.clone(), sidecar_rel.clone());
+            }
+        }
+
+        // Trace ALL repo-contained transitive #include headers fail-closed.
+        let inc_res = trace_transitive_includes(repo_root, rel, include_dirs)?;
+
+        raw_map.insert(
+            rel.clone(),
+            RawParsed {
+                source_relpath: rel.clone(),
+                sidecar_relpath: sidecar_rel,
+                source_sha256: src_sha,
+                sidecar_sha256: sc_sha,
+                source_size_bytes: src_bytes.len() as u64,
+                sidecar_size_bytes: sc_bytes_len,
+                source_text: src_text,
+                sidecar,
+                transitive_all_headers: inc_res.headers,
+            },
+        );
+    }
+
+    // Second pass: compute selected transitive includes and combined transitive_headers_sha256
+    // folding EVERY transitively included selected header's (source_sha256, sidecar_sha256)
+    // AND EVERY repo-contained transitive header's (relpath, sha256).
+    let mut out = BTreeMap::new();
+    for (rel, raw) in &raw_map {
+        let mut selected_incs: Vec<String> = raw
+            .transitive_all_headers
+            .iter()
+            .filter(|h| h.relpath != *rel && selected_set.contains(&h.relpath))
+            .map(|h| h.relpath.clone())
+            .collect();
+        selected_incs.sort();
+        selected_incs.dedup();
+
+        let selected_digests: Vec<serde_json::Value> = selected_incs
+            .iter()
+            .map(|inc_rel| {
+                let inc_raw = &raw_map[inc_rel];
+                json!({
+                    "path": inc_rel,
+                    "source_sha256": inc_raw.source_sha256,
+                    "sidecar_sha256": inc_raw.sidecar_sha256,
+                })
+            })
+            .collect();
+        let all_header_digests: Vec<serde_json::Value> = raw
+            .transitive_all_headers
+            .iter()
+            .map(|h| {
+                json!({
+                    "path": h.relpath,
+                    "sha256": h.sha256,
+                })
+            })
+            .collect();
+        let transitive_headers_sha256 = canonical_json_sha256(&json!({
+            "selected": selected_digests,
+            "all_headers": all_header_digests,
+        }))?;
+
+        out.insert(
+            rel.clone(),
+            ParsedSourceUnit {
+                source_relpath: raw.source_relpath.clone(),
+                sidecar_relpath: raw.sidecar_relpath.clone(),
+                source_sha256: raw.source_sha256.clone(),
+                sidecar_sha256: raw.sidecar_sha256.clone(),
+                source_size_bytes: raw.source_size_bytes,
+                sidecar_size_bytes: raw.sidecar_size_bytes,
+                source_text: raw.source_text.clone(),
+                sidecar: raw.sidecar.clone(),
+                transitive_selected_includes: selected_incs,
+                transitive_all_headers: raw.transitive_all_headers.clone(),
+                transitive_headers_sha256,
+            },
+        );
+    }
+
+    Ok(out)
+}
+
+/// Compute per-profile dependency graphs and conservative cross-header +
+/// intra-header widening closures from already-pinned sources.
+pub fn compute_profile_dependencies_from_pinned(
+    pinned_sources: &BTreeMap<String, ParsedSourceUnit>,
+    profile_ids: &[String],
+    incomplete_closure_targets: &BTreeSet<String>,
+) -> Result<BTreeMap<String, ProfileDependencyGraph>, IncrementalError> {
+    if profile_ids.is_empty() {
+        return Err(IncrementalError::Validation(
+            "at least one profile_id is required".to_string(),
+        ));
+    }
+    let mut seen_pids = BTreeSet::new();
+    for pid in profile_ids {
+        if pid.trim().is_empty() {
+            return Err(IncrementalError::Validation(
+                "profile_id must be non-empty".to_string(),
+            ));
+        }
+        if !seen_pids.insert(pid.clone()) {
+            return Err(IncrementalError::Validation(format!(
+                "duplicate profile_id `{pid}`"
+            )));
+        }
+    }
+
+    let mut graphs = BTreeMap::new();
+
+    for pid in profile_ids {
+        // Filter active targets per file for THIS profile ONLY (preserving #229 disjoint variants!).
+        let mut active_by_file: BTreeMap<String, Vec<&TargetBlock>> = BTreeMap::new();
+        let mut anchor_by_file: BTreeMap<String, &TargetBlock> = BTreeMap::new();
+
+        for (rel, unit) in pinned_sources {
+            let active: Vec<&TargetBlock> = unit
+                .sidecar
+                .target_blocks
+                .iter()
+                .filter(|t| {
+                    t.effective_profiles.is_empty()
+                        || t.effective_profiles.iter().any(|p| p == pid)
+                })
+                .collect();
+            if let Some(anchor) = active
+                .iter()
+                .copied()
+                .min_by(|a, b| (&a.qualified_name, &a.bind.id).cmp(&(&b.qualified_name, &b.bind.id)))
+            {
+                anchor_by_file.insert(rel.clone(), anchor);
+            }
+            active_by_file.insert(rel.clone(), active);
+        }
+
+        let mut forward: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut reverse: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut closures: BTreeMap<String, TargetDependencyClosure> = BTreeMap::new();
+
+        for (rel, active_targets) in &active_by_file {
+            let unit = &pinned_sources[rel];
+            let inheritance = extract_class_inheritance(&unit.source_text);
+
+            // Build intra-header indices over THIS profile's active targets ONLY.
+            let mut by_class_method: BTreeMap<(String, String), Vec<&TargetBlock>> =
+                BTreeMap::new();
+            let mut by_short_name: BTreeMap<String, Vec<&TargetBlock>> = BTreeMap::new();
+            let mut methods_by_class: BTreeMap<String, Vec<&TargetBlock>> = BTreeMap::new();
+            let mut short_to_full_classes: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+            let mut sorted_active = active_targets.clone();
+            sorted_active.sort_by(|a, b| a.bind.id.cmp(&b.bind.id));
+
+            for t in &sorted_active {
+                let owner_cls = owner_class_prefix(&t.qualified_name);
+                let short_m = method_short_name(&t.qualified_name);
+                by_class_method
+                    .entry((owner_cls.to_string(), short_m.to_string()))
+                    .or_default()
+                    .push(t);
+                if !short_m.is_empty()
+                    && !short_m.starts_with("operator")
+                    && !short_m.starts_with('~')
+                {
+                    by_short_name
+                        .entry(short_m.to_string())
+                        .or_default()
+                        .push(t);
+                }
+                if !is_namespace_only_prefix(owner_cls)
+                    && !owner_cls.contains("(lambda at ")
+                    && !owner_cls.ends_with("_exception")
+                {
+                    methods_by_class
+                        .entry(owner_cls.to_string())
+                        .or_default()
+                        .push(t);
+                    let cls_short = owner_cls
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or("")
+                        .split('<')
+                        .next()
+                        .unwrap_or("");
+                    if !cls_short.is_empty() {
+                        short_to_full_classes
+                            .entry(cls_short.to_string())
+                            .or_default()
+                            .insert(owner_cls.to_string());
+                    }
+                }
+            }
+
+            let selected_inc_digests: Vec<serde_json::Value> = unit
+                .transitive_selected_includes
+                .iter()
+                .map(|inc_rel| {
+                    let inc_u = &pinned_sources[inc_rel];
+                    json!({
+                        "path": inc_rel,
+                        "source_sha256": inc_u.source_sha256,
+                        "sidecar_sha256": inc_u.sidecar_sha256,
+                    })
+                })
+                .collect();
+            let all_header_digests: Vec<serde_json::Value> = unit
+                .transitive_all_headers
+                .iter()
+                .map(|h| {
+                    json!({
+                        "path": h.relpath,
+                        "sha256": h.sha256,
+                    })
+                })
+                .collect();
+
+            for t in active_targets {
+                let tid = &t.bind.id;
+                let qname = &t.qualified_name;
+                let owner_cls = owner_class_prefix(qname);
+                let mut deps_map: BTreeMap<String, DependencyEdge> = BTreeMap::new();
+
+                let add_dep = |map: &mut BTreeMap<String, DependencyEdge>, callee: &TargetBlock| {
+                    if callee.bind.id == *tid {
+                        return;
+                    }
+                    map.insert(
+                        callee.bind.id.clone(),
+                        DependencyEdge {
+                            target_id: callee.bind.id.clone(),
+                            qualified_name: callee.qualified_name.clone(),
+                            kind: "internal".to_string(),
+                            status: "extracted".to_string(),
+                            used_as_axiom: false,
+                        },
+                    );
+                };
+
+                // 1. Cross-header anchor edge for every transitively included selected header.
+                for inc_rel in &unit.transitive_selected_includes {
+                    if let Some(anchor) = anchor_by_file.get(inc_rel) {
+                        add_dep(&mut deps_map, anchor);
+                    }
+                }
+
+                // 2a. Intra-header contract clause method references (self.m(), g.m(), etc.).
+                let clause_text: String = t
+                    .clauses
+                    .iter()
+                    .map(|c| c.text.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                let mut clause_methods = BTreeSet::new();
+                for cap in dot_method_call_re().captures_iter(&clause_text) {
+                    clause_methods.insert(cap[1].to_string());
+                }
+                for mname in clause_methods {
+                    let matched = by_class_method
+                        .get(&(owner_cls.to_string(), mname.clone()))
+                        .or_else(|| by_short_name.get(&mname));
+                    if let Some(callees) = matched {
+                        for callee in callees {
+                            add_dep(&mut deps_map, callee);
+                        }
+                    }
+                }
+
+                // 2b. Intra-header C++ source body call scanning (only when owner.offset is present).
+                if let Some(raw_offset) = t.bind.owner.offset {
+                    let body_slice = extract_cpp_body_slice(&unit.source_text, raw_offset as usize);
+                    if !body_slice.is_empty() {
+                        let mut idents = BTreeSet::new();
+                        for cap in ident_call_re().captures_iter(body_slice) {
+                            let ident = &cap[1];
+                            if !matches!(
+                                ident,
+                                "if" | "for"
+                                    | "while"
+                                    | "switch"
+                                    | "return"
+                                    | "sizeof"
+                                    | "alignof"
+                                    | "decltype"
+                                    | "static_assert"
+                            ) {
+                                idents.insert(ident.to_string());
+                            }
+                        }
+                        for ident in idents {
+                            let same_cls =
+                                by_class_method.get(&(owner_cls.to_string(), ident.clone()));
+                            let matched = same_cls.or_else(|| by_short_name.get(&ident));
+                            if let Some(callees) = matched {
+                                for callee in callees {
+                                    add_dep(&mut deps_map, callee);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 2c. Conservative intra-header domain-class widening for free functions,
+                // combinators (e.g. with_gate), lambdas, nested classes, and derived classes.
+                let is_free_or_lambda =
+                    is_namespace_only_prefix(owner_cls) || qname.contains("(lambda at ");
+                let mut referenced_classes = BTreeSet::new();
+                if is_free_or_lambda {
+                    let searchable =
+                        format!("{qname} {} {clause_text}", t.bind.canonical_signature);
+                    for (cls_short, full_classes) in &short_to_full_classes {
+                        if contains_class_reference(&searchable, cls_short) {
+                            referenced_classes.extend(full_classes.iter().cloned());
+                        }
+                    }
+                } else {
+                    // Nested class (e.g. seastar::gate::holder -> seastar::gate)
+                    let parts: Vec<&str> = owner_cls.split("::").collect();
+                    for depth in 2..parts.len() {
+                        let parent_cls = parts[..depth].join("::");
+                        if methods_by_class.contains_key(&parent_cls) {
+                            referenced_classes.insert(parent_cls);
+                        }
+                    }
+                    // Derived class (e.g. seastar::named_gate : public gate -> seastar::gate)
+                    let own_short = owner_cls
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or("")
+                        .split('<')
+                        .next()
+                        .unwrap_or("");
+                    if let Some(bases) = inheritance.get(own_short) {
+                        for base_short in bases {
+                            if let Some(full_classes) = short_to_full_classes.get(base_short) {
+                                referenced_classes.extend(full_classes.iter().cloned());
+                            }
+                        }
+                    }
+                }
+
+                for ref_cls in referenced_classes {
+                    if let Some(callees) = methods_by_class.get(&ref_cls) {
+                        for callee in callees {
+                            add_dep(&mut deps_map, callee);
+                        }
+                    }
+                }
+
+                let closure_complete = !incomplete_closure_targets.contains(tid);
+                let mut deps_list: Vec<DependencyEdge> = deps_map.into_values().collect();
+                if !closure_complete {
+                    deps_list.push(DependencyEdge {
+                        target_id: String::new(),
+                        qualified_name: "unresolved::external_callee".to_string(),
+                        kind: "unresolved".to_string(),
+                        status: "incomplete".to_string(),
+                        used_as_axiom: false,
+                    });
+                }
+
+                // Fold selected transitive (source, sidecar) digests + ALL repo transitive
+                // header digests + internal dependency edges into dependency_fingerprint!
+                let dependency_fingerprint = canonical_json_sha256(&json!({
+                    "profile_id": pid,
+                    "source_relpath": rel,
+                    "transitive_selected_includes": selected_inc_digests,
+                    "transitive_all_headers": all_header_digests,
+                    "dependencies": deps_list,
+                }))?;
+
+                let fwd_ids: Vec<String> = deps_list
+                    .iter()
+                    .filter(|e| !e.target_id.is_empty())
+                    .map(|e| e.target_id.clone())
+                    .collect();
+                for callee_id in &fwd_ids {
+                    reverse
+                        .entry(callee_id.clone())
+                        .or_default()
+                        .insert(tid.clone());
+                }
+                reverse.entry(tid.clone()).or_default();
+
+                if closures.contains_key(tid) {
+                    return Err(IncrementalError::Integrity(format!(
+                        "duplicate active target_id `{tid}` in profile `{pid}`"
+                    )));
+                }
+                forward.insert(tid.clone(), fwd_ids);
+                closures.insert(
+                    tid.clone(),
+                    TargetDependencyClosure {
+                        profile_id: pid.clone(),
+                        target_id: tid.clone(),
+                        qualified_name: qname.clone(),
+                        source_relpath: rel.clone(),
+                        sidecar_relpath: unit.sidecar_relpath.clone(),
+                        source_sha256: unit.source_sha256.clone(),
+                        sidecar_sha256: unit.sidecar_sha256.clone(),
+                        preamble_sha256: unit.sidecar.preamble.preamble_sha256.clone(),
+                        block_sha256: t.block_sha256.clone(),
+                        transitive_headers_sha256: unit.transitive_headers_sha256.clone(),
+                        dependency_fingerprint,
+                        transitive_selected_includes: unit.transitive_selected_includes.clone(),
+                        transitive_all_headers: unit.transitive_all_headers.clone(),
+                        dependencies: deps_list,
+                        closure_complete,
+                    },
+                );
+            }
+        }
+
+        let reverse_vec: BTreeMap<String, Vec<String>> = reverse
+            .into_iter()
+            .map(|(k, v)| (k, v.into_iter().collect()))
+            .collect();
+
+        graphs.insert(
+            pid.clone(),
+            ProfileDependencyGraph {
+                profile_id: pid.clone(),
+                forward,
+                reverse: reverse_vec,
+                targets: closures,
+            },
+        );
+    }
+
+    Ok(graphs)
+}
+
+/// Parse selected sources/sidecars, enforce cross-file `(target_id, profile)`
+/// disjointness, trace all transitive `#include` headers, and compute per-profile
+/// conservative widening graphs.
+pub fn compute_profile_dependencies(
+    repo_root: &Path,
+    selected_sources: &[String],
+    profile_ids: &[String],
+    include_dirs: &[String],
+    incomplete_closure_targets: &BTreeSet<String>,
+) -> Result<BTreeMap<String, ProfileDependencyGraph>, IncrementalError> {
+    let pinned = parse_and_pin_selected_sources(repo_root, selected_sources, include_dirs)?;
+    compute_profile_dependencies_from_pinned(&pinned, profile_ids, incomplete_closure_targets)
+}
+
+/// Compute the conservative reverse-transitive closure of affected targets in
+/// `graph` starting from `changed_target_ids`, including cross-header widening
+/// across `transitive_selected_includes` so changing ANY target (anchor or
+/// non-anchor) in an included header widens to all consumers.
+pub fn select_affected_targets(
+    graph: &ProfileDependencyGraph,
+    changed_target_ids: &BTreeSet<String>,
+) -> BTreeSet<String> {
+    let mut affected = BTreeSet::new();
+    let mut stack: Vec<String> = Vec::new();
+    let mut changed_source_files: BTreeSet<&str> = BTreeSet::new();
+
+    for tid in changed_target_ids {
+        if let Some(closure) = graph.targets.get(tid) {
+            changed_source_files.insert(closure.source_relpath.as_str());
+            if affected.insert(tid.clone()) {
+                stack.push(tid.clone());
+            }
+        }
+    }
+
+    // Cross-header widening: any target whose transitive_selected_includes contains
+    // a source file owning a changed target is conservatively affected.
+    if !changed_source_files.is_empty() {
+        for (tid, closure) in &graph.targets {
+            if closure
+                .transitive_selected_includes
+                .iter()
+                .any(|inc| changed_source_files.contains(inc.as_str()))
+                && affected.insert(tid.clone())
+            {
+                stack.push(tid.clone());
+            }
+        }
+    }
+
+    while let Some(cur) = stack.pop() {
+        if let Some(callers) = graph.reverse.get(&cur) {
+            for caller in callers {
+                if affected.insert(caller.clone()) {
+                    stack.push(caller.clone());
+                }
+            }
+        }
+    }
+    affected
+}
+
+/// Given a set of changed repository-relative files (headers, sources, or
+/// sidecars), conservatively return every source file in `all_sources` whose
+/// own path, adjacent sidecar path, or transitive `#include` closure intersects
+/// `changed_files`.
+pub fn select_affected_by_changed_files(
+    repo_root: &Path,
+    all_sources: &[String],
+    changed_files: &[String],
+    include_dirs: &[String],
+) -> Result<BTreeSet<String>, IncrementalError> {
+    reject_symlink_ancestors(repo_root, None)?;
+    let mut changed_set = BTreeSet::new();
+    for raw in changed_files {
+        let cleaned = raw.trim().replace('\\', "/");
+        if cleaned.is_empty() {
+            continue;
+        }
+        changed_set.insert(cleaned.clone());
+        // If a sidecar changed, treat its adjacent source file as changed too.
+        if let Some(base) = cleaned.strip_suffix(".contracts.hpp") {
+            changed_set.insert(base.to_string());
+        }
+    }
+
+    let mut affected_sources = BTreeSet::new();
+    if changed_set.is_empty() {
+        return Ok(affected_sources);
+    }
+
+    for src in all_sources {
+        let sidecar = format!("{src}.contracts.hpp");
+        if changed_set.contains(src) || changed_set.contains(&sidecar) {
+            affected_sources.insert(src.clone());
+            continue;
+        }
+        let inc = trace_transitive_includes(repo_root, src, include_dirs)?;
+        if inc
+            .headers
+            .iter()
+            .any(|h| changed_set.contains(&h.relpath) || changed_set.contains(&format!("{}.contracts.hpp", h.relpath)))
+        {
+            affected_sources.insert(src.clone());
+        }
+    }
+
+    Ok(affected_sources)
+}

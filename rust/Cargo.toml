@@ -8,6 +8,8 @@ members = [
     "crates/contracts-frontend-cpp",
     "crates/contracts-antt",
     "crates/contracts-verify",
+    "crates/contracts-incremental",
+    "crates/contracts-gate",
     "crates/contracts-cli",
     "crates/contracts-scylla",
     "cargo-contracts",
@@ -43,5 +45,7 @@ contracts-frontend-rust = { path = "crates/contracts-frontend-rust" }
 contracts-frontend-cpp = { path = "crates/contracts-frontend-cpp" }
 contracts-antt = { path = "crates/contracts-antt" }
 contracts-verify = { path = "crates/contracts-verify" }
+contracts-incremental = { path = "crates/contracts-incremental" }
+contracts-gate = { path = "crates/contracts-gate" }
 contracts-cli = { path = "crates/contracts-cli" }
 contracts-scylla = { path = "crates/contracts-scylla" }

@@ -75,11 +75,19 @@ fn cargo_contracts_binary_runs_without_python_on_path() {
     assert_eq!(verify_help.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&verify_help.stdout).contains("--suite"));
 
-    let ci_stub = Command::new(bin)
+    let ci_help = Command::new(bin)
         .env("PATH", "")
-        .args(["contracts", "ci"])
+        .args(["contracts", "ci", "--help"])
         .output()
-        .expect("launch cargo-contracts ci");
-    assert_eq!(ci_stub.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&ci_stub.stderr).contains("Wave 5"));
+        .expect("launch cargo-contracts ci --help");
+    assert_eq!(ci_help.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&ci_help.stdout).contains("--budget-check"));
+
+    let exec_stub = Command::new(bin)
+        .env("PATH", "")
+        .args(["contracts", "exec", "matrix"])
+        .output()
+        .expect("launch cargo-contracts exec matrix");
+    assert_eq!(exec_stub.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&exec_stub.stderr).contains("Wave 6"));
 }

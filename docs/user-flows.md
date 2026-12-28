@@ -22,7 +22,7 @@ The `contracts` binary and `cargo contracts` share the Rust CLI for C++ and Rust
 
 ## Container Delegation (`--container auto|always|never`)
 
-- **`auto` (default)**: Pure-Rust host commands (`init`, `boundaries`, `report`, `doctor`, `backlog`, `lint`, `scaffold`) run natively without containers. Toolchain-dependent commands run natively when already inside a container or when host `clang++`/`antt`/`antt-core` match, and otherwise delegate safely via `podman`/`docker` (`--rm --network none`, `--userns=keep-id` on Podman, never mounting `/`).
+- **`auto` (default)**: Pure-Rust host commands (`init`, `boundaries`, `report`, `doctor`, `backlog`, `lint`, `scaffold`, `bundle`, `replay`, `ci`, `gate`) run natively without containers. Toolchain-dependent commands run natively when already inside a container or when host `clang++`/`antt`/`antt-core` match, and otherwise delegate safely via `podman`/`docker` (`--rm --network none`, `--userns=keep-id` on Podman, never mounting `/`).
 - **`always`**: Delegates to the pinned `[toolchain].image` (unless already inside a container); fails closed if no runtime/image is available.
 - **`never`**: Always executes natively on the host without invoking `podman` or `docker`.
 
@@ -155,14 +155,43 @@ contracts check --changed-since origin/main --strict-hygiene --fail-on-pending -
 contracts check include/seastar/core/gate.hh --strict-hygiene --format human
 ```
 
-### 7. Planned Commands Across Epic `#291` Waves 4–6
+### 7. Two-Phase Replay Bundles, Bounded PR CI & Complete-Coverage Gate (Wave 5, `#296`)
 
-Planned commands for subsequent waves are wired into `contracts --help` and exit `2` with their target wave/issue until their wave lands:
+Incremental proof caching, self-contained two-phase replay bundles, bounded PR CI, and the whole-library complete-coverage gate run natively in Rust (`contracts-incremental` + `contracts-gate`):
+
+```bash
+# Export and inspect a self-contained two-phase replay bundle from a sealed run
+contracts bundle export --run build/contracts/runs/<run-id> --out build/contracts/bundle --format json
+contracts bundle inspect build/contracts/bundle --format json
+
+# Phase 1 replay verification (verifies bundle SHA-256, pinned files, stage separation,
+# #219 boundary non-promotion, progress.discharged_by_safety=false, and optional live source tree)
+contracts replay build/contracts/bundle --verify-against-source . --strict --format json
+
+# Bounded PR CI lane: git diff -> transitive #include widening -> sidecar hygiene ->
+# #219 boundary diff -> incremental cache & telemetry budget check + SARIF v2.1.0 output
+contracts ci --base origin/main --sarif build/contracts/ci.sarif --budget-check --format markdown
+
+# Complete-coverage CI gate across all declared profiles with clean-vs-incremental Phase 2 equivalence
+contracts gate \
+  --all-profiles \
+  --profile-reports build/contracts/profile-reports.json \
+  --clean-reference build/contracts/clean-bundle \
+  --incremental build/contracts/incremental-bundle \
+  --format table
+```
+
+Fail-closed guarantees enforced by `contracts-incremental` and `contracts-gate`:
+- **Incremental cache (`CacheStore`)**: content-addressed by `(profile_id, target_id, strategy, source_sha256, sidecar_sha256, transitive_headers_sha256, dependency_fingerprint, boundary_registry_sha256, toolchain_digest)`; recomputes `record_sha256` on every lookup and fails closed on tampered entries, cross-profile swaps, stale digests, or symlinks, while restoring `generated_inputs` identically on warm hits.
+- **Conservative widening**: folds every transitively included selected header's `(source_sha256, sidecar_sha256)` AND every repo-contained non-selected transitive `#include` header's `(relpath, sha256)` into `dependency_fingerprint`, computes dependencies per active `#229` profile, enforces cross-file `(target_id, profile)` disjointness, and widens intra-header class method edits to callers, combinators (e.g. `with_gate`), lambdas, nested classes, and derived classes.
+- **Complete-coverage gate**: requires `pending == 0`, `unobserved_source_files == []`, `unexamined_profiles == []`, zero omitted live sidecar targets (`unchecked-covered-target`), distinct slot-consistent per-profile `configuration_fingerprint`s (exit `2` on self-certification collisions), consistent `source_revision` across profiles (exit `2` on conflicts), `#219` boundary non-promotion and anti-hollowing, `progress.discharged_by_safety == false`, and clean-vs-incremental Phase 2 equivalence.
+
+### 8. Planned Commands Across Epic `#291` Wave 6
+
+Planned commands for Wave 6 are wired into `contracts --help` and exit `2` with their target wave/issue until their wave lands:
 
 | Command | Wave | Tracking Issue |
 | --- | --- | --- |
-| `verify`, `mutate` | Wave 4 | `dkropachev/cpp-contracts#295` |
-| `bundle`, `replay`, `ci`, `gate` | Wave 5 | `dkropachev/cpp-contracts#296` |
 | `exec` (`ir`, `x86`, `conc`, `pilot`, `verify`, `matrix`) | Wave 6 | `dkropachev/cpp-contracts#297` |
 
 ## Related Documents

@@ -1,0 +1,1541 @@
+//! Complete-coverage CI gate engine (`evaluate_coverage_gate`).
+//!
+//! Direct native Rust replacement for `cpp_contracts/coverage_gate.py` (`#233`)
+//! and `seastar/contracts/ci/coverage_gate_integration.py` (`#189`).
+//!
+//! Enforces every hardened verification integrity rule fail-closed:
+//! - Strict stage separation (`AnnotationStatus` vs `ProofStatus`).
+//! - Safety NEVER discharges progress (`progress.discharged_by_safety == false`).
+//! - `pending == 0`, `unobserved_source_files == []`, `unexamined_profiles == []`
+//!   required for `whole_project_complete = true` and exit `0`.
+//! - Every live sidecar target (respecting `#229` per-profile disjoint scopes)
+//!   MUST be accounted for in every examined profile (`unchecked-covered-target`
+//!   fails closed with exit `1`).
+//! - Cross-profile self-certification blocked: distinct declared profiles MUST
+//!   carry distinct, slot-consistent `configuration_fingerprint`s (exit `2`).
+//! - Conflicting `source_revision` across per-profile inputs fails closed (exit `2`).
+//! - `#219` boundary registry integrity & anti-hollowing via `contracts-boundaries`.
+//! - Clean-vs-incremental replay bundle integrity (exit `2`) and equivalence (exit `1`).
+
+use contracts_boundaries::{
+    build_compliant_template, diff_registries, evaluate_report, load_registry,
+    match_target_boundaries, BoundaryRegistry, PolicyViolation, SEASTAR_REGISTRY_KIND,
+};
+use contracts_incremental::{
+    compare_clean_and_incremental, evaluate_budgets, evaluate_incremental_only_budget,
+    load_replay_bundle, replay_bundle, BudgetEvaluation, BudgetThresholds, BundleManifest,
+    EquivalenceReport, ProofScope, ReplayOptions,
+};
+use contracts_schema::{
+    canonical_json_sha256, is_valid_sha256_hex, read_regular_to_string, reject_symlink_ancestors,
+    AnnotationStatus, ExitCode, ProfileConfig, ProgressRecord, ProofStatus,
+};
+use contracts_sidecar::{
+    scan_and_parse, ScanOptions, SidecarFile, SubsystemBacklog, DEFAULT_EXCLUDE_PREFIXES,
+    DEFAULT_SOURCE_ROOTS,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::error::GateError;
+
+/// Schema version for complete-coverage gate reports.
+pub const GATE_SCHEMA_VERSION: u32 = 1;
+
+/// Kind identifier for complete-coverage gate reports.
+pub const GATE_REPORT_KIND: &str = "complete-coverage-gate-report";
+
+/// Canonical 6 Linux x86-64 Seastar build profiles.
+pub const SEASTAR_DECLARED_PROFILES: &[(&str, &str, &str)] = &[
+    ("c++23-dev", "c++23", "dev"),
+    ("c++23-debug", "c++23", "debug"),
+    ("c++23-release", "c++23", "release"),
+    ("c++26-dev", "c++26", "dev"),
+    ("c++26-debug", "c++26", "debug"),
+    ("c++26-release", "c++26", "release"),
+];
+
+/// Required canonical `#219` Seastar boundary IDs (27 entries).
+pub const REQUIRED_SEASTAR_BOUNDARY_IDS: &[&str] = &[
+    "compiler/llvm-coroutine-lowering-and-halo",
+    "compiler/ordinary-clang-seastar-executable",
+    "environment/arbitrary-user-callbacks-and-functors",
+    "environment/hard-realtime-deadlines-on-cooperative-reactor",
+    "environment/process-termination-hardware-fault-and-oom",
+    "environment/scheduler-and-resource-starvation",
+    "environment/silent-remote-peers",
+    "ffi/c-ares",
+    "ffi/glibc-libstdcxx-runtime",
+    "ffi/gnutls",
+    "ffi/hwloc",
+    "ffi/liblz4",
+    "ffi/libprotobuf",
+    "ffi/liburing",
+    "ffi/lksctp-tools",
+    "ffi/lttng-ust",
+    "ffi/openssl",
+    "ffi/yaml-cpp",
+    "generated/protoc-metrics2",
+    "generated/ragel-http-parsers",
+    "kernel/cpu-memory-ordering-and-asm",
+    "kernel/fiber-context-switching",
+    "kernel/kernel-bypass-and-hypervisor-dma",
+    "kernel/linker-and-unwinder-hooks",
+    "kernel/reactor-syscalls-and-async-io",
+    "unexamined/architectures-and-compilers",
+    "unexamined/optional-build-modes-and-features",
+];
+
+/// Construct the canonical 6 Seastar profile declarations.
+pub fn seastar_declared_profiles() -> BTreeMap<String, ProfileConfig> {
+    let mut map = BTreeMap::new();
+    for (id, std_ver, mode) in SEASTAR_DECLARED_PROFILES {
+        map.insert(
+            (*id).to_string(),
+            ProfileConfig {
+                std: Some((*std_ver).to_string()),
+                mode: Some((*mode).to_string()),
+                compile_commands: None,
+                target_triple: Some("x86_64-unknown-linux-gnu".to_string()),
+                features: Vec::new(),
+                cargo_profile: None,
+            },
+        );
+    }
+    map
+}
+
+/// Individual gate blocker with deterministic exit classification.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GateBlocker {
+    pub code: String,
+    pub severity: String,
+    pub exit_class: i32,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_id: Option<String>,
+}
+
+impl GateBlocker {
+    pub fn policy(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            severity: "error".to_string(),
+            exit_class: ExitCode::GateFailed.as_i32(),
+            message: message.into(),
+            profile_id: None,
+            target_id: None,
+            boundary_id: None,
+        }
+    }
+
+    pub fn incomplete(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.into(),
+            severity: "incomplete".to_string(),
+            exit_class: ExitCode::GateFailed.as_i32(),
+            message: message.into(),
+            profile_id: None,
+            target_id: None,
+            boundary_id: None,
+        }
+    }
+
+    pub fn with_profile(mut self, pid: impl Into<String>) -> Self {
+        self.profile_id = Some(pid.into());
+        self
+    }
+
+    pub fn with_target(mut self, tid: impl Into<String>) -> Self {
+        self.target_id = Some(tid.into());
+        self
+    }
+
+    pub fn with_boundary(mut self, bid: impl Into<String>) -> Self {
+        self.boundary_id = Some(bid.into());
+        self
+    }
+}
+
+/// Per-target verification row supplied inside a `ProfileReportInput`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileReportTarget {
+    pub target_id: String,
+    pub qualified_name: String,
+    pub source_file: String,
+    pub annotation_status: AnnotationStatus,
+    pub proof_status: ProofStatus,
+    #[serde(default)]
+    pub assumptions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progress: Option<ProgressRecord>,
+}
+
+/// Per-profile coverage/proof report input passed to `evaluate_coverage_gate`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileReportInput {
+    pub id: String,
+    /// `"checked"` | `"inventoried"` | `"unexamined"`
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub std: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration: Option<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration_fingerprint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
+    #[serde(default)]
+    pub source_dirty: bool,
+    #[serde(default)]
+    pub unobserved_source_files: Vec<String>,
+    #[serde(default)]
+    pub functions: Vec<ProfileReportTarget>,
+}
+
+/// Wrapper JSON schema accepted by `--profile-reports <path>`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileReportsFile {
+    pub schema_version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
+    #[serde(default)]
+    pub source_dirty: bool,
+    pub profiles: Vec<ProfileReportInput>,
+}
+
+/// Load a `profile_reports` JSON file fail-closed (rejecting symlinks and unknown fields).
+pub fn load_profile_reports_file(path: &Path) -> Result<ProfileReportsFile, GateError> {
+    let raw = read_regular_to_string(path)?;
+    // Accept either `{ schema_version, profiles: [...] }` or a bare `[...]` array of ProfileReportInput.
+    let val: Value = serde_json::from_str(&raw)?;
+    if val.is_array() {
+        let profiles: Vec<ProfileReportInput> = serde_json::from_value(val)?;
+        return Ok(ProfileReportsFile {
+            schema_version: GATE_SCHEMA_VERSION,
+            source_revision: None,
+            source_dirty: false,
+            profiles,
+        });
+    }
+    let parsed: ProfileReportsFile = serde_json::from_value(val)?;
+    if parsed.schema_version != GATE_SCHEMA_VERSION {
+        return Err(GateError::InvalidInput(format!(
+            "profile_reports schema_version must be {GATE_SCHEMA_VERSION} (got {})",
+            parsed.schema_version
+        )));
+    }
+    Ok(parsed)
+}
+
+/// Request parameters for `evaluate_coverage_gate`.
+#[derive(Debug, Clone)]
+pub struct CoverageGateRequest {
+    pub repo_root: PathBuf,
+    pub declared_profiles: BTreeMap<String, ProfileConfig>,
+    pub source_roots: Vec<String>,
+    pub exclude_prefixes: Vec<String>,
+    pub boundary_registry_path: Option<PathBuf>,
+    pub canonical_boundary_registry_path: Option<PathBuf>,
+    pub boundary_report: Option<Value>,
+    pub profile_reports: Option<Vec<ProfileReportInput>>,
+    pub top_level_source_revision: Option<String>,
+    pub top_level_source_dirty: bool,
+    pub clean_reference_bundle: Option<PathBuf>,
+    pub incremental_bundle: Option<PathBuf>,
+    pub require_all_profiles: bool,
+    pub require_canonical_boundaries: bool,
+    pub validate_boundary_paths: bool,
+    pub allow_dirty: bool,
+    pub claimed_verdict: Option<ProofStatus>,
+    pub budget_check: bool,
+    pub budget_thresholds: Option<BudgetThresholds>,
+    pub budget_evaluation: Option<BudgetEvaluation>,
+}
+
+impl CoverageGateRequest {
+    pub fn for_repo(repo_root: PathBuf) -> Self {
+        Self {
+            repo_root,
+            declared_profiles: BTreeMap::new(),
+            source_roots: DEFAULT_SOURCE_ROOTS.iter().map(|s| (*s).to_string()).collect(),
+            exclude_prefixes: DEFAULT_EXCLUDE_PREFIXES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+            boundary_registry_path: None,
+            canonical_boundary_registry_path: None,
+            boundary_report: None,
+            profile_reports: None,
+            top_level_source_revision: None,
+            top_level_source_dirty: false,
+            clean_reference_bundle: None,
+            incremental_bundle: None,
+            require_all_profiles: true,
+            require_canonical_boundaries: true,
+            validate_boundary_paths: true,
+            allow_dirty: false,
+            claimed_verdict: None,
+            budget_check: false,
+            budget_thresholds: None,
+            budget_evaluation: None,
+        }
+    }
+}
+
+/// Live sidecar annotation readiness summary (strictly separated from proofs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GateAnnotationReadiness {
+    pub sidecar_files: usize,
+    pub sidecars_with_targets: usize,
+    pub type_blocks: usize,
+    pub total_targets: usize,
+    pub ready: usize,
+    pub pending: usize,
+    /// Always `0` — sidecar readiness NEVER discharges proofs.
+    pub proved: usize,
+    /// Always `ProofStatus::Unproved`.
+    pub proof_status: ProofStatus,
+    /// Total `(profile_id, target_id)` entries expanded across declared profiles
+    /// respecting `#229` per-profile disjoint scopes.
+    pub expanded_profile_target_entries: usize,
+    /// Always `0` — duplicate `(profile_id, target_id)` fails closed with Exit 2.
+    pub duplicate_entries: usize,
+    pub subsystems: BTreeMap<String, SubsystemBacklog>,
+}
+
+/// Boundary audit summary embedded in `CoverageGateReport`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GateBoundaryAudit {
+    pub registry_kind: String,
+    pub registry_sha256: String,
+    pub entry_count: usize,
+    pub passed: bool,
+    pub violation_count: usize,
+    pub violations: Vec<PolicyViolation>,
+}
+
+/// Per-profile reconciliation summary inside `CoverageGateReport`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProfileGateSummary {
+    pub profile_id: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub configuration_fingerprint: Option<String>,
+    pub live_expected_targets: usize,
+    pub ready_targets: usize,
+    pub pending_targets: usize,
+    pub checked_targets: usize,
+    pub missing_live_targets: usize,
+    pub unobserved_source_files: Vec<String>,
+    pub verdict_counts: BTreeMap<String, usize>,
+}
+
+/// Complete fail-closed multi-profile coverage gate report.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CoverageGateReport {
+    pub schema_version: u32,
+    pub kind: String,
+    pub status: String,
+    pub exit_code: i32,
+    pub overall_verdict: ProofStatus,
+    pub unconditional_proved: bool,
+    pub whole_project_complete: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
+    pub progress: ProgressRecord,
+    pub annotation_readiness: GateAnnotationReadiness,
+    pub boundary_audit: GateBoundaryAudit,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub equivalence: Option<EquivalenceReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget: Option<BudgetEvaluation>,
+    pub declared_profiles: Vec<String>,
+    pub examined_profiles: Vec<String>,
+    pub unexamined_profiles: Vec<String>,
+    pub profiles: Vec<ProfileGateSummary>,
+    pub blockers: Vec<GateBlocker>,
+    pub report_sha256: String,
+}
+
+impl CoverageGateReport {
+    pub fn exit(&self) -> ExitCode {
+        ExitCode::from_i32(self.exit_code).unwrap_or(ExitCode::ToolOrIntegrityError)
+    }
+}
+
+fn normalize_dialect(raw: &str) -> String {
+    let low = raw.trim().to_ascii_lowercase();
+    if let Some(rest) = low.strip_prefix("gnu++") {
+        format!("c++{rest}")
+    } else {
+        low
+    }
+}
+
+/// Validate a single profile's configuration & fingerprint against its declared slot.
+#[allow(clippy::too_many_arguments)]
+fn validate_profile_configuration(
+    pid: &str,
+    declared: Option<&ProfileConfig>,
+    cfg_val: Option<&Value>,
+    cfg_fp: Option<&str>,
+    std_opt: Option<&str>,
+    mode_opt: Option<&str>,
+    require_config: bool,
+    label: &str,
+) -> Result<Option<String>, GateError> {
+    if let Some(fp) = cfg_fp {
+        if !is_valid_sha256_hex(fp) {
+            return Err(GateError::Integrity(format!(
+                "{label} ({pid}): configuration_fingerprint `{fp}` is not a valid 64-hex SHA-256"
+            )));
+        }
+    }
+
+    let effective_fp = if let Some(cfg) = cfg_val {
+        let Some(obj) = cfg.as_object() else {
+            return Err(GateError::Integrity(format!(
+                "{label} ({pid}): configuration must be a JSON object"
+            )));
+        };
+        if obj.is_empty() {
+            return Err(GateError::Integrity(format!(
+                "{label} ({pid}): configuration object must not be empty"
+            )));
+        }
+        let computed = canonical_json_sha256(cfg)?;
+        if let Some(fp) = cfg_fp {
+            if fp != computed {
+                return Err(GateError::Integrity(format!(
+                    "{label} ({pid}): configuration_fingerprint `{fp}` disagrees with computed digest `{computed}`"
+                )));
+            }
+        }
+        // Check slot consistency inside configuration object
+        for key in ["profile_id", "id"] {
+            if let Some(val) = obj.get(key).and_then(Value::as_str) {
+                if val.trim() != pid {
+                    return Err(GateError::Integrity(format!(
+                        "{label} ({pid}): configuration.{key}={val:?} disagrees with declared profile `{pid}`"
+                    )));
+                }
+            }
+        }
+        if let Some(decl) = declared {
+            if let Some(ref exp_std) = decl.std {
+                let exp_norm = normalize_dialect(exp_std);
+                for key in ["dialect", "std", "cxx_standard", "cpp_standard", "standard"] {
+                    if let Some(val) = obj.get(key).and_then(Value::as_str) {
+                        if normalize_dialect(val) != exp_norm {
+                            return Err(GateError::Integrity(format!(
+                                "{label} ({pid}): configuration.{key}={val:?} disagrees with expected std `{exp_std}`"
+                            )));
+                        }
+                    }
+                }
+            }
+            if let Some(ref exp_mode) = decl.mode {
+                let exp_low = exp_mode.trim().to_ascii_lowercase();
+                for key in ["mode", "build_mode", "build_type", "cmake_build_type"] {
+                    if let Some(val) = obj.get(key).and_then(Value::as_str) {
+                        if val.trim().to_ascii_lowercase() != exp_low {
+                            return Err(GateError::Integrity(format!(
+                                "{label} ({pid}): configuration.{key}={val:?} disagrees with expected mode `{exp_mode}`"
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+        Some(computed)
+    } else {
+        cfg_fp.map(ToString::to_string)
+    };
+
+    if let Some(decl) = declared {
+        if let (Some(exp_std), Some(got_std)) = (&decl.std, std_opt) {
+            if normalize_dialect(got_std) != normalize_dialect(exp_std) {
+                return Err(GateError::Integrity(format!(
+                    "{label} ({pid}): std `{got_std}` disagrees with declared std `{exp_std}`"
+                )));
+            }
+        }
+        if let (Some(exp_mode), Some(got_mode)) = (&decl.mode, mode_opt) {
+            if !got_mode.trim().eq_ignore_ascii_case(exp_mode.trim()) {
+                return Err(GateError::Integrity(format!(
+                    "{label} ({pid}): mode `{got_mode}` disagrees with declared mode `{exp_mode}`"
+                )));
+            }
+        }
+    }
+
+    if require_config && effective_fp.is_none() {
+        return Err(GateError::Integrity(format!(
+            "{label} ({pid}): checked profile must supply configuration or configuration_fingerprint"
+        )));
+    }
+
+    Ok(effective_fp)
+}
+
+/// Check canonical Seastar `#219` boundary entries when evaluating a Seastar registry.
+fn check_canonical_seastar_boundaries(
+    registry: &BoundaryRegistry,
+) -> Vec<PolicyViolation> {
+    let mut violations = Vec::new();
+    let by_id: BTreeMap<&str, _> = registry.entries.iter().map(|e| (e.id.as_str(), e)).collect();
+
+    for req_id in REQUIRED_SEASTAR_BOUNDARY_IDS {
+        match by_id.get(*req_id) {
+            None => {
+                violations.push(
+                    PolicyViolation::new(
+                        "dropped_canonical_boundary",
+                        format!("canonical #219 boundary `{req_id}` is missing from registry"),
+                    )
+                    .with_boundary(*req_id),
+                );
+            }
+            Some(entry) => {
+                if entry.sources.is_empty() {
+                    violations.push(
+                        PolicyViolation::new(
+                            "hollowed_boundary_sources",
+                            format!("canonical #219 boundary `{req_id}` has empty sources"),
+                        )
+                        .with_boundary(*req_id),
+                    );
+                }
+                if entry.target_patterns.is_empty() {
+                    violations.push(
+                        PolicyViolation::new(
+                            "hollowed_boundary_patterns",
+                            format!("canonical #219 boundary `{req_id}` has empty target_patterns"),
+                        )
+                        .with_boundary(*req_id),
+                    );
+                }
+                if entry.allowed_verdicts.iter().any(|v| v == "proved")
+                    || !entry.forbidden_verdicts.iter().any(|v| v == "proved")
+                {
+                    violations.push(
+                        PolicyViolation::new(
+                            "weakened_boundary_verdicts",
+                            format!(
+                                "canonical #219 boundary `{req_id}` must forbid unconditional `proved`"
+                            ),
+                        )
+                        .with_boundary(*req_id),
+                    );
+                }
+                if entry.progress_policy.discharged_by_safety {
+                    violations.push(
+                        PolicyViolation::new(
+                            "weakened_progress_policy",
+                            format!(
+                                "canonical #219 boundary `{req_id}` sets progress_policy.discharged_by_safety=true"
+                            ),
+                        )
+                        .with_boundary(*req_id),
+                    );
+                }
+                if entry.allowed_verdicts.iter().any(|v| v == "conditional")
+                    && entry.required_assumptions.is_empty()
+                {
+                    violations.push(
+                        PolicyViolation::new(
+                            "hollowed_required_assumptions",
+                            format!(
+                                "canonical #219 boundary `{req_id}` allows `conditional` with empty required_assumptions"
+                            ),
+                        )
+                        .with_boundary(*req_id),
+                    );
+                }
+            }
+        }
+    }
+    violations
+}
+
+/// Resolve the default boundary registry path under `repo_root`.
+fn resolve_boundary_registry_path(
+    repo_root: &Path,
+    explicit: Option<&Path>,
+) -> Result<PathBuf, GateError> {
+    if let Some(p) = explicit {
+        let full = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            repo_root.join(p)
+        };
+        reject_symlink_ancestors(&full, None)?;
+        return Ok(full);
+    }
+    for rel in [
+        "contracts/boundaries.toml",
+        "contracts/boundaries/impossible-and-trusted.json",
+    ] {
+        let cand = repo_root.join(rel);
+        if fs::symlink_metadata(&cand).is_ok() {
+            reject_symlink_ancestors(&cand, Some(repo_root))?;
+            return Ok(cand);
+        }
+    }
+    Err(GateError::InvalidInput(format!(
+        "no boundary registry found under `{}` (checked `contracts/boundaries.toml` and `contracts/boundaries/impossible-and-trusted.json`)",
+        repo_root.display()
+    )))
+}
+
+struct LiveTargetInfo {
+    qualified_name: String,
+    source_file: String,
+    status: AnnotationStatus,
+}
+
+type LiveTargetsByProfile = BTreeMap<String, BTreeMap<String, LiveTargetInfo>>;
+
+/// Expand live parsed sidecars across `declared_profiles`, strictly respecting
+/// `#229` per-profile disjoint scopes and failing closed on ANY duplicate
+/// `(profile_id, target_id)` entry.
+fn expand_live_targets_by_profile(
+    sidecars: &[SidecarFile],
+    declared_profiles: &[String],
+) -> Result<(LiveTargetsByProfile, usize), GateError> {
+    let mut per_profile: BTreeMap<String, BTreeMap<String, LiveTargetInfo>> = BTreeMap::new();
+    for pid in declared_profiles {
+        per_profile.insert(pid.clone(), BTreeMap::new());
+    }
+
+    let mut total_expanded = 0usize;
+    for sc in sidecars {
+        for tgt in &sc.target_blocks {
+            let active_profiles: Vec<&String> = if tgt.effective_profiles.is_empty() {
+                declared_profiles.iter().collect()
+            } else {
+                declared_profiles
+                    .iter()
+                    .filter(|pid| tgt.effective_profiles.iter().any(|ep| ep == *pid))
+                    .collect()
+            };
+
+            for pid in active_profiles {
+                let bucket = per_profile.get_mut(pid).expect("declared profile exists");
+                if bucket.contains_key(&tgt.bind.id) {
+                    return Err(GateError::Integrity(format!(
+                        "duplicate live sidecar target_id `{}` in profile `{pid}` (sidecar `{}`)",
+                        tgt.bind.id, sc.relpath
+                    )));
+                }
+                bucket.insert(
+                    tgt.bind.id.clone(),
+                    LiveTargetInfo {
+                        qualified_name: tgt.qualified_name.clone(),
+                        source_file: sc.source_relpath.clone(),
+                        status: tgt.status,
+                    },
+                );
+                total_expanded += 1;
+            }
+        }
+    }
+
+    Ok((per_profile, total_expanded))
+}
+
+/// Evaluate the complete-coverage CI gate fail-closed across live sidecars,
+/// declared profiles, `#219` boundary registry, profile reports, and clean/incremental
+/// replay bundles.
+pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateReport, GateError> {
+    // 1. Fail closed on symlinked repo_root.
+    reject_symlink_ancestors(&req.repo_root, None)?;
+    let root_meta = fs::symlink_metadata(&req.repo_root).map_err(|source| GateError::Io {
+        path: req.repo_root.clone(),
+        source,
+    })?;
+    if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+        return Err(GateError::Integrity(format!(
+            "repository root `{}` must be a regular non-symlink directory",
+            req.repo_root.display()
+        )));
+    }
+
+    let declared_map = if req.declared_profiles.is_empty() {
+        seastar_declared_profiles()
+    } else {
+        req.declared_profiles.clone()
+    };
+    let declared_profiles: Vec<String> = declared_map.keys().cloned().collect();
+    if declared_profiles.is_empty() {
+        return Err(GateError::InvalidInput(
+            "at least one declared profile is required".to_string(),
+        ));
+    }
+
+    // 2. Scan ALL live sidecars fail-closed (symlink-safe, orphan-safe, #229 disjoint).
+    let scan_opts = ScanOptions {
+        source_roots: req.source_roots.clone(),
+        exclude_prefixes: req.exclude_prefixes.clone(),
+        paths: Vec::new(),
+    };
+    let (sidecars, backlog) = scan_and_parse(&req.repo_root, &scan_opts)?;
+    let (live_by_profile, expanded_entries) =
+        expand_live_targets_by_profile(&sidecars, &declared_profiles)?;
+
+    let annotation_readiness = GateAnnotationReadiness {
+        sidecar_files: backlog.sidecar_files,
+        sidecars_with_targets: backlog.sidecars_with_targets,
+        type_blocks: backlog.type_blocks,
+        total_targets: backlog.total_targets,
+        ready: backlog.ready,
+        pending: backlog.pending,
+        proved: 0,
+        proof_status: ProofStatus::Unproved,
+        expanded_profile_target_entries: expanded_entries,
+        duplicate_entries: 0,
+        subsystems: backlog.subsystems,
+    };
+
+    // 3. Load and validate #219 boundary registry fail-closed.
+    let reg_path = resolve_boundary_registry_path(
+        &req.repo_root,
+        req.boundary_registry_path.as_deref(),
+    )?;
+    let (registry, reg_summary) =
+        load_registry(&reg_path, &req.repo_root, req.validate_boundary_paths)?;
+    let reg_sha = reg_summary.registry_sha256;
+
+    let mut boundary_violations: Vec<PolicyViolation> = Vec::new();
+    let mut blockers: Vec<GateBlocker> = Vec::new();
+
+    // Anti-hollowing diff against optional canonical baseline registry.
+    if let Some(ref canon_path) = req.canonical_boundary_registry_path {
+        reject_symlink_ancestors(canon_path, None)?;
+        let (canonical_reg, _) = load_registry(canon_path, &req.repo_root, false)?;
+        let diff = diff_registries(&canonical_reg, &registry);
+        if !diff.passed() {
+            for r in diff.regressions {
+                blockers.push(
+                    GateBlocker::policy("boundary-regression", r.message.clone())
+                        .with_boundary(r.boundary_id.clone().unwrap_or_default()),
+                );
+                boundary_violations.push(r);
+            }
+        }
+    }
+
+    // Enforce canonical 27 Seastar boundaries if evaluating a Seastar registry.
+    if req.require_canonical_boundaries && registry.kind == SEASTAR_REGISTRY_KIND {
+        for v in check_canonical_seastar_boundaries(&registry) {
+            blockers.push(
+                GateBlocker::policy(v.code.clone(), v.message.clone())
+                    .with_boundary(v.boundary_id.clone().unwrap_or_default()),
+            );
+            boundary_violations.push(v);
+        }
+    }
+
+    // 4. Phase 1 replay verification of optional clean/incremental replay bundles (Exit 2 on tamper/integrity!).
+    if req.profile_reports.is_some()
+        && (req.clean_reference_bundle.is_some() ^ req.incremental_bundle.is_some())
+    {
+        return Err(GateError::InvalidInput(
+            "when `profile_reports` is supplied alongside replay bundles, BOTH `clean_reference_bundle` and `incremental_bundle` must be provided for Phase 2 equivalence verification"
+                .to_string(),
+        ));
+    }
+
+    let mut clean_manifest: Option<BundleManifest> = None;
+    let mut inc_manifest: Option<BundleManifest> = None;
+    let mut seen_revisions: Vec<String> = Vec::new();
+    let mut seen_cfg_fps: BTreeMap<String, String> = BTreeMap::new(); // fp -> first profile_id
+    let mut bundle_cfg_fp_by_pid: BTreeMap<String, String> = BTreeMap::new(); // pid -> expected fp from bundles
+    let mut any_dirty = req.top_level_source_dirty;
+
+    let mut record_revision = |rev: Option<&str>, label: &str| -> Result<(), GateError> {
+        if let Some(r) = rev.map(str::trim).filter(|s| !s.is_empty()) {
+            if !seen_revisions.iter().any(|x| x == r) {
+                seen_revisions.push(r.to_string());
+                if seen_revisions.len() > 1 {
+                    return Err(GateError::Integrity(format!(
+                        "conflicting source_revision across gate inputs at {label}: {}",
+                        seen_revisions.join(" vs ")
+                    )));
+                }
+            }
+        }
+        Ok(())
+    };
+
+    record_revision(req.top_level_source_revision.as_deref(), "request")?;
+
+    let replay_opts = ReplayOptions {
+        verify_against_source: None,
+        strict: true,
+        expected_toolkit_digest: None,
+        include_dirs: req.source_roots.clone(),
+    };
+
+    if let Some(ref clean_path) = req.clean_reference_bundle {
+        replay_bundle(clean_path, &replay_opts)?;
+        let (_, _, manifest) = load_replay_bundle(clean_path)?;
+        if manifest.proof_scope != ProofScope::Full {
+            return Err(GateError::Integrity(format!(
+                "clean_reference_bundle must have proof_scope `full` for coverage gating (got `{}`)",
+                manifest.proof_scope
+            )));
+        }
+        if manifest.boundary_registry_sha256 != reg_sha {
+            return Err(GateError::Integrity(format!(
+                "clean_reference_bundle boundary_registry_sha256 `{}` disagrees with live registry `{reg_sha}`",
+                manifest.boundary_registry_sha256
+            )));
+        }
+        record_revision(manifest.source_revision.as_deref(), "clean_reference_bundle")?;
+        if manifest.source_dirty {
+            any_dirty = true;
+        }
+        for (pid, pcfg) in &manifest.profiles {
+            if let Some(fp) = validate_profile_configuration(
+                pid,
+                declared_map.get(pid),
+                Some(&pcfg.configuration),
+                Some(&pcfg.configuration_fingerprint),
+                pcfg.std.as_deref(),
+                pcfg.mode.as_deref(),
+                true,
+                "clean_reference_bundle",
+            )? {
+                if let Some(prev) = seen_cfg_fps.insert(fp.clone(), pid.clone()) {
+                    if prev != *pid {
+                        return Err(GateError::Integrity(format!(
+                            "cross-profile configuration collision in clean_reference_bundle: `{prev}` and `{pid}` share `{fp}`"
+                        )));
+                    }
+                }
+                if let Some(prev_fp) = bundle_cfg_fp_by_pid.insert(pid.clone(), fp.clone()) {
+                    if prev_fp != fp {
+                        return Err(GateError::Integrity(format!(
+                            "clean_reference_bundle configuration_fingerprint mismatch for profile `{pid}`"
+                        )));
+                    }
+                }
+            }
+        }
+        clean_manifest = Some(manifest);
+    }
+
+    if let Some(ref inc_path) = req.incremental_bundle {
+        replay_bundle(inc_path, &replay_opts)?;
+        let (_, _, manifest) = load_replay_bundle(inc_path)?;
+        if manifest.proof_scope != ProofScope::Full {
+            return Err(GateError::Integrity(format!(
+                "incremental_bundle must have proof_scope `full` for coverage gating (got `{}`)",
+                manifest.proof_scope
+            )));
+        }
+        if manifest.boundary_registry_sha256 != reg_sha {
+            return Err(GateError::Integrity(format!(
+                "incremental_bundle boundary_registry_sha256 `{}` disagrees with live registry `{reg_sha}`",
+                manifest.boundary_registry_sha256
+            )));
+        }
+        record_revision(manifest.source_revision.as_deref(), "incremental_bundle")?;
+        if manifest.source_dirty {
+            any_dirty = true;
+        }
+        for (pid, pcfg) in &manifest.profiles {
+            if let Some(fp) = validate_profile_configuration(
+                pid,
+                declared_map.get(pid),
+                Some(&pcfg.configuration),
+                Some(&pcfg.configuration_fingerprint),
+                pcfg.std.as_deref(),
+                pcfg.mode.as_deref(),
+                true,
+                "incremental_bundle",
+            )? {
+                if let Some(prev) = seen_cfg_fps.insert(fp.clone(), pid.clone()) {
+                    if prev != *pid {
+                        return Err(GateError::Integrity(format!(
+                            "cross-profile configuration collision in incremental_bundle: `{prev}` and `{pid}` share `{fp}`"
+                        )));
+                    }
+                }
+                if let Some(prev_fp) = bundle_cfg_fp_by_pid.insert(pid.clone(), fp.clone()) {
+                    if prev_fp != fp {
+                        return Err(GateError::Integrity(format!(
+                            "incremental_bundle configuration_fingerprint for profile `{pid}` (`{fp}`) disagrees with clean_reference_bundle (`{prev_fp}`)"
+                        )));
+                    }
+                }
+            }
+        }
+        inc_manifest = Some(manifest);
+    }
+
+    // 5. Phase 2 clean-vs-incremental equivalence verification.
+    let mut equivalence: Option<EquivalenceReport> = None;
+    if let (Some(ref clean), Some(ref inc)) = (&clean_manifest, &inc_manifest) {
+        let eq = compare_clean_and_incremental(clean, inc)?;
+        if !eq.equivalent {
+            for m in &eq.mismatches {
+                let mut b = GateBlocker::policy(
+                    "clean-incremental-disagreement",
+                    format!(
+                        "clean vs incremental mismatch on `{}`: clean={} vs incremental={}",
+                        m.field, m.clean_value, m.incremental_value
+                    ),
+                );
+                if let Some(ref pid) = m.profile_id {
+                    b = b.with_profile(pid.clone());
+                }
+                if let Some(ref tid) = m.target_id {
+                    b = b.with_target(tid.clone());
+                }
+                blockers.push(b);
+            }
+        }
+        equivalence = Some(eq);
+    }
+
+    // 6. Assemble per-profile reports from explicit `profile_reports` and/or replay bundles.
+    let mut reports_by_pid: BTreeMap<String, ProfileReportInput> = BTreeMap::new();
+    if let Some(ref explicit_reports) = req.profile_reports {
+        for pr in explicit_reports {
+            if pr.id.trim().is_empty() {
+                return Err(GateError::InvalidInput(
+                    "profile report id must be non-empty".to_string(),
+                ));
+            }
+            if !matches!(pr.status.as_str(), "checked" | "inventoried" | "unexamined") {
+                return Err(GateError::InvalidInput(format!(
+                    "profile_reports[{}].status must be one of `checked`, `inventoried`, or `unexamined` (got {:?})",
+                    pr.id, pr.status
+                )));
+            }
+            if reports_by_pid.contains_key(&pr.id) {
+                return Err(GateError::InvalidInput(format!(
+                    "duplicate profile report for `{}`",
+                    pr.id
+                )));
+            }
+            record_revision(
+                pr.source_revision.as_deref(),
+                &format!("profile_reports[{}]", pr.id),
+            )?;
+            if pr.source_dirty {
+                any_dirty = true;
+            }
+            let require_cfg = pr.status == "checked";
+            let fp = validate_profile_configuration(
+                &pr.id,
+                declared_map.get(&pr.id),
+                pr.configuration.as_ref(),
+                pr.configuration_fingerprint.as_deref(),
+                pr.std.as_deref(),
+                pr.mode.as_deref(),
+                require_cfg,
+                "profile_reports",
+            )?;
+            if let Some(ref fp_val) = fp {
+                if let Some(prev) = seen_cfg_fps.insert(fp_val.clone(), pr.id.clone()) {
+                    if prev != pr.id {
+                        return Err(GateError::Integrity(format!(
+                            "cross-profile self-certification rejected: distinct profiles `{prev}` and `{}` share configuration_fingerprint `{fp_val}`",
+                            pr.id
+                        )));
+                    }
+                }
+                if let Some(bundle_fp) = bundle_cfg_fp_by_pid.get(&pr.id) {
+                    if bundle_fp != fp_val {
+                        return Err(GateError::Integrity(format!(
+                            "profile `{}` configuration_fingerprint in profile_reports (`{fp_val}`) disagrees with replay bundle (`{bundle_fp}`)",
+                            pr.id
+                        )));
+                    }
+                }
+            }
+            let mut normalized = pr.clone();
+            normalized.configuration_fingerprint = fp;
+            reports_by_pid.insert(pr.id.clone(), normalized);
+        }
+    } else if let Some(bundle) = inc_manifest.as_ref().or(clean_manifest.as_ref()) {
+        // Derive per-profile inputs directly from the verified replay bundle.
+        for (pid, pcfg) in &bundle.profiles {
+            if !matches!(pcfg.status.as_str(), "checked" | "inventoried" | "unexamined") {
+                return Err(GateError::InvalidInput(format!(
+                    "replay bundle profile `{pid}` has invalid status {:?}",
+                    pcfg.status
+                )));
+            }
+            let fns: Vec<ProfileReportTarget> = bundle
+                .targets
+                .iter()
+                .filter(|t| t.profile_id == *pid)
+                .map(|t| ProfileReportTarget {
+                    target_id: t.target_id.clone(),
+                    qualified_name: t.qualified_name.clone(),
+                    source_file: t.source_file.clone(),
+                    annotation_status: t.annotation_status,
+                    proof_status: t.outcome,
+                    assumptions: t.assumptions.clone(),
+                    progress: Some(t.progress.clone()),
+                })
+                .collect();
+            reports_by_pid.insert(
+                pid.clone(),
+                ProfileReportInput {
+                    id: pid.clone(),
+                    status: pcfg.status.clone(),
+                    std: pcfg.std.clone(),
+                    mode: pcfg.mode.clone(),
+                    configuration: Some(pcfg.configuration.clone()),
+                    configuration_fingerprint: Some(pcfg.configuration_fingerprint.clone()),
+                    source_revision: bundle.source_revision.clone(),
+                    source_dirty: bundle.source_dirty,
+                    unobserved_source_files: Vec::new(),
+                    functions: fns,
+                },
+            );
+        }
+    }
+
+    if any_dirty && !req.allow_dirty {
+        blockers.push(GateBlocker::incomplete(
+            "dirty-working-tree",
+            "inputs were generated from a dirty source tree (`source_dirty=true`)",
+        ));
+    }
+
+    // 7. Enforce pending == 0 across all live sidecars.
+    if annotation_readiness.pending > 0 {
+        blockers.push(GateBlocker::policy(
+            "pending-annotations",
+            format!(
+                "{} live sidecar target(s) still have `//@ status pending`",
+                annotation_readiness.pending
+            ),
+        ));
+    }
+
+    // 8. Reconcile EVERY declared profile against ALL live sidecar targets for that profile.
+    let mut examined_profiles = Vec::new();
+    let mut unexamined_profiles = Vec::new();
+    let mut profile_summaries = Vec::new();
+    let mut all_boundary_audit_targets: Vec<Value> = Vec::new();
+    let mut all_verdicts: HashSet<ProofStatus> = HashSet::new();
+    let mut any_assumptions = false;
+
+    for pid in &declared_profiles {
+        let live_targets = &live_by_profile[pid];
+        let live_ready = live_targets
+            .values()
+            .filter(|t| t.status == AnnotationStatus::Ready)
+            .count();
+        let live_pending = live_targets.len() - live_ready;
+
+        let Some(pr) = reports_by_pid.get(pid) else {
+            unexamined_profiles.push(pid.clone());
+            blockers.push(
+                GateBlocker::incomplete(
+                    "unexamined-profile",
+                    format!("declared profile `{pid}` was not examined"),
+                )
+                .with_profile(pid.clone()),
+            );
+            profile_summaries.push(ProfileGateSummary {
+                profile_id: pid.clone(),
+                status: "unexamined".to_string(),
+                configuration_fingerprint: None,
+                live_expected_targets: live_targets.len(),
+                ready_targets: live_ready,
+                pending_targets: live_pending,
+                checked_targets: 0,
+                missing_live_targets: live_targets.len(),
+                unobserved_source_files: Vec::new(),
+                verdict_counts: BTreeMap::new(),
+            });
+            continue;
+        };
+
+        match pr.status.as_str() {
+            "unexamined" => {
+                unexamined_profiles.push(pid.clone());
+                blockers.push(
+                    GateBlocker::incomplete(
+                        "unexamined-profile",
+                        format!("declared profile `{pid}` is marked `unexamined`"),
+                    )
+                    .with_profile(pid.clone()),
+                );
+            }
+            "inventoried" => {
+                examined_profiles.push(pid.clone());
+                blockers.push(
+                    GateBlocker::incomplete(
+                        "profile-not-checked",
+                        format!(
+                            "declared profile `{pid}` has status `inventoried` (only `checked` profiles satisfy completeness)"
+                        ),
+                    )
+                    .with_profile(pid.clone()),
+                );
+            }
+            "checked" => {
+                examined_profiles.push(pid.clone());
+            }
+            other => {
+                return Err(GateError::InvalidInput(format!(
+                    "declared profile `{pid}` has unsupported status {other:?}"
+                )));
+            }
+        }
+
+        if !pr.unobserved_source_files.is_empty() {
+            blockers.push(
+                GateBlocker::incomplete(
+                    "unobserved-source-files",
+                    format!(
+                        "profile `{pid}` has {} unobserved source file(s): {}",
+                        pr.unobserved_source_files.len(),
+                        pr.unobserved_source_files
+                            .iter()
+                            .take(5)
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                )
+                .with_profile(pid.clone()),
+            );
+        }
+
+        // Index reported functions for this profile & reject duplicates.
+        let mut reported_by_tid: BTreeMap<&str, &ProfileReportTarget> = BTreeMap::new();
+        for f in &pr.functions {
+            if reported_by_tid.insert(f.target_id.as_str(), f).is_some() {
+                return Err(GateError::Integrity(format!(
+                    "duplicate target_id `{}` in profile `{pid}` report",
+                    f.target_id
+                )));
+            }
+            if let Some(ref prog) = f.progress {
+                if let Err(e) = prog.validate() {
+                    blockers.push(
+                        GateBlocker::policy(
+                            "progress-discharged-by-safety",
+                            format!("profile `{pid}` target `{}`: {e}", f.target_id),
+                        )
+                        .with_profile(pid.clone())
+                        .with_target(f.target_id.clone()),
+                    );
+                }
+                if prog.outcome == ProofStatus::Proved {
+                    blockers.push(
+                        GateBlocker::policy(
+                            "unconditional-progress-proved",
+                            format!(
+                                "profile `{pid}` target `{}` claims unconditional progress.outcome=`proved`",
+                                f.target_id
+                            ),
+                        )
+                        .with_profile(pid.clone())
+                        .with_target(f.target_id.clone()),
+                    );
+                }
+            }
+            if f.annotation_status == AnnotationStatus::Pending
+                && matches!(f.proof_status, ProofStatus::Proved | ProofStatus::Conditional)
+            {
+                blockers.push(
+                    GateBlocker::policy(
+                        "stage-conflation",
+                        format!(
+                            "profile `{pid}` target `{}` is `pending` but claims proof_status `{}`",
+                            f.target_id, f.proof_status
+                        ),
+                    )
+                    .with_profile(pid.clone())
+                    .with_target(f.target_id.clone()),
+                );
+            }
+            if f.proof_status == ProofStatus::Proved && !f.assumptions.is_empty() {
+                blockers.push(
+                    GateBlocker::policy(
+                        "unconditional-proved-with-assumptions",
+                        format!(
+                            "profile `{pid}` target `{}` claims unconditional `proved` despite {} active assumption(s)",
+                            f.target_id,
+                            f.assumptions.len()
+                        ),
+                    )
+                    .with_profile(pid.clone())
+                    .with_target(f.target_id.clone()),
+                );
+            }
+            if !f.assumptions.is_empty() {
+                any_assumptions = true;
+            }
+        }
+
+        // Reconcile EVERY live sidecar target against this examined profile!
+        let mut missing_live = 0usize;
+        let mut checked_count = 0usize;
+        let mut verdict_counts: BTreeMap<String, usize> = BTreeMap::new();
+
+        for (tid, live_t) in live_targets {
+            match reported_by_tid.get(tid.as_str()) {
+                None => {
+                    missing_live += 1;
+                    if missing_live <= 20 {
+                        blockers.push(
+                            GateBlocker::policy(
+                                "unchecked-covered-target",
+                                format!(
+                                    "live sidecar target `{}` ({}) in `{}` was omitted from profile `{pid}` report",
+                                    live_t.qualified_name, tid, live_t.source_file
+                                ),
+                            )
+                            .with_profile(pid.clone())
+                            .with_target(tid.clone()),
+                        );
+                    }
+                }
+                Some(rep) => {
+                    // Enforce exact qualified_name and source_file consistency against live sidecar (prevents spoofing)!
+                    if rep.qualified_name != live_t.qualified_name
+                        || rep.source_file != live_t.source_file
+                    {
+                        return Err(GateError::Integrity(format!(
+                            "profile `{pid}` target `{tid}` identity mismatch: report has (`{}`, `{}`), live sidecar has (`{}`, `{}`)",
+                            rep.qualified_name,
+                            rep.source_file,
+                            live_t.qualified_name,
+                            live_t.source_file
+                        )));
+                    }
+
+                    // Live pending sidecar overrides any stale ready claim in report!
+                    if live_t.status == AnnotationStatus::Pending {
+                        blockers.push(
+                            GateBlocker::policy(
+                                "pending-annotations",
+                                format!(
+                                    "live sidecar target `{}` ({}) is `pending` in profile `{pid}`",
+                                    live_t.qualified_name, tid
+                                ),
+                            )
+                            .with_profile(pid.clone())
+                            .with_target(tid.clone()),
+                        );
+                    }
+                    *verdict_counts.entry(rep.proof_status.to_string()).or_insert(0) += 1;
+                    all_verdicts.insert(rep.proof_status);
+
+                    match rep.proof_status {
+                        ProofStatus::Proved | ProofStatus::Conditional => {
+                            checked_count += 1;
+                        }
+                        ProofStatus::Unproved
+                        | ProofStatus::Violated
+                        | ProofStatus::Unsupported
+                        | ProofStatus::ToolError => {
+                            blockers.push(
+                                GateBlocker::policy(
+                                    "proof-not-passing",
+                                    format!(
+                                        "target `{}` ({}) in profile `{pid}` has non-passing proof_status `{}`",
+                                        live_t.qualified_name, tid, rep.proof_status
+                                    ),
+                                )
+                                .with_profile(pid.clone())
+                                .with_target(tid.clone()),
+                            );
+                        }
+                    }
+
+                    // Match EVERY live target against #219 boundary registry regardless of whether
+                    // rep.assumptions is empty, populating exact assumption categories/descriptions!
+                    let matched = match_target_boundaries(
+                        &registry,
+                        std::slice::from_ref(&live_t.qualified_name),
+                        std::slice::from_ref(&live_t.source_file),
+                        None,
+                        &req.repo_root,
+                    );
+                    if !matched.is_empty() {
+                        let mut req_assumption_meta: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+                        for entry in &matched {
+                            for ra in &entry.required_assumptions {
+                                req_assumption_meta.insert(
+                                    ra.id.as_str(),
+                                    (ra.category.as_str(), ra.description.as_str()),
+                                );
+                            }
+                        }
+                        let assumption_objs: Vec<Value> = rep
+                            .assumptions
+                            .iter()
+                            .map(|a| {
+                                let (cat, desc) = req_assumption_meta
+                                    .get(a.as_str())
+                                    .copied()
+                                    .unwrap_or(("unrecognized", "Reported assumption"));
+                                json!({
+                                    "id": a,
+                                    "category": cat,
+                                    "description": desc,
+                                })
+                            })
+                            .collect();
+
+                        all_boundary_audit_targets.push(json!({
+                            "target": live_t.qualified_name,
+                            "file": live_t.source_file,
+                            "verdict": rep.proof_status.to_string(),
+                            "assumptions": assumption_objs,
+                            "progress": rep.progress.as_ref().map(|p| json!({
+                                "outcome": p.outcome.to_string(),
+                                "discharged_by_safety": p.discharged_by_safety,
+                                "premises": p.premises,
+                            })).unwrap_or_else(|| json!({
+                                "outcome": "unproved",
+                                "discharged_by_safety": false,
+                                "premises": ["safety verification never discharges progress"],
+                            })),
+                        }));
+                    }
+                }
+            }
+        }
+        if missing_live > 20 {
+            blockers.push(
+                GateBlocker::policy(
+                    "unchecked-covered-target",
+                    format!(
+                        "profile `{pid}` omitted {missing_live} total live sidecar target(s) (first 20 listed)"
+                    ),
+                )
+                .with_profile(pid.clone()),
+            );
+        }
+
+        profile_summaries.push(ProfileGateSummary {
+            profile_id: pid.clone(),
+            status: pr.status.clone(),
+            configuration_fingerprint: pr.configuration_fingerprint.clone(),
+            live_expected_targets: live_targets.len(),
+            ready_targets: live_ready,
+            pending_targets: live_pending,
+            checked_targets: checked_count,
+            missing_live_targets: missing_live,
+            unobserved_source_files: pr.unobserved_source_files.clone(),
+            verdict_counts,
+        });
+    }
+
+    // 9. Evaluate #219 boundary report via `contracts_boundaries::evaluate_report`.
+    let effective_boundary_report = match &req.boundary_report {
+        Some(val) => val.clone(),
+        None => {
+            let mut tpl = build_compliant_template(&registry, true);
+            if let Some(obj) = tpl.as_object_mut() {
+                obj.insert("targets".to_string(), Value::Array(all_boundary_audit_targets));
+            }
+            tpl
+        }
+    };
+
+    let eval_rep = evaluate_report(
+        &registry,
+        &effective_boundary_report,
+        &req.repo_root,
+        req.validate_boundary_paths,
+    )?;
+    if !eval_rep.passed() {
+        for v in eval_rep.violations {
+            let mut b = GateBlocker::policy(format!("boundary/{}", v.code), v.message.clone());
+            if let Some(ref bid) = v.boundary_id {
+                b = b.with_boundary(bid.clone());
+            }
+            if let Some(ref tid) = v.target {
+                b = b.with_target(tid.clone());
+            }
+            blockers.push(b);
+            boundary_violations.push(v);
+        }
+    }
+
+    // Reject explicit claimed_verdict == Proved when boundaries or assumptions exist.
+    if req.claimed_verdict == Some(ProofStatus::Proved)
+        && (!registry.entries.is_empty() || any_assumptions)
+    {
+        blockers.push(GateBlocker::policy(
+            "unconditional-proved-forbidden",
+            "claimed_verdict=`proved` is forbidden while cataloged #219 boundaries or active assumptions exist",
+        ));
+    }
+
+    // 10. Budget evaluation (evaluated AFTER Phase 1 replay_bundle verification; fails closed if
+    //     budget_check is requested without valid verified telemetry!).
+    let effective_budget = if let Some(ref explicit_budget) = req.budget_evaluation {
+        Some(explicit_budget.clone())
+    } else if req.budget_check {
+        let thresholds = req.budget_thresholds.clone().unwrap_or_default();
+        let clean_telem = clean_manifest.as_ref().and_then(|m| m.telemetry.as_ref());
+        let inc_telem = inc_manifest.as_ref().and_then(|m| m.telemetry.as_ref());
+        match (clean_telem, inc_telem) {
+            (Some(cold), inc_opt) => Some(evaluate_budgets(cold, None, inc_opt, &thresholds)?),
+            (None, Some(inc)) => {
+                if inc.cache_hits == 0 {
+                    Some(evaluate_budgets(inc, None, None, &thresholds)?)
+                } else {
+                    Some(evaluate_incremental_only_budget(inc, &thresholds)?)
+                }
+            }
+            (None, None) => {
+                return Err(GateError::InvalidInput(
+                    "budget_check requested, but no verified replay bundle telemetry was provided"
+                        .to_string(),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref budget) = effective_budget {
+        if !budget.passed {
+            for v in &budget.violations {
+                blockers.push(GateBlocker::policy("budget-violation", v.clone()));
+            }
+        }
+    }
+
+    // 11. Compute final verdict, completeness, status, and deterministic exit code.
+    let overall_verdict = compute_gate_overall_verdict(
+        &all_verdicts,
+        !registry.entries.is_empty(),
+        any_assumptions,
+        !unexamined_profiles.is_empty(),
+        annotation_readiness.pending > 0,
+        !blockers.is_empty(),
+    );
+
+    // Belt-and-suspenders: partial profiles can NEVER produce whole_project_complete=true or exit 0!
+    let whole_project_complete = blockers.is_empty()
+        && unexamined_profiles.is_empty()
+        && annotation_readiness.pending == 0
+        && profile_summaries
+            .iter()
+            .all(|p| p.unobserved_source_files.is_empty() && p.missing_live_targets == 0)
+        && matches!(
+            overall_verdict,
+            ProofStatus::Proved | ProofStatus::Conditional
+        );
+
+    let unconditional_proved = overall_verdict == ProofStatus::Proved
+        && registry.entries.is_empty()
+        && !any_assumptions
+        && whole_project_complete;
+
+    let (status, exit_code) = if whole_project_complete {
+        ("passed".to_string(), ExitCode::Pass.as_i32())
+    } else if blockers.iter().all(|b| b.severity == "incomplete") {
+        ("incomplete".to_string(), ExitCode::GateFailed.as_i32())
+    } else {
+        ("failed".to_string(), ExitCode::GateFailed.as_i32())
+    };
+
+    let boundary_audit = GateBoundaryAudit {
+        registry_kind: registry.kind.clone(),
+        registry_sha256: reg_sha,
+        entry_count: registry.entries.len(),
+        passed: boundary_violations.is_empty(),
+        violation_count: boundary_violations.len(),
+        violations: boundary_violations,
+    };
+
+    let progress = ProgressRecord {
+        outcome: ProofStatus::Unproved,
+        discharged_by_safety: false,
+        premises: vec![
+            "safety verification never discharges scheduler fairness, wakeup delivery, timer advancement, memory availability, or I/O liveness".to_string(),
+        ],
+    };
+
+    let mut report = CoverageGateReport {
+        schema_version: GATE_SCHEMA_VERSION,
+        kind: GATE_REPORT_KIND.to_string(),
+        status,
+        exit_code,
+        overall_verdict,
+        unconditional_proved,
+        whole_project_complete,
+        source_revision: seen_revisions.into_iter().next(),
+        progress,
+        annotation_readiness,
+        boundary_audit,
+        equivalence,
+        budget: effective_budget,
+        declared_profiles,
+        examined_profiles,
+        unexamined_profiles,
+        profiles: profile_summaries,
+        blockers,
+        report_sha256: String::new(),
+    };
+
+    let digest_payload = serde_json::to_value(&report)?;
+    report.report_sha256 = canonical_json_sha256(&digest_payload)?;
+    Ok(report)
+}
+
+fn compute_gate_overall_verdict(
+    verdicts: &HashSet<ProofStatus>,
+    has_boundaries: bool,
+    has_assumptions: bool,
+    has_unexamined: bool,
+    has_pending: bool,
+    has_blockers: bool,
+) -> ProofStatus {
+    if verdicts.contains(&ProofStatus::ToolError) {
+        return ProofStatus::ToolError;
+    }
+    if verdicts.contains(&ProofStatus::Violated) {
+        return ProofStatus::Violated;
+    }
+    if verdicts.contains(&ProofStatus::Unsupported) {
+        return ProofStatus::Unsupported;
+    }
+    if verdicts.is_empty() || verdicts.contains(&ProofStatus::Unproved) || has_unexamined || has_pending {
+        return ProofStatus::Unproved;
+    }
+    if has_blockers {
+        return ProofStatus::Unproved;
+    }
+    if has_boundaries || has_assumptions || verdicts.contains(&ProofStatus::Conditional) {
+        return ProofStatus::Conditional;
+    }
+    ProofStatus::Proved
+}
