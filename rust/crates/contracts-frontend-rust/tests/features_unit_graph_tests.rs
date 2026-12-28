@@ -243,8 +243,29 @@ fn unit_graph_normalization_reconciliation_and_projection_positive_and_negative(
     .is_err());
 }
 
+fn pinned_nightly_is_installed() -> bool {
+    std::process::Command::new("rustup")
+        .args(["toolchain", "list"])
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .is_some_and(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .any(|line| line.trim().starts_with(PINNED_NIGHTLY))
+        })
+}
+
+fn require_live_driver_tests() -> bool {
+    std::env::var("RUSTC_DRIVER_REQUIRE_LIVE").as_deref() == Ok("1")
+        || std::env::var("ANTT_REQUIRE_REAL_TOOLS").as_deref() == Ok("1")
+}
+
 #[test]
 fn live_cargo_unit_graph_probe_on_rust_workspace_and_exits_fixtures() {
+    if !require_live_driver_tests() && !pinned_nightly_is_installed() {
+        return;
+    }
     let root = repo_root();
     let ws_manifest = root.join("tests/fixtures/rust_workspace/Cargo.toml");
 

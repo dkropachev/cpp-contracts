@@ -113,7 +113,10 @@ pub fn plan(name: &str) -> Result<Job> {
                 ("writer", native("writer build/check/writer --lock @lock")),
                 ("public-controls", native("test_public_api")),
                 ("public", native("public_api capture build/check/public")),
-                ("public-model", native("public_api prove build/check/public")),
+                (
+                    "public-model",
+                    native("public_api prove build/check/public"),
+                ),
                 ("handoff", native("handoff build/check")),
             ]);
             if full {

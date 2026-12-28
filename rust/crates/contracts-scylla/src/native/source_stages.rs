@@ -216,7 +216,10 @@ pub fn frames(driver: &Path, args: &[String]) -> Result<Value> {
         collection_handle: None,
     });
     if !bounds.passed {
-        return Err(format!("frame bounds check failed: {:?}", bounds.violations));
+        return Err(format!(
+            "frame bounds check failed: {:?}",
+            bounds.violations
+        ));
     }
     let report = json!({
         "kind": "scylla-native-frames",
@@ -342,12 +345,9 @@ pub fn writer(driver: &Path, args: &[String]) -> Result<Value> {
         "Transport socket eventually accepts queued bytes or reports failure.",
         ["flush"],
     ));
-    let temporal = check_fair_leads_to_with_omissions(
-        &model,
-        |s| s == s_queued,
-        |s| s == s_flushed,
-    )
-    .map_err(|e| format!("writer temporal check: {e}"))?;
+    let temporal =
+        check_fair_leads_to_with_omissions(&model, |s| s == s_queued, |s| s == s_flushed)
+            .map_err(|e| format!("writer temporal check: {e}"))?;
     if temporal.full_report.status != ProofStatus::Conditional
         || temporal
             .omissions
@@ -472,11 +472,7 @@ pub fn scalar_preservation(
 }
 
 /// `stream_machine` stage: runs native stream event machine verification & records receipt.
-pub fn stream_machine(
-    driver: &Path,
-    verifier: Option<&Path>,
-    args: &[String],
-) -> Result<Value> {
+pub fn stream_machine(driver: &Path, verifier: Option<&Path>, args: &[String]) -> Result<Value> {
     let out_dir = resolve_dir(driver, args.first(), "build/check/stream-machine");
     let verifier_root = super::canonical_verifier(
         verifier.or_else(|| flag_value(args, "--verifier").map(Path::new)),

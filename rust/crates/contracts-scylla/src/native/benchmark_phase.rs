@@ -54,10 +54,7 @@ fn extract_target_fingerprint(
     let full = source_root.join(source_relpath);
     let content = fs::read_to_string(&full)
         .map_err(|e| format!("reading benchmark target source {}: {e}", full.display()))?;
-    let fn_short = qualified_name
-        .rsplit("::")
-        .next()
-        .unwrap_or(qualified_name);
+    let fn_short = qualified_name.rsplit("::").next().unwrap_or(qualified_name);
 
     let snippet_hash = locate_fn_snippet(&content, fn_short)
         .map(|slice| sha256_bytes(slice.as_bytes()))
@@ -119,7 +116,9 @@ fn is_source_dirty(source_root: &Path) -> Result<(String, bool)> {
             String::from_utf8_lossy(&status_out.stderr)
         ));
     }
-    let dirty = !String::from_utf8_lossy(&status_out.stdout).trim().is_empty();
+    let dirty = !String::from_utf8_lossy(&status_out.stdout)
+        .trim()
+        .is_empty();
     Ok((revision, dirty))
 }
 
@@ -229,7 +228,7 @@ pub fn run_phase(
             theorem_digest: unit_fingerprint.clone(),
             assumptions: Vec::new(),
             progress_premises: vec![
-                "Scalar safety proofs do not discharge runtime progress.".to_string(),
+                "Scalar safety proofs do not discharge runtime progress.".to_string()
             ],
         };
         let cache_key = key_inputs

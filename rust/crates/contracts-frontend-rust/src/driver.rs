@@ -236,6 +236,30 @@ pub fn verify_toolchain(toolchain: &str) -> Result<ToolchainInfo, RustFrontendEr
         }
     }
 
+    let host = version_info.get("host").ok_or_else(|| {
+        RustFrontendError::Driver(format!(
+            "pinned toolchain `{toolchain}` did not report a host triple in `rustc --version --verbose`"
+        ))
+    })?;
+    let rustc_dev_dir = sysroot.join("lib").join("rustlib").join(host).join("lib");
+    let has_rustc_dev = fs::read_dir(&rustc_dev_dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .filter_map(Result::ok)
+        .any(|entry| {
+            entry.file_name().to_str().is_some_and(|name| {
+                name.starts_with("librustc_abi-")
+                    && (name.ends_with(".rmeta") || name.ends_with(".rlib"))
+            })
+        });
+    if !has_rustc_dev {
+        return Err(RustFrontendError::Driver(format!(
+            "pinned toolchain `{toolchain}` lacks `rustc-dev` component (librustc_abi*.rmeta/.rlib not found in {})",
+            rustc_dev_dir.display()
+        )));
+    }
+
     Ok(ToolchainInfo {
         toolchain: toolchain.to_string(),
         sysroot,

@@ -1307,7 +1307,7 @@ where
     };
 
     let mut pending_stores: Vec<(CacheKeyInputs, CacheEntry)> = Vec::new();
-    for (item, out_res) in miss_items.into_iter().zip(miss_outputs.into_iter()) {
+    for (item, out_res) in miss_items.into_iter().zip(miss_outputs) {
         let mut out = out_res?;
         if out.outcome == ProofStatus::Proved
             && (!item.assumptions.is_empty() || !item.matched_boundaries.is_empty())
@@ -1986,7 +1986,7 @@ where
     };
 
     let mut pending_stores: Vec<(CacheKeyInputs, CacheEntry)> = Vec::new();
-    for (item, out_res) in miss_items.into_iter().zip(miss_outputs.into_iter()) {
+    for (item, out_res) in miss_items.into_iter().zip(miss_outputs) {
         let mut out = out_res?;
         if out.outcome == ProofStatus::Proved
             && (!item.assumptions.is_empty() || !item.matched_boundaries.is_empty())
