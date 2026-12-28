@@ -86,6 +86,8 @@ enum Action {
     Registration,
     /// Exercise the paging contract against production and mutated sources.
     Paging,
+    /// Run real dual-kernel AnTT verification across all 39 embedded Scylla .antt models.
+    AnttSuite,
     #[command(hide = true)]
     Projects { scope: Scope },
     #[command(hide = true)]
@@ -227,6 +229,10 @@ pub fn execute(root: &Path, cli: &Args, out: &mut impl Write) -> Result<bool> {
         Action::Paging => {
             runtime::paging(&driver, &driver.join("build/check/paging/controls"))?;
             return Ok(true);
+        }
+        Action::AnttSuite => {
+            let report = crate::antt_suite::run_all_scylla_antt_models()?;
+            serde_json::to_value(&report).map_err(|e| e.to_string())?
         }
         Action::Projects { scope } => selection::required_projects(scope.full()),
         Action::PublicLaws => crate::public::declarations(&driver)?,

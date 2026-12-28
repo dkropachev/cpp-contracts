@@ -4,6 +4,7 @@ pub type Result<T> = std::result::Result<T, String>;
 
 mod digest;
 pub use digest::{canonical_digest, digest};
+pub mod antt_suite;
 pub mod assets;
 pub mod benchmark;
 pub mod cli;
