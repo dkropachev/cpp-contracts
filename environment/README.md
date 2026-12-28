@@ -122,14 +122,15 @@ For a quick host/container diagnostic without running full proof suites:
 cargo run --manifest-path rust/Cargo.toml -p contracts-cli --locked -- doctor --check-container
 ```
 
-This runs offline in the pinned base image and returns `partial`, with proof
-tools unexamined. It cannot replace the complete smoke check. Omit
-`--seastar` for generic environment work; the report then has no Seastar
-baseline evidence. Profiles that were not examined remain unexamined, and
-unsupported platforms fail explicitly. An installed `-std=c++26` option and
-passing fixture do not establish complete C++26 conformance. Rattle accepts
-Rattle programs, not C++; direct C++ input is unsupported. Source-linked C++
-proofs and executable assurance require downstream correspondence work.
+This validates `contracts.toml` (when present), probes host tool binaries
+(`clang++`, `clang-query`, `rustc`, `cargo`, `antt`, `antt-core`, `podman`,
+`docker`), and previews the hardened container delegation plan (`--rm --network
+none`). It is a local environment diagnostic only — it does not invoke proof
+checkers or replace full verification, and unexamined profiles remain
+explicitly unexamined. An installed `-std=c++26` option and passing fixture do
+not establish complete C++26 conformance. Rattle accepts Rattle programs, not
+C++; direct C++ input is unsupported. Source-linked C++ proofs and executable
+assurance require downstream correspondence work.
 
 ## Trusted components and assumptions
 

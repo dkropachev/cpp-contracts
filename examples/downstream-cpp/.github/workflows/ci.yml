@@ -51,7 +51,15 @@ jobs:
       - name: Generate container-scoped compilation database
         run: |
           mkdir -p build
-          python3 -c 'import json, pathlib; pathlib.Path("build/compile_commands.json").write_text(json.dumps([{"directory": "/source", "file": "/source/src/math_ops.cc", "arguments": ["clang++", "-std=c++23", "-c", "src/math_ops.cc", "-o", "build/math_ops.o"]}], indent=2) + "\n")'
+          cat <<'EOF' > build/compile_commands.json
+          [
+            {
+              "directory": "/source",
+              "file": "/source/src/math_ops.cc",
+              "arguments": ["clang++", "-std=c++23", "-c", "src/math_ops.cc", "-o", "build/math_ops.o"]
+            }
+          ]
+          EOF
       - name: Install native Rust contracts CLI
         env:
           CPP_CONTRACTS_VERSION: v0.1.0
@@ -92,7 +100,15 @@ jobs:
       - name: Generate container-scoped compilation database
         run: |
           mkdir -p build
-          python3 -c 'import json, pathlib; pathlib.Path("build/compile_commands.json").write_text(json.dumps([{"directory": "/source", "file": "/source/src/math_ops.cc", "arguments": ["clang++", "-std=c++23", "-c", "src/math_ops.cc", "-o", "build/math_ops.o"]}], indent=2) + "\n")'
+          cat <<'EOF' > build/compile_commands.json
+          [
+            {
+              "directory": "/source",
+              "file": "/source/src/math_ops.cc",
+              "arguments": ["clang++", "-std=c++23", "-c", "src/math_ops.cc", "-o", "build/math_ops.o"]
+            }
+          ]
+          EOF
       - name: Install native Rust contracts CLI
         env:
           CPP_CONTRACTS_VERSION: v0.1.0
