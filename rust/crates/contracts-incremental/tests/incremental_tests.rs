@@ -1,7 +1,8 @@
 use contracts_incremental::{
-    compare_clean_and_incremental, compute_profile_dependencies, default_source_contract_check,
-    evaluate_budgets, export_replay_bundle, export_replay_bundle_from_run, inspect_replay_bundle,
-    load_replay_bundle, replay_bundle, run_incremental_pass, select_affected_targets,
+    compare_clean_and_incremental, compute_profile_dependencies,
+    compute_profile_dependencies_from_pinned, default_source_contract_check, evaluate_budgets,
+    export_replay_bundle, export_replay_bundle_from_run, inspect_replay_bundle, load_replay_bundle,
+    parse_and_pin_selected_sources, replay_bundle, run_incremental_pass, select_affected_targets,
     BudgetThresholds, CacheEntry, CacheKeyInputs, CacheStore, CheckReceipt, IncrementalError,
     IncrementalPassConfig, PhaseTelemetry, ProofScope, ReplayOptions, TargetCheckOutput,
     ToolchainIdentity, DEFAULT_PROGRESS_PREMISES,
@@ -1460,4 +1461,206 @@ fn scoped_results_reuse_only_the_checked_binding_and_preserve_full_gaps() {
     assert_eq!(full.manifest.overall_verdict, ProofStatus::Conditional);
     cfg.bundle_out_dir = tmp.path().join("complete-warm");
     assert_eq!(run_full(&cfg).unwrap().cache_hits, full.stored_entries);
+}
+
+#[test]
+fn checked_header_digest_fingerprint_soundness_and_fail_closed_integrity() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path();
+    fs::create_dir_all(repo.join("include/demo")).unwrap();
+
+    // Non-selected transitive header included by base.hh
+    fs::write(
+        repo.join("include/demo/leaf.hh"),
+        "#pragma once\ninline constexpr int LEAF_VAL = 1;\n",
+    )
+    .unwrap();
+
+    // Selected header base.hh including leaf.hh
+    let base_src = "#pragma once\n#include \"demo/leaf.hh\"\nnamespace demo { inline int base_fn() { return LEAF_VAL; } }\n";
+    fs::write(repo.join("include/demo/base.hh"), base_src).unwrap();
+    let base_tid = "clang:a000000000000000000000000000000000000000000000000000000000000001";
+    fs::write(
+        repo.join("include/demo/base.hh.contracts.hpp"),
+        format!(
+            "#pragma once\n\n{}\n",
+            make_sidecar_target(
+                base_tid,
+                "demo::base_fn",
+                "int ()",
+                "include/demo/base.hh",
+                3,
+                base_src.find("inline int base_fn").unwrap() as u64,
+                "ready",
+                Some(&["c++23-dev"]),
+                &["//@ ensures true"],
+                "int base_fn();",
+            )
+        ),
+    )
+    .unwrap();
+
+    // Selected consumer.hh including base.hh with multiple active targets (distinct edges)
+    let consumer_src = "#pragma once\n#include \"demo/base.hh\"\nnamespace demo {\ninline int helper() { return base_fn(); }\ninline int caller() { return helper(); }\n}\n";
+    fs::write(repo.join("include/demo/consumer.hh"), consumer_src).unwrap();
+    let helper_tid = "clang:a000000000000000000000000000000000000000000000000000000000000002";
+    let caller_tid = "clang:a000000000000000000000000000000000000000000000000000000000000003";
+    fs::write(
+        repo.join("include/demo/consumer.hh.contracts.hpp"),
+        format!(
+            "#pragma once\n\n{}\n{}\n",
+            make_sidecar_target(
+                helper_tid,
+                "demo::helper",
+                "int ()",
+                "include/demo/consumer.hh",
+                4,
+                consumer_src.find("inline int helper").unwrap() as u64,
+                "ready",
+                None,
+                &["//@ ensures true"],
+                "int helper();",
+            ),
+            make_sidecar_target(
+                caller_tid,
+                "demo::caller",
+                "int ()",
+                "include/demo/consumer.hh",
+                5,
+                consumer_src.find("inline int caller").unwrap() as u64,
+                "ready",
+                None,
+                &["//@ ensures true"],
+                "int caller();",
+            ),
+        ),
+    )
+    .unwrap();
+
+    let selected = vec![
+        "include/demo/base.hh".to_string(),
+        "include/demo/consumer.hh".to_string(),
+    ];
+    let include_dirs = vec!["include".to_string()];
+    let profiles = vec!["c++23-dev".to_string(), "c++23-release".to_string()];
+
+    let pinned = parse_and_pin_selected_sources(repo, &selected, &include_dirs).unwrap();
+    let graphs =
+        compute_profile_dependencies_from_pinned(&pinned, &profiles, &BTreeSet::new()).unwrap();
+
+    // 1. Verify exact compact dependency_fingerprint schema folds transitive_headers_sha256.
+    let dev_helper = &graphs["c++23-dev"].targets[helper_tid];
+    let dev_caller = &graphs["c++23-dev"].targets[caller_tid];
+    let rel_helper = &graphs["c++23-release"].targets[helper_tid];
+    for closure in [dev_helper, dev_caller, rel_helper] {
+        let expected_fp = canonical_json_sha256(&json!({
+            "profile_id": closure.profile_id,
+            "source_relpath": closure.source_relpath,
+            "transitive_headers_sha256": closure.transitive_headers_sha256,
+            "dependencies": closure.dependencies,
+        }))
+        .unwrap();
+        assert_eq!(closure.dependency_fingerprint, expected_fp);
+    }
+    // Distinct edges (caller calls helper) -> distinct fingerprints
+    assert_ne!(
+        dev_helper.dependency_fingerprint,
+        dev_caller.dependency_fingerprint
+    );
+    // Distinct profiles -> distinct fingerprints
+    assert_ne!(
+        dev_helper.dependency_fingerprint,
+        rel_helper.dependency_fingerprint
+    );
+
+    // 2. Incomplete closure sentinel must change dependency_fingerprint.
+    let mut incomplete = BTreeSet::new();
+    incomplete.insert(helper_tid.to_string());
+    let graphs_inc =
+        compute_profile_dependencies_from_pinned(&pinned, &profiles, &incomplete).unwrap();
+    assert_ne!(
+        graphs_inc["c++23-dev"].targets[helper_tid].dependency_fingerprint,
+        dev_helper.dependency_fingerprint
+    );
+
+    // 3. Editing non-selected leaf.hh changes transitive_headers_sha256 & dependency_fingerprint.
+    fs::write(
+        repo.join("include/demo/leaf.hh"),
+        "#pragma once\ninline constexpr int LEAF_VAL = 2;\n",
+    )
+    .unwrap();
+    let graphs_after_leaf =
+        compute_profile_dependencies(repo, &selected, &profiles, &include_dirs, &BTreeSet::new())
+            .unwrap();
+    assert_ne!(
+        graphs_after_leaf["c++23-dev"].targets[helper_tid].transitive_headers_sha256,
+        dev_helper.transitive_headers_sha256
+    );
+    assert_ne!(
+        graphs_after_leaf["c++23-dev"].targets[helper_tid].dependency_fingerprint,
+        dev_helper.dependency_fingerprint
+    );
+
+    // 4. Fail-closed integrity checks on mutated ParsedSourceUnit inputs.
+    // 4a. Stale/tampered transitive_headers_sha256 on consumer.hh.
+    let mut tampered_digest = pinned.clone();
+    tampered_digest
+        .get_mut("include/demo/consumer.hh")
+        .unwrap()
+        .transitive_headers_sha256 = "0".repeat(64);
+    assert!(matches!(
+        compute_profile_dependencies_from_pinned(&tampered_digest, &profiles, &BTreeSet::new()),
+        Err(IncrementalError::Integrity(_))
+    ));
+
+    // 4b. Mutated transitive_all_headers without updating transitive_headers_sha256.
+    let mut tampered_headers = pinned.clone();
+    tampered_headers
+        .get_mut("include/demo/consumer.hh")
+        .unwrap()
+        .transitive_all_headers[0]
+        .sha256 = "f".repeat(64);
+    assert!(matches!(
+        compute_profile_dependencies_from_pinned(&tampered_headers, &profiles, &BTreeSet::new()),
+        Err(IncrementalError::Integrity(_))
+    ));
+
+    // 4c. Mutated included unit's sidecar_sha256 without updating consumer's digest.
+    let mut tampered_included = pinned.clone();
+    tampered_included
+        .get_mut("include/demo/base.hh")
+        .unwrap()
+        .sidecar_sha256 = "e".repeat(64);
+    assert!(matches!(
+        compute_profile_dependencies_from_pinned(&tampered_included, &profiles, &BTreeSet::new()),
+        Err(IncrementalError::Integrity(_))
+    ));
+
+    // 4d. Missing transitive_selected_includes key fails closed with Integrity (no panic).
+    let mut missing_selected = pinned.clone();
+    missing_selected
+        .get_mut("include/demo/consumer.hh")
+        .unwrap()
+        .transitive_selected_includes
+        .push("include/demo/does_not_exist.hh".to_string());
+    assert!(matches!(
+        compute_profile_dependencies_from_pinned(&missing_selected, &profiles, &BTreeSet::new()),
+        Err(IncrementalError::Integrity(_))
+    ));
+
+    // 4e. Even when a profile has zero active targets in base.hh (c++23-release),
+    //     tampering with base.hh's transitive_headers_sha256 still fails closed.
+    let mut tampered_inactive_file = pinned.clone();
+    tampered_inactive_file
+        .get_mut("include/demo/base.hh")
+        .unwrap()
+        .transitive_headers_sha256 = "1".repeat(64);
+    assert!(matches!(
+        compute_profile_dependencies_from_pinned(
+            &tampered_inactive_file,
+            &["c++23-release".to_string()],
+            &BTreeSet::new()
+        ),
+        Err(IncrementalError::Integrity(_))
+    ));
 }

@@ -5,7 +5,9 @@
 //! 1. **Cross-header widening**: folds EVERY transitively included selected
 //!    header's `(source_sha256, sidecar_sha256)` AND ALL repo-contained
 //!    non-selected transitive `#include` headers' `(relpath, sha256)` into
-//!    `transitive_headers_sha256` and `dependency_fingerprint`.
+//!    `transitive_headers_sha256`, verifies that digest against the pinned
+//!    inputs, and folds the verified `transitive_headers_sha256` into
+//!    `dependency_fingerprint`.
 //! 2. **Per-profile dependency computation**: computes dependencies per active
 //!    profile (never overwriting Dev/Release deps with `#229` Debug-stub
 //!    variants) and enforces cross-file `(target_id, profile)` disjointness
@@ -24,7 +26,6 @@ use contracts_sidecar::{
 };
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -75,6 +76,50 @@ pub struct ProfileDependencyGraph {
     pub reverse: BTreeMap<String, Vec<String>>,
     /// Per-target closure keyed by `target_id`.
     pub targets: BTreeMap<String, TargetDependencyClosure>,
+}
+
+#[derive(Serialize)]
+struct SelectedIncludeDigest<'a> {
+    path: &'a str,
+    sidecar_sha256: &'a str,
+    source_sha256: &'a str,
+}
+
+#[derive(Serialize)]
+struct HeaderDigest<'a> {
+    path: &'a str,
+    sha256: &'a str,
+}
+
+#[derive(Serialize)]
+struct TransitiveHeadersPayload<'a> {
+    all_headers: Vec<HeaderDigest<'a>>,
+    selected: Vec<SelectedIncludeDigest<'a>>,
+}
+
+#[derive(Serialize)]
+struct DependencyFingerprintPayload<'a> {
+    dependencies: &'a [DependencyEdge],
+    profile_id: &'a str,
+    source_relpath: &'a str,
+    transitive_headers_sha256: &'a str,
+}
+
+fn compute_transitive_headers_sha256<'a>(
+    selected: Vec<SelectedIncludeDigest<'a>>,
+    all_headers: &'a [PinnedHeader],
+) -> Result<String, IncrementalError> {
+    let all_headers = all_headers
+        .iter()
+        .map(|h| HeaderDigest {
+            path: h.relpath.as_str(),
+            sha256: h.sha256.as_str(),
+        })
+        .collect();
+    Ok(canonical_json_sha256(&TransitiveHeadersPayload {
+        all_headers,
+        selected,
+    })?)
 }
 
 /// Parsed source + sidecar pair with pinned digests and transitive includes.
@@ -437,31 +482,19 @@ pub fn parse_and_pin_selected_sources(
         selected_incs.sort();
         selected_incs.dedup();
 
-        let selected_digests: Vec<serde_json::Value> = selected_incs
+        let selected_digests: Vec<SelectedIncludeDigest<'_>> = selected_incs
             .iter()
             .map(|inc_rel| {
                 let inc_raw = &raw_map[inc_rel];
-                json!({
-                    "path": inc_rel,
-                    "source_sha256": inc_raw.source_sha256,
-                    "sidecar_sha256": inc_raw.sidecar_sha256,
-                })
+                SelectedIncludeDigest {
+                    path: inc_rel.as_str(),
+                    sidecar_sha256: inc_raw.sidecar_sha256.as_str(),
+                    source_sha256: inc_raw.source_sha256.as_str(),
+                }
             })
             .collect();
-        let all_header_digests: Vec<serde_json::Value> = raw
-            .transitive_all_headers
-            .iter()
-            .map(|h| {
-                json!({
-                    "path": h.relpath,
-                    "sha256": h.sha256,
-                })
-            })
-            .collect();
-        let transitive_headers_sha256 = canonical_json_sha256(&json!({
-            "selected": selected_digests,
-            "all_headers": all_header_digests,
-        }))?;
+        let transitive_headers_sha256 =
+            compute_transitive_headers_sha256(selected_digests, &raw.transitive_all_headers)?;
 
         out.insert(
             rel.clone(),
@@ -506,6 +539,33 @@ pub fn compute_profile_dependencies_from_pinned(
         if !seen_pids.insert(pid.clone()) {
             return Err(IncrementalError::Validation(format!(
                 "duplicate profile_id `{pid}`"
+            )));
+        }
+    }
+
+    // Verify each pinned source's transitive_headers_sha256 once against its
+    // pinned include lists so target fingerprinting can fold the verified
+    // fixed-size digest instead of reserializing header lists per target.
+    for (rel, unit) in pinned_sources {
+        let mut selected_digests = Vec::with_capacity(unit.transitive_selected_includes.len());
+        for inc_rel in &unit.transitive_selected_includes {
+            let inc_u = pinned_sources.get(inc_rel).ok_or_else(|| {
+                IncrementalError::Integrity(format!(
+                    "pinned source `{rel}` references missing transitive selected include `{inc_rel}`"
+                ))
+            })?;
+            selected_digests.push(SelectedIncludeDigest {
+                path: inc_rel.as_str(),
+                sidecar_sha256: inc_u.sidecar_sha256.as_str(),
+                source_sha256: inc_u.source_sha256.as_str(),
+            });
+        }
+        let expected_headers_sha256 =
+            compute_transitive_headers_sha256(selected_digests, &unit.transitive_all_headers)?;
+        if unit.transitive_headers_sha256 != expected_headers_sha256 {
+            return Err(IncrementalError::Integrity(format!(
+                "pinned source `{rel}` transitive_headers_sha256 mismatch: stored `{}`, expected `{expected_headers_sha256}`",
+                unit.transitive_headers_sha256
             )));
         }
     }
@@ -594,29 +654,6 @@ pub fn compute_profile_dependencies_from_pinned(
                     }
                 }
             }
-
-            let selected_inc_digests: Vec<serde_json::Value> = unit
-                .transitive_selected_includes
-                .iter()
-                .map(|inc_rel| {
-                    let inc_u = &pinned_sources[inc_rel];
-                    json!({
-                        "path": inc_rel,
-                        "source_sha256": inc_u.source_sha256,
-                        "sidecar_sha256": inc_u.sidecar_sha256,
-                    })
-                })
-                .collect();
-            let all_header_digests: Vec<serde_json::Value> = unit
-                .transitive_all_headers
-                .iter()
-                .map(|h| {
-                    json!({
-                        "path": h.relpath,
-                        "sha256": h.sha256,
-                    })
-                })
-                .collect();
 
             for t in active_targets {
                 let tid = &t.bind.id;
@@ -762,15 +799,16 @@ pub fn compute_profile_dependencies_from_pinned(
                     });
                 }
 
-                // Fold selected transitive (source, sidecar) digests + ALL repo transitive
-                // header digests + internal dependency edges into dependency_fingerprint!
-                let dependency_fingerprint = canonical_json_sha256(&json!({
-                    "profile_id": pid,
-                    "source_relpath": rel,
-                    "transitive_selected_includes": selected_inc_digests,
-                    "transitive_all_headers": all_header_digests,
-                    "dependencies": deps_list,
-                }))?;
+                // Fold the verified transitive_headers_sha256 (covering selected
+                // transitive (source, sidecar) digests + ALL repo transitive header
+                // digests) + internal dependency edges into dependency_fingerprint!
+                let dependency_fingerprint =
+                    canonical_json_sha256(&DependencyFingerprintPayload {
+                        dependencies: &deps_list,
+                        profile_id: pid.as_str(),
+                        source_relpath: rel.as_str(),
+                        transitive_headers_sha256: unit.transitive_headers_sha256.as_str(),
+                    })?;
 
                 let fwd_ids: Vec<String> = deps_list
                     .iter()
