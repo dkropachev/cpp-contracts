@@ -16,6 +16,62 @@ QUERIES = ("set bind-root false", "set traversal AsIs", "set output diag",
            'match functionDecl(hasName("selected")).bind("callee")')
 
 
+class AvailabilityTests(unittest.TestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.source = SourceContext(self.root, (".",))
+        self.buffers = {str(self.root / "source.cc"): b"//"}
+        self.probe = self.root / "probe.hh"
+
+    def test_parsed_bytes_are_counted_once_only_when_needed(self):
+        class Buffers(dict):
+            scans = 0
+
+            def values(self):
+                self.scans += 1
+                return super().values()
+
+        buffers = Buffers(self.buffers)
+        paths = ["source.cc"]
+        self.assertEqual(native_roles._read_availability(self.source, paths, buffers, 2), {})
+        self.assertEqual(buffers.scans, 0)
+        self.probe.write_bytes(b"abc")
+        (self.root / "alias.hh").symlink_to(self.probe)
+        paths.extend(["probe.hh", "alias.hh", "probe.hh"])
+        result = native_roles._read_availability(self.source, paths, buffers, 8)
+        self.assertEqual(list(result.items()), [("probe.hh", b"abc"), ("alias.hh", b"abc")])
+        self.assertEqual(buffers.scans, 1)
+        with self.assertRaisesRegex(native_roles.NativeRoleError, "availability files exceed the frozen-buffer bound"):
+            native_roles._read_availability(self.source, paths, buffers, 7)
+
+    def test_duplicate_reads_replace_bytes_in_place_at_the_limit(self):
+        def paths():
+            self.probe.write_bytes(b"12345")
+            yield "probe.hh"
+            self.probe.write_bytes(b"")
+            yield "probe.hh"
+            (self.root / "other.hh").write_bytes(b"abc")
+            yield "other.hh"
+            self.probe.write_bytes(b"12")
+            yield "probe.hh"
+
+        result = native_roles._read_availability(self.source, paths(), self.buffers, 7)
+        self.assertEqual(list(result.items()), [("probe.hh", b"12"), ("other.hh", b"abc")])
+
+    def test_growing_duplicate_refuses_before_next_dependency(self):
+        def paths():
+            self.probe.write_bytes(b"12")
+            yield "probe.hh"
+            self.probe.write_bytes(b"123")
+            yield "probe.hh"
+            self.fail("read past the first overflowing dependency")
+
+        with self.assertRaisesRegex(native_roles.NativeRoleError, "availability files exceed the frozen-buffer bound"):
+            native_roles._read_availability(self.source, paths(), self.buffers, 4)
+
+
 class NativeQuerySessionTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()

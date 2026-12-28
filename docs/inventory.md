@@ -130,8 +130,11 @@ such as `__has_include`, that libclang did not parse. These are labelled
 `driver_only_dependencies`, separately from the TU's parsed `dependencies`. Their
 paths and bytes are frozen and hashed, and enter observing functions' dependency
 fingerprints. Discovery freezes original parsed bytes and runs Clang with
-`-M` to collect dependency paths, including system headers. This preprocessing
-pass suppresses warnings. The original parse, frozen replay and native query
+`-M` to collect dependency paths, including system headers. After each driver-only
+read, the combined size of the parsed buffers and retained probe bytes must
+fit the frozen-buffer limit. A repeated path spelling replaces its previous
+bytes, while distinct spellings of the same probe count separately.
+Discovery suppresses warnings. The original parse, frozen replay and native query
 still check diagnostics. Acceptance uses a new VFS with `fallthrough: false`,
 requires identical original/replayed parsed buffers and preprocessing, and
 runs the full `-fsyntax-only -MD` driver pass. Its dependency closure must

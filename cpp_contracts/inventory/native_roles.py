@@ -415,6 +415,28 @@ def capture_query(clang, tu, source, *, queries, transport_id, timeout=120, max_
                               caller=caller, session=session)
 
 
+def _read_availability(source, paths, buffers, max_bytes):
+    availability = {}
+    frozen_bytes = None
+    for path in paths:
+        if str(source.absolute(path)) not in buffers:
+            absolute = source.absolute(path)
+            if not absolute.is_file() or absolute.stat().st_size > max_bytes:
+                raise NativeRoleError("native availability target is unavailable or exceeds its bound")
+            if any(character in path for character in "\n\r\0"):
+                raise NativeRoleError("native driver-only dependency path is not representable")
+            if frozen_bytes is None:
+                frozen_bytes = sum(map(len, buffers.values()))
+            # A repeated spelling replaces its bytes. Distinct aliases count separately.
+            previous_size = len(availability.get(path, b""))
+            with absolute.open("rb") as stream:
+                availability[path] = stream.read(max_bytes + 1)
+            frozen_bytes += len(availability[path]) - previous_size
+            if frozen_bytes > max_bytes:
+                raise NativeRoleError("native availability files exceed the frozen-buffer bound")
+    return availability
+
+
 def _capture_query(clang, tu, source, *, queries, transport_id, timeout, max_bytes, caller, session, expected=None):
     _query_commands(queries, transport_id)
     _check_query_result(expected)
@@ -459,18 +481,7 @@ def _capture_query(clang, tu, source, *, queries, transport_id, timeout, max_byt
         paths = replay._dependency_paths(native_dependencies.read_text())
     if not set(buffers) <= {str(source.absolute(path)) for path in paths}:
         raise NativeRoleError("native availability collection omitted original parsed buffers")
-    availability = {}
-    for path in paths:
-        if str(source.absolute(path)) not in buffers:
-            absolute = source.absolute(path)
-            if not absolute.is_file() or absolute.stat().st_size > max_bytes:
-                raise NativeRoleError("native availability target is unavailable or exceeds its bound")
-            if any(character in path for character in "\n\r\0"):
-                raise NativeRoleError("native driver-only dependency path is not representable")
-            with absolute.open("rb") as stream:
-                availability[path] = stream.read(max_bytes + 1)
-            if sum(map(len, buffers.values())) + sum(map(len, availability.values())) > max_bytes:
-                raise NativeRoleError("native availability files exceed the frozen-buffer bound")
+    availability = _read_availability(source, paths, buffers, max_bytes)
     frozen_buffers = {**buffers, **{str(source.absolute(path)): data for path, data in availability.items()}}
     root, overlay, mappings = session.overlay(filename, arguments, parsed_dependencies, buffers,
                                                preprocessing, max_bytes, availability)
