@@ -3,8 +3,14 @@ name = "cargo-contracts"
 version = "0.1.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Cargo subcommand for cpp-contracts Rust contract extraction and shared verification"
+description = "Native Cargo subcommand invoking contracts-cli directly (zero Python dependency)"
 
 [[bin]]
 name = "cargo-contracts"
 path = "src/main.rs"
+
+[dependencies]
+contracts-cli.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

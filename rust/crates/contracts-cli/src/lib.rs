@@ -1,0 +1,131 @@
+//! Native Rust `contracts` CLI library, shared by both the `contracts` binary
+//! and the `cargo-contracts` Cargo subcommand (zero Python dependency).
+
+pub mod boundaries_cmd;
+pub mod cli;
+pub mod container;
+pub mod doctor_cmd;
+pub mod init;
+pub mod report_cmd;
+
+use clap::Parser;
+use contracts_schema::ExitCode;
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::PathBuf;
+
+use crate::cli::{Cli, Commands};
+
+/// Execute the `contracts` CLI with arbitrary `argv` and custom stdout/stderr sinks.
+pub fn run_with_io<I, T, W1, W2>(args: I, out: &mut W1, err: &mut W2) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+    W1: Write,
+    W2: Write,
+{
+    let parsed = match Cli::try_parse_from(args) {
+        Ok(cli) => cli,
+        Err(clap_err) => {
+            let is_help_or_version = matches!(
+                clap_err.kind(),
+                clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion
+            );
+            if is_help_or_version {
+                let _ = write!(out, "{clap_err}");
+                return ExitCode::Pass;
+            }
+            let _ = write!(err, "{clap_err}");
+            return ExitCode::ToolOrIntegrityError;
+        }
+    };
+
+    dispatch(&parsed, out, err)
+}
+
+/// Execute the `contracts` CLI using process standard streams.
+pub fn run_cli<I, T>(args: I) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    run_with_io(args, &mut stdout, &mut stderr)
+}
+
+/// Execute `cargo-contracts` by stripping Cargo's injected `"contracts"` subcommand
+/// token when present and delegating directly to `contracts-cli`.
+pub fn run_cargo_subcommand<I, T>(args: I) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+{
+    let mut stdout = io::stdout();
+    let mut stderr = io::stderr();
+    run_cargo_subcommand_with_io(args, &mut stdout, &mut stderr)
+}
+
+/// Testable version of `run_cargo_subcommand` with injectable stdout/stderr.
+pub fn run_cargo_subcommand_with_io<I, T, W1, W2>(args: I, out: &mut W1, err: &mut W2) -> ExitCode
+where
+    I: IntoIterator<Item = T>,
+    T: Into<OsString> + Clone,
+    W1: Write,
+    W2: Write,
+{
+    let mut raw: Vec<OsString> = args.into_iter().map(Into::into).collect();
+    if raw.len() >= 2 && raw[1] == "contracts" {
+        raw.remove(1);
+    }
+    if raw.is_empty() {
+        raw.push(OsString::from("cargo-contracts"));
+    }
+    run_with_io(raw, out, err)
+}
+
+pub(crate) fn resolve_root(cli: &Cli) -> Result<PathBuf, String> {
+    match &cli.root {
+        Some(p) => Ok(p.clone()),
+        None => std::env::current_dir().map_err(|e| format!("failed to determine CWD: {e}")),
+    }
+}
+
+fn stub_command<W: Write>(
+    name: &str,
+    wave: u8,
+    issue: u32,
+    err: &mut W,
+) -> ExitCode {
+    let _ = writeln!(
+        err,
+        "contracts {name}: implemented in Wave {wave} (dkropachev/cpp-contracts#{issue})"
+    );
+    ExitCode::ToolOrIntegrityError
+}
+
+fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> ExitCode {
+    match &cli.command {
+        Commands::Init(args) => init::run(cli, args, out, err),
+        Commands::Boundaries(args) => boundaries_cmd::run(cli, args, out, err),
+        Commands::Report(args) => {
+            let fmt = args.format.unwrap_or(cli.format);
+            report_cmd::run(cli, args, fmt, out, err)
+        }
+        Commands::Doctor(args) => doctor_cmd::run(cli, args, out, err),
+
+        // Wave 2–6 planned command stubs
+        Commands::Scaffold(_) => stub_command("scaffold", 2, 293, err),
+        Commands::Backlog(_) => stub_command("backlog", 2, 293, err),
+        Commands::Lint(_) => stub_command("lint", 2, 293, err),
+        Commands::Inventory(_) => stub_command("inventory", 3, 294, err),
+        Commands::Check(_) => stub_command("check", 3, 294, err),
+        Commands::Verify(_) => stub_command("verify", 4, 295, err),
+        Commands::Mutate(_) => stub_command("mutate", 4, 295, err),
+        Commands::Bundle(_) => stub_command("bundle", 5, 296, err),
+        Commands::Replay(_) => stub_command("replay", 5, 296, err),
+        Commands::Ci(_) => stub_command("ci", 5, 296, err),
+        Commands::Gate(_) => stub_command("gate", 5, 296, err),
+        Commands::Exec(_) => stub_command("exec", 6, 297, err),
+    }
+}

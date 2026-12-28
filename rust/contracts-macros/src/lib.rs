@@ -773,10 +773,11 @@ fn encode_metadata(clauses: &ParsedClauses) -> String {
 
 fn build_doc_attr(value: &str) -> TokenStream {
     // Emits `#[doc = "cpp-contracts:v1:<base64>"]`
-    let mut inner = Vec::new();
-    inner.push(TokenTree::Ident(Ident::new("doc", Span::call_site())));
-    inner.push(TokenTree::Punct(Punct::new('=', Spacing::Alone)));
-    inner.push(TokenTree::Literal(Literal::string(value)));
+    let inner = vec![
+        TokenTree::Ident(Ident::new("doc", Span::call_site())),
+        TokenTree::Punct(Punct::new('=', Spacing::Alone)),
+        TokenTree::Literal(Literal::string(value)),
+    ];
     let group = Group::new(Delimiter::Bracket, inner.into_iter().collect());
     vec![
         TokenTree::Punct(Punct::new('#', Spacing::Alone)),

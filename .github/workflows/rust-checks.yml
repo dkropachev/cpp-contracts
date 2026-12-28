@@ -175,6 +175,10 @@ jobs:
         run: cargo +stable test --manifest-path rust/contracts-macros/Cargo.toml
       - name: Build stable cargo-contracts CLI crate
         run: cargo +stable build --manifest-path rust/cargo-contracts/Cargo.toml
+      - name: Test and lint unified stable Rust workspace (contracts-schema, contracts-boundaries, contracts-cli, cargo-contracts, contracts-macros)
+        run: |
+          cargo +stable test --manifest-path rust/Cargo.toml --workspace
+          cargo +stable clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
       - name: Test downstream Rust example on stable Cargo only
         run: cargo +stable test --manifest-path examples/downstream-rust/Cargo.toml
 
@@ -311,8 +315,9 @@ jobs:
             -e PATH="/host-cargo/bin:/usr/local/bin:/usr/bin:/bin" \
             -e PYTHONDONTWRITEBYTECODE=1 \
             -e CPP_CONTRACTS_ROOT=/workspace \
+            -e PYTHONPATH=/workspace \
             "$PROOF_IMAGE" \
-            /workspace/rust/cargo-contracts/target/debug/cargo-contracts verify \
+            python3 -m cpp_contracts.cli verify-rust \
               --manifest-path /workspace/examples/downstream-rust/Cargo.toml \
               --package downstream_rust_example \
               --profile dev \
