@@ -27,7 +27,7 @@ fn seastar_fixture_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
-        .join("contracts-boundaries/tests/fixtures/seastar-impossible-and-trusted.json")
+        .join("contracts-boundaries/tests/fixtures/seastar-boundaries.toml")
 }
 
 #[test]
@@ -39,6 +39,7 @@ fn cli_help_exposes_complete_command_tree() {
         "boundaries",
         "report",
         "doctor",
+        "seastar",
         "inventory",
         "scaffold",
         "backlog",
@@ -54,6 +55,20 @@ fn cli_help_exposes_complete_command_tree() {
     ] {
         assert!(stdout.contains(cmd), "help missing command `{cmd}`:\n{stdout}");
     }
+    // Verify `contracts seastar verify-assets` succeeds natively without Python
+    let (scode, sout, serr) = run_args(&[
+        "contracts",
+        "--container",
+        "never",
+        "seastar",
+        "verify-assets",
+        "--json",
+    ]);
+    assert_eq!(scode, ExitCode::Pass, "seastar verify-assets err={serr}");
+    let sv: Value = serde_json::from_str(&sout).unwrap();
+    assert_eq!(sv["status"], "passed");
+    assert_eq!(sv["antt_count"], 28);
+    assert_eq!(sv["constructive_audit_passed"], true);
 }
 
 #[test]
@@ -184,13 +199,13 @@ fn init_cpp_and_rust_generate_valid_configs_and_refuse_overwrite_and_symlinks() 
 }
 
 #[test]
-fn boundaries_validate_convert_audit_and_diff_end_to_end() {
+fn boundaries_validate_audit_and_diff_end_to_end() {
     let tmp = TempDir::new().unwrap();
     let root = tmp.path().to_str().unwrap();
     let fixture = seastar_fixture_path();
     let fixture_str = fixture.to_str().unwrap();
 
-    // Validate Seastar's 27-entry JSON registry
+    // Validate Seastar's 27-entry TOML registry
     let (code, out, err) = run_args(&[
         "contracts",
         "--root",
@@ -208,24 +223,11 @@ fn boundaries_validate_convert_audit_and_diff_end_to_end() {
     assert_eq!(summary["entry_count"], 27);
     assert_eq!(summary["category_count"], 5);
 
-    // Convert JSON -> TOML
+    // Copy TOML to temp dir and diff against itself -> 0 regressions
     let toml_out = tmp.path().join("boundaries.toml");
+    fs::copy(&fixture, &toml_out).unwrap();
     let toml_str = toml_out.to_str().unwrap();
-    let (ccode, _, cerr) = run_args(&[
-        "contracts",
-        "--root",
-        root,
-        "boundaries",
-        "convert",
-        "--input",
-        fixture_str,
-        "--output",
-        toml_str,
-        "--no-path-check",
-    ]);
-    assert_eq!(ccode, ExitCode::Pass, "err={cerr}");
 
-    // Diff JSON base vs converted TOML head -> 0 regressions
     let (dcode, dout, derr) = run_args(&[
         "contracts",
         "--root",

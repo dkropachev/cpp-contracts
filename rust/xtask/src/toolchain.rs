@@ -47,6 +47,19 @@ pub enum ToolchainCommand {
 
     /// Compute and print deterministic lockfile and Dockerfile build identity
     Identity(ToolchainIdentityArgs),
+
+    /// Run inside the isolated publication container to supervise the ephemeral Actions runner
+    PublishWorker,
+
+    /// Run inside the isolated publication container as the Actions job-start guard hook
+    PublishGuard {
+        /// Optional path to expected publication state JSON (defaults to /tmp/publication-expected.json)
+        #[arg(long)]
+        state: Option<PathBuf>,
+    },
+
+    /// Emit publication transport container UID and binary SHA-256 self-test receipt
+    PublishSelftest,
 }
 
 #[derive(Debug, Args)]
@@ -159,7 +172,8 @@ pub struct ToolchainLock {
     pub platform: String,
     pub base_image: String,
     pub clang_version: String,
-    pub python_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub python_version: Option<String>,
     pub rattle: GitPin,
     pub antt: AnttPin,
     pub rust_toolchain: String,
@@ -1499,5 +1513,10 @@ pub fn run<W1: Write, W2: Write>(
         ToolchainCommand::Check(cmd) => run_check(cmd, out, err),
         ToolchainCommand::Publish(cmd) => run_publish(cmd, out, err),
         ToolchainCommand::Identity(cmd) => run_identity(cmd, out),
+        ToolchainCommand::PublishWorker => crate::publication::run_worker(),
+        ToolchainCommand::PublishGuard { state } => {
+            crate::publication::run_guard(state.as_deref())
+        }
+        ToolchainCommand::PublishSelftest => crate::publication::run_selftest(out),
     }
 }

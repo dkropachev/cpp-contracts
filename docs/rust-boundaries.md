@@ -6,14 +6,9 @@ pre-inlining calls, ABI and safety, and raw pointer places with their MIR
 contexts. The body number distinguishes promoted and coroutine-drop bodies.
 Two calls to the same item in different blocks remain separate.
 
-```python
-from collections import Counter
-from cpp_contracts.rust_frontend.boundaries import BoundaryInventory
-from cpp_contracts.rust_frontend.coverage import inventory_workspace
-
-report = inventory_workspace("Cargo.toml", packages=["api"])
-index = BoundaryInventory(report, "dev")
-counts = Counter(b["kind"] for b in index.reachable(index.graph.roots))
+```sh
+cargo contracts inventory --profile rust-dev --format json
+cargo contracts boundaries validate
 ```
 
 Pass a subset of public definition IDs to inspect one caller's transitive
@@ -85,10 +80,10 @@ It cannot certify the provider.
 fixture=tests/fixtures/boundaries/Cargo.toml
 cargo +stable test --locked --manifest-path "$fixture"
 cargo +nightly-2026-08-20 miri test --locked --manifest-path "$fixture"
-python3 -m unittest tests.test_rust_boundaries -v
+cargo test --manifest-path rust/Cargo.toml --locked -p contracts-boundaries -p contracts-frontend-rust
 ```
 
-Run the Python suite in the pinned proof image for the kernel test. The
+Run the workspace tests in the pinned proof image for the kernel test. The
 fixture lends real vector spare capacity to an external C ABI mock and
 exercises empty, partially initialized and failed writes. Its tests also
 mutate the implementation under the same version and check that the old

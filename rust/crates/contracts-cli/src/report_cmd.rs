@@ -1,11 +1,17 @@
-//! `contracts report --run <dir> [--format human|table|markdown|json|sarif]`.
+//! `contracts report [--run <dir>] [--combine <paths...>] [--require-completed]
+//! [--require-success] [--format human|table|markdown|json|sarif]`.
 //!
-//! Validates `run.json` `terminal_seal` and every artifact SHA-256 digest
-//! fail-closed (exiting `2` on unsealed, interrupted, tool-error, symlinked,
-//! or tampered runs).
+//! Validates `run.json` `terminal_seal`, artifact SHA-256 digests, and native
+//! `schema_version = 1` report envelopes fail-closed (exiting `2` on unsealed,
+//! interrupted, tool-error, symlinked, schema-invalid, or tampered inputs;
+//! exiting `1` when `--require-completed` or `--require-success` is violated).
 
+use contracts_schema::reports::{
+    combine_reports, validate_report_value, CombinedReport, ReportKind,
+};
 use contracts_schema::{
-    to_pretty_canonical_json_string, validate_run_seal, ExitCode, ValidatedRun,
+    read_regular_to_string, to_pretty_canonical_json_string, validate_run_seal, ExitCode,
+    RunState, ValidatedRun,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -21,6 +27,19 @@ struct ReportFinding {
     target: String,
     verdict: String,
     message: String,
+}
+
+fn is_envelope_candidate(val: &Value) -> bool {
+    let Some(obj) = val.as_object() else {
+        return false;
+    };
+    obj.get("kind")
+        .and_then(Value::as_str)
+        .and_then(ReportKind::parse)
+        .is_some()
+        && obj.contains_key("provenance")
+        && obj.contains_key("outcome")
+        && obj.contains_key("progress")
 }
 
 fn extract_findings(run: &ValidatedRun) -> Vec<ReportFinding> {
@@ -93,18 +112,138 @@ pub fn run<W1: Write, W2: Write>(
     out: &mut W1,
     err: &mut W2,
 ) -> ExitCode {
-    let validated = match validate_run_seal(&args.run) {
-        Ok(v) => v,
-        Err(e) => {
+    if args.run.is_none() && args.combine.is_empty() {
+        let _ = writeln!(
+            err,
+            "contracts report: requires `--run <dir>` and/or `--combine <paths...>`"
+        );
+        return ExitCode::ToolOrIntegrityError;
+    }
+
+    let require_completed = args.require_completed || args.require_success;
+
+    // Validate optional sealed run directory first.
+    let validated_run = if let Some(ref run_dir) = args.run {
+        let validated = match validate_run_seal(run_dir) {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = writeln!(
+                    err,
+                    "contracts report: fail-closed run seal verification failed for `{}`: {e}",
+                    run_dir.display()
+                );
+                return ExitCode::ToolOrIntegrityError;
+            }
+        };
+        // Validate any embedded native ReportEnvelope artifacts fail-closed.
+        for (name, val) in &validated.artifacts {
+            if is_envelope_candidate(val) {
+                if let Err(e) = validate_report_value(val) {
+                    let _ = writeln!(
+                        err,
+                        "contracts report: invalid native report envelope in `{name}`: {e}"
+                    );
+                    return ExitCode::ToolOrIntegrityError;
+                }
+            }
+        }
+        if require_completed && validated.manifest.state != RunState::Completed {
             let _ = writeln!(
                 err,
-                "contracts report: fail-closed run seal verification failed for `{}`: {e}",
-                args.run.display()
+                "contracts report: run `{}` is not completed (state={})",
+                run_dir.display(),
+                validated.manifest.state
             );
-            return ExitCode::ToolOrIntegrityError;
+            return ExitCode::GateFailed;
         }
+        if args.require_success && validated.manifest.exit_code != Some(0) {
+            let _ = writeln!(
+                err,
+                "contracts report: run `{}` did not succeed (exit_code={:?})",
+                run_dir.display(),
+                validated.manifest.exit_code
+            );
+            return ExitCode::GateFailed;
+        }
+        Some(validated)
+    } else {
+        None
     };
 
+    // Handle `--combine <paths...>` using strict `validate_report_value` + `combine_reports`.
+    if !args.combine.is_empty() {
+        let mut raw_values = Vec::with_capacity(args.combine.len());
+        if let Some(ref run) = validated_run {
+            for val in run.artifacts.values() {
+                if is_envelope_candidate(val) {
+                    raw_values.push(val.clone());
+                }
+            }
+        }
+        for path in &args.combine {
+            let text = match read_regular_to_string(path) {
+                Ok(t) => t,
+                Err(e) => {
+                    let _ = writeln!(
+                        err,
+                        "contracts report: failed to read report `{}`: {e}",
+                        path.display()
+                    );
+                    return ExitCode::ToolOrIntegrityError;
+                }
+            };
+            let val: Value = match serde_json::from_str(&text) {
+                Ok(v) => v,
+                Err(e) => {
+                    let _ = writeln!(
+                        err,
+                        "contracts report: invalid JSON in `{}`: {e}",
+                        path.display()
+                    );
+                    return ExitCode::ToolOrIntegrityError;
+                }
+            };
+            if let Err(e) = validate_report_value(&val) {
+                let _ = writeln!(
+                    err,
+                    "contracts report: fail-closed report validation failed for `{}`: {e}",
+                    path.display()
+                );
+                return ExitCode::ToolOrIntegrityError;
+            }
+            raw_values.push(val);
+        }
+
+        let combined = match combine_reports(&raw_values) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = writeln!(err, "contracts report: combine_reports failed: {e}");
+                return ExitCode::ToolOrIntegrityError;
+            }
+        };
+
+        let gate_failed = (require_completed && !combined.completed)
+            || (args.require_success && (!combined.completed || !combined.succeeded));
+
+        match fmt {
+            OutputFormat::Human | OutputFormat::Table => render_combined_table(&combined, out),
+            OutputFormat::Markdown => render_combined_markdown(&combined, out),
+            OutputFormat::Json => render_combined_json(&combined, out),
+            OutputFormat::Sarif => render_combined_sarif(&combined, out),
+        }
+
+        if gate_failed {
+            let _ = writeln!(
+                err,
+                "contracts report: combined report failed completion/success gate (completed={}, succeeded={}, outcome={})",
+                combined.completed, combined.succeeded, combined.overall_outcome
+            );
+            return ExitCode::GateFailed;
+        }
+        return ExitCode::Pass;
+    }
+
+    let validated = validated_run.expect("run is present when combine is empty");
     let findings = extract_findings(&validated);
 
     match fmt {
@@ -115,6 +254,146 @@ pub fn run<W1: Write, W2: Write>(
     }
 
     ExitCode::Pass
+}
+
+fn render_combined_table<W: Write>(combined: &CombinedReport, out: &mut W) {
+    let rev = combined.source_revision.as_deref().unwrap_or("<none>");
+    let _ = writeln!(
+        out,
+        "+-------------------+------------------------------------------------------------------+"
+    );
+    let _ = writeln!(
+        out,
+        "| Field             | Value                                                            |"
+    );
+    let _ = writeln!(
+        out,
+        "+-------------------+------------------------------------------------------------------+"
+    );
+    let _ = writeln!(out, "| Kind              | {:<64} |", combined.kind);
+    let _ = writeln!(
+        out,
+        "| Overall Outcome   | {:<64} |",
+        combined.overall_outcome.to_string()
+    );
+    let _ = writeln!(
+        out,
+        "| Completed         | {:<64} |",
+        combined.completed.to_string()
+    );
+    let _ = writeln!(
+        out,
+        "| Succeeded         | {:<64} |",
+        combined.succeeded.to_string()
+    );
+    let _ = writeln!(out, "| Source Revision   | {:<64} |", rev);
+    let _ = writeln!(
+        out,
+        "| Progress          | {:<64} |",
+        format!(
+            "{} (discharged_by_safety={})",
+            combined.progress.outcome, combined.progress.discharged_by_safety
+        )
+    );
+    let _ = writeln!(out, "| Report SHA-256    | {:<64} |", combined.report_sha256);
+    let _ = writeln!(
+        out,
+        "+-------------------+------------------------------------------------------------------+"
+    );
+    let _ = writeln!(out, "\nCombined Reports ({}):", combined.report_count);
+    for env in &combined.reports {
+        let _ = writeln!(
+            out,
+            "  - {:<36} outcome={} completed={} succeeded={} generator={}",
+            env.kind.as_str(),
+            env.outcome,
+            env.completed,
+            env.succeeded,
+            env.provenance.generator
+        );
+    }
+}
+
+fn render_combined_markdown<W: Write>(combined: &CombinedReport, out: &mut W) {
+    let rev = combined.source_revision.as_deref().unwrap_or("<none>");
+    let _ = writeln!(out, "# Combined Contract Verification Report\n");
+    let _ = writeln!(out, "| Field | Value |");
+    let _ = writeln!(out, "| --- | --- |");
+    let _ = writeln!(out, "| Overall Outcome | `{}` |", combined.overall_outcome);
+    let _ = writeln!(out, "| Completed | `{}` |", combined.completed);
+    let _ = writeln!(out, "| Succeeded | `{}` |", combined.succeeded);
+    let _ = writeln!(out, "| Source Revision | `{rev}` |");
+    let _ = writeln!(
+        out,
+        "| Progress | `{}` (`discharged_by_safety={}`) |",
+        combined.progress.outcome, combined.progress.discharged_by_safety
+    );
+    let _ = writeln!(out, "| Report SHA-256 | `{}` |\n", combined.report_sha256);
+    let _ = writeln!(out, "## Stages\n");
+    let _ = writeln!(out, "| Kind | Outcome | Completed | Succeeded | Generator |");
+    let _ = writeln!(out, "| --- | --- | --- | --- | --- |");
+    for env in &combined.reports {
+        let _ = writeln!(
+            out,
+            "| `{}` | `{}` | `{}` | `{}` | `{}` |",
+            env.kind, env.outcome, env.completed, env.succeeded, env.provenance.generator
+        );
+    }
+}
+
+fn render_combined_json<W: Write>(combined: &CombinedReport, out: &mut W) {
+    if let Ok(s) = to_pretty_canonical_json_string(combined) {
+        let _ = write!(out, "{s}");
+    }
+}
+
+fn render_combined_sarif<W: Write>(combined: &CombinedReport, out: &mut W) {
+    let mut results = Vec::new();
+    for env in &combined.reports {
+        let level = match env.outcome.as_str() {
+            "violated" | "tool-error" => "error",
+            "unsupported" | "unproved" | "unexamined" => "warning",
+            _ => "note",
+        };
+        results.push(json!({
+            "ruleId": format!("report/{}", env.kind.as_str()),
+            "level": level,
+            "message": {
+                "text": format!(
+                    "Stage `{}` completed={} succeeded={} outcome={}",
+                    env.kind, env.completed, env.succeeded, env.outcome
+                )
+            },
+            "properties": {
+                "kind": env.kind.as_str(),
+                "outcome": env.outcome.as_str(),
+                "completed": env.completed,
+                "succeeded": env.succeeded,
+            }
+        }));
+    }
+    let sarif = json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "contracts-report",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            },
+            "properties": {
+                "overall_outcome": combined.overall_outcome.as_str(),
+                "completed": combined.completed,
+                "succeeded": combined.succeeded,
+                "report_sha256": combined.report_sha256,
+            },
+            "results": results,
+        }]
+    });
+    if let Ok(s) = to_pretty_canonical_json_string(&sarif) {
+        let _ = write!(out, "{s}");
+    }
 }
 
 fn render_table<W: Write>(run: &ValidatedRun, findings: &[ReportFinding], out: &mut W) {

@@ -1,9 +1,11 @@
 # Suite API and report contract
 
-The public development API is exported by `cpp_contracts.suites`:
+The native Rust suite schema and Seastar 7-area suite inspector live in
+`contracts-verify` and `contracts-seastar` (`contracts seastar suite` and
+`contracts verify --suite`):
 
-```python
-CORE_SEASTAR_AREAS = (
+```text
+CORE_SEASTAR_AREAS = [
     "gate-closure-accounting",
     "semaphore-accounting",
     "cancellation",
@@ -11,22 +13,12 @@ CORE_SEASTAR_AREAS = (
     "cleanup",
     "coroutine-lifetimes",
     "shard-ownership",
-)
-PROGRESS_OBLIGATIONS = (
+]
+PROGRESS_OBLIGATIONS = [
     "eventual-completion",
     "cancellation-termination",
     "continuation-dispatch",
-)
-
-Case(name, target_id, profile_id, areas,
-     expected_outcome="proved", external_assumptions=())
-Suite(name, required_areas, cases, progress_premises=(),
-      require_negative_per_area=False)
-validate_core_seastar_suite(suite)
-validate_suite_provenance(report)
-invalidated_cases(previous_report, current_report)
-run_suite(suite, source_root, compilation_database, profiles, toolchain_lock,
-          output_directory, tools, *, differential_traces=None, **options)
+]
 ```
 
 `Case` and `Suite` are frozen dataclasses. Collections are immutable tuples of
@@ -69,7 +61,7 @@ The return value and `report.json` have `schema_version: 1` and
 | Field | Meaning |
 | --- | --- |
 | `suite`, `suite_fingerprint` | Dataclass plan and its digest |
-| `suite_implementation` | SHA-256 of each suite implementation Python file |
+| `suite_implementation` | SHA-256 of the suite implementation crate/model inputs |
 | `inputs_fingerprint` | Shared verifier digest of retained IR and typed contracts |
 | `status` | `passed` only when every declared case passes; otherwise `incomplete` |
 | `cases` | Declared case, status, exact reason, source location, provenance binding, transitive dependency audit, dependency closure, source obligations, and shared verification row |
@@ -157,7 +149,8 @@ a positive case. Set `require_negative_per_area` to true for production
 suites. The suite owns selection and requires fresh full verification.
 Do not combine this flag with source-component mode or an evidence store.
 
-The Python entry point is `cpp_contracts.suites.rust.run_rust_suite`.
+The native Rust entry point is `cargo contracts verify --suite <NAME>` (and
+`contracts scylla` for the Scylla Rust driver suites).
 Pass a suite, workspace manifest, toolchain lock, fresh output directory
 under the workspace's `build/`, concrete `ProofTools`, a `counterexamples`
 mapping and the Cargo extraction options. Its `report.json` retains each

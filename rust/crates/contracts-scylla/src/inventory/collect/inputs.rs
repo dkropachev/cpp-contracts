@@ -111,80 +111,30 @@ impl Inputs {
     }
 }
 
-// Frame replay checks the proof frontend and rustc wrapper independently
-// of the inventory collector. Keep this file set aligned with
-// rust_frontend_identity in cpp_contracts/rust_frontend/extract.py.
+// Bind the native Rust frontend identity (`contracts-frontend-rust` + pinned
+// `rust/driver` sources + binary) together with the embedded Scylla assets manifest.
 pub(super) fn frontend(wrapper: &Path, driver_hash: &str) -> Result<String> {
     let verifier = wrapper
         .ancestors()
-        .find(|p| p.join("rust/driver/Cargo.toml").is_file())
-        .unwrap_or_else(|| Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../../..")));
-    let mut files = json!({"driver/binary":driver_hash});
-    for name in [
-        "driver/Cargo.toml",
-        "driver/rust-toolchain.toml",
-        "driver/src/atomic.rs",
-        "driver/src/boundaries.rs",
-        "driver/src/boundaries/callbacks.rs",
-        "driver/src/cleanup.rs",
-        "driver/src/counted.rs",
-        "driver/src/coverage.rs",
-        "driver/src/cursor.rs",
-        "driver/src/dispatch.rs",
-        "driver/src/effects.rs",
-        "driver/src/events.rs",
-        "driver/src/external.rs",
-        "driver/src/frame.rs",
-        "driver/src/loans.rs",
-        "driver/src/lowering.rs",
-        "driver/src/main.rs",
-        "driver/src/origins.rs",
-        "driver/src/ownership.rs",
-        "driver/src/preservation.rs",
-        "driver/src/reader.rs",
-        "driver/src/specialization.rs",
-        "driver/src/structured.rs",
-        "driver/src/suspension.rs",
-        "driver/src/sync.rs",
-        "driver/src/take.rs",
-        "rust_frontend/boundaries.py",
-        "rust_frontend/callbacks.py",
-        "rust_frontend/collections.py",
-        "rust_frontend/composition.py",
-        "rust_frontend/contracts.py",
-        "rust_frontend/coverage.py",
-        "rust_frontend/cursor.py",
-        "rust_frontend/dispatch.py",
-        "rust_frontend/effects.py",
-        "rust_frontend/exits.py",
-        "rust_frontend/external.py",
-        "rust_frontend/extract.py",
-        "rust_frontend/features.py",
-        "rust_frontend/frame.py",
-        "rust_frontend/inventory.py",
-        "rust_frontend/llvm.py",
-        "rust_frontend/loans.py",
-        "rust_frontend/nested.py",
-        "rust_frontend/origins.py",
-        "rust_frontend/progress.py",
-        "rust_frontend/refinement.py",
-        "rust_frontend/rlib.py",
-        "rust_frontend/specialization.py",
-        "rust_frontend/suspension.py",
-        "rust_frontend/synchronization.py",
-        "rust_frontend/waker.py",
-        "rust_frontend/waker_paths.py",
-        "verification/finite.py",
-    ] {
-        let path = verifier
-            .join(if name.starts_with("driver/") {
-                "rust"
-            } else {
-                "cpp_contracts"
-            })
-            .join(name);
-        files[name] = json!(sha256(&path)
-            .map_err(|e| format!("cannot bind frontend file {}: {e}", path.display()))?);
+        .find(|p| {
+            p.join("rust/driver/Cargo.toml").is_file()
+                && p.join("rust/crates/contracts-frontend-rust/Cargo.toml")
+                    .is_file()
+        })
+        .map(Path::to_path_buf)
+        .unwrap_or_else(crate::native::default_verifier_root);
+    let verifier = verifier
+        .canonicalize()
+        .map_err(|e| format!("cannot canonicalize verifier root {}: {e}", verifier.display()))?;
+    let identity = contracts_frontend_rust::native_frontend_identity(&verifier, Some(wrapper))
+        .map_err(|e| format!("cannot bind native Rust frontend: {e}"))?;
+    if identity.files.get("driver/binary").map(String::as_str) != Some(driver_hash) {
+        return Err("driver binary digest mismatch during native frontend binding".into());
     }
-    canonical_digest(&files)
+    let assets_digest = crate::assets::assets_manifest_digest()?;
+    canonical_digest(&json!({
+        "frontend": identity.fingerprint,
+        "driver_binary": driver_hash,
+        "scylla_assets": assets_digest,
+    }))
 }

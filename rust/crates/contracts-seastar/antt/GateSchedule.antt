@@ -1,0 +1,160 @@
+-- A fresh pending continuation after successful allocation. These are
+-- separate cells from the gate and the two future objects. 97 is the
+-- assumed owner relation. 93 tracks membership of this one task only.
+abbrev task_inputs : (ℕ → ℕ) → (ℕ → ℕ)
+task_inputs m =
+    let t = put (put (put m 91 1) 92 1) 93 0 in
+    put (put (put t 94 0) 95 0) 97 1
+
+abbrev arm_first : (ℕ → ℕ) → (ℕ → ℕ)
+arm_first m = exec arm_original (task_inputs (control m 0))
+
+abbrev arm_second : (ℕ → ℕ) → (ℕ → ℕ)
+arm_second m = exec arm_moved (task_inputs m)
+
+abbrev Armed : (ℕ → ℕ) → ℕ → Type 0
+Armed m n =
+    (m 16 ≡ n) × (m 56 ≡ 1) × (m 67 ≡ 0) × (m 68 ≡ 4) × (m 69 ≡ 4) ×
+    (m 71 ≡ 1) × (m 74 ≡ 0) × (m 75 ≡ 0) × (m 76 ≡ 0) × (m 77 ≡ 1) ×
+    (m 89 ≡ 1) × (m 90 ≡ 1) × (m 91 ≡ 1) × (m 92 ≡ 1) × (m 93 ≡ 0) ×
+    (m 94 ≡ 0) × (m 95 ≡ 0) × (m 97 ≡ 1)
+
+pub task_original : (g m : ℕ → ℕ) (n : ℕ) → m 90 ≡ 1 → Attached g m (suc n) 1 →
+    (arm_first m 0 ≡ 0) × Armed (arm_first m) (suc n)
+task_original g m n live p =
+    subst (λ v. let r = exec arm_original (task_inputs v) in (r 0 ≡ 0) × Armed r (suc n))
+        (sym (returned_equal g m (suc n) 1 p))
+        (refl, (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, live, refl, refl, refl, refl, refl, refl))
+
+pub task_moved : (g m : ℕ → ℕ) (n : ℕ) → m 90 ≡ 1 → Suspended g m (suc n) →
+    (arm_second m 0 ≡ 0) × (arm_second m 66 ≡ 0) × (arm_second m 72 ≡ 0) × Armed (arm_second m) (suc n)
+task_moved g m n live p =
+    subst (λ v. let r = arm_second v in (r 0 ≡ 0) × (r 66 ≡ 0) × (r 72 ≡ 0) × Armed r (suc n))
+        (sym (view_equal g m (suc n) p))
+        (refl, refl, refl, (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, live, refl, refl, refl, refl, refl, refl))
+
+abbrev armed_view : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+armed_view m n =
+    let gate = put (put m 16 n) 56 1 in
+    let links = put (put (put gate 67 0) 68 4) 69 4 in
+    let tags = put (put (put (put links 71 1) 74 0) 75 0) 76 0 in
+    task_inputs (storage (put (put tags 77 1) 89 1))
+
+pub armed_equal : (m : ℕ → ℕ) (n : ℕ) → Armed m n → m ≡ armed_view m n
+armed_equal m n p =
+    let m1 = put m 16 n in
+    let m2 = put m1 56 1 in
+    let m3 = put m2 67 0 in
+    let m4 = put m3 68 4 in
+    let m5 = put m4 69 4 in
+    let m6 = put m5 71 1 in
+    let m7 = put m6 74 0 in
+    let m8 = put m7 75 0 in
+    let m9 = put m8 76 0 in
+    let m10 = put m9 77 1 in
+    let m11 = put m10 89 1 in
+    let m12 = put m11 90 1 in
+    let m13 = put m12 91 1 in
+    let m14 = put m13 92 1 in
+    let m15 = put m14 93 0 in
+    let m16 = put m15 94 0 in
+    let m17 = put m16 95 0 in
+    expose m 16 n p.0 ∙ expose m1 56 1 p.1 ∙ expose m2 67 0 p.2 ∙ expose m3 68 4 p.3
+    ∙ expose m4 69 4 p.4 ∙ expose m5 71 1 p.5 ∙ expose m6 74 0 p.6 ∙ expose m7 75 0 p.7
+    ∙ expose m8 76 0 p.8 ∙ expose m9 77 1 p.9 ∙ expose m10 89 1 p.10 ∙ expose m11 90 1 p.11
+    ∙ expose m12 91 1 p.12 ∙ expose m13 92 1 p.13 ∙ expose m14 93 0 p.14
+    ∙ expose m15 94 0 p.15 ∙ expose m16 95 0 p.16 ∙ expose m17 97 1 p.17
+
+-- Resume the existing task cutoff. An ordinary partial release returns
+-- unchanged except for the count and private control cells.
+abbrev task_resume : (ℕ → ℕ) → (ℕ → ℕ)
+task_resume m = cond (eqb (m 0) 7) (finish_leave (exec publish_task (control m 0))) m
+
+abbrev task_leave : (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ)
+task_leave f m = task_resume (slot_leave f m)
+
+pub task_partial : (f m : ℕ → ℕ) (n : ℕ) → suc (suc n) < W → Armed m (suc (suc n)) →
+    let r = task_leave f m in (r 0 ≡ 1) × Armed r (suc n)
+task_partial f m n lt p =
+    let step = release_continue f m n lt p.0 p.1 in
+    let eq = ap (λ t. task_resume (resume_slot m t (release_from f m 12))) step.0
+             ∙ ap (λ k. ret (released m k) 0) step.1 in
+    subst (λ r. (r 0 ≡ 1) × Armed r (suc n)) (sym eq)
+          (refl, (refl, p.1, p.2, p.3, p.4, p.5, p.6, p.7, p.8, p.9, p.10, p.11, p.12, p.13, p.14, p.15, p.16, p.17))
+
+abbrev Queued : (ℕ → ℕ) → Type 0
+Queued m = (m 0 ≡ 1) × (m 16 ≡ 0) × (m 56 ≡ 1) × (m 67 ≡ 0) × (m 68 ≡ 4) × (m 69 ≡ 0) ×
+    (m 91 ≡ 1) × (m 92 ≡ 3) × (m 93 ≡ 4) × (m 94 ≡ 0) × (m 95 ≡ 0)
+
+abbrev dispatch_after : (ℕ → ℕ) → (ℕ → ℕ)
+dispatch_after m = exec dispatch_task (exec closed_destroy (control m 0))
+
+abbrev dispatch_before : (ℕ → ℕ) → (ℕ → ℕ)
+dispatch_before m = exec closed_destroy (exec dispatch_task (control m 0))
+
+abbrev Disposed : (ℕ → ℕ) → Type 0
+Disposed m =
+    let end = exec consume_detached m in
+    (end 0 ≡ 0) × (end 4 ≡ 4) × (end 7 ≡ 0) × (end 56 ≡ 0) × (end 71 ≡ 0) ×
+    (end 77 ≡ 0) × (end 89 ≡ 0) × (end 90 ≡ 0) × (end 91 ≡ 0) ×
+    (end 93 ≡ 0) × (end 94 ≡ 0) × (end 95 ≡ 1) ×
+    (exec dispatch_task end 0 ≡ 5) × (exec dispatch_task end 95 ≡ 1)
+
+abbrev OneDelivery : (ℕ → ℕ) → Type 0
+OneDelivery m = Queued m × Disposed (dispatch_after m) × Disposed (dispatch_before m)
+
+pub task_final : (f m : ℕ → ℕ) → Armed m 1 → OneDelivery (task_leave f m)
+task_final f m p =
+    let step = slot_last f m p.0 p.1 ∙
+        ap (λ v. finish_leave (exec slot_signal (released v 0))) (armed_equal m 1 p) in
+    subst (λ v. OneDelivery (task_resume v)) (sym step)
+        ((refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl),
+         (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl),
+         (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl))
+
+-- A trace of every remaining release, including the absence of an
+-- earlier queue insertion. Dispatch is conditional on reactor selection.
+abbrev TaskTrace : (ℕ → ℕ) → ℕ → (ℕ → ℕ) → Type 0
+TaskTrace f zero m = OneDelivery (task_leave f m)
+TaskTrace f (suc n) m = Armed (task_leave f m) (suc n) × TaskTrace f n (task_leave f m)
+
+pub task_trace : (f m : ℕ → ℕ) (n : ℕ) → suc n < W → Armed m (suc n) → TaskTrace f n m
+task_trace f m zero lt p = task_final f m p
+task_trace f m (suc n) lt p =
+    let step = (task_partial f m n lt p).1 in
+    (step, task_trace f (task_leave f m) n omega step)
+
+abbrev TaskOrders : (ℕ → ℕ) → ℕ → (ℕ → ℕ) → Type 0
+TaskOrders f n m =
+    TaskTrace f n (arm_first m) × TaskTrace f n (arm_second (exec transfer_move (control m 0)))
+
+pub task_orders : (f g m : ℕ → ℕ) (n : ℕ) → g 90 ≡ 1 → suc n < W → Attached g m (suc n) 1 →
+    TaskOrders f n m
+task_orders f g m n live lt p =
+    let moved = exec transfer_move (control m 0) in
+    let q = returned_move g m n p in
+    (task_trace f (arm_first m) n lt (task_original g m n (p.11.4 ∙ live) p).1,
+     task_trace f (arm_second moved) n lt (task_moved g moved n (q.16.4 ∙ live) q).3)
+
+pub task_caller : (f g : ℕ → ℕ) (s k n : ℕ) → suc (outstanding k n) < W →
+    let gate = repeated (suc (outstanding k n)) (before_read g s) in
+    let result = exec slot_close (control gate 0) in
+    TaskOrders f n (hold_original f k result)
+task_caller f g s k n lt =
+    let total = suc (outstanding k n) in
+    let gate = repeated total (before_read g s) in
+    let result = exec slot_close (control gate 0) in
+    let p = (guarded_prefix g s total lt).0 in
+    let close_eq = ap (exec slot_close) (prepare_close gate s total p) ∙ slot_equivalent gate total p.6 in
+    let attached = subst (λ v. Attached gate v total 1) (sym close_eq) (returned_busy gate (outstanding k n)).3 in
+    let remaining = (returned_prefix gate result k n lt attached).0 in
+    task_orders f gate (hold_original f k result) n p.6 remaining (slot_before_drop f gate result k n lt attached)
+
+pub task_guards : (m : ℕ → ℕ) →
+    let active = control (armed_view m 0) 0 in
+    let queued = exec publish_task active in
+    (exec publish_task (put active 97 0) 0 ≡ 5) × (exec publish_task (put active 68 1) 0 ≡ 5) ×
+    (exec publish_task (put active 91 0) 0 ≡ 5) × (exec publish_task (put active 93 4) 0 ≡ 5) ×
+    (exec publish_task queued 0 ≡ 5) × (exec dispatch_task active 0 ≡ 5) ×
+    (exec dispatch_task (put queued 97 0) 0 ≡ 5) × (exec dispatch_task (put queued 92 1) 0 ≡ 5)
+task_guards m = (refl, refl, refl, refl, refl, refl, refl, refl)

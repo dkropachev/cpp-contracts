@@ -9,6 +9,7 @@ description = "Native Rust C++ frontend: dynamic libclang FFI, compile_commands 
 chrono.workspace = true
 contracts-frontend-rust.workspace = true
 contracts-schema.workspace = true
+contracts-sidecar.workspace = true
 flate2.workspace = true
 hex.workspace = true
 libc.workspace = true
@@ -19,5 +20,4 @@ sha2.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
-contracts-sidecar.workspace = true
 tempfile.workspace = true

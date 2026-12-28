@@ -857,12 +857,79 @@ fn git_head_and_dirty(root: &Path) -> (Option<String>, Option<bool>) {
     (rev, dirty)
 }
 
+/// Permanent zero-Python repository guard: rejects any tracked `.py` file
+/// under the repository root and any live `python3` / `PYTHONPATH` /
+/// `PYTHONDONTWRITEBYTECODE` invocation in `environment/` or `.github/`.
+pub fn check_zero_python_repository(repo_root: &Path) -> Result<(), XtaskError> {
+    let tracked = run_command_measured(
+        "git",
+        &[
+            "--no-optional-locks".to_string(),
+            "-C".to_string(),
+            repo_root.display().to_string(),
+            "ls-files".to_string(),
+            "*.py".to_string(),
+        ],
+        None,
+        &[],
+        None,
+    )?;
+    if tracked.exit_code == 0 {
+        let py_files: Vec<&str> = tracked
+            .stdout
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+        if !py_files.is_empty() {
+            return Err(XtaskError::CheckFailed(format!(
+                "zero-Python guard failed: tracked Python files found: {}",
+                py_files.join(", ")
+            )));
+        }
+    }
+
+    for subdir in ["environment/publication", ".github/workflows"] {
+        let dir = repo_root.join(subdir);
+        if !dir.is_dir() {
+            continue;
+        }
+        let entries = std::fs::read_dir(&dir).map_err(|e| {
+            XtaskError::IntegrityOrTool(format!("failed to read `{}`: {e}", dir.display()))
+        })?;
+        for entry in entries {
+            let path = entry
+                .map_err(|e| XtaskError::IntegrityOrTool(e.to_string()))?
+                .path();
+            if !path.is_file() {
+                continue;
+            }
+            let text = std::fs::read_to_string(&path).map_err(|e| {
+                XtaskError::IntegrityOrTool(format!("failed to read `{}`: {e}", path.display()))
+            })?;
+            for needle in ["python3", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE", "publish_toolchain.py"] {
+                if text.contains(needle) {
+                    return Err(XtaskError::CheckFailed(format!(
+                        "zero-Python guard failed: `{}` contains forbidden reference `{needle}`",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
 pub fn run<W1: Write, W2: Write>(
     args: &CiArgs,
     out: &mut W1,
     err: &mut W2,
 ) -> Result<(), XtaskError> {
     let root = resolve_repo_root(args.root.as_deref())?;
+    if !args.dry_run {
+        check_zero_python_repository(&root)?;
+    }
     let output_dir = args
         .output
         .clone()

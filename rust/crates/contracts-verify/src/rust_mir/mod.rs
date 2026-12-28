@@ -1,0 +1,38 @@
+//! Cohesive Rust source-level MIR verification passes:
+//! - `scalar`: MIR scalar lowering, preservation, structured values, collections/slices/buffers
+//! - `ownership`: loans, origins, cleanup/drop-glue, exit paths, unsafe/FFI boundaries
+//! - `async_mir`: coroutine frames, suspension points, boolean poll progress, waker paths,
+//!   nested futures, and cancellation/request/timeout/speculation refinement
+//! - `concurrency`: synchronization lock ordering, atomic orderings, stream/slot interference,
+//!   callback dispatch, trait/generic specialization, and external-call discharge.
+
+pub mod async_mir;
+pub mod concurrency;
+pub mod ownership;
+pub mod scalar;
+
+pub use async_mir::{
+    check_boolean_poll_progress, check_coroutine_frame, check_nested_future_progress,
+    check_refinement_obligations, check_waker_paths, CoroutineFrameReport, CoroutineFrameSpec,
+    FrameLocal, NestedFutureSpec, RefinementKind, RefinementPlan, RefinementReport,
+    SuspensionPoint, WakerPathReport, WakerPollBranch, WakerProtocolSpec, WakerWakeSite,
+};
+pub use concurrency::{
+    check_atomic_orderings, check_callback_dispatch, check_external_call_discharge,
+    check_lock_ordering, check_specialization_binding, check_stream_slot_interference,
+    AtomicOpSpec, AtomicOrdering, AtomicOrderingReport, CallbackDispatchResult,
+    CallbackDispatchSpec, ExternalCallResult, ExternalCallSpec, InterferenceCheckResult,
+    LockOrderSpec, SpecializationBindingSpec, SpecializationResult, StreamSlotResult,
+    StreamSlotSpec,
+};
+pub use ownership::{
+    audit_unsafe_boundaries, check_cleanup_drop_glue, check_exit_paths, check_loans, check_origins,
+    CleanupAuditReport, DropGlueSpec, ExitPathAuditReport, ExitPathKind, ExitPathRecord,
+    LoanAuditReport, LoanInterval, LoanKind, OriginAuditReport, OriginConstraint,
+    UnsafeBoundarySite,
+};
+pub use scalar::{
+    check_collection_bounds, check_structured_value, lower_and_check_rust_scalar,
+    CollectionBoundsResult, MirScalarPreservationReport, SliceBoundsSpec, StructFieldSpec,
+    StructuredCheckResult, StructuredValueSpec,
+};

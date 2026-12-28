@@ -6,13 +6,12 @@ That historical result does not validate later adapter, fixture or producer chan
 closure still needs its own bounded validation. Default inventory/scaffold/lint/
 coverage APIs and their producer-bound implementation files are unchanged.
 
-```python
-from cpp_contracts.annotation_session import AnnotationSession
-
-with AnnotationSession(inventory_directory, new_capture_directory) as session:
-    baseline, created = session.bootstrap(synchronization)
-    current = session.check(baseline)
+```sh
+contracts check --session-dir /path/to/new-capture-directory --format json
 ```
+
+The native Rust implementation lives in `contracts-sidecar` (`AnnotationSession`,
+verified by `contracts check --session-dir`).
 
 `inventory_directory` accepts either a single complete durable inventory
 directory or a `{profile_id: durable_inventory_directory}` mapping for
@@ -23,7 +22,7 @@ profiles (`unsupported` or `tool-error`) are rejected on session entry, and
 `transaction.json` seals the per-profile manifest hash map in `artifact`.
 
 The first actual source_types recovery remains complete. Subsequent calls reuse
-sealed annotation-independent Python metadata and return independent deep copies.
+sealed annotation-independent metadata and return independent clones.
 Every annotation, attachment, binding, type/model/predicate/proof input and
 coverage comparison remains freshly checked by the original functions. In
 particular, lint's pure-method updates cannot contaminate the cached base types.
@@ -95,9 +94,10 @@ The transaction manifest and the durable inventory keep their existing encoders.
 On the host, the new encoder reproduced all 4,327,915,020 uncompressed receipt
 bytes from the interrupted session. The 277 source context digests also matched
 the corresponding ordered inventory records. For receipt numbers 1, 100, 200,
-280, 379 and 479, measuring two digests and gzip encoding on Python 3.14 took
-4.27 seconds per receipt on average with the earlier implementation and
-0.93 seconds with the new one. The six compressed streams matched byte for byte.
+280, 379 and 479, measuring two digests and gzip encoding in the historical
+benchmark took 4.27 seconds per receipt on average with the earlier
+implementation and 0.93 seconds with the batched encoder. The six compressed
+streams matched byte for byte.
 
 These timings exclude Clang, source validation, reading original commands and
 final session checks. The first 241 guard captures averaged 23.3 seconds each.

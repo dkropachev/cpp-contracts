@@ -7,6 +7,7 @@
 //! - `preservation/*` (source-to-IR scalar, state, and loop preservation)
 
 use contracts_antt::AnTTReceipt;
+use contracts_frontend_rust::SharedVerificationUnit;
 use contracts_schema::{AnnotationStatus, ProgressRecord, ProofStatus};
 use serde::{Deserialize, Serialize};
 use std::fmt;
@@ -410,9 +411,14 @@ pub enum ScalarExpr {
 }
 
 /// Structured obligation payload dispatched to the domain-specific AnTT emitter.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum ObligationSpec {
+    /// Real extracted cross-language C++/Rust `SharedVerificationUnit` lowered directly
+    /// into `Scalar.antt` + Rattle `.rt` obligations (no hardcoded `refl` stubs).
+    SharedScalarUnit {
+        unit: Box<SharedVerificationUnit>,
+    },
     /// Concrete or guarded scalar expression evaluation equality in `Scalar.antt`.
     ScalarEval {
         expr: ScalarExpr,
@@ -562,7 +568,7 @@ pub enum ObligationSpec {
 }
 
 /// Complete verification target submitted to `VerificationEngine`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct VerificationTarget {
     pub id: String,

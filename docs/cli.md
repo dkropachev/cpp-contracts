@@ -102,15 +102,13 @@ Validates `contracts.toml`, probes host binaries (`clang++`, `clang-query`, `rus
 contracts boundaries validate [--registry <PATH>] [--no-path-check]
 contracts boundaries audit    [--registry <PATH>] --report <PATH> [--no-path-check]
 contracts boundaries diff     --base <PATH> --head <PATH> [--no-path-check]
-contracts boundaries convert  --input <PATH> --output <PATH> [--no-path-check]
 ```
 
 | Subcommand | Purpose & Fail-Closed Guarantees |
 | --- | --- |
-| `validate` | Strictly parses `.toml` or legacy `.json` with `deny_unknown_fields`, checks category/assumption/verdict vocabularies, rejects `proved` on cataloged boundaries, requires `progress_policy.discharged_by_safety == false`, and verifies every source path exists as a regular non-symlink file (unless `--no-path-check`). |
-| `audit` | Audits a verification report JSON against the boundary registry; fails closed (`exit 1`) if any boundary entry claims `proved`, lacks required explicit assumptions, or violates `progress_policy`. Supports `human`, `json`, `markdown`, and `sarif`. |
-| `diff` | Compares base and head registries; fails closed (`exit 1`) on any dropped entry, hollowed source/pattern/assumption, loosened allowed/forbidden verdict, or weakened `progress_policy`. |
-| `convert` | Converts a validated legacy JSON boundary registry into canonical `boundaries.toml` atomically. |
+| `validate` | Strictly parses canonical `boundaries.toml` with `deny_unknown_fields`, checks category/assumption/verdict vocabularies, rejects `proved` on cataloged boundaries, requires `progress_policy.discharged_by_safety == false`, and verifies every source path exists as a regular non-symlink file (unless `--no-path-check`). |
+| `audit` | Audits a verification report JSON against `boundaries.toml`; fails closed (`exit 1`) if any boundary entry claims `proved`, lacks required explicit assumptions, or violates `progress_policy`. Supports `human`, `json`, `markdown`, and `sarif`. |
+| `diff` | Compares base and head `boundaries.toml` registries; fails closed (`exit 1`) on any dropped entry, hollowed source/pattern/assumption, loosened allowed/forbidden verdict, or weakened `progress_policy`. |
 
 ---
 
@@ -174,10 +172,11 @@ Validates sidecar syntax, `//@ status` allowlist (`ready`/`pending` only; `//@ s
 contracts check [PATHS...] [--changed-since <GIT_REF>] [--profile <ID>] \
   [--strict-hygiene] [--fail-on-pending] \
   [--compilation-database <PATH>] [--libclang <PATH>] \
+  [--trusted-baseline <GIT_SHA:PATH>] [--session-dir <DIR>] \
   [--format <human|json|markdown|sarif>]
 ```
 
-Combines `contracts-sidecar` linting, transitive `#include` closure resolution, `contracts-boundaries` validation, and optional live `libclang` parse verification without full proof dispatch.
+Combines `contracts-sidecar` linting, transitive `#include` closure resolution, `contracts-boundaries` validation, optional `--trusted-baseline` zero-regression coverage verification, optional sealed `--session-dir` verification, and optional live `libclang` parse verification without full proof dispatch.
 
 ---
 
@@ -196,7 +195,7 @@ Runs source-linked verification through BOTH `antt` and `antt-core` (dual-kernel
 | --- | --- | --- |
 | `--suite <NAME>` | `all` | Verification suite (`all`, `verification`, `lifetime`, `async`, `preservation`, or domain name). |
 | `--spec <PATH>` | none | Custom JSON verification target specification. |
-| `--boundaries <PATH>` | config | `#219` boundary registry (`.toml` or `.json`) to enforce. |
+| `--boundaries <PATH>` | config | `#219` `boundaries.toml` registry to enforce. |
 | `--profile <ID>` | `default` | Profile label recorded in sealed receipts. |
 | `--target <FILTER>` | none | Filter targets by ID or substring. |
 | `--manifest-path <PATH>` | none | Cargo manifest path for Rust targets. |
@@ -262,13 +261,15 @@ Enforces whole-library release readiness across ALL declared profiles:
 
 ---
 
-### `report` — Sealed Run Directory Renderer
+### `report` — Sealed Run Directory & Combined Report Renderer
 
 ```bash
-contracts report --run <RUN_DIR> [--format <human|table|markdown|json|sarif>]
+contracts report [--run <RUN_DIR>] [--combine <JSON>...] \
+  [--require-completed] [--require-success] \
+  [--format <human|table|markdown|json|sarif>]
 ```
 
-Validates `run.json`'s `terminal_seal` and every artifact's SHA-256 digest fail-closed (exits `2` on unsealed, `interrupted`, `tool-error`, symlinked, or tampered runs) and renders the report in the requested format.
+Validates `run.json`'s `terminal_seal` and every artifact's SHA-256 digest fail-closed (or combines and validates one or more schema-1 report JSON files with `--combine`, exiting `2` on unsealed, `interrupted`, `tool-error`, symlinked, or tampered runs) and renders the report in the requested format.
 
 ---
 
@@ -291,6 +292,26 @@ contracts exec matrix [--spec <PATH>] [--incremental-spec <PATH>] [--repo <seast
 | `exec pilot` | Declarative 4-stage axiom-clean pilot execution from `[exec.pilots.<name>]` in `contracts.toml`, emitting a sealed `PilotEvidenceReceipt`. |
 | `exec verify` | Re-verifies a sealed `PilotEvidenceReceipt` against live on-disk inputs across all **10 invalidation axes** (header, sidecar, harness, models, profile, compiler/flags, LLVM IR, ELF64 object, kernel digests, receipt seal). |
 | `exec matrix` | Evaluates the 5-stage executable coverage matrix (with optional clean-vs-incremental equivalence) and replays `ExecutableMatrix.antt` across both kernels (or schema-only with `--eval-only`). |
+
+---
+
+### `seastar` — Seastar C++ Pilot, Core Suite, Coverage & Embedded Asset Checks
+
+```bash
+contracts --root /path/to/seastar seastar pilot anchors --name <align|gate> [--json]
+contracts --root /path/to/seastar seastar pilot run     --name <align|gate> [--profile <ID>] --output <DIR> [--clang <PATH>] [--include-dir <DIR>...] [--no-link-pie] [--json]
+contracts --root /path/to/seastar seastar pilot verify  --receipt <PATH> --workspace <DIR> --name <align|gate> --profile <ID> [--include-dir <DIR>...] [--no-link-pie] [--json]
+contracts --root /path/to/seastar seastar suite         [--area <NAME>] [--json]
+contracts --root /path/to/seastar seastar coverage      [--headers-file <PATH>] [--json]
+contracts --root /path/to/seastar seastar verify-assets [--stage-dir <DIR>] [--json]
+```
+
+| Subcommand | Purpose |
+| --- | --- |
+| `seastar pilot` | Inspects Seastar header/sidecar anchors, runs the 4-stage axiom-clean `align`/`gate` executable pilots using models and harnesses embedded in `contracts-seastar`, and re-verifies sealed receipts across all 10 invalidation axes. |
+| `seastar suite` | Validates Seastar's 7-area core-suite sidecars, anchors, boundaries, and `progress.discharged_by_safety = false` invariant. |
+| `seastar coverage` | Audits Seastar's 6 declared profiles and 5 known unlisted headers natively. |
+| `seastar verify-assets` | Verifies embedded `.antt`/`.rt` constructive purity, SHA-256 manifests, harnesses, and fixtures (optionally staging them to `--stage-dir`). |
 
 ---
 
@@ -340,7 +361,7 @@ Inspects Linux `/proc/meminfo`, `/proc/sys/kernel/osrelease`, CPU affinity (`sch
 - Thresholds: `>= 2` effective CPUs; `host` requires `>= 13 GiB` available memory (12 GiB proof + 1 GiB reserve) and `>= 50 GiB` free storage; `container` requires an explicit cgroup `memory.max >= 12 GiB`.
 - Exits `0` on pass, `1` on unmet threshold, `2` on symlink/traversal/probe error.
 
-### `xtask toolchain <check|publish|identity>`
+### `xtask toolchain <check|publish|identity|publish-worker|publish-guard|publish-selftest>`
 
 ```bash
 # Verify lockfile, immutable @sha256 image digest, workflow policy, and optional container/local tool probes
@@ -360,6 +381,11 @@ cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
 # Print deterministic lockfile + Dockerfile build digest identity
 cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
   toolchain identity [--lock <PATH>] [--dockerfile <PATH>]
+
+# Isolated publication container entrypoints (invoked inside environment/publication/Dockerfile)
+/publication/xtask toolchain publish-worker
+/publication/xtask toolchain publish-guard [--state <PATH>]
+/publication/xtask toolchain publish-selftest
 ```
 
 ### `xtask measure-downstream`

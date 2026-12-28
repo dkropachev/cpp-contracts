@@ -19,6 +19,7 @@ pub mod library;
 pub mod llvm_ir;
 pub mod matrix;
 pub mod pilot;
+pub mod rust_m2;
 pub mod target_x86_64;
 
 pub use error::ExecError;

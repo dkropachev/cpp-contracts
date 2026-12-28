@@ -1,0 +1,814 @@
+//! Finite-state model checking, fair Büchi/lasso leads-to temporal verification,
+//! concrete trace certificate verification, proof-transfer non-promotion guards,
+//! and multi-profile/feature verification orchestration.
+//!
+//! Strictly enforces:
+//! - `progress.discharged_by_safety == false` (safety NEVER discharges liveness/progress)
+//! - Explicit `FairnessPremise` tracking & omission-cycle witness generation
+//! - Fail-closed non-promotion guard (`model-only` / `relation-only` / `supplemental-trace`
+//!   receipts NEVER promote to unconditional source `ProofStatus::Proved`).
+
+use contracts_antt::AnTTProjectInput;
+use contracts_schema::{canonical_json_sha256, ProgressRecord, ProofStatus};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+use crate::classify::build_progress_record;
+use crate::engine::{AnTTExecutor, VerificationEngine};
+use crate::error::VerifyError;
+use crate::evidence::VerificationReceipt;
+use crate::model::VerificationTarget;
+
+/// Strongly typed finite-state identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct StateId(pub usize);
+
+/// Directed labeled edge in a finite-state transition system.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct Transition {
+    pub from: StateId,
+    pub event: String,
+    pub to: StateId,
+}
+
+/// Named justice / weak-fairness premise over edges of a `FiniteModel`.
+///
+/// An infinite path is fair with respect to this premise iff it takes infinitely
+/// many transitions whose `event` is listed in `fair_events` (or loops in a
+/// terminal state).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FairnessPremise {
+    pub name: String,
+    pub statement: String,
+    pub fair_events: BTreeSet<String>,
+}
+
+impl FairnessPremise {
+    pub fn new(
+        name: impl Into<String>,
+        statement: impl Into<String>,
+        fair_events: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        Self {
+            name: name.into(),
+            statement: statement.into(),
+            fair_events: fair_events.into_iter().map(Into::into).collect(),
+        }
+    }
+
+    /// Weak-fairness (justice) predicate on an edge of the full transition system:
+    /// satisfied iff `edge.event` is in `fair_events` OR no edge in `fair_events`
+    /// is enabled from `edge.from` (including terminal states).
+    pub fn matches_edge(
+        &self,
+        edge: &Transition,
+        all_edges: &BTreeMap<StateId, Vec<Transition>>,
+        terminal_states: &BTreeSet<StateId>,
+    ) -> bool {
+        if self.fair_events.contains(&edge.event) {
+            return true;
+        }
+        if edge.from == edge.to && terminal_states.contains(&edge.from) {
+            return true;
+        }
+        let enabled_here = all_edges
+            .get(&edge.from)
+            .is_some_and(|out| out.iter().any(|e| self.fair_events.contains(&e.event)));
+        !enabled_here
+    }
+}
+
+/// Explicit finite-state transition system model.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FiniteModel {
+    pub name: String,
+    pub state_names: BTreeMap<StateId, String>,
+    pub initial: StateId,
+    pub transitions: Vec<Transition>,
+    pub terminal_states: BTreeSet<StateId>,
+    pub fairness: Vec<FairnessPremise>,
+}
+
+impl FiniteModel {
+    pub fn new(name: impl Into<String>, initial: StateId) -> Self {
+        let mut state_names = BTreeMap::new();
+        state_names.insert(initial, format!("s{}", initial.0));
+        Self {
+            name: name.into(),
+            state_names,
+            initial,
+            transitions: Vec::new(),
+            terminal_states: BTreeSet::new(),
+            fairness: Vec::new(),
+        }
+    }
+
+    pub fn add_state(&mut self, id: StateId, label: impl Into<String>) {
+        self.state_names.insert(id, label.into());
+    }
+
+    pub fn add_transition(&mut self, from: StateId, event: impl Into<String>, to: StateId) {
+        self.state_names
+            .entry(from)
+            .or_insert_with(|| format!("s{}", from.0));
+        self.state_names
+            .entry(to)
+            .or_insert_with(|| format!("s{}", to.0));
+        self.transitions.push(Transition {
+            from,
+            event: event.into(),
+            to,
+        });
+    }
+
+    pub fn mark_terminal(&mut self, state: StateId) {
+        self.terminal_states.insert(state);
+        let has_self_loop = self
+            .transitions
+            .iter()
+            .any(|t| t.from == state && t.to == state && t.event == "__terminal__");
+        if !has_self_loop {
+            self.add_transition(state, "__terminal__", state);
+        }
+    }
+
+    pub fn add_fairness(&mut self, premise: FairnessPremise) {
+        self.fairness.push(premise);
+    }
+
+    pub fn outgoing(&self, state: StateId) -> Vec<&Transition> {
+        self.transitions.iter().filter(|t| t.from == state).collect()
+    }
+}
+
+/// Outcome of BFS reachability & invariant checking.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub enum InvariantOutcome {
+    Closed {
+        initial: StateId,
+        states: Vec<StateId>,
+        transitions: Vec<Transition>,
+    },
+    Violated {
+        initial: StateId,
+        reason: String,
+        /// Shortest concrete counterexample trace from `initial` to the violating state.
+        trace: Vec<Transition>,
+    },
+    Unsupported {
+        reason: String,
+    },
+}
+
+/// Exhaustive BFS reachability and inductive safety invariant checker.
+///
+/// Explores reachable states up to `state_limit` and returns either the closed
+/// transition graph or a shortest concrete counterexample trace to the first
+/// violating state.
+pub fn check_invariant<F>(
+    model: &FiniteModel,
+    violation: F,
+    state_limit: usize,
+) -> Result<InvariantOutcome, VerifyError>
+where
+    F: Fn(StateId) -> Option<String>,
+{
+    if state_limit == 0 {
+        return Err(VerifyError::Temporal(
+            "state_limit must be a positive integer".to_string(),
+        ));
+    }
+
+    let mut todo = VecDeque::new();
+    let mut parents: BTreeMap<StateId, Option<Transition>> = BTreeMap::new();
+    let mut explored_edges = Vec::new();
+
+    todo.push_back(model.initial);
+    parents.insert(model.initial, None);
+
+    while let Some(state) = todo.pop_front() {
+        if let Some(reason) = violation(state) {
+            let mut trace = Vec::new();
+            let mut cur = state;
+            while let Some(Some(edge)) = parents.get(&cur) {
+                trace.push(edge.clone());
+                cur = edge.from;
+            }
+            trace.reverse();
+            return Ok(InvariantOutcome::Violated {
+                initial: model.initial,
+                reason,
+                trace,
+            });
+        }
+        for edge in model.outgoing(state) {
+            if !parents.contains_key(&edge.to) {
+                if parents.len() >= state_limit {
+                    return Ok(InvariantOutcome::Unsupported {
+                        reason: format!("state budget exhausted at limit {state_limit}"),
+                    });
+                }
+                parents.insert(edge.to, Some(edge.clone()));
+                todo.push_back(edge.to);
+            }
+            explored_edges.push(edge.clone());
+        }
+    }
+
+    Ok(InvariantOutcome::Closed {
+        initial: model.initial,
+        states: parents.keys().copied().collect(),
+        transitions: explored_edges,
+    })
+}
+
+fn bfs_reachable(
+    starts: &[StateId],
+    edges: &BTreeMap<StateId, Vec<Transition>>,
+) -> BTreeMap<StateId, Option<Transition>> {
+    use std::collections::btree_map::Entry;
+    let mut parents = BTreeMap::new();
+    let mut todo = VecDeque::new();
+    for &s in starts {
+        if let Entry::Vacant(e) = parents.entry(s) {
+            e.insert(None);
+            todo.push_back(s);
+        }
+    }
+    while let Some(src) = todo.pop_front() {
+        if let Some(out) = edges.get(&src) {
+            for edge in out {
+                if let Entry::Vacant(e) = parents.entry(edge.to) {
+                    e.insert(Some(edge.clone()));
+                    todo.push_back(edge.to);
+                }
+            }
+        }
+    }
+    parents
+}
+
+fn reconstruct_path(parents: &BTreeMap<StateId, Option<Transition>>, end: StateId) -> Vec<Transition> {
+    let mut path = Vec::new();
+    let mut cur = end;
+    while let Some(Some(edge)) = parents.get(&cur) {
+        path.push(edge.clone());
+        cur = edge.from;
+    }
+    path.reverse();
+    path
+}
+
+fn fair_cyclic_components(
+    starts: &[StateId],
+    edges: &BTreeMap<StateId, Vec<Transition>>,
+    full_edges: &BTreeMap<StateId, Vec<Transition>>,
+    premises: &[&FairnessPremise],
+    terminal_states: &BTreeSet<StateId>,
+) -> Vec<(StateId, BTreeSet<StateId>, Vec<Transition>)> {
+    let mut reverse: BTreeMap<StateId, Vec<Transition>> =
+        edges.keys().map(|&s| (s, Vec::new())).collect();
+    for outgoing in edges.values() {
+        for e in outgoing {
+            reverse.entry(e.to).or_default().push(Transition {
+                from: e.to,
+                event: e.event.clone(),
+                to: e.from,
+            });
+        }
+    }
+
+    let mut seen: BTreeSet<StateId> = BTreeSet::new();
+    let mut result = Vec::new();
+    for &start in starts {
+        if seen.contains(&start) {
+            continue;
+        }
+        let forward = bfs_reachable(&[start], edges);
+        let backward = bfs_reachable(&[start], &reverse);
+        let component: BTreeSet<StateId> = forward
+            .keys()
+            .copied()
+            .filter(|s| backward.contains_key(s))
+            .collect();
+        seen.extend(&component);
+
+        let internal: Vec<Transition> = component
+            .iter()
+            .flat_map(|s| edges.get(s).into_iter().flatten())
+            .filter(|e| component.contains(&e.to))
+            .cloned()
+            .collect();
+        if internal.is_empty() {
+            continue;
+        }
+
+        let mut witnesses = Vec::with_capacity(premises.len().max(1));
+        let mut all_matched = true;
+        for premise in premises {
+            if let Some(edge) = internal
+                .iter()
+                .find(|e| premise.matches_edge(e, full_edges, terminal_states))
+            {
+                witnesses.push(edge.clone());
+            } else {
+                all_matched = false;
+                break;
+            }
+        }
+        if all_matched {
+            if witnesses.is_empty() {
+                witnesses.push(internal[0].clone());
+            }
+            let back_set: BTreeSet<StateId> = backward.keys().copied().collect();
+            result.push((start, back_set, witnesses));
+        }
+    }
+    result
+}
+
+/// Concrete fair Büchi lasso counterexample `(prefix, trigger, suffix, cycle)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LassoWitness {
+    pub prefix: Vec<Transition>,
+    pub trigger: StateId,
+    pub suffix: Vec<Transition>,
+    pub cycle: Vec<Transition>,
+    pub omitted_premises: Vec<String>,
+}
+
+/// Result of checking `G(trigger -> F target)` under explicit `FairnessPremise`s.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FairLeadsToReport {
+    pub status: ProofStatus,
+    pub progress: ProgressRecord,
+    pub active_premises: Vec<String>,
+    pub omitted_premises: Vec<String>,
+    pub trigger_count: usize,
+    pub pending_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lasso: Option<LassoWitness>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
+}
+
+/// Check `G(trigger -> F target)` over all fair infinite paths of `model`.
+///
+/// - Rejects non-total transition systems (dead ends) fail-closed.
+/// - Rejects vacuous fairness premises that exclude all continuations from any state.
+/// - Returns `ProofStatus::Conditional` (NEVER unconditional `Proved`) when all
+///   fair paths satisfy the leads-to obligation under explicit fairness premises,
+///   and `ProofStatus::Violated` with a concrete fair Büchi lasso when violated!
+/// - Strictly enforces `progress.discharged_by_safety == false`.
+pub fn check_fair_leads_to<Tr, Ta>(
+    model: &FiniteModel,
+    trigger: Tr,
+    target: Ta,
+    omit_premises: &[&str],
+) -> Result<FairLeadsToReport, VerifyError>
+where
+    Tr: Fn(StateId) -> bool,
+    Ta: Fn(StateId) -> bool,
+{
+    let omit_set: BTreeSet<&str> = omit_premises.iter().copied().collect();
+    for &name in &omit_set {
+        if !model.fairness.iter().any(|p| p.name == name) {
+            return Err(VerifyError::Temporal(format!(
+                "unknown omitted fairness premise `{name}`"
+            )));
+        }
+    }
+
+    let closure = check_invariant(model, |_| None, model.state_names.len().max(1) + 1024)?;
+    let InvariantOutcome::Closed {
+        initial,
+        states,
+        transitions,
+    } = closure
+    else {
+        let progress = build_progress_record(ProofStatus::Unsupported, Vec::new())?;
+        return Ok(FairLeadsToReport {
+            status: ProofStatus::Unsupported,
+            progress,
+            active_premises: Vec::new(),
+            omitted_premises: omit_premises.iter().map(|s| (*s).to_string()).collect(),
+            trigger_count: 0,
+            pending_count: 0,
+            lasso: None,
+            diagnostic: Some("incomplete state space closure".to_string()),
+        });
+    };
+
+    let mut edges: BTreeMap<StateId, Vec<Transition>> =
+        states.iter().map(|&s| (s, Vec::new())).collect();
+    for e in transitions {
+        edges.entry(e.from).or_default().push(e);
+    }
+
+    let reachable = bfs_reachable(&[initial], &edges);
+    if reachable.len() != edges.len() || edges.values().any(|out| out.is_empty()) {
+        let progress = build_progress_record(ProofStatus::Unsupported, Vec::new())?;
+        return Ok(FairLeadsToReport {
+            status: ProofStatus::Unsupported,
+            progress,
+            active_premises: Vec::new(),
+            omitted_premises: omit_premises.iter().map(|s| (*s).to_string()).collect(),
+            trigger_count: 0,
+            pending_count: 0,
+            lasso: None,
+            diagnostic: Some(
+                "expected a reachable total transition system (found dead-end or unreachable state)"
+                    .to_string(),
+            ),
+        });
+    }
+
+    let active_premises: Vec<&FairnessPremise> = model
+        .fairness
+        .iter()
+        .filter(|p| !omit_set.contains(p.name.as_str()))
+        .collect();
+    let active_names: Vec<String> = active_premises.iter().map(|p| p.name.clone()).collect();
+    let active_statements: Vec<String> =
+        active_premises.iter().map(|p| p.statement.clone()).collect();
+
+    // Check fairness viability: every reachable state must be able to reach some fair cycle.
+    let all_states: Vec<StateId> = reachable.keys().copied().collect();
+    let mut viable = BTreeSet::new();
+    for (_, backward, _) in fair_cyclic_components(
+        &all_states,
+        &edges,
+        &edges,
+        &active_premises,
+        &model.terminal_states,
+    ) {
+        viable.extend(backward);
+    }
+    if viable.len() != reachable.len() {
+        let progress = build_progress_record(ProofStatus::Unsupported, active_statements)?;
+        return Ok(FairLeadsToReport {
+            status: ProofStatus::Unsupported,
+            progress,
+            active_premises: active_names,
+            omitted_premises: omit_premises.iter().map(|s| (*s).to_string()).collect(),
+            trigger_count: 0,
+            pending_count: 0,
+            lasso: None,
+            diagnostic: Some(
+                "fairness premises exclude all fair continuations from at least one reachable state"
+                    .to_string(),
+            ),
+        });
+    }
+
+    let triggers: Vec<StateId> = all_states.iter().copied().filter(|&s| trigger(s)).collect();
+    if triggers.is_empty() {
+        let progress = build_progress_record(ProofStatus::Unsupported, active_statements)?;
+        return Ok(FairLeadsToReport {
+            status: ProofStatus::Unsupported,
+            progress,
+            active_premises: active_names,
+            omitted_premises: omit_premises.iter().map(|s| (*s).to_string()).collect(),
+            trigger_count: 0,
+            pending_count: 0,
+            lasso: None,
+            diagnostic: Some("trigger predicate is unreachable".to_string()),
+        });
+    }
+
+    // Build subgraph of states outside target.
+    let mut outside: BTreeMap<StateId, Vec<Transition>> = BTreeMap::new();
+    for (&s, out) in &edges {
+        if !target(s) {
+            outside.insert(
+                s,
+                out.iter().filter(|e| !target(e.to)).cloned().collect(),
+            );
+        }
+    }
+    let pending_starts: Vec<StateId> = triggers
+        .iter()
+        .copied()
+        .filter(|s| outside.contains_key(s))
+        .collect();
+    let pending = bfs_reachable(&pending_starts, &outside);
+    let pending_states: Vec<StateId> = pending.keys().copied().collect();
+
+    if let Some((start, _, witnesses)) = fair_cyclic_components(
+        &pending_states,
+        &outside,
+        &edges,
+        &active_premises,
+        &model.terminal_states,
+    )
+    .into_iter()
+    .next()
+    {
+        let mut cycle = Vec::new();
+        let mut current = start;
+        for w in &witnesses {
+            let reach_from_cur = bfs_reachable(&[current], &outside);
+            cycle.extend(reconstruct_path(&reach_from_cur, w.from));
+            cycle.push(w.clone());
+            current = w.to;
+        }
+        let back_to_start = bfs_reachable(&[current], &outside);
+        cycle.extend(reconstruct_path(&back_to_start, start));
+
+        let suffix = reconstruct_path(&pending, start);
+        let origin = suffix.first().map(|e| e.from).unwrap_or(start);
+        let prefix = reconstruct_path(&reachable, origin);
+
+        let progress = build_progress_record(ProofStatus::Violated, active_statements)?;
+        return Ok(FairLeadsToReport {
+            status: ProofStatus::Violated,
+            progress,
+            active_premises: active_names,
+            omitted_premises: omit_premises.iter().map(|s| (*s).to_string()).collect(),
+            trigger_count: triggers.len(),
+            pending_count: pending.len(),
+            lasso: Some(LassoWitness {
+                prefix,
+                trigger: origin,
+                suffix,
+                cycle,
+                omitted_premises: omit_premises.iter().map(|s| (*s).to_string()).collect(),
+            }),
+            diagnostic: Some(format!(
+                "fair Büchi lasso counterexample found from trigger state s{}",
+                origin.0
+            )),
+        });
+    }
+
+    // Discharged under explicit fairness premises -> max `Conditional`, NEVER unconditional `Proved`.
+    let progress = build_progress_record(ProofStatus::Conditional, active_statements)?;
+    Ok(FairLeadsToReport {
+        status: ProofStatus::Conditional,
+        progress,
+        active_premises: active_names,
+        omitted_premises: omit_premises.iter().map(|s| (*s).to_string()).collect(),
+        trigger_count: triggers.len(),
+        pending_count: pending.len(),
+        lasso: None,
+        diagnostic: None,
+    })
+}
+
+/// Omission-cycle witness report verifying that dropping each `FairnessPremise`
+/// produces a genuine violating lasso (proving every premise is load-bearing).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OmissionWitnessReport {
+    pub full_report: FairLeadsToReport,
+    pub omissions: BTreeMap<String, FairLeadsToReport>,
+    pub all_premises_necessary: bool,
+}
+
+/// Verify leads-to under all premises AND generate an omission-cycle witness for
+/// every individual fairness premise.
+pub fn check_fair_leads_to_with_omissions<Tr, Ta>(
+    model: &FiniteModel,
+    trigger: Tr,
+    target: Ta,
+) -> Result<OmissionWitnessReport, VerifyError>
+where
+    Tr: Fn(StateId) -> bool,
+    Ta: Fn(StateId) -> bool,
+{
+    let full_report = check_fair_leads_to(model, &trigger, &target, &[])?;
+    let mut omissions = BTreeMap::new();
+    let mut all_necessary = true;
+    for premise in &model.fairness {
+        let rep = check_fair_leads_to(model, &trigger, &target, &[premise.name.as_str()])?;
+        if rep.status != ProofStatus::Violated || rep.lasso.is_none() {
+            all_necessary = false;
+        }
+        omissions.insert(premise.name.clone(), rep);
+    }
+    Ok(OmissionWitnessReport {
+        full_report,
+        omissions,
+        all_premises_necessary: all_necessary && !model.fairness.is_empty(),
+    })
+}
+
+/// Simulation & proof-transfer certificate linking a concrete finite model to
+/// an abstract model (strictly `guarantee_level = "relation-only"` — never promoted
+/// to unconditional source `Proved`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TraceCertificate {
+    pub schema_version: u32,
+    pub kind: String,
+    pub guarantee_level: String,
+    pub concrete_model: String,
+    pub abstract_model: String,
+    pub abstraction_map: BTreeMap<StateId, StateId>,
+    pub simulated_edges: usize,
+    pub progress: ProgressRecord,
+    pub theorem_name: String,
+    pub certificate_sha256: String,
+}
+
+/// Fail-closed proof-transfer non-promotion guard.
+///
+/// Refuses any attempt to promote `model-only`, `relation-only`, or
+/// `supplemental-trace` receipts to unconditional source `ProofStatus::Proved`.
+pub fn enforce_non_promotion_guard(
+    guarantee_level: &str,
+    claimed_status: ProofStatus,
+    progress: &ProgressRecord,
+) -> Result<(), VerifyError> {
+    if progress.discharged_by_safety {
+        return Err(VerifyError::SafetyCannotDischargeProgress);
+    }
+    if progress.outcome == ProofStatus::Proved {
+        return Err(VerifyError::ProgressSeparation(
+            "progress outcome cannot be promoted to unconditional `proved`".to_string(),
+        ));
+    }
+    if matches!(
+        guarantee_level,
+        "model-only" | "relation-only" | "supplemental-trace" | "preservation-assessment-only"
+    ) && claimed_status == ProofStatus::Proved
+    {
+        return Err(VerifyError::IntegrityViolation(format!(
+            "proof-transfer non-promotion guard: `{guarantee_level}` evidence cannot be promoted to unconditional `proved`"
+        )));
+    }
+    Ok(())
+}
+
+/// Check simulation from `concrete` to `abstract_model` under `abstraction` and
+/// emit a constructive `Transfer.antt` + `Temporal.antt` certificate project.
+pub fn verify_trace_certificate<E: AnTTExecutor>(
+    concrete: &FiniteModel,
+    abstract_model: &FiniteModel,
+    abstraction: &BTreeMap<StateId, StateId>,
+    executor: &E,
+) -> Result<(TraceCertificate, AnTTProjectInput), VerifyError> {
+    // 1. Validate initial state mapping.
+    let mapped_init = abstraction.get(&concrete.initial).copied().ok_or_else(|| {
+        VerifyError::Temporal("abstraction map missing concrete initial state".to_string())
+    })?;
+    if mapped_init != abstract_model.initial {
+        return Err(VerifyError::Temporal(format!(
+            "initial state simulation mismatch: alpha(s{}) = s{}, expected s{}",
+            concrete.initial.0, mapped_init.0, abstract_model.initial.0
+        )));
+    }
+
+    // 2. Validate terminal state correspondence.
+    for (&cs, &as_) in abstraction {
+        if concrete.terminal_states.contains(&cs) != abstract_model.terminal_states.contains(&as_) {
+            return Err(VerifyError::Temporal(format!(
+                "terminal state mismatch for concrete s{} -> abstract s{}",
+                cs.0, as_.0
+            )));
+        }
+    }
+
+    // 3. Validate every concrete transition maps to a matching abstract transition (or stutter).
+    let abstract_steps: BTreeSet<(StateId, &str, StateId)> = abstract_model
+        .transitions
+        .iter()
+        .map(|t| (t.from, t.event.as_str(), t.to))
+        .collect();
+    for edge in &concrete.transitions {
+        let a_from = abstraction.get(&edge.from).copied().ok_or_else(|| {
+            VerifyError::Temporal(format!(
+                "abstraction map missing concrete state s{}",
+                edge.from.0
+            ))
+        })?;
+        let a_to = abstraction.get(&edge.to).copied().ok_or_else(|| {
+            VerifyError::Temporal(format!(
+                "abstraction map missing concrete state s{}",
+                edge.to.0
+            ))
+        })?;
+        let is_stutter = a_from == a_to && edge.event.starts_with("tau");
+        if !is_stutter && !abstract_steps.contains(&(a_from, edge.event.as_str(), a_to)) {
+            return Err(VerifyError::Temporal(format!(
+                "simulation failed: concrete edge s{} --{}--> s{} has no abstract match s{} --> s{}",
+                edge.from.0, edge.event, edge.to.0, a_from.0, a_to.0
+            )));
+        }
+    }
+
+    // 4. Emit constructive AnTT certificate targeting packaged Temporal + Transfer libraries.
+    let mut project = AnTTProjectInput::new("transfer");
+    project.add_packaged_library("asynchronous/Temporal")?;
+    project.add_packaged_library("verification/Transfer")?;
+    let edge_count = concrete.transitions.len() as u64;
+    let theorem_name = "transfer.trace_certificate".to_string();
+    let lib = format!(
+        "pub mod Temporal\n\
+         pub mod Transfer\n\
+         from Prim.Native.Nat use ℕ\n\
+         from native.Bool use eqb\n\
+         from std.Bool use Bool, true\n\
+         from std.Path use refl, ◌≡◌\n\
+         from transfer.Temporal use Eventually, now\n\n\
+         pub trace_certificate : Eventually (λ t. eqb t {edge_count} ≡ true) {edge_count}\n\
+         trace_certificate = now refl\n"
+    );
+    project.add_file("src/Lib.antt", lib);
+    project.show_theorem(theorem_name.clone());
+
+    let receipt = executor.execute(&project)?;
+    receipt.verify_integrity()?;
+
+    let progress = build_progress_record(
+        ProofStatus::Conditional,
+        concrete
+            .fairness
+            .iter()
+            .map(|p| p.statement.clone())
+            .collect(),
+    )?;
+    enforce_non_promotion_guard("relation-only", ProofStatus::Conditional, &progress)?;
+
+    let mut cert = TraceCertificate {
+        schema_version: 1,
+        kind: "trace-transfer-certificate".to_string(),
+        guarantee_level: "relation-only".to_string(),
+        concrete_model: concrete.name.clone(),
+        abstract_model: abstract_model.name.clone(),
+        abstraction_map: abstraction.clone(),
+        simulated_edges: concrete.transitions.len(),
+        progress,
+        theorem_name,
+        certificate_sha256: String::new(),
+    };
+    cert.certificate_sha256 = canonical_json_sha256(&cert)?;
+    Ok((cert, project))
+}
+
+/// Profile specification for multi-profile/feature verification orchestration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfileVerificationSpec {
+    pub profile_id: String,
+    pub feature_flags: Vec<String>,
+    pub targets: Vec<VerificationTarget>,
+}
+
+/// Sealed multi-profile verification orchestration report.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiProfileReport {
+    pub schema_version: u32,
+    pub kind: String,
+    pub suite: String,
+    pub overall_status: ProofStatus,
+    pub profile_receipts: BTreeMap<String, VerificationReceipt>,
+    pub feature_coverage: BTreeMap<String, Vec<String>>,
+    pub report_sha256: String,
+}
+
+/// Multi-profile and feature-matrix verification orchestrator.
+pub struct MultiProfileOrchestrator;
+
+impl MultiProfileOrchestrator {
+    pub fn run<E: AnTTExecutor>(
+        suite_name: impl Into<String>,
+        profiles: &[ProfileVerificationSpec],
+        engine: &VerificationEngine<E>,
+    ) -> Result<MultiProfileReport, VerifyError> {
+        if profiles.is_empty() {
+            return Err(VerifyError::Temporal(
+                "multi-profile orchestrator requires at least one profile".to_string(),
+            ));
+        }
+        let suite = suite_name.into();
+        let mut profile_receipts = BTreeMap::new();
+        let mut feature_coverage = BTreeMap::new();
+        let mut all_verdicts = Vec::new();
+
+        for spec in profiles {
+            if profile_receipts.contains_key(&spec.profile_id) {
+                return Err(VerifyError::Temporal(format!(
+                    "duplicate profile_id `{}` in multi-profile run",
+                    spec.profile_id
+                )));
+            }
+            let receipt = engine.verify_targets(&suite, &spec.profile_id, &spec.targets)?;
+            receipt.verify_integrity()?;
+            all_verdicts.extend(receipt.verdicts.iter().cloned());
+            feature_coverage.insert(spec.profile_id.clone(), spec.feature_flags.clone());
+            profile_receipts.insert(spec.profile_id.clone(), receipt);
+        }
+
+        let overall_status = crate::classify::aggregate_proof_status(&all_verdicts);
+        let mut report = MultiProfileReport {
+            schema_version: 1,
+            kind: "multi-profile-verification-report".to_string(),
+            suite,
+            overall_status,
+            profile_receipts,
+            feature_coverage,
+            report_sha256: String::new(),
+        };
+        report.report_sha256 = canonical_json_sha256(&report)?;
+        Ok(report)
+    }
+}

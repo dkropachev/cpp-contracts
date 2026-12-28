@@ -2,11 +2,13 @@
 
 Source-linked formal contract verification infrastructure for C++ and Rust, with Seastar and `scylla-rust-driver` as pilots.
 
-All core contract inventory, sidecar authoring/linting, boundary registry auditing, dual-kernel axiom-free AnTT verification, mutation testing, incremental replay, complete-coverage gating, M2 executable assurance, and CI/toolchain automation run natively in Rust via the workspace in [`rust/`](rust/Cargo.toml):
+All core contract inventory, sidecar authoring/linting, boundary registry auditing, dual-kernel axiom-free AnTT verification, mutation testing, incremental replay, complete-coverage gating, M2 executable assurance, Seastar and Scylla driver pilots, and CI/toolchain automation run 100% natively in Rust with zero Python via the workspace in [`rust/`](rust/Cargo.toml):
 
 - **`contracts`** (`rust/crates/contracts-cli`) — unified native CLI for C++ and Rust repositories.
 - **`cargo contracts`** (`rust/cargo-contracts`) — native Cargo subcommand forwarding identically to `contracts-cli`.
-- **`xtask`** (`rust/xtask`) — native CI orchestration, Linux proof-resource preflight, accepted-toolchain verification/publication, and downstream CI telemetry (`cargo run --manifest-path rust/Cargo.toml -p xtask -- ...`).
+- **`contracts-seastar`** (`rust/crates/contracts-seastar`, `contracts seastar`) — embedded Seastar C++ `.antt` models, harnesses, fixtures, 7-area core suite, coverage policy auditor, and 4-stage executable pilots (`align`, `gate`).
+- **`contracts-scylla`** (`rust/crates/contracts-scylla`, `contracts scylla`) — 100% zero-Python Scylla Rust driver `.antt` models, harnesses, selector specs, job runner, loaded executable replay, and coverage gate.
+- **`xtask`** (`rust/xtask`) — native CI orchestration, Linux proof-resource preflight, accepted-toolchain verification/publication (`publish-worker`, `publish-guard`, `publish-selftest`), and downstream CI telemetry (`cargo run --manifest-path rust/Cargo.toml -p xtask -- ...`).
 - **`cpp-contracts-macros`** (`rust/contracts-macros`) — zero-dependency stable Rust annotation macro crate emitting inert `#[doc = "cpp-contracts:v1:..."]` metadata only.
 - **`cpp-contracts-rustc-driver`** (`rust/driver`) — pinned nightly `rustc_driver` MIR extractor (`nightly-2026-08-20`).
 
@@ -18,7 +20,7 @@ Actual C++ AST (libclang) / Rust MIR (rustc_driver)
   → fail-closed JSON / Markdown / SARIF reports, replay bundles, and complete-coverage gates
 ```
 
-> **Note on `cpp_contracts/scylla/`:** Legacy C++ Python CLIs, `scripts/*.py`, `pyproject.toml`, and legacy Python unit tests have been retired in favor of the native Rust binaries above. `cpp_contracts/scylla/` (together with its transitive Python runtime closure, `.antt` reference parity files, and `tests/test_complete_coverage_gate.py`) remains temporarily to support the parallel `driver-153` `contracts-scylla` migration.
+The entire repository and both pilots (`contracts-seastar` and `contracts-scylla`) are 100% native Rust with zero Python code or runtime dependency.
 
 ## Documentation
 
@@ -27,7 +29,7 @@ Actual C++ AST (libclang) / Rust MIR (rustc_driver)
 | [End-to-End User Flows](docs/user-flows.md) | Day-0 bootstrap, author loop, bounded PR CI, release complete-coverage gate, and M2 executable assurance walkthroughs. |
 | [CLI Reference](docs/cli.md) | Complete command, flag, output format (`human`/`table`/`json`/`markdown`/`sarif`), container delegation, and exit-code reference for `contracts`, `cargo contracts`, and `xtask`. |
 | [`contracts.toml` & `boundaries.toml` Reference](docs/contracts-toml.md) | Strict `deny_unknown_fields` manifest schemas, profile declarations, budget enforcement, and fail-closed boundary registry rules. |
-| [Packaging & Compatibility](docs/packaging.md) | Installing `contracts`, `cargo-contracts`, `cpp-contracts-macros`, and `cpp-contracts-rustc-driver` (see also [`docs/compatibility.json`](docs/compatibility.json)). |
+| [Packaging & Compatibility](docs/packaging.md) | Installing `contracts`, `cargo-contracts`, `cpp-contracts-macros`, and `cpp-contracts-rustc-driver`. |
 | [Downstream CI Adoption](docs/downstream-ci.md) | Copyable C++ and Rust downstream CI lanes, measured cold/warm budgets, and warm-cache vs. immutable evidence separation. |
 | [Pinned Development Environment](environment/README.md) | Digest-pinned proof toolchain container (`environment/toolchain.lock.json`) containing Clang 22.1.8, Rattle, AnTT, `antt-core`, and Bazel. |
 
@@ -62,8 +64,9 @@ cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
 
 | Repository | Purpose |
 | --- | --- |
-| [dkropachev/cpp-contracts](https://github.com/dkropachev/cpp-contracts) | Reusable native Rust tooling, pinned proof environment, verification infrastructure, and project planning (`main`). |
-| [dkropachev/seastar](https://github.com/dkropachev/seastar) | Seastar contracts, `contracts.toml`, `contracts/boundaries.toml`, experiments, and proof-suite inputs (`experiments/cpp-contracts`). |
+| [dkropachev/cpp-contracts](https://github.com/dkropachev/cpp-contracts) | Reusable native Rust tooling, pinned proof environment, verification infrastructure, pilot `.antt` models, harnesses, fixtures, selector specs, proof suites (`contracts-seastar`, `contracts-scylla`), and project planning (`main`). |
+| [dkropachev/seastar](https://github.com/dkropachev/seastar) | Thin Seastar overlay: `contracts.toml`, `contracts/boundaries.toml`, `contracts/verifier.rev`, adjacent `*.contracts.hpp` sidecars, library tests, and thin CI workflows (`experiments/cpp-contracts`). |
+| [dkropachev/scylla-rust-driver](https://github.com/dkropachev/scylla-rust-driver) | Thin Scylla Rust driver overlay: `contracts.toml`, `contracts/boundaries.toml`, `contracts/verifier.rev`, `#[contract(...)]` source annotations, library tests, and thin CI workflows (`experiments/cpp-contracts`). |
 | [scylladb/seastar](https://github.com/scylladb/seastar) | Read-only upstream synchronization source. |
 | [scylladb/scylla-rust-driver](https://github.com/scylladb/scylla-rust-driver) | Read-only upstream synchronization source. |
 

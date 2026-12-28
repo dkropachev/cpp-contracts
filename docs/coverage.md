@@ -17,10 +17,8 @@ baseline can be published. The synchronization record is a reviewed input, not
 an independently authenticated remote-history attestation.
 
 ```sh
-python3 -m cpp_contracts.coverage bootstrap \
-  --inventory build/inventory.json \
-  --synchronization docs/baselines/seastar.json \
-  --baseline contracts/coverage/initial-backlog.json
+contracts scaffold --from-inventory build/inventory.json
+contracts check --trusted-baseline <GIT_SHA>:contracts/coverage/initial-backlog.json
 ```
 
 Persist the baseline with the library's sidecars. The command creates it
@@ -35,10 +33,10 @@ binding metadata while retaining the annotations.
 ## Check changes
 
 ```sh
-python3 -m cpp_contracts.coverage check \
-  --inventory build/inventory.json \
-  --baseline contracts/coverage/initial-backlog.json \
-  --output build/annotation-coverage.json
+contracts check \
+  --trusted-baseline <GIT_SHA>:contracts/coverage/initial-backlog.json \
+  --format json --output build/annotation-coverage
+contracts gate --all-profiles --format json
 ```
 
 Unchanged initial pending functions pass as visible `backlog`. New or changed
@@ -82,11 +80,9 @@ configurations. Actual Seastar coverage artifacts belong in `dkropachev/seastar`
 
 ## API and schema
 
-`cpp_contracts.coverage.bootstrap(inventory_report, synchronization_record,
-*, library=None)` returns `(baseline, created_relative_sidecar_paths)`.
-`check(inventory_report, baseline, *, library=None)` returns current coverage.
-Both use the public inventory and contracts APIs. `CoverageError` reports
-invalid policy inputs; the contract APIs retain their own input exceptions.
+Native Rust coverage and gate helpers live in `contracts-sidecar` and
+`contracts-gate` (`rust/crates/contracts-gate`), exposed via `contracts backlog`,
+`contracts check --trusted-baseline`, and `contracts gate --all-profiles`.
 
 Schema 1 baselines have kind `annotation-baseline`, synchronization provenance,
 source revision/dirty state, scope, source files, profiles and function entries.
@@ -102,6 +98,8 @@ status and current review/proof input fingerprints. They do not accept stored
 proof success or reuse a past successful result. Backend evidence must match
 these fingerprints and independently discharge its obligations.
 
-Run `python3 -m unittest discover -s tests -p test_coverage.py -v` in the pinned
-environment. Fixtures perform actual inventory, scaffold and lint, then mutate
-source, annotations, models, proof files, profile visibility and scope.
+Run the native Rust coverage and gate tests:
+
+```sh
+cargo test --manifest-path rust/Cargo.toml --locked -p contracts-sidecar -p contracts-gate
+```

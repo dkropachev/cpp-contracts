@@ -74,7 +74,7 @@ pub enum Commands {
     /// Initialize contracts.toml, contracts/boundaries.toml, and CI workflow
     Init(InitArgs),
 
-    /// Validate, audit, diff, or convert trust/impossibility boundary registries (#211-#219)
+    /// Validate, audit, or diff trust/impossibility boundary registries (#211-#219)
     Boundaries(BoundariesArgs),
 
     /// Validate a sealed run directory and render table/Markdown/JSON/SARIF reports
@@ -82,6 +82,9 @@ pub enum Commands {
 
     /// Diagnose contracts.toml, host toolchain versions, and container delegation
     Doctor(DoctorArgs),
+
+    /// Run Seastar C++ pilot, core-suite, coverage, and embedded asset checks.
+    Seastar(contracts_seastar::cli::Args),
 
     /// Run or gate the Scylla Rust driver contract suites.
     #[cfg(target_os = "linux")]
@@ -191,28 +194,25 @@ pub enum BoundariesCommand {
         #[arg(long)]
         no_path_check: bool,
     },
-
-    /// Convert a legacy JSON boundary registry into canonical boundaries.toml
-    Convert {
-        /// Input JSON boundary registry
-        #[arg(long)]
-        input: PathBuf,
-
-        /// Output TOML file path (writes atomically, refusing symlinks)
-        #[arg(long)]
-        output: PathBuf,
-
-        /// Skip on-disk source path existence verification
-        #[arg(long)]
-        no_path_check: bool,
-    },
 }
 
 #[derive(Debug, Args)]
 pub struct ReportArgs {
     /// Path to a sealed contract run directory containing run.json
     #[arg(long)]
-    pub run: PathBuf,
+    pub run: Option<PathBuf>,
+
+    /// Require the run or combined reports to be in completed state
+    #[arg(long)]
+    pub require_completed: bool,
+
+    /// Require the run or combined reports to have succeeded (implies --require-completed)
+    #[arg(long)]
+    pub require_success: bool,
+
+    /// Combine and validate one or more schema-1 report JSON files fail-closed
+    #[arg(long, num_args = 1..)]
+    pub combine: Vec<PathBuf>,
 
     /// Output format override (human, table, markdown, json, sarif)
     #[arg(long, value_enum)]
@@ -354,6 +354,14 @@ pub struct CheckArgs {
     /// Explicit path to libclang.so for live parse checks
     #[arg(long)]
     pub libclang: Option<PathBuf>,
+
+    /// Pin and verify zero-regression coverage against an immutable Git baseline (`<40-hex-git-sha>:<repo-rel-path>`)
+    #[arg(long, value_name = "GIT_SHA:PATH")]
+    pub trusted_baseline: Option<String>,
+
+    /// Optional sealed AnnotationSession directory to verify against live source and sidecar files
+    #[arg(long)]
+    pub session_dir: Option<PathBuf>,
 
     /// Output format override (human, json, markdown, sarif)
     #[arg(long, value_enum)]

@@ -8,6 +8,8 @@ pub mod error;
 pub mod runner;
 pub mod widening;
 
+pub use contracts_verify;
+
 pub use budgets::{
     evaluate_budgets, evaluate_incremental_only_budget, peak_rss_kib, BudgetCheckItem,
     BudgetEvaluation, BudgetSummary, BudgetThresholds, PhaseTelemetry, BUDGET_REPORT_KIND,
@@ -15,10 +17,11 @@ pub use budgets::{
 };
 pub use bundle::{
     compare_clean_and_incremental, export_replay_bundle, export_replay_bundle_from_run,
-    inspect_replay_bundle, load_replay_bundle, replay_bundle, BundleInspection, BundleManifest,
-    BundledFileRecord, BundledFileRole, BundledProfileConfig, BundledTargetVerdict,
-    EquivalenceMismatch, EquivalenceReport, ReplayOptions, ReplayReport, ToolchainIdentity,
-    BUNDLE_MANIFEST_FILENAME, REPLAY_BUNDLE_KIND, REPLAY_BUNDLE_SCHEMA_VERSION,
+    inspect_replay_bundle, load_replay_bundle, replay_bundle, verify_incremental_equivalence,
+    BundleInspection, BundleManifest, BundledFileRecord, BundledFileRole, BundledProfileConfig,
+    BundledTargetVerdict, EquivalenceMismatch, EquivalenceReport, IncrementalEquivalenceReport,
+    ReplayOptions, ReplayReport, ToolchainIdentity, BUNDLE_MANIFEST_FILENAME,
+    INCREMENTAL_EQUIVALENCE_REPORT_KIND, REPLAY_BUNDLE_KIND, REPLAY_BUNDLE_SCHEMA_VERSION,
 };
 pub use cache::{
     parse_proof_input_key_hex, validate_required_check_receipts, validate_strategy, CacheEntry,
@@ -27,8 +30,13 @@ pub use cache::{
 };
 pub use error::IncrementalError;
 pub use runner::{
-    default_source_contract_check, run_incremental_pass, IncrementalPassConfig,
-    IncrementalPassResult, TargetCheckOutput, DEFAULT_PROGRESS_PREMISES,
+    build_verification_target_from_closure, contracts_verify_source_check,
+    default_source_contract_check, run_and_verify_incremental_equivalence, run_incremental_pass,
+    run_incremental_pass_parallel, run_targets_incremental_parallel,
+    target_check_output_from_verdict, verify_equivalence_with_contracts_verify,
+    verify_targets_with_contracts_verify, verify_with_contracts_verify,
+    verify_with_contracts_verify_custom, DirectTargetPassConfig, IncrementalPassConfig,
+    IncrementalPassResult, TargetCheckOutput, TargetLanguage, DEFAULT_PROGRESS_PREMISES,
 };
 pub use widening::{
     compute_profile_dependencies, compute_profile_dependencies_from_pinned,

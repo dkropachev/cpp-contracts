@@ -63,7 +63,7 @@ Terminal states have no outgoing program operations.
 
 ## Replay
 
-Run `python3 -m unittest -v tests.test_rust_waker` in the pinned proof
+Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-verify -p contracts-scylla` in the pinned proof
 image. Outside the image the kernel test skips when AnTT is unavailable.
 `check_waker` reports compiler block paths and diagnostic cycles, including
 source mutations that drop the wake or retain an obsolete registration.

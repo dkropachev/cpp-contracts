@@ -28,7 +28,6 @@ use contracts_exec::{
 };
 use contracts_schema::{sha256_bytes, AnnotationStatus, BoundaryVerdict, ProofStatus, ProjectLanguage};
 use std::collections::BTreeMap;
-use std::path::Path;
 
 const X86_64_DL: &str =
     "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128";
@@ -38,29 +37,12 @@ const X86_64_DL: &str =
 // ---------------------------------------------------------------------------
 
 #[test]
-fn packaged_exec_antt_manifest_and_python_parity() {
+fn packaged_exec_antt_manifest_is_self_contained_and_constructive() {
     let digests = verify_embedded_exec_manifest().expect("embedded exec .antt manifest must verify");
     assert_eq!(digests.len(), 9);
-
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .and_then(Path::parent)
-        .and_then(Path::parent)
-        .expect("workspace root");
-
     for lib in all_packaged_exec_libraries() {
-        let py_path = repo_root.join(lib.python_reference_path);
-        assert!(
-            py_path.is_file(),
-            "missing Python reference .antt file `{}`",
-            py_path.display()
-        );
-        let py_content = std::fs::read_to_string(&py_path).expect("read python .antt");
-        assert_eq!(
-            lib.content, py_content,
-            "byte-for-byte parity mismatch for packaged exec library `{}`",
-            lib.id
-        );
+        assert!(!lib.content.is_empty(), "empty embedded library `{}`", lib.id);
+        assert_eq!(digests[lib.id], sha256_bytes(lib.content.as_bytes()));
     }
 }
 

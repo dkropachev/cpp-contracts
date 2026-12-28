@@ -6,7 +6,7 @@ deferred-action caller components with AnTT and both kernels. Their MIR
 correspondence and source-linked outcomes remain unproved. A scalar probe does not demonstrate gate
 state, ownership, cleanup, cancellation, futures, coroutines or shard transfer.
 
-`cpp_contracts.suites.run_suite` invokes the shared `verification.verify` API on
+`contracts-verify` / `contracts-seastar` (`contracts verify --suite` and `contracts seastar suite`) invokes the shared verification engine on
 fresh actual C++ inputs. It has no historical-report or handwritten-program
 input and does not implement another extractor, model, parser or checker. A
 concrete installed strategy uses the shared strategy protocol. Full verification
@@ -181,7 +181,7 @@ remain required.
 
 ### Borrowed declaration paths
 
-`cpp_contracts.lifetime.borrowed_paths.observe_borrowed_path` checks a path
+The borrowed declaration path checker in `contracts-frontend-cpp` checks a path
 in a reviewed map of concrete record declarations. Supply the canonical
 receiver ID, method ID, original parsed buffers, an independent record-map
 digest and the ordered edges. A base edge uses the canonical base record ID.

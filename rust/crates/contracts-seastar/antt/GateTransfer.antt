@@ -1,0 +1,78 @@
+-- In the empty case set_value writes the local state before get_future.
+-- With outstanding entries it writes the moved future on the last leave.
+-- Standalone transfer examples start with an empty destination.
+-- The constructed caller below provides this fact from its own lifetime.
+abbrev empty_slot : (ℕ → ℕ) → (ℕ → ℕ)
+empty_slot m = put (control m 0) 89 0
+
+abbrev attached_move : Code
+attached_move = sequence transfer_attach transfer_move
+
+abbrev local_signal : Code
+local_signal = sequence transfer_birth (sequence transfer_signal attached_move)
+
+abbrev last_signal : Code
+last_signal = sequence transfer_birth (sequence attached_move transfer_signal)
+
+abbrev LinkedResult : (ℕ → ℕ) → Type 0
+LinkedResult m = (m 0 ≡ 0) × (m 66 ≡ 1) × (m 67 ≡ 1) × (m 68 ≡ 1) × (m 69 ≡ 0) ×
+    (m 70 ≡ 3) × (m 71 ≡ 1) × (m 72 ≡ 1) × (m 73 ≡ 1) ×
+    (m 74 ≡ 0) × (m 75 ≡ 0) × (m 76 ≡ 0) × BothOrders m
+
+pub before_transfer : (m : ℕ → ℕ) →
+    LinkedResult (exec local_signal (empty_slot m))
+before_transfer m =
+    (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+     (((refl, refl, refl, refl, refl), refl, refl, refl),
+      ((refl, refl, refl, refl, refl), refl, refl, refl)))
+
+pub after_transfer : (m : ℕ → ℕ) →
+    LinkedResult (exec last_signal (empty_slot m))
+after_transfer m =
+    (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+     (((refl, refl, refl, refl, refl), refl, refl, refl),
+      ((refl, refl, refl, refl, refl), refl, refl, refl)))
+
+pub once_only : (m : ℕ → ℕ) →
+    exec transfer_signal (exec last_signal (empty_slot m)) 0 ≡ 5
+once_only m = refl
+
+abbrev order : ℕ → Code
+order zero = local_signal
+order (suc _) = last_signal
+
+abbrev replay : ℕ → (ℕ → ℕ) → ℕ → ℕ → (ℕ → ℕ)
+replay n m h r = cond (eqb h 1 && eqb r 1) (exec (order n) (empty_slot m)) (control m 7)
+
+abbrev transfers : ℕ → (ℕ → ℕ) → (ℕ → ℕ)
+transfers n m = replay n m (m 65) (m 64)
+
+pub replay_ready : (n : ℕ) (m : ℕ → ℕ) → Ready m → LinkedResult (transfers n m)
+replay_ready n m p =
+    let selected : transfers n m ≡ exec (order n) (empty_slot m) =
+          ap (λ h. replay n m h (m 64)) p.4 ∙ ap (replay n m 1) p.3
+    in subst LinkedResult (sym selected) (steps n)
+  where
+    steps : (i : ℕ) → LinkedResult (exec (order i) (empty_slot m))
+    steps zero = before_transfer m
+    steps (suc _) = after_transfer m
+
+pub transferred_drain : (f : ℕ → ℕ) (n : ℕ) → n < W →
+    LinkedResult (transfers n (drain n (exec cpp_close (state f n 0))))
+transferred_drain f n lt =
+    replay_ready n (drain n (exec cpp_close (state f n 0))) (drain_all f n lt)
+
+pub moved_pending : (m : ℕ → ℕ) →
+    let waiting = exec (sequence transfer_birth attached_move) (empty_slot m) in
+    (waiting 0 ≡ 0) × (waiting 70 ≡ 1) × (waiting 73 ≡ 0) ×
+    (waiting 68 ≡ 1) × (waiting 75 ≡ 0) × (waiting 76 ≡ 0) ×
+    (exec consume_get waiting 0 ≡ 7)
+moved_pending m = (refl, refl, refl, refl, refl, refl, refl)
+
+pub installed_promise : (m : ℕ → ℕ) →
+    let p = exec transfer_birth (empty_slot m) in
+    (p 0 ≡ 0) × (p 67 ≡ 0) × (p 68 ≡ 2) × (p 69 ≡ 0) × (p 71 ≡ 1) × (p 74 ≡ 1) ×
+    (p 79 ≡ 0) × (p 81 ≡ 0) × (p 82 ≡ 0) × (p 84 ≡ 0) × (p 86 ≡ 0) ×
+    (p 87 ≡ 0) × (p 88 ≡ 0) × (p 89 ≡ 1)
+installed_promise m =
+    (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl)

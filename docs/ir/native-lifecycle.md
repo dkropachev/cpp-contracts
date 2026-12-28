@@ -17,13 +17,9 @@ unions, virtual records, multiple/prospective destructors, missing bodies and
 ambiguous joins are rejected. Version 1 requires one observing TU per resulting
 native definition; it rejects a repeated definition across contexts.
 
-The public helper is:
-
-```python
-definitions = capture_lifecycle_definitions(
-    clang, tu, source, verified_source_context, owners=(selected_constructor_id,)
-)
-```
+The native Rust helper in `contracts-frontend-cpp` (`capture_lifecycle_definitions`)
+takes the active libclang translation unit, source context, and explicit
+`owners` canonical constructor IDs.
 
 Each `NativeLifecycleDefinition` contains a stable serializable `descriptor`, a
 separately sealed `capture_receipt`, and the genuine live specialization
@@ -78,14 +74,8 @@ document to every stable descriptor ID/fingerprint from the observing context.
 seals and input/context/producer binding. These seals detect mutations; they are
 not signatures or independent compiler proofs.
 
-Lifecycle extraction requires an explicit caller-owned empty receipt list:
-
-```python
-receipts = []
-report = extract_ir(..., selected_definitions=selected,
-                    native_lifecycle_owners=owners,
-                    native_lifecycle_receipts=receipts)
-```
+Lifecycle extraction requires an explicit caller-owned empty receipt sink
+passed alongside `selected_definitions` and `native_lifecycle_owners`.
 
 Persist `receipts` beside the semantic IR as separate evidence. There is one
 full-document receipt per observing context, shared by its returned definitions.
@@ -95,13 +85,9 @@ non-list or nonempty sinks are rejected when this new opt-in path is requested.
 
 ## Explicit semantic admission
 
-An extension can override:
-
-```python
-def lower_native(self, native_definition, *, owner_type):
-    # Explicit versioned language rules return (parameters, result_type, body).
-    ...
-```
+An extension implements the native lifecycle lowering hook
+(`lower_native(native_definition, owner_type) -> (parameters, result_type, body)`)
+in `contracts-frontend-cpp` to admit explicit versioned language rules.
 
 Before either ordinary CAPI lowering or the native hook,
 `self.native_lifecycle_definitions` contains the same sealed descriptor tuple.

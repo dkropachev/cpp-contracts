@@ -1,0 +1,283 @@
+-- 90 names the optional union storage, 89 its active promise alternative,
+-- and 71 the live promise base. None follows from the engagement bit alone.
+abbrev storage : (ℕ → ℕ) → (ℕ → ℕ)
+storage m = put m 90 1
+
+abbrev attached_one : (ℕ → ℕ) → (ℕ → ℕ)
+attached_one m = storage (returned_view m 1 1)
+
+pub slot_unstored : (m : ℕ → ℕ) (n : ℕ) →
+    let g = vacant (put m 90 0) n in exec slot_close g ≡ control g 5
+slot_unstored m n = refl
+
+pub slot_access : (f : ℕ → ℕ) →
+    let m = attached_one f in
+    (exec slot_signal (put m 56 0) 0 ≡ 5) ×
+    (exec slot_signal (put m 90 0) 0 ≡ 5) ×
+    (exec slot_signal (put m 89 0) 0 ≡ 5) ×
+    (exec slot_signal (put m 71 0) 0 ≡ 5)
+slot_access f = (refl, refl, refl, refl)
+
+pub slot_null : (f : ℕ → ℕ) →
+    let m = put (put (put (attached_one f) 68 0) 67 0) 75 0 in
+    exec slot_signal m ≡ m
+slot_null f = refl
+
+-- A non-null task can redirect the state to continuation-owned storage.
+-- Refuse this case before writing to any of the three known targets.
+pub slot_task : (f : ℕ → ℕ) →
+    let m = put (attached_one f) 69 1 in
+    (exec slot_signal m 0 ≡ 7) × (exec slot_signal m 76 ≡ 1)
+slot_task f = (refl, refl)
+
+pub slot_stale : (f : ℕ → ℕ) →
+    let m = attached_one f in
+    (exec slot_signal (put m 75 0) 0 ≡ 5) × (exec slot_signal (put m 68 5) 0 ≡ 5) ×
+    (exec slot_signal (exec slot_signal m) 0 ≡ 5)
+slot_stale f = (refl, refl, refl)
+
+-- Empty close constructs the ready state locally. Busy close transfers
+-- a pending state to the original future without running set_value.
+pub slot_empty : (m : ℕ → ℕ) →
+    exec slot_close (vacant (storage m) 0) ≡ exec direct_close (vacant (storage m) 0)
+slot_empty m = refl
+
+abbrev attached_tail : Code
+attached_tail = sequence
+    (sequence (assertion (equal (cell (literal 56)) (literal 1)))
+     (sequence (assertion (equal (cell (literal 90)) (literal 1)))
+      (sequence (assertion (equal (cell (literal 89)) (literal 1)))
+                (assertion (equal (cell (literal 71)) (literal 1))))))
+    (sequence transfer_attach (finish 1 (cell (literal 67)) (literal 0)))
+
+abbrev slot_branch : (ℕ → ℕ) → Bool → (ℕ → ℕ)
+slot_branch m b = resume_call (cond b (exec slot_signal m) m) attached_tail
+
+pub slot_busy : (m : ℕ → ℕ) (n : ℕ) →
+    let g = vacant (storage m) (suc n) in exec slot_close g ≡ exec direct_close g
+slot_busy m n =
+    let init = exec transfer_birth (vacant (storage m) (suc n)) in
+    let g = put init 56 (init 89) in
+    ap (slot_branch g) (busy_test n) ∙ sym (ap (close_before_move g) (busy_test n))
+
+pub slot_equivalent : (m : ℕ → ℕ) (n : ℕ) → m 90 ≡ 1 →
+    exec slot_close (vacant m n) ≡ exec direct_close (vacant m n)
+slot_equivalent m zero live =
+    subst (λ g. exec slot_close (vacant g 0) ≡ exec direct_close (vacant g 0))
+        (sym (expose m 90 1 live)) (slot_empty m)
+slot_equivalent m (suc n) live =
+    subst (λ g. exec slot_close (vacant g (suc n)) ≡ exec direct_close (vacant g (suc n)))
+        (sym (expose m 90 1 live)) (slot_busy m n)
+
+-- Carry the actual count out of the borrowed projection. A successful
+-- prefix returns directly. Only the designated call boundary may resume.
+abbrev resume_slot : (ℕ → ℕ) → ℕ → ℕ → (ℕ → ℕ)
+resume_slot m status count =
+    let next = released m count in
+    cond (eqb status 7) (finish_leave (exec slot_signal next))
+        (cond (eqb status 1) (ret next 0) (control m status))
+
+abbrev slot_leave : (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ)
+slot_leave f m =
+    let step = release_from f m in resume_slot m (step 0) (step 12)
+
+pub slot_partial : (f m : ℕ → ℕ) (n : ℕ) → suc (suc n) < W →
+    m 16 ≡ suc (suc n) → m 56 ≡ 1 → slot_leave f m ≡ leave_attached m
+slot_partial f m n lt count tag =
+    let step = release_continue f m n lt count tag in
+    let next = released m (suc n) in
+    ap (λ t. resume_slot m t (release_from f m 12)) step.0
+    ∙ ap (λ k. ret (released m k) 0) step.1
+    ∙ sym (ap (λ k. exec release_tail (released m k))
+             (ap (λ k. (k + W - 1) % W) count ∙ decrement (suc n) lt)
+           ∙ ap (return_release next) (busy_test n))
+
+pub slot_last : (f m : ℕ → ℕ) → m 16 ≡ 1 → m 56 ≡ 1 →
+    slot_leave f m ≡ finish_leave (exec slot_signal (released m 0))
+slot_last f m count tag =
+    let step = release_cut f m count tag in
+    ap (λ t. resume_slot m t (release_from f m 12)) step.0
+    ∙ ap (λ k. finish_leave (exec slot_signal (released m k))) step.1
+
+pub slot_original : (f g m : ℕ → ℕ) → m 90 ≡ 1 → Attached g m 1 1 →
+    slot_leave f m ≡ leave_attached m
+slot_original f g m live p =
+    let expose_state = returned_equal g m 1 1 p ∙ expose (returned_view m 1 1) 90 1 live in
+    slot_last f m p.0 p.1 ∙ subst
+       (λ v. finish_leave (exec slot_signal (put v 16 0)) ≡ exec direct_leave v)
+       (sym expose_state) refl
+
+pub slot_moved : (f g m : ℕ → ℕ) → m 90 ≡ 1 → Suspended g m 1 →
+    slot_leave f m ≡ exec direct_leave m
+slot_moved f g m live p =
+    let expose_state = view_equal g m 1 p ∙ expose (pending_view m 1) 90 1 live in
+    slot_last f m p.1 p.2
+    ∙ sym (ap (λ v. finish_leave (exec slot_signal (put v 16 0))) (expose m 0 0 p.0))
+    ∙ subst (λ v. finish_leave (exec slot_signal (put v 16 0)) ≡ exec direct_leave v)
+       (sym expose_state) refl
+
+-- Replay every release, threading its full output into the next call.
+abbrev hold_original : (ℕ → ℕ) → ℕ → (ℕ → ℕ) → (ℕ → ℕ)
+hold_original f zero m = m
+hold_original f (suc n) m = hold_original f n (slot_leave f m)
+
+abbrev hold_moved : (ℕ → ℕ) → ℕ → (ℕ → ℕ) → (ℕ → ℕ)
+hold_moved f zero m = m
+hold_moved f (suc n) m = hold_moved f n (resume_release (slot_leave f m))
+
+pub slot_releases : (f g m : ℕ → ℕ) (n : ℕ) → g 90 ≡ 1 → suc n < W →
+    Attached g m (suc n) 1 → hold_original f (suc n) m ≡ delay_move (suc n) m
+slot_releases f g m zero live lt p = slot_original f g m (p.11.4 ∙ live) p
+slot_releases f g m (suc n) live lt p =
+    ap (hold_original f (suc n)) (slot_partial f m n lt p.0 p.1)
+    ∙ slot_releases f g (leave_attached m) n live omega (returned_partial g m n lt p).1
+
+pub slot_matching : (f g m : ℕ → ℕ) (n : ℕ) → g 90 ≡ 1 → suc n < W →
+    Suspended g m (suc n) → hold_moved f (suc n) m ≡ matching (suc n) m
+slot_matching f g m zero live lt p = ap resume_release (slot_moved f g m (p.16.4 ∙ live) p)
+slot_matching f g m (suc n) live lt p =
+    let step = slot_partial f m n lt p.1 p.2 ∙ sym (ap (exec direct_leave) (expose m 0 0 p.0)) in
+    ap (λ v. hold_moved f (suc n) (resume_release v)) step
+    ∙ slot_matching f g (release_one m) n live omega (direct_partial g m n lt p)
+
+abbrev BothSignals : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → (ℕ → ℕ) → Type 0
+BothSignals f g n m =
+    Drained g (exec transfer_move (control (hold_original f n m) 0)) ×
+    Drained g (hold_moved f n (move_returned m))
+
+pub slot_direct : (f g : ℕ → ℕ) (n : ℕ) → g 90 ≡ 1 → n < W →
+    BothSignals f g n (exec direct_close (vacant g n))
+slot_direct f g zero live lt = (returned_cleanup g (exec direct_close (vacant g 0)) (returned_empty g).3,
+                               direct_empty g)
+slot_direct f g (suc n) live lt =
+    let m = exec direct_close (vacant g (suc n)) in
+    let late = slot_releases f g m n live lt (returned_busy g n).3 in
+    let early = slot_matching f g (move_returned m) n live lt (direct_busy g n) in
+    (subst (λ v. Drained g (exec transfer_move (control v 0))) (sym late)
+           (returned_cleanup g (delay_move (suc n) m) (returned_ready g (suc n) lt)),
+     subst (Drained g) (sym early) (direct_drain g (suc n) lt))
+
+-- The caller supplies live storage by construction, including for empty
+-- close. Both ways of moving the original handle include both cleanups.
+pub slot_caller : (f g : ℕ → ℕ) (s n : ℕ) → n < W →
+    let gate = repeated n (before_read g s) in
+    BothSignals f gate n (exec slot_close (control gate 0))
+slot_caller f g s n lt =
+    let gate = repeated n (before_read g s) in
+    let p = (guarded_prefix g s n lt).0 in
+    let step = ap (exec slot_close) (prepare_close gate s n p) ∙ slot_equivalent gate n p.6 in
+    subst (BothSignals f gate n) (sym step) (slot_direct f gate n p.6 lt)
+
+-- Destroying a pending handle removes both links. The promise is still
+-- installed and the closed gate still needs its matching releases.
+abbrev Dropped : (ℕ → ℕ) → ℕ → Type 0
+Dropped m n = (m 16 ≡ n) × (m 56 ≡ 1) × (m 67 ≡ 0) × (m 68 ≡ 0) ×
+    (m 69 ≡ 0) × (m 71 ≡ 1) × (m 74 ≡ 0) × (m 77 ≡ 0) × (m 89 ≡ 1) × (m 90 ≡ 1)
+
+abbrev lose_original : (ℕ → ℕ) → (ℕ → ℕ)
+lose_original m = exec drop_original (control m 0)
+
+abbrev lose_moved : (ℕ → ℕ) → (ℕ → ℕ)
+lose_moved m = exec (sequence drop_moved consume_detached) m
+
+pub drop_attached : (g m : ℕ → ℕ) (n : ℕ) → m 90 ≡ 1 → Attached g m n 1 →
+    (lose_original m 0 ≡ 0) × (lose_original m 75 ≡ 0) × Dropped (lose_original m) n
+drop_attached g m n live p =
+    subst (λ v. (exec drop_original v 0 ≡ 0) × (exec drop_original v 75 ≡ 0) × Dropped (exec drop_original v) n)
+          (sym (returned_equal g m n 1 p))
+          (refl, refl, (refl, refl, refl, refl, refl, refl, refl, refl, refl, live))
+
+pub drop_destination : (g m : ℕ → ℕ) (n : ℕ) → m 90 ≡ 1 → Suspended g m n →
+    (lose_moved m 0 ≡ 0) × (lose_moved m 66 ≡ 0) × (lose_moved m 72 ≡ 0) × Dropped (lose_moved m) n
+drop_destination g m n live p =
+    subst (λ v. (lose_moved v 0 ≡ 0) × (lose_moved v 66 ≡ 0) × (lose_moved v 72 ≡ 0) × Dropped (lose_moved v) n)
+          (sym (view_equal g m n p))
+          (refl, refl, refl, (refl, refl, refl, refl, refl, refl, refl, refl, refl, live))
+
+abbrev drop_view : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+drop_view m n =
+    let gate = put (put m 16 n) 56 1 in
+    let detached = put (put (put gate 67 0) 68 0) 69 0 in
+    storage (put (put (put (put detached 71 1) 74 0) 77 0) 89 1)
+
+pub drop_equal : (m : ℕ → ℕ) (n : ℕ) → Dropped m n → m ≡ drop_view m n
+drop_equal m n p =
+    let m1 = put m 16 n in
+    let m2 = put m1 56 1 in
+    let m3 = put m2 67 0 in
+    let m4 = put m3 68 0 in
+    let m5 = put m4 69 0 in
+    let m6 = put m5 71 1 in
+    let m7 = put m6 74 0 in
+    let m8 = put m7 77 0 in
+    let m9 = put m8 89 1 in
+    expose m 16 n p.0 ∙ expose m1 56 1 p.1 ∙ expose m2 67 0 p.2
+    ∙ expose m3 68 0 p.3 ∙ expose m4 69 0 p.4 ∙ expose m5 71 1 p.5
+    ∙ expose m6 74 0 p.6 ∙ expose m7 77 0 p.7 ∙ expose m8 89 1 p.8 ∙ expose m9 90 1 p.9
+
+pub drop_step : (f m : ℕ → ℕ) (n : ℕ) → suc n < W → Dropped m (suc n) →
+    slot_leave f m ≡ ret (released m n) 0
+drop_step f m zero lt p =
+    slot_last f m p.0 p.1 ∙ subst (λ v. finish_leave (exec slot_signal (released v 0)) ≡ ret (released v 0) 0)
+                                   (sym (drop_equal m 1 p)) refl
+drop_step f m (suc n) lt p =
+    let step = release_continue f m n lt p.0 p.1 in
+    ap (λ t. resume_slot m t (release_from f m 12)) step.0 ∙ ap (λ k. ret (released m k) 0) step.1
+
+pub drop_releases : (f m : ℕ → ℕ) (n : ℕ) → suc n < W → Dropped m (suc n) →
+    let last = hold_original f (suc n) m in (last 0 ≡ 1) × Dropped last 0
+drop_releases f m zero lt p =
+    subst (λ v. (v 0 ≡ 1) × Dropped v 0) (sym (drop_step f m 0 lt p))
+        (refl, (refl, p.1, p.2, p.3, p.4, p.5, p.6, p.7, p.8, p.9))
+drop_releases f m (suc n) lt p =
+    let next = subst (λ v. Dropped v (suc n)) (sym (drop_step f m (suc n) lt p))
+                (refl, p.1, p.2, p.3, p.4, p.5, p.6, p.7, p.8, p.9) in
+    drop_releases f (slot_leave f m) n omega next
+
+abbrev EndedSlot : (ℕ → ℕ) → Type 0
+EndedSlot m =
+    let end = exec closed_destroy (control m 0) in
+    (end 0 ≡ 0) × (end 4 ≡ 4) × (end 7 ≡ 0) × (end 56 ≡ 0) ×
+    (end 71 ≡ 0) × (end 89 ≡ 0) × (end 90 ≡ 0)
+
+pub drop_end : (m : ℕ → ℕ) → Dropped m 0 → EndedSlot m
+drop_end m p = subst EndedSlot (sym (drop_equal m 0 p)) (refl, refl, refl, refl, refl, refl, refl)
+
+-- Take any prefix of matching releases while at least one entry remains.
+pub slot_before_drop : (f g m : ℕ → ℕ) (k n : ℕ) → suc (outstanding k n) < W →
+    Attached g m (suc (outstanding k n)) 1 → Attached g (hold_original f k m) (suc n) 1
+slot_before_drop f g m zero n lt p = p
+slot_before_drop f g m (suc k) n lt p =
+    let after = subst (λ v. Attached g v (suc (outstanding k n)) 1)
+        (sym (slot_partial f m (outstanding k n) lt p.0 p.1))
+        (returned_partial g m (outstanding k n) lt p).1 in
+    slot_before_drop f g (slot_leave f m) k n omega after
+
+abbrev DropOrders : (ℕ → ℕ) → ℕ → (ℕ → ℕ) → Type 0
+DropOrders f n m =
+    EndedSlot (hold_original f (suc n) (lose_original m)) ×
+    EndedSlot (hold_original f (suc n) (lose_moved (exec transfer_move (control m 0))))
+
+pub drop_both : (f g m : ℕ → ℕ) (n : ℕ) → g 90 ≡ 1 → suc n < W → Attached g m (suc n) 1 →
+    DropOrders f n m
+drop_both f g m n live lt p =
+    let moved = exec transfer_move (control m 0) in
+    let q = returned_move g m n p in
+    let first = drop_attached g m (suc n) (p.11.4 ∙ live) p in
+    let second = drop_destination g moved (suc n) (q.16.4 ∙ live) q in
+    (drop_end (hold_original f (suc n) (lose_original m)) (drop_releases f (lose_original m) n lt first.2).1,
+     drop_end (hold_original f (suc n) (lose_moved moved)) (drop_releases f (lose_moved moved) n lt second.3).1)
+
+pub drop_caller : (f g : ℕ → ℕ) (s k n : ℕ) → suc (outstanding k n) < W →
+    let gate = repeated (suc (outstanding k n)) (before_read g s) in
+    let result = exec slot_close (control gate 0) in
+    DropOrders f n (hold_original f k result)
+drop_caller f g s k n lt =
+    let total = suc (outstanding k n) in
+    let gate = repeated total (before_read g s) in
+    let result = exec slot_close (control gate 0) in
+    let p = (guarded_prefix g s total lt).0 in
+    let step = ap (exec slot_close) (prepare_close gate s total p) ∙ slot_equivalent gate total p.6 in
+    let attached = subst (λ v. Attached gate v total 1) (sym step) (returned_busy gate (outstanding k n)).3 in
+    let remaining = (returned_prefix gate result k n lt attached).0 in
+    drop_both f gate (hold_original f k result) n p.6 remaining (slot_before_drop f gate result k n lt attached)

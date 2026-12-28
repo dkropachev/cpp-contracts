@@ -91,6 +91,7 @@ fn validate_domain_obligation_match(
 ) -> Result<(), VerifyError> {
     let expected = match obligation {
         ObligationSpec::RawAdversarial { .. } => return Ok(()),
+        ObligationSpec::SharedScalarUnit { .. } => VerificationDomain::Scalar,
         ObligationSpec::ScalarEval { .. } => VerificationDomain::Scalar,
         ObligationSpec::StructuredDowncast { .. } => VerificationDomain::Structured,
         ObligationSpec::CollectionHandle { .. } => VerificationDomain::Collections,
@@ -129,6 +130,11 @@ fn validate_domain_obligation_match(
 pub fn emit_antt_project(target: &VerificationTarget) -> Result<AnTTProjectInput, VerifyError> {
     validate_domain_obligation_match(target.domain, &target.obligation)?;
     match &target.obligation {
+        ObligationSpec::SharedScalarUnit { unit } => {
+            let artifacts = crate::shared_scalar::generate_shared_scalar_artifacts(unit)?;
+            Ok(artifacts.project)
+        }
+
         ObligationSpec::ScalarEval {
             expr,
             env_default,

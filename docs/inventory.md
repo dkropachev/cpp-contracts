@@ -6,9 +6,9 @@ profile visibility and invalidation inputs. It does not check contracts or prove
 any property of the program.
 
 Use the environment from [environment/README.md](../environment/README.md).
-No third-party Python module is required. `libclang.so` and the matching
-`clang++` driver must match `environment/toolchain.lock.json`; set
-`LIBCLANG_LIBRARY` and, if needed, `CLANGXX` to their paths.
+`libclang.so` and the matching `clang++` driver must match
+`environment/toolchain.lock.json`; set `LIBCLANG_LIBRARY` and, if needed,
+`CLANGXX` to their paths.
 
 ## Run
 
@@ -46,24 +46,16 @@ implementation affect fingerprints. Review generated binding updates
 before reusing any contract assessment.
 
 ```sh
-python3 -m cpp_contracts.inventory \
-  --source-root /source \
+contracts --root /source inventory \
   --compilation-database /source/build/compile_commands.json \
-  --profiles environment/profiles.json \
-  --toolchain-lock environment/toolchain.lock.json \
-  --include-prefix include --include-prefix src \
-  --parse-excluded-translation-units \
-  --output build/inventory.json
+  --profile c++23-dev \
+  --output build/inventory --format json
 ```
 
-Run from this checkout, or put it on `PYTHONPATH`. An optional repeated
-`--profile c++23-dev` selects profiles; all other declared profiles remain
-explicitly `unexamined`. Additional generated/vendor locations can be excluded
-with repeated root-relative `--exclude-prefix` arguments.
-`--parse-excluded-translation-units` explicitly permits generated/test wrapper
-translation units, such as CMake header-check probes, to expose their included
-library headers. Functions in excluded paths still never require annotations.
-Without this option, excluded wrapper translation units remain unexamined.
+Pass `--all-profiles` to inventory every profile declared in `contracts.toml`,
+or `--profile <ID>` to select one profile while keeping all other declared
+profiles explicitly `unexamined`. Pass `--durable` for large multi-profile
+chunked stores.
 
 Exit code 0 means selected profiles were inventoried or explicitly unexamined;
 it is not a whole-library coverage claim. Code 1 means a selected profile is
@@ -106,8 +98,9 @@ those bytes from a matching version string.
 
 `toolchain.native_role_backend` additionally identifies the pinned `clang-query`
 binary, its resolved frontend/runtime library files, the exact query and diagnostic
-serialization commands, and every installed inventory Python module. These bytes
-are checked before and after role capture and enter each profile input fingerprint.
+serialization commands, and the native Rust `contracts-frontend-cpp` crate
+identity. These bytes are checked before and after role capture and enter each
+profile input fingerprint.
 Moving replay logic into a helper therefore does not hide it from invalidation.
 The native diagnostic format is restricted to Clang 22.1.8 and bounded in time and
 output size. Unexpected, truncated, unresolved or ambiguous evidence fails the
@@ -363,34 +356,15 @@ preprocessing, VFS, diagnostics and tools, so bytes cannot change between
 otherwise valid transactions. This mechanism supplies declaration-role evidence,
 not a body, annotation readiness, proof or an expansion of annotation scope.
 
-## Python integration and checks
+## Native Rust integration and checks
 
-`cpp_contracts.inventory.inventory(source_root, compilation_database, profiles,
-toolchain_lock, *, selected_profiles=None, include_prefixes=(".",),
-exclude_prefixes=(), parse_excluded_translation_units=False, library=None)` returns
-the report as Python data.
-`SourceContext`, `canonical_identity` and `compilation_arguments` expose the same
-identity/path/command handling for downstream extraction. `Clang.parse(path,
-arguments)` is a context manager; cursors, types and locations must not outlive
-its translation unit. `Clang.file_contents(handle, path)` reads its parsed
-buffer and `Clang.tokens(cursor, extent=None)` reads actual Clang tokens.
-With `annotate=True`, tokens also expose their raw AST cursors within that TU
-lifetime. `function_cursors(clang, tu, source_context)` yields
-`(cursor, is_lambda)` with the inventory's same traversal and exclusion policy,
-including nested capture-initializer lambdas.
-
-During fresh contract type recovery, the loop walk supplies `function_cursors`
-with up to 4,096 ordered child lists per matched function via `child_replay`.
-The iterator reuses a list only for the identical parent cursor object at the
-front of the deque. If the walks diverge, it discards the remaining lists and
-asks libclang for children. The deque stays within the live translation unit.
-The record and throw-operand walk remains separate.
-
-Run integration fixtures inside the pinned environment:
+The native Rust inventory engine lives in `contracts-frontend-cpp`
+(`rust/crates/contracts-frontend-cpp`) and is invoked via `contracts inventory`.
+Run the Rust inventory integration tests inside the pinned environment:
 
 ```sh
 LIBCLANG_LIBRARY=/usr/local/lib64/libclang.so \
-  python3 -m unittest discover -s tests -v
+  cargo test --manifest-path rust/Cargo.toml --locked -p contracts-frontend-cpp
 ```
 
 The fixtures exercise overloads, constrained templates, explicit specialization,

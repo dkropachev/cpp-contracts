@@ -6,21 +6,16 @@ big-endian u64 on success, and `error` is the entire failure record.
 Cancellation is EOF after dispatch. All three input lengths must differ.
 Choose a single total u64 to u64 leaf and supply a Cargo target directory.
 
-```python
-from cpp_contracts.verification.preservation import verify_preservation
-
-report = verify_preservation(
-    manifest, lock, output, tools, package=package, roots=[leaf],
-    codegen=True, llvm=True, machine=True, target_dir=target,
-    exchange=dict(request=b"read", prefix=b"value", error=b"failure"),
-)
+```sh
+cargo contracts exec x86 --lang rust --profile release --json
+cargo test --manifest-path rust/Cargo.toml --locked -p contracts-exec -p contracts-scylla
 ```
 
-Run `python3 -m unittest tests.test_rust_linkage -v` in the proof image
-with nightly-2026-08-20, rustc-dev and llvm-tools-preview mounted as in
-Rust CI. The test includes a wrong cancellation status that must fail
-elaboration, and mutations of the ABI, a relocation, a linked displacement,
-the stack, a provider and the runtime binding. Some leave smoke runs green.
+Run the workspace tests in the proof image with `nightly-2026-08-20`,
+`rustc-dev`, and `llvm-tools-preview` mounted as in Rust CI. The tests include
+a wrong cancellation status that must fail elaboration, and mutations of the
+ABI, a relocation, a linked displacement, the stack, a provider, and the
+runtime binding. Some leave smoke runs green.
 
 ## What the static result covers
 

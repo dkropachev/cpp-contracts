@@ -1,0 +1,117 @@
+-- The import and both guards come from the extracted receiver. Stop at
+-- the call site. Status 7 cannot be treated as a successful return.
+abbrev release_at : (ℕ → ℕ) → ℕ → ℕ → (ℕ → ℕ)
+release_at f n b = run release_prefix (increment_inputs n b) (control f 0)
+
+abbrev prefix_store : (ℕ → ℕ) → ℕ → ℕ → ℕ → (ℕ → ℕ)
+prefix_store f n b k = put (increment_store f n b) 12 k
+
+abbrev prefix_end : (ℕ → ℕ) → Bool → (ℕ → ℕ)
+prefix_end m last =
+    let stop = put (put (control m 7) 1 0) 3 0 in
+    finish_leave (cond last (cond (truth (m 36)) stop m) m)
+
+pub release_open_last : (f : ℕ → ℕ) →
+    release_at f 1 0 ≡ ret (prefix_store f 1 0 0) 0
+release_open_last f = refl
+
+pub release_partial : (f : ℕ → ℕ) (n b : ℕ) → suc (suc n) < W →
+    release_at f (suc (suc n)) b ≡ ret (prefix_store f (suc (suc n)) b (suc n)) 0
+release_partial f n b lt =
+    let after = prefix_store f (suc (suc n)) b in
+    ap (λ k. prefix_end (after k) (empty_test k)) (decrement (suc n) lt)
+    ∙ ap (prefix_end (after (suc n))) (busy_test n)
+
+pub release_signal : (f : ℕ → ℕ) →
+    let m = release_at f 1 1 in
+    (m 0 ≡ 7) × (m 12 ≡ 0) × (m 36 ≡ 1) × Observes m 0 1
+release_signal f = (refl, refl, refl, (refl, refl, refl, refl))
+
+abbrev damaged_release : (ℕ → ℕ) → ℕ → ℕ → (ℕ → ℕ)
+damaged_release f n i = run release_prefix (put (increment_inputs n 1) i 0) (control f 0)
+
+-- A bad counter blocks the write. A bad optional matters only at zero,
+-- when the count has already been updated.
+pub release_invalid : (f : ℕ → ℕ) →
+    (damaged_release f 2 6 0 ≡ 4) × (damaged_release f 2 6 12 ≡ 2) ×
+    (damaged_release f 1 13 0 ≡ 4) × (damaged_release f 1 13 12 ≡ 0) ×
+    (damaged_release f 2 13 0 ≡ 1) × (damaged_release f 2 13 12 ≡ 1) ×
+    (damaged_release f 1 31 0 ≡ 4) × (damaged_release f 2 31 0 ≡ 1)
+release_invalid f = (refl, refl, refl, refl, refl, refl, refl, refl)
+
+abbrev release_from : (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ)
+release_from f m = release_at f (m 16) (m 56)
+
+abbrev AtSignal : (ℕ → ℕ) → Type 0
+AtSignal m = (m 0 ≡ 7) × (m 12 ≡ 0) × (m 36 ≡ 1) × Observes m 0 1
+
+pub release_cut : (f m : ℕ → ℕ) → m 16 ≡ 1 → m 56 ≡ 1 → AtSignal (release_from f m)
+release_cut f m count tag =
+    let step = ap (λ n. release_at f n (m 56)) count ∙ ap (release_at f 1) tag in
+    subst AtSignal (sym step) (release_signal f)
+
+-- Finishing the signal still needs the separately reviewed promise model.
+pub release_original : (f g m : ℕ → ℕ) → Attached g m 1 1 →
+    AtSignal (release_from f m) × Attached g (leave_attached m) 0 3
+release_original f g m p = (release_cut f m p.0 p.1, (returned_final g m p).1)
+
+pub release_moved : (f g m : ℕ → ℕ) → Suspended g m 1 →
+    AtSignal (release_from f m) × Drained g (release_one m)
+release_moved f g m p = (release_cut f m p.1 p.2, direct_final g m p)
+
+-- The field is unsigned. The positive-count contract is necessary even
+-- when the counter and every subobject are live.
+pub release_underflow : (f : ℕ → ℕ) (b : ℕ) →
+    (release_at f 0 b 0 ≡ 1) × (release_at f 0 b 12 ≡ max_count)
+release_underflow f b = (refl, refl)
+
+abbrev AtPartial : (ℕ → ℕ) → ℕ → Type 0
+AtPartial m n = (m 0 ≡ 1) × (m 12 ≡ n) × (m 36 ≡ 1) × Observes m n 1
+
+pub release_continue : (f m : ℕ → ℕ) (n : ℕ) → suc (suc n) < W →
+    m 16 ≡ suc (suc n) → m 56 ≡ 1 → AtPartial (release_from f m) (suc n)
+release_continue f m n lt count tag =
+    let step = ap (λ k. release_at f k (m 56)) count ∙ ap (release_at f (suc (suc n))) tag
+               ∙ release_partial f n 1 lt in
+    subst (λ v. AtPartial v (suc n)) (sym step) (refl, refl, refl, (refl, refl, refl, refl))
+
+-- Every release before the last must return. The last must reach the
+-- unresolved call with a zero count, whatever the caller's move order.
+abbrev ReleaseTrace : (ℕ → ℕ) → ((ℕ → ℕ) → (ℕ → ℕ)) → ℕ → (ℕ → ℕ) → Type 0
+ReleaseTrace f next zero m = AtSignal (release_from f m)
+ReleaseTrace f next (suc n) m =
+    AtPartial (release_from f m) (suc n) × ReleaseTrace f next n (next m)
+
+pub release_attached_trace : (f g m : ℕ → ℕ) (n : ℕ) → suc n < W → Attached g m (suc n) 1 →
+    ReleaseTrace f leave_attached n m
+release_attached_trace f g m zero lt p = (release_original f g m p).0
+release_attached_trace f g m (suc n) lt p =
+    (release_continue f m n lt p.0 p.1,
+     release_attached_trace f g (leave_attached m) n omega (returned_partial g m n lt p).1)
+
+pub release_moved_trace : (f g m : ℕ → ℕ) (n : ℕ) → suc n < W → Suspended g m (suc n) →
+    ReleaseTrace f release_one n m
+release_moved_trace f g m zero lt p = (release_moved f g m p).0
+release_moved_trace f g m (suc n) lt p =
+    (release_continue f m n lt p.1 p.2,
+     release_moved_trace f g (release_one m) n omega (direct_partial g m n lt p))
+
+pub release_caller : (f g : ℕ → ℕ) (s n : ℕ) → suc n < W →
+    let gate = repeated (suc n) (before_read g s) in
+    let original = exec direct_close (control gate 0) in
+    let moved = move_returned original in
+    ReleaseTrace f leave_attached n original × ReleaseTrace f release_one n moved ×
+    Drained gate (exec transfer_move (control (delay_move (suc n) original) 0)) ×
+    Drained gate (matching (suc n) moved)
+release_caller f g s n lt =
+    let gate = repeated (suc n) (before_read g s) in
+    let original = exec direct_close (control gate 0) in
+    let entered = (guarded_prefix g s (suc n) lt).0 in
+    let prepared = prepare_close gate s (suc n) entered in
+    let attached = subst (λ v. Attached gate (exec direct_close v) (suc n) 1)
+                         (sym prepared) (returned_busy gate n).3 in
+    let moved = subst (λ v. Suspended gate (move_returned (exec direct_close v)) (suc n))
+                      (sym prepared) (direct_busy gate n) in
+    (release_attached_trace f gate original n lt attached,
+     release_moved_trace f gate (move_returned original) n lt moved,
+     (returned_caller g s (suc n) lt).1, constructed_drain g s (suc n) lt)

@@ -5,10 +5,10 @@ All C++ and Rust contract verification components live in
 allowing downstream repositories to install only the crates/binaries required
 for their language and job lane.
 
-See [`docs/compatibility.json`](compatibility.json) for the machine-readable
-supported version matrix, [`docs/cli.md`](cli.md) for the full CLI reference,
-and [`docs/contracts-toml.md`](contracts-toml.md) for `contracts.toml` and
-`contracts/boundaries.toml`.
+See [`environment/toolchain.lock.json`](../environment/toolchain.lock.json) for
+the pinned proof toolchain versions, [`docs/cli.md`](cli.md) for the full CLI
+reference, and [`docs/contracts-toml.md`](contracts-toml.md) for
+`contracts.toml` and `contracts/boundaries.toml`.
 
 ## Components and Installation
 
@@ -47,9 +47,8 @@ For C++ inventory and IR extraction, point `LIBCLANG_LIBRARY` to pinned Clang
 22.1.8 or allow `--container auto` (default) to delegate toolchain-dependent
 commands to the pinned proof image (`--rm --network none`).
 
-> **Note:** Legacy Python packaging (`pyproject.toml`, `pip install`) has been
-> retired. `cpp_contracts/scylla/` (and its transitive Python closure) remains
-> temporarily in-tree for the parallel `driver-153` `contracts-scylla` migration.
+The workspace and both pilots (`contracts-seastar` and `contracts-scylla`) are
+100% native Rust with zero Python code or packaging.
 
 ### 3. Rust MIR Extractor Driver (`cpp-contracts-rustc-driver`)
 
@@ -65,8 +64,7 @@ Rust-only extraction and verification do not require Clang.
 ### 4. Proof Backend (Rattle, AnTT, Bazel) & `xtask`
 
 Full proof verification uses the pinned toolchain container recorded in
-[`environment/toolchain.lock.json`](../environment/toolchain.lock.json) and
-[`docs/compatibility.json`](compatibility.json):
+[`environment/toolchain.lock.json`](../environment/toolchain.lock.json):
 
 ```text
 ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e

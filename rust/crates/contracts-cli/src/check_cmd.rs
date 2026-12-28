@@ -12,14 +12,22 @@
 //!    with deterministic exit codes (`0` pass, `1` gate failed, `2` tool/integrity error).
 
 use contracts_boundaries::{load_registry, BoundaryError, BoundaryRegistry};
+use contracts_frontend_cpp::coverage_policy::{
+    check_coverage_against_baseline, is_valid_git_sha, load_trusted_baseline, AnnotationBaseline,
+    BaselineFunctionEntry, CiBaselineEvidence, CoverageCheckReport, CoverageProfileSummary,
+    CoverageScope, CoverageSnapshot,
+};
+use contracts_frontend_cpp::libclang::SourceLoc;
+use contracts_frontend_cpp::session::{validate_session_receipt, SessionReceipt};
 use contracts_frontend_cpp::{load_compile_commands, LibClang, ProfileSpec, ScopeFilter};
 use contracts_schema::{
-    discover_config, load_config, reject_symlink_ancestors, to_pretty_canonical_json_string,
+    canonical_json_sha256, discover_config, is_normalized_relpath, load_config,
+    reject_symlink_ancestors, sha256_file, strict_contained_path, to_pretty_canonical_json_string,
     ContractsConfig, ExitCode, ProofStatus, SchemaError,
 };
 use contracts_sidecar::{
     discover_and_parse_parallel, lint_sidecars, trace_transitive_includes_many, LintDiagnostic,
-    LintOptions, LintSeverity, ParsedSidecarOutcome, ScanOptions, SidecarError,
+    LintOptions, LintSeverity, ParsedSidecarOutcome, ScanOptions, SidecarError, SidecarFile,
     DEFAULT_EXCLUDE_PREFIXES, DEFAULT_INCLUDE_DIRS, DEFAULT_SOURCE_ROOTS,
 };
 use serde::{Deserialize, Serialize};
@@ -52,9 +60,207 @@ struct CheckReport {
     checked_includes: usize,
     boundaries_checked: bool,
     libclang_checked_tus: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    baseline_evidence: Option<CiBaselineEvidence>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    baseline_coverage: Option<CoverageCheckReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_receipt_sha256: Option<String>,
     error_count: usize,
     warning_count: usize,
     diagnostics: Vec<CheckDiagnostic>,
+}
+
+/// Parse `--trusted-baseline <40-hex-git-sha>:<repo-rel-path>` strictly.
+pub fn parse_trusted_baseline_spec(raw: &str) -> Result<(&str, &str), String> {
+    let Some((rev, path)) = raw.split_once(':') else {
+        return Err(format!(
+            "invalid --trusted-baseline value {raw:?}: expected `<40-hex-git-sha>:<repo-relative-path>`"
+        ));
+    };
+    if !is_valid_git_sha(rev) {
+        return Err(format!(
+            "invalid --trusted-baseline git SHA {rev:?}: must be a full 40-character lowercase hex commit SHA"
+        ));
+    }
+    if path.is_empty() || !is_normalized_relpath(path) {
+        return Err(format!(
+            "invalid --trusted-baseline path {path:?}: must be a normalized repository-relative POSIX path"
+        ));
+    }
+    Ok((rev, path))
+}
+
+/// Compute a deterministic `input_fingerprint` for a sidecar target entry used by
+/// `build_sidecar_coverage_snapshot` and `contracts check --trusted-baseline`.
+pub fn compute_sidecar_target_input_fingerprint(
+    profile_id: &str,
+    target_id: &str,
+    source_fingerprint: &str,
+    dependency_fingerprint: &str,
+    block_sha256: &str,
+    toolchain_fingerprint: &str,
+) -> Result<String, SchemaError> {
+    canonical_json_sha256(&json!({
+        "profile_id": profile_id,
+        "target_id": target_id,
+        "source_fingerprint": source_fingerprint,
+        "dependency_fingerprint": dependency_fingerprint,
+        "block_sha256": block_sha256,
+        "toolchain_fingerprint": toolchain_fingerprint,
+    }))
+}
+
+/// Build a deterministic `CoverageSnapshot` from live parsed sidecars on disk
+/// suitable for zero-regression comparison against an immutable `AnnotationBaseline`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_sidecar_coverage_snapshot(
+    repo_root: &Path,
+    parsed_files: &[SidecarFile],
+    declared_profiles: &[String],
+    examined_profiles: &[String],
+    unexamined_profiles: &[String],
+    scope: &CoverageScope,
+    toolchain_fingerprint: &str,
+    source_revision: Option<String>,
+    source_dirty: bool,
+) -> Result<CoverageSnapshot, String> {
+    let examined_set: BTreeSet<&str> = examined_profiles.iter().map(String::as_str).collect();
+    let mut source_files_set: BTreeSet<String> = BTreeSet::new();
+    let mut functions: Vec<BaselineFunctionEntry> = Vec::new();
+    let mut fn_count_by_profile: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut observed_by_profile: std::collections::BTreeMap<String, BTreeSet<String>> =
+        std::collections::BTreeMap::new();
+
+    for sf in parsed_files {
+        source_files_set.insert(sf.source_relpath.clone());
+        let src_full = strict_contained_path(repo_root, &sf.source_relpath)
+            .map_err(|e| format!("source path `{}` failed safety check: {e}", sf.source_relpath))?;
+        let src_sha = sha256_file(&src_full)
+            .map_err(|e| format!("failed to hash `{}`: {e}", sf.source_relpath))?;
+        let sc_full = strict_contained_path(repo_root, &sf.relpath)
+            .map_err(|e| format!("sidecar path `{}` failed safety check: {e}", sf.relpath))?;
+        let sc_sha = sha256_file(&sc_full)
+            .map_err(|e| format!("failed to hash `{}`: {e}", sf.relpath))?;
+
+        for tgt in &sf.target_blocks {
+            let active_profiles: Vec<&String> = if tgt.effective_profiles.is_empty() {
+                examined_profiles.iter().collect()
+            } else {
+                examined_profiles
+                    .iter()
+                    .filter(|pid| tgt.effective_profiles.iter().any(|ep| ep == *pid))
+                    .collect()
+            };
+
+            for pid in active_profiles {
+                let input_fp = compute_sidecar_target_input_fingerprint(
+                    pid,
+                    &tgt.bind.id,
+                    &src_sha,
+                    &sc_sha,
+                    &tgt.block_sha256,
+                    toolchain_fingerprint,
+                )
+                .map_err(|e| format!("failed to compute input_fingerprint: {e}"))?;
+
+                *fn_count_by_profile.entry(pid.clone()).or_insert(0) += 1;
+                observed_by_profile
+                    .entry(pid.clone())
+                    .or_default()
+                    .insert(sf.source_relpath.clone());
+
+                functions.push(BaselineFunctionEntry {
+                    target_id: tgt.bind.id.clone(),
+                    profile_id: pid.clone(),
+                    name: tgt.qualified_name.clone(),
+                    source: SourceLoc {
+                        file: sf.source_relpath.clone(),
+                        line: tgt.bind.owner.line as u32,
+                        column: tgt.bind.owner.column.unwrap_or(1) as u32,
+                        offset: tgt.bind.owner.offset.unwrap_or(0) as u32,
+                    },
+                    classification: "definition".to_string(),
+                    annotation_status: tgt.status,
+                    input_fingerprint: input_fp,
+                    source_fingerprint: src_sha.clone(),
+                    dependency_fingerprint: sc_sha.clone(),
+                });
+            }
+        }
+    }
+
+    functions.sort_by(|a, b| {
+        a.profile_id
+            .cmp(&b.profile_id)
+            .then_with(|| a.target_id.cmp(&b.target_id))
+    });
+
+    let source_files: Vec<String> = source_files_set.into_iter().collect();
+    let mut profiles = Vec::with_capacity(declared_profiles.len());
+    for pid in declared_profiles {
+        let is_examined = examined_set.contains(pid.as_str());
+        let observed = observed_by_profile.get(pid);
+        let unobserved: Vec<String> = if is_examined {
+            source_files
+                .iter()
+                .filter(|f| observed.is_none_or(|set| !set.contains(*f)))
+                .cloned()
+                .collect()
+        } else {
+            source_files.clone()
+        };
+        profiles.push(CoverageProfileSummary {
+            id: pid.clone(),
+            status: if is_examined {
+                "inventoried".to_string()
+            } else {
+                "unexamined".to_string()
+            },
+            reason: if is_examined {
+                None
+            } else {
+                Some("not examined".to_string())
+            },
+            input_fingerprint: None,
+            function_count: fn_count_by_profile.get(pid).copied().unwrap_or(0),
+            unobserved_source_files: unobserved,
+        });
+    }
+
+    Ok(CoverageSnapshot {
+        source_revision,
+        source_dirty,
+        scope: scope.clone(),
+        declared_profiles: declared_profiles.to_vec(),
+        examined_profiles: examined_profiles.to_vec(),
+        unexamined_profiles: unexamined_profiles.to_vec(),
+        profiles,
+        source_files,
+        functions,
+        toolchain_fingerprint: toolchain_fingerprint.to_string(),
+    })
+}
+
+fn evaluate_trusted_baseline_against_sidecars(
+    repo_root: &Path,
+    parsed_files: &[SidecarFile],
+    baseline: &AnnotationBaseline,
+) -> Result<CoverageCheckReport, String> {
+    let snapshot = build_sidecar_coverage_snapshot(
+        repo_root,
+        parsed_files,
+        &baseline.declared_profiles,
+        &baseline.examined_profiles,
+        &baseline.unexamined_profiles,
+        &baseline.scope,
+        &baseline.toolchain_fingerprint,
+        Some(baseline.source_revision.clone()),
+        false,
+    )?;
+    check_coverage_against_baseline(&snapshot, baseline)
+        .map_err(|e| format!("baseline zero-regression comparison failed: {e}"))
 }
 
 fn is_valid_git_ref_arg(git_ref: &str) -> bool {
@@ -344,6 +550,8 @@ pub fn run<W1: Write, W2: Write>(
     let mut checked_sidecars = 0usize;
     let skip_sidecar_scan = args.changed_since.is_some() && target_paths.is_empty();
     let mut cpp_sources_for_includes: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut all_parsed_for_baseline: Vec<SidecarFile> = Vec::new();
+    let mut scanned_full_repo = false;
 
     if !skip_sidecar_scan {
         let sidecar_paths: Vec<PathBuf> = if target_paths.is_empty() {
@@ -379,6 +587,7 @@ pub fn run<W1: Write, W2: Write>(
 
         let should_scan = target_paths.is_empty() || !sidecar_paths.is_empty();
         if should_scan {
+            scanned_full_repo = sidecar_paths.is_empty();
             let scan_opts = ScanOptions {
                 source_roots: source_roots.clone(),
                 exclude_prefixes: exclude_prefixes.clone(),
@@ -439,6 +648,9 @@ pub fn run<W1: Write, W2: Write>(
             );
             for d in lint_report.diagnostics {
                 diagnostics.push(from_lint_diagnostic(d));
+            }
+            if scanned_full_repo {
+                all_parsed_for_baseline = parsed_files;
             }
         }
     }
@@ -554,7 +766,11 @@ pub fn run<W1: Write, W2: Write>(
                     return ExitCode::ToolOrIntegrityError;
                 }
             };
-            let scope = match ScopeFilter::new(&repo_root, source_roots, exclude_prefixes) {
+            let scope = match ScopeFilter::new(
+                &repo_root,
+                source_roots.clone(),
+                exclude_prefixes.clone(),
+            ) {
                 Ok(s) => s,
                 Err(e) => {
                     let _ = writeln!(err, "contracts check: invalid source scope: {e}");
@@ -656,6 +872,111 @@ pub fn run<W1: Write, W2: Write>(
         }
     }
 
+    // 6. Optional AnnotationSession pinning verification (`--session-dir`).
+    let mut session_receipt_sha256: Option<String> = None;
+    if let Some(ref session_dir) = args.session_dir {
+        let resolved_session = if session_dir.is_absolute() {
+            session_dir.clone()
+        } else {
+            repo_root.join(session_dir)
+        };
+        let receipt: SessionReceipt =
+            match validate_session_receipt(&resolved_session, Some(&repo_root)) {
+                Ok(r) => r,
+                Err(e) => {
+                    let _ = writeln!(
+                        err,
+                        "contracts check: AnnotationSession pinning verification failed for `{}`: {e}",
+                        resolved_session.display()
+                    );
+                    return ExitCode::ToolOrIntegrityError;
+                }
+            };
+        session_receipt_sha256 = Some(receipt.receipt_sha256);
+    }
+
+    // 7. Optional immutable Git `--trusted-baseline <git-sha>:<path>` zero-regression check.
+    let mut baseline_evidence: Option<CiBaselineEvidence> = None;
+    let mut baseline_coverage: Option<CoverageCheckReport> = None;
+    if let Some(ref spec) = args.trusted_baseline {
+        let (base_rev, base_path) = match parse_trusted_baseline_spec(spec) {
+            Ok(pair) => pair,
+            Err(msg) => {
+                let _ = writeln!(err, "contracts check: {msg}");
+                return ExitCode::ToolOrIntegrityError;
+            }
+        };
+        let (baseline, evidence) = match load_trusted_baseline(&repo_root, base_rev, base_path) {
+            Ok(pair) => pair,
+            Err(e) => {
+                let _ = writeln!(
+                    err,
+                    "contracts check: failed to load immutable trusted baseline `{spec}`: {e}"
+                );
+                return ExitCode::ToolOrIntegrityError;
+            }
+        };
+
+        // Ensure we evaluate the full in-scope sidecar set against the immutable baseline.
+        if !scanned_full_repo {
+            let full_scan_opts = ScanOptions {
+                source_roots: if baseline.scope.include_prefixes.is_empty() {
+                    source_roots.clone()
+                } else {
+                    baseline.scope.include_prefixes.clone()
+                },
+                exclude_prefixes: if baseline.scope.exclude_prefixes.is_empty() {
+                    exclude_prefixes.clone()
+                } else {
+                    baseline.scope.exclude_prefixes.clone()
+                },
+                paths: Vec::new(),
+            };
+            let full_outcomes = match discover_and_parse_parallel(&repo_root, &full_scan_opts) {
+                Ok(o) => o,
+                Err(e) => {
+                    let _ = writeln!(
+                        err,
+                        "contracts check: failed to scan sidecars for trusted baseline check: {e}"
+                    );
+                    return ExitCode::ToolOrIntegrityError;
+                }
+            };
+            for outcome in full_outcomes {
+                if let ParsedSidecarOutcome::Parsed(sf) = outcome {
+                    all_parsed_for_baseline.push(sf);
+                }
+            }
+        }
+
+        let cov_report = match evaluate_trusted_baseline_against_sidecars(
+            &repo_root,
+            &all_parsed_for_baseline,
+            &baseline,
+        ) {
+            Ok(r) => r,
+            Err(msg) => {
+                let _ = writeln!(err, "contracts check: {msg}");
+                return ExitCode::ToolOrIntegrityError;
+            }
+        };
+        for d in &cov_report.diagnostics {
+            diagnostics.push(CheckDiagnostic {
+                severity: "error".to_string(),
+                rule_id: format!("baseline/{}", d.code),
+                file: d
+                    .file
+                    .clone()
+                    .unwrap_or_else(|| evidence.path.clone()),
+                line: 1,
+                column: 1,
+                message: d.message.clone(),
+            });
+        }
+        baseline_evidence = Some(evidence);
+        baseline_coverage = Some(cov_report);
+    }
+
     diagnostics.sort_by(|a, b| {
         a.file
             .cmp(&b.file)
@@ -670,7 +991,8 @@ pub fn run<W1: Write, W2: Write>(
         .iter()
         .filter(|d| d.severity == "warning")
         .count();
-    let passed = error_count == 0 && (!args.strict_hygiene || warning_count == 0);
+    let baseline_ok = baseline_coverage.as_ref().is_none_or(|c| c.passed);
+    let passed = error_count == 0 && baseline_ok && (!args.strict_hygiene || warning_count == 0);
 
     let report = CheckReport {
         schema_version: 1,
@@ -685,6 +1007,9 @@ pub fn run<W1: Write, W2: Write>(
         checked_includes,
         boundaries_checked,
         libclang_checked_tus,
+        baseline_evidence,
+        baseline_coverage,
+        session_receipt_sha256,
         error_count,
         warning_count,
         diagnostics,

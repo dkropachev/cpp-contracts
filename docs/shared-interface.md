@@ -46,7 +46,7 @@ on arithmetic operators) is rejected by `validate_shared_input`.
 
 ## Common Scalar Proof Subset
 
-The shared scalar generator (`cpp_contracts.shared.scalar`) accepts:
+The shared scalar generator (`contracts-verify` / `contracts-antt`) accepts:
 
 - Rust boolean arguments and outputs. The interpreter uses zero and one.
   Rattle normalizes each byte input with a nonzero test. The theorem

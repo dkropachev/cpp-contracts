@@ -1,0 +1,21 @@
+-- The five constants are read from the optimized caller's return stores.
+-- Keep the store abstract while comparing the fields so the kernel need
+-- not unfold the prefix containing 2^64 - 1 calls.
+abbrev Observed : (ℕ → ℕ) → ℕ → Type 0
+Observed before s =
+    let after = register before in
+    (before 6 ≡ s) × (after 6 ≡ s) × (after 1 ≡ dev_result) ×
+    (closed_value before ≡ dev_closed_before) × (closed_value after ≡ dev_closed_after) ×
+    (read_value before ≡ dev_count_before) × (read_value after ≡ dev_count_after) ×
+    (capacity before ≡ false) ×
+    (eqb dev_count_after (dev_count_before + dev_result) ≡ false) × Ended (exited after)
+
+pub agree : (m : ℕ → ℕ) (s : ℕ) → Boundary m s → Ended (exited (register m)) → Observed m s
+agree m s trace ended =
+    (trace.0.4, trace.1.2.4, trace.1.1, trace.5, trace.6, trace.0.0, trace.3,
+     open_guard m s max_count trace.0, refl, ended)
+
+pub configured_observation : (f : ℕ → ℕ) (s : ℕ) →
+    Observed (repeated max_count (before_read f s)) s
+configured_observation f s =
+    agree (repeated max_count (before_read f s)) s (constructed_boundary f s) (boundary_cleanup f s)

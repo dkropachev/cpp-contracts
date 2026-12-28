@@ -1,0 +1,34 @@
+{
+  "kind": "reviewed-pending-canonical-migration",
+  "header": "include/seastar/core/gate.hh",
+  "header_sha256": "7c8da1ba6985f2bcb97d38d6d1002d54df5285da9c8a70007a16ef6bda24c741",
+  "migrations": [
+    {
+      "old_id": "clang:7830a4ecf212c15cabee384a7cd0ee3571bedeb5713fe60db34e52bf3bcd974e",
+      "new_id": "clang:c21f10852b06c439e7d6a895a64e548275916dd8f7d5097da9d85b22f70f0ddd",
+      "old_signature": "void (std::basic_string<char>) noexcept",
+      "new_signature": "void (seastar::basic_sstring<char, unsigned int, 15>) noexcept",
+      "source": {
+        "file": "include/seastar/core/gate.hh",
+        "line": 339,
+        "column": 14,
+        "offset": 11959
+      },
+      "reason": "Actual configured context defines SEASTAR_SSTRING, selecting seastar::basic_sstring instead of std::basic_string. Original source declaration unchanged; pending generated identity/selector/stub migrated; all ready clauses retained."
+    },
+    {
+      "old_id": "clang:e614f5ccaccd3f49d9a0523f2cd206108277e0d503f06450c30c084206873262",
+      "new_id": "clang:37cf39ec8fc12ef3020cfdb215a78e90797644d2bdbe101d910023b814d0089b",
+      "old_signature": "void (const std::basic_string<char> &) noexcept",
+      "new_signature": "void (const seastar::basic_sstring<char, unsigned int, 15> &) noexcept",
+      "source": {
+        "file": "include/seastar/core/gate.hh",
+        "line": 56,
+        "column": 5,
+        "offset": 1610
+      },
+      "reason": "Actual configured context defines SEASTAR_SSTRING, selecting seastar::basic_sstring instead of std::basic_string. Original source declaration unchanged; pending generated identity/selector/stub migrated; all ready clauses retained."
+    }
+  ],
+  "proof_status": "unproved"
+}

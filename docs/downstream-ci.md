@@ -3,12 +3,11 @@
 This document records the bounded downstream CI pattern for adopting
 `cpp-contracts` in C++ and Rust repositories without placing proof tooling on
 the ordinary build and unit-test path, together with real cold and warm
-measurements collected via `cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- measure-downstream` (replacing the retired `scripts/measure_downstream_ci.py`).
+measurements collected via `cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- measure-downstream`.
 
-See [`docs/packaging.md`](packaging.md), [`docs/cli.md`](cli.md),
-[`docs/contracts-toml.md`](contracts-toml.md), and
-[`docs/compatibility.json`](compatibility.json) for package installation,
-CLI flags, manifest schemas, and supported tool versions.
+See [`docs/packaging.md`](packaging.md), [`docs/cli.md`](cli.md), and
+[`docs/contracts-toml.md`](contracts-toml.md) for package installation,
+CLI flags, and manifest schemas.
 
 ## Copyable Downstream Examples
 
@@ -162,8 +161,7 @@ contracts gate \
    (`--profile-reports`), Phase 1 & Phase 2 clean-vs-incremental replay bundle
    equivalence (`--clean-reference` + `--incremental`), and the repository's
    boundary registry & accounting report (`--boundary-registry` +
-   `--boundary-report`, supporting both native `contracts/boundaries.toml` and
-   Seastar's `impossible-and-trusted.json`, #219).
+   `--boundary-report`, enforcing canonical `contracts/boundaries.toml`, #219).
 2. **Fail-closed regression prevention**: blocks any whole-project complete
    verdict if any required profile is unexamined, any annotation is `pending`,
    any source file is unobserved, any reachable helper is unchecked or treated
@@ -212,7 +210,5 @@ Within `dkropachev/cpp-contracts`:
   runs C++ source regressions and bounded C++ proof shards without the Rust
   driver, skipping pure-Rust-only changes via `paths-ignore`.
 - Shared changes (`rust/**`, `docs/cli.md`, `docs/contracts-toml.md`,
-  `docs/user-flows.md`, `docs/compatibility.json`,
-  `environment/toolchain.lock.json`) trigger **both** workflows so both
-  frontends stay verified together. (`cpp_contracts/scylla/` remains temporarily
-  in-tree for the parallel `driver-153` `contracts-scylla` migration.)
+  `docs/user-flows.md`, `environment/toolchain.lock.json`) trigger **both**
+  workflows so both frontends stay verified together.

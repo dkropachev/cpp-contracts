@@ -13,9 +13,10 @@ use contracts_schema::{
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use crate::driver::{is_safe_cargo_identifier, valid_package, PINNED_NIGHTLY};
 use crate::error::RustFrontendError;
 
 /// Schema version for `EquivalenceJustification`.
@@ -417,11 +418,11 @@ impl FeatureSpace {
             if !wanted.is_empty() && !wanted.contains(name.as_str()) {
                 continue;
             }
-            let package_id = p
+            let raw_package_id = p
                 .get("id")
                 .and_then(Value::as_str)
-                .unwrap_or(&name)
-                .to_string();
+                .unwrap_or(&name);
+            let package_id = normalize_package_id(raw_package_id, workspace_root);
 
             let mut features = BTreeMap::new();
             if let Some(fobj) = p.get("features").and_then(Value::as_object) {
@@ -1008,4 +1009,611 @@ pub fn validate_equivalence_justification(
     }
 
     Ok(())
+}
+
+// ============================================================================
+// Live Cargo `--unit-graph` Probing, Normalization, and Artifact Reconciliation
+// ============================================================================
+
+/// Replace one directory prefix while preserving the entire relative name.
+pub fn normalize_path(value: &str, prefixes: &[(&str, &str)]) -> String {
+    for &(prefix, token) in prefixes {
+        if !prefix.is_empty() {
+            if value == prefix {
+                return token.to_string();
+            }
+            if let Some(rest) = value.strip_prefix(prefix) {
+                if rest.starts_with('/') {
+                    return format!("{token}{rest}");
+                }
+            }
+        }
+    }
+    value.to_string()
+}
+
+/// Normalize Cargo `path+file://<workspace_root>...#pkg@ver` package IDs to `path+<workspace>...#pkg@ver`.
+pub fn normalize_package_id(package_id: &str, workspace_root: &Path) -> String {
+    let (source, fragment) = match package_id.split_once('#') {
+        Some((s, f)) => (s, Some(f)),
+        None => (package_id, None),
+    };
+    let root_str = workspace_root.to_string_lossy();
+    let root_norm = root_str.trim_end_matches('/');
+    let prefix = format!("path+file://{root_norm}");
+    let normalized = normalize_path(source, &[(&prefix, "path+<workspace>")]);
+    match fragment {
+        Some(f) => format!("{normalized}#{f}"),
+        None => normalized,
+    }
+}
+
+/// Target descriptor inside a Cargo `--unit-graph` unit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CargoUnitTarget {
+    pub kind: Vec<String>,
+    #[serde(default)]
+    pub crate_types: Vec<String>,
+    pub name: String,
+    pub src_path: String,
+    #[serde(default)]
+    pub edition: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// Profile descriptor inside a Cargo `--unit-graph` unit or artifact event.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CargoUnitProfile {
+    #[serde(default)]
+    pub name: String,
+    pub opt_level: String,
+    pub debug_assertions: bool,
+    pub overflow_checks: bool,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// Dependency edge inside a Cargo `--unit-graph` unit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CargoUnitDependency {
+    pub index: usize,
+    #[serde(default)]
+    pub extern_crate_name: String,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// A single compilation unit in `cargo -Z unstable-options --unit-graph`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CargoUnit {
+    pub pkg_id: String,
+    pub target: CargoUnitTarget,
+    pub profile: CargoUnitProfile,
+    #[serde(default)]
+    pub platform: Option<String>,
+    pub mode: String,
+    #[serde(default)]
+    pub features: Vec<String>,
+    #[serde(default)]
+    pub dependencies: Vec<CargoUnitDependency>,
+    #[serde(flatten)]
+    pub extra: BTreeMap<String, Value>,
+}
+
+/// Resolved Cargo `--unit-graph` (version 1). Resolution alone NEVER grants proof credit.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CargoUnitGraph {
+    pub version: u32,
+    pub units: Vec<CargoUnit>,
+    pub roots: Vec<usize>,
+}
+
+/// Observed Cargo `--message-format=json` compiler-artifact summary for reconciliation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CargoArtifactRecord {
+    pub selected: bool,
+    pub package_id: String,
+    pub crate_name: String,
+    pub kind: Vec<String>,
+    pub features: Vec<String>,
+    pub profile: CargoUnitProfile,
+}
+
+/// Construct the canonical locked library build command shared by probing and coverage builds.
+pub fn library_command(
+    manifest: &Path,
+    target_dir: &Path,
+    packages: &[String],
+    profile: &str,
+    features: &[String],
+    defaults: bool,
+    toolchain: Option<&str>,
+) -> Result<Vec<String>, RustFrontendError> {
+    if packages.is_empty() {
+        return Err(RustFrontendError::Feature(
+            "library_command requires at least one package".into(),
+        ));
+    }
+    if !is_safe_cargo_identifier(profile) {
+        return Err(RustFrontendError::Feature(format!(
+            "invalid Cargo profile {profile:?}"
+        )));
+    }
+    for pkg in packages {
+        if !valid_package(pkg) {
+            return Err(RustFrontendError::Feature(format!(
+                "invalid Cargo package {pkg:?}"
+            )));
+        }
+    }
+    for feat in features {
+        if !is_safe_cargo_identifier(feat) {
+            return Err(RustFrontendError::Feature(format!(
+                "invalid Cargo feature {feat:?}"
+            )));
+        }
+    }
+    let tc = toolchain.unwrap_or(PINNED_NIGHTLY);
+    if !is_safe_cargo_identifier(tc) {
+        return Err(RustFrontendError::Feature(format!(
+            "invalid Rust toolchain {tc:?}"
+        )));
+    }
+
+    let mut command = vec![
+        "cargo".to_string(),
+        format!("+{tc}"),
+        "build".to_string(),
+        "--locked".to_string(),
+        "--lib".to_string(),
+        "--manifest-path".to_string(),
+        manifest.to_string_lossy().to_string(),
+        "--target-dir".to_string(),
+        target_dir.to_string_lossy().to_string(),
+        "--profile".to_string(),
+        profile.to_string(),
+        "--message-format=json-render-diagnostics".to_string(),
+    ];
+    for package in packages {
+        command.push("-p".to_string());
+        command.push(package.clone());
+    }
+    if !defaults {
+        command.push("--no-default-features".to_string());
+    }
+    if !features.is_empty() {
+        let mut sorted: Vec<String> = features
+            .iter()
+            .cloned()
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        sorted.sort();
+        command.push("--features".to_string());
+        command.push(sorted.join(","));
+    }
+    Ok(command)
+}
+
+/// Validate that `roots` are non-empty, distinct, in-bounds, and every unit in `graph.units`
+/// is reachable from `roots`.
+pub fn validate_unit_graph_indices(graph: &CargoUnitGraph) -> Result<(), RustFrontendError> {
+    if graph.version != 1 {
+        return Err(RustFrontendError::Feature(format!(
+            "unsupported Cargo unit graph version {} (expected 1)",
+            graph.version
+        )));
+    }
+    if graph.roots.is_empty() {
+        return Err(RustFrontendError::Feature(
+            "missing selected Cargo root in unit graph".into(),
+        ));
+    }
+    let root_set: BTreeSet<usize> = graph.roots.iter().copied().collect();
+    if root_set.len() != graph.roots.len() {
+        return Err(RustFrontendError::Feature(
+            "duplicate selected Cargo root in unit graph".into(),
+        ));
+    }
+    let mut reached = BTreeSet::new();
+    let mut pending = graph.roots.clone();
+    while let Some(index) = pending.pop() {
+        if index >= graph.units.len() {
+            return Err(RustFrontendError::Feature(format!(
+                "invalid Cargo dependency index {index} (units len = {})",
+                graph.units.len()
+            )));
+        }
+        if reached.insert(index) {
+            for dep in &graph.units[index].dependencies {
+                pending.push(dep.index);
+            }
+        }
+    }
+    if reached.len() != graph.units.len() {
+        return Err(RustFrontendError::Feature(format!(
+            "unreachable Cargo unit(s): reached {} of {}",
+            reached.len(),
+            graph.units.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Run `cargo -Z unstable-options --unit-graph` for the exact build command, normalize
+/// workspace and `CARGO_HOME` paths, and validate graph reachability fail-closed.
+pub fn resolve_units(
+    command: &[String],
+    workspace_root: &Path,
+    env_overrides: &BTreeMap<String, String>,
+) -> Result<CargoUnitGraph, RustFrontendError> {
+    let Some((program, rest)) = command.split_first() else {
+        return Err(RustFrontendError::Feature(
+            "resolve_units requires a non-empty Cargo command".into(),
+        ));
+    };
+    let mut cmd = Command::new(program);
+    cmd.current_dir(workspace_root)
+        .args(rest)
+        .args(["-Z", "unstable-options", "--unit-graph"]);
+    for (k, v) in env_overrides {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().map_err(|source| RustFrontendError::Io {
+        path: PathBuf::from(program),
+        source,
+    })?;
+    if !output.status.success() {
+        return Err(RustFrontendError::Feature(format!(
+            "Cargo unit resolution failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+
+    let mut graph: CargoUnitGraph = serde_json::from_slice(&output.stdout)?;
+    if graph.version != 1 || graph.roots.is_empty() {
+        return Err(RustFrontendError::Feature(
+            "unsupported Cargo unit graph".into(),
+        ));
+    }
+
+    let root_str = workspace_root.to_string_lossy().to_string();
+    let cargo_home = std::env::var("CARGO_HOME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            std::env::var("HOME")
+                .ok()
+                .map(|h| format!("{}/.cargo", h.trim_end_matches('/')))
+        })
+        .unwrap_or_default();
+
+    let prefixes: Vec<(&str, &str)> = if cargo_home.is_empty() {
+        vec![(root_str.as_str(), "<workspace>")]
+    } else {
+        vec![
+            (root_str.as_str(), "<workspace>"),
+            (cargo_home.as_str(), "<cargo-home>"),
+        ]
+    };
+
+    for unit in &mut graph.units {
+        unit.pkg_id = normalize_package_id(&unit.pkg_id, workspace_root);
+        unit.target.src_path = normalize_path(&unit.target.src_path, &prefixes);
+    }
+    validate_unit_graph_indices(&graph)?;
+    Ok(graph)
+}
+
+/// Probe Cargo's live `--unit-graph` resolver for a candidate feature request without
+/// compiling artifacts or awarding proof credit.
+pub fn probe_features(
+    manifest_path: &Path,
+    packages: &[String],
+    profile: &str,
+    features: &[String],
+    defaults: bool,
+    toolchain: Option<&str>,
+) -> Result<CargoUnitGraph, RustFrontendError> {
+    let _ = read_regular_to_string(manifest_path)?;
+    let manifest = std::fs::canonicalize(manifest_path).map_err(|source| RustFrontendError::Io {
+        path: manifest_path.to_path_buf(),
+        source,
+    })?;
+    let tc = toolchain.unwrap_or(PINNED_NIGHTLY);
+    if !is_safe_cargo_identifier(tc) {
+        return Err(RustFrontendError::Feature(format!(
+            "invalid Rust toolchain {tc:?}"
+        )));
+    }
+    let meta_out = Command::new("cargo")
+        .args([
+            &format!("+{tc}"),
+            "metadata",
+            "--no-deps",
+            "--format-version",
+            "1",
+            "--manifest-path",
+        ])
+        .arg(&manifest)
+        .output()
+        .map_err(|source| RustFrontendError::Io {
+            path: PathBuf::from("cargo"),
+            source,
+        })?;
+    if !meta_out.status.success() {
+        return Err(RustFrontendError::Feature(format!(
+            "cargo metadata failed: {}",
+            String::from_utf8_lossy(&meta_out.stderr).trim()
+        )));
+    }
+    let meta: Value = serde_json::from_slice(&meta_out.stdout)?;
+    let root = meta
+        .get("workspace_root")
+        .and_then(Value::as_str)
+        .map(PathBuf::from)
+        .ok_or_else(|| {
+            RustFrontendError::Feature("cargo metadata missing `workspace_root`".into())
+        })?;
+
+    let probe_target = root.join("build").join(".probe");
+    let command = library_command(
+        &manifest,
+        &probe_target,
+        packages,
+        profile,
+        features,
+        defaults,
+        Some(tc),
+    )?;
+    let mut env = BTreeMap::new();
+    env.insert("CARGO_INCREMENTAL".to_string(), "0".to_string());
+    resolve_units(&command, &root, &env)
+}
+
+type ArtifactReconcileKey = (String, String, Vec<String>, Vec<String>, String, bool, bool);
+
+fn artifact_key(
+    package_id: &str,
+    crate_name: &str,
+    kind: &[String],
+    features: &[String],
+    profile: &CargoUnitProfile,
+) -> ArtifactReconcileKey {
+    let mut sorted_features = features.to_vec();
+    sorted_features.sort();
+    (
+        package_id.to_string(),
+        crate_name.to_string(),
+        kind.to_vec(),
+        sorted_features,
+        profile.opt_level.clone(),
+        profile.debug_assertions,
+        profile.overflow_checks,
+    )
+}
+
+fn unit_reconcile_key(unit: &CargoUnit) -> ArtifactReconcileKey {
+    artifact_key(
+        &unit.pkg_id,
+        &unit.target.name,
+        &unit.target.kind,
+        &unit.features,
+        &unit.profile,
+    )
+}
+
+/// Reconcile every library, proc-macro, and build-script compiler artifact event
+/// against the resolved Cargo `--unit-graph`. Fails closed on any missing, extra,
+/// mismatched, or duplicate root artifact.
+pub fn check_artifacts(
+    graph: &CargoUnitGraph,
+    artifacts: &[CargoArtifactRecord],
+) -> Result<(), RustFrontendError> {
+    validate_unit_graph_indices(graph)?;
+
+    let mut observed: BTreeMap<ArtifactReconcileKey, usize> = BTreeMap::new();
+    for a in artifacts {
+        let key = artifact_key(&a.package_id, &a.crate_name, &a.kind, &a.features, &a.profile);
+        *observed.entry(key).or_insert(0) += 1;
+    }
+
+    let mut expected: BTreeMap<ArtifactReconcileKey, usize> = BTreeMap::new();
+    for unit in &graph.units {
+        if unit.mode == "build" {
+            *expected.entry(unit_reconcile_key(unit)).or_insert(0) += 1;
+        }
+    }
+
+    if expected != observed {
+        return Err(RustFrontendError::Feature(
+            "resolved Cargo units and compiler artifacts differ".into(),
+        ));
+    }
+
+    let mut roots: BTreeMap<ArtifactReconcileKey, usize> = BTreeMap::new();
+    let mut root_identities: BTreeSet<(String, String, Vec<String>)> = BTreeSet::new();
+    for &idx in &graph.roots {
+        let unit = graph.units.get(idx).ok_or_else(|| {
+            RustFrontendError::Feature(format!("invalid Cargo root index {idx}"))
+        })?;
+        let key = unit_reconcile_key(unit);
+        root_identities.insert((key.0.clone(), key.1.clone(), key.2.clone()));
+        *roots.entry(key).or_insert(0) += 1;
+    }
+
+    let mut selected: BTreeMap<ArtifactReconcileKey, usize> = BTreeMap::new();
+    let mut selected_identities: BTreeSet<(String, String, Vec<String>)> = BTreeSet::new();
+    for a in artifacts.iter().filter(|a| a.selected) {
+        let key = artifact_key(&a.package_id, &a.crate_name, &a.kind, &a.features, &a.profile);
+        selected_identities.insert((key.0.clone(), key.1.clone(), key.2.clone()));
+        *selected.entry(key).or_insert(0) += 1;
+    }
+
+    let missing_root = roots
+        .iter()
+        .any(|(k, &count)| selected.get(k).copied().unwrap_or(0) < count);
+    if missing_root
+        || root_identities != selected_identities
+        || graph.roots.len() != selected_identities.len()
+    {
+        return Err(RustFrontendError::Feature(
+            "missing or duplicate selected Cargo root".into(),
+        ));
+    }
+
+    Ok(())
+}
+
+/// Strip only selected root feature vectors from a `CargoUnitGraph`, verifying that
+/// root features match `expected_closure` and no feature-bearing package has a second
+/// host/build-script unit, returning the canonical SHA-256 projection digest.
+pub fn project_unit_graph(
+    graph: &CargoUnitGraph,
+    space: &FeatureSpace,
+    expected_closure: &BTreeSet<String>,
+) -> Result<String, RustFrontendError> {
+    validate_unit_graph_indices(graph)?;
+    let mut root_pkgs: BTreeMap<usize, String> = BTreeMap::new();
+    for &idx in &graph.roots {
+        let unit = &graph.units[idx];
+        if unit
+            .platform
+            .as_deref()
+            .is_some_and(|p| p != space.target.as_str())
+            || unit.mode != "build"
+        {
+            return Err(RustFrontendError::Feature(
+                "unexpected Cargo target platform or mode in root unit".into(),
+            ));
+        }
+        let pkg_name = space.package_ids.get(&unit.pkg_id).ok_or_else(|| {
+            RustFrontendError::Feature(format!(
+                "unexpected Cargo package `{}` in unit graph root",
+                unit.pkg_id
+            ))
+        })?;
+        root_pkgs.insert(idx, pkg_name.clone());
+    }
+
+    let mut resolved_pkg_names: Vec<String> = root_pkgs.values().cloned().collect();
+    resolved_pkg_names.sort();
+    if resolved_pkg_names != space.packages {
+        return Err(RustFrontendError::Feature(
+            "Cargo resolved different library roots than FeatureSpace".into(),
+        ));
+    }
+
+    let mut actual_features = BTreeSet::new();
+    for (&idx, pkg_name) in &root_pkgs {
+        for feat in &graph.units[idx].features {
+            actual_features.insert(format!("{pkg_name}/{feat}"));
+        }
+    }
+    if &actual_features != expected_closure {
+        return Err(RustFrontendError::Feature(format!(
+            "Cargo root features {actual_features:?} differ from local closure {expected_closure:?}"
+        )));
+    }
+
+    let varying_pkgs: BTreeSet<&str> = space
+        .axes
+        .iter()
+        .filter_map(|axis| axis.split_once('/').map(|(p, _)| p))
+        .collect();
+
+    let mut projected = graph.clone();
+    for (idx, unit) in projected.units.iter_mut().enumerate() {
+        if root_pkgs.contains_key(&idx) {
+            unit.features.clear();
+        } else if let Some(pkg) = space.package_ids.get(&unit.pkg_id) {
+            if varying_pkgs.contains(pkg.as_str()) {
+                return Err(RustFrontendError::Feature(format!(
+                    "multiple Cargo units for feature-bearing package `{pkg}`"
+                )));
+            }
+        }
+    }
+
+    Ok(canonical_json_sha256(&projected)?)
+}
+
+/// Enumerate every raw `(defaults, features)` request in `space` whose transitive
+/// local closure equals that of `request`.
+pub fn enumerate_feature_aliases(
+    space: &FeatureSpace,
+    request: &FeatureRequest,
+) -> Result<Vec<FeatureRequest>, RustFrontendError> {
+    let target = space.closure(request)?;
+    let mut axes: Vec<String> = target.iter().cloned().collect();
+    axes.sort_by(|a, b| {
+        let la = space.implications.get(a).map(Vec::len).unwrap_or(0);
+        let lb = space.implications.get(b).map(Vec::len).unwrap_or(0);
+        la.cmp(&lb).then_with(|| a.cmp(b))
+    });
+
+    let mut available: Vec<BTreeSet<String>> = vec![BTreeSet::new()];
+    for axis in &axes {
+        let mut next = available.last().unwrap().clone();
+        if let Some(implied) = space.implications.get(axis) {
+            next.extend(implied.iter().cloned());
+        }
+        available.push(next);
+    }
+
+    struct AliasSearch<'a> {
+        axes: &'a [String],
+        available: &'a [BTreeSet<String>],
+        implications: &'a BTreeMap<String, Vec<String>>,
+        target: &'a BTreeSet<String>,
+        defaults: bool,
+        out: Vec<FeatureRequest>,
+    }
+
+    impl AliasSearch<'_> {
+        fn visit(&mut self, end: usize, chosen: &mut Vec<String>, active: &BTreeSet<String>) {
+            let reachable: BTreeSet<&String> = active.union(&self.available[end]).collect();
+            if !self.target.iter().all(|t| reachable.contains(t)) {
+                return;
+            }
+            if end == 0 {
+                self.out
+                    .push(FeatureRequest::canonical(self.defaults, chosen.iter().cloned()));
+                return;
+            }
+            let axis = &self.axes[end - 1];
+            self.visit(end - 1, chosen, active);
+            chosen.push(axis.clone());
+            let mut next_active = active.clone();
+            if let Some(implied) = self.implications.get(axis) {
+                next_active.extend(implied.iter().cloned());
+            }
+            self.visit(end - 1, chosen, &next_active);
+            chosen.pop();
+        }
+    }
+
+    let mut out = Vec::new();
+    for defaults in [false, true] {
+        let initial = space.closure(&FeatureRequest {
+            defaults,
+            features: Vec::new(),
+        })?;
+        if initial.is_subset(&target) {
+            let mut search = AliasSearch {
+                axes: &axes,
+                available: &available,
+                implications: &space.implications,
+                target: &target,
+                defaults,
+                out: Vec::new(),
+            };
+            let mut chosen = Vec::new();
+            search.visit(axes.len(), &mut chosen, &initial);
+            out.extend(search.out);
+        }
+    }
+    Ok(out)
 }

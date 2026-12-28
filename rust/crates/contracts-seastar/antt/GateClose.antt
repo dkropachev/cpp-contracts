@@ -1,0 +1,105 @@
+-- The two reads run against distinct imports. The state used after
+-- assignment comes from the actual output of the placement program.
+abbrev close_read : Code → (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ)
+close_read op f m = run op (increment_inputs (m 16) (m 56)) (control f 0)
+
+abbrev close_at : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+close_at m i = put (put (control m 7) 1 i) 3 0
+
+pub close_guard : (f : ℕ → ℕ) (n : ℕ) →
+    (run before_install (increment_inputs n 0) (control f 0) ≡ close_at (increment_store f n 0) 1) ×
+    (run before_install (increment_inputs n 1) (control f 0) ≡ close_at (increment_store f n 1) 0)
+close_guard f n = (refl, refl)
+
+pub close_bad_input : (f : ℕ → ℕ) (n : ℕ) →
+    let bad = λ (i : ℕ). put (increment_inputs n 0) i 0 in
+    (run before_install (bad 13) (control f 0) 0 ≡ 4) ×
+    (run before_install (bad 31) (control f 0) 0 ≡ 4) ×
+    (run before_install (bad 6) (control f 0) 0 ≡ 7) ×
+    (run after_install (bad 6) (control f 0) 0 ≡ 4) ×
+    (run after_install (bad 31) (control f 0) 0 ≡ 7)
+close_bad_input f zero = (refl, refl, refl, refl, refl)
+close_bad_input f (suc n) =
+    let first = path_block (path_block (path_block (control f 0) 8 2) 12 (suc n)) 16 2 in
+    let base = path_block (path_block (path_block (path_block first 20 2) 24 2) 28 2) 32 2 in
+    let m = put (put (put (put base 36 0) 37 1) 38 1) 39 0 in
+    (refl, refl, refl, refl, ap (λ b. cond b (close_at m 2) (close_at m 3) 0) (busy_test n))
+
+pub close_zero : (f : ℕ → ℕ) →
+    run after_install (increment_inputs 0 1) (control f 0) ≡ close_at (increment_store f 0 1) 2
+close_zero f = refl
+
+pub close_positive : (f : ℕ → ℕ) (n : ℕ) →
+    run after_install (increment_inputs (suc n) 1) (control f 0) ≡ close_at (increment_store f (suc n) 1) 3
+close_positive f n =
+    let m = increment_store f (suc n) 1 in
+    ap (λ b. cond b (close_at m 2) (close_at m 3)) (busy_test n)
+
+abbrev handle_site : (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ)
+handle_site m site =
+    cond (eqb (site 0) 7)
+        (cond (eqb (site 1) 2) (resume_call (exec slot_signal m) attached_tail)
+            (cond (eqb (site 1) 3) (exec attached_tail m) (control m 7)))
+        (control m (site 0))
+
+abbrev close_after : (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ)
+close_after f m = cond (eqb (m 0) 0) (handle_site m (close_read after_install f m)) m
+
+abbrev branch_close : (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ)
+branch_close f m =
+    let site = close_read before_install f m in
+    cond (eqb (site 0) 7)
+        (cond (eqb (site 1) 1) (close_after f (exec close_place m))
+            (cond (eqb (site 1) 0) (control m 5) (control m 7)))
+        (control m (site 0))
+
+pub close_twice : (f g : ℕ → ℕ) (n : ℕ) →
+    let m = put (vacant (storage g) n) 56 1 in branch_close f m ≡ control m 5
+close_twice f g n = refl
+
+pub close_unstored : (f g : ℕ → ℕ) (n : ℕ) →
+    let m = vacant (put g 90 0) n in branch_close f m ≡ control m 5
+close_unstored f g n = refl
+
+pub close_immediate : (f g : ℕ → ℕ) →
+    let m = vacant (storage g) 0 in branch_close f m ≡ exec slot_close m
+close_immediate f g = refl
+
+pub close_delayed : (f g : ℕ → ℕ) (n : ℕ) →
+    let m = vacant (storage g) (suc n) in branch_close f m ≡ exec slot_close m
+close_delayed f g n =
+    let m = vacant (storage g) (suc n) in
+    let placed = exec close_place m in
+    ap (handle_site placed) (close_positive f n) ∙ sym (ap (slot_branch placed) (busy_test n))
+
+pub close_constructed : (f g : ℕ → ℕ) (s n : ℕ) → n < W →
+    let m = control (repeated n (before_read g s)) 0 in branch_close f m ≡ exec slot_close m
+close_constructed f g s n lt =
+    let gate = repeated n (before_read g s) in
+    let p = (guarded_prefix g s n lt).0 in
+    let eq = prepare_close gate s n p ∙ ap (λ v. vacant v n) (expose gate 90 1 p.6) in
+    ap (branch_close f) eq ∙ cases n gate ∙ sym (ap (exec slot_close) eq)
+  where
+    cases : (k : ℕ) (m : ℕ → ℕ) →
+        let t = vacant (storage m) k in branch_close f t ≡ exec slot_close t
+    cases zero m = close_immediate f m
+    cases (suc k) m = close_delayed f m k
+
+pub close_consumed : (f g : ℕ → ℕ) (s n : ℕ) → n < W →
+    let gate = repeated n (before_read g s) in BothSignals f gate n (branch_close f (control gate 0))
+close_consumed f g s n lt =
+    subst (BothSignals f (repeated n (before_read g s)) n) (sym (close_constructed f g s n lt)) (slot_caller f g s n lt)
+
+pub close_scheduled : (f g : ℕ → ℕ) (s k n : ℕ) → suc (outstanding k n) < W →
+    let gate = repeated (suc (outstanding k n)) (before_read g s) in
+    TaskOrders f n (hold_original f k (branch_close f (control gate 0)))
+close_scheduled f g s k n lt =
+    subst (λ v. TaskOrders f n (hold_original f k v))
+        (sym (close_constructed f g s (suc (outstanding k n)) lt)) (task_caller f g s k n lt)
+
+pub close_dropped : (f g : ℕ → ℕ) (s k n : ℕ) → suc (outstanding k n) < W →
+    let gate = repeated (suc (outstanding k n)) (before_read g s) in
+    DropOrders f n (hold_original f k (branch_close f (control gate 0)))
+close_dropped f g s k n lt =
+    subst (λ v. DropOrders f n (hold_original f k v))
+        (sym (close_constructed f g s (suc (outstanding k n)) lt)) (drop_caller f g s k n lt)

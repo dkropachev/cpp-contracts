@@ -12,7 +12,7 @@
 
 use chrono::Utc;
 use contracts_boundaries::{
-    parse_registry_json, parse_registry_toml, registry_digest, validate_registry,
+    parse_registry_toml, registry_digest, validate_registry,
 };
 use contracts_schema::{
     atomic_write_bytes, atomic_write_json, canonical_json_sha256, is_normalized_relpath,
@@ -39,6 +39,9 @@ pub const REPLAY_BUNDLE_SCHEMA_VERSION: u32 = 1;
 
 /// Kind identifier for replay bundle manifests.
 pub const REPLAY_BUNDLE_KIND: &str = "contracts-replay-bundle";
+
+/// Kind identifier for clean-vs-incremental equivalence reports.
+pub const INCREMENTAL_EQUIVALENCE_REPORT_KIND: &str = "incremental-equivalence-report";
 
 /// Canonical filename of the manifest inside a replay bundle directory.
 pub const BUNDLE_MANIFEST_FILENAME: &str = "bundle.json";
@@ -652,7 +655,6 @@ pub fn export_replay_bundle_from_run(
         // Pin boundary registry if present
         let reg_candidates = [
             boundary_registry_path.clone(),
-            "contracts/boundaries/impossible-and-trusted.json".to_string(),
             "contracts/boundaries.toml".to_string(),
         ];
         for cand in reg_candidates {
@@ -664,11 +666,7 @@ pub fn export_replay_bundle_from_run(
                             "boundary registry `{cand}` is not valid UTF-8: {e}"
                         ))
                     })?;
-                    let reg = if cand.ends_with(".toml") {
-                        parse_registry_toml(&reg_text)?
-                    } else {
-                        parse_registry_json(&reg_text)?
-                    };
+                    let reg = parse_registry_toml(&reg_text)?;
                     validate_registry(&reg, &source_root, false)?;
                     boundary_registry_path = cand.clone();
                     boundary_registry_sha256 = registry_digest(&reg)?;
@@ -981,11 +979,7 @@ pub fn replay_bundle(
                         "bundled boundary registry `{relpath}` is not UTF-8: {e}"
                     ))
                 })?;
-                let reg = if relpath.ends_with(".toml") {
-                    parse_registry_toml(&text)?
-                } else {
-                    parse_registry_json(&text)?
-                };
+                let reg = parse_registry_toml(&text)?;
                 validate_registry(&reg, bdir, false)?;
                 let reg_sha = registry_digest(&reg)?;
                 if reg_sha != manifest.boundary_registry_sha256 {
@@ -1051,11 +1045,7 @@ pub fn replay_bundle(
                         "live boundary registry `{relpath}` is not UTF-8: {e}"
                     ))
                 })?;
-                let reg = if relpath.ends_with(".toml") {
-                    parse_registry_toml(&text)?
-                } else {
-                    parse_registry_json(&text)?
-                };
+                let reg = parse_registry_toml(&text)?;
                 validate_registry(&reg, source_root, false)?;
                 let reg_sha = registry_digest(&reg)?;
                 if reg_sha != manifest.boundary_registry_sha256 {
@@ -1664,5 +1654,163 @@ pub fn compare_clean_and_incremental(
         checked_profile_count: all_pids.len(),
         checked_target_pairs: checked_pairs,
         mismatches,
+    })
+}
+
+/// Sealed clean-vs-incremental equivalence report produced by
+/// `verify_incremental_equivalence`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IncrementalEquivalenceReport {
+    pub schema_version: u32,
+    pub kind: String,
+    pub equivalent: bool,
+    pub clean_status: ProofStatus,
+    pub incremental_status: ProofStatus,
+    pub clean_bundle_sha256: String,
+    pub incremental_bundle_sha256: String,
+    pub clean_cache_hits: u64,
+    pub incremental_cache_hits: u64,
+    pub compared_profiles: usize,
+    pub compared_targets: usize,
+    pub coverage_match: bool,
+    pub verdicts_match: bool,
+    pub premises_match: bool,
+    pub generated_inputs_match: bool,
+    pub discrepancies: Vec<EquivalenceMismatch>,
+    pub report_sha256: String,
+}
+
+#[derive(Serialize)]
+struct IncrementalEquivalenceHashBody<'a> {
+    clean_bundle_sha256: &'a str,
+    clean_cache_hits: u64,
+    clean_status: ProofStatus,
+    compared_profiles: usize,
+    compared_targets: usize,
+    coverage_match: bool,
+    discrepancies: &'a [EquivalenceMismatch],
+    equivalent: bool,
+    generated_inputs_match: bool,
+    incremental_bundle_sha256: &'a str,
+    incremental_cache_hits: u64,
+    incremental_status: ProofStatus,
+    kind: &'a str,
+    premises_match: bool,
+    schema_version: u32,
+    verdicts_match: bool,
+}
+
+/// Verify clean-vs-incremental equivalence fail-closed and return a sealed
+/// `IncrementalEquivalenceReport`.
+///
+/// Enforces:
+/// 1. Both bundles have valid, untampered `bundle_sha256` digests.
+/// 2. Neither bundle claims `progress.discharged_by_safety == true`.
+/// 3. The `clean` reference bundle is genuinely clean (`clean_cache_hits == 0`).
+/// 4. Exact coverage, verdict, assumption/boundary, progress-premise, and
+///    `generated_inputs` equivalence via `compare_clean_and_incremental`.
+pub fn verify_incremental_equivalence(
+    clean: &BundleManifest,
+    incremental: &BundleManifest,
+) -> Result<IncrementalEquivalenceReport, IncrementalError> {
+    // 1. Recompute cryptographic digests fail-closed on both bundles.
+    let expected_clean_sha = clean.compute_bundle_sha256()?;
+    if !is_valid_sha256_hex(&clean.bundle_sha256) || clean.bundle_sha256 != expected_clean_sha {
+        return Err(IncrementalError::Integrity(format!(
+            "clean reference bundle digest mismatch: manifest `{}` != recomputed `{expected_clean_sha}`",
+            clean.bundle_sha256
+        )));
+    }
+    let expected_inc_sha = incremental.compute_bundle_sha256()?;
+    if !is_valid_sha256_hex(&incremental.bundle_sha256)
+        || incremental.bundle_sha256 != expected_inc_sha
+    {
+        return Err(IncrementalError::Integrity(format!(
+            "incremental bundle digest mismatch: manifest `{}` != recomputed `{expected_inc_sha}`",
+            incremental.bundle_sha256
+        )));
+    }
+
+    // 2. Enforce strict safety/progress separation on both bundles.
+    clean.progress.validate()?;
+    incremental.progress.validate()?;
+
+    // 3. Reject non-clean reference bundle (clean bundle must have ZERO cache hits!).
+    let clean_cache_hits = clean.targets.iter().filter(|t| t.cache_hit).count() as u64;
+    if clean_cache_hits > 0 {
+        return Err(IncrementalError::Integrity(format!(
+            "non-clean reference bundle rejected: clean bundle recorded {clean_cache_hits} cache hit(s) (must be 0)"
+        )));
+    }
+    let incremental_cache_hits = incremental.targets.iter().filter(|t| t.cache_hit).count() as u64;
+
+    // 4. Compare clean vs incremental manifests across every axis.
+    let eq = compare_clean_and_incremental(clean, incremental)?;
+
+    let coverage_match = !eq.mismatches.iter().any(|m| {
+        matches!(
+            m.field.as_str(),
+            "profile.presence"
+                | "profile.configuration_fingerprint"
+                | "target.presence"
+                | "target.annotation_status"
+                | "files"
+        )
+    });
+    let verdicts_match = !eq.mismatches.iter().any(|m| {
+        matches!(
+            m.field.as_str(),
+            "overall_verdict" | "target.outcome" | "target.checks" | "target.theorem_digest"
+        )
+    });
+    let premises_match = !eq.mismatches.iter().any(|m| {
+        matches!(
+            m.field.as_str(),
+            "progress" | "target.progress" | "target.assumptions" | "target.matched_boundaries"
+        )
+    });
+    let generated_inputs_match = !eq
+        .mismatches
+        .iter()
+        .any(|m| m.field == "target.generated_inputs");
+
+    let report_sha256 = canonical_json_sha256(&IncrementalEquivalenceHashBody {
+        clean_bundle_sha256: &clean.bundle_sha256,
+        clean_cache_hits,
+        clean_status: clean.overall_verdict,
+        compared_profiles: eq.checked_profile_count,
+        compared_targets: eq.checked_target_pairs,
+        coverage_match,
+        discrepancies: &eq.mismatches,
+        equivalent: eq.equivalent,
+        generated_inputs_match,
+        incremental_bundle_sha256: &incremental.bundle_sha256,
+        incremental_cache_hits,
+        incremental_status: incremental.overall_verdict,
+        kind: INCREMENTAL_EQUIVALENCE_REPORT_KIND,
+        premises_match,
+        schema_version: REPLAY_BUNDLE_SCHEMA_VERSION,
+        verdicts_match,
+    })?;
+
+    Ok(IncrementalEquivalenceReport {
+        schema_version: REPLAY_BUNDLE_SCHEMA_VERSION,
+        kind: INCREMENTAL_EQUIVALENCE_REPORT_KIND.to_string(),
+        equivalent: eq.equivalent,
+        clean_status: clean.overall_verdict,
+        incremental_status: incremental.overall_verdict,
+        clean_bundle_sha256: clean.bundle_sha256.clone(),
+        incremental_bundle_sha256: incremental.bundle_sha256.clone(),
+        clean_cache_hits,
+        incremental_cache_hits,
+        compared_profiles: eq.checked_profile_count,
+        compared_targets: eq.checked_target_pairs,
+        coverage_match,
+        verdicts_match,
+        premises_match,
+        generated_inputs_match,
+        discrepancies: eq.mismatches,
+        report_sha256,
     })
 }

@@ -1,0 +1,140 @@
+-- Result fixes the load values and the five return stores. Tie all of
+-- them to the two getter calls around the very same generated entry.
+abbrev Matches : CpuModel → UserConfig → Regs → (ℕ → ℕ) → Type 0
+Matches c h r m =
+    let after = register m in
+    (after 0 ≡ 1) × (closed_value after ≡ closed_value m) ×
+    Result (record c { vendor = Vendor.intel }) h r (closed_value m)
+           (read_value m) (after 1) (read_value after)
+
+pub machine_open : (c : CpuModel) (h : UserConfig) (r : Regs) (m : ℕ → ℕ)
+    (s n : ℕ) → OpenAt m s n → n < W → Matches c h r m
+machine_open c h r m s n p lt =
+    let accepted = register_open m s n p in
+    let run_at = Result (record c { vendor = Vendor.intel }) h r in
+    let tag = closed_value m in
+    let old = read_value m in
+    let next = (n + 1) % W in
+    let first = subst (λ t. run_at t n 1 next) (sym p.1) (open_gate c h r n lt) in
+    let input = subst (λ x. run_at tag x 1 next) (sym p.0) first in
+    let output = subst (λ b. run_at tag old b next) (sym accepted.1) input in
+    (accepted.0, accepted.2.1 ∙ sym p.1,
+     subst (run_at tag old (register m 1)) (sym accepted.2.0) output)
+
+pub machine_closed : (c : CpuModel) (h : UserConfig) (r : Regs) (m : ℕ → ℕ) →
+    m 56 ≡ 1 → read_value m < W → Matches c h r m
+machine_closed c h r m p lt =
+    let rejected = closed_accounting m p in
+    let run_at = Result (record c { vendor = Vendor.intel }) h r in
+    let n = read_value m in
+    let first = subst (λ t. run_at t n 0 n) (sym p) (closed_gate c h r n lt) in
+    let output = subst (λ b. run_at (closed_value m) n b n) (sym rejected.1) first in
+    let unchanged : read_value (register m) ≡ n =
+          ap (λ t. read_value (put (exec enter_cont (opened_store m t)) 4 (m 4))) p in
+    (rejected.0, rejected.2 ∙ sym p,
+     subst (run_at (closed_value m) n (register m 1)) (sym unchanged) output)
+
+-- The compiled observer and the optimized caller agree on the same
+-- constructed boundary. No evaluation of the rollover loop is required.
+pub machine_boundary : (c : CpuModel) (h : UserConfig) (r : Regs) (f : ℕ → ℕ) (s : ℕ) →
+    let m = repeated max_count (before_read f s) in
+    Matches c h r m × Observed m s
+machine_boundary c h r f s =
+    (machine_open c h r (repeated max_count (before_read f s)) s max_count
+        (constructed_boundary f s).0 omega, configured_observation f s)
+
+-- Resume from the actual rejected call, resetting only its return status.
+abbrev rejected_store : (ℕ → ℕ) → (ℕ → ℕ)
+rejected_store m = resume_release (register m)
+
+pub still_pending : (f m : ℕ → ℕ) (n : ℕ) → Suspended f m n →
+    Suspended f (rejected_store m) n
+still_pending f m n p =
+    let done : rejected_store m ≡ control (put (ret (opened_store m 1) 0) 4 (m 4)) 0 =
+          ap (λ t. resume_release (put (exec enter_cont (opened_store m t)) 4 (m 4))) p.2 in
+    subst (λ g. Suspended f g n) (sym done)
+      (refl, p.1, p.2, p.3, p.4, p.5, p.6, p.7, p.8, p.9, p.10, p.11, p.12, p.13, p.14, p.15,
+       (p.16.0, p.16.1, p.16.2, p.16.3, p.16.4))
+
+-- Follow the fixture loop. A rejection precedes every release, including
+-- a final rejection and readiness check when no release remains.
+abbrev Refused : CpuModel → UserConfig → Regs → (ℕ → ℕ) → ℕ → Type 0
+Refused c h r m n =
+    (read_value m ≡ n) × (closed_value m ≡ 1) × Matches c h r m × (capacity m ≡ true) × (register m 1 ≡ 0) × Accounted m
+
+pub refusal : (c : CpuModel) (h : UserConfig) (r : Regs) (m : ℕ → ℕ) (n : ℕ) →
+    n < W → m 16 ≡ n → m 56 ≡ 1 → Refused c h r m n
+refusal c h r m n lt count tag =
+    let check = closed_accounting m tag in
+    (count, tag, machine_closed c h r m tag (subst (λ x. x < W) (sym count) lt), (allowed_closed m tag).0, check.1, check.3)
+
+abbrev ClosedTrace : CpuModel → UserConfig → Regs → (ℕ → ℕ) → ℕ → (ℕ → ℕ) → Type 0
+ClosedTrace c h r f zero m = Refused c h r m 0 × Drained f (rejected_store m)
+ClosedTrace c h r f (suc n) m =
+    Refused c h r m (suc n) × Suspended f (rejected_store m) (suc n) ×
+    ClosedTrace c h r f n (release_one (rejected_store m))
+
+pub last_observation : (c : CpuModel) (h : UserConfig) (r : Regs) (f m : ℕ → ℕ) →
+    Suspended f m 1 → ClosedTrace c h r f 0 (release_one m)
+last_observation c h r f m p =
+    let view = view_equal f m 1 p in
+    let ready = direct_final f (pending_view m 1) (subst (λ g. Suspended f g 1) view p) in
+    subst (λ g. ClosedTrace c h r f 0 (release_one g)) (sym view)
+      (refusal c h r (release_one (pending_view m 1)) 0 omega ready.1 ready.2, ready)
+
+pub pending_rejection : (c : CpuModel) (h : UserConfig) (r : Regs) (f m : ℕ → ℕ)
+    (n : ℕ) → suc n < W → Suspended f m (suc n) → ClosedTrace c h r f (suc n) m
+pending_rejection c h r f m zero lt p =
+    let held = still_pending f m 1 p in
+    (refusal c h r m 1 lt p.1 p.2, held, last_observation c h r f (rejected_store m) held)
+pending_rejection c h r f m (suc n) lt p =
+    let held = still_pending f m (suc (suc n)) p in
+    let next = direct_partial f (rejected_store m) n lt held in
+    (refusal c h r m (suc (suc n)) lt p.1 p.2, held,
+     pending_rejection c h r f (release_one (rejected_store m)) n omega next)
+
+pub after_close : (c : CpuModel) (h : UserConfig) (r : Regs) (f : ℕ → ℕ)
+    (n : ℕ) → n < W → ClosedTrace c h r f n (start_drain f n)
+after_close c h r f zero lt =
+    (refusal c h r (start_drain f 0) 0 lt refl refl, direct_empty f)
+after_close c h r f (suc n) lt =
+    pending_rejection c h r f (start_drain f (suc n)) n lt (direct_busy f n)
+
+-- Before closing, the caller can release any subset of its entries.
+abbrev release_open : (ℕ → ℕ) → (ℕ → ℕ)
+release_open m = resume_release (exec cpp_leave (control m 0))
+
+pub released_open : (m : ℕ → ℕ) (s n : ℕ) → OpenAt m s (suc n) → suc n < W →
+    OpenAt (release_open m) s n × (release_open m 0 ≡ 0)
+released_open m s n p lt =
+    let prepared : control m 0 ≡ state m (suc n) 0 =
+          expose (control m 0) 16 (suc n) p.0 ∙ expose (put (control m 0) 16 (suc n)) 56 0 p.1 in
+    let step = ap resume_release (ap (exec cpp_leave) prepared ∙ leave_open m n lt) in
+    subst (λ g. OpenAt g s n × (g 0 ≡ 0)) (sym step)
+       ((refl, refl, p.2, p.3, p.4, p.5, p.6, p.7), refl)
+
+abbrev preclose : ℕ → (ℕ → ℕ) → (ℕ → ℕ)
+preclose zero m = m
+preclose (suc k) m = preclose k (release_open m)
+
+pub remaining : (m : ℕ → ℕ) (s n k : ℕ) → OpenAt m s (n + k) → n + k < W →
+    OpenAt (preclose k m) s n
+remaining m s n zero p lt = subst (OpenAt m s) omega p
+remaining m s n (suc k) p lt =
+    let step = released_open m s (n + k) (subst (OpenAt m s) omega p) omega in
+    remaining (release_open m) s n k step.0 omega
+
+-- n entries remain at close, k have already been released. Pass the
+-- resulting store through close, the move and every remaining operation.
+pub constructed_rejection : (c : CpuModel) (h : UserConfig) (r : Regs) (f : ℕ → ℕ)
+    (s n k : ℕ) → n + k < W →
+    let m = preclose k (repeated (n + k) (before_read f s)) in
+    OpenAt m s n × ClosedTrace c h r m n (close_current m)
+constructed_rejection c h r f s n k lt =
+    let start = repeated (n + k) (before_read f s) in
+    let entered = (guarded_prefix f s (n + k) lt).0 in
+    let m = preclose k start in
+    let p = remaining start s n k entered lt in
+    let prepared = prepare_close m s n p in
+    (p, subst (λ g. ClosedTrace c h r m n (move_returned (exec direct_close g)))
+       (sym prepared) (after_close c h r m n omega))

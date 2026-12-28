@@ -4,7 +4,7 @@ This component is **unproved**. No checked executable-preservation result has
 been produced. Issue 16 remains open. The accepted route is
 [closed generated Rattle](../route.md), with the pinned x86-64/Linux backend.
 
-`cpp_contracts.executable.codegen.assess` orchestrates the existing fresh-source
+The codegen assessment layer in `contracts-exec` (`rust/crates/contracts-exec`) orchestrates the existing fresh-source
 verifier and AST-model preservation assessment. It accepts the source root,
 compilation database, profiles, toolchain lock, fresh output directory, concrete
 `ProofTools`, explicit `entry=EntryConfig((41,))` machine-domain arguments and
@@ -142,7 +142,7 @@ model environment, and equality to the quoted program remain missing.
 
 ## Runtime export selection
 
-`cpp_contracts.executable.codegen.runtime.runtime_roots` takes the producer's
+The runtime root selector in `contracts-exec` takes the producer's
 interface views and an independently reviewed module map. For each module,
 `public` maps expected public names to their kernel binding kinds, including
 `module.@generated`. The `fields` map lists short projection names in source
@@ -160,7 +160,7 @@ kernel checking nor an executable guarantee.
 
 Pass the original log bytes, the independently reviewed ordered cache paths,
 the requested qualified names and the checker exit code to
-`cpp_contracts.executable.codegen.transcript.kernel_observations`. The reader
+the kernel transcript parser in `contracts-antt` / `contracts-exec`. The reader
 checks the two phases, directory summaries, item count and each printed
 statement with its immediately following axiom census. A directory containing
 only duplicate modules can report zero newly checked modules.
@@ -358,7 +358,7 @@ cover all directories, and the selected statement must have an empty axiom
 list. Because `check_program` isolates the constructive subset of the three
 upstream `seplogic` modules (`Ra/IProd.antt`, `Ra/Constructions/Opt.antt`,
 `Ra/Share/Defs/PosShare.antt`) via
-`cpp_contracts.executable.constructive_logic.prepare_constructive_caches`
+`contracts-antt`'s constructive cache isolation (`contracts_antt::constructive`)
 without passing `--allow-axioms` or weakening the global axiom guard, fresh
 `Program.theorem` checks require BOTH kernels to exit `0` (`passed`) with
 `global_rejection: false`. Any non-zero exit or global axiom rejection aborts

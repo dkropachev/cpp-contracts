@@ -1,11 +1,8 @@
 # Preservation through optimized Rust MIR
 
-Use `verify_preservation(..., codegen=True)` with the arguments from the
-[source preservation example](rust-preservation.md). This mode runs
-`cargo build` for the selected target and profile. It requires a link output,
-then checks the source contract and both MIR endpoints together. Run
-`python3 -m unittest -v tests.test_rust_lowering` in the pinned proof image
-for capture, negative controls and dual-kernel replay.
+Run Rust MIR lowering preservation via `cargo contracts verify --suite preservation`
+and `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-verify -p contracts-exec`
+in the pinned proof image for capture, negative controls, and dual-kernel replay.
 
 ## Endpoints and composition
 

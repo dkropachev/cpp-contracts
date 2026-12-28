@@ -1,0 +1,96 @@
+-- Each prefix extends the preceding memory. Do not reset a failing
+-- status between phases. The only external argument is the current ID.
+abbrev stack_begin : ℕ → (ℕ → ℕ)
+stack_begin s = run stack_open (λ _. s) (λ _. 0)
+
+abbrev stack_placed : ℕ → (ℕ → ℕ)
+stack_placed s = run stack_install (λ _. s) (stack_begin s)
+
+abbrev stack_attached : ℕ → (ℕ → ℕ)
+stack_attached s = run stack_close (λ _. s) (stack_placed s)
+
+abbrev stack_notified : ℕ → (ℕ → ℕ)
+stack_notified s = run stack_signal (λ _. s) (stack_attached s)
+
+abbrev stack_redirected : ℕ → (ℕ → ℕ)
+stack_redirected s = run stack_move (λ _. s) (stack_notified s)
+
+abbrev stack_detached : ℕ → (ℕ → ℕ)
+stack_detached s = run stack_take (λ _. s) (stack_redirected s)
+
+abbrev stack_empty : ℕ → (ℕ → ℕ)
+stack_empty s = run stack_handles (λ _. s) (stack_detached s)
+
+abbrev stack_finished : ℕ → (ℕ → ℕ)
+stack_finished s = run stack_exit (λ _. s) (stack_empty s)
+
+pub stack_entry : (g : ℕ → ℕ) (s : ℕ) →
+    let m = stack_begin s in
+    let a = owner_enter (before_read g s) in
+    (m 0 ≡ 0) × (m 100 ≡ a 6) × (m 112 ≡ a 7) ×
+    (m 136 ≡ a 16) × (m 176 ≡ a 56) × (m 113 ≡ 1)
+stack_entry g s = (refl, refl, refl, refl, refl, refl)
+
+-- The second move initially points into the temporary optional.
+-- Before it dies the state pointer must point into the gate itself.
+pub stack_rebase : (s : ℕ) →
+    let m = stack_placed s in
+    (m 0 ≡ 0) × (m 115 ≡ 1) × (m 116 ≡ 1) × (m 144 ≡ 0) ×
+    (m 152 ≡ 168) × (m 160 ≡ 0) × (m 168 ≡ 1) × (m 176 ≡ 1)
+stack_rebase s = (refl, refl, refl, refl, refl, refl, refl, refl)
+
+pub stack_pending : (f g : ℕ → ℕ) (s : ℕ) →
+    let m = stack_attached s in
+    let a = owner_close f (before_read g s) in
+    (m 0 ≡ 0) × (m 115 ≡ 2) × (m 116 ≡ 2) × (m 136 ≡ a 16) ×
+    (m 176 ≡ a 56) × (m 144 ≡ 192) × (m 152 ≡ 200) × (m 192 ≡ 144) × (m 200 ≡ a 76)
+stack_pending f g s = (refl, refl, refl, refl, refl, refl, refl, refl, refl)
+
+pub stack_ready : (f g : ℕ → ℕ) (s : ℕ) →
+    let m = stack_notified s in
+    let a = owner_last f (owner_close f (before_read g s)) in
+    (m 0 ≡ 0) × (m 136 ≡ a 16) × (m 176 ≡ a 56) × (m 200 ≡ a 76) × (m 160 ≡ 0)
+stack_ready f g s = (refl, refl, refl, refl, refl)
+
+pub stack_moved : (f g : ℕ → ℕ) (s : ℕ) →
+    let m = stack_redirected s in
+    let a = owner_move (owner_last f (owner_close f (before_read g s))) in
+    (m 0 ≡ 0) × (m 114 ≡ 1) × (m 192 ≡ 0) × (m 200 ≡ a 76) ×
+    (m 144 ≡ 256) × (m 152 ≡ 264) × (m 256 ≡ 144) × (m 264 ≡ a 70)
+stack_moved f g s = (refl, refl, refl, refl, refl, refl, refl, refl)
+
+pub stack_taken : (f g : ℕ → ℕ) (s : ℕ) →
+    let m = stack_detached s in
+    let a = exec consume_get (owner_move (owner_last f (owner_close f (before_read g s)))) in
+    (m 0 ≡ 0) × (m 100 ≡ m 101) × (m 101 ≡ s) × (m 256 ≡ 0) ×
+    (m 144 ≡ 0) × (m 152 ≡ 0) × (m 264 ≡ a 70)
+stack_taken f g s = (refl, refl, refl, refl, refl, refl, refl)
+
+pub stack_handles_ended : (s : ℕ) →
+    let m = stack_empty s in
+    (m 0 ≡ 0) × (m 114 ≡ 2) × (m 113 ≡ 2) × (m 112 ≡ 1) × (m 136 ≡ 0)
+stack_handles_ended s = (refl, refl, refl, refl, refl)
+
+pub stack_end : (s : ℕ) →
+    let m = stack_finished s in
+    (m 0 ≡ 0) × (m 112 ≡ 2) × (m 113 ≡ 2) × (m 114 ≡ 2) ×
+    (m 115 ≡ 2) × (m 116 ≡ 2) × (m 100 ≡ s) × (m 101 ≡ s)
+stack_end s = (refl, refl, refl, refl, refl, refl, refl, refl)
+
+-- Reintroduce a reference into a temporary, or a link to either handle,
+-- just before the corresponding lifetime end. Ending the storage must be refused.
+pub stack_stale : (s : ℕ) →
+    let placed = stack_placed s in
+    let done = stack_detached s in
+    (run stack_close (λ _. s) (put placed 152 344) 0 ≡ 5) ×
+    (run stack_handles (λ _. s) (put done 144 256) 0 ≡ 5) ×
+    (run stack_handles (λ _. s) (put done 152 200) 0 ≡ 5)
+stack_stale s = (refl, refl, refl)
+
+pub stack_invalid : (s : ℕ) →
+    let m = stack_attached s in
+    (run stack_signal (λ _. s) (put m 112 2) 0 ≡ 4) ×
+    (run stack_signal (λ _. s) (put m 113 2) 0 ≡ 4) ×
+    (run stack_signal (λ _. s) (put m 712 0) 0 ≡ 4) ×
+    (run stack_signal (λ _. s) (put m 152 264) 0 ≡ 4)
+stack_invalid s = (refl, refl, refl, refl)

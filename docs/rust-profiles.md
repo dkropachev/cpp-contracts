@@ -14,28 +14,12 @@ Use the [pinned Rust tools](rust-extractor.md) and the verification image.
 Keep the manifest, paths and toolchain fixed. Choose new output directories
 outside the source tree or in its ignored `build/` directory.
 
-```python
-from cpp_contracts.verification.profiles import verify_profiles, validate_profiles
-from tests.test_rust_source_proofs import TOOLS
-
-manifest = "/path/to/workspace/Cargo.toml"
-selection = dict(packages=["api", "dep"], contracts={
-    "api::increment": {
-        "requires": "arg1 < 255",
-        "ensures": "result == arg1 + 1",
-        "witness": [254],
-    },
-})
-
-def run(output, incremental=False):
-    result = verify_profiles(manifest, "environment/toolchain.lock.json",
-                             output, TOOLS, incremental=incremental, **selection)
-    assert result["passed"], result["profiles"]
-    return result
-
-run("build/first")
-validate_profiles("build/first", replay=run("build/replay"))
-run("build/incremental", incremental=True)
+```sh
+cargo contracts verify --manifest-path /path/to/workspace/Cargo.toml \
+  --profile rust-dev --output build/first-dev --json
+cargo contracts verify --manifest-path /path/to/workspace/Cargo.toml \
+  --profile rust-release --output build/first-release --json
+cargo contracts gate --all-profiles --format table
 ```
 
 Each profile invokes `cargo +nightly-2026-08-20 build --locked --lib` with
@@ -96,9 +80,9 @@ and `git apply contracts/experiment.patch`. The lockfile SHA-256 is
 Use that workspace manifest and the two [decoder laws](rust-exits.md#decoder-integration)
 as `contracts` in the example.
 
-```python
-selection = dict(packages=["scylla", "scylla-cql", "scylla-cql-core", "scylla-macros"],
-                 contracts=contracts)
+```sh
+contracts --root /path/to/driver scylla run source --verifier . --run-id local-001
+contracts --root /path/to/driver scylla gate source --verifier . --run-id local-001
 ```
 
 The reference run used rustc `f7d782a3be46d6bb4b9792fe69a61db389ba1769`
@@ -133,11 +117,11 @@ With cached dependencies, offline Cargo, two build jobs and a two-CPU
 container, the clean pair took 210.84 seconds and the incremental pair
 took 208.01 seconds. Times include tool identity checks, both kernels and
 the independent rebuilds. The incremental time includes priming the caches.
-Peak resident memory across the two runs was 490,008 KiB for the Python
+Peak resident memory across the two runs was 490,008 KiB for the driver
 process and 841,848 KiB for a child. These local measurements include
 contention on the shared machine. No proof code runs in the application.
 
-Run `python3 -m unittest tests.test_rust_profiles -v` in the pinned image.
+Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-frontend-rust -p contracts-verify` in the pinned image.
 The fixture checks a successful byte increment at 254, a counterexample at
 255 in each profile, a broken debug assertion and a dev-only helper. The
 tests also change default cfg selection, override release overflow checks,

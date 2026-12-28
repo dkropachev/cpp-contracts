@@ -1,0 +1,238 @@
+{
+  "schema_version": 1,
+  "kind": "contracts-seastar-antt-manifest",
+  "models": [
+    {
+      "id": "Accounting",
+      "module_name": "Accounting",
+      "relative_path": "Accounting.antt",
+      "kind": "antt",
+      "sha256": "ceb87d3c8b993cd360dcff3550ebd9e8c06b7132369f54c5c090bebe55867639",
+      "byte_len": 9407
+    },
+    {
+      "id": "GateBorrowed",
+      "module_name": "GateBorrowed",
+      "relative_path": "GateBorrowed.antt",
+      "kind": "antt",
+      "sha256": "aac24741e43e9a941140f0be0a2e2b7b6f28b29d200f9c11a280657c39db286a",
+      "byte_len": 2954
+    },
+    {
+      "id": "GateCaller",
+      "module_name": "GateCaller",
+      "relative_path": "GateCaller.antt",
+      "kind": "antt",
+      "sha256": "a1a2e1f50030218a389e4ce907aafce63c68c4b14bba0d4f910e5d3afc2f50d9",
+      "byte_len": 1196
+    },
+    {
+      "id": "GateCapacity",
+      "module_name": "GateCapacity",
+      "relative_path": "GateCapacity.antt",
+      "kind": "antt",
+      "sha256": "d24d56c40bc0e78d81d46c11bc921de726edcb78f7734492b6a7e684c1bb4d5f",
+      "byte_len": 3820
+    },
+    {
+      "id": "GateClose",
+      "module_name": "GateClose",
+      "relative_path": "GateClose.antt",
+      "kind": "antt",
+      "sha256": "374636d05e714c02ebe28484f3a19ee5fdb791b394ff0d207828c997af94aaed",
+      "byte_len": 5357
+    },
+    {
+      "id": "GateConsume",
+      "module_name": "GateConsume",
+      "relative_path": "GateConsume.antt",
+      "kind": "antt",
+      "sha256": "0e48ef14c3df596504dad4284aa33edab9ed3662c7347428b119e0ea6e6b6340",
+      "byte_len": 2424
+    },
+    {
+      "id": "GateConversion",
+      "module_name": "GateConversion",
+      "relative_path": "GateConversion.antt",
+      "kind": "antt",
+      "sha256": "180edc604d27659d00aac90e9fa80f003e7741f82bc6103bd454d8a8f85d132e",
+      "byte_len": 2979
+    },
+    {
+      "id": "GateCopies",
+      "module_name": "GateCopies",
+      "relative_path": "GateCopies.antt",
+      "kind": "antt",
+      "sha256": "e2f68a0f327ec6a7e68673c12ec2402aa261a4d321c8fec9f96a4a2db0ded6e8",
+      "byte_len": 3581
+    },
+    {
+      "id": "GateDrain",
+      "module_name": "GateDrain",
+      "relative_path": "GateDrain.antt",
+      "kind": "antt",
+      "sha256": "6a59471c3405a04d77b66072be7737c36903858242b5012aba3f8b92aed14e87",
+      "byte_len": 7385
+    },
+    {
+      "id": "GateDrain.rt",
+      "module_name": "GateDrain",
+      "relative_path": "GateDrain.rt",
+      "kind": "rt",
+      "sha256": "9825071998d5a6c9e829eec1e02d03b19cc87237a1c8a3e6f4f3c36bb56d3da6",
+      "byte_len": 2752
+    },
+    {
+      "id": "GateDrainMir",
+      "module_name": "GateDrainMir",
+      "relative_path": "GateDrainMir.antt",
+      "kind": "antt",
+      "sha256": "c0264f1677139ab8d75fe659acac92c5ef08bee9909c6738438bd74754e67d32",
+      "byte_len": 3166
+    },
+    {
+      "id": "GateEngagement",
+      "module_name": "GateEngagement",
+      "relative_path": "GateEngagement.antt",
+      "kind": "antt",
+      "sha256": "b106ca5df1272a963da6d00ed15400fca5d06d300c3b07ed1a7fe70214a6cd2c",
+      "byte_len": 3136
+    },
+    {
+      "id": "GateFulfillment",
+      "module_name": "GateFulfillment",
+      "relative_path": "GateFulfillment.antt",
+      "kind": "antt",
+      "sha256": "1032f897b6add3956dc6ae23e158c2b88da5975c7a8df73fbacf2137823e49b5",
+      "byte_len": 14630
+    },
+    {
+      "id": "GateIncrement",
+      "module_name": "GateIncrement",
+      "relative_path": "GateIncrement.antt",
+      "kind": "antt",
+      "sha256": "383f62f7e1e4588dccd502350cedf62ad0aacaeaf84236ad9aa62e773d72e4e4",
+      "byte_len": 5375
+    },
+    {
+      "id": "GateMachine",
+      "module_name": "GateMachine",
+      "relative_path": "GateMachine.antt",
+      "kind": "antt",
+      "sha256": "7221c1ac26e158d677527275462da89c4165566bef8352385da514b24433ece9",
+      "byte_len": 7649
+    },
+    {
+      "id": "GateMethods",
+      "module_name": "GateMethods",
+      "relative_path": "GateMethods.antt",
+      "kind": "antt",
+      "sha256": "5e702ea3e1ad28595f0713b970c1396ad17f9bc709d66149e314602e13738bf4",
+      "byte_len": 14848
+    },
+    {
+      "id": "GateOrder",
+      "module_name": "GateOrder",
+      "relative_path": "GateOrder.antt",
+      "kind": "antt",
+      "sha256": "553184f0bb27318b492708165f70cbb74220eb0abfd5829489d2b39dab55942b",
+      "byte_len": 957
+    },
+    {
+      "id": "GateOwner",
+      "module_name": "GateOwner",
+      "relative_path": "GateOwner.antt",
+      "kind": "antt",
+      "sha256": "b0796f146c7312178f885e2dfc276cd8f1dcbedfc84bace1728137ff36a6cb5d",
+      "byte_len": 5919
+    },
+    {
+      "id": "GatePending",
+      "module_name": "GatePending",
+      "relative_path": "GatePending.antt",
+      "kind": "antt",
+      "sha256": "1f4a50d6d87119deb4a659fbbb33ebdfe2ccc9cfff0b485a969d5bfceaf3fa66",
+      "byte_len": 1954
+    },
+    {
+      "id": "GatePendingView",
+      "module_name": "GatePendingView",
+      "relative_path": "GatePendingView.antt",
+      "kind": "antt",
+      "sha256": "117c394bea66b5f7aa18da110d559197e92bd67c98e9369b7c92641f2590d890",
+      "byte_len": 461
+    },
+    {
+      "id": "GateRelease",
+      "module_name": "GateRelease",
+      "relative_path": "GateRelease.antt",
+      "kind": "antt",
+      "sha256": "33b8f88426308412d3686d5b650998a8fcf9f98a45808761d4f27f14bd8f4ad1",
+      "byte_len": 6212
+    },
+    {
+      "id": "GateReturned",
+      "module_name": "GateReturned",
+      "relative_path": "GateReturned.antt",
+      "kind": "antt",
+      "sha256": "fbe2de4e7c7aae0a858fdabcf8343815b2ee7f80caa1d9b1b0df06c34a7a9ed6",
+      "byte_len": 6367
+    },
+    {
+      "id": "GateReturnedState",
+      "module_name": "GateReturnedState",
+      "relative_path": "GateReturnedState.antt",
+      "kind": "antt",
+      "sha256": "f4b03df44ff9e0ae1dc2ac95698f3b128ded87b148452cc441a5b0e1de5fdf01",
+      "byte_len": 1049
+    },
+    {
+      "id": "GateReturnedView",
+      "module_name": "GateReturnedView",
+      "relative_path": "GateReturnedView.antt",
+      "kind": "antt",
+      "sha256": "e913271af537a38b3b81472c5c94fd05b523e7bb6eb2875095f384f4022cc4cb",
+      "byte_len": 349
+    },
+    {
+      "id": "GateSchedule",
+      "module_name": "GateSchedule",
+      "relative_path": "GateSchedule.antt",
+      "kind": "antt",
+      "sha256": "32e81911b6830969e3978547da9cdf31ae8f3f8aaf94e2824aac581bf3ee7bcf",
+      "byte_len": 8474
+    },
+    {
+      "id": "GateStorage",
+      "module_name": "GateStorage",
+      "relative_path": "GateStorage.antt",
+      "kind": "antt",
+      "sha256": "5f71d43d83846dc4db52131f3f73fd6d94ba0deefcc5e2d75f8fc8379432fc27",
+      "byte_len": 4425
+    },
+    {
+      "id": "GateTransfer",
+      "module_name": "GateTransfer",
+      "relative_path": "GateTransfer.antt",
+      "kind": "antt",
+      "sha256": "57816b334f5a23cc3850f27b24fc1cf111e749545d2c79f953bd357cd8168038",
+      "byte_len": 3545
+    },
+    {
+      "id": "GateWrappers",
+      "module_name": "GateWrappers",
+      "relative_path": "GateWrappers.antt",
+      "kind": "antt",
+      "sha256": "a2000d121b5cc52f774e13e6cc613f8710de1cf67c90e9625974acf64d658696",
+      "byte_len": 952
+    },
+    {
+      "id": "Observe",
+      "module_name": "Observe",
+      "relative_path": "Observe.antt",
+      "kind": "antt",
+      "sha256": "ac3e6f7e7e352f488c686b52e941bbc671a7872bfdb9c38bce332b0f8a1a0477",
+      "byte_len": 12661
+    }
+  ]
+}

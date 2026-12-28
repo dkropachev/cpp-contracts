@@ -1,6 +1,6 @@
 # Conditional function providers
 
-Use `cpp_contracts.executable.composition.providers.assess_providers` with
+Use the provider checker in `contracts-exec` (`rust/crates/contracts-exec`) with
 the provider kernel plan path and an independently reviewed `reviewed_sha256`.
 Keep that pin with the review record. Reading the pin from a saved report
 would let the report choose which execution the caller trusts.
@@ -20,8 +20,7 @@ global check for `Prim.Axiom.ac` and `Prim.Axiom.lem` because
 `checked_linux_logic` included unused classical lemmas from `seplogic`
 (`Ra/IProd.antt`, `Ra/Constructions/Opt.antt`, `Ra/Share/Defs/PosShare.antt`).
 The read-only consumer preserves that historical exit and diagnostic without
-hiding it. For fresh dual-kernel runs,
-`cpp_contracts.executable.constructive_logic.prepare_constructive_caches`
+hiding it. For fresh dual-kernel runs, `contracts_antt::constructive`
 isolates the constructive `seplogic` subset (zero `--allow-axioms`, full global
 axiom guard enabled) so both kernels exit 0 (`passed`). The selected statements
 remain conditional on the original capture, publication, trusted kernels and
@@ -51,7 +50,7 @@ compiler output or linked successor in this capture.
 ## Combining the Program and both provider captures
 
 Pass three pairs of plan path and independently reviewed digest to
-`cpp_contracts.executable.composition.application.application_inputs`.
+the application-input combiner in `contracts-exec`.
 The arguments are the original Program membership plan, the three-provider
 plan and the arithmetic helper plan, in that order. Review the plan digests
 and their module inventories independently of any saved result.

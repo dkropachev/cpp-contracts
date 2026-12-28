@@ -108,6 +108,18 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
             report_cmd::run(cli, args, fmt, out, err)
         }
         Commands::Doctor(args) => doctor_cmd::run(cli, args, out, err),
+        Commands::Seastar(args) => {
+            let result = resolve_root(cli)
+                .and_then(|root| contracts_seastar::cli::execute(&root, args, out));
+            match result {
+                Ok(true) => ExitCode::Pass,
+                Ok(false) => ExitCode::GateFailed,
+                Err(message) => {
+                    let _ = writeln!(err, "{message}");
+                    ExitCode::ToolOrIntegrityError
+                }
+            }
+        }
         #[cfg(target_os = "linux")]
         Commands::Scylla(args) => {
             if cli.config.is_some() || cli.output.is_some() || cli.container == container::ContainerMode::Always {

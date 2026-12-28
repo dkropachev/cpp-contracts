@@ -1,15 +1,22 @@
 //! Native Rust source verification engines (`verification/*`, `lifetime/*`,
-//! `asynchronous/*`, `preservation/*`), boundary-aware `ProofStatus`
-//! classification (`#219`), strict safety/progress separation, deterministic
-//! evidence receipts, and systematic negative-control mutation runner.
+//! `asynchronous/*`, `preservation/*`), real C++/Rust shared scalar dual-kernel
+//! bridge, finite/temporal/trace model checking, Rust MIR passes, C++ lifetime/
+//! async/preservation engines, declarative suites with 6-axis invalidation,
+//! boundary-aware `ProofStatus` classification (`#219`), strict safety/progress
+//! separation, deterministic evidence receipts, and negative-control mutation runner.
 
 pub mod classify;
+pub mod cpp_engines;
 pub mod emitter;
 pub mod engine;
 pub mod error;
 pub mod evidence;
 pub mod model;
 pub mod mutate;
+pub mod rust_mir;
+pub mod shared_scalar;
+pub mod suite;
+pub mod temporal;
 
 pub use classify::{
     aggregate_proof_status, attach_registry_boundaries, build_async_progress_report,
@@ -33,4 +40,23 @@ pub use model::{
 pub use mutate::{
     MutationCaseResult, MutationKind, MutationOutcome, MutationReport, MutationSuite, Mutator,
     ALLOWED_MUTATION_SUITES,
+};
+pub use shared_scalar::{
+    emit_rattle_module, emit_shared_expr_to_rattle, evaluate_contract_clause, evaluate_shared_expr,
+    extract_cpp_ir_counterexample, find_scalar_counterexample, generate_shared_scalar_artifacts,
+    serialize_shared_expr_to_antt, target_from_shared_unit, translate_contract_clause_to_antt,
+    validate_shared_scalar_unit, verify_shared_unit_fresh, ScalarCounterexample,
+    SharedScalarArtifacts, SharedVerificationVerdict,
+};
+pub use suite::{
+    assert_no_stale_reuse, compute_invalidated_cases, validate_core_seastar_suite, AreaCoverage,
+    Case, CaseExpectedOutcome, CaseProvenance, InvalidationAxis, InvalidationDiff,
+    RustWorkspaceSuitePlan, Suite, SuiteCaseResult, SuiteLanguage, SuiteRunReport, SuiteRunner,
+    CORE_SEASTAR_AREAS,
+};
+pub use temporal::{
+    check_fair_leads_to, check_fair_leads_to_with_omissions, check_invariant,
+    enforce_non_promotion_guard, verify_trace_certificate, FairLeadsToReport, FairnessPremise,
+    FiniteModel, InvariantOutcome, LassoWitness, MultiProfileOrchestrator, MultiProfileReport,
+    OmissionWitnessReport, ProfileVerificationSpec, StateId, TraceCertificate, Transition,
 };

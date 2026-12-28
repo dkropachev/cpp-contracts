@@ -127,7 +127,7 @@ pub fn registration(driver: &Path, target: &Path) -> Result<()> {
     let target = target.canonicalize().map_err(|e| e.to_string())?;
     let root = workspace(driver, &target)?;
     let source = root.path().join("scylla/src/utils/background_tasks.rs");
-    let fixture = read(&root.path().join("contracts/registration_test.rs"))?;
+    let fixture = crate::assets::REGISTRATION_TEST_RS;
     let guarded = mutate(&read(&source)?, PUSH, &format!("{FAULT}\n{PUSH}"))?;
     let late = mutate(
         &guarded,

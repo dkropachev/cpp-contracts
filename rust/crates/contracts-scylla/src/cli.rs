@@ -1,8 +1,10 @@
-use crate::{features, gate, inventory, io, ownership, replay, runner, runtime, selection, Result};
+use crate::{
+    assets, features, gate, inventory, io, native, ownership, replay, runner, runtime, selection,
+    Result,
+};
 use clap::{Subcommand, ValueEnum};
 use serde_json::{json, Value};
 use std::{
-    fs,
     io::Write,
     path::{Path, PathBuf},
 };
@@ -107,6 +109,40 @@ enum Action {
         #[arg(long)]
         verifier: PathBuf,
     },
+    #[command(hide = true)]
+    Native {
+        stage: String,
+        #[arg(long)]
+        verifier: Option<PathBuf>,
+        #[arg(last = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    #[command(hide = true)]
+    BenchmarkPhase {
+        #[arg(long)]
+        verifier: PathBuf,
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        target: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        store: PathBuf,
+        #[arg(long)]
+        previous: Option<PathBuf>,
+        #[arg(long)]
+        phase: String,
+    },
+    #[command(hide = true)]
+    LoadedCapture {
+        #[arg(long)]
+        verifier: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        request: String,
+    },
 }
 fn absolute(path: &Path) -> Result<PathBuf> {
     path.canonicalize()
@@ -200,11 +236,7 @@ pub fn execute(root: &Path, cli: &Args, out: &mut impl Write) -> Result<bool> {
         Action::Space => crate::domain::space(&driver)?,
         Action::Requests => features::requests(&driver, &input()?)?,
         Action::Ownership => ownership::registration(&input()?)?,
-        Action::Materialize => {
-            let template = fs::read_to_string(driver.join("contracts/Registration.antt"))
-                .map_err(|e| e.to_string())?;
-            json!(ownership::materialize(&input()?, &template)?)
-        }
+        Action::Materialize => json!(ownership::materialize(&input()?, assets::REGISTRATION_ANTT)?),
         Action::Omissions => {
             selection::validate_omissions("send_request", &input()?, &replay::JUSTICE)?;
             json!(true)
@@ -219,6 +251,46 @@ pub fn execute(root: &Path, cli: &Args, out: &mut impl Write) -> Result<bool> {
         Action::Benchmark { verifier } => {
             crate::benchmark::run(&driver, &absolute(&verifier)?, &driver.join("build/check"))?;
             return Ok(true);
+        }
+        Action::Native {
+            stage,
+            verifier,
+            args,
+        } => {
+            let verifier = verifier.as_deref().map(absolute).transpose()?;
+            native::dispatch(&driver, verifier.as_deref(), &stage, &args)?
+        }
+        Action::BenchmarkPhase {
+            verifier,
+            source,
+            target,
+            output,
+            store,
+            previous,
+            phase,
+        } => native::benchmark_phase::run_phase(
+            &absolute(&verifier)?,
+            &source,
+            &target,
+            &output,
+            &store,
+            previous.as_deref(),
+            &phase,
+        )?,
+        Action::LoadedCapture {
+            verifier,
+            output,
+            request,
+        } => {
+            let verifier = absolute(&verifier)?;
+            let binding = runner::binding(&driver, &verifier, "loaded")?;
+            let space = crate::domain::space(&driver)?;
+            let req: Value =
+                serde_json::from_str(&request).map_err(|e| format!("invalid request JSON: {e}"))?;
+            let primed = output.file_name().and_then(|s| s.to_str()) == Some("primed");
+            native::loaded_capture::capture_phase(
+                &driver, &verifier, &output, &space, &req, primed, &binding,
+            )?
         }
     };
     writeln!(out, "{value}").map_err(|e| e.to_string())?;

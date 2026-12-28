@@ -631,7 +631,7 @@ fn hygiene_boundary_integration_flags_missing_boundary_predicate_and_passes_when
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
-        .join("contracts-boundaries/tests/fixtures/seastar-impossible-and-trusted.json");
+        .join("contracts-boundaries/tests/fixtures/seastar-boundaries.toml");
     let (registry, _) = load_registry(&fixture, fixture.parent().unwrap(), false).unwrap();
 
     let src = "src/net/tls_openssl.cc";

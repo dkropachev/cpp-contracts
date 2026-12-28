@@ -1,0 +1,72 @@
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌%◌
+from std.Bool use Bool, true, false, cond, not
+from std.Path use ◌≡◌, refl, ap, fun_ext, ◌∙◌
+from native.Bool use eqb, eqb-eq-true_iff
+from cpp_contracts_checked use direct_close, direct_leave, initial, vacant, pending_view, close_at, leave_open_at, leave_waiting_at
+from cpp_contracts_checked use returned_view, leave_returned_at
+from cpp_contracts_checked use init_ops, signal_ops, attach_ops, finish_ops
+from cpp_contracts_checked.Lifetime use run, put, control, Code, truth, bit
+
+abbrev execute : Code → (ℕ → ℕ) → (ℕ → ℕ)
+execute c m = run c (λ _. 0) m
+
+abbrev empty : ℕ → Bool
+empty n = truth (bit (not (truth (bit (truth n)))))
+
+abbrev resume : (ℕ → ℕ) → Code → (ℕ → ℕ)
+resume m c = cond (eqb (m 0) 0) (execute c m) m
+
+abbrev close_branch : (ℕ → ℕ) → ℕ → Bool → (ℕ → ℕ)
+close_branch f n b =
+    let m = execute init_ops (vacant f n) in
+    resume (cond b (execute signal_ops m) m) attach_ops
+
+pub close_split : (m : ℕ → ℕ) (n i : ℕ) (b : Bool) →
+    close_branch m n b i ≡ close_branch (λ _. m i) n b i
+close_split m n i true = refl
+close_split m n i false = refl
+
+pub source_contract : (m : ℕ → ℕ) (n i : ℕ) →
+    execute direct_close (vacant m n) i ≡ close_at n (m i) i
+source_contract m n i = close_split m n i (empty n)
+
+-- The MIR relation is scoped to vacant destinations. Separately check
+-- that the source model refuses to overwrite a live promise.
+pub occupied : (m : ℕ → ℕ) (n : ℕ) →
+    execute direct_close (put (initial m n) 89 1) 0 ≡ 5
+occupied m n = refl
+
+abbrev dec : ℕ → ℕ
+dec n = (n + 18446744073709551616 - 1) % 18446744073709551616
+
+abbrev leave_branch : (ℕ → ℕ) → ℕ → Bool → (ℕ → ℕ)
+leave_branch m n b =
+    let next = put m 16 (dec n) in
+    resume (cond (truth (cond b (m 56) 0)) (execute signal_ops next) next) finish_ops
+
+pub open_split : (m : ℕ → ℕ) (n i : ℕ) (b : Bool) →
+    leave_branch (initial m n) n b i ≡ leave_branch (initial (λ _. m i) n) n b i
+open_split m n i true = refl
+open_split m n i false = refl
+
+pub open_frame : (m : ℕ → ℕ) (n i : ℕ) →
+    execute direct_leave (initial m n) i ≡ leave_open_at n (m i) i
+open_frame m n i = open_split m n i (empty (dec n))
+
+pub waiting_split : (m : ℕ → ℕ) (n i : ℕ) (b : Bool) →
+    leave_branch (pending_view m n) n b i ≡ leave_branch (pending_view (λ _. m i) n) n b i
+waiting_split m n i true = refl
+waiting_split m n i false = refl
+
+pub waiting_frame : (m : ℕ → ℕ) (n i : ℕ) →
+    execute direct_leave (pending_view m n) i ≡ leave_waiting_at n (m i) i
+waiting_frame m n i = waiting_split m n i (empty (dec n))
+
+pub returned_split : (m : ℕ → ℕ) (n i : ℕ) (b : Bool) →
+    leave_branch (returned_view m n 1) n b i ≡ leave_branch (returned_view (λ _. m i) n 1) n b i
+returned_split m n i true = refl
+returned_split m n i false = refl
+
+pub returned_frame : (m : ℕ → ℕ) (n i : ℕ) →
+    execute direct_leave (returned_view m n 1) i ≡ leave_returned_at n (m i) i
+returned_frame m n i = returned_split m n i (empty (dec n))

@@ -46,6 +46,17 @@ fn files(root: &Path, dir: &Path, output: &mut Map<String, Value>) -> io::Result
     Ok(())
 }
 
+fn native_frontend_digest(manifest: &Value) -> Result<Value> {
+    let frontend = &manifest["frontend"];
+    if hash(&frontend["fingerprint"]) {
+        return Ok(frontend["fingerprint"].clone());
+    }
+    if hash(&frontend["implementation_fingerprint"]) {
+        return Ok(frontend["implementation_fingerprint"].clone());
+    }
+    Err("missing native Rust frontend digest".into())
+}
+
 fn bind_compiler(manifest: &Value, binding: &Value, sources: &Value) -> Result<()> {
     const FIELDS: [&str; 10] = [
         "crate_name",
@@ -65,7 +76,7 @@ fn bind_compiler(manifest: &Value, binding: &Value, sources: &Value) -> Result<(
         || manifest["incremental"] != true
         || manifest["profile"]["id"] != "dev"
         || !hash(&manifest["frontend"]["files"]["driver/binary"])
-        || !hash(&manifest["frontend"]["files"]["rust_frontend/refinement.py"])
+        || native_frontend_digest(manifest).is_err()
         || string(&manifest["compiler"]).is_err()
     {
         return Err("stale request compiler manifest".into());
@@ -188,7 +199,7 @@ pub(super) fn check_stage(root: &Path, stage: &str, binding: &Value) -> Result<(
     {
         return Err("changed request compiler inventory".into());
     }
-    let refinement = manifest["frontend"]["files"]["rust_frontend/refinement.py"].clone();
+    let frontend_digest = native_frontend_digest(&manifest)?;
     drop(manifest);
     let mut report = read(root, "progress/send_request/report.json")?;
     let proof = report
@@ -212,7 +223,7 @@ pub(super) fn check_stage(root: &Path, stage: &str, binding: &Value) -> Result<(
         return Err("different request caller or progress diagnostics".into());
     }
     let certificate =
-        certificate::check(root, &spec, &proof, &inputs["toolchain_lock"], &refinement)?;
+        certificate::check(root, &spec, &proof, &inputs["toolchain_lock"], &frontend_digest)?;
     // Replay nodes hash their payload, including an already hashed certificate.
     let certificate = canonical_digest(&Value::String(certificate))?;
     if nodes["progress/send_request/obligations"]

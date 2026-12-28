@@ -1,0 +1,75 @@
+-- Project only the incoming gate's count. A nonzero identity represents
+-- a live source holder. The previous gate must be disjoint when different.
+abbrev holder_links : (ℕ → ℕ) → ℕ → ℕ → (ℕ → ℕ)
+holder_links m x dst = put (put m 92 x) 93 dst
+
+pub copy_empty : (m : ℕ → ℕ) (dst : ℕ) →
+    let g = holder_links (control m 0) 0 dst in
+    (exec copy_count g ≡ g) × (exec assign_count g ≡ g)
+copy_empty m dst =
+    (refl, split (eqb 0 dst))
+  where
+    split : (b : Bool) → let g = holder_links (control m 0) 0 dst in cond (truth (bit b)) g g ≡ g
+    split true = refl
+    split false = refl
+
+pub copy_same : (m : ℕ → ℕ) (x : ℕ) →
+    let g = holder_links (control m 0) x x in exec assign_count g ≡ g
+copy_same m x =
+    let g = holder_links (control m 0) x x in
+    ap (λ b. cond (truth (bit b)) g (exec copy_count g)) ((eqb-eq-true_iff x x).1 refl)
+
+abbrev increase : (ℕ → ℕ) → (ℕ → ℕ)
+increase m = put m 16 ((m 16 + 1) % W)
+
+pub copy_live : (m : ℕ → ℕ) (x dst : ℕ) →
+    let g = holder_links (control m 0) (suc x) dst in exec copy_count g ≡ increase g
+copy_live m x dst =
+    let g = holder_links (control m 0) (suc x) dst in
+    ap (λ b. cond (truth (bit (not b))) (increase g) g) (succ_nonzero x)
+
+pub copy_different : (m : ℕ → ℕ) (x dst : ℕ) → eqb (suc x) dst ≡ false →
+    let g = holder_links (control m 0) (suc x) dst in exec assign_count g ≡ increase g
+copy_different m x dst different =
+    let g = holder_links (control m 0) (suc x) dst in
+    ap (λ b. cond (truth (bit b)) g (exec copy_count g)) different ∙ copy_live m x dst
+
+-- No test of the closed flag appears here. A live copy still increments
+-- after close and must have capacity exactly when an increment occurs.
+pub copy_capacity : (m : ℕ → ℕ) →
+    let allowed = ltb (m 16) max_count ≡ true in
+    let exact = increase m 16 ≡ m 16 + 1 in
+    (allowed → exact) × (exact → allowed)
+copy_capacity m =
+    let bound = ltb-eq-true_iff (m 16) max_count in
+    ((λ ok. let small = bound.0 ok in mod-eq_of_lt omega),
+     (λ exact. let small = subst (λ k. k < W) exact (mod-lt (m 16 + 1) omega) in bound.1 omega))
+
+pub copy_limit : (m : ℕ → ℕ) →
+    let g = holder_links (state m max_count 1) 1 2 in
+    (capacity g ≡ true) × (ltb (g 16) max_count ≡ false) ×
+    (exec copy_count g 16 ≡ 0) × (exec assign_count g 16 ≡ 0) ×
+    (exec assign_count (holder_links g 1 1) 16 ≡ max_count)
+copy_limit m = (refl, refl, refl, refl, refl)
+
+pub copy_pending : (f m : ℕ → ℕ) (n : ℕ) → Attached f m n 1 → n < max_count →
+    Attached f (increase m) (suc n) 1
+copy_pending f m n p lt =
+    let successor : n + 1 ≡ suc n = omega in
+    let count : increase m 16 ≡ suc n =
+          ap (λ k. (k + 1) % W) p.0 ∙ mod-eq_of_lt omega ∙ successor
+    in (count, p.1, p.2, p.3, p.4, p.5, p.6, p.7, p.8, p.9, p.10, p.11)
+
+pub copy_drain : (f m : ℕ → ℕ) (n : ℕ) → Attached f m n 1 → n < max_count →
+    Attached f (delay_move (suc n) (increase m)) 0 3
+copy_drain f m n p lt =
+    returned_releases f (increase m) n omega (copy_pending f m n p lt)
+
+pub copy_linked : (f m : ℕ → ℕ) (n x dst : ℕ) →
+    let g = holder_links (control m 0) (suc x) dst in
+    Attached f g n 1 → n < max_count →
+    Attached f (delay_move (suc n) (exec copy_count g)) 0 3
+copy_linked f m n x dst p lt =
+    let g = holder_links (control m 0) (suc x) dst in
+    subst (λ v. Attached f (delay_move (suc n) v) 0 3)
+        (sym (copy_live m x dst)) (copy_drain f g n p lt)

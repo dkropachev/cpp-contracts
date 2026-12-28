@@ -43,7 +43,7 @@ in for a theorem about the compiled verified CLI.
 
 `codegen/elf.py` starts a restricted validator for the retained executable.
 It emits complete literal bytes, candidate ELF mappings and checked goals
-against the pinned x86 parser and instruction encoding. The Python reifier is
+against the pinned x86 parser and instruction encoding. The reifier is
 untrusted: its output must satisfy the actual model. It explicitly rejects
 unsupported targets, overlapping or noncanonical segments, executable stacks,
 interpreters and dynamic relocations. Its symbol inventory is candidate data;

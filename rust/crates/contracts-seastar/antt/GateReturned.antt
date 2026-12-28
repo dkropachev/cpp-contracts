@@ -1,0 +1,118 @@
+-- Check close at its return boundary, before the caller can move the
+-- future. Handle 3 refers to the original state, whose tag is cell 76.
+abbrev Returned : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → Type 0
+Returned f m n t =
+    (m 0 ≡ 1) × (m 1 ≡ 3) × (closed_value m ≡ 1) × Attached f m n t
+
+pub returned_empty : (f : ℕ → ℕ) → Returned f (exec direct_close (vacant f 0)) 0 3
+returned_empty f =
+    (refl, refl, refl, (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+                       (refl, refl, refl, refl, refl)))
+
+abbrev close_before_move : (ℕ → ℕ) → Bool → (ℕ → ℕ)
+close_before_move m b = resume_call (cond b (exec notify m) m) return_handle
+
+pub returned_busy : (f : ℕ → ℕ) (n : ℕ) →
+    Returned f (exec direct_close (vacant f (suc n))) (suc n) 1
+returned_busy f n =
+    let init = exec transfer_birth (vacant f (suc n)) in
+    let step = ap (close_before_move (put init 56 (init 89))) (busy_test n) in
+    subst (λ g. Returned f g (suc n) 1) (sym step)
+       (refl, refl, refl, (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+                          (refl, refl, refl, refl, refl)))
+
+abbrev leave_attached : (ℕ → ℕ) → (ℕ → ℕ)
+leave_attached m = exec direct_leave (control m 0)
+
+abbrev return_release : (ℕ → ℕ) → Bool → (ℕ → ℕ)
+return_release m b = finish_leave (cond (truth (cond b (m 56) 0)) (exec notify m) m)
+
+pub returned_partial : (f m : ℕ → ℕ) (n : ℕ) → suc (suc n) < W → Attached f m (suc (suc n)) 1 →
+    (leave_attached m 0 ≡ 1) × Attached f (leave_attached m) (suc n) 1
+returned_partial f m n lt p =
+    let next = released m (suc n) in
+    let step : leave_attached m ≡ ret next 0 =
+          ap (λ k. exec release_tail (released m k))
+             (ap (λ k. (k + W - 1) % W) p.0 ∙ decrement (suc n) lt)
+          ∙ ap (return_release next) (busy_test n)
+    in subst (λ g. (g 0 ≡ 1) × Attached f g (suc n) 1) (sym step)
+         (refl, (refl, p.1, p.2, p.3, p.4, p.5, p.6, p.7, p.8, p.9, p.10, p.11))
+
+pub returned_final : (f m : ℕ → ℕ) → Attached f m 1 1 →
+    (leave_attached m 0 ≡ 1) × Attached f (leave_attached m) 0 3
+returned_final f m p =
+    subst (λ g. (exec direct_leave g 0 ≡ 1) × Attached f (exec direct_leave g) 0 3)
+        (sym (returned_equal f m 1 1 p))
+        (refl, (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, p.11))
+
+abbrev delay_move : ℕ → (ℕ → ℕ) → (ℕ → ℕ)
+delay_move zero m = m
+delay_move (suc n) m = delay_move n (leave_attached m)
+
+pub returned_releases : (f m : ℕ → ℕ) (n : ℕ) → suc n < W → Attached f m (suc n) 1 →
+    Attached f (delay_move (suc n) m) 0 3
+returned_releases f m zero lt p = (returned_final f m p).1
+returned_releases f m (suc n) lt p =
+    returned_releases f (leave_attached m) n omega (returned_partial f m n lt p).1
+
+pub returned_ready : (f : ℕ → ℕ) (n : ℕ) → n < W →
+    Attached f (delay_move n (exec direct_close (vacant f n))) 0 3
+returned_ready f zero lt = (returned_empty f).3
+returned_ready f (suc n) lt =
+    returned_releases f (exec direct_close (vacant f (suc n))) n lt (returned_busy f n).3
+
+pub returned_cleanup : (f m : ℕ → ℕ) → Attached f m 0 3 →
+    Drained f (exec transfer_move (control m 0))
+returned_cleanup f m p =
+    subst (λ g. Drained f (exec transfer_move g)) (sym (returned_equal f m 0 3 p))
+      (p.11, refl, refl, refl, refl,
+       (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl,
+         (((refl, refl, refl, refl, refl), refl, refl, refl),
+          ((refl, refl, refl, refl, refl), refl, refl, refl))),
+      ((((refl, refl, refl, refl, refl), refl, refl, refl), refl, refl, refl, refl, refl, refl, refl),
+       (((refl, refl, refl, refl, refl), refl, refl, refl), refl, refl, refl, refl, refl, refl, refl)))
+
+pub returned_caller : (f : ℕ → ℕ) (s n : ℕ) → n < W →
+    let gate = repeated n (before_read f s) in
+    let ready = delay_move n (exec direct_close (control gate 0)) in
+    Attached gate ready 0 3 × Drained gate (exec transfer_move (control ready 0))
+returned_caller f s n lt =
+    let gate = repeated n (before_read f s) in
+    let p = (guarded_prefix f s n lt).0 in
+    let ready = delay_move n (exec direct_close (control gate 0)) in
+    let attached = subst (λ g. Attached gate (delay_move n (exec direct_close g)) 0 3)
+                       (sym (prepare_close gate s n p)) (returned_ready gate n lt) in
+    (attached, returned_cleanup gate ready attached)
+
+-- Move while there are still releases to come. The original tag becomes
+-- invalid and the moved handle is now the only destination for a signal.
+pub returned_move : (f m : ℕ → ℕ) (n : ℕ) → Attached f m (suc n) 1 →
+    Suspended f (exec transfer_move (control m 0)) (suc n)
+returned_move f m n p =
+    subst (λ g. Suspended f (exec transfer_move g) (suc n)) (sym (returned_equal f m (suc n) 1 p))
+      (refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, refl, p.11)
+
+abbrev outstanding : ℕ → ℕ → ℕ
+outstanding zero n = n
+outstanding (suc k) n = suc (outstanding k n)
+
+pub returned_prefix : (f m : ℕ → ℕ) (k n : ℕ) → suc (outstanding k n) < W →
+    Attached f m (suc (outstanding k n)) 1 → (suc n < W) × Attached f (delay_move k m) (suc n) 1
+returned_prefix f m zero n lt p = (lt, p)
+returned_prefix f m (suc k) n lt p =
+    returned_prefix f (leave_attached m) k n omega (returned_partial f m (outstanding k n) lt p).1
+
+pub returned_split : (f : ℕ → ℕ) (k n : ℕ) → suc (outstanding k n) < W →
+    let m = delay_move k (exec direct_close (vacant f (suc (outstanding k n)))) in
+    Drained f (matching (suc n) (exec transfer_move (control m 0)))
+returned_split f k n lt =
+    let closed = exec direct_close (vacant f (suc (outstanding k n))) in
+    let m = delay_move k closed in
+    let p = returned_prefix f closed k n lt (returned_busy f (outstanding k n)).3 in
+    complete_releases f n (exec transfer_move (control m 0)) p.0 (returned_move f m n p.1)
+
+pub returned_stale : (m : ℕ → ℕ) → exec transfer_signal (put (returned_view m 0 1) 75 0) 0 ≡ 5
+returned_stale m = refl
+
+pub returned_once : (m : ℕ → ℕ) → exec transfer_signal (returned_view m 0 3) 0 ≡ 5
+returned_once m = refl

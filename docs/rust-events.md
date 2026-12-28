@@ -15,25 +15,25 @@ consumer supplies its own type layouts, call contracts and entry cases.
    monomorphized symbols, codegen units and coroutine frame byte offsets
    after the MIR snapshots. It leaves rustc's optimization and inlining
    settings unchanged.
-2. [Select the exact instances](../cpp_contracts/rust_frontend/event_object.py)
+2. Select the exact instances (`contracts-frontend-rust` / `contracts-exec`)
    in the fresh rlib from the same invocation. Match one complete text
    section per symbol. Resolve dispatch tables from PC-relative ELF
    relocations and cleanup edges from the associated call-site table.
    Only action-zero cleanup entries are taken. The personality routine
    and association between this table and the unwinder are premises.
-3. [Join MIR and storage](../cpp_contracts/rust_frontend/event_paths.py).
+3. Join MIR and storage (`contracts-frontend-rust`).
    Check promoted, lowered and cancellation MIR with the
    [frame checker](rust-future-frames.md). Match the direct byte tag, the
    selected pinned field, other saved drop flags and the destructor shim.
    Follow the actual receiver and context, moves into private storage and
    typed calls along the selected object paths.
-4. [Interpret instructions](../cpp_contracts/rust_frontend/event_machine.py).
+4. Interpret instructions (`contracts-exec`).
    The checker follows branches using a byte store with symbolic pointer
    identities. It forgets caller-saved registers and the stack red zone
    across calls. Unknown branch inputs, foreign jump entries, unexpected
    relocation forms and unaccounted cycles fail the check. The consumer
    supplies and validates the ABI at each call boundary.
-5. Run [`verify_events`](../cpp_contracts/verification/events.py) with an
+5. Run event verification (`contracts-verify` / `contracts-scylla`) with an
    adapter that freshly selects source and object code. Both AnTT kernels
    check the event laws and the temporal transfer. The checker repeats
    extraction after replay and compares the complete binding before
@@ -42,7 +42,7 @@ consumer supplies its own type layouts, call contracts and entry cases.
 
 ## Memory and progress
 
-The [memory interpreter](../cpp_contracts/rust_frontend/event_memory.py)
+The memory interpreter in `contracts-exec` / `contracts-verify`
 checks the ordering argument, target dispatch, locked compare-exchange,
 mask, address, previous value and retry edge. At the loop header it keeps
 only the address, mask and comparison spills. The failure arm must restore
@@ -50,7 +50,7 @@ this invariant with the value returned by the failed CAS. A successful
 attempt linearizes the selected RMW. The [bit rules](rust-concurrency.md)
 admit arbitrary intervening RMWs on other bits. For progress each failed
 strong CAS spends a distinct intervening change. The induction in
-[Events.antt](../cpp_contracts/verification/Events.antt) excludes infinite
+[Events.antt](../rust/crates/contracts-antt/antt/verification/Events.antt) excludes infinite
 retries if there are only finitely many such changes during this operation.
 Unbounded interference could starve one worker.
 
@@ -84,7 +84,7 @@ publication and progress argument. Invalid Rust values, unknown memory
 aliases, double panics, foreign exceptions, arbitrary callers, link-time
 changes and release-mode copies lie outside this proof.
 
-Run `python3 -m unittest -v tests.test_rust_events` in the proof image.
+Run `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-exec -p contracts-scylla` in the proof image.
 The fixture exercises actual emitted atomics, frame layout and drop glue.
 Independent event cases exercise the positive and negative kernel inputs.
 The driver suite performs the complete integration on production objects.

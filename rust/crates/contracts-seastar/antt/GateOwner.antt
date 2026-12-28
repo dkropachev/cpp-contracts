@@ -1,0 +1,125 @@
+-- A single reactor thread has one TLS slot. The environment provides the
+-- allocation parameter and keeps this slot stable through this caller.
+abbrev reactor_tls : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+reactor_tls t s = put t 0 s
+
+abbrev current_shard : (ℕ → ℕ) → ℕ
+current_shard t = t 0
+
+abbrev owner_test : (ℕ → ℕ) → ℕ → Bool
+owner_test m s = eqb (m 4) 2 && (eqb (m 5) 1 && (eqb (m 7) 1 && (eqb (m 90) 1 && eqb (m 6) s)))
+
+pub owner_birth : (g t : ℕ → ℕ) (s : ℕ) →
+    let id = current_shard (reactor_tls t s) in
+    let gate = before_read g id in
+    (id ≡ s) × (gate 6 ≡ s) × (owner_test gate s ≡ true)
+owner_birth g t s = (refl, refl, (eqb-eq-true_iff s s).1 refl)
+
+pub owner_invalid : (g : ℕ → ℕ) →
+    let m = before_read g 0 in
+    (owner_test m 1 ≡ false) × (owner_test (before_read g 1) 0 ≡ false) ×
+    (owner_test (put m 4 1) 0 ≡ false) × (owner_test (put m 5 0) 0 ≡ false) ×
+    (owner_test (put m 7 0) 0 ≡ false) × (owner_test (put m 90 0) 0 ≡ false)
+owner_invalid g = (refl, refl, refl, refl, refl, refl)
+
+pub owner_prefix : (g : ℕ → ℕ) (s n : ℕ) → n < W →
+    let gate = repeated n (before_read g s) in owner_test gate s ≡ true
+owner_prefix g s n lt =
+    let p = (guarded_prefix g s n lt).0 in
+    let gate = repeated n (before_read g s) in
+    ap (λ k. eqb k 2 && (eqb (gate 5) 1 && (eqb (gate 7) 1 && (eqb (gate 90) 1 && eqb (gate 6) s)))) p.2
+    ∙ ap (λ k. eqb k 1 && (eqb (gate 7) 1 && (eqb (gate 90) 1 && eqb (gate 6) s))) p.3
+    ∙ ap (λ k. eqb k 1 && (eqb (gate 90) 1 && eqb (gate 6) s)) p.5
+    ∙ ap (λ k. eqb k 1 && eqb (gate 6) s) p.6
+    ∙ ap (λ k. eqb k s) p.4 ∙ (eqb-eq-true_iff s s).1 refl
+
+-- Each call consumes the preceding store. The caller restores the phase
+-- after try_enter uses its private Boolean. Only control is reset at entry.
+abbrev owner_count : (ℕ → ℕ) → (ℕ → ℕ)
+owner_count m = exec cpp_get_count (control m 0)
+
+abbrev owner_closed : (ℕ → ℕ) → (ℕ → ℕ)
+owner_closed m = exec cpp_is_closed (control m 0)
+
+abbrev owner_enter : (ℕ → ℕ) → (ℕ → ℕ)
+owner_enter m = register (owner_closed (owner_count m))
+
+abbrev owner_close : (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ)
+owner_close f m = branch_close f (control (owner_enter m) 0)
+
+abbrev owner_repeat : (ℕ → ℕ) → (ℕ → ℕ)
+owner_repeat m = register (owner_closed m)
+
+abbrev owner_last : (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ)
+owner_last f m = slot_leave f (control (owner_count (owner_repeat m)) 0)
+
+abbrev owner_move : (ℕ → ℕ) → (ℕ → ℕ)
+owner_move m = exec transfer_move (control (owner_count m) 0)
+
+-- In this automatic scope both futures die before the gate.
+abbrev owner_scope : Code
+owner_scope = cleanup consume_get (sequence leave_scope closed_destroy)
+
+pub owner_open_calls : (f g : ℕ → ℕ) (s : ℕ) →
+    let m = before_read g s in
+    let a = owner_count m in
+    let b = owner_closed a in
+    let e = owner_enter m in
+    (a 0 ≡ 1) × (a 1 ≡ 0) × (b 0 ≡ 1) × (b 1 ≡ 0) ×
+    (entry_allowed (increment_store f (b 16) (b 56)) ≡ true) ×
+    (owner_test a s ≡ true) × (owner_test b s ≡ true) ×
+    (owner_test e s ≡ true) × Accepted e s 1
+owner_open_calls f g s =
+    let ok = (eqb-eq-true_iff s s).1 refl in
+    (refl, refl, refl, refl, refl, ok, ok, ok,
+     (refl, refl, (refl, refl, refl, refl, refl, refl, refl, refl)))
+
+pub owner_closed_calls : (f g : ℕ → ℕ) (s : ℕ) →
+    let m = owner_close f (before_read g s) in
+    let b = owner_closed m in
+    let r = owner_repeat m in
+    let h = owner_count r in
+    (m 0 ≡ 1) × (m 1 ≡ 3) × (m 76 ≡ 1) × (b 0 ≡ 1) × (b 1 ≡ 1) ×
+    (r 0 ≡ 1) × (r 1 ≡ 0) × (h 0 ≡ 1) × (h 1 ≡ 1) ×
+    (owner_test m s ≡ true) × (owner_test b s ≡ true) ×
+    (owner_test r s ≡ true) × (owner_test h s ≡ true)
+owner_closed_calls f g s =
+    let ok = (eqb-eq-true_iff s s).1 refl in
+    (refl, refl, refl, refl, refl, refl, refl, refl, refl, ok, ok, ok, ok)
+
+pub owner_released : (f g : ℕ → ℕ) (s : ℕ) →
+    let m = owner_last f (owner_close f (before_read g s)) in
+    let n = owner_count m in
+    let done = owner_move m in
+    (owner_test m s ≡ true) × (m 0 ≡ 1) × (m 76 ≡ 3) ×
+    (n 0 ≡ 1) × (n 1 ≡ 0) × (done 0 ≡ 0) × (done 70 ≡ 3) × Taken (exec consume_get done)
+owner_released f g s =
+    ((eqb-eq-true_iff s s).1 refl, refl, refl, refl, refl, refl, refl, (refl, refl, refl, refl, refl))
+
+pub owner_cleanup : (f g t : ℕ → ℕ) (s : ℕ) →
+    let id = current_shard (reactor_tls t s) in
+    let m = owner_last f (owner_close f (before_read g id)) in
+    let done = owner_move m in
+    let last = exec owner_scope done in
+    (owner_test done id ≡ true) × ScopeReleased last × (owner_test last id ≡ false) ×
+    (at_gate f last 0 ≡ 4)
+owner_cleanup f g t s =
+    ((eqb-eq-true_iff s s).1 refl,
+     (((refl, refl, refl, refl, refl), refl, refl, refl), refl, refl, refl, refl, refl, refl, refl),
+     refl, refl)
+
+-- Observing a different current shard cannot establish the owner guard.
+pub owner_required : (g : ℕ → ℕ) (s other : ℕ) →
+    owner_test (before_read g s) other ≡ true → s ≡ other
+owner_required g s other valid = (eqb-eq-true_iff s other).0 valid
+
+pub owner_destructors : (f g : ℕ → ℕ) (s : ℕ) →
+    let m = owner_move (owner_last f (owner_close f (before_read g s))) in
+    let consumed = control (exec consume_get m) 0 in
+    let first = exec consume_future consumed in
+    let second = exec consume_detached first in
+    (first 0 ≡ 0) × (first 72 ≡ 0) × (first 77 ≡ 1) ×
+    (second 0 ≡ 0) × (second 77 ≡ 0) × (second 71 ≡ 1) ×
+    (owner_test second s ≡ true) × (second 16 ≡ 0) × (second 89 ≡ 1)
+owner_destructors f g s =
+    (refl, refl, refl, refl, refl, refl, (eqb-eq-true_iff s s).1 refl, refl, refl)

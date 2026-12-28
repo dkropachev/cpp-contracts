@@ -6,9 +6,16 @@ completed successfully at infrastructure revision
 record does not change the environment recipe or smoke inputs.
 
 ```sh
-python3 scripts/environment.py build
-python3 scripts/environment.py smoke --seastar /path/to/clean/seastar
+cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- toolchain identity
+cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- toolchain check \
+  --image ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e \
+  --strict-accepted --probe-container --check-workflows .github/workflows
 ```
+
+(The original 2026-12-20 acceptance run built and smoke-tested the locked image
+at revision `0bbff2f405a0a0c8403ef820c663d743f5ce0d5b`; ongoing lockfile,
+image-digest, and local/container probe verification now runs natively via
+`xtask toolchain` above.)
 
 The checkout used the synchronized Seastar baseline
 `ae7e346cdbf94d3419bd960a61cb07619673160f`. The image was recreated from the
@@ -23,7 +30,7 @@ substitute proof checker was supplied.
 | Image tag | `cpp-contracts-toolchain:2a0efe4a04f4d5a1` |
 | Image ID | `sha256:7702c5d1fda92a5c02e6f19d70c5f1f631a4b0a5e52f6f3b3fbdd5c6d4d0b04d` |
 | Clang | `22.1.8`, target `x86_64-unknown-linux-gnu` |
-| Python | `3.14.8` |
+| Base image lock `python_version` (unused by native Rust tooling) | `3.14.8` |
 | Rattle/AnTT source revision | `3237c1496bb7566637d2bacf51c67d8c984d4e56` |
 | Rattle binary SHA256 | `f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0` |
 | Environment cache key | `befe2e6831f348f4aaab08c032964edb574e55d76977989d0b377efa96b06619` |

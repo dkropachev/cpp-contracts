@@ -30,7 +30,7 @@ and runtime receipts from the same driver revision, verifier revision,
 lockfiles, image declaration, boundary registry and attempt. Copy these
 five JSON files to one driver's `build/receipts/`. Run the gate from a
 checkout of that same revision with the same lock. The gate needs no
-network, Python, proof binaries or cluster. It trusts artifact delivery
+network, proof binaries or cluster. It trusts artifact delivery
 from the workflow. Receipt checks alone cannot re-execute the proofs.
 
 The gate writes `build/coverage.json` and `build/coverage.md`. A passing
@@ -49,13 +49,14 @@ runtime controls and final gate. The manifest declares two base profiles.
 The matrix probes distinguish additional feature requests. Grouping two
 requests into one class gives neither request proof credit.
 
-The Python modules in `cpp_contracts/scylla` still construct selected
-proof inputs and call the existing compiler, temporal, incremental,
-executable and dual-kernel verification engines. The runner sets
-`SCYLLA_DRIVER` and `CONTRACTS_SCYLLA` for those modules. AnTT files,
-compiler inputs, selectors, Rust fixtures and experiment locks stay in
-the driver. [Issue #309](https://github.com/dkropachev/cpp-contracts/issues/309)
-tracks the remaining adapters through the native engine migration.
+`contracts-scylla` (`rust/crates/contracts-scylla`) is 100% native Rust with
+zero Python. All pilot `.antt` models, harnesses, selector specifications,
+source-contract and temporal/incremental/executable/dual-kernel proof stages,
+and receipts are constructed and executed directly in Rust inside
+`dkropachev/cpp-contracts`. The target driver fork
+(`dkropachev/scylla-rust-driver`) remains a thin overlay containing only
+`contracts.toml`, `contracts/boundaries.toml`, `contracts/verifier.rev`, source
+`#[contract(...)]` annotations, library tests, and thin CI workflows.
 
 ## Standalone inventory
 

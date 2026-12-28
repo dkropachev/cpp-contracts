@@ -1,0 +1,183 @@
+
+-- Restricted interpretation of the selected Clang fragment. A frame is
+-- opaque, including the vptr, padding and all unrelated storage. The
+-- optional tag determines the active union member. No promise is read.
+pub data Stopped : Type 0 where
+  vacant : Stopped
+  holding : (promise : ℕ → ℕ) → Stopped
+
+pub record GateState : Type 0 where
+  pub allocation : ℕ
+  pub owner : ℕ
+  pub live : ℕ
+  pub aliases : ℕ
+  pub count : ℕ
+  pub stopped : Stopped
+  pub frame : ℕ → ℕ
+
+abbrev local_gate : ℕ → ℕ → (ℕ → ℕ) → GateState
+local_gate a s f = record { allocation = a; owner = s; live = 1; aliases = 0;
+                            count = initial_count; stopped = vacant; frame = f }
+
+-- aliases counts competing access paths, excluding the scoped borrow.
+abbrev pub on_owner_shard : GateState → ℕ → Type 0
+on_owner_shard g s = g.owner ≡ s
+
+abbrev pub Entry : ℕ → ℕ → GateState → Type 0
+Entry a s g = (g.allocation ≡ a) × on_owner_shard g s × (g.live ≡ 1)
+              × (g.aliases ≡ 0) × (g.count < W)
+
+abbrev tag : Stopped → ℕ
+tag vacant = 0
+tag (holding _) = 1
+
+abbrev opened : Stopped → ℕ
+opened vacant = source_result 0
+opened (holding _) = source_result 1
+
+abbrev update : ℕ → GateState → GateState
+update zero g = g
+update _ g = record g { count = source_increment g.count }
+
+abbrev after_call : GateState → GateState
+after_call g = update (opened g.stopped) g
+
+-- The result and the set of stores are distinct observations. This
+-- fragment has no throw, suspension, transfer or alias creation rule.
+abbrev writes : ℕ → List ℕ
+writes zero = []
+writes _ = [ count_offset ]
+
+abbrev pub Call : ℕ → ℕ → GateState → ℕ → GateState → List ℕ → Type 0
+Call a s g result out footprint =
+    Entry a s g × (opened g.stopped ≡ result) × (after_call g ≡ out)
+    × (writes (opened g.stopped) ≡ footprint) × Entry a s out
+    × (result + tag g.stopped ≡ 1) × (out.stopped ≡ g.stopped)
+    × (out.frame ≡ g.frame)
+
+abbrev pub Accounting : GateState → ℕ → GateState → Type 0
+Accounting g result out = out.count ≡ contract_count g.count result
+
+abbrev state : ℕ → ℕ → (ℕ → ℕ) → Stopped → ℕ → GateState
+state a s f p n = record (local_gate a s f) { stopped = p; count = n }
+
+pub open_call : (a s : ℕ) (f : ℕ → ℕ) (n : ℕ) → n < W
+    → Call a s (state a s f vacant n) 1 (state a s f vacant (narrow (n + 1))) [ 8 ]
+open_call a s f n lt = ((refl, refl, refl, refl, lt), refl, refl, refl,
+    (refl, refl, refl, refl, mod-lt (n + 1) omega), refl, refl, refl)
+
+pub below_maximum : (a s : ℕ) (f : ℕ → ℕ) (n : ℕ) → n < maximum
+    → Call a s (state a s f vacant n) 1 (state a s f vacant (suc n)) [ 8 ]
+      × Accounting (state a s f vacant n) 1 (state a s f vacant (suc n))
+below_maximum a s f n lt =
+    (subst (λ k. Call a s (state a s f vacant n) 1 (state a s f vacant k) [ 8 ])
+      (mod-eq_of_lt omega ∙ omega) (open_call a s f n omega), omega)
+
+pub closed_call : (a s : ℕ) (f p : ℕ → ℕ) (n : ℕ) → n < W
+    → Call a s (state a s f (holding p) n) 0 (state a s f (holding p) n) []
+      × Accounting (state a s f (holding p) n) 0 (state a s f (holding p) n)
+closed_call a s f p n lt = (((refl, refl, refl, refl, lt), refl, refl, refl,
+    (refl, refl, refl, refl, lt), refl, refl, refl), sym (add-zero n))
+
+-- The caller's while guard reads the same live object on every
+-- iteration. A successor must use exactly the previous post-state.
+pub data Loop (a s : ℕ) (f : ℕ → ℕ) : ℕ → GateState → Type 0 where
+  construct : Loop a s f 0 (local_gate a s f)
+  iterate : {i : ℕ} {g out : GateState}
+      → Loop a s f i g → (g.count ≢ maximum)
+      → Call a s g 1 out [ 8 ] → Loop a s f (suc i) out
+
+pub loop_prefix : (a s : ℕ) (f : ℕ → ℕ) (n : ℕ) → n < W
+    → Loop a s f n (state a s f vacant n)
+loop_prefix a s f zero lt = construct
+loop_prefix a s f (suc n) lt = iterate (loop_prefix a s f n omega)
+    (λ eq. absurd omega) (below_maximum a s f n omega).0
+
+-- The only reachable destructor branch in this caller checks zero,
+-- calls an empty debug helper and resets a disengaged payload.
+pub data Ends : GateState → GateState → Type 0 where
+  destroy_empty : {g : GateState} → (g.live ≡ 1) → (g.aliases ≡ 0)
+      → (g.count ≡ 0) → (g.stopped ≡ vacant)
+      → Ends g (record g { live = 0 })
+
+pub constructed_failure : (a s : ℕ) (f : ℕ → ℕ)
+    → Loop a s f maximum (state a s f vacant maximum)
+      × Call a s (state a s f vacant maximum) 1 (local_gate a s f) [ 8 ]
+      × ((local_gate a s f).count ≢ ((state a s f vacant maximum).count + 1))
+      × Ends (local_gate a s f) (record (local_gate a s f) { live = 0 })
+constructed_failure a s f = (loop_prefix a s f maximum omega,
+    open_call a s f maximum omega, λ eq. absurd omega, destroy_empty refl refl refl refl)
+
+-- Establish agreement at each loop head with the separately checked
+-- count history. The machine entry and replies are still trace premises.
+pub joint_prefix : (a s : ℕ) (f : ℕ → ℕ) (c : CpuModel) (h : UserConfig) (r : Regs)
+    (n : ℕ) → n < W → Loop a s f n (state a s f vacant n) × History c h r n n
+joint_prefix a s f c h r n lt = (loop_prefix a s f n lt, prefix c h r n lt)
+
+abbrev rollover_bytes : List Byte
+rollover_bytes = [ (72 # 8), (137 # 8), (248 # 8), (102 # 8), (199 # 8), (7 # 8), (1 # 8), (0 # 8), (198 # 8), (71 # 8), (2 # 8), (0 # 8), (72 # 8), (199 # 8), (71 # 8), (8 # 8), (255 # 8), (255 # 8), (255 # 8), (255 # 8), (72 # 8), (199 # 8), (71 # 8), (16 # 8), (0 # 8), (0 # 8), (0 # 8), (0 # 8), (195 # 8) ]
+
+abbrev open_bytes : List Byte
+open_bytes = [ (176 # 8), (1 # 8), (195 # 8) ]
+
+abbrev CallerRun : List Byte → CpuModel → Regs → ℕ → ℕ → List Interaction → Regs → Type 0
+CallerRun bytes c r pc len inputs out =
+    (toNat r.rip ≡ (0x400000 + pc))
+    × (ins : Instr)
+    × (decodeBytes (baseline Mode.long64 []) (take len (drop pc bytes)) ≡ some ins)
+    × Trace (dispatch ins (record { cpu = c; start = r })
+              (record r { rip = ofNat 64 (toNat r.rip + len) })) inputs out
+
+-- The two adjacent Boolean fields share a little-endian word store.
+abbrev first_pair : List Interaction
+first_pair = [ mapping 0x200000 AccessKind.write,
+    (Req.store StoreKind.plain (Loc-place [ 0x200000, 0x200001 ] (ofNat 16 1)), tt) ]
+
+abbrev pub CallerResult : CpuModel → UserConfig → Regs → ℕ → ℕ → Type 0
+CallerResult c h r old new =
+    (a : Regs) × CallerRun rollover_bytes c (initial h r) 0 3 [] a
+    × (b : Regs) × CallerRun rollover_bytes c a 3 5 first_pair b
+    × (d : Regs) × CallerRun rollover_bytes c b 8 4 (store8 0x200002 0) d
+    × (e : Regs) × CallerRun rollover_bytes c d 12 8 (store64 0x200008 old) e
+    × (f : Regs) × CallerRun rollover_bytes c e 20 8 (store64 0x200010 new) f
+    × (back : Regs) × CallerRun rollover_bytes c f 28 1 pop_return back
+    × (toNat back.rip ≡ 0x500000) × (toNat (get back.gpr rsp) ≡ 0x7fffffffe000)
+    × (toNat (get back.gpr rax) ≡ 0x200000)
+
+pub caller_rollover : (c : CpuModel) (h : UserConfig) (r : Regs)
+    → CallerResult (record c { vendor = Vendor.intel }) h r maximum 0
+unfolding x86_user_unfold
+caller_rollover c h r = (_, (refl, _, refl, done),
+    _, (refl, _, refl, step (step done)),
+    _, (refl, _, refl, step (step done)),
+    _, (refl, _, refl, step (step done)),
+    _, (refl, _, refl, step (step done)),
+    _, (refl, _, refl, step (step (step done))), refl, refl, refl)
+
+pub caller_open : (c : CpuModel) (h : UserConfig) (r : Regs)
+    → (a : Regs) × CallerRun open_bytes (record c { vendor = Vendor.intel }) (initial h (record r { gpr = set r.gpr rax (0 # 64) })) 0 2 [] a
+    × (back : Regs) × CallerRun open_bytes (record c { vendor = Vendor.intel }) a 2 1 pop_return back
+    × (toNat back.rip ≡ 0x500000) × (toNat (get back.gpr rsp) ≡ 0x7fffffffe000)
+    × (toNat (get back.gpr rax) % 256 ≡ 1)
+unfolding x86_user_unfold
+caller_open c h r = (_, (refl, _, refl, done),
+    _, (refl, _, refl, step (step (step done))), refl, refl, refl)
+
+-- Equality between the untouched frame, source snapshots, trace and
+-- optimized caller result at the unique failing input.
+pub accounting_witness : (a s : ℕ) (f : ℕ → ℕ) (c : CpuModel) (h : UserConfig) (r : Regs)
+    → Loop a s f maximum (state a s f vacant maximum)
+      × Call a s (state a s f vacant maximum) 1 (local_gate a s f) [ 8 ]
+      × (¬ (Accounting (state a s f vacant maximum) 1 (local_gate a s f)))
+      × History c h r W 0
+      × CallerResult (record c { vendor = Vendor.intel }) h r
+          (state a s f vacant maximum).count (local_gate a s f).count
+accounting_witness a s f c h r = ((constructed_failure a s f).0, open_call a s f maximum omega,
+    λ eq. absurd omega, (rollover c h r).0, caller_rollover c h r)
+
+-- Discharge observation on the closed branch under the explicit premise
+-- that close has returned a live, engaged gate with the original count.
+pub closed_observation : (a s : ℕ) (f p : ℕ → ℕ) (c : CpuModel) (h : UserConfig) (r : Regs)
+    → Call a s (state a s f (holding p) 0) 0 (state a s f (holding p) 0) []
+      × Result (record c { vendor = Vendor.intel }) h r 1 0 0 0
+closed_observation a s f p c h r = ((closed_call a s f p 0 omega).0, closed_gate c h r 0 omega)

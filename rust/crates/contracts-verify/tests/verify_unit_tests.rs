@@ -244,7 +244,7 @@ fn boundary_registry_caps_verdict_at_conditional_and_rejects_promotion() {
     let fixture = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .unwrap()
-        .join("contracts-boundaries/tests/fixtures/seastar-impossible-and-trusted.json");
+        .join("contracts-boundaries/tests/fixtures/seastar-boundaries.toml");
     let root = fixture.parent().unwrap();
     let (registry, _) = load_registry(&fixture, root, false).unwrap();
 

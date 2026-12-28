@@ -55,7 +55,7 @@ Both formats are deserialized strictly with `#[serde(deny_unknown_fields)]`: any
 
 | Field | Type | Required | Rule |
 | --- | --- | --- | --- |
-| `registry` | `string` | Yes | Normalized relative POSIX path to `.toml` (or legacy `.json`) boundary registry. |
+| `registry` | `string` | Yes | Normalized relative POSIX path to `contracts/boundaries.toml`. |
 | `require_canonical` | `bool` | No (default `true`) | Require canonical category ordering and schema compliance. |
 
 #### `[profiles.<id>]`

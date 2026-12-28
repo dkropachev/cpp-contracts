@@ -2,11 +2,16 @@
 //! consolidated table/Markdown/JSON/SARIF v2.1.0 renderers (`#296`).
 
 pub mod ci;
+pub mod controls;
 pub mod error;
 pub mod gate;
 pub mod render;
 
 pub use ci::{run_pr_ci, CiFinding, PrCiReport, PrCiRequest, CI_REPORT_KIND, CI_SCHEMA_VERSION};
+pub use controls::{
+    run_complete_coverage_controls, ControlCaseResult, ControlsReport, CONTROLS_REPORT_KIND,
+    CONTROLS_SCHEMA_VERSION,
+};
 pub use error::GateError;
 pub use gate::{
     evaluate_coverage_gate, load_profile_reports_file, seastar_declared_profiles,

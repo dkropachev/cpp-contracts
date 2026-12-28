@@ -233,6 +233,7 @@ dependencies = [
  "contracts-incremental",
  "contracts-schema",
  "contracts-scylla",
+ "contracts-seastar",
  "contracts-sidecar",
  "contracts-verify",
  "serde",
@@ -315,8 +316,10 @@ dependencies = [
  "contracts-boundaries",
  "contracts-schema",
  "contracts-sidecar",
+ "contracts-verify",
  "hex",
  "libc",
+ "rayon",
  "regex",
  "serde",
  "serde_json",
@@ -346,8 +349,14 @@ version = "0.1.0"
 dependencies = [
  "base64",
  "clap",
+ "contracts-antt",
  "contracts-boundaries",
+ "contracts-exec",
+ "contracts-frontend-rust",
+ "contracts-gate",
+ "contracts-incremental",
  "contracts-schema",
+ "contracts-verify",
  "hex",
  "libc",
  "regex",
@@ -355,6 +364,28 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+ "toml",
+]
+
+[[package]]
+name = "contracts-seastar"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "contracts-antt",
+ "contracts-boundaries",
+ "contracts-exec",
+ "contracts-frontend-cpp",
+ "contracts-gate",
+ "contracts-incremental",
+ "contracts-schema",
+ "contracts-sidecar",
+ "contracts-verify",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
  "toml",
 ]
 
@@ -380,7 +411,10 @@ version = "0.1.0"
 dependencies = [
  "contracts-antt",
  "contracts-boundaries",
+ "contracts-frontend-cpp",
+ "contracts-frontend-rust",
  "contracts-schema",
+ "contracts-sidecar",
  "serde",
  "serde_json",
  "sha2",

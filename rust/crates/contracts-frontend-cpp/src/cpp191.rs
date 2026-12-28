@@ -14,15 +14,21 @@
 //!    reverse-order RAII landingpad cleanups, and `noexcept`/double-exception edges.
 
 use contracts_frontend_rust::{
-    SharedContract, SharedLanguage, SharedParameter, SharedType, SharedVerificationUnit,
-    SourceLocation, SourceSpan, SHARED_IR_SCHEMA_VERSION, SHARED_IR_SEMANTICS,
+    ArithmeticDomain, ExprDomain, OutcomeKind, OverflowMode, SharedContract, SharedExpr,
+    SharedLanguage, SharedParameter, SharedType, SharedVerificationUnit, SourceLocation,
+    SourceSpan, SHARED_IR_SCHEMA_VERSION, SHARED_IR_SEMANTICS,
 };
-use contracts_schema::{canonical_json_sha256, is_valid_sha256_hex};
+use contracts_schema::{canonical_json_sha256, is_valid_sha256_hex, AnnotationStatus, ProofStatus};
+use contracts_sidecar::{
+    parse_contract_expression, BinaryOp, ExprContext, ExprDomainMode, ExprType, TypedExpr,
+    TypedExprKind, UnaryOp,
+};
 use serde::{de, Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::error::CppFrontendError;
+use crate::ir::{ExtractionStatus, IrExpr, IrFunction, IrPlace, IrStmt, IrType, IrVariable};
 use crate::libclang::{
     ExtractedFunction, ExtractedRecord, SourceLoc, TemplateArgInfo,
     COMPUTED_OR_UNEVALUATED_NOEXCEPT_EST, UNCONDITIONAL_NOEXCEPT_EST,
@@ -1441,12 +1447,516 @@ pub fn map_cpp_type_to_shared(canonical: &str) -> SharedType {
     }
 }
 
-/// Convert an `ExtractedFunction` + optional validated `Cpp191Bundle` into a
-/// sealed cross-language `SharedVerificationUnit`.
+/// Map a scalar `IrType` into the shared cross-language `SharedType`.
+pub fn adapt_ir_type_to_shared(ty: &IrType) -> SharedType {
+    match ty {
+        IrType::Bool { .. } => SharedType::bool_type(),
+        IrType::Integer { bits, signed, cpp } => {
+            SharedType::integer(*bits, *signed, Some(cpp.clone()))
+        }
+        IrType::Void => SharedType::Void {
+            source_type: Some("void".to_string()),
+        },
+        IrType::Pointer { pointee, .. } => SharedType::Pointer {
+            pointee: Some(Box::new(adapt_ir_type_to_shared(pointee))),
+            is_const: false,
+            source_type: None,
+        },
+        IrType::Null => SharedType::Opaque {
+            source_type: "std::nullptr_t".to_string(),
+        },
+    }
+}
+
+/// Map a `contracts_sidecar::expressions::ExprType` into `SharedType`.
+pub fn adapt_expr_type_to_shared(ty: &ExprType) -> SharedType {
+    match ty {
+        ExprType::Bool { .. } => SharedType::bool_type(),
+        ExprType::Integer { bits, signed, cpp } => SharedType::integer(*bits, *signed, cpp.clone()),
+        ExprType::MathematicalInteger => SharedType::MathematicalInteger,
+        ExprType::Void => SharedType::Void {
+            source_type: Some("void".to_string()),
+        },
+        ExprType::Pointer { pointee, cpp, .. } => SharedType::Pointer {
+            pointee: Some(Box::new(adapt_expr_type_to_shared(pointee))),
+            is_const: cpp.as_deref().is_some_and(|s| s.starts_with("const ")),
+            source_type: cpp.clone(),
+        },
+        ExprType::Record { id, cpp } => SharedType::Record {
+            id: id.clone(),
+            name: cpp.clone().unwrap_or_else(|| id.clone()),
+            source_type: cpp.clone(),
+        },
+        ExprType::Array { cpp, .. } => SharedType::Opaque {
+            source_type: cpp.clone().unwrap_or_else(|| "array".to_string()),
+        },
+        ExprType::OwnershipResource => SharedType::Opaque {
+            source_type: "ownership-resource".to_string(),
+        },
+        ExprType::Symbolic { cpp, .. } => SharedType::Opaque {
+            source_type: cpp.clone(),
+        },
+    }
+}
+
+/// Adapt a scalar IR expression into a validated cross-language `SharedExpr`.
+pub fn adapt_ir_expr_to_shared(
+    expr: &IrExpr,
+    param_names: &BTreeMap<String, String>,
+) -> Result<SharedExpr, CppFrontendError> {
+    let shared = match expr {
+        IrExpr::Literal { ty, value, .. } => {
+            let val = match (ty, value) {
+                (IrType::Bool { .. }, Some(v)) => Value::Bool(*v != 0),
+                (IrType::Integer { .. }, Some(v)) => {
+                    let n = i64::try_from(*v).map_err(|_| {
+                        CppFrontendError::Cpp191(format!("literal {v} overflows i64 in SharedExpr"))
+                    })?;
+                    Value::from(n)
+                }
+                _ => {
+                    return Err(CppFrontendError::Cpp191(
+                        "non-integral or null literal cannot be adapted into scalar SharedExpr"
+                            .to_string(),
+                    ))
+                }
+            };
+            SharedExpr::Literal {
+                value: val,
+                ty: adapt_ir_type_to_shared(ty),
+            }
+        }
+        IrExpr::Load { ty, place, .. } => match place.as_ref() {
+            IrPlace::Variable { variable, .. } => {
+                let Some(pname) = param_names.get(variable) else {
+                    return Err(CppFrontendError::Cpp191(format!(
+                        "load of non-parameter local `{variable}` requires stateful IR extension"
+                    )));
+                };
+                SharedExpr::Parameter {
+                    name: pname.clone(),
+                    ty: adapt_ir_type_to_shared(ty),
+                }
+            }
+            IrPlace::Deref { .. } => {
+                return Err(CppFrontendError::Cpp191(
+                    "pointer dereference load requires memory-model extension".to_string(),
+                ))
+            }
+        },
+        IrExpr::Convert { ty, value, rule, .. } => {
+            let shared_rule = match rule.as_str() {
+                "nonzero" => "nonzero",
+                "congruent-modulo-destination-width" => "congruent-modulo-destination-width",
+                other => {
+                    return Err(CppFrontendError::Cpp191(format!(
+                        "conversion rule `{other}` is outside the shared scalar subset"
+                    )))
+                }
+            };
+            SharedExpr::Convert {
+                rule: shared_rule.to_string(),
+                operand: Box::new(adapt_ir_expr_to_shared(value, param_names)?),
+                ty: adapt_ir_type_to_shared(ty),
+            }
+        }
+        IrExpr::Unary {
+            ty,
+            operator,
+            operand,
+            ..
+        } => SharedExpr::Unary {
+            operator: operator.clone(),
+            operand: Box::new(adapt_ir_expr_to_shared(operand, param_names)?),
+            ty: adapt_ir_type_to_shared(ty),
+        },
+        IrExpr::Binary {
+            ty,
+            operator,
+            left,
+            right,
+            domain,
+            requires,
+            ..
+        } => {
+            if operator == "," {
+                return Err(CppFrontendError::Cpp191(
+                    "comma operator is outside shared scalar expression subset".to_string(),
+                ));
+            }
+            let is_cmp_or_log = matches!(
+                operator.as_str(),
+                "==" | "!=" | "<" | "<=" | ">" | ">=" | "&&" | "||"
+            );
+            let is_shift = matches!(operator.as_str(), "<<" | ">>");
+            let shared_ty = adapt_ir_type_to_shared(ty);
+            let (arith, overflow) = if is_cmp_or_log {
+                (ArithmeticDomain::NonArithmetic, OverflowMode::NotApplicable)
+            } else if is_shift {
+                (ArithmeticDomain::Machine, OverflowMode::MaskedShift)
+            } else {
+                let ov = match domain.overflow.as_str() {
+                    "undefined" => OverflowMode::Undefined,
+                    "modulo-2^bits" => OverflowMode::Modulo2Bits,
+                    _ => OverflowMode::NotApplicable,
+                };
+                let ar = if domain.arithmetic == "machine" {
+                    ArithmeticDomain::Machine
+                } else {
+                    ArithmeticDomain::NonArithmetic
+                };
+                (ar, ov)
+            };
+            let mut outcomes = vec![OutcomeKind::Normal];
+            if overflow == OverflowMode::Undefined || matches!(operator.as_str(), "/" | "%") {
+                outcomes.push(OutcomeKind::Ub);
+            }
+            SharedExpr::Binary {
+                operator: operator.clone(),
+                left: Box::new(adapt_ir_expr_to_shared(left, param_names)?),
+                right: Box::new(adapt_ir_expr_to_shared(right, param_names)?),
+                ty: shared_ty.clone(),
+                domain: ExprDomain {
+                    arithmetic: arith,
+                    ty: if is_cmp_or_log {
+                        shared_ty
+                    } else {
+                        adapt_ir_type_to_shared(&domain.ty)
+                    },
+                    overflow,
+                },
+                requires: requires.clone(),
+                outcomes,
+            }
+        }
+        IrExpr::Conditional {
+            ty,
+            condition,
+            then_expr,
+            else_expr,
+            ..
+        } => SharedExpr::Conditional {
+            condition: Box::new(adapt_ir_expr_to_shared(condition, param_names)?),
+            then_expr: Box::new(adapt_ir_expr_to_shared(then_expr, param_names)?),
+            else_expr: Box::new(adapt_ir_expr_to_shared(else_expr, param_names)?),
+            ty: adapt_ir_type_to_shared(ty),
+        },
+        IrExpr::Call {
+            ty,
+            target,
+            arguments,
+            outcomes,
+            ..
+        } => {
+            let mut args = Vec::with_capacity(arguments.len());
+            for a in arguments {
+                args.push(adapt_ir_expr_to_shared(a, param_names)?);
+            }
+            SharedExpr::Call {
+                target_id: target.clone(),
+                args,
+                ty: adapt_ir_type_to_shared(ty),
+                may_throw: outcomes.iter().any(|o| o == "exception"),
+            }
+        }
+        other => {
+            return Err(CppFrontendError::Cpp191(format!(
+                "IR expression `{}` is outside the shared scalar expression subset",
+                other.id()
+            )));
+        }
+    };
+    shared.validate("body")?;
+    Ok(shared)
+}
+
+/// Adapt a terminal scalar `IrStmt` body (`Scope` -> `Return` / `If-else`) into
+/// a validated `SharedExpr`.
+pub fn adapt_ir_body_to_shared(
+    stmt: &IrStmt,
+    parameters: &[IrVariable],
+) -> Result<SharedExpr, CppFrontendError> {
+    let param_names: BTreeMap<String, String> = parameters
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let name = if p.name.trim().is_empty() {
+                format!("arg{i}")
+            } else {
+                p.name.clone()
+            };
+            (p.id.clone(), name)
+        })
+        .collect();
+
+    fn adapt_stmt(
+        stmt: &IrStmt,
+        param_names: &BTreeMap<String, String>,
+    ) -> Result<SharedExpr, CppFrontendError> {
+        match stmt {
+            IrStmt::Scope { statements, .. } => {
+                if statements.len() != 1 {
+                    return Err(CppFrontendError::Cpp191(
+                        "shared scalar body requires a single terminal return/branch statement"
+                            .to_string(),
+                    ));
+                }
+                adapt_stmt(&statements[0], param_names)
+            }
+            IrStmt::Return { value, .. } => {
+                let expr = value.as_ref().ok_or_else(|| {
+                    CppFrontendError::Cpp191(
+                        "void return is outside the shared scalar value subset".to_string(),
+                    )
+                })?;
+                adapt_ir_expr_to_shared(expr, param_names)
+            }
+            IrStmt::If {
+                condition,
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let Some(else_stmt) = else_branch else {
+                    return Err(CppFrontendError::Cpp191(
+                        "if statement without else is outside the terminal shared scalar subset"
+                            .to_string(),
+                    ));
+                };
+                let cond = adapt_ir_expr_to_shared(condition, param_names)?;
+                let then_expr = adapt_stmt(then_branch, param_names)?;
+                let else_expr = adapt_stmt(else_stmt, param_names)?;
+                let ty = match &then_expr {
+                    SharedExpr::Literal { ty, .. }
+                    | SharedExpr::Parameter { ty, .. }
+                    | SharedExpr::Unary { ty, .. }
+                    | SharedExpr::Binary { ty, .. }
+                    | SharedExpr::Convert { ty, .. }
+                    | SharedExpr::Conditional { ty, .. }
+                    | SharedExpr::Fits { ty, .. }
+                    | SharedExpr::Call { ty, .. } => ty.clone(),
+                };
+                Ok(SharedExpr::Conditional {
+                    condition: Box::new(cond),
+                    then_expr: Box::new(then_expr),
+                    else_expr: Box::new(else_expr),
+                    ty,
+                })
+            }
+            _ => Err(CppFrontendError::Cpp191(
+                "non-terminal statement is outside the shared scalar expression subset".to_string(),
+            )),
+        }
+    }
+
+    let expr = adapt_stmt(stmt, &param_names)?;
+    expr.validate("body")?;
+    Ok(expr)
+}
+
+/// Adapt a typed sidecar contract expression (`contracts_sidecar::expressions::TypedExpr`)
+/// into a validated `SharedExpr` when it belongs to the machine/boolean expression subset.
+pub fn adapt_typed_contract_expr(expr: &TypedExpr) -> Result<SharedExpr, CppFrontendError> {
+    let ty = adapt_expr_type_to_shared(&expr.ty);
+    let shared = match &expr.kind {
+        TypedExprKind::LiteralBool { value } => SharedExpr::Literal {
+            value: Value::Bool(*value),
+            ty: SharedType::bool_type(),
+        },
+        TypedExprKind::LiteralInt { value } => {
+            let n = i64::try_from(*value).map_err(|_| {
+                CppFrontendError::Cpp191(format!("contract literal {value} overflows i64"))
+            })?;
+            let lit_ty = match ty {
+                SharedType::MathematicalInteger => SharedType::integer(64, true, None),
+                other => other,
+            };
+            SharedExpr::Literal {
+                value: Value::from(n),
+                ty: lit_ty,
+            }
+        }
+        TypedExprKind::Symbol { name } => SharedExpr::Parameter {
+            name: name.clone(),
+            ty,
+        },
+        TypedExprKind::Unary { operator, value } => SharedExpr::Unary {
+            operator: operator.as_str().to_string(),
+            operand: Box::new(adapt_typed_contract_expr(value)?),
+            ty: match operator {
+                UnaryOp::Not => SharedType::bool_type(),
+                _ => match ty {
+                    SharedType::MathematicalInteger => SharedType::integer(64, true, None),
+                    other => other,
+                },
+            },
+        },
+        TypedExprKind::Binary {
+            operator,
+            left,
+            right,
+            domain,
+        } => {
+            if *operator == BinaryOp::Implies {
+                // Desugar `a ==> b` as `!a || b` in boolean SharedExpr.
+                let l = adapt_typed_contract_expr(left)?;
+                let r = adapt_typed_contract_expr(right)?;
+                let not_l = SharedExpr::Unary {
+                    operator: "!".to_string(),
+                    operand: Box::new(l),
+                    ty: SharedType::bool_type(),
+                };
+                SharedExpr::Binary {
+                    operator: "||".to_string(),
+                    left: Box::new(not_l),
+                    right: Box::new(r),
+                    ty: SharedType::bool_type(),
+                    domain: ExprDomain {
+                        arithmetic: ArithmeticDomain::NonArithmetic,
+                        ty: SharedType::bool_type(),
+                        overflow: OverflowMode::NotApplicable,
+                    },
+                    requires: Vec::new(),
+                    outcomes: vec![OutcomeKind::Normal],
+                }
+            } else {
+                let l = adapt_typed_contract_expr(left)?;
+                let r = adapt_typed_contract_expr(right)?;
+                let op_str = operator.as_str().to_string();
+                let is_cmp_or_log = matches!(
+                    operator,
+                    BinaryOp::Eq
+                        | BinaryOp::Ne
+                        | BinaryOp::Lt
+                        | BinaryOp::Le
+                        | BinaryOp::Gt
+                        | BinaryOp::Ge
+                        | BinaryOp::And
+                        | BinaryOp::Or
+                );
+                let is_shift = matches!(operator, BinaryOp::Shl | BinaryOp::Shr);
+                let res_ty = match ty {
+                    SharedType::MathematicalInteger => SharedType::integer(64, true, None),
+                    other => other,
+                };
+                let (arith, overflow) = if is_cmp_or_log {
+                    (ArithmeticDomain::NonArithmetic, OverflowMode::NotApplicable)
+                } else if is_shift {
+                    (ArithmeticDomain::Machine, OverflowMode::MaskedShift)
+                } else {
+                    let signed = matches!(res_ty, SharedType::Integer { signed: true, .. });
+                    let ov = if *domain == ExprDomainMode::Machine && signed {
+                        OverflowMode::Undefined
+                    } else {
+                        OverflowMode::Modulo2Bits
+                    };
+                    (ArithmeticDomain::Machine, ov)
+                };
+                let mut outcomes = vec![OutcomeKind::Normal];
+                if overflow == OverflowMode::Undefined
+                    || matches!(operator, BinaryOp::Div | BinaryOp::Rem)
+                {
+                    outcomes.push(OutcomeKind::Ub);
+                }
+                SharedExpr::Binary {
+                    operator: op_str,
+                    left: Box::new(l),
+                    right: Box::new(r),
+                    ty: res_ty.clone(),
+                    domain: ExprDomain {
+                        arithmetic: arith,
+                        ty: res_ty,
+                        overflow,
+                    },
+                    requires: expr.obligations.iter().map(|o| o.kind.clone()).collect(),
+                    outcomes,
+                }
+            }
+        }
+        TypedExprKind::Conditional {
+            condition,
+            then_branch,
+            else_branch,
+        } => {
+            let res_ty = match ty {
+                SharedType::MathematicalInteger => SharedType::integer(64, true, None),
+                other => other,
+            };
+            SharedExpr::Conditional {
+                condition: Box::new(adapt_typed_contract_expr(condition)?),
+                then_expr: Box::new(adapt_typed_contract_expr(then_branch)?),
+                else_expr: Box::new(adapt_typed_contract_expr(else_branch)?),
+                ty: res_ty,
+            }
+        }
+        TypedExprKind::ToMath { value, .. } => adapt_typed_contract_expr(value)?,
+        _ => {
+            return Err(CppFrontendError::Cpp191(
+                "contract expression node requires an extended shared contract representation"
+                    .to_string(),
+            ));
+        }
+    };
+    shared.validate("contract_expr")?;
+    Ok(shared)
+}
+
+/// Parse and type-check raw C++ contract `requires` and `ensures` clauses using
+/// `contracts_sidecar::expressions::parse_contract_expression`, returning a
+/// validated `SharedContract` that strictly preserves `proof_status: ProofStatus::Unproved`.
+pub fn build_shared_contract_from_clauses(
+    annotation_status: AnnotationStatus,
+    requires_clauses: &[String],
+    ensures_clauses: &[String],
+    modifies: Vec<String>,
+    invariants: Vec<String>,
+    requires_ctx: &ExprContext,
+    ensures_ctx: &ExprContext,
+) -> Result<SharedContract, CppFrontendError> {
+    for clause in requires_clauses {
+        let typed = parse_contract_expression(clause, requires_ctx)?;
+        if !typed.ty.is_bool() {
+            return Err(CppFrontendError::Cpp191(format!(
+                "requires clause `{clause}` must evaluate to bool, got {}",
+                typed.ty.kind_name()
+            )));
+        }
+    }
+    for clause in ensures_clauses {
+        let typed = parse_contract_expression(clause, ensures_ctx)?;
+        if !typed.ty.is_bool() {
+            return Err(CppFrontendError::Cpp191(format!(
+                "ensures clause `{clause}` must evaluate to bool, got {}",
+                typed.ty.kind_name()
+            )));
+        }
+    }
+    let contract = SharedContract {
+        annotation_status,
+        proof_status: ProofStatus::Unproved,
+        requires: requires_clauses.to_vec(),
+        ensures: ensures_clauses.to_vec(),
+        modifies,
+        invariants,
+        progress: None,
+        assumptions: Vec::new(),
+    };
+    contract.validate("contract")?;
+    Ok(contract)
+}
+
+/// Convert an `ExtractedFunction` + optional lowered `IrFunction`, validated
+/// `SharedContract`, and optional validated `Cpp191Bundle` into a sealed
+/// cross-language `SharedVerificationUnit`.
+///
+/// When `ir_function` has `ExtractionStatus::Extracted` and a scalar body, adapts
+/// the real IR body into `unit.body = Some(SharedExpr)` instead of a `None` stub.
 pub fn to_shared_verification_unit(
     func: &ExtractedFunction,
     profile: &str,
     source_sha256: &str,
+    ir_function: Option<&IrFunction>,
+    contract: Option<&SharedContract>,
     bundle: Option<&Cpp191Bundle>,
 ) -> Result<SharedVerificationUnit, CppFrontendError> {
     let mut lifetime_extensions: BTreeMap<String, Value> = BTreeMap::new();
@@ -1495,6 +2005,24 @@ pub fn to_shared_verification_unit(
 
     let return_type = map_cpp_type_to_shared(&func.canonical_result_type);
 
+    let body = match ir_function {
+        Some(ir_fn) if ir_fn.extraction_status == ExtractionStatus::Extracted => {
+            let stmt = ir_fn.body.as_ref().ok_or_else(|| {
+                CppFrontendError::Cpp191("extracted IrFunction missing body".to_string())
+            })?;
+            Some(adapt_ir_body_to_shared(stmt, &ir_fn.parameters)?)
+        }
+        _ => None,
+    };
+
+    let shared_contract = match contract {
+        Some(c) => {
+            c.validate("contract")?;
+            c.clone()
+        }
+        None => SharedContract::pending_unproved(),
+    };
+
     let unit = SharedVerificationUnit {
         schema_version: SHARED_IR_SCHEMA_VERSION,
         semantics: SHARED_IR_SEMANTICS.to_string(),
@@ -1509,8 +2037,8 @@ pub fn to_shared_verification_unit(
         source_sha256: source_sha256.to_string(),
         parameters,
         return_type,
-        body: None,
-        contract: SharedContract::pending_unproved(),
+        body,
+        contract: shared_contract,
         lifetime_extensions,
         fingerprint: String::new(),
     }

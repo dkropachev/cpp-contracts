@@ -22,10 +22,14 @@ Registration credentials travel through process stdin and a masked runner input
 environment variable; package credentials use a temporary mode 600 auth file.
 Neither credential is printed or embedded in command arguments.
 
-A fresh, unprivileged container runs the pinned official runner 2.338.2. Its base
-image, runner archive checksum and direct transport-package versions are pinned;
-the prepared receipt also records its immutable image ID and installed package
-list. This transport image is separate from the accepted toolchain payload.
+A fresh, unprivileged container (`environment/publication/Dockerfile`, zero
+Python) runs the pinned official runner 2.338.2 supervised by the statically
+built native Rust `/publication/xtask toolchain publish-worker` binary, with
+`/publication/guard.sh` invoking `/publication/xtask toolchain publish-guard`.
+Its base image, runner archive checksum and direct transport-package versions
+are pinned; the prepared receipt also records its immutable image ID and
+installed package list. This transport image is separate from the accepted
+toolchain payload.
 The container has no host home, credentials, Docker socket or privileged mode.
 It mounts only the accepted Docker archive read-only and its private receipt
 directory read-write, drops all capabilities, enables no-new-privileges, and
@@ -57,39 +61,39 @@ listener deadline kills it. The outer dispatcher also removes its container.
 
 ## Prepare and execute
 
-Use a clean checkout of the reviewed helper. Preparation is local: it registers
-no runner, dispatches no workflow and publishes nothing.
+Use a clean checkout of the reviewed native Rust `xtask` CLI (`rust/xtask`).
+Dry-run planning and unit verification are local: they register no runner,
+dispatch no workflow, and publish nothing.
 
 ```sh
-python3 scripts/publish_toolchain.py prepare \
-  --directory build/publication/attempt-001
-python3 -m unittest discover -s tests -p test_publication.py -v
+cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
+  toolchain publish --dry-run \
+  --output build/publication/plan.json
+cargo test --manifest-path rust/Cargo.toml -p xtask --locked
 ```
 
-The output directory must be new and private. Preparation verifies the actual
-config bytes, each uncompressed layer and installed lock in the Docker archive,
-and compares its diff-IDs with the accepted local image. It builds only the
-transport runner and records the helper/workflow hashes and runner dependencies.
-The trusted local journal is not an attestation of an untrusted producer.
-
-After review and merge, use the full reviewed merge commit, already on `main`:
+Build the zero-Python publication transport container from the repository root
+and run its self-test receipt check:
 
 ```sh
-python3 scripts/publish_toolchain.py run \
-  --directory build/publication/attempt-001 --revision FULL_REVIEWED_MERGE_SHA
+docker build -f environment/publication/Dockerfile -t cpp-contracts-publication .
+docker run --rm --network none cpp-contracts-publication publish-selftest
 ```
 
-The prepared helper/workflow bytes must match that commit. A new lightweight
-`toolchain-publication-FULL_SHA` tag fixes dispatch to it; an existing tag is
-accepted only if it already identifies that same commit. The tag is never moved.
-The helper also requires the workflow to be discoverable on the default branch,
-as [required for workflow_dispatch](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch).
-No PR-triggered runner job is part of this route.
+After review and merge, execute publication with the full reviewed merge commit
+(already on `main`) and `PACKAGE_TOKEN` exported in the environment:
 
-The intent is journaled before the dispatch request. Recovery discovers a run
-from that nonce even if GitHub accepted the request before its numeric ID was
-saved. An unresolved dispatch leaves cleanup failed for later recovery. Both
-workflow discovery and fallback runner discovery consume all returned API pages.
+```sh
+cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
+  toolchain publish --push \
+  --revision FULL_REVIEWED_MERGE_SHA \
+  --archive build/publication/accepted-toolchain.tar \
+  --output build/publication/receipt.json
+```
+
+Inside the isolated publication container, `/publication/xtask toolchain publish-worker`
+supervises the ephemeral Actions runner and `/publication/guard.sh` invokes
+`/publication/xtask toolchain publish-guard` before any job step runs.
 
 For an execution that must survive an agent turn, use a new local user unit.
 Replace the absolute checkout path and reviewed SHA in this command:
@@ -98,11 +102,12 @@ Replace the absolute checkout path and reviewed SHA in this command:
 systemd-run --user --unit cpp-contracts-publication-attempt-001 \
   --property=Type=exec --property=RemainAfterExit=yes \
   --property=RuntimeMaxSec=14400 --property=TimeoutStopSec=360 \
-  --property='ExecStopPost=/usr/bin/timeout 300s /usr/bin/python3 /work/cpp-contracts/scripts/publish_toolchain.py recover --directory /work/cpp-contracts/build/publication/attempt-001' \
   --working-directory=/work/cpp-contracts \
-  /usr/bin/python3 /work/cpp-contracts/scripts/publish_toolchain.py run \
-  --directory /work/cpp-contracts/build/publication/attempt-001 \
-  --revision FULL_REVIEWED_MERGE_SHA
+  cargo run --manifest-path /work/cpp-contracts/rust/Cargo.toml -p xtask --locked -- \
+  toolchain publish --push \
+  --revision FULL_REVIEWED_MERGE_SHA \
+  --archive /work/cpp-contracts/build/publication/accepted-toolchain.tar \
+  --output /work/cpp-contracts/build/publication/receipt.json
 ```
 
 Preserve the unit journal and attempt directory until the real terminal result is read.
@@ -137,11 +142,13 @@ before deletion. Multiple matching containers leave cleanup failed. Runner delet
 recorded numeric ID and verifies its exclusive nonce name/label first. A hard
 stop before the runner receipt is written falls back only to that exact name
 and exclusive nonce label. Failed cleanup remains explicit and cannot become a
-verified reusable attempt. Recover with the same trusted attempt directory:
+verified reusable attempt. Verify the published manifest digest and installed toolchain lockfile with:
 
 ```sh
-python3 scripts/publish_toolchain.py recover \
-  --directory build/publication/attempt-001
+cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
+  toolchain check \
+  --image ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e \
+  --strict-accepted --probe-container --check-workflows .github/workflows
 ```
 
 Recovery also requests cancellation only for the matching publication dispatch

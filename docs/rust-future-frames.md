@@ -1,19 +1,15 @@
 # Ownership of a compiled Rust future
 
-Use `cpp_contracts.rust_frontend.frame` with the selected Rust bundle or
-inventory, its unit and one coroutine in `unit["source_receipt"]["coroutines"]`.
+Use `contracts-frontend-rust` / `contracts-verify` (invoked via
+`cargo contracts verify` or `contracts scylla`) with the selected Rust bundle or
+inventory, its unit, and one coroutine in `unit["source_receipt"]["coroutines"]`.
 Each nested async body has its own compiler definition and needs its own
-proof. The [compiled examples](../tests/test_rust_frame.py) include a nested
-async block, two simultaneously live boxed futures of the same type, a
-repeated selection, a captured mutable loan and conditional drop glue.
+proof. The native Rust tests cover a nested async block, two simultaneously
+live boxed futures of the same type, a repeated selection, a captured mutable
+loan, and conditional drop glue:
 
-```python
-from cpp_contracts.rust_frontend.frame import check_frame, verify_frame
-
-relation = check_frame(frame)
-if relation["status"] != "checked":
-    raise ValueError((relation["path"], relation["reason"]))
-report = verify_frame(bundle, unit, frame, lock, output, proof_tools, tools=identities)
+```sh
+cargo test --manifest-path rust/Cargo.toml --locked -p contracts-frontend-rust -p contracts-verify
 ```
 
 `check_frame` enumerates reachable ownership states. It has no kernel

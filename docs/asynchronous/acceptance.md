@@ -37,7 +37,7 @@ The source fixture revision is `6835f2715d84e9be4f6bd06310b301cf287396bb`.
 Its revision is distinct from the historical implementation revision
 `7b5614cb5986c9d4622bf85c52d50ff2acadd9ea` and from this integration's
 implementation identity. The merge preserves the exact proof/source artifacts
-and installed algebra bytes. Changed shared Python code and documentation
+and installed algebra bytes. Changed shared verifier code and documentation
 change the current extractor/adapter identities: historical source receipts
 must not be relabeled as fresh merged-branch receipts.
 

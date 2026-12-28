@@ -1,40 +1,36 @@
 # M2 Executable Coverage Matrix (`#210`)
 
-`cpp_contracts/executable/matrix/` extends executable-level functional verification
+`contracts-exec` (`rust/crates/contracts-exec`, invoked via `contracts exec matrix`) extends executable-level functional verification
 beyond the single-target pilots (Seastar `gate` `#18` and Rust driver `#209`)
 across the complete M1-admitted coverage matrices for **both repositories**:
 C++/Seastar and `scylla-rust-driver`.
 
 ## Package Architecture
 
-- [`schema.py`](../../cpp_contracts/executable/matrix/schema.py):
+- **`contracts-exec::matrix`** (`rust/crates/contracts-exec/src/matrix/`):
   Defines `ExecutableMatrixSpec`, `MatrixCell`, `DeclaredConfiguration`,
   `PublicRootRequirement`, `LinkedDependencySpec`, `StageEvidence`,
   `StageEvidenceChain`, `EquivalenceJustification`, `BoundaryEntry`,
   `ExcludedExtension`, `ProgressMetadata`, signed stage receipt builders, and
-  `build_rust_feature_equivalence_justifications` (reusing `#185`
-  `cpp_contracts/verification/feature_partition.py`).
-- [`evaluator.py`](../../cpp_contracts/executable/matrix/evaluator.py):
+  Rust Cargo feature-partition equivalence justifications (`contracts-frontend-rust`).
   Implements fail-closed per-stage cryptographic validation (including live `#201`
-  `validate_preservation_evidence` on `llvm_ir`), per-cell evaluation,
-  equivalence-class validation, clean vs content-addressed incremental replay
-  (`evaluate_matrix_clean`, `evaluate_matrix_incremental`, `MatrixCellCache`),
-  semantic equivalence verification (`compare_clean_and_incremental`), exact
+  LLVM IR preservation validation), per-cell evaluation,
+  equivalence-class validation, clean vs content-addressed incremental replay,
+  semantic equivalence verification, exact
   `(public_root, configuration_id, stage)` failure attribution, and real measured
   time/memory/cache telemetry.
-- [`ExecutableMatrix.antt`](../../cpp_contracts/executable/matrix/ExecutableMatrix.antt):
+- [`ExecutableMatrix.antt`](../../rust/crates/contracts-exec/antt/matrix/ExecutableMatrix.antt):
   Constructive, axiom-free AnTT specification (0 axioms, 0 holes) formalizing
   5-stage continuity, configuration/profile/feature binding, dependency digest
   pinning, reachability & symbol/relocation completeness, equivalence soundness,
   clean-vs-incremental equivalence, `#219` boundary honesty (including matrix-level
   weakened-boundary rejection), and progress/safety separation, together with
   6 universal meta-theorems.
-- [`proof.py`](../../cpp_contracts/executable/matrix/proof.py):
+- **Dual-kernel proof replay (`contracts exec matrix`)**:
   Generates matrix-bound AnTT proof obligations directly from evaluated matrix
-  digests and facts (`generate_executable_matrix_obligations`), replays them
-  through both AnTT kernels (`verify_executable_matrix_proof`), binds
-  `ExecutableMatrixReceipt`, and validates receipts fail-closed
-  (`validate_executable_matrix_evidence`).
+  digests and facts, replays them
+  through both AnTT kernels (`antt` + `antt-core`), binds
+  `ExecutableMatrixReceipt`, and validates receipts fail-closed.
 
 ## Cross-Language Coverage Matrices
 
@@ -53,15 +49,14 @@ C++/Seastar and `scylla-rust-driver`.
 
 ### Rust Driver (`repo_kind="rust-driver"`)
 
-- **Build profiles:** `dev` and `release` (reusing `cpp_contracts/verification/profiles.py`).
+- **Build profiles:** `dev` and `release` (reusing `contracts-frontend-rust` profile definitions).
 - **TLS providers:** `openssl-010` (`openssl-sys-0.9`) and `rustls-023` (`rustls-0.23`).
 - **Stable Cargo feature combinations & generated code:** `chrono-04`, `time-03`,
   `num-bigint-03`, `num-bigint-04`, `secrecy-08`, `secrecy-10`, `metrics`,
   generated proc-macro user-type implementations (`macros`, `is_generated_impl=True`),
   and async session teardown.
-- **Justified equivalence classes (`#185`):** `build_rust_feature_equivalence_justifications`
-  reuses `_partition_counts`, `_closure`, and `feature_aliases` from
-  `cpp_contracts/verification/feature_partition.py` so equivalent Cargo feature
+- **Justified equivalence classes (`#185`):** feature-partition equivalence
+  justifications reuse `contracts-frontend-rust` feature closures and aliases so equivalent Cargo feature
   spellings map to a verified representative cell only with cryptographic proof of
   closure equality, identical artifact digest, identical dependency digests,
   matching compiler/profile, and full member symbol coverage.
@@ -104,8 +99,8 @@ Every stage is additionally bound to the cell's exact
 
 - **Annotation readiness vs proof outcomes:** `annotation_status="pending"` blocks a
   complete verdict (`incomplete`) even if all stage proofs pass.
-- **Safety vs progress:** `progress.discharged_by_safety` MUST always be `False`;
-  setting it `True` fails closed (`progress-safety-conflation`) in both Python and AnTT.
+- **Safety vs progress:** `progress.discharged_by_safety` MUST always be `false`;
+  setting it `true` fails closed (`progress-safety-conflation`) in both Rust and AnTT.
 - **`#219` trust boundaries:** Any cell touching a `#219` compiler/FFI/kernel boundary
   or carrying active assumptions/progress premises can reach at most `conditional`,
   and the matrix can reach at most `complete-conditional` — never `complete-proved`.
@@ -145,8 +140,7 @@ container image `7702c5d1fda9` (`--network none --userns=keep-id`) through:
 ### Running Verification Tests
 
 ```bash
-podman run --rm --network none --userns=keep-id \
-  -v "$(pwd):/work:rw" -w /work \
-  7702c5d1fda9 \
-  python3 -u -m unittest tests/test_executable_matrix.py -v
+contracts exec matrix --repo seastar --json
+contracts exec matrix --repo rust-driver --json
+cargo test --manifest-path rust/Cargo.toml --locked -p contracts-exec
 ```

@@ -1,19 +1,12 @@
 # Rust interference and internal wait cycles
 
-[Protocol](../cpp_contracts/rust_frontend/interference.py) names compiler
-definitions, shared resources and service providers. The [regression
-test](../tests/test_rust_interference.py) adds a callback, a blocking
-bounded sender and a suspended future to the
+The interference protocol in `contracts-frontend-rust` / `contracts-verify` names compiler
+definitions, shared resources and service providers. The native Rust regression
+tests add a callback, a blocking bounded sender, and a suspended future to the
 [reservation fixture](rust-concurrency.md).
 
-Use `analyze_interference(inventory, policy)` to inspect an existing
-`inventory_rust` result. It raises `ValueError` on unsupported
-synchronization. For a fresh proof call
-`verify_interference(manifest, policy, toolchain_lock, output, tools,
-package=package, target_dir=target)` from
-[interference_proof.py](../cpp_contracts/rust_frontend/interference_proof.py).
-Supply an unused output directory, pinned proof tools and optional adapter
-files in `context`.
+Use `cargo contracts verify` (or `contracts scylla` for the driver interference
+suites) against an unused output directory and pinned dual-kernel AnTT tools.
 
 ## Contract and scope
 
@@ -76,12 +69,12 @@ The result excludes arbitrary data invariants of opaque callees.
 The trusted adapter collects program paths, checks receiver origins and
 emits a finite relation containing every possible wait by a task and every
 dependency of every held lock. Services add edges to their providers.
-[Interference.antt](../cpp_contracts/verification/Interference.antt) checks
+[Interference.antt](../rust/crates/contracts-antt/antt/verification/Interference.antt) checks
 the generated path derivations and strict rank increase on every edge.
 Induction on a nonempty chain excludes cycles of any length. Induction
 on a reachable access shows that its guard is live. Mutual exclusion
 then excludes conflicting accesses to that cell by different tasks.
-[Memory.antt](../cpp_contracts/verification/Memory.antt) covers the two
+[Memory.antt](../rust/crates/contracts-antt/antt/verification/Memory.antt) covers the two
 fence orders, mutex handoffs and weak-fence countermodels.
 
 The report separates source correspondence from the safety model. Both
@@ -101,26 +94,23 @@ No temporal fairness or eventual completion theorem follows.
 
 ## Reproduction
 
-Use the pinned proof image for the Python suite and the Rust toolchains
-for stable and Miri execution.
+Use the pinned proof image for the native Rust verification suite and the Rust
+toolchains for stable and Miri execution.
 
 ```sh
-python3 -m unittest tests.test_rust_interference tests.test_rust_synchronization tests.test_rust_concurrent -v
+cargo test --manifest-path rust/Cargo.toml --locked -p contracts-frontend-rust -p contracts-verify -p contracts-scylla
 cargo +stable test --manifest-path tests/fixtures/concurrency/Cargo.toml
 cargo +nightly-2026-08-20 miri test --manifest-path tests/fixtures/concurrency/Cargo.toml
 ```
 
-For [#160](https://github.com/dkropachev/cpp-contracts/issues/160), use the
-driver fork's `experiments/cpp-contracts` checkout with
-`contracts/test_stream_interference.py`. The reference run used Linux
-x86-64, the default dev build, the [#154 lockfile](rust-coverage.md)
-and the production sources at `c942a3cb`. Mount the clean fork at
-`/driver`, its writable ignored `build` directory at `/driver/build`
-and the verifier at `/workspace` in the pinned image.
+For [#160](https://github.com/dkropachev/cpp-contracts/issues/160), run the
+native `contracts scylla` suite against the driver fork's
+`experiments/cpp-contracts` checkout (mounting the clean fork at `/driver`,
+its writable ignored `build` directory at `/driver/build`, and the verifier at
+`/workspace` in the pinned image):
 
 ```sh
-PYTHONPATH=/workspace python3 /driver/contracts/test_stream_interference.py \
-    /driver/build/interference --lock /workspace/environment/toolchain.lock.json
+/workspace/rust/target/release/contracts --root /driver scylla run source --verifier /workspace --run-id local-001
 ```
 
 Thirteen selected definitions gave 44 normal paths and frames, 12

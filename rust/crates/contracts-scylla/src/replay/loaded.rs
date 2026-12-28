@@ -364,18 +364,16 @@ pub fn run(driver: &Path, verifier: &Path, output: &Path, extra: &[Value]) -> Re
             let path = root.join(&label).join(phase);
             println!("Replaying {phase} request {request}");
             let mut capture = || -> Result<Value> {
-                let status = Command::new("python3")
+                let exe = env::current_exe().map_err(|e| e.to_string())?;
+                let status = Command::new(&exe)
                     .current_dir(driver)
-                    .env("PYTHONPATH", verifier)
-                    .env("PYTHONDONTWRITEBYTECODE", "1")
                     .env("SCYLLA_DRIVER", driver)
-                    .env(
-                        "CONTRACTS_SCYLLA",
-                        env::current_exe().map_err(|e| e.to_string())?,
-                    )
-                    .arg("-u")
-                    .arg(verifier.join("cpp_contracts/scylla/executable_matrix.py"))
+                    .env("CONTRACTS_SCYLLA", &exe)
+                    .args(["scylla", "loaded-capture", "--verifier"])
+                    .arg(verifier)
+                    .arg("--output")
                     .arg(&path)
+                    .arg("--request")
                     .arg(request.to_string())
                     .status()
                     .map_err(|e| e.to_string())?;

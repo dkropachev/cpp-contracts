@@ -7,6 +7,7 @@ pub mod config;
 pub mod error;
 pub mod exit_code;
 pub mod fs_safe;
+pub mod reports;
 pub mod runs;
 pub mod status;
 
@@ -25,6 +26,11 @@ pub use fs_safe::{
     atomic_write_bytes, atomic_write_json, atomic_write_text, is_normalized_relpath,
     open_regular_no_symlink, read_regular_bytes, read_regular_to_string, reject_symlink_ancestors,
     sha256_bytes, sha256_file, strict_contained_path,
+};
+pub use reports::{
+    combine_reports, downgrade_outcome, outcome_rank, validate_report_value, CombinedReport,
+    ReportEnvelope, ReportKind, ReportProvenance, COMBINED_REPORT_KIND, REPORT_LIMITS,
+    REPORT_SCHEMA_VERSION,
 };
 pub use runs::{
     compute_terminal_seal, load_run_manifest, validate_run_seal, RunManager, RunManifest, RunState,

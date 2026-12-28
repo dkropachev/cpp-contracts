@@ -1,6 +1,6 @@
 # Adjacent typed comment contracts
 
-`cpp_contracts.contracts` scaffolds and checks adjacent
+`contracts-sidecar` (`rust/crates/contracts-sidecar`, invoked via `contracts scaffold` and `contracts lint`) scaffolds and checks adjacent
 `<source-filename>.contracts.hpp` files against the original Clang AST.
 The sidecar has only symbolic type declarations, function declarations and
 comments. It does not include or copy an original implementation.
@@ -11,16 +11,14 @@ not the truth of a contract or a proof result.
 Use the pinned environment and an [inventory](inventory.md) first:
 
 ```sh
-python3 -m cpp_contracts.contracts scaffold \
-  --inventory build/inventory.json --output build/contracts/scaffold.json
-python3 -m cpp_contracts.contracts lint \
-  --inventory build/inventory.json --output build/contracts/lint.json
+contracts scaffold --from-inventory build/inventory.json --format json
+contracts lint --strict-hygiene --format json
 ```
 
-`LIBCLANG_LIBRARY` or `--libclang` selects the matching pinned shared library.
-The API is `scaffold(inventory_report, *, library=None)` and
-`lint(inventory_report, *, library=None)`. All inputs and outputs are ordinary
-Python data. No Clang cursor or type outlives its translation unit.
+`LIBCLANG_LIBRARY` or `--libclang` selects the matching pinned shared library
+when running live parse checks (`contracts check`). All inputs and outputs are
+typed Rust data serialized as canonical JSON; no Clang cursor or type outlives
+its translation unit.
 
 `canonical_record_identity(clang, type_, source_context)` exposes the same
 record identity used by contract typing as `{id, usr, cpp}`. Call it while the
@@ -256,11 +254,10 @@ Distinct dependent/symbolic types retain their original canonical spelling for
 model argument compatibility. Handwritten proof links must resolve within the
 same adjacent directory; links to another directory are rejected.
 
-Run the real Clang fixtures in the pinned container:
+Run the native Rust sidecar and Clang regression suites:
 
 ```sh
-LIBCLANG_LIBRARY=/usr/local/lib64/libclang.so \
-  python3 -m unittest discover -s tests -p test_contracts.py -v
+cargo test --manifest-path rust/Cargo.toml --locked -p contracts-sidecar -p contracts-frontend-cpp
 ```
 
 Fixtures cover overloads, constrained templates, lambdas, macros, private types

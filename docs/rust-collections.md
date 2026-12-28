@@ -1,22 +1,23 @@
 # Collection and shared ownership proofs
 
 The [Rust fixture](../tests/fixtures/collections/src/lib.rs) moves opaque
-inputs through one `Vec<Arc<T>>`. Its [source adapter](../cpp_contracts/rust_frontend/collections.py)
-reads rustc MIR. The [AnTT model](../cpp_contracts/verification/Collections.antt)
+inputs through one `Vec<Arc<T>>`. The native Rust source adapter in
+`contracts-frontend-rust` reads rustc MIR, and the
+[AnTT model](../rust/crates/contracts-antt/antt/verification/Collections.antt)
 checks each resulting path and the caller's return contract.
 
 ## Calling the checker
 
-`verify_collections` accepts a manifest, a map from definition paths to result
-contracts, a toolchain lock, a fresh output directory and pinned `ProofTools`.
-Pass `package` and `target_dir` as keyword arguments. For example, select
+Invoke verification via `cargo contracts verify` (or `contracts-verify` in Rust),
+supplying the manifest, target contracts, toolchain lock, fresh output
+directory, and pinned dual-kernel AnTT binaries. For example, select
 the fixture's two-input consuming iterator and the suspended iterator with
-the following contracts.
+the following JSON contracts:
 
-```python
-expected = {
-    "consume": {"0": [1, 2], "1": [0, 0]},
-    "pause": {"ready": [], "resume": [], "cancel": []},
+```json
+{
+  "consume": {"0": [1, 2], "1": [0, 0]},
+  "pause": {"ready": [], "resume": [], "cancel": []}
 }
 ```
 
@@ -95,19 +96,18 @@ no source or proof claim.
 
 ## Reproduce
 
-Run the stable and Miri cases, then run the Python suite in the pinned
-proof image for both kernel replays. Without those tools the suite skips
-the two kernel tests.
+Run the stable and Miri cases, then run the native Rust verification suite in
+the pinned proof image for both kernel replays.
 
 ```sh
 cargo +stable test --manifest-path tests/fixtures/collections/Cargo.toml
 cargo +nightly-2026-08-20 miri test --manifest-path tests/fixtures/collections/Cargo.toml
-python3 -m unittest tests.test_rust_collections -v
+cargo test --manifest-path rust/Cargo.toml --locked -p contracts-frontend-rust -p contracts-verify
 ```
 
 One cold positive run in the pinned proof image took **45.35 seconds** and
 peaked at **1,398,595,584 bytes** of container memory. This measured elapsed
-time with Python's monotonic clock and the cgroup's `memory.peak`, with
+time with a monotonic clock and the cgroup's `memory.peak`, with
 three CPUs, three Cargo jobs and a 10 GiB limit. The run included a fresh
 compiler helper build, two extractions, all eight paths in the five fixture
 functions, the frame transfer and the repeated-pending theorem through

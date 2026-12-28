@@ -2,19 +2,16 @@
 
 A Future can keep returning Pending after its child resolves. Even when
 every child finishes, a loop creating immediately ready children can
-prevent the enclosing poll from yielding. The [composition checker](../cpp_contracts/rust_frontend/nested.py)
-checks the entire continuation for these behaviors.
+prevent the enclosing poll from yielding. The native Rust composition checker
+in `contracts-frontend-rust` / `contracts-verify` checks the entire
+continuation for these behaviors.
 
 ## Deriving a plan
 
-See the [compiled examples](../tests/test_rust_nested.py) for a direct
-await using the [owned waker protocol](rust-waker.md) and a model of a
-spawned child using a FIFO channel. Call
-`verify_nested(derive, toolchain_lock, output, tools, context=...)` from
-[the verifier](../cpp_contracts/verification/nested.py). Supply a new
-output directory. The file-backed adapter `derive()` must independently
-select and re-extract its Rust bodies each time. Pass any additional
-adapter files in `context`.
+Invoke nested progress verification via `contracts verify` / `contracts-verify`
+(and `contracts scylla` for driver progress suites). Supply a new output
+directory and independently re-extracted Rust bodies before and after kernel
+replay.
 
 The adapter returns the following four objects in order.
 
@@ -108,7 +105,7 @@ The derivation is rebuilt before and after kernel replay.
 
 A passing result is conditional. It does not bound elapsed time, prove
 executor fairness, or establish executable preservation. Run
-`python3 -m unittest tests.test_rust_nested -v` in the pinned proof image.
+`cargo test --manifest-path rust/Cargo.toml --locked -p contracts-verify -p contracts-scylla` in the pinned proof image.
 The controls include a removed wake, a retained obsolete waker, an
 immediately ready loop, a missing drop, an unfair silent loop and a
 circular service dependency.

@@ -1,0 +1,30 @@
+abbrev Attached : (ℕ → ℕ) → (ℕ → ℕ) → ℕ → ℕ → Type 0
+Attached f m n tag = (m 16 ≡ n) × (m 56 ≡ 1) × (m 67 ≡ 3) × (m 68 ≡ 3) ×
+    (m 69 ≡ 0) × (m 71 ≡ 1) × (m 74 ≡ 0) × (m 75 ≡ 1) ×
+    (m 76 ≡ tag) × (m 77 ≡ 1) × (m 89 ≡ 1) × SameCaller f m
+
+pub returned_equal : (f m : ℕ → ℕ) (n t : ℕ) → Attached f m n t →
+    control m 0 ≡ returned_view m n t
+returned_equal f m n t p =
+    let m0 = control m 0 in
+    let m1 = put m0 16 n in
+    let m2 = put m1 56 1 in
+    let m3 = put m2 67 3 in
+    let m4 = put m3 68 3 in
+    let m5 = put m4 69 0 in
+    let m6 = put m5 71 1 in
+    let m7 = put m6 74 0 in
+    let m8 = put m7 75 1 in
+    let m9 = put m8 76 t in
+    let m10 = put m9 77 1 in
+    expose m0 16 n p.0
+    ∙ expose m1 56 1 p.1
+    ∙ expose m2 67 3 p.2
+    ∙ expose m3 68 3 p.3
+    ∙ expose m4 69 0 p.4
+    ∙ expose m5 71 1 p.5
+    ∙ expose m6 74 0 p.6
+    ∙ expose m7 75 1 p.7
+    ∙ expose m8 76 t p.8
+    ∙ expose m9 77 1 p.9
+    ∙ expose m10 89 1 p.10

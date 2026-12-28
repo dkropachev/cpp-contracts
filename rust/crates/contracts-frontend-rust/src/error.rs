@@ -30,6 +30,15 @@ pub enum RustFrontendError {
     #[error("equivalence justification failed closed: {0}")]
     EquivalenceViolation(String),
 
+    #[error("Rust contract expression error: {0}")]
+    Contract(String),
+
+    #[error("workspace coverage inventory error: {0}")]
+    Coverage(String),
+
+    #[error("local call composition / cursor lowering error: {0}")]
+    Composition(String),
+
     #[error("I/O error at `{path}`: {source}")]
     Io {
         path: PathBuf,

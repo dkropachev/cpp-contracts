@@ -1,7 +1,7 @@
 # Incremental Verification, Affected-Contract Selection, and Evidence Reuse
 
 This document describes the conservative affected-contract selection and
-immutable checked-evidence reuse mechanism (`cpp_contracts.incremental`, #49).
+immutable checked-evidence reuse mechanism (`contracts-incremental`, #49).
 
 ## Versioned Proof Input Key (`pik:v1:<sha256>`)
 
@@ -82,7 +82,7 @@ Both `verify` (C++ scalar path) and `verify-rust` (Rust path, also exposed via
 - `--max-workers <1..16>`: bounded concurrent prover jobs (default `2`).
 
 Incremental runs retain `shared-input.json`, `index.json`, and
-`verification.json` in the run directory; `python3 -m cpp_contracts.cli report --run <DIR>`
+`verification.json` in the run directory; `contracts report --run <DIR>`
 summarizes cache hits, misses, stored records, worker count, and wall-time
 metrics without promoting historical records to fresh proofs.
 
@@ -90,37 +90,20 @@ metrics without promoting historical records to fresh proofs.
 
 ```bash
 # Cold run
-python3 -m cpp_contracts.cli verify-rust \
-  --manifest-path Cargo.toml --package downstream_rust_example --profile dev \
-  --toolchain-lock environment/toolchain.lock.json \
-  --rattle-root /opt/rattle/rattle --antt /usr/local/bin/antt \
-  --antt-core /usr/local/bin/antt-core --bazel /usr/local/bin/bazel \
-  --evidence-store /var/cache/cpp-contracts-evidence --max-workers 2 \
-  --output-directory build/contracts-run-1
+cargo contracts verify \
+  --manifest-path Cargo.toml --package downstream_rust_example --profile rust-dev \
+  --output build/contracts-run-1 --json
 
-# Incremental follow-up after an edit
-python3 -m cpp_contracts.cli verify-rust \
-  --manifest-path Cargo.toml --package downstream_rust_example --profile dev \
-  --toolchain-lock environment/toolchain.lock.json \
-  --rattle-root /opt/rattle/rattle --antt /usr/local/bin/antt \
-  --antt-core /usr/local/bin/antt-core --bazel /usr/local/bin/bazel \
-  --evidence-store /var/cache/cpp-contracts-evidence \
-  --previous-index build/contracts-run-1/index.json --max-workers 2 \
-  --output-directory build/contracts-run-2
+# Bounded incremental PR CI lane after an edit
+cargo contracts ci --base origin/main --profile rust-dev --budget-check --format json
 ```
 
 ### C++ example
 
 ```bash
-python3 -m cpp_contracts.cli verify \
-  --source-root . --compilation-database build/compile_commands.json \
-  --profiles environment/profiles.json --toolchain-lock environment/toolchain.lock.json \
-  --profile c++23-dev --include-prefix src \
-  --rattle-root /opt/rattle/rattle --antt /usr/local/bin/antt \
-  --antt-core /usr/local/bin/antt-core --bazel /usr/local/bin/bazel \
-  --evidence-store /var/cache/cpp-contracts-evidence \
-  --previous-index build/contracts-run-1/index.json --max-workers 2 \
-  --output-directory build/contracts-run-2
+contracts ci \
+  --base origin/main --profile c++23-dev \
+  --budget-check --strict-hygiene --format json
 ```
 
 ## Bounded Concurrency, Metrics, and Measured Fixture Comparison
@@ -156,7 +139,7 @@ Key observations:
 - **Bounded concurrency**: increasing `max_workers` from `1` to `2` reduced
   cold 3-function proof wall time from `1.1390s` to `0.7620s` (**-33.1%**) while
   keeping memory bounded (`peak_rss_kib = 440,392 KiB`, cumulative across the
-  Python verifier, `rustc_driver` extraction, and AnTT child processes).
+  verifier driver, `rustc_driver` extraction, and AnTT child processes).
 - **Freshness overhead vs. full MIR scale**: `total_wall_seconds` includes the
   mandatory before/after freshness re-extraction and proof-tool identity checks
   (~2.5s fixed cost). In `proof_scope="full"` where each Rattle/Bazel MIR build
@@ -172,9 +155,9 @@ conditional nested progress. For the incremental CLI, compare
 store. Pass the fresh extraction separately to check source correspondence.
 
 ```sh
-python3 -m cpp_contracts replay --bundle build/warm \
-    --compare-bundle build/cold --fresh-input build/cold/shared-input.json \
-    --evidence-store build/evidence
+contracts bundle export --run build/warm --out build/warm-bundle
+contracts replay build/warm-bundle --verify-against-source . --strict --format json
+contracts gate --clean-reference build/cold-bundle --incremental build/warm-bundle
 ```
 
 An equivalent comparison may still report incomplete verification. For
@@ -183,7 +166,7 @@ leaves the executable unproved. A checked contract with this grade skips
 counterexample search. If a changed header violates the contract, replay
 checks that the recorded input matches the counterexample verdict and that
 both elaboration and kernel log digests are present. The source-freshness
-shard runs `tests.test_cpp_replay` against a real header, including a cache
+shard runs `xtask ci proof --proof-selection source-freshness` (and `cargo test --manifest-path rust/Cargo.toml --locked -p contracts-incremental`) against a real header, including a cache
 hit, a single-header mutation, a clean refutation at the same input and
 rejection of substituted witness data.
 
@@ -202,7 +185,7 @@ pending in this test selection. Run `verify --source-components` with one
 worker in the pinned image, a single CPU and the evidence store. Use the
 preceding index for the warm and edited runs.
 
-| Run | Wall seconds | Python peak KiB | Largest child KiB |
+| Run | Wall seconds | Driver peak KiB | Largest child KiB |
 | --- | ---: | ---: | ---: |
 | Cold | 42.36 | 181,208 | 160,180 |
 | Warm after touching the header | 45.24 | 184,976 | 163,152 |

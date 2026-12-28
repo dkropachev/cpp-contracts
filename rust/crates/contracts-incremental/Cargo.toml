@@ -10,8 +10,10 @@ chrono = { workspace = true }
 contracts-boundaries = { workspace = true }
 contracts-schema = { workspace = true }
 contracts-sidecar = { workspace = true }
+contracts-verify = { workspace = true }
 hex = { workspace = true }
 libc = { workspace = true }
+rayon = { workspace = true }
 regex = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

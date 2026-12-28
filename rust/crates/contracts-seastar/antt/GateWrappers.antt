@@ -1,0 +1,18 @@
+-- The wrapper retains the actual Boolean returned by try_enter in its
+-- private cell 91. A closed result reaches an untranslated virtual path.
+abbrev wrapper : (ℕ → ℕ) → (ℕ → ℕ)
+wrapper m = put (exec cpp_enter (control m 0)) 4 (m 4)
+
+pub wrapper_open : (f : ℕ → ℕ) (n : ℕ) → capacity (state f n 0) ≡ true →
+    let m = wrapper (state f n 0) in
+    (m 0 ≡ 1) × (m 91 ≡ 1) × (read_value m ≡ n + 1) × (closed_value m ≡ 0) ×
+    SameCaller f m
+wrapper_open f n guard =
+    let lt = (ltb-eq-true_iff n max_count).0 guard in
+    (refl, refl, mod-eq_of_lt omega, refl, (refl, refl, refl, refl, refl))
+
+pub wrapper_closed : (f : ℕ → ℕ) (n : ℕ) →
+    let m = wrapper (state f n 1) in
+    (capacity (state f n 1) ≡ true) × (m 0 ≡ 4) × (m 91 ≡ 0) ×
+    (read_value m ≡ n) × (closed_value m ≡ 1) × SameCaller f m
+wrapper_closed f n = (refl, refl, refl, refl, refl, (refl, refl, refl, refl, refl))

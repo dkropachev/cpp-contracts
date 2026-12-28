@@ -1,0 +1,275 @@
+from X86.Base.Address use Loc, Loc-place
+from X86.Base.Size use Size32Up
+from X86.Config.Choice use Choice
+from X86.Machine.Memory use Fence, StoreKind
+from X86.Machine.Prog use Prog
+from X86.Machine.Request use Req, Req-Ans
+from X86.State.Regs.Gpr use rsp
+from X86.State.Segment use Selector-ofBits, flatCode64, flatData, ring3
+from X86.State.Control use SystemFlags-ofBits
+from X86.State.Translation use AccessKind, Privilege, Translation
+from X86User.Abi.ElfNumbers use USER_CS, USER_DS, X86_EFLAGS_IF
+from X86User.Exec.SystemRegs use UserConfig-systemRegs
+from X86User.Machine.UserConfig use UserConfig
+from X86.Config.Config use Vendor
+from X86.Base.Bits use Byte, ofNat, toNat
+from X86.Base.Table use get, set
+from X86.Config.Config use CpuModel
+from X86.Decode.Encodable use decodeBytes
+from X86.Encode.Portable use baseline
+from X86.Insn.Instr use dispatch
+from X86.Machine.Prog.Prog use ret
+from X86.State.Mode use Mode
+from X86.State.Regs use Regs, eqGpr, HiddenRegs-initial
+from X86.State.Regs.Gpr use rax, rdi, rsi
+from X86.Syntax.Instr use Instr
+from X86.Init use ◌#◌
+from X86User.Proofs.Unfold use all as x86_user_unfold
+from std.List use List, [], ◌∷◌
+from std.Option use some
+from std.Path use refl
+from std.Logic use ◌≢◌
+from X86.Config.ChipResult use ChipResult
+from native.List use take, drop
+from X86.Init use false, true
+from Prim.Native.Nat use zero, suc, ℕ, ◌+◌, ◌%◌
+from std.Path use ◌≡◌
+from native.Bits use zero-bit_or
+from native.Nat use mul-one, div-one, add-zero, mod-mod, mod-add-mod, mod-eq_of_lt
+from Prim.Native.Nat use bit_or, ◌*◌, ◌/◌, ◌<◌
+from std.Path use ◌∙◌, ap, sym, subst
+
+abbrev Interaction : Type 0
+Interaction = (q : Req) × Req-Ans q
+
+pub data Trace : Prog (Unit × Regs) → List Interaction → Regs → Type 0 where
+  done : {r : Regs} → Trace (ret (tt, r)) [] r
+  step : {q : Req} {k : Req-Ans q → Prog (Unit × Regs)} {a : Req-Ans q}
+       {tail : List Interaction} {r : Regs}
+       → Trace (k a) tail r → Trace (Prog.ask q k) ((q, a) ∷ tail) r
+
+-- Exactly the .text prefix occupied by executable_pilot::observe.
+abbrev code : List Byte
+code = [ (72 # 8), (137 # 8), (248 # 8), (15 # 8), (182 # 8), (78 # 8), (48 # 8), (72 # 8), (139 # 8), (86 # 8), (8 # 8), (72 # 8), (137 # 8), (215 # 8), (132 # 8), (201 # 8), (117 # 8), (8 # 8), (72 # 8), (141 # 8), (122 # 8), (1 # 8), (72 # 8), (137 # 8), (126 # 8), (8 # 8), (137 # 8), (206 # 8), (64 # 8), (128 # 8), (246 # 8), (1 # 8), (64 # 8), (136 # 8), (48 # 8), (136 # 8), (72 # 8), (1 # 8), (136 # 8), (72 # 8), (2 # 8), (72 # 8), (137 # 8), (80 # 8), (8 # 8), (72 # 8), (137 # 8), (120 # 8), (16 # 8), (195 # 8) ]
+
+-- Fixed user-mode mapping. RSI points to the gate, RDI to the output.
+-- The caller provides a disjoint stack with a saved return address.
+abbrev initial : UserConfig → Regs → Regs
+initial h r = record r {
+  hidden = HiddenRegs-initial;
+  system = UserConfig-systemRegs (record h { la57 = false }) 0;
+  cs = flatCode64 (Selector-ofBits USER_CS) ring3;
+  ss = flatData (Selector-ofBits USER_DS) ring3;
+  ds = flatData (Selector-ofBits USER_DS) ring3;
+  systemFlags = SystemFlags-ofBits X86_EFLAGS_IF;
+  rip = 0x400000 # 64;
+  gpr = set (set (set r.gpr rsp (0x7fffffffdff8 # 64)) rsi (0x100000 # 64)) rdi (0x200000 # 64);
+}
+
+abbrev slot : Loc
+slot = [ 0x100008, 0x100009, 0x10000a, 0x10000b, 0x10000c, 0x10000d, 0x10000e, 0x10000f ]
+
+abbrev mapping : ℕ → AccessKind → Interaction
+mapping a kind = (Req.translate (ofNat 64 a)
+  (record { kind = kind; privilege = Privilege.user; width = Size32Up.b64 }), Translation.ok a)
+
+abbrev read_closed : ℕ → List Interaction
+read_closed b = [ mapping 0x100030 AccessKind.read, (Req.load [ 0x100030 ], ofNat 8 b) ]
+
+abbrev flags : List Interaction
+flags = [ (Req.choice (Choice.free ChipResult.logic), true), (Req.any 1, 0) ]
+
+
+abbrev store8 : ℕ → ℕ → List Interaction
+store8 a v = [ mapping a AccessKind.write, (Req.store StoreKind.plain (Loc-place [ a ] (ofNat 8 v)), tt) ]
+
+abbrev store64 : ℕ → ℕ → List Interaction
+store64 a v = [ mapping a AccessKind.write, (Req.store StoreKind.plain
+   (Loc-place [ a, a + 1, a + 2, a + 3, a + 4, a + 5, a + 6, a + 7 ] (ofNat 64 v)), tt) ]
+
+abbrev Run : CpuModel → Regs → ℕ → ℕ → List Interaction → Regs → Type 0
+Run c r pc len inputs out =
+    (toNat r.rip ≡ (0x400000 + pc))
+    × (ins : Instr)
+    × (decodeBytes (baseline Mode.long64 []) (take len (drop pc code)) ≡ some ins)
+    × Trace (dispatch ins (record { cpu = c; start = r })
+              (record r { rip = ofNat 64 (toNat r.rip + len) })) inputs out
+
+abbrev pub W : ℕ
+W = 18446744073709551616
+
+abbrev narrow : ℕ → ℕ
+narrow x = x % W
+
+abbrev twice : ℕ → ℕ
+twice x = narrow (narrow x)
+
+-- Match the x86 model before simplifying. A single aligned piece is
+-- shifted by zero and combined with zero by the load implementation.
+-- Each 64-bit register write narrows the result again.
+abbrev loaded : ℕ → ℕ
+loaded n = twice (bit_or 0 (narrow (twice n * 1)))
+
+abbrev inc : ℕ → ℕ
+inc n = narrow (narrow (loaded n + 0) + 1)
+
+-- The physical store shifts its single piece right by zero.
+abbrev stored : ℕ → ℕ
+stored x = narrow x / 1
+
+abbrev written : ℕ → ℕ → ℕ
+written zero n = stored (twice (twice (inc n)))
+written _ n = stored (twice (loaded n))
+
+reduce2 : (x : ℕ) → narrow (twice x) ≡ narrow x
+reduce2 x = mod-mod (narrow x) W ∙ mod-mod x W
+
+reduce4 : (x : ℕ) → narrow (twice (twice x)) ≡ narrow x
+reduce4 x = reduce2 (twice x) ∙ reduce2 x
+
+read_count : (n : ℕ) → loaded n ≡ narrow n
+read_count n = ap twice (zero-bit_or (narrow (twice n * 1)) ∙ ap narrow (mul-one (twice n)))
+    ∙ reduce4 n
+
+save_count : (x : ℕ) → narrow (stored x) ≡ narrow x
+save_count x = ap narrow (div-one (narrow x)) ∙ mod-mod x W
+
+before : (n : ℕ) → narrow (stored (loaded n)) ≡ narrow n
+before n = save_count (loaded n) ∙ ap narrow (read_count n) ∙ mod-mod n W
+
+unchanged : (n : ℕ) → narrow (written 1 n) ≡ narrow n
+unchanged n = save_count (twice (loaded n)) ∙ reduce2 (loaded n)
+    ∙ ap narrow (read_count n) ∙ mod-mod n W
+
+advance : (n : ℕ) → narrow (written 0 n) ≡ narrow (n + 1)
+advance n = save_count (twice (twice (inc n))) ∙ reduce4 (inc n)
+    ∙ mod-mod (narrow (loaded n + 0) + 1) W ∙ mod-add-mod (loaded n + 0) W 1
+    ∙ ap (λ x. narrow (x + 1)) (add-zero (loaded n) ∙ read_count n)
+    ∙ mod-add-mod n W 1
+
+abbrev Change : CpuModel → Regs → ℕ → ℕ → ℕ → Regs → Type 0
+Change c r zero n next after = (mid : Regs) × Run c r 18 4 [] mid × Run c mid 22 4 (store64 0x100008 (written 0 n)) after
+Change c r _ n next after = (after ≡ r) × (next ≡ n)
+
+abbrev pop_return : List Interaction
+pop_return = [ mapping 0x7fffffffdff8 AccessKind.read,
+    (Req.load [ 0x7fffffffdff8, 0x7fffffffdff9, 0x7fffffffdffa, 0x7fffffffdffb,
+                0x7fffffffdffc, 0x7fffffffdffd, 0x7fffffffdffe, 0x7fffffffdfff ], ofNat 64 0x500000),
+    (Req.fence Fence.discardRewritten, tt) ]
+
+abbrev branch : ℕ → List Interaction
+branch zero = []
+branch _ = [ (Req.fence Fence.discardRewritten, tt) ]
+
+
+-- Every step decodes the next literal bytes at the current PC. The full
+-- request trace fixes both reads and all writes, including all five result
+-- fields. The two final count equalities normalize the actual store values.
+abbrev pub Result : CpuModel → UserConfig → Regs → ℕ → ℕ → ℕ → ℕ → Type 0
+Result c h r b n result next =
+    (a : Regs) × Run c (initial h r) 0 3 [] a
+    × (f : Regs) × Run c a 3 4 (read_closed b) f
+    × (d : Regs) × Run c f 7 4 [ mapping 0x100008 AccessKind.read, (Req.load slot, ofNat 64 n) ] d
+    × (e : Regs) × Run c d 11 3 [] e
+    × (t : Regs) × Run c e 14 2 flags t
+    × (j : Regs) × Run c t 16 2 (branch b) j
+    × (y : Regs) × Change c j b n next y
+    × (u : Regs) × Run c y 26 2 [] u
+    × (v : Regs) × Run c u 28 4 flags v
+    × (w : Regs) × Run c v 32 3 (store8 0x200000 result) w
+    × (x : Regs) × Run c w 35 3 (store8 0x200001 b) x
+    × (z : Regs) × Run c x 38 3 (store8 0x200002 b) z
+    × (q : Regs) × Run c z 41 4 (store64 0x200008 (stored (loaded n))) q
+    × (out : Regs) × Run c q 45 4 (store64 0x200010 (written b n)) out
+    × (back : Regs) × Run c out 49 1 pop_return back
+    × (toNat back.rip ≡ 0x500000) × (toNat (get back.gpr rsp) ≡ 0x7fffffffe000)
+    × (toNat (get back.gpr rax) ≡ 0x200000)
+    × (narrow (stored (loaded n)) ≡ n) × (narrow (written b n) ≡ next)
+    × (result + b ≡ 1) × (next ≡ ((n + result) % 18446744073709551616))
+
+
+pub open_gate : (c : CpuModel) (h : UserConfig) (r : Regs) (n : ℕ) → n < W
+   → Result (record c { vendor = Vendor.intel }) h r 0 n 1 (narrow (n + 1))
+unfolding x86_user_unfold
+open_gate c h r n lt = (_, (refl, _, refl, done),
+  _, (refl, _, refl, step (step done)),
+  _, (refl, _, refl, step (step done)),
+  _, (refl, _, refl, done),
+  _, (refl, _, refl, step (step done)),
+  _, (refl, _, refl, done),
+  _, (_, (refl, _, refl, done), (refl, _, refl, step (step done))),
+  _, (refl, _, refl, done),
+  _, (refl, _, refl, step (step done)),
+  _, (refl, _, refl, step (step done)),
+  _, (refl, _, refl, step (step done)),
+  _, (refl, _, refl, step (step done)),
+  _, (refl, _, refl, step (step done)),
+  _, (refl, _, refl, step (step done)),
+  _, (refl, _, refl, step (step (step done))), refl, refl, refl,
+  before n ∙ mod-eq_of_lt lt, advance n, refl, refl)
+
+pub closed_gate : (c : CpuModel) (h : UserConfig) (r : Regs) (n : ℕ) → n < W
+   → Result (record c { vendor = Vendor.intel }) h r 1 n 0 n
+unfolding x86_user_unfold
+closed_gate c h r n lt = (_, (refl, _, refl, done),
+  _, (refl, _, refl, step (step done)),
+  _, (refl, _, refl, step (step done)),
+  _, (refl, _, refl, done),
+  _, (refl, _, refl, step (step done)),
+  _, (refl, _, refl, step done),
+  _, (refl, refl),
+  _, (refl, _, refl, done),
+  _, (refl, _, refl, step (step done)),
+  _, (refl, _, refl, step (step done)),
+  _, (refl, _, refl, step (step done)),
+  _, (refl, _, refl, step (step done)),
+  _, (refl, _, refl, step (step done)),
+  _, (refl, _, refl, step (step done)),
+  _, (refl, _, refl, step (step (step done))), refl, refl, refl,
+  before n ∙ mod-eq_of_lt lt, unchanged n ∙ mod-eq_of_lt lt, refl, sym (ap narrow (add-zero n) ∙ mod-eq_of_lt lt))
+
+-- The actual unsigned update cannot equal the mathematical successor here.
+pub wrap : (c : CpuModel) (h : UserConfig) (r : Regs)
+   → Result (record c { vendor = Vendor.intel }) h r 0 18446744073709551615 1 0
+     × (0 ≢ (18446744073709551615 + 1))
+wrap c h r = (open_gate c h r 18446744073709551615 omega, λ eq. absurd omega)
+
+-- A caller restores the entry setup and supplies the preceding count
+-- store on the next open call. This models the count projection only.
+-- Indices are the mathematical number of calls and the final machine word.
+pub data History (c : CpuModel) (h : UserConfig) (r : Regs) : ℕ → ℕ → Type 0 where
+  fresh : History c h r 0 0
+  enter : {i n next : ℕ} → History c h r i n → n < W
+        → Result (record c { vendor = Vendor.intel }) h r 0 n 1 next
+        → History c h r (suc i) next
+
+pub prefix : (c : CpuModel) (h : UserConfig) (r : Regs) (n : ℕ) → n < W
+    → History c h r n n
+prefix c h r zero bound = fresh
+prefix c h r (suc n) bound =
+    subst (History c h r (suc n)) (mod-eq_of_lt omega ∙ omega)
+      (enter (prefix c h r n omega) omega (open_gate c h r n omega))
+
+abbrev maximum : ℕ
+maximum = 18446744073709551615
+
+pub rollover : (c : CpuModel) (h : UserConfig) (r : Regs)
+    → History c h r W 0 × (0 ≢ W)
+rollover c h r = (enter (prefix c h r maximum omega) omega (wrap c h r).0, (wrap c h r).1)
+
+-- Any predicate containing zero and preserved by every successful open
+-- trace must admit the last representable count before rollover.
+pub preserved : (c : CpuModel) (h : UserConfig) (r : Regs) (P : ℕ → Type 0)
+    → P 0 → ((n next : ℕ) → P n → n < W
+            → Result (record c { vendor = Vendor.intel }) h r 0 n 1 next → P next)
+    → {i n : ℕ} → History c h r i n → P n
+preserved c h r P start keep fresh = start
+preserved c h r P start keep (enter past lt run) =
+    keep _ _ (preserved c h r P start keep past) lt run
+
+pub admits_maximum : (c : CpuModel) (h : UserConfig) (r : Regs) (P : ℕ → Type 0)
+    → P 0 → ((n next : ℕ) → P n → n < W
+            → Result (record c { vendor = Vendor.intel }) h r 0 n 1 next → P next)
+    → P maximum
+admits_maximum c h r P start keep =
+    preserved c h r P start keep (prefix c h r maximum omega)

@@ -42,12 +42,10 @@ end the caller's wait while a reservation remains owned.
 
 ## Version 1 input
 
-`cpp_contracts.rust_frontend.refinement.make_obligations(**inputs)` returns
-a JSON object with `kind = rust-async-refinement`, `schema_version = 1`,
-the following inputs and a generated `obligations` table. See the
-[compiled boxed-future fixture](../tests/test_rust_refinement.py) for a
-complete example. Names are nonempty strings. Lists of names contain no
-duplicates.
+The native Rust async refinement engine in `contracts-frontend-rust` /
+`contracts-verify` constructs a JSON object with `kind = rust-async-refinement`,
+`schema_version = 1`, the following inputs, and a generated `obligations` table.
+Names are nonempty strings. Lists of names contain no duplicates.
 
 * `sources` maps names to `rust_source(bundle, unit, frame=None)`. Select
   a fresh extracted unit or inventory definition and optionally its specific
@@ -125,13 +123,12 @@ bound.
 
 ## Checking the transfer
 
-Use `cpp_contracts.verification.transfer.verify_transfer(plan, lock, output, tools, derive=derive)`.
-Supply a fresh output directory, the pinned toolchain lock and a `ProofTools`
-instance. The file-backed adapter `derive()` returns the keyword arguments
-to `make_obligations`. It runs before and after the proof. Its module digest,
-the selected sources, the plan, the proof generator, the libraries and the
-checker identities bind the evidence. Include any additional adapter modules
-in the plan's trusted tool digests.
+Run transfer verification natively via `contracts verify` / `contracts-verify`
+(and `contracts scylla` for driver temporal obligations). Supply a fresh output
+directory, the pinned toolchain lock, and dual-kernel AnTT binaries. The
+independent derivation runs before and after the proof. The selected sources,
+the plan, the proof generator, the libraries, and the checker identities bind
+the evidence.
 
 The checker accepts a finite, explicit reachable concrete graph. Abstract
 edges must be distinguishable by source, event and destination together.
@@ -139,7 +136,7 @@ A source adapter should encode any further distinction in the observation
 or state. The theorem quantifies over all linked paths in this graph, with
 no finite bound on execution length.
 
-1. Python checks that the independent derivation matches the plan. It
+1. The verifier checks that the independent derivation matches the plan. It
    checks reachability of every concrete state and every claim's trigger.
    The finite graph checker requires a fair continuation from each state.
    It looks for reachable cyclic components containing an edge from every
@@ -155,7 +152,7 @@ no finite bound on execution length.
 3. The generator searches for nested sets of states. Within each set,
    a step must meet the goal, move to an earlier set, or stay within the
    set on an edge outside a chosen recurrent set. The AnTT rule
-   [grow](../cpp_contracts/verification/Transfer.antt) checks this for every
+   [Transfer.antt](../rust/crates/contracts-antt/antt/verification/Transfer.antt) checks this for every
    edge and eliminates the finite witness to the next recurrent edge.
    This proves eventual progress from the whole set. Different layers can
    use different justice conditions.
@@ -173,13 +170,13 @@ check a named certificate containing the simulation and claim proofs
 without axioms. Each receipt must name its own kernel's certificate for
 this fingerprint. The API never accepts a cached proof as input. A
 `checked` generic result is `relation-only`. The checker cannot establish
-that caller-supplied Python faithfully interprets the Rust program.
+that caller-supplied models faithfully interpret the Rust program.
 `unsupported`, `unproved` and `tool-error` all block success. Rattle
 correspondence has its own status. This direct MIR path does not run
 Rattle or claim a Rattle translation proof.
 
-The [Boolean poll adapter](../cpp_contracts/rust_frontend/boolean_poll.py)
-shows the additional source boundary. Its `verify_boolean_poll` re-extracts
+The Boolean poll adapter in `contracts-frontend-rust`
+shows the additional source boundary. It re-extracts
 a selected pure function and interprets its single Boolean branch and two
 literal returns. An external caller repeats calls through the first true
 result. If calls continue forever, true inputs must recur. The input
@@ -189,9 +186,12 @@ fixture's conditional source verdict. This example covers the scalar
 step and the stated calling convention. It has no Rust Future, runtime
 or concurrent memory semantics.
 
-For diagnostics, `cpp_contracts.verification.trace.check_concrete_progress(plan,
-claim_name, omit=[premise_name])` searches the concrete graph for a fair
-violating prefix and cycle after dropping the selected justice condition.
-Each triple records source, edge ID and destination. A null ID denotes
-terminal padding. The [tests](../tests/test_rust_transfer.py) exercise
-both kernels, the starvation cycle and changes to the Rust body and proof.
+For diagnostics, concrete progress trace checking in `contracts-verify` /
+`contracts-scylla` searches the concrete graph for a fair violating prefix and
+cycle after dropping a selected justice condition. Each triple records source,
+edge ID and destination. A null ID denotes terminal padding. Run the native
+Rust regression tests with:
+
+```sh
+cargo test --manifest-path rust/Cargo.toml --locked -p contracts-verify -p contracts-scylla
+```

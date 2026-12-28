@@ -1355,7 +1355,9 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     }
 
     // 9. Evaluate #219 boundary report via `contracts_boundaries::evaluate_report`.
-    let effective_boundary_report = match &req.boundary_report {
+    // Normalize `<repo>/` and `<workspace>/` path aliases in boundary report targets
+    // so prefixed whole-file paths can never evade boundary matching.
+    let mut effective_boundary_report = match &req.boundary_report {
         Some(val) => val.clone(),
         None => {
             let mut tpl = build_compliant_template(&registry, true);
@@ -1365,6 +1367,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
             tpl
         }
     };
+    normalize_boundary_report_path_aliases(&mut effective_boundary_report);
 
     let eval_rep = evaluate_report(
         &registry,
@@ -1538,4 +1541,39 @@ fn compute_gate_overall_verdict(
         return ProofStatus::Conditional;
     }
     ProofStatus::Proved
+}
+
+fn strip_repo_workspace_alias(raw: &str) -> Option<String> {
+    let normalized = raw.trim().replace('\\', "/");
+    for prefix in ["<repo>/", "<workspace>/"] {
+        if let Some(rest) = normalized.strip_prefix(prefix) {
+            return Some(rest.to_string());
+        }
+    }
+    None
+}
+
+fn normalize_boundary_report_path_aliases(report: &mut Value) {
+    let Some(targets) = report.get_mut("targets").and_then(Value::as_array_mut) else {
+        return;
+    };
+    for target in targets {
+        let Some(obj) = target.as_object_mut() else {
+            continue;
+        };
+        for key in ["file", "source_file"] {
+            if let Some(val) = obj.get_mut(key) {
+                if let Some(stripped) = val.as_str().and_then(strip_repo_workspace_alias) {
+                    *val = Value::String(stripped);
+                }
+            }
+        }
+        if let Some(src_obj) = obj.get_mut("source").and_then(Value::as_object_mut) {
+            if let Some(val) = src_obj.get_mut("file") {
+                if let Some(stripped) = val.as_str().and_then(strip_repo_workspace_alias) {
+                    *val = Value::String(stripped);
+                }
+            }
+        }
+    }
 }
