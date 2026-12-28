@@ -270,22 +270,80 @@ pub struct CheckArgs {
 
 #[derive(Debug, Args)]
 pub struct VerifyArgs {
+    /// Verification suite or domain (`all`, `verification`, `lifetime`, `async`, `preservation`, or specific domain)
+    #[arg(long, default_value = "all")]
+    pub suite: String,
+
+    /// Optional JSON specification file containing custom verification targets
     #[arg(long)]
-    pub profile: Option<String>,
+    pub spec: Option<PathBuf>,
+
+    /// Optional `#219` boundary registry (.toml or .json) to enforce during verification
+    #[arg(long)]
+    pub boundaries: Option<PathBuf>,
+
+    /// Verification profile label recorded in receipts
+    #[arg(long, default_value = "default")]
+    pub profile: String,
+
+    /// Filter verification to a specific target ID or substring
     #[arg(long)]
     pub target: Option<String>,
+
+    /// Optional Cargo manifest path for Rust workspace targets
     #[arg(long)]
     pub manifest_path: Option<PathBuf>,
+
+    /// Optional Cargo package selector
     #[arg(long)]
     pub package: Option<String>,
+
+    /// Emit canonical JSON output (shorthand for `--format json`)
+    #[arg(long)]
+    pub json: bool,
+
+    /// Explicit path to `antt` binary (overrides PATH / ANTT_BIN)
+    #[arg(long)]
+    pub antt_bin: Option<PathBuf>,
+
+    /// Explicit path to `antt-core` binary (overrides PATH / ANTT_CORE_BIN)
+    #[arg(long)]
+    pub antt_core_bin: Option<PathBuf>,
+
+    /// Explicit path to AnTT standard library root (overrides ANTT_ROOT)
+    #[arg(long)]
+    pub antt_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
 pub struct MutateArgs {
+    /// Mutation suite name
+    #[arg(long, default_value = "all")]
+    pub suite: String,
+
+    /// Filter mutations to a specific mutant ID or mutation kind
     #[arg(long)]
     pub target: Option<String>,
+
+    /// Deterministic permutation seed (0 = canonical order)
+    #[arg(long, default_value_t = 0)]
+    pub seed: u64,
+
+    /// Emit canonical JSON output (shorthand for `--format json`)
     #[arg(long)]
-    pub seed: Option<u64>,
+    pub json: bool,
+
+    /// Explicit path to `antt` binary (overrides PATH / ANTT_BIN)
+    #[arg(long)]
+    pub antt_bin: Option<PathBuf>,
+
+    /// Explicit path to `antt-core` binary (overrides PATH / ANTT_CORE_BIN)
+    #[arg(long)]
+    pub antt_core_bin: Option<PathBuf>,
+
+    /// Explicit path to AnTT standard library root (overrides ANTT_ROOT)
+    #[arg(long)]
+    pub antt_root: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

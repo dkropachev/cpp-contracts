@@ -1,0 +1,21 @@
+-- Proof simplification only: the generated source term and propositions stay
+-- unchanged. This equation is checked with the same actual proof dependency
+-- closure as every source contract; it is never an admitted assumption.
+from Prim.Native.Nat use ℕ, suc
+from native.Bool use eqb
+from std.Bool use Bool, true, false, ◌&&◌
+from std.Path use ◌≡◌
+
+pub equal_self : (value : ℕ) → eqb value value ≡ true
+equal_self value = grind
+
+pub failure_nonzero : (rest : ℕ) → eqb (suc rest) 0 ≡ false
+failure_nonzero rest = grind
+
+-- `simp` requires at least one matching equation. Keep the same proof script
+-- valid for a goal that already computes to true, without selecting a tactic
+-- from source names or learning from a previous checker result.
+pub simplify_reflexivity : {proposition : Bool}
+  → ((witness : ℕ) → (eqb witness witness && proposition) ≡ true)
+  → proposition ≡ true
+simplify_reflexivity proof = proof 0

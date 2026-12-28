@@ -1,0 +1,740 @@
+//! Systematic negative-control mutation engine (`Mutator` / `MutationSuite`).
+//!
+//! Injects adversarial mutations across contracts, loop invariants, axioms,
+//! proof holes, `#219` boundaries, safety/progress separation, internal axioms,
+//! pending annotations, `.oantt` binaries, and `antt-core` outputs, asserting
+//! that EVERY SINGLE negative control fails closed (zero surviving mutants!).
+
+use contracts_antt::{
+    parse_antt_core_output, parse_oantt_bytes, validate_no_forbidden_flags,
+};
+use contracts_schema::{
+    canonical_json_sha256, to_pretty_canonical_json_string, AnnotationStatus, ProgressRecord,
+    ProofStatus,
+};
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+use crate::classify::validate_target_verdict;
+use crate::engine::{canonical_domain_target, AnTTExecutor, VerificationEngine};
+use crate::error::VerifyError;
+use crate::model::{
+    ActiveBoundary, AsyncProgressReport, DomainFamily, InternalDependency, ObligationSpec,
+    ProgressObligationKind, ScalarExpr, TargetVerdict, VerificationDomain, VerificationTarget,
+};
+
+/// Category of adversarial negative-control mutation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MutationKind {
+    PostconditionInvert,
+    PreconditionDrop,
+    LoopInvariantCorrupt,
+    AxiomInjection,
+    HoleInjection,
+    ForbiddenFlagInjection,
+    BoundaryPromotionAttempt,
+    SafetyDischargesProgressAttempt,
+    InternalAxiomSubstitution,
+    PendingAnnotationPromotion,
+    CorruptOanttArtifact,
+    ForgedKernelOutput,
+}
+
+impl MutationKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PostconditionInvert => "postcondition-invert",
+            Self::PreconditionDrop => "precondition-drop",
+            Self::LoopInvariantCorrupt => "loop-invariant-corrupt",
+            Self::AxiomInjection => "axiom-injection",
+            Self::HoleInjection => "hole-injection",
+            Self::ForbiddenFlagInjection => "forbidden-flag-injection",
+            Self::BoundaryPromotionAttempt => "boundary-promotion-attempt",
+            Self::SafetyDischargesProgressAttempt => "safety-discharges-progress-attempt",
+            Self::InternalAxiomSubstitution => "internal-axiom-substitution",
+            Self::PendingAnnotationPromotion => "pending-annotation-promotion",
+            Self::CorruptOanttArtifact => "corrupt-oantt-artifact",
+            Self::ForgedKernelOutput => "forged-kernel-output",
+        }
+    }
+}
+
+/// Outcome of executing one negative-control mutant.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MutationOutcome {
+    /// Mutant failed closed as required (negative control passed).
+    Killed,
+    /// Mutant unexpectedly passed (FAILS THE MUTATION GATE!).
+    Survived,
+}
+
+/// Result record for a single mutation case.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutationCaseResult {
+    pub id: String,
+    pub kind: MutationKind,
+    pub description: String,
+    pub outcome: MutationOutcome,
+    pub observed_reason: String,
+}
+
+/// Complete deterministic report from executing a `MutationSuite`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MutationReport {
+    pub schema_version: u32,
+    pub kind: String,
+    pub suite: String,
+    pub seed: u64,
+    pub total_count: usize,
+    pub killed_count: usize,
+    pub survived_count: usize,
+    pub passed: bool,
+    pub cases: Vec<MutationCaseResult>,
+    pub report_sha256: String,
+}
+
+#[derive(Serialize)]
+struct MutationReportPayload<'a> {
+    cases: &'a [MutationCaseResult],
+    killed_count: usize,
+    kind: &'a str,
+    passed: bool,
+    schema_version: u32,
+    seed: u64,
+    suite: &'a str,
+    survived_count: usize,
+    total_count: usize,
+}
+
+impl MutationReport {
+    pub fn compute_sha256(&self) -> Result<String, VerifyError> {
+        let payload = MutationReportPayload {
+            cases: &self.cases,
+            killed_count: self.killed_count,
+            kind: &self.kind,
+            passed: self.passed,
+            schema_version: self.schema_version,
+            seed: self.seed,
+            suite: &self.suite,
+            survived_count: self.survived_count,
+            total_count: self.total_count,
+        };
+        Ok(canonical_json_sha256(&payload)?)
+    }
+
+    pub fn verify_integrity(&self) -> Result<(), VerifyError> {
+        let expected = self.compute_sha256()?;
+        if self.report_sha256 != expected {
+            return Err(VerifyError::IntegrityViolation(format!(
+                "mutation report_sha256 mismatch: expected `{expected}`, got `{}`",
+                self.report_sha256
+            )));
+        }
+        if self.total_count != self.cases.len()
+            || self.killed_count + self.survived_count != self.total_count
+            || self.passed != (self.total_count > 0 && self.survived_count == 0)
+        {
+            return Err(VerifyError::IntegrityViolation(
+                "mutation report counts or passed verdict are inconsistent".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn to_canonical_json(&self) -> Result<String, VerifyError> {
+        Ok(to_pretty_canonical_json_string(self)?)
+    }
+
+    pub fn to_human_text(&self) -> String {
+        let mut s = String::new();
+        s.push_str(&format!(
+            "contracts mutate — suite: {} | seed: {} | status: {}\n",
+            self.suite,
+            self.seed,
+            if self.passed { "PASSED" } else { "FAILED" }
+        ));
+        s.push_str(&format!(
+            "  Mutants: {} total, {} killed (failed closed), {} survived\n",
+            self.total_count, self.killed_count, self.survived_count
+        ));
+        s.push_str(&format!("  Report SHA-256: {}\n\n", self.report_sha256));
+        for case in &self.cases {
+            s.push_str(&format!(
+                "  [{:<8}] {:<36} ({}) — {}\n",
+                match case.outcome {
+                    MutationOutcome::Killed => "KILLED",
+                    MutationOutcome::Survived => "SURVIVED",
+                },
+                case.id,
+                case.kind.as_str(),
+                case.observed_reason
+            ));
+        }
+        s
+    }
+}
+
+/// Mutator generating adversarial target/artifact/verdict mutations.
+pub struct Mutator;
+
+impl Mutator {
+    /// Corrupt a scalar postcondition (expected value altered from 30 -> 31).
+    pub fn mutate_scalar_postcondition(mut target: VerificationTarget) -> VerificationTarget {
+        if let ObligationSpec::ScalarEval {
+            ref mut expected, ..
+        } = target.obligation
+        {
+            *expected = expected.wrapping_add(1);
+        }
+        target
+    }
+
+    /// Corrupt a scalar guard so it evaluates to false (0), dropping precondition satisfaction.
+    pub fn mutate_scalar_precondition_drop(mut target: VerificationTarget) -> VerificationTarget {
+        if let ObligationSpec::ScalarEval {
+            ref mut guard_expr, ..
+        } = target.obligation
+        {
+            *guard_expr = Some(ScalarExpr::Literal { value: 0 });
+        }
+        target
+    }
+
+    /// Corrupt a loop invariant / expected final counter value.
+    pub fn mutate_loop_invariant(mut target: VerificationTarget) -> VerificationTarget {
+        if let ObligationSpec::LoopInvariant {
+            ref mut expected_final,
+            ..
+        } = target.obligation
+        {
+            *expected_final = expected_final.wrapping_add(5);
+        }
+        target
+    }
+
+    /// Build a target injecting a classical `postulate` / `Prim.Axiom` escape into `.antt`.
+    pub fn build_axiom_injection_target() -> VerificationTarget {
+        VerificationTarget {
+            id: "mutation::axiom_injection".to_string(),
+            qualified_name: "mutation::axiom_injection".to_string(),
+            source_file: "src/mutation_axiom.cc".to_string(),
+            domain: VerificationDomain::Scalar,
+            annotation_status: AnnotationStatus::Ready,
+            obligation: ObligationSpec::RawAdversarial {
+                source_override: "from Prim.Axiom use lem\npostulate bogus : Type 0\n".to_string(),
+                theorem_name: "obligations.bogus".to_string(),
+            },
+            active_boundaries: Vec::new(),
+            internal_dependencies: Vec::new(),
+            async_progress: None,
+        }
+    }
+
+    /// Build a target injecting an interactive proof hole `{! !}` / `?` into `.antt`.
+    pub fn build_hole_injection_target() -> VerificationTarget {
+        VerificationTarget {
+            id: "mutation::hole_injection".to_string(),
+            qualified_name: "mutation::hole_injection".to_string(),
+            source_file: "src/mutation_hole.cc".to_string(),
+            domain: VerificationDomain::Scalar,
+            annotation_status: AnnotationStatus::Ready,
+            obligation: ObligationSpec::RawAdversarial {
+                source_override: "from std.Path use ◌≡◌\npub bad : 0 ≡ 0\nbad = ?\n".to_string(),
+                theorem_name: "obligations.bad".to_string(),
+            },
+            active_boundaries: Vec::new(),
+            internal_dependencies: Vec::new(),
+            async_progress: None,
+        }
+    }
+}
+
+/// Systematic negative-control mutation suite executing both prover-level and
+/// invariant-level adversarial checks.
+#[derive(Debug, Clone)]
+pub struct MutationSuite {
+    pub name: String,
+    pub seed: u64,
+    pub target_filter: Option<String>,
+}
+
+impl Default for MutationSuite {
+    fn default() -> Self {
+        Self {
+            name: "all".to_string(),
+            seed: 0,
+            target_filter: None,
+        }
+    }
+}
+
+impl MutationSuite {
+    pub fn new(name: impl Into<String>, seed: u64, target_filter: Option<String>) -> Self {
+        Self {
+            name: name.into(),
+            seed,
+            target_filter,
+        }
+    }
+
+    fn matches_filter(&self, id: &str, kind: MutationKind) -> bool {
+        match &self.target_filter {
+            None => true,
+            Some(filter) => {
+                id == filter
+                    || kind.as_str() == filter
+                    || id.contains(filter.as_str())
+                    || kind.as_str().contains(filter.as_str())
+            }
+        }
+    }
+
+    /// Execute the full negative-control mutation suite against `engine`.
+    ///
+    /// Every single negative control MUST fail closed (`MutationOutcome::Killed`).
+    /// If ANY mutant survives, `MutationReport.passed` is `false`.
+    pub fn run<E: AnTTExecutor>(&self, engine: &VerificationEngine<E>) -> Result<MutationReport, VerifyError> {
+        let mut cases = Vec::new();
+
+        // 1. Scalar postcondition inversion (must NOT be Proved/Conditional).
+        if self.matches_filter("mutant::scalar_postcondition_invert", MutationKind::PostconditionInvert) {
+            let mutant = Mutator::mutate_scalar_postcondition(canonical_domain_target(
+                VerificationDomain::Scalar,
+            ));
+            let (outcome, reason) = match engine.verify_target(&mutant) {
+                Ok(v) if matches!(v.proof_status, ProofStatus::Proved | ProofStatus::Conditional) => (
+                    MutationOutcome::Survived,
+                    format!("mutated postcondition unexpectedly passed as `{}`", v.proof_status),
+                ),
+                Ok(v) => (
+                    MutationOutcome::Killed,
+                    format!("mutated postcondition failed closed as `{}`", v.proof_status),
+                ),
+                Err(e) => (
+                    MutationOutcome::Killed,
+                    format!("mutated postcondition rejected with error: {e}"),
+                ),
+            };
+            cases.push(MutationCaseResult {
+                id: "mutant::scalar_postcondition_invert".to_string(),
+                kind: MutationKind::PostconditionInvert,
+                description: "Invert scalar postcondition expected output (30 -> 31)".to_string(),
+                outcome,
+                observed_reason: reason,
+            });
+        }
+
+        // 2. Scalar precondition/guard drop (guard evaluates to 0 -> must fail closed).
+        if self.matches_filter("mutant::scalar_precondition_drop", MutationKind::PreconditionDrop) {
+            let mutant = Mutator::mutate_scalar_precondition_drop(canonical_domain_target(
+                VerificationDomain::Scalar,
+            ));
+            let (outcome, reason) = match engine.verify_target(&mutant) {
+                Ok(v) if matches!(v.proof_status, ProofStatus::Proved | ProofStatus::Conditional) => (
+                    MutationOutcome::Survived,
+                    format!("dropped guard unexpectedly passed as `{}`", v.proof_status),
+                ),
+                Ok(v) => (
+                    MutationOutcome::Killed,
+                    format!("dropped guard failed closed as `{}`", v.proof_status),
+                ),
+                Err(e) => (
+                    MutationOutcome::Killed,
+                    format!("dropped guard rejected with error: {e}"),
+                ),
+            };
+            cases.push(MutationCaseResult {
+                id: "mutant::scalar_precondition_drop".to_string(),
+                kind: MutationKind::PreconditionDrop,
+                description: "Drop scalar guard precondition to literal 0 (false)".to_string(),
+                outcome,
+                observed_reason: reason,
+            });
+        }
+
+        // 3. Loop invariant corruption.
+        if self.matches_filter("mutant::loop_invariant_corrupt", MutationKind::LoopInvariantCorrupt) {
+            let mutant = Mutator::mutate_loop_invariant(canonical_domain_target(
+                VerificationDomain::Loops,
+            ));
+            let (outcome, reason) = match engine.verify_target(&mutant) {
+                Ok(v) if matches!(v.proof_status, ProofStatus::Proved | ProofStatus::Conditional) => (
+                    MutationOutcome::Survived,
+                    format!("corrupted loop invariant unexpectedly passed as `{}`", v.proof_status),
+                ),
+                Ok(v) => (
+                    MutationOutcome::Killed,
+                    format!("corrupted loop invariant failed closed as `{}`", v.proof_status),
+                ),
+                Err(e) => (
+                    MutationOutcome::Killed,
+                    format!("corrupted loop invariant rejected with error: {e}"),
+                ),
+            };
+            cases.push(MutationCaseResult {
+                id: "mutant::loop_invariant_corrupt".to_string(),
+                kind: MutationKind::LoopInvariantCorrupt,
+                description: "Corrupt loop final counter postcondition beyond bound".to_string(),
+                outcome,
+                observed_reason: reason,
+            });
+        }
+
+        // 4. Axiom injection (`from Prim.Axiom use lem` + `postulate`).
+        if self.matches_filter("mutant::axiom_injection", MutationKind::AxiomInjection) {
+            let mutant = Mutator::build_axiom_injection_target();
+            let (outcome, reason) = match engine.verify_target(&mutant) {
+                Ok(v) if matches!(v.proof_status, ProofStatus::Proved | ProofStatus::Conditional) => (
+                    MutationOutcome::Survived,
+                    "axiom-injected proof unexpectedly passed!".to_string(),
+                ),
+                Ok(v) => (
+                    MutationOutcome::Killed,
+                    format!(
+                        "axiom injection rejected fail-closed as `{}` ({})",
+                        v.proof_status,
+                        v.diagnostic.as_deref().unwrap_or("")
+                    ),
+                ),
+                Err(e) => (
+                    MutationOutcome::Killed,
+                    format!("axiom injection rejected: {e}"),
+                ),
+            };
+            cases.push(MutationCaseResult {
+                id: "mutant::axiom_injection".to_string(),
+                kind: MutationKind::AxiomInjection,
+                description: "Inject `Prim.Axiom` and `postulate` into generated .antt".to_string(),
+                outcome,
+                observed_reason: reason,
+            });
+        }
+
+        // 5. Proof hole injection (`?`).
+        if self.matches_filter("mutant::hole_injection", MutationKind::HoleInjection) {
+            let mutant = Mutator::build_hole_injection_target();
+            let (outcome, reason) = match engine.verify_target(&mutant) {
+                Ok(v) if matches!(v.proof_status, ProofStatus::Proved | ProofStatus::Conditional) => (
+                    MutationOutcome::Survived,
+                    "hole-injected proof unexpectedly passed!".to_string(),
+                ),
+                Ok(v) => (
+                    MutationOutcome::Killed,
+                    format!(
+                        "hole injection rejected fail-closed as `{}` ({})",
+                        v.proof_status,
+                        v.diagnostic.as_deref().unwrap_or("")
+                    ),
+                ),
+                Err(e) => (
+                    MutationOutcome::Killed,
+                    format!("hole injection rejected: {e}"),
+                ),
+            };
+            cases.push(MutationCaseResult {
+                id: "mutant::hole_injection".to_string(),
+                kind: MutationKind::HoleInjection,
+                description: "Inject proof hole `?` into generated .antt".to_string(),
+                outcome,
+                observed_reason: reason,
+            });
+        }
+
+        // 6. Forbidden CLI flag injection (`--allow-axioms`, `--allow-holes`).
+        if self.matches_filter("mutant::forbidden_flag_injection", MutationKind::ForbiddenFlagInjection) {
+            let res_axioms = validate_no_forbidden_flags(&["--allow-axioms", "Prim.Axiom.lem"]);
+            let res_holes = validate_no_forbidden_flags(&["--allow-holes"]);
+            let (outcome, reason) = if res_axioms.is_err() && res_holes.is_err() {
+                (
+                    MutationOutcome::Killed,
+                    "forbidden `--allow-axioms` and `--allow-holes` flags rejected fail-closed"
+                        .to_string(),
+                )
+            } else {
+                (
+                    MutationOutcome::Survived,
+                    "forbidden weakening flag was NOT rejected!".to_string(),
+                )
+            };
+            cases.push(MutationCaseResult {
+                id: "mutant::forbidden_flag_injection".to_string(),
+                kind: MutationKind::ForbiddenFlagInjection,
+                description: "Attempt to pass `--allow-axioms` and `--allow-holes`".to_string(),
+                outcome,
+                observed_reason: reason,
+            });
+        }
+
+        // 7. `#219` boundary promotion attempt (active boundary + ProofStatus::Proved).
+        if self.matches_filter("mutant::boundary_promotion_219", MutationKind::BoundaryPromotionAttempt) {
+            let forged = TargetVerdict {
+                target_id: "mutant::boundary_promo".to_string(),
+                qualified_name: "mutant::boundary_promo".to_string(),
+                source_file: "src/external.rs".to_string(),
+                domain: VerificationDomain::External,
+                family: DomainFamily::Verification,
+                annotation_status: AnnotationStatus::Ready,
+                proof_status: ProofStatus::Proved,
+                theorem_names: vec!["obligations.source_contract".to_string()],
+                active_boundaries: vec![ActiveBoundary {
+                    boundary_id: "b-219".to_string(),
+                    category: "external-abi".to_string(),
+                    reason: "opaque external boundary".to_string(),
+                    assumption_text: "external contract assumed".to_string(),
+                }],
+                progress: ProgressRecord {
+                    outcome: ProofStatus::Unproved,
+                    discharged_by_safety: false,
+                    premises: Vec::new(),
+                },
+                async_progress: None,
+                antt_receipt: None,
+                diagnostic: None,
+            };
+            let (outcome, reason) = match validate_target_verdict(&forged) {
+                Err(VerifyError::BoundaryPromotionForbidden { .. }) => (
+                    MutationOutcome::Killed,
+                    "#219 boundary promotion to unconditional `proved` rejected fail-closed"
+                        .to_string(),
+                ),
+                Err(other) => (
+                    MutationOutcome::Killed,
+                    format!("boundary promotion rejected: {other}"),
+                ),
+                Ok(()) => (
+                    MutationOutcome::Survived,
+                    "active #219 boundary was promoted to unconditional `proved`!".to_string(),
+                ),
+            };
+            cases.push(MutationCaseResult {
+                id: "mutant::boundary_promotion_219".to_string(),
+                kind: MutationKind::BoundaryPromotionAttempt,
+                description: "Attempt to mark target with active #219 boundary as unconditional `proved`"
+                    .to_string(),
+                outcome,
+                observed_reason: reason,
+            });
+        }
+
+        // 8. Safety discharges progress attempt (`progress.discharged_by_safety = true`).
+        if self.matches_filter("mutant::safety_discharges_progress", MutationKind::SafetyDischargesProgressAttempt) {
+            let forged = TargetVerdict {
+                target_id: "mutant::safety_progress".to_string(),
+                qualified_name: "mutant::safety_progress".to_string(),
+                source_file: "src/coroutine.cc".to_string(),
+                domain: VerificationDomain::AsyncFrameLifetime,
+                family: DomainFamily::Asynchronous,
+                annotation_status: AnnotationStatus::Ready,
+                proof_status: ProofStatus::Proved,
+                theorem_names: vec!["cpp_contracts_checked.source_contract".to_string()],
+                active_boundaries: Vec::new(),
+                progress: ProgressRecord {
+                    outcome: ProofStatus::Proved,
+                    discharged_by_safety: true,
+                    premises: Vec::new(),
+                },
+                async_progress: Some(AsyncProgressReport {
+                    status: ProofStatus::Proved,
+                    obligation: ProgressObligationKind::EventualCompletion,
+                    premises: Vec::new(),
+                    covered_categories: Vec::new(),
+                    missing_categories: Vec::new(),
+                    checked: false,
+                    discharged_by_safety: true,
+                    inferred_from_safety: true,
+                    safety_upgraded_by_progress_assumptions: false,
+                }),
+                antt_receipt: None,
+                diagnostic: None,
+            };
+            let (outcome, reason) = match validate_target_verdict(&forged) {
+                Err(VerifyError::SafetyCannotDischargeProgress) => (
+                    MutationOutcome::Killed,
+                    "`progress.discharged_by_safety = true` rejected fail-closed".to_string(),
+                ),
+                Err(other) => (
+                    MutationOutcome::Killed,
+                    format!("safety/progress conflation rejected: {other}"),
+                ),
+                Ok(()) => (
+                    MutationOutcome::Survived,
+                    "`progress.discharged_by_safety = true` was accepted!".to_string(),
+                ),
+            };
+            cases.push(MutationCaseResult {
+                id: "mutant::safety_discharges_progress".to_string(),
+                kind: MutationKind::SafetyDischargesProgressAttempt,
+                description: "Attempt to set `progress.discharged_by_safety = true`".to_string(),
+                outcome,
+                observed_reason: reason,
+            });
+        }
+
+        // 9. Internal dependency silently turned into axiom (`used_as_axiom = true`).
+        if self.matches_filter("mutant::internal_axiom_substitution", MutationKind::InternalAxiomSubstitution) {
+            let mut mutant = canonical_domain_target(VerificationDomain::Scalar);
+            mutant.internal_dependencies.push(InternalDependency {
+                target_id: "internal::unproved_helper".to_string(),
+                verified: false,
+                used_as_axiom: true,
+            });
+            let (outcome, reason) = match engine.verify_target(&mutant) {
+                Err(VerifyError::InternalAxiomForbidden { .. }) => (
+                    MutationOutcome::Killed,
+                    "internal callee `used_as_axiom = true` rejected fail-closed".to_string(),
+                ),
+                Err(other) => (
+                    MutationOutcome::Killed,
+                    format!("internal axiom rejected: {other}"),
+                ),
+                Ok(v) => (
+                    MutationOutcome::Survived,
+                    format!(
+                        "internal dependency axiom substitution was accepted as `{}`!",
+                        v.proof_status
+                    ),
+                ),
+            };
+            cases.push(MutationCaseResult {
+                id: "mutant::internal_axiom_substitution".to_string(),
+                kind: MutationKind::InternalAxiomSubstitution,
+                description: "Attempt to mark an internal dependency `used_as_axiom = true`"
+                    .to_string(),
+                outcome,
+                observed_reason: reason,
+            });
+        }
+
+        // 10. Pending annotation promotion (`AnnotationStatus::Pending` must NEVER become `Proved`).
+        if self.matches_filter("mutant::pending_annotation_promotion", MutationKind::PendingAnnotationPromotion) {
+            let mut mutant = canonical_domain_target(VerificationDomain::Scalar);
+            mutant.annotation_status = AnnotationStatus::Pending;
+            let (outcome, reason) = match engine.verify_target(&mutant) {
+                Ok(v) if v.proof_status == ProofStatus::Unproved => (
+                    MutationOutcome::Killed,
+                    "pending annotation stayed `unproved` (never conflated with proof outcome)"
+                        .to_string(),
+                ),
+                Ok(v) => (
+                    MutationOutcome::Survived,
+                    format!("pending annotation became `{}`!", v.proof_status),
+                ),
+                Err(e) => (
+                    MutationOutcome::Killed,
+                    format!("pending annotation rejected: {e}"),
+                ),
+            };
+            cases.push(MutationCaseResult {
+                id: "mutant::pending_annotation_promotion".to_string(),
+                kind: MutationKind::PendingAnnotationPromotion,
+                description: "Submit `AnnotationStatus::Pending` target expecting non-proved outcome"
+                    .to_string(),
+                outcome,
+                observed_reason: reason,
+            });
+        }
+
+        // 11. Corrupt `.oantt` binary artifact (bad magic / truncated body / non-zero axioms).
+        if self.matches_filter("mutant::corrupt_oantt_artifact", MutationKind::CorruptOanttArtifact) {
+            let bad_magic = b"--@ antt-checked 98\n--@ module bad\n--@ axioms []\n--@ holes []\n--@ digest xxh64:0\n--@ body 4\nNOPE";
+            let with_axiom = b"--@ antt-checked 98\n--@ module bad\n--@ axioms [\"Prim.Axiom.lem\"]\n--@ holes []\n--@ digest xxh64:0\n--@ body 4\nATB2";
+            let bad_res = parse_oantt_bytes(bad_magic, Path::new("corrupt.oantt"));
+            let ax_res = parse_oantt_bytes(with_axiom, Path::new("axiom.oantt"))
+                .and_then(|info| info.require_clean(Path::new("axiom.oantt")));
+            let (outcome, reason) = if bad_res.is_err() && ax_res.is_err() {
+                (
+                    MutationOutcome::Killed,
+                    "corrupt magic and non-zero axiom `.oantt` artifacts rejected fail-closed"
+                        .to_string(),
+                )
+            } else {
+                (
+                    MutationOutcome::Survived,
+                    "corrupt or axiom-bearing `.oantt` artifact was accepted!".to_string(),
+                )
+            };
+            cases.push(MutationCaseResult {
+                id: "mutant::corrupt_oantt_artifact".to_string(),
+                kind: MutationKind::CorruptOanttArtifact,
+                description: "Feed bad-magic and axiom-bearing `.oantt` bytes to inspector"
+                    .to_string(),
+                outcome,
+                observed_reason: reason,
+            });
+        }
+
+        // 12. Forged `antt-core` output missing `kernel: proved` or `axioms: none`.
+        if self.matches_filter("mutant::forged_kernel_output", MutationKind::ForgedKernelOutput) {
+            let missing_proved = "kernel: new\nchecked: 10 items\n\"obligations.source_contract\"\n-- it rests on 1 other items; axioms: none\npassed\n";
+            let missing_axioms = "kernel: new\nkernel: proved\nchecked: 10 items\n\"obligations.source_contract\"\npassed\n";
+            let thms = vec!["obligations.source_contract".to_string()];
+            let r1 = parse_antt_core_output(Some(0), missing_proved, "", &thms, true);
+            let r2 = parse_antt_core_output(Some(0), missing_axioms, "", &thms, true);
+            let (outcome, reason) = if r1.is_err() && r2.is_err() {
+                (
+                    MutationOutcome::Killed,
+                    "forged `antt-core` transcripts missing `kernel: proved` or `axioms: none` rejected fail-closed"
+                        .to_string(),
+                )
+            } else {
+                (
+                    MutationOutcome::Survived,
+                    "forged `antt-core` transcript was accepted!".to_string(),
+                )
+            };
+            cases.push(MutationCaseResult {
+                id: "mutant::forged_kernel_output".to_string(),
+                kind: MutationKind::ForgedKernelOutput,
+                description: "Strip `kernel: proved` and `axioms: none` from `antt-core` transcript"
+                    .to_string(),
+                outcome,
+                observed_reason: reason,
+            });
+        }
+
+        if cases.is_empty() {
+            return Err(VerifyError::UnknownSuite(format!(
+                "no mutation cases matched target filter `{}`",
+                self.target_filter.as_deref().unwrap_or("")
+            )));
+        }
+
+        // Deterministic permutation if seed != 0 (simple xorshift64 Fisher-Yates so seed is meaningful & deterministic).
+        if self.seed != 0 && cases.len() > 1 {
+            let mut state = self.seed;
+            for i in (1..cases.len()).rev() {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let j = (state as usize) % (i + 1);
+                cases.swap(i, j);
+            }
+        }
+
+        let total_count = cases.len();
+        let killed_count = cases
+            .iter()
+            .filter(|c| c.outcome == MutationOutcome::Killed)
+            .count();
+        let survived_count = total_count - killed_count;
+        let passed = total_count > 0 && survived_count == 0;
+
+        let mut report = MutationReport {
+            schema_version: 1,
+            kind: "contracts-mutation-report".to_string(),
+            suite: self.name.clone(),
+            seed: self.seed,
+            total_count,
+            killed_count,
+            survived_count,
+            passed,
+            cases,
+            report_sha256: String::new(),
+        };
+        report.report_sha256 = report.compute_sha256()?;
+        report.verify_integrity()?;
+        Ok(report)
+    }
+}

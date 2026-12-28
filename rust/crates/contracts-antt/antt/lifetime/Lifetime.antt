@@ -1,0 +1,86 @@
+-- Declared generic finite lifetime semantics. Source reification is trusted until
+-- the independently emitted Rattle program's correspondence theorem is checked.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌%◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌, ◌||◌
+
+pub data Expr : Type 0 where
+  literal input : ℕ → Expr
+  cell : Expr → Expr
+  add subtract multiply : ℕ → Expr → Expr → Expr
+  equal less less_equal both either : Expr → Expr → Expr
+  negate nonzero : Expr → Expr
+  convert : ℕ → Expr → Expr
+  select : Expr → Expr → Expr → Expr
+
+abbrev pub truth : ℕ → Bool
+truth value = not (eqb value 0)
+abbrev pub bit : Bool → ℕ
+bit value = cond value 1 0
+
+abbrev pub eval : Expr → (ℕ → ℕ) → (ℕ → ℕ) → ℕ
+eval (literal value) inputs memory = value
+eval (input index) inputs memory = inputs index
+eval (cell address) inputs memory = memory (eval address inputs memory)
+eval (add modulus left right) inputs memory = (eval left inputs memory + eval right inputs memory) % modulus
+eval (subtract modulus left right) inputs memory = (eval left inputs memory + modulus - eval right inputs memory) % modulus
+eval (multiply modulus left right) inputs memory = (eval left inputs memory * eval right inputs memory) % modulus
+eval (equal left right) inputs memory = bit (eqb (eval left inputs memory) (eval right inputs memory))
+eval (less left right) inputs memory = bit (ltb (eval left inputs memory) (eval right inputs memory))
+eval (less_equal left right) inputs memory = bit (leb (eval left inputs memory) (eval right inputs memory))
+eval (both left right) inputs memory = bit (truth (eval left inputs memory) && truth (eval right inputs memory))
+eval (either left right) inputs memory = bit (truth (eval left inputs memory) || truth (eval right inputs memory))
+eval (negate value) inputs memory = bit (not (truth (eval value inputs memory)))
+eval (nonzero value) inputs memory = bit (truth (eval value inputs memory))
+eval (convert modulus value) inputs memory = eval value inputs memory % modulus
+eval (select condition consequent alternative) inputs memory = cond (truth (eval condition inputs memory)) (eval consequent inputs memory) (eval alternative inputs memory)
+
+-- 0 status: 0 running, 1 return, 2 exception, 3 terminate, 4 undefined,
+-- 5 invariant/ownership failure, 6 incomplete pointer boundary, 7 proof expansion cutoff (unproved).
+-- 1 return/exception value (selected by status); 2 reserved; 3 canonical exception type tag.
+-- Each object is a four-cell block: value, lifetime, initialization, storage.
+abbrev pub put : (ℕ → ℕ) → ℕ → ℕ → (ℕ → ℕ)
+put memory address value = λ index. cond (eqb index address) value (memory index)
+abbrev pub control : (ℕ → ℕ) → ℕ → (ℕ → ℕ)
+control memory status = put memory 0 status
+
+pub data Code : Type 0 where
+  skip : Code
+  sequence : Code → Code → Code
+  write : Expr → Expr → Code
+  require assertion pointer_guard : Expr → Code
+  branch : Expr → Code → Code → Code
+  finish : ℕ → Expr → Expr → Code
+  cleanup : Code → Code → Code
+  invoke : Code → ℕ → Code
+  recover : Code → Code → Code
+  nonthrowing : Code → Code
+
+abbrev pub restore : (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ)
+restore saved current = put (put (put (put current 0 (saved 0)) 1 (saved 1)) 2 (saved 2)) 3 (saved 3)
+
+abbrev pub after_cleanup : (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ)
+after_cleanup saved cleaned = cond (eqb (cleaned 0) 0) (restore saved cleaned)
+  (cond (eqb (saved 0) 2 && eqb (cleaned 0) 2) (control cleaned 3) cleaned)
+
+abbrev pub run : Code → (ℕ → ℕ) → (ℕ → ℕ) → (ℕ → ℕ)
+run skip inputs memory = memory
+run (sequence first second) inputs memory =
+  let next = run first inputs memory in cond (eqb (next 0) 0) (run second inputs next) next
+run (write address value) inputs memory = put memory (eval address inputs memory) (eval value inputs memory)
+run (require condition) inputs memory = cond (truth (eval condition inputs memory)) memory (control memory 4)
+run (pointer_guard condition) inputs memory = cond (truth (eval condition inputs memory)) memory (control memory 6)
+run (assertion condition) inputs memory = cond (truth (eval condition inputs memory)) memory (control memory 5)
+run (branch condition consequent alternative) inputs memory = cond (truth (eval condition inputs memory)) (run consequent inputs memory) (run alternative inputs memory)
+run (finish status value exception_type) inputs memory = put (put (control memory status) 1 (eval value inputs memory)) 3 (eval exception_type inputs memory)
+run (cleanup body destructor) inputs memory =
+  let saved = run body inputs memory in
+  cond (leb (saved 0) 2) (after_cleanup saved (run destructor inputs (control saved 0))) saved
+run (invoke body destination) inputs memory =
+  let next = run body inputs memory in
+  cond (eqb (next 0) 1) (put (control next 0) destination (next 1))
+    (cond (eqb (next 0) 0) (put next destination 0) next)
+run (recover body handler) inputs memory =
+  let next = run body inputs memory in cond (eqb (next 0) 2) (run handler inputs (control next 0)) next
+run (nonthrowing body) inputs memory =
+  let next = run body inputs memory in cond (eqb (next 0) 2) (control next 3) next

@@ -1,0 +1,19 @@
+[package]
+name = "contracts-verify"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Source verification engines (verification, lifetime, asynchronous, preservation), boundary-aware ProofStatus classification, deterministic evidence, and negative-control mutation runner"
+
+[dependencies]
+contracts-antt.workspace = true
+contracts-boundaries.workspace = true
+contracts-schema.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

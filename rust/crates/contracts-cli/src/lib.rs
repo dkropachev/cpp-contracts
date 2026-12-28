@@ -6,7 +6,9 @@ pub mod cli;
 pub mod container;
 pub mod doctor_cmd;
 pub mod init;
+pub mod mutate_cmd;
 pub mod report_cmd;
+pub mod verify_cmd;
 
 use clap::Parser;
 use contracts_schema::ExitCode;
@@ -120,8 +122,8 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
         Commands::Lint(_) => stub_command("lint", 2, 293, err),
         Commands::Inventory(_) => stub_command("inventory", 3, 294, err),
         Commands::Check(_) => stub_command("check", 3, 294, err),
-        Commands::Verify(_) => stub_command("verify", 4, 295, err),
-        Commands::Mutate(_) => stub_command("mutate", 4, 295, err),
+        Commands::Verify(args) => verify_cmd::run(cli, args, out, err),
+        Commands::Mutate(args) => mutate_cmd::run(cli, args, out, err),
         Commands::Bundle(_) => stub_command("bundle", 5, 296, err),
         Commands::Replay(_) => stub_command("replay", 5, 296, err),
         Commands::Ci(_) => stub_command("ci", 5, 296, err),

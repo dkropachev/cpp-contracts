@@ -3,6 +3,8 @@ resolver = "2"
 members = [
     "crates/contracts-schema",
     "crates/contracts-boundaries",
+    "crates/contracts-antt",
+    "crates/contracts-verify",
     "crates/contracts-cli",
     "cargo-contracts",
     "contracts-macros",
@@ -30,4 +32,6 @@ thiserror = "2"
 toml = "1"
 contracts-schema = { path = "crates/contracts-schema" }
 contracts-boundaries = { path = "crates/contracts-boundaries" }
+contracts-antt = { path = "crates/contracts-antt" }
+contracts-verify = { path = "crates/contracts-verify" }
 contracts-cli = { path = "crates/contracts-cli" }
