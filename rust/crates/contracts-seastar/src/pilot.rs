@@ -606,9 +606,9 @@ pub fn assert_pilot_receipt_honesty(
                 .to_string(),
         ));
     }
-    if receipt.unconditional_proved || receipt.executable_outcome == ProofStatus::Proved {
+    if receipt.unconditional_proved || receipt.executable_outcome != ProofStatus::Unproved {
         return Err(SeastarError::Pilot(format!(
-            "Seastar `{}` pilot cannot promote `#219` Clang compiler boundaries to unconditional `proved`",
+            "Seastar `{}` pilot artifact checks require executable_outcome=unproved",
             spec.name
         )));
     }

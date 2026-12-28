@@ -24,8 +24,9 @@ use std::path::{Path, PathBuf};
 
 use crate::error::IncrementalError;
 
-/// On-disk cache schema version.
-pub const CACHE_SCHEMA_VERSION: u32 = 1;
+/// Version 1 could contain backend checks inferred from a source verdict.
+/// Never reuse those entries for proof coverage.
+pub const CACHE_SCHEMA_VERSION: u32 = 2;
 
 /// Prefix for versioned proof input keys.
 pub const PROOF_INPUT_KEY_PREFIX: &str = "pik:v1:";
@@ -517,7 +518,7 @@ impl CacheEntry {
     }
 }
 
-/// Content-addressed incremental cache store backed by atomic JSON files under `<root>/v1/`.
+/// Content-addressed incremental cache store backed by atomic JSON files under `<root>/v2/`.
 #[derive(Debug, Clone)]
 pub struct CacheStore {
     root: PathBuf,

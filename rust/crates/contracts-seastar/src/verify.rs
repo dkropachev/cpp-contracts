@@ -1,29 +1,13 @@
-//! End-to-end 6-profile source-level verification, incremental replay equivalence
-//! (`#186`), and complete-coverage CI gate (`#189`) orchestrator for Seastar.
-//!
-//! Executes:
-//! 1. Live sidecar syntax, binding, and zero-error hygiene lint across all 323 Seastar sidecars.
-//! 2. 6-profile coverage & 5 known unlisted-header policy audit + 7-area core-suite alignment.
-//! 3. Live `#219` boundary registry validation (all 27 canonical entries, `validate_paths=true`).
-//! 4. Real dual-kernel AnTT verification (`antt check` + `antt-core --kernel both`, ZERO axioms,
-//!    ZERO holes) across ALL 7 core Seastar semantic areas (positive + negative controls) and
-//!    every Seastar verification domain (`Scalar`, `Lifetime`, `Loops`, `AsyncFrameLifetime`,
-//!    `AsyncTemporalSafety`, `Interference`, `Boundary`, `Structured`).
-//! 5. Real 6-profile clean & warm incremental passes across ALL sidecar-backed Seastar sources
-//!    (9,069 targets × 6 profiles = 53,736 profile-target entries), exporting sealed two-phase
-//!    replay bundles (`clean-bundle/`, `incremental-bundle/`), verifying Phase 1 integrity and
-//!    Phase 2 clean-vs-incremental equivalence (`compare_clean_and_incremental`).
-//! 6. Complete-coverage CI gate (`evaluate_coverage_gate`) enforcing `exit_code == 0`,
-//!    `whole_project_complete == true`, `overall_verdict == "conditional"`,
-//!    `unconditional_proved == false`, `pending == 0`, `unexamined_profiles == []`,
-//!    and `progress.discharged_by_safety == false`.
+//! Six-profile inventory and replay. Domain and core suite cases are verifier
+//! controls. Only target-specific evidence can contribute to production coverage.
+//! Gate method proofs cover the isolated header and confer no backend credit.
 
 use contracts_antt::AnTTRunner;
-use contracts_boundaries::{load_registry, match_target_boundaries};
+use contracts_boundaries::load_registry;
 use contracts_gate::{evaluate_coverage_gate, CoverageGateReport, CoverageGateRequest};
 use contracts_incremental::{
     compare_clean_and_incremental, load_replay_bundle, replay_bundle,
-    run_incremental_pass_parallel, target_check_output_from_verdict, BudgetThresholds,
+    run_incremental_pass_parallel, TargetCheckOutput, BudgetThresholds,
     EquivalenceReport, IncrementalPassConfig, ProofScope, ReplayOptions, ToolchainIdentity,
     DEFAULT_PROGRESS_PREMISES,
 };
@@ -34,13 +18,13 @@ use contracts_schema::{
 use contracts_sidecar::{lint_sidecars, scan_and_parse, LintOptions, ScanOptions};
 use contracts_verify::engine::{canonical_domain_target, VerificationEngine};
 use contracts_verify::model::{
-    ActiveBoundary, ObligationSpec, ScalarExpr, TargetVerdict, VerificationDomain,
+    ActiveBoundary, ObligationSpec, ScalarExpr, VerificationDomain,
     VerificationTarget,
 };
 use contracts_verify::suite::{CaseExpectedOutcome, CaseProvenance, SuiteRunReport};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -52,7 +36,7 @@ use crate::suite::{
     build_seastar_core_suite_spec, inspect_seastar_core_suite, run_seastar_core_suite,
 };
 
-/// Verification domains discharged via real dual-kernel AnTT for Seastar subsystems.
+/// Example domains checked as controls, independent of production targets.
 pub const SEASTAR_VERIFIED_DOMAINS: &[VerificationDomain] = &[
     VerificationDomain::Scalar,
     VerificationDomain::Lifetime,
@@ -88,7 +72,8 @@ pub struct SeastarFullVerificationReport {
     pub lint_targets_checked: usize,
     pub lint_error_count: usize,
     pub core_suite_report: SuiteRunReport,
-    pub verified_domains: Vec<VerifiedDomainReceiptSummary>,
+    pub domain_controls: Vec<VerifiedDomainReceiptSummary>,
+    pub gate_method_reports: BTreeMap<String, Value>,
     pub clean_bundle_dir: PathBuf,
     pub incremental_bundle_dir: PathBuf,
     pub clean_cache_misses: u64,
@@ -319,7 +304,6 @@ pub fn run_seastar_full_verification(
         )));
     }
 
-    let mut domain_verdicts: HashMap<VerificationDomain, TargetVerdict> = HashMap::new();
     let mut verified_domains = Vec::with_capacity(SEASTAR_VERIFIED_DOMAINS.len());
     for &domain in SEASTAR_VERIFIED_DOMAINS {
         let target = canonical_domain_target(domain);
@@ -361,7 +345,6 @@ pub fn run_seastar_full_verification(
             allow_axioms_used: receipt.allow_axioms_used,
             allow_holes_used: receipt.allow_holes_used,
         });
-        domain_verdicts.insert(domain, verdict);
     }
 
     // 4. Construct distinct, slot-consistent 6-profile configurations for all
@@ -453,58 +436,37 @@ pub fn run_seastar_full_verification(
         incomplete_closure_targets: BTreeSet::new(),
     };
 
+    // Bind only the five reviewed blocks in each profile. A domain example
+    // describes no Seastar body, regardless of its name or subsystem.
+    let mut gate_method_reports = BTreeMap::new();
+    for &profile in SEASTAR_DECLARED_PROFILES {
+        let report = crate::gate::verify_gate_methods(seastar_root, profile)?;
+        gate_method_reports.insert(profile.to_owned(), report);
+    }
     let check_target = |closure: &contracts_incremental::TargetDependencyClosure,
-                        key_inputs: &contracts_incremental::CacheKeyInputs| {
-        let domain = classify_seastar_source_domain(&closure.source_relpath);
-        let base_verdict = &domain_verdicts[&domain];
-        let target_names = [closure.qualified_name.clone()];
-        let source_files = [closure.source_relpath.clone()];
-        let matched = match_target_boundaries(
-            &registry,
-            &target_names,
-            &source_files,
-            None,
-            seastar_root,
-        );
-        let mut active_boundaries: Vec<ActiveBoundary> = matched
-            .iter()
-            .map(|entry| ActiveBoundary {
-                boundary_id: entry.id.clone(),
-                category: entry.category.clone(),
-                reason: entry.rationale.clone(),
-                assumption_text: entry.strongest_achievable_guarantee.clone(),
+                        _: &contracts_incremental::CacheKeyInputs| {
+        let mut generated_inputs = BTreeMap::new();
+        let report = &gate_method_reports[&closure.profile_id];
+        let evidence = &report["evidence"];
+        if evidence["anchors"]["header"] == closure.source_relpath
+            && evidence["anchors"]["header_sha256"] == closure.source_sha256
+            && evidence["anchors"]["sidecar_sha256"] == closure.sidecar_sha256
+            && evidence["targets"].as_array().is_some_and(|targets| {
+                targets.iter().any(|t| {
+                    t["target_id"] == closure.target_id
+                        && t["name"] == closure.qualified_name
+                        && t["contract_sha256"] == closure.block_sha256
+                })
             })
-            .collect();
-        // Always retain Seastar's #219 ordinary Clang compilation & cooperative runtime boundary
-        // so NO Seastar target can ever claim unconditional `proved` over unverified backend codegen.
-        if active_boundaries.is_empty() {
-            active_boundaries.push(ActiveBoundary {
-                boundary_id: "compiler/ordinary-clang-seastar-executable".to_string(),
-                category: "optimizing-compiler-and-coroutine-lowering".to_string(),
-                reason: "source-level verification remains conditional on checked M2 translation evidence".to_string(),
-                assumption_text: "checked_m2_translation_evidence_required".to_string(),
-            });
+        {
+            generated_inputs.insert("gate_methods_sha256".into(), canonical_json_sha256(report)?.into());
         }
-        let target_verdict = TargetVerdict {
-            target_id: closure.target_id.clone(),
-            qualified_name: closure.qualified_name.clone(),
-            source_file: closure.source_relpath.clone(),
-            domain,
-            family: domain.family(),
-            annotation_status: AnnotationStatus::Ready,
-            proof_status: ProofStatus::Conditional,
-            theorem_names: base_verdict.theorem_names.clone(),
-            active_boundaries,
-            progress: ProgressRecord {
-                outcome: ProofStatus::Unproved,
-                discharged_by_safety: false,
-                premises: key_inputs.progress_premises.clone(),
-            },
-            async_progress: None,
-            antt_receipt: base_verdict.antt_receipt.clone(),
-            diagnostic: None,
-        };
-        target_check_output_from_verdict(closure, key_inputs, &target_verdict)
+        Ok(TargetCheckOutput {
+            outcome: ProofStatus::Unproved,
+            checks: BTreeMap::new(),
+            obligations: BTreeMap::new(),
+            generated_inputs,
+        })
     };
 
     // Cold / Clean pass across all 6 profiles × 310 sidecar-backed sources (53,736 entries).
@@ -526,7 +488,6 @@ pub fn run_seastar_full_verification(
             warm_res.telemetry.elapsed_ms,
         )
     };
-    drop(domain_verdicts);
     drop(registry);
 
     // 5. Phase 1 independent replay + Phase 2 clean-vs-incremental equivalence (#186).
@@ -560,6 +521,7 @@ pub fn run_seastar_full_verification(
     gate_req.require_canonical_boundaries = cfg.boundaries.require_canonical;
     gate_req.validate_boundary_paths = true;
     gate_req.require_all_profiles = true;
+    gate_req.require_seastar_registry = true;
     gate_req.allow_dirty = opts.allow_dirty;
     gate_req.clean_reference_bundle = Some(clean_bundle_dir.clone());
     gate_req.incremental_bundle = Some(incremental_bundle_dir.clone());
@@ -576,7 +538,7 @@ pub fn run_seastar_full_verification(
     let whole_project_complete = gate_report.whole_project_complete;
 
     let mut report = SeastarFullVerificationReport {
-        schema_version: 1,
+        schema_version: 2,
         kind: "seastar-full-verification-report".to_string(),
         source_revision,
         source_dirty,
@@ -584,7 +546,8 @@ pub fn run_seastar_full_verification(
         lint_targets_checked,
         lint_error_count,
         core_suite_report,
-        verified_domains,
+        domain_controls: verified_domains,
+        gate_method_reports,
         clean_bundle_dir,
         incremental_bundle_dir,
         clean_cache_misses,

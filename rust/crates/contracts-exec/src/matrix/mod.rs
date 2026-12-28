@@ -740,6 +740,9 @@ pub fn evaluate_executable_matrix(
                 ProofStatus::ToolError
             } else if matches!(combined_stage, ProofStatus::Unsupported) {
                 ProofStatus::Unsupported
+            } else if combined_stage == ProofStatus::Unproved && cell_viols.is_empty() {
+                // Missing proof is distinct from a failed integrity check.
+                ProofStatus::Unproved
             } else {
                 ProofStatus::Violated
             }
@@ -820,7 +823,7 @@ pub fn evaluate_executable_matrix(
             }
             (inc_report.clean_semantic_digest, eq)
         } else {
-            (clean_semantic_digest.clone(), true)
+            (String::new(), false)
         };
 
     // 10. Determine honest overall matrix verdict
@@ -832,7 +835,7 @@ pub fn evaluate_executable_matrix(
         .any(|c| c.computed_outcome == ProofStatus::Violated)
         || weakened_boundary_count > 0
         || promoted_excluded_count > 0
-        || !clean_equals_incremental
+        || (incremental_spec.is_some() && !clean_equals_incremental)
         || !matrix_violations.is_empty();
     let any_unsupported = evaluated_cells
         .iter()
@@ -851,7 +854,7 @@ pub fn evaluate_executable_matrix(
         MatrixVerdict::Violated
     } else if any_unsupported {
         MatrixVerdict::Unsupported
-    } else if !unobserved_profiles.is_empty() || !missing_pairs.is_empty() || any_unproved {
+    } else if incremental_spec.is_none() || !unobserved_profiles.is_empty() || !missing_pairs.is_empty() || any_unproved {
         MatrixVerdict::Incomplete
     } else if any_conditional {
         MatrixVerdict::CompleteConditional

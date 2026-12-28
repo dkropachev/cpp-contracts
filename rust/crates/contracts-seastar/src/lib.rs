@@ -6,9 +6,15 @@
 //! alignment & 6-axis invalidation (`suite`), 6-profile & 5 unlisted-header
 //! coverage policy (`coverage`), and `clap::Args` subcommand tree (`cli`).
 
+const CLANG_SHA256: &str = "66ccf02b3e12df8800fde29bdc7990b898ac8279b29ad8c4b4da0d4477fd58a3";
+const ANTT_SHA256: &str = "bf77df32ea4973bac416973b07b16747d2165f6d7b38dcd8ae92cf143e071a2e";
+const ANTT_CORE_SHA256: &str = "6db1113308bc074a14faa4c76b09117190e138f28c86223f8a1f6a72a5c7c891";
+
+pub mod align;
 pub mod cli;
 pub mod coverage;
 pub mod error;
+pub mod gate;
 pub mod harnesses;
 pub mod library;
 pub mod matrix;

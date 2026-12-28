@@ -982,6 +982,9 @@ pub fn run<W1: Write, W2: Write>(
                         }
                     }
                 }
+                // The built-in control supplies both sample inputs. A user
+                // matrix requires a separate incremental file.
+                None if spec.is_none() => Some(build_canonical_matrix_fixture(clean_spec.repo_kind, true)),
                 None => None,
             };
 

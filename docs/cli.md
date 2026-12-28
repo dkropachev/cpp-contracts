@@ -257,7 +257,8 @@ Enforces whole-library release readiness across ALL declared profiles:
 - Distinct slot-consistent per-profile `configuration_fingerprint`s (rejects self-certification collisions with `exit 2`).
 - Consistent `source_revision` across all profiles (`exit 2` on conflict).
 - `#219` boundary non-promotion, anti-hollowing, and `progress.discharged_by_safety == false`.
-- Clean-vs-incremental Phase 2 equivalence when `--clean-reference` and `--incremental` bundles are supplied.
+- Seastar requires all six Linux x86-64 profiles and both a clean reference and an incremental full proof bundle. The gate checks the bundled files against the live checkout and rejects cache hits in the clean reference. Explicit profile reports must match the replayed identities, outcomes, assumptions and progress records. Running without proof inputs shows the inventory gaps and returns exit 1.
+- Positive Seastar bundle outcomes require both the AnTT receipt digest and the digest of the checked `src/Lib.antt`. The 22 built-in domain examples are excluded from coverage even when relabeled. This check only recognizes known fixtures. It cannot establish correspondence between an arbitrary model and a C++ body.
 
 ---
 
@@ -301,6 +302,8 @@ contracts exec matrix [--spec <PATH>] [--incremental-spec <PATH>] [--repo <seast
 contracts --root /path/to/seastar seastar pilot anchors --name <align|gate> [--json]
 contracts --root /path/to/seastar seastar pilot run     --name <align|gate> [--profile <ID>] --output <DIR> [--clang <PATH>] [--include-dir <DIR>...] [--no-link-pie] [--json]
 contracts --root /path/to/seastar seastar pilot verify  --receipt <PATH> --workspace <DIR> --name <align|gate> --profile <ID> [--include-dir <DIR>...] [--no-link-pie] [--json]
+contracts --root /path/to/seastar seastar align-values --profile <ID> --output <DIR> [--json]
+contracts --root /path/to/seastar seastar gate-methods --profile <ID> [--replay <JSON>] [--json]
 contracts --root /path/to/seastar seastar suite         [--area <NAME>] [--json]
 contracts --root /path/to/seastar seastar coverage      [--headers-file <PATH>] [--json]
 contracts --root /path/to/seastar seastar verify-assets [--stage-dir <DIR>] [--json]
@@ -309,9 +312,82 @@ contracts --root /path/to/seastar seastar verify-assets [--stage-dir <DIR>] [--j
 | Subcommand | Purpose |
 | --- | --- |
 | `seastar pilot` | Inspects Seastar header/sidecar anchors, runs the 4-stage axiom-clean `align`/`gate` executable pilots using models and harnesses embedded in `contracts-seastar`, and re-verifies sealed receipts across all 10 invalidation axes. |
+| `seastar align-values` | Checks the return bits of two unsigned alignment specializations in six pilot builds. |
+| `seastar gate-methods` | Extracts five gate methods from the live header with Clang and checks 13 accounting and finite drain theorems in both AnTT kernels. |
 | `seastar suite` | Validates Seastar's 7-area core-suite sidecars, anchors, boundaries, and `progress.discharged_by_safety = false` invariant. |
 | `seastar coverage` | Audits Seastar's 6 declared profiles and 5 known unlisted headers natively. |
 | `seastar verify-assets` | Verifies embedded `.antt`/`.rt` constructive purity, SHA-256 manifests, harnesses, and fixtures (optionally staging them to `--stage-dir`). |
+
+#### Whole-library reports
+
+`seastar verify --output <DIR>` runs the domain controls separately and
+includes the six gate method reports. Unproved full-scope targets remain
+outside the proof cache. `seastar matrix --output <DIR>` reports the 12
+pilot builds and their missing preservation proofs. Both commands return
+exit 1 when coverage is incomplete. Schema 2 separates the matrix evaluation
+from a successful preservation theorem. Without an independent incremental
+matrix, `clean_equals_incremental` is false and the incremental digest is
+empty. The generic `exec matrix` command without a spec uses sample inputs.
+
+#### Alignment return values
+
+The generic pilot receipt (schema 2) checks artifact integrity, HALO and
+progress policy. A valid receipt leaves `executable_outcome` unproved.
+The following additional check runs in the accepted toolchain image.
+
+```bash
+set -eu
+export ANTT_BIN=/usr/local/bin/antt ANTT_CORE_BIN=/usr/local/bin/antt-core
+for profile in c++{23,26}-{dev,debug,release}; do
+  contracts --root /source --container never seastar align-values \
+    --profile "$profile" --output "/out/$profile" --json > "/out/align-$profile.json"
+done
+```
+
+The checker matches the reviewed header and harness, complete LLVM definitions
+and relocation-free x86-64 object bodies for the two unsigned 64-bit helpers.
+In dev and debug it checks the template bodies. In release it checks the
+inlined wrappers. The trusted translation maps these instruction sequences
+to unsigned arithmetic. Both AnTT kernels check the mask and wrapping-add
+identities for every return bit, including when alignment is zero. This is
+correspondence to the C++ expression. It does not establish alignment bounds,
+pointer behavior, stack safety, loading or general template correctness.
+The pilot optimization levels are independent of the Seastar CMake builds.
+
+#### Gate accounting and finite drain
+
+Run inside the accepted toolchain image with the Seastar checkout at `/source` and a writable output directory at `/out`.
+
+```bash
+set -eu
+export ANTT_BIN=/usr/local/bin/antt ANTT_CORE_BIN=/usr/local/bin/antt-core
+for profile in c++{23,26}-{dev,debug,release}; do
+  contracts --root /source --container never seastar gate-methods \
+    --profile "$profile" --json > "/out/$profile.json"
+  contracts --root /source --container never seastar gate-methods \
+    --profile "$profile" --replay "/out/$profile.json"
+done
+```
+
+The checker uses the reviewed `gate.hh` and five sidecar blocks from Seastar
+`cf526c151ff71c1bd3d4cdc623c03359ca00ce62`. It compiles an isolated include
+with the CMake header probe's target, language, macros and mode flags.
+The restricted Clang translation recognizes reads, the entry branch,
+unsigned count updates, the close assertion and the promise call sites.
+The lifetime interpreter checks the generated program against the method
+theorems through `drain_all` in `GateMethods.antt`. Unknown operations and
+changes to the reviewed header or selected contracts stop the check.
+The report binds the programs, dependency digest, profile, tool identities,
+contracts and assumptions to the AnTT input. Replay regenerates the report
+from the checkout and compares every field.
+
+The result is conditional on exclusive owner-shard access, the documented
+capacity and balanced-release preconditions, and the optional and promise
+operations listed in the report. After close with `n` registrations, exactly
+`n` matching releases make the drain handle ready. Eventual release, the
+underlying promise implementation, other callers, other translation units
+and compiled machine code remain outside this result. These receipts cannot
+satisfy the whole-library gate on their own.
 
 ---
 

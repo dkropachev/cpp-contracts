@@ -1,4 +1,4 @@
-//! Clean `clap::Args` subcommand tree (`contracts seastar {pilot, suite, coverage, verify-assets}`)
+//! Clean `clap::Args` subcommand tree (`contracts seastar {pilot, align-values, gate-methods, suite, coverage, verify-assets}`)
 //! ready for direct mounting in `contracts-cli`.
 
 use clap::{Subcommand, ValueEnum};
@@ -59,6 +59,27 @@ pub enum Command {
     /// Validate Seastar's 7-area core-suite sidecars, anchors, boundaries, and progress separation.
     Suite(SuiteArgs),
 
+    /// Check return bits of the unsigned 64-bit alignment pilot through object code.
+    AlignValues {
+        #[arg(long)]
+        profile: String,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+
+    /// Prove the five gate methods and finite drain theorem for an isolated header profile.
+    GateMethods {
+        #[arg(long)]
+        profile: String,
+        /// Repeat extraction and both kernel checks and compare the entire prior report.
+        #[arg(long)]
+        replay: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Audit Seastar's 6 declared profiles and 5 known unlisted headers (replaces header-checks.cmake).
     Coverage(CoverageArgs),
 
@@ -68,7 +89,7 @@ pub enum Command {
     /// Run complete 6-profile source verification, incremental replay equivalence (#186), and coverage gate (#189).
     Verify(VerifyArgs),
 
-    /// Run complete 6-profile 5-stage M2 executable coverage matrix (`align` + `gate` × 6 profiles) & ExecutableMatrix.antt replay (#210).
+    /// Check the 12 Seastar pilot builds and report missing preservation proofs (#210).
     Matrix(MatrixArgs),
 }
 
@@ -215,6 +236,52 @@ struct AssetVerificationSummary {
 /// or `Err(message)` on tool/input integrity error (exit 2).
 pub fn execute(seastar_root: &Path, args: &Args, out: &mut impl Write) -> Result<bool, String> {
     match &args.command {
+        Command::AlignValues {
+            profile,
+            output,
+            json,
+        } => {
+            let report =
+                crate::align::verify(seastar_root, profile, output).map_err(|e| e.to_string())?;
+            if *json {
+                let rendered =
+                    to_pretty_canonical_json_string(&report).map_err(|e| e.to_string())?;
+                writeln!(out, "{rendered}").map_err(|e| e.to_string())?;
+            } else {
+                writeln!(out, "{profile} align u64 return-bit correspondence is conditional. Executable behavior remains unproved.")
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(true)
+        }
+        Command::GateMethods {
+            profile,
+            replay,
+            json,
+        } => {
+            let prior = replay
+                .as_ref()
+                .map(|path| {
+                    let raw = read_regular_to_string(path).map_err(|e| e.to_string())?;
+                    serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| e.to_string())
+                })
+                .transpose()?;
+            let report = crate::gate::verify_gate_methods(seastar_root, profile)
+                .map_err(|e| e.to_string())?;
+            if prior.is_some_and(|saved| saved != report) {
+                return Err(format!(
+                    "gate source evidence differs from fresh replay for {profile}"
+                ));
+            }
+            if *json {
+                let rendered =
+                    to_pretty_canonical_json_string(&report).map_err(|e| e.to_string())?;
+                writeln!(out, "{rendered}").map_err(|e| e.to_string())?;
+            } else {
+                writeln!(out, "{profile} gate methods and finite drain are conditional. Progress and executable behavior remain unproved.")
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(true)
+        }
         Command::VerifyAssets(vargs) => run_verify_assets(seastar_root, vargs, out),
         Command::Suite(sargs) => run_suite(seastar_root, sargs, out),
         Command::Coverage(cargs) => run_coverage(seastar_root, cargs, out),

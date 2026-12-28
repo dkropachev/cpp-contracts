@@ -36,6 +36,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check out the reviewed Seastar source and sidecars
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dkropachev/seastar
+          ref: cf526c151ff71c1bd3d4cdc623c03359ca00ce62
+          path: build/seastar
+          persist-credentials: false
       - name: Compute Rust toolchain cache key
         id: rustc
         run: echo "hash=$(rustc --version --verbose | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
@@ -60,6 +67,8 @@ jobs:
           cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
             toolchain check --check-workflows .github/workflows --output build/ci/host/toolchain-check.json
       - name: Format, lint, and test the entire stable Rust workspace
+        env:
+          SEASTAR_ROOT: ${{ github.workspace }}/build/seastar
         run: |
           set -euo pipefail
           cargo fmt --manifest-path rust/Cargo.toml -p contracts-scylla --check
@@ -150,6 +159,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check out the reviewed Seastar source and sidecars
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dkropachev/seastar
+          ref: cf526c151ff71c1bd3d4cdc623c03359ca00ce62
+          path: build/seastar
+          persist-credentials: false
       - name: Compute Rust toolchain cache key
         id: rustc
         run: echo "hash=$(rustc --version --verbose | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
@@ -223,6 +239,8 @@ jobs:
             -e CPP_CONTRACTS_IN_CONTAINER=1 \
             -e LIBCLANG_LIBRARY=/usr/local/lib64/libclang.so \
             -e ANTT_REQUIRE_REAL_TOOLS=1 \
+            -e SEASTAR_ROOT=/workspace/build/seastar \
+            -e SEASTAR_PROOF_OUTPUT=/workspace/build/ci/proof/seastar \
             -e RUSTC_DRIVER_REQUIRE_LIVE=1 \
             -e "PATH=$CONTAINER_PATH" \
             "$PROOF_IMAGE" \
@@ -236,6 +254,10 @@ jobs:
                 -p contracts-exec \
                 -p contracts-gate \
                 -p contracts-cli
+
+              # Match the installed binaries used by the Seastar fork.
+              ANTT_BIN=/usr/local/bin/antt ANTT_CORE_BIN=/usr/local/bin/antt-core \
+                cargo test --manifest-path rust/Cargo.toml --locked -p contracts-seastar
 
               cargo build --manifest-path rust/Cargo.toml -p contracts-cli --locked
               CLI=/workspace/rust/target-container/debug/contracts

@@ -180,6 +180,7 @@ pub fn run_gate<W1: Write, W2: Write>(
 
     let mut budget_thresholds = BudgetThresholds::default();
     if let Some(ref c) = cfg {
+        req.require_seastar_registry = c.project.name == "seastar";
         req.declared_profiles = c.profiles.clone();
         req.source_roots = c.project.source_roots.clone();
         req.exclude_prefixes = c.project.exclude_prefixes.clone();

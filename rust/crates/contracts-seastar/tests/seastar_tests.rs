@@ -538,12 +538,10 @@ fn build_synthetic_pilot_fixture(
             saw_kernel_proved: true,
             items_checked: 4,
             shown_theorems: vec![
-                "pilot_obligations.profile_tag_matches".to_string(),
-                "pilot_obligations.four_stage_continuity_bound".to_string(),
                 "pilot_obligations.pilot_halo_safe".to_string(),
                 "pilot_obligations.pilot_progress_separated".to_string(),
             ],
-            axioms_none_count: 4,
+            axioms_none_count: 2,
             terminal_passed: true,
         },
         verdict: DualKernelVerdict::Passed,
@@ -593,7 +591,7 @@ fn build_synthetic_pilot_fixture(
         opt_level: 0,
         language_std: "c++23".to_string(),
         unconditional_proved: false,
-        executable_outcome: ProofStatus::Conditional,
+        executable_outcome: ProofStatus::Unproved,
         progress: ProgressRecord {
             outcome: ProofStatus::Unproved,
             discharged_by_safety: false,
@@ -634,6 +632,13 @@ fn pilot_10_axis_invalidation_and_219_non_promotion() {
 
     // Negative: promoting #219 compiler boundary to `proved` is forbidden!
     let mut forged = receipt.clone();
+    forged.executable_outcome = ProofStatus::Conditional;
+    forged.receipt_sha256 = forged.compute_sha256().unwrap();
+    assert!(!verify_seastar_pilot_receipt(&forged, &mini_seastar, &workspace, &pilot_cfg).valid);
+    assert!(
+        serde_json::from_value::<PilotEvidenceReceipt>(serde_json::to_value(&forged).unwrap())
+            .is_err()
+    );
     forged.executable_outcome = ProofStatus::Proved;
     forged.unconditional_proved = true;
     assert!(assert_pilot_receipt_honesty(&forged, pilot_spec(SeastarPilotKind::Gate)).is_err());
@@ -649,6 +654,12 @@ fn pilot_10_axis_invalidation_and_219_non_promotion() {
     assert!(assert_pilot_receipt_honesty(&bad_prog, pilot_spec(SeastarPilotKind::Gate)).is_err());
 
     // Axis 3 (CompilerFlags): drop `-fexceptions`
+    // A relocatable object receipt cannot be replayed as a PIE build.
+    let mut cfg_pie = pilot_cfg.clone();
+    cfg_pie.link_pie_executable = true;
+    let linked = verify_seastar_pilot_receipt(&receipt, &mini_seastar, &workspace, &cfg_pie);
+    assert!(!linked.valid);
+
     let mut cfg_flags = pilot_cfg.clone();
     cfg_flags.cxx_flags = vec!["-fno-exceptions".to_string()];
     let r_flags = verify_seastar_pilot_receipt(&receipt, &mini_seastar, &workspace, &cfg_flags);

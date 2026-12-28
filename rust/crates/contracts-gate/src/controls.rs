@@ -690,7 +690,6 @@ pub fn run_complete_coverage_controls() -> Result<ControlsReport, GateError> {
 
             let mut req = CoverageGateRequest::for_repo(repo);
             req.declared_profiles = seastar_declared_profiles();
-            req.profile_reports = Some(make_cpp_profile_reports(&rev, true, None, false));
             req.clean_reference_bundle = Some(clean_dir);
             req.incremental_bundle = Some(inc_dir);
             let rep = evaluate_coverage_gate(&req).map_err(|e| format!("gate error: {e}"))?;

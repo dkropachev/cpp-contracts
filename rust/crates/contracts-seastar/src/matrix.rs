@@ -1,20 +1,12 @@
-//! Full 6-profile 5-stage M2 executable coverage matrix orchestrator for Seastar
-//! (`#18`, `#201`, `#203`, `#205`, `#210`).
-//!
-//! Runs BOTH `align` and `gate` 4-stage axiom-clean executable pilots across ALL 6
-//! declared Linux x86-64 Seastar profiles (`c++23`/`c++26` × `dev`/`debug`/`release`),
-//! re-verifies every sealed receipt across all 10 invalidation axes, maps all 12 real
-//! compiled receipts into a 5-stage `ExecutableMatrixSpec` (`SourceSidecar` ->
-//! `SourceVerification` -> `LlvmIr` -> `TargetX86_64` -> `ConcurrencyLowering`),
-//! and replays all 9 theorems in `ExecutableMatrix.antt` through BOTH AnTT kernels
-//! (`antt check` + `antt-core --kernel both`, zero axioms, zero holes).
+//! Run the six-profile Seastar pilot matrix. The compiled artifacts and
+//! checked policy obligations do not discharge semantic preservation.
 
 use contracts_antt::AnTTRunner;
 use contracts_boundaries::load_registry;
 use contracts_exec::matrix::{
-    verify_matrix_dual_kernel, ExcludedExtensionEntry, ExecutableMatrixSpec, MatrixBoundarySpec,
+    evaluate_executable_matrix, ExcludedExtensionEntry, ExecutableMatrixSpec, MatrixBoundarySpec,
     MatrixCellSpec, MatrixRepoKind, MatrixStageEvidence, MatrixStageKind, MatrixVerdict,
-    MatrixVerificationEvidence, MATRIX_SCHEMA_VERSION,
+    MatrixEvaluationReport, MATRIX_SCHEMA_VERSION,
 };
 use contracts_schema::{
     atomic_write_json, canonical_json_sha256, load_config, reject_symlink_ancestors, sha256_bytes,
@@ -55,7 +47,7 @@ pub struct SeastarExecutableMatrixResult {
     pub unconditional_proved: bool,
     pub declared_profiles: Vec<String>,
     pub pilot_runs: Vec<SeastarMatrixPilotSummary>,
-    pub matrix_evidence: MatrixVerificationEvidence,
+    pub matrix_report: MatrixEvaluationReport,
     pub progress: ProgressRecord,
     pub fingerprint: String,
 }
@@ -74,14 +66,17 @@ fn build_cell_from_pilot_result(
     let r = &run.receipt;
     let root_id = pilot_root_id(run.pilot).to_string();
     let config_id = format!("linux-x86_64-{}", r.profile_id);
-    let feature_set = match run.pilot {
-        SeastarPilotKind::Align => vec!["no-exceptions".to_string(), "pie".to_string()],
+    let mut feature_set = match run.pilot {
+        SeastarPilotKind::Align => vec!["no-exceptions".to_string()],
         SeastarPilotKind::Gate => vec![
             "exceptions".to_string(),
             "scheduling-groups-16".to_string(),
-            "pie".to_string(),
         ],
     };
+
+    if r.stage3_x86_64.executable_inspection.as_ref().is_some_and(|e| e.is_pie) {
+        feature_set.push("pie".to_string());
+    }
 
     let antt = &r.stage4_concurrency.antt_receipt;
     let axioms_none = !antt.allow_axioms_used;
@@ -125,7 +120,7 @@ fn build_cell_from_pilot_result(
             stage,
             evidence_kind: ev_kind.to_string(),
             outcome: if stage_ok {
-                ProofStatus::Proved
+                r.executable_outcome
             } else {
                 ProofStatus::Violated
             },
@@ -149,7 +144,7 @@ fn build_cell_from_pilot_result(
     let decoded_count = r.stage3_x86_64.decoded_functions.len() as u64;
     let active_boundary_ids = r.stage4_concurrency.runtime_boundary_hooks.clone();
     let assumptions = vec![
-        "explicit #219 ordinary Clang backend boundary beyond checked LLVM IR/x86-64/concurrency edges".to_string(),
+        "Ordinary Clang translation, linkage and runtime behavior remain unproved".to_string(),
     ];
 
     Ok(MatrixCellSpec {
@@ -178,25 +173,25 @@ fn build_cell_from_pilot_result(
             ),
             mk_stage(
                 MatrixStageKind::SourceVerification,
-                "checked-source-verification",
+                "missing-source-verification",
                 &d1,
                 &d2,
             ),
             mk_stage(
                 MatrixStageKind::LlvmIr,
-                "checked-llvm-ir-correspondence",
+                "llvm-ir-extraction",
                 &d2,
                 &d3,
             ),
             mk_stage(
                 MatrixStageKind::TargetX86_64,
-                "checked-x86-64-preservation",
+                "x86-64-decoding",
                 &d3,
                 &d4,
             ),
             mk_stage(
                 MatrixStageKind::ConcurrencyLowering,
-                "checked-concurrency-lowering",
+                "halo-and-progress-policy",
                 &d4,
                 &d5,
             ),
@@ -204,9 +199,8 @@ fn build_cell_from_pilot_result(
     })
 }
 
-/// Execute Seastar's complete 6-profile M2 executable coverage matrix (`align` and
-/// `gate` across all 6 declared profiles) and replay `ExecutableMatrix.antt` through
-/// BOTH AnTT kernels with zero axioms and zero holes.
+/// Run and reverify all pilot artifacts. Only complete preservation
+/// evidence would justify a positive matrix theorem.
 pub fn run_seastar_executable_matrix(
     seastar_root: &Path,
     work_dir: &Path,
@@ -331,31 +325,30 @@ pub fn run_seastar_executable_matrix(
         ],
     };
 
-    let matrix_evidence = verify_matrix_dual_kernel(runner, &spec, Some(&spec))?;
-    if matrix_evidence.report.overall_verdict != MatrixVerdict::CompleteConditional {
-        return Err(SeastarError::Matrix(format!(
-            "expected honest `complete-conditional` verdict for Seastar M2 matrix with active #219 boundaries, got {:?}",
-            matrix_evidence.report.overall_verdict
-        )));
+    // No independent incremental run exists in this pilot. Do not submit
+    // the same spec twice to obtain a positive matrix proof.
+    let matrix_report = evaluate_executable_matrix(&spec, None)?;
+    if matches!(matrix_report.overall_verdict, MatrixVerdict::CompleteConditional | MatrixVerdict::CompleteProved) {
+        return Err(SeastarError::Matrix("pilot evidence cannot prove executable preservation".into()));
     }
-    if matrix_evidence.report.progress.discharged_by_safety {
+    if matrix_report.progress.discharged_by_safety {
         return Err(SeastarError::Matrix(
             "Seastar M2 matrix violated progress.discharged_by_safety == false".to_string(),
         ));
     }
 
     let mut result = SeastarExecutableMatrixResult {
-        schema_version: 1,
+        schema_version: 2,
         kind: "seastar-executable-matrix-report".to_string(),
-        overall_verdict: matrix_evidence.report.overall_verdict,
+        overall_verdict: matrix_report.overall_verdict,
         unconditional_proved: false,
         declared_profiles: SEASTAR_DECLARED_PROFILES
             .iter()
             .map(|s| (*s).to_string())
             .collect(),
         pilot_runs: pilot_summaries,
-        progress: matrix_evidence.report.progress.clone(),
-        matrix_evidence,
+        progress: matrix_report.progress.clone(),
+        matrix_report,
         fingerprint: String::new(),
     };
     result.fingerprint = canonical_json_sha256(&result)?;

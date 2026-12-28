@@ -182,6 +182,18 @@ pub fn target_check_output_from_verdict(
     verdict: &TargetVerdict,
 ) -> Result<TargetCheckOutput, IncrementalError> {
     validate_target_verdict(verdict)?;
+    if verdict.target_id != closure.target_id
+        || verdict.qualified_name != closure.qualified_name
+        || verdict.source_file != closure.source_relpath
+        || key_inputs.qualified_name != closure.qualified_name
+        || key_inputs.target_id != closure.target_id
+        || key_inputs.profile_id != closure.profile_id
+    {
+        return Err(IncrementalError::Integrity(format!(
+            "verification target differs from the selected closure for {} in {}",
+            closure.target_id, closure.profile_id
+        )));
+    }
 
     let lang = TargetLanguage::from_source_path(&closure.source_relpath);
     let receipt_sha = match &verdict.antt_receipt {
@@ -201,12 +213,12 @@ pub fn target_check_output_from_verdict(
         "theorem_digest": key_inputs.theorem_digest,
     }))?;
 
-    let effective_outcome = match key_inputs.proof_scope {
-        ProofScope::Full => verdict.proof_status,
-        ProofScope::SourceContracts => match verdict.proof_status {
-            ProofStatus::Proved | ProofStatus::Conditional => ProofStatus::Unproved,
-            other => other,
-        },
+    // TargetVerdict covers a source model. It carries neither a checked
+    // IR-to-MIR translation nor a backend action graph. Full verification
+    // requires a checker that supplies those independent receipts.
+    let effective_outcome = match verdict.proof_status {
+        ProofStatus::Proved | ProofStatus::Conditional => ProofStatus::Unproved,
+        other => other,
     };
 
     let mut checks = BTreeMap::new();
@@ -246,48 +258,6 @@ pub fn target_check_output_from_verdict(
         },
     );
 
-    if key_inputs.proof_scope == ProofScope::Full
-        && matches!(effective_outcome, ProofStatus::Proved | ProofStatus::Conditional)
-    {
-        let verdict_sha = canonical_json_sha256(&json!({
-            "target_id": verdict.target_id,
-            "domain": verdict.domain.as_str(),
-            "proof_status": effective_outcome.to_string(),
-            "antt_receipt_sha256": receipt_sha,
-            "theorem_names": verdict.theorem_names,
-        }))?;
-        let theorem_sha = canonical_json_sha256(&json!({
-            "theorem_digest": key_inputs.theorem_digest,
-            "theorem_names": verdict.theorem_names,
-        }))?;
-        let mut retained = BTreeMap::new();
-        retained.insert("checked-artifacts/checked".to_string(), verdict_sha.clone());
-        retained.insert(
-            "checked-artifacts/checked.verdict".to_string(),
-            verdict_sha,
-        );
-        retained.insert("checked-artifacts/checked.theorem".to_string(), theorem_sha);
-
-        checks.insert(
-            "ir_to_rattle_mir".to_string(),
-            CheckReceipt {
-                status: "checked".to_string(),
-                log_sha256: Some(kernel_log_sha.clone()),
-                selected_verdict: Some(effective_outcome.to_string()),
-                retained_artifacts: Some(retained),
-            },
-        );
-        checks.insert(
-            "backend_action_graph".to_string(),
-            CheckReceipt {
-                status: "checked".to_string(),
-                log_sha256: Some(kernel_log_sha),
-                selected_verdict: Some(effective_outcome.to_string()),
-                retained_artifacts: None,
-            },
-        );
-    }
-
     let mut obligations = BTreeMap::new();
     obligations.insert(
         "source_contract".to_string(),
@@ -321,8 +291,21 @@ pub fn target_check_output_from_verdict(
         json!(verdict.family.to_string()),
     );
     generated_inputs.insert("theorem_names".to_string(), json!(verdict.theorem_names));
+    generated_inputs.insert(
+        "source_model_outcome".to_string(),
+        json!(verdict.proof_status),
+    );
     if let Some(ref rsha) = receipt_sha {
         generated_inputs.insert("antt_receipt_sha256".to_string(), json!(rsha));
+    }
+    // Retain the actual theorem input identity separately from the hash of
+    // the surrounding target metadata. Relabeling a fixture changes only the latter.
+    if let Some(digest) = verdict
+        .antt_receipt
+        .as_ref()
+        .and_then(|receipt| receipt.input_digests.get("src/Lib.antt"))
+    {
+        generated_inputs.insert("antt_lib_sha256".to_string(), json!(digest));
     }
 
     Ok(TargetCheckOutput {
