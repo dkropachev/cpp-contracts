@@ -54,6 +54,8 @@ def rust_frontend_identity(driver_path=None):
         "rust_frontend/coverage.py": _file_sha256(here / "coverage.py"),
         "rust_frontend/dispatch.py": _file_sha256(here / "dispatch.py"),
         "driver/src/dispatch.rs": _file_sha256(REPO_ROOT / "rust/driver/src/dispatch.rs"),
+        "rust_frontend/callbacks.py": _file_sha256(here / "callbacks.py"),
+        "driver/src/boundaries/callbacks.rs": _file_sha256(REPO_ROOT / "rust/driver/src/boundaries/callbacks.rs"),
         "rust_frontend/boundaries.py": _file_sha256(here / "boundaries.py"),
         "driver/src/boundaries.rs": _file_sha256(REPO_ROOT / "rust/driver/src/boundaries.rs"),
         "driver/src/structured.rs": _file_sha256(REPO_ROOT / "rust/driver/src/structured.rs"),

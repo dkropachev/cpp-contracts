@@ -1,5 +1,6 @@
 //! Observe pre-inlining MIR calls at their individual source locations. The
 //! normal dependency graph coalesces these and cannot justify argument flow.
+mod callbacks;
 use super::*;
 use crate::coverage::{id, name};
 use rustc_hir::{BlockCheckMode, ItemKind, Mutability, Node};
@@ -136,16 +137,21 @@ pub(super) struct Sites {
     calls: Vec<Json>,
     bodies: usize,
     adapter: Option<Json>,
+    captures: Vec<Json>,
+    callback: Option<Json>,
 }
 
 impl Sites {
     pub(super) fn scan<'tcx>(&mut self, tcx: TyCtxt<'tcx>, body: &Body<'tcx>) {
         self.bodies += 1;
+        callbacks::captures(tcx, body, self.bodies, &mut self.captures);
         if self.bodies == 1 {
             self.adapter = buffer_adapter(tcx, body);
+            self.callback = callbacks::linear(tcx, body);
         } else {
             // A promoted body or coroutine drop would require its own check.
             self.adapter = None;
+            self.callback = None;
         }
         // Address formation can write into a projected field without
         // introducing any raw pointer locals.
@@ -174,6 +180,7 @@ impl Sites {
             } else {
                 row.push(("indirect", Json::Str(ty.to_string())));
             }
+            row.extend(callbacks::call(tcx, body, block));
             self.calls.push(Json::obj(row));
         }
     }
@@ -188,6 +195,8 @@ impl Sites {
         Json::obj(vec![
             ("unsafe_blocks", Json::Arr(blocks.spans)),
             ("calls", Json::Arr(self.calls)),
+            ("captures", Json::Arr(self.captures)),
+            ("callback", self.callback.unwrap_or(Json::Null)),
             ("raw_uses", Json::Arr(self.raw)),
             ("adapter", self.adapter.unwrap_or(Json::Null)),
         ])
