@@ -101,6 +101,8 @@ enum Action {
         #[arg(long)]
         allow_dirty: bool,
     },
+    /// Run #185 Cargo feature-space partitioning and checked EquivalenceJustification across all canonical feature representatives.
+    Features,
     #[command(hide = true)]
     Projects { scope: Scope },
     #[command(hide = true)]
@@ -262,6 +264,10 @@ pub fn execute(root: &Path, cli: &Args, out: &mut impl Write) -> Result<bool> {
             };
             let report =
                 crate::workspace_audit::run_workspace_audit(&driver, &absolute(&verifier)?, &opts)?;
+            serde_json::to_value(&report).map_err(|e| e.to_string())?
+        }
+        Action::Features => {
+            let report = crate::feature_audit::run_feature_audit(&driver)?;
             serde_json::to_value(&report).map_err(|e| e.to_string())?
         }
         Action::Projects { scope } => selection::required_projects(scope.full()),
