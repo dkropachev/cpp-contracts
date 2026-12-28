@@ -109,7 +109,13 @@ fn seastar_fixture_validates_all_27_entries_and_5_categories_and_roundtrips_toml
 #[test]
 fn live_seastar_repo_paths_validate_when_present() {
     let seastar_root = Path::new("/home/dkropachev/.local/state/cpp-contracts-split-P45hOPUE/gate");
-    let live_registry = seastar_root.join("contracts/boundaries/impossible-and-trusted.json");
+    let toml_registry = seastar_root.join("contracts/boundaries.toml");
+    let json_registry = seastar_root.join("contracts/boundaries/impossible-and-trusted.json");
+    let live_registry = if toml_registry.is_file() {
+        toml_registry
+    } else {
+        json_registry
+    };
     if !live_registry.is_file() {
         // CI outside this host tests all 27 entries via the embedded fixture above.
         return;

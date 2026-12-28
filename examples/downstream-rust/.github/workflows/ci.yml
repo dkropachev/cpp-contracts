@@ -67,36 +67,20 @@ jobs:
       - name: Run bounded contract verification for explicit package and profile
         env:
           PROOF_IMAGE: ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e
-          CPP_CONTRACTS_VERSION: v0.1.0
         run: |
           # Explicit package/profile selection: rust-dev only on PRs.
           # Unselected profiles (rust-release) and unchecked targets stay explicit as unexamined/unproved.
-          docker run --rm --user "$(id -u):$(id -g)" \
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
             -v "$PWD:/source" -w /source \
             -v "$HOME/.rustup:/host-rustup:ro" \
             -v "$HOME/.cargo:/host-cargo:ro" \
             -e RUSTUP_HOME=/host-rustup \
             -e CARGO_HOME=/host-cargo \
-            -e PATH="/host-cargo/bin:/usr/local/bin:/usr/bin:/bin" \
+            -e CPP_CONTRACTS_IN_CONTAINER=1 \
+            -e PATH="/host-cargo/bin:/opt/rattle/rattle/build:/opt/rattle/rattle/build/cargo/release:/usr/local/bin:/usr/bin:/bin" \
             "$PROOF_IMAGE" \
-            bash -euo pipefail -c '
-              python3 -m pip install --no-cache-dir --target /tmp/cpp-contracts-pkg \
-                "git+https://github.com/dkropachev/cpp-contracts.git@${CPP_CONTRACTS_VERSION}"
-              PYTHONPATH=/tmp/cpp-contracts-pkg cargo-contracts verify \
-                --manifest-path /source/Cargo.toml \
-                --package downstream_rust_example \
-                --profile dev \
-                --declared-profile rust-dev \
-                --declared-profile rust-release \
-                --target-dir /source/target-contracts \
-                --toolchain-lock /opt/cpp-contracts/toolchain.lock.json \
-                --rattle-root /opt/rattle/rattle \
-                --antt /usr/local/bin/antt \
-                --antt-core /usr/local/bin/antt-core \
-                --bazel /usr/local/bin/bazel \
-                --evidence-store /source/.cache/contracts-evidence \
-                --output-directory /source/build/contracts-pr
-            '
+            cargo-contracts --container never --root /source --output /source/build/contracts-pr \
+              verify --suite all --profile rust-dev --json
       - name: Retain immutable proof evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -131,34 +115,18 @@ jobs:
       - name: Run wider release-profile verification in pinned toolchain image
         env:
           PROOF_IMAGE: ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e
-          CPP_CONTRACTS_VERSION: v0.1.0
         run: |
-          docker run --rm --user "$(id -u):$(id -g)" \
+          docker run --rm --network none --user "$(id -u):$(id -g)" \
             -v "$PWD:/source" -w /source \
             -v "$HOME/.rustup:/host-rustup:ro" \
             -v "$HOME/.cargo:/host-cargo:ro" \
             -e RUSTUP_HOME=/host-rustup \
             -e CARGO_HOME=/host-cargo \
-            -e PATH="/host-cargo/bin:/usr/local/bin:/usr/bin:/bin" \
+            -e CPP_CONTRACTS_IN_CONTAINER=1 \
+            -e PATH="/host-cargo/bin:/opt/rattle/rattle/build:/opt/rattle/rattle/build/cargo/release:/usr/local/bin:/usr/bin:/bin" \
             "$PROOF_IMAGE" \
-            bash -euo pipefail -c '
-              python3 -m pip install --no-cache-dir --target /tmp/cpp-contracts-pkg \
-                "git+https://github.com/dkropachev/cpp-contracts.git@${CPP_CONTRACTS_VERSION}"
-              PYTHONPATH=/tmp/cpp-contracts-pkg cargo-contracts verify \
-                --manifest-path /source/Cargo.toml \
-                --package downstream_rust_example \
-                --profile release \
-                --declared-profile rust-dev \
-                --declared-profile rust-release \
-                --target-dir /source/target-contracts \
-                --toolchain-lock /opt/cpp-contracts/toolchain.lock.json \
-                --rattle-root /opt/rattle/rattle \
-                --antt /usr/local/bin/antt \
-                --antt-core /usr/local/bin/antt-core \
-                --bazel /usr/local/bin/bazel \
-                --evidence-store /source/.cache/contracts-evidence \
-                --output-directory /source/build/contracts-nightly
-            '
+            cargo-contracts --container never --root /source --output /source/build/contracts-nightly \
+              verify --suite all --profile rust-release --json
       - name: Retain immutable nightly proof evidence
         if: always()
         uses: actions/upload-artifact@v4

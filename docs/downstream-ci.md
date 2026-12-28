@@ -3,7 +3,7 @@
 This document records the bounded downstream CI pattern for adopting
 `cpp-contracts` in C++ and Rust repositories without placing proof tooling on
 the ordinary build and unit-test path, together with real cold and warm
-measurements collected from [`scripts/measure_downstream_ci.py`](../scripts/measure_downstream_ci.py).
+measurements collected using `cargo xtask measure-downstream` (replacing the retired `scripts/measure_downstream_ci.py`).
 
 See [`docs/packaging.md`](packaging.md) and [`docs/compatibility.json`](compatibility.json)
 for package installation and supported tool versions.
@@ -38,8 +38,10 @@ Clang 22.1.8, Python 3.14.8, AnTT/AnTT-core `3237c149`, Rust `stable` 1.98.1 +
 `nightly-2026-08-20`) using:
 
 ```sh
-python3 scripts/measure_downstream_ci.py --languages both --proof-scope source-contracts
-python3 scripts/measure_downstream_ci.py --languages cpp --proof-scope source-contracts
+cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
+  measure-downstream --repo examples/downstream-rust --lang rust --proof-scope source-contracts
+cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
+  measure-downstream --repo examples/downstream-cpp --lang cpp --proof-scope source-contracts
 ```
 
 Each fixture contains 3 scalar functions (`min_u32`, `wrap_add_u32`,
@@ -120,7 +122,7 @@ proof evidence:
    `reused_obligations`; `evidence_hits` / `evidence_misses`; and
    `widened_reasons`). CI jobs can audit equivalence against clean reference
    runs and verify source correspondence independently of model/proof validity
-   via `python3 -m cpp_contracts replay --bundle ... --compare-bundle ... --evidence-store ...`.
+   via `contracts replay --bundle ... --compare-bundle ... --evidence-store ...`.
 
 For a full verification of multiple targets, the shared scalar driver opens
 an empty private Bazel disk cache after extraction and removes it before
@@ -146,8 +148,7 @@ failures. Checker commands never mask exit codes (e.g., no `|| true`):
 
 Multi-profile C++/Seastar (e.g. the 6-profile `c++23`/`c++26` x `dev`/`debug`/`release`
 matrix) and Rust (`rust-dev` + `rust-release`) CI pipelines join their per-job
-artifacts in a final fail-closed gate using `python3 -m cpp_contracts coverage-gate`
-(or `gate`):
+artifacts in a final fail-closed gate using `contracts gate` (or `cargo contracts gate`):
 
 1. **Manifest join**: validates the coverage/inventory manifest
    (`annotation-coverage`, `rust-workspace-coverage`, or `rust-function-inventory`),
@@ -183,7 +184,7 @@ artifacts in a final fail-closed gate using `python3 -m cpp_contracts coverage-g
 Before expanding the required PR proof lane to additional profiles, packages, or
 full Rattle/Bazel MIR targets:
 
-1. Re-run `scripts/measure_downstream_ci.py` against the proposed expanded
+1. Re-run `cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- measure-downstream` against the proposed expanded
    selection (both cold and warm).
 2. Record the new selected scope, remaining unexamined profiles, extraction
    time, proof wall time, and peak RAM in this document (or the target repo's
@@ -201,9 +202,8 @@ Within `dkropachev/cpp-contracts`:
 - [`.github/workflows/contract-checks.yml`](../.github/workflows/contract-checks.yml)
   runs C++ source regressions and bounded C++ proof shards without the Rust
   driver, skipping pure-Rust-only changes via `paths-ignore`.
-- Shared changes (`cpp_contracts/shared/**`, `cpp_contracts/verification/**`,
-  `cpp_contracts/incremental/**`, `cpp_contracts/coverage_gate.py`,
-  `cpp_contracts/cli.py`,
-  `cpp_contracts/reports.py`, `pyproject.toml`, `docs/compatibility.json`,
+- Shared changes (`rust/**`, `docs/cli.md`, `docs/contracts-toml.md`,
+  `docs/user-flows.md`, `docs/compatibility.json`,
   `environment/toolchain.lock.json`) trigger **both** workflows so both
-  frontends stay verified together.
+  frontends stay verified together. (`cpp_contracts/scylla/` remains temporarily
+  in-tree for the parallel `driver-153` `contracts-scylla` migration.)

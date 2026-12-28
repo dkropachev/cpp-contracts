@@ -1,11 +1,14 @@
 # Packaging and Version Compatibility
 
 All C++ and Rust contract verification components live in
-`dkropachev/cpp-contracts`, while allowing downstream repositories to install
-only the packages required for their language and job lane.
+`dkropachev/cpp-contracts` as a native Rust workspace (`rust/Cargo.toml`),
+allowing downstream repositories to install only the crates/binaries required
+for their language and job lane.
 
 See [`docs/compatibility.json`](compatibility.json) for the machine-readable
-supported version matrix.
+supported version matrix, [`docs/cli.md`](cli.md) for the full CLI reference,
+and [`docs/contracts-toml.md`](contracts-toml.md) for `contracts.toml` and
+`contracts/boundaries.toml`.
 
 ## Components and Installation
 
@@ -28,32 +31,38 @@ Verify on stable Cargo without any verifier or Clang installed:
 cargo +stable test
 ```
 
-### 2. Core Python Package & C++ Tooling (`cpp-contracts`)
+### 2. Native Rust Unified CLI (`contracts` and `cargo-contracts`)
 
-Install the Python package (provides `cpp-contracts` CLI and `cpp_contracts` modules):
+Install the unified `contracts` binary (`rust/crates/contracts-cli`) and/or the
+`cargo contracts` subcommand (`rust/cargo-contracts`) on stable Cargo:
 
 ```sh
-python3 -m pip install --no-build-isolation .
+cargo +stable install --locked --path rust/crates/contracts-cli
+cargo +stable install --locked --path rust/cargo-contracts
 # Or directly from Git:
-python3 -m pip install "git+https://github.com/dkropachev/cpp-contracts.git@v0.1.0"
+cargo +stable install --locked --git https://github.com/dkropachev/cpp-contracts.git --tag v0.1.0 contracts-cli cargo-contracts
 ```
 
-C++-only consumers need only pinned Clang (`LIBCLANG_LIBRARY`) for inventory,
-sidecar linting, and IR extraction — no Rust toolchain is required.
+For C++ inventory and IR extraction, point `LIBCLANG_LIBRARY` to pinned Clang
+22.1.8 or allow `--container auto` (default) to delegate toolchain-dependent
+commands to the pinned proof image (`--rm --network none`).
 
-### 3. Rust Verifier Driver and Cargo Command (`cpp-contracts-rustc-driver`, `cargo-contracts`)
+> **Note:** Legacy Python packaging (`pyproject.toml`, `pip install`) has been
+> retired. `cpp_contracts/scylla/` (and its transitive Python closure) remains
+> temporarily in-tree for the parallel `driver-153` `contracts-scylla` migration.
 
-Install the pinned nightly toolchain and components for MIR extraction:
+### 3. Rust MIR Extractor Driver (`cpp-contracts-rustc-driver`)
+
+Install the pinned nightly toolchain and components for Rust MIR extraction:
 
 ```sh
 rustup toolchain install nightly-2026-08-20 --component rustc-dev --component llvm-tools-preview --component rust-src
 cargo +nightly-2026-08-20 install --path rust/driver
-cargo +stable install --path rust/cargo-contracts
 ```
 
 Rust-only extraction and verification do not require Clang.
 
-### 4. Proof Backend (Rattle, AnTT, Bazel)
+### 4. Proof Backend (Rattle, AnTT, Bazel) & `xtask`
 
 Full proof verification uses the pinned toolchain container recorded in
 [`environment/toolchain.lock.json`](../environment/toolchain.lock.json) and
@@ -61,6 +70,13 @@ Full proof verification uses the pinned toolchain container recorded in
 
 ```text
 ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e
+```
+
+Repository CI, proof-resource preflight, accepted-toolchain checking/publication,
+and downstream telemetry run natively via `xtask`:
+
+```sh
+cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- --help
 ```
 
 Ordinary downstream build and test jobs NEVER depend on this image or proof toolchain.
