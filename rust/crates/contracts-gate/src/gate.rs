@@ -18,12 +18,13 @@
 //! - Clean-vs-incremental replay bundle integrity (exit `2`) and equivalence (exit `1`).
 
 use contracts_boundaries::{
-    build_compliant_template, diff_registries, evaluate_report, load_registry, BoundaryRegistry,
-    PolicyViolation, SEASTAR_REGISTRY_KIND,
+    build_compliant_template, diff_registries, evaluate_report, load_registry,
+    match_target_boundaries, BoundaryRegistry, PolicyViolation, SEASTAR_REGISTRY_KIND,
 };
 use contracts_incremental::{
-    compare_clean_and_incremental, load_replay_bundle, replay_bundle, BudgetEvaluation,
-    BundleManifest, EquivalenceReport, ReplayOptions,
+    compare_clean_and_incremental, evaluate_budgets, evaluate_incremental_only_budget,
+    load_replay_bundle, replay_bundle, BudgetEvaluation, BudgetThresholds, BundleManifest,
+    EquivalenceReport, ProofScope, ReplayOptions,
 };
 use contracts_schema::{
     canonical_json_sha256, is_valid_sha256_hex, read_regular_to_string, reject_symlink_ancestors,
@@ -252,6 +253,7 @@ pub struct CoverageGateRequest {
     pub boundary_report: Option<Value>,
     pub profile_reports: Option<Vec<ProfileReportInput>>,
     pub top_level_source_revision: Option<String>,
+    pub top_level_source_dirty: bool,
     pub clean_reference_bundle: Option<PathBuf>,
     pub incremental_bundle: Option<PathBuf>,
     pub require_all_profiles: bool,
@@ -259,6 +261,8 @@ pub struct CoverageGateRequest {
     pub validate_boundary_paths: bool,
     pub allow_dirty: bool,
     pub claimed_verdict: Option<ProofStatus>,
+    pub budget_check: bool,
+    pub budget_thresholds: Option<BudgetThresholds>,
     pub budget_evaluation: Option<BudgetEvaluation>,
 }
 
@@ -277,6 +281,7 @@ impl CoverageGateRequest {
             boundary_report: None,
             profile_reports: None,
             top_level_source_revision: None,
+            top_level_source_dirty: false,
             clean_reference_bundle: None,
             incremental_bundle: None,
             require_all_profiles: true,
@@ -284,6 +289,8 @@ impl CoverageGateRequest {
             validate_boundary_paths: true,
             allow_dirty: false,
             claimed_verdict: None,
+            budget_check: false,
+            budget_thresholds: None,
             budget_evaluation: None,
         }
     }
@@ -748,11 +755,21 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     }
 
     // 4. Phase 1 replay verification of optional clean/incremental replay bundles (Exit 2 on tamper/integrity!).
+    if req.profile_reports.is_some()
+        && (req.clean_reference_bundle.is_some() ^ req.incremental_bundle.is_some())
+    {
+        return Err(GateError::InvalidInput(
+            "when `profile_reports` is supplied alongside replay bundles, BOTH `clean_reference_bundle` and `incremental_bundle` must be provided for Phase 2 equivalence verification"
+                .to_string(),
+        ));
+    }
+
     let mut clean_manifest: Option<BundleManifest> = None;
     let mut inc_manifest: Option<BundleManifest> = None;
     let mut seen_revisions: Vec<String> = Vec::new();
     let mut seen_cfg_fps: BTreeMap<String, String> = BTreeMap::new(); // fp -> first profile_id
-    let mut any_dirty = false;
+    let mut bundle_cfg_fp_by_pid: BTreeMap<String, String> = BTreeMap::new(); // pid -> expected fp from bundles
+    let mut any_dirty = req.top_level_source_dirty;
 
     let mut record_revision = |rev: Option<&str>, label: &str| -> Result<(), GateError> {
         if let Some(r) = rev.map(str::trim).filter(|s| !s.is_empty()) {
@@ -773,7 +790,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
 
     let replay_opts = ReplayOptions {
         verify_against_source: None,
-        strict: false,
+        strict: true,
         expected_toolkit_digest: None,
         include_dirs: req.source_roots.clone(),
     };
@@ -781,6 +798,18 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     if let Some(ref clean_path) = req.clean_reference_bundle {
         replay_bundle(clean_path, &replay_opts)?;
         let (_, _, manifest) = load_replay_bundle(clean_path)?;
+        if manifest.proof_scope != ProofScope::Full {
+            return Err(GateError::Integrity(format!(
+                "clean_reference_bundle must have proof_scope `full` for coverage gating (got `{}`)",
+                manifest.proof_scope
+            )));
+        }
+        if manifest.boundary_registry_sha256 != reg_sha {
+            return Err(GateError::Integrity(format!(
+                "clean_reference_bundle boundary_registry_sha256 `{}` disagrees with live registry `{reg_sha}`",
+                manifest.boundary_registry_sha256
+            )));
+        }
         record_revision(manifest.source_revision.as_deref(), "clean_reference_bundle")?;
         if manifest.source_dirty {
             any_dirty = true;
@@ -803,6 +832,13 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                         )));
                     }
                 }
+                if let Some(prev_fp) = bundle_cfg_fp_by_pid.insert(pid.clone(), fp.clone()) {
+                    if prev_fp != fp {
+                        return Err(GateError::Integrity(format!(
+                            "clean_reference_bundle configuration_fingerprint mismatch for profile `{pid}`"
+                        )));
+                    }
+                }
             }
         }
         clean_manifest = Some(manifest);
@@ -811,6 +847,18 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     if let Some(ref inc_path) = req.incremental_bundle {
         replay_bundle(inc_path, &replay_opts)?;
         let (_, _, manifest) = load_replay_bundle(inc_path)?;
+        if manifest.proof_scope != ProofScope::Full {
+            return Err(GateError::Integrity(format!(
+                "incremental_bundle must have proof_scope `full` for coverage gating (got `{}`)",
+                manifest.proof_scope
+            )));
+        }
+        if manifest.boundary_registry_sha256 != reg_sha {
+            return Err(GateError::Integrity(format!(
+                "incremental_bundle boundary_registry_sha256 `{}` disagrees with live registry `{reg_sha}`",
+                manifest.boundary_registry_sha256
+            )));
+        }
         record_revision(manifest.source_revision.as_deref(), "incremental_bundle")?;
         if manifest.source_dirty {
             any_dirty = true;
@@ -830,6 +878,13 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                     if prev != *pid {
                         return Err(GateError::Integrity(format!(
                             "cross-profile configuration collision in incremental_bundle: `{prev}` and `{pid}` share `{fp}`"
+                        )));
+                    }
+                }
+                if let Some(prev_fp) = bundle_cfg_fp_by_pid.insert(pid.clone(), fp.clone()) {
+                    if prev_fp != fp {
+                        return Err(GateError::Integrity(format!(
+                            "incremental_bundle configuration_fingerprint for profile `{pid}` (`{fp}`) disagrees with clean_reference_bundle (`{prev_fp}`)"
                         )));
                     }
                 }
@@ -872,6 +927,12 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                     "profile report id must be non-empty".to_string(),
                 ));
             }
+            if !matches!(pr.status.as_str(), "checked" | "inventoried" | "unexamined") {
+                return Err(GateError::InvalidInput(format!(
+                    "profile_reports[{}].status must be one of `checked`, `inventoried`, or `unexamined` (got {:?})",
+                    pr.id, pr.status
+                )));
+            }
             if reports_by_pid.contains_key(&pr.id) {
                 return Err(GateError::InvalidInput(format!(
                     "duplicate profile report for `{}`",
@@ -885,7 +946,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
             if pr.source_dirty {
                 any_dirty = true;
             }
-            let is_checked = matches!(pr.status.as_str(), "checked" | "inventoried");
+            let require_cfg = pr.status == "checked";
             let fp = validate_profile_configuration(
                 &pr.id,
                 declared_map.get(&pr.id),
@@ -893,7 +954,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                 pr.configuration_fingerprint.as_deref(),
                 pr.std.as_deref(),
                 pr.mode.as_deref(),
-                is_checked,
+                require_cfg,
                 "profile_reports",
             )?;
             if let Some(ref fp_val) = fp {
@@ -901,6 +962,14 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                     if prev != pr.id {
                         return Err(GateError::Integrity(format!(
                             "cross-profile self-certification rejected: distinct profiles `{prev}` and `{}` share configuration_fingerprint `{fp_val}`",
+                            pr.id
+                        )));
+                    }
+                }
+                if let Some(bundle_fp) = bundle_cfg_fp_by_pid.get(&pr.id) {
+                    if bundle_fp != fp_val {
+                        return Err(GateError::Integrity(format!(
+                            "profile `{}` configuration_fingerprint in profile_reports (`{fp_val}`) disagrees with replay bundle (`{bundle_fp}`)",
                             pr.id
                         )));
                     }
@@ -913,6 +982,12 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     } else if let Some(bundle) = inc_manifest.as_ref().or(clean_manifest.as_ref()) {
         // Derive per-profile inputs directly from the verified replay bundle.
         for (pid, pcfg) in &bundle.profiles {
+            if !matches!(pcfg.status.as_str(), "checked" | "inventoried" | "unexamined") {
+                return Err(GateError::InvalidInput(format!(
+                    "replay bundle profile `{pid}` has invalid status {:?}",
+                    pcfg.status
+                )));
+            }
             let fns: Vec<ProfileReportTarget> = bundle
                 .targets
                 .iter()
@@ -967,7 +1042,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     let mut examined_profiles = Vec::new();
     let mut unexamined_profiles = Vec::new();
     let mut profile_summaries = Vec::new();
-    let mut all_audit_targets: Vec<Value> = Vec::new();
+    let mut all_boundary_audit_targets: Vec<Value> = Vec::new();
     let mut all_verdicts: HashSet<ProofStatus> = HashSet::new();
     let mut any_assumptions = false;
 
@@ -1003,17 +1078,37 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
             continue;
         };
 
-        if pr.status == "unexamined" {
-            unexamined_profiles.push(pid.clone());
-            blockers.push(
-                GateBlocker::incomplete(
-                    "unexamined-profile",
-                    format!("declared profile `{pid}` is marked `unexamined`"),
-                )
-                .with_profile(pid.clone()),
-            );
-        } else {
-            examined_profiles.push(pid.clone());
+        match pr.status.as_str() {
+            "unexamined" => {
+                unexamined_profiles.push(pid.clone());
+                blockers.push(
+                    GateBlocker::incomplete(
+                        "unexamined-profile",
+                        format!("declared profile `{pid}` is marked `unexamined`"),
+                    )
+                    .with_profile(pid.clone()),
+                );
+            }
+            "inventoried" => {
+                examined_profiles.push(pid.clone());
+                blockers.push(
+                    GateBlocker::incomplete(
+                        "profile-not-checked",
+                        format!(
+                            "declared profile `{pid}` has status `inventoried` (only `checked` profiles satisfy completeness)"
+                        ),
+                    )
+                    .with_profile(pid.clone()),
+                );
+            }
+            "checked" => {
+                examined_profiles.push(pid.clone());
+            }
+            other => {
+                return Err(GateError::InvalidInput(format!(
+                    "declared profile `{pid}` has unsupported status {other:?}"
+                )));
+            }
         }
 
         if !pr.unobserved_source_files.is_empty() {
@@ -1050,6 +1145,19 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                         GateBlocker::policy(
                             "progress-discharged-by-safety",
                             format!("profile `{pid}` target `{}`: {e}", f.target_id),
+                        )
+                        .with_profile(pid.clone())
+                        .with_target(f.target_id.clone()),
+                    );
+                }
+                if prog.outcome == ProofStatus::Proved {
+                    blockers.push(
+                        GateBlocker::policy(
+                            "unconditional-progress-proved",
+                            format!(
+                                "profile `{pid}` target `{}` claims unconditional progress.outcome=`proved`",
+                                f.target_id
+                            ),
                         )
                         .with_profile(pid.clone())
                         .with_target(f.target_id.clone()),
@@ -1114,6 +1222,19 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                     }
                 }
                 Some(rep) => {
+                    // Enforce exact qualified_name and source_file consistency against live sidecar (prevents spoofing)!
+                    if rep.qualified_name != live_t.qualified_name
+                        || rep.source_file != live_t.source_file
+                    {
+                        return Err(GateError::Integrity(format!(
+                            "profile `{pid}` target `{tid}` identity mismatch: report has (`{}`, `{}`), live sidecar has (`{}`, `{}`)",
+                            rep.qualified_name,
+                            rep.source_file,
+                            live_t.qualified_name,
+                            live_t.source_file
+                        )));
+                    }
+
                     // Live pending sidecar overrides any stale ready claim in report!
                     if live_t.status == AnnotationStatus::Pending {
                         blockers.push(
@@ -1153,20 +1274,46 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                         }
                     }
 
-                    // Collect boundary-matched targets for #219 boundary audit
-                    if !rep.assumptions.is_empty()
-                        || rep.proof_status == ProofStatus::Proved
-                        || rep.progress.as_ref().is_some_and(|p| p.discharged_by_safety)
-                    {
-                        all_audit_targets.push(json!({
-                            "target": rep.qualified_name,
-                            "file": rep.source_file,
+                    // Match EVERY live target against #219 boundary registry regardless of whether
+                    // rep.assumptions is empty, populating exact assumption categories/descriptions!
+                    let matched = match_target_boundaries(
+                        &registry,
+                        std::slice::from_ref(&live_t.qualified_name),
+                        std::slice::from_ref(&live_t.source_file),
+                        None,
+                        &req.repo_root,
+                    );
+                    if !matched.is_empty() {
+                        let mut req_assumption_meta: BTreeMap<&str, (&str, &str)> = BTreeMap::new();
+                        for entry in &matched {
+                            for ra in &entry.required_assumptions {
+                                req_assumption_meta.insert(
+                                    ra.id.as_str(),
+                                    (ra.category.as_str(), ra.description.as_str()),
+                                );
+                            }
+                        }
+                        let assumption_objs: Vec<Value> = rep
+                            .assumptions
+                            .iter()
+                            .map(|a| {
+                                let (cat, desc) = req_assumption_meta
+                                    .get(a.as_str())
+                                    .copied()
+                                    .unwrap_or(("unrecognized", "Reported assumption"));
+                                json!({
+                                    "id": a,
+                                    "category": cat,
+                                    "description": desc,
+                                })
+                            })
+                            .collect();
+
+                        all_boundary_audit_targets.push(json!({
+                            "target": live_t.qualified_name,
+                            "file": live_t.source_file,
                             "verdict": rep.proof_status.to_string(),
-                            "assumptions": rep.assumptions.iter().map(|a| json!({
-                                "id": a,
-                                "category": "runtime-environment",
-                                "description": format!("Active assumption {a}"),
-                            })).collect::<Vec<_>>(),
+                            "assumptions": assumption_objs,
                             "progress": rep.progress.as_ref().map(|p| json!({
                                 "outcome": p.outcome.to_string(),
                                 "discharged_by_safety": p.discharged_by_safety,
@@ -1213,24 +1360,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         None => {
             let mut tpl = build_compliant_template(&registry, true);
             if let Some(obj) = tpl.as_object_mut() {
-                // Only attach target entries that carry explicit boundary claims or unconditional proved
-                // on boundary-matched files, preserving the clean template when targets are normal.
-                let boundary_targets: Vec<Value> = all_audit_targets
-                    .into_iter()
-                    .filter(|t| {
-                        let file = t.get("file").and_then(Value::as_str).unwrap_or("");
-                        let name = t.get("target").and_then(Value::as_str).unwrap_or("");
-                        let matched = contracts_boundaries::match_target_boundaries(
-                            &registry,
-                            &[name.to_string()],
-                            &[file.to_string()],
-                            None,
-                            &req.repo_root,
-                        );
-                        !matched.is_empty()
-                    })
-                    .collect();
-                obj.insert("targets".to_string(), Value::Array(boundary_targets));
+                obj.insert("targets".to_string(), Value::Array(all_boundary_audit_targets));
             }
             tpl
         }
@@ -1266,8 +1396,35 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         ));
     }
 
-    // 10. Optional budget evaluation.
-    if let Some(ref budget) = req.budget_evaluation {
+    // 10. Budget evaluation (evaluated AFTER Phase 1 replay_bundle verification; fails closed if
+    //     budget_check is requested without valid verified telemetry!).
+    let effective_budget = if let Some(ref explicit_budget) = req.budget_evaluation {
+        Some(explicit_budget.clone())
+    } else if req.budget_check {
+        let thresholds = req.budget_thresholds.clone().unwrap_or_default();
+        let clean_telem = clean_manifest.as_ref().and_then(|m| m.telemetry.as_ref());
+        let inc_telem = inc_manifest.as_ref().and_then(|m| m.telemetry.as_ref());
+        match (clean_telem, inc_telem) {
+            (Some(cold), inc_opt) => Some(evaluate_budgets(cold, None, inc_opt, &thresholds)?),
+            (None, Some(inc)) => {
+                if inc.cache_hits == 0 {
+                    Some(evaluate_budgets(inc, None, None, &thresholds)?)
+                } else {
+                    Some(evaluate_incremental_only_budget(inc, &thresholds)?)
+                }
+            }
+            (None, None) => {
+                return Err(GateError::InvalidInput(
+                    "budget_check requested, but no verified replay bundle telemetry was provided"
+                        .to_string(),
+                ));
+            }
+        }
+    } else {
+        None
+    };
+
+    if let Some(ref budget) = effective_budget {
         if !budget.passed {
             for v in &budget.violations {
                 blockers.push(GateBlocker::policy("budget-violation", v.clone()));
@@ -1340,7 +1497,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         annotation_readiness,
         boundary_audit,
         equivalence,
-        budget: req.budget_evaluation.clone(),
+        budget: effective_budget,
         declared_profiles,
         examined_profiles,
         unexamined_profiles,

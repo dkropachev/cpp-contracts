@@ -241,15 +241,16 @@ pub fn validate_required_check_receipts(
     require_checked("source_contract", false)?;
     require_checked("source_contract_kernel", true)?;
 
-    // Every additional multi-obligation kernel receipt (`kernel:*`) must also be checked!
+    // Every check present in `checks` MUST have status == "checked" (fail closed on
+    // any failed, skipped, unproved, or unknown extra check!).
     for (name, receipt) in checks {
+        if receipt.status != "checked" {
+            return Err(IncrementalError::Validation(format!(
+                "check receipt `{name}` must have status `checked` (got {:?})",
+                receipt.status
+            )));
+        }
         if name.starts_with("kernel:") {
-            if receipt.status != "checked" {
-                return Err(IncrementalError::Validation(format!(
-                    "obligation kernel receipt `{name}` must have status `checked` (got {:?})",
-                    receipt.status
-                )));
-            }
             let log_sha = receipt.log_sha256.as_deref().ok_or_else(|| {
                 IncrementalError::Validation(format!(
                     "obligation kernel receipt `{name}` is missing `log_sha256`"
@@ -275,6 +276,16 @@ pub fn validate_required_check_receipts(
         if mir_verdict != bag_verdict {
             return Err(IncrementalError::Validation(format!(
                 "ir_to_rattle_mir selected_verdict ({mir_verdict:?}) disagrees with backend_action_graph ({bag_verdict:?})"
+            )));
+        }
+        let verdict_consistent = match outcome {
+            ProofStatus::Proved => mir_verdict == "proved",
+            ProofStatus::Conditional => matches!(mir_verdict, "conditional" | "proved"),
+            _ => false,
+        };
+        if !verdict_consistent {
+            return Err(IncrementalError::Validation(format!(
+                "ir_to_rattle_mir selected_verdict ({mir_verdict:?}) is incompatible with target outcome `{outcome}`"
             )));
         }
         let retained = mir.retained_artifacts.as_ref().ok_or_else(|| {
@@ -449,6 +460,11 @@ impl CacheEntry {
         }
         validate_strategy(&self.strategy)?;
         self.progress.validate()?;
+        if self.progress.outcome == ProofStatus::Proved {
+            return Err(IncrementalError::Validation(
+                "progress.outcome cannot claim unconditional `proved`".to_string(),
+            ));
+        }
 
         if self.annotation_status != AnnotationStatus::Ready {
             return Err(IncrementalError::Validation(format!(
@@ -486,6 +502,14 @@ impl CacheEntry {
             return Err(IncrementalError::Validation(
                 "storable cache entry must record at least one verified obligation".to_string(),
             ));
+        }
+        for (k, v) in &self.obligations {
+            if k.trim().is_empty() || v.trim().is_empty() {
+                return Err(IncrementalError::Validation(
+                    "storable cache entry obligations must have non-empty keys and values"
+                        .to_string(),
+                ));
+            }
         }
 
         validate_required_check_receipts(&self.checks, self.proof_scope, self.outcome)?;

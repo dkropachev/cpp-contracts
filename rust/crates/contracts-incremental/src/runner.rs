@@ -10,7 +10,8 @@ use contracts_schema::{
 };
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 use crate::budgets::{peak_rss_kib, PhaseTelemetry};
@@ -174,9 +175,10 @@ where
 
     let store = CacheStore::open(&cfg.cache_dir)?;
 
-    // Ensure cache_dir and bundle_out_dir are strictly disjoint.
-    let norm_cache = fs_norm_prefix(&cfg.cache_dir);
-    let norm_bundle = fs_norm_prefix(&cfg.bundle_out_dir);
+    // Ensure cache_dir and bundle_out_dir are strictly disjoint (resolving relative paths,
+    // `..` segments, and nearest existing canonical ancestors).
+    let norm_cache = fs_norm_prefix(&cfg.cache_dir)?;
+    let norm_bundle = fs_norm_prefix(&cfg.bundle_out_dir)?;
     if norm_cache == norm_bundle
         || norm_cache.starts_with(&norm_bundle)
         || norm_bundle.starts_with(&norm_cache)
@@ -545,11 +547,13 @@ where
     );
     file_contents.insert(cfg.boundary_registry_relpath.clone(), reg_bytes);
 
-    // Optional contracts.toml
+    // Optional contracts.toml — only ignore genuine NotFound; propagate symlink/IO/traversal errors fail-closed!
     let mut project_manifest_path = None;
     let mut project_manifest_sha256 = None;
-    if let Ok(cfg_path) = strict_contained_path(&cfg.repo_root, "contracts.toml") {
-        if cfg_path.is_file() {
+    let cfg_candidate = cfg.repo_root.join("contracts.toml");
+    match fs::symlink_metadata(&cfg_candidate) {
+        Ok(_) => {
+            let cfg_path = strict_contained_path(&cfg.repo_root, "contracts.toml")?;
             let bytes = read_regular_bytes(&cfg_path)?;
             let sha = sha256_bytes(&bytes);
             project_manifest_path = Some("contracts.toml".to_string());
@@ -565,6 +569,13 @@ where
                 },
             );
             file_contents.insert("contracts.toml".to_string(), bytes);
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(source) => {
+            return Err(IncrementalError::Io {
+                path: cfg_candidate,
+                source,
+            });
         }
     }
 
@@ -702,6 +713,50 @@ fn compute_overall_verdict(
     ProofStatus::Unproved
 }
 
-fn fs_norm_prefix(p: &Path) -> PathBuf {
-    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+/// Normalize `p` into an absolute path by lexically resolving `.` / `..`,
+/// canonicalizing the nearest existing ancestor, and re-joining remaining components.
+fn fs_norm_prefix(p: &Path) -> Result<PathBuf, IncrementalError> {
+    let abs = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|source| IncrementalError::Io {
+                path: p.to_path_buf(),
+                source,
+            })?
+            .join(p)
+    };
+
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+
+    let mut existing = normalized.as_path();
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        if existing.exists() {
+            let mut canon = fs::canonicalize(existing).map_err(|source| IncrementalError::Io {
+                path: existing.to_path_buf(),
+                source,
+            })?;
+            for seg in tail.into_iter().rev() {
+                canon.push(seg);
+            }
+            return Ok(canon);
+        }
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name);
+                existing = parent;
+            }
+            _ => return Ok(normalized),
+        }
+    }
 }

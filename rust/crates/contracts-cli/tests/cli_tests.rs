@@ -1058,4 +1058,59 @@ fn wave5_cli_bundle_replay_ci_and_gate_end_to_end() {
         ExitCode::ToolOrIntegrityError,
         "err={gerr_conflict}"
     );
+
+    // 7. Review Cycle 1 Finding 8: top-level `source_dirty: true` in profile_reports fails closed (exit 1)!
+    let pr_dirty = tmp.path().join("profile-reports-dirty.json");
+    let mut dirty_json: Value = serde_json::from_str(&fs::read_to_string(&pr_path).unwrap()).unwrap();
+    dirty_json["source_dirty"] = json!(true);
+    atomic_write_json(&pr_dirty, &dirty_json).unwrap();
+    let (gc_dirty, gout_dirty, gerr_dirty) = run_args(&[
+        "contracts",
+        "--root",
+        repo_s,
+        "gate",
+        "--all-profiles",
+        "--profile-reports",
+        pr_dirty.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(gc_dirty, ExitCode::GateFailed, "out={gout_dirty}\nerr={gerr_dirty}");
+    let g_dirty_val: Value = serde_json::from_str(&gout_dirty).unwrap();
+    assert!(g_dirty_val["blockers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b["code"] == "dirty-working-tree"));
+
+    // 8. Review Cycle 1 Finding 8: `--budget-check` without verified telemetry fails closed (exit 2)!
+    let (gc_nobud, _, gerr_nobud) = run_args(&[
+        "contracts",
+        "--root",
+        repo_s,
+        "gate",
+        "--all-profiles",
+        "--profile-reports",
+        pr_path.to_str().unwrap(),
+        "--budget-check",
+    ]);
+    assert_eq!(gc_nobud, ExitCode::ToolOrIntegrityError, "err={gerr_nobud}");
+
+    // 9. Review Cycle 1 Finding 12: `contracts replay --verify-against-source` rejects symlinked contracts.toml!
+    #[cfg(unix)]
+    {
+        let sym_repo_dir = tmp.path().join("repo-sym-cfg-replay");
+        fs::create_dir_all(&sym_repo_dir).unwrap();
+        let real_cfg = tmp.path().join("real-cfg.toml");
+        fs::write(&real_cfg, "schema_version = 1\n").unwrap();
+        symlink(&real_cfg, sym_repo_dir.join("contracts.toml")).unwrap();
+        let (rc_sym, _, rerr_sym) = run_args(&[
+            "contracts",
+            "replay",
+            bundle_dir.to_str().unwrap(),
+            "--verify-against-source",
+            sym_repo_dir.to_str().unwrap(),
+        ]);
+        assert_eq!(rc_sym, ExitCode::ToolOrIntegrityError, "err={rerr_sym}");
+    }
 }

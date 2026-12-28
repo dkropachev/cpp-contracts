@@ -4,7 +4,11 @@ use contracts_incremental::{
     export_replay_bundle_from_run, inspect_replay_bundle, replay_bundle, IncrementalError,
     ReplayOptions,
 };
-use contracts_schema::{to_pretty_canonical_json_string, ExitCode};
+use contracts_schema::{
+    load_config, reject_symlink_ancestors, to_pretty_canonical_json_string, ExitCode,
+    CONFIG_FILENAME,
+};
+use std::fs;
 use std::io::Write;
 
 use crate::cli::{BundleArgs, BundleCommand, Cli, OutputFormat, ReplayArgs};
@@ -113,11 +117,44 @@ pub fn run_replay<W1: Write, W2: Write>(
     err: &mut W2,
 ) -> ExitCode {
     let fmt = args.format.unwrap_or(cli.format);
+    let mut include_dirs = Vec::new();
+    if let Some(ref source_root) = args.verify_against_source {
+        if let Err(e) = reject_symlink_ancestors(source_root, None) {
+            let _ = writeln!(err, "contracts replay failed: {e}");
+            return ExitCode::ToolOrIntegrityError;
+        }
+        let cfg_path = source_root.join(CONFIG_FILENAME);
+        match fs::symlink_metadata(&cfg_path) {
+            Ok(_) => match load_config(&cfg_path) {
+                Ok(cfg) => {
+                    include_dirs = cfg.project.source_roots;
+                }
+                Err(e) => {
+                    let _ = writeln!(
+                        err,
+                        "contracts replay failed: invalid `{}`: {e}",
+                        cfg_path.display()
+                    );
+                    return ExitCode::ToolOrIntegrityError;
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                let _ = writeln!(
+                    err,
+                    "contracts replay failed: cannot stat `{}`: {e}",
+                    cfg_path.display()
+                );
+                return ExitCode::ToolOrIntegrityError;
+            }
+        }
+    }
+
     let opts = ReplayOptions {
         verify_against_source: args.verify_against_source.clone(),
         strict: args.strict,
         expected_toolkit_digest: None,
-        include_dirs: Vec::new(),
+        include_dirs,
     };
 
     match replay_bundle(&args.bundle, &opts) {

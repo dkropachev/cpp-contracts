@@ -95,12 +95,17 @@ pub struct ParsedSourceUnit {
 
 fn dot_method_call_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b[A-Za-z_][A-Za-z0-9_]*\.([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"\b[A-Za-z_][A-Za-z0-9_]*(?:\.|->)([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^()>;]*>)?\s*\(")
+            .unwrap()
+    })
 }
 
 fn ident_call_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*\(").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*(?:<[^()>;{}\n]*>)?\s*\(").unwrap()
+    })
 }
 
 fn class_inherit_re() -> &'static Regex {
@@ -171,6 +176,22 @@ fn extract_cpp_body_slice(src_text: &str, offset: usize) -> &str {
             }
             i = (i + 2).min(end_limit);
             continue;
+        }
+        // C++14 numeric digit separator (e.g. `1'000'000`, `0xFF'FF`), excluding `u8'a'`.
+        if ch == b'\'' {
+            let is_u8_char_prefix = i >= 2
+                && bytes[i - 2] == b'u'
+                && bytes[i - 1] == b'8'
+                && (i == 2 || !(bytes[i - 3].is_ascii_alphanumeric() || bytes[i - 3] == b'_'));
+            if !is_u8_char_prefix
+                && i > 0
+                && i + 1 < end_limit
+                && bytes[i - 1].is_ascii_hexdigit()
+                && bytes[i + 1].is_ascii_hexdigit()
+            {
+                i += 1;
+                continue;
+            }
         }
         // String or char literal
         if ch == b'"' || ch == b'\'' {
@@ -648,32 +669,32 @@ pub fn compute_profile_dependencies_from_pinned(
                     }
                 }
 
-                // 2b. Intra-header C++ source body call scanning from owner.offset.
-                let offset = t.bind.owner.offset.unwrap_or(0) as usize;
-                let body_slice = extract_cpp_body_slice(&unit.source_text, offset);
-                if !body_slice.is_empty() {
-                    let mut idents = BTreeSet::new();
-                    for cap in ident_call_re().captures_iter(body_slice) {
-                        let ident = &cap[1];
-                        if !matches!(
-                            ident,
-                            "if" | "for"
-                                | "while"
-                                | "switch"
-                                | "return"
-                                | "sizeof"
-                                | "alignof"
-                                | "decltype"
-                                | "static_assert"
-                        ) {
-                            idents.insert(ident.to_string());
+                // 2b. Intra-header C++ source body call scanning (only when owner.offset is present).
+                if let Some(raw_offset) = t.bind.owner.offset {
+                    let body_slice = extract_cpp_body_slice(&unit.source_text, raw_offset as usize);
+                    if !body_slice.is_empty() {
+                        let mut idents = BTreeSet::new();
+                        for cap in ident_call_re().captures_iter(body_slice) {
+                            let ident = &cap[1];
+                            if !matches!(
+                                ident,
+                                "if" | "for"
+                                    | "while"
+                                    | "switch"
+                                    | "return"
+                                    | "sizeof"
+                                    | "alignof"
+                                    | "decltype"
+                                    | "static_assert"
+                            ) {
+                                idents.insert(ident.to_string());
+                            }
                         }
-                    }
-                    for ident in idents {
-                        let same_cls = by_class_method.get(&(owner_cls.to_string(), ident.clone()));
-                        let matched = same_cls.or_else(|| by_short_name.get(&ident));
-                        if let Some(callees) = matched {
-                            if same_cls.is_some() || callees.len() <= 8 {
+                        for ident in idents {
+                            let same_cls =
+                                by_class_method.get(&(owner_cls.to_string(), ident.clone()));
+                            let matched = same_cls.or_else(|| by_short_name.get(&ident));
+                            if let Some(callees) = matched {
                                 for callee in callees {
                                     add_dep(&mut deps_map, callee);
                                 }
@@ -827,18 +848,41 @@ pub fn compute_profile_dependencies(
 }
 
 /// Compute the conservative reverse-transitive closure of affected targets in
-/// `graph` starting from `changed_target_ids`.
+/// `graph` starting from `changed_target_ids`, including cross-header widening
+/// across `transitive_selected_includes` so changing ANY target (anchor or
+/// non-anchor) in an included header widens to all consumers.
 pub fn select_affected_targets(
     graph: &ProfileDependencyGraph,
     changed_target_ids: &BTreeSet<String>,
 ) -> BTreeSet<String> {
     let mut affected = BTreeSet::new();
     let mut stack: Vec<String> = Vec::new();
+    let mut changed_source_files: BTreeSet<&str> = BTreeSet::new();
+
     for tid in changed_target_ids {
-        if graph.targets.contains_key(tid) && affected.insert(tid.clone()) {
-            stack.push(tid.clone());
+        if let Some(closure) = graph.targets.get(tid) {
+            changed_source_files.insert(closure.source_relpath.as_str());
+            if affected.insert(tid.clone()) {
+                stack.push(tid.clone());
+            }
         }
     }
+
+    // Cross-header widening: any target whose transitive_selected_includes contains
+    // a source file owning a changed target is conservatively affected.
+    if !changed_source_files.is_empty() {
+        for (tid, closure) in &graph.targets {
+            if closure
+                .transitive_selected_includes
+                .iter()
+                .any(|inc| changed_source_files.contains(inc.as_str()))
+                && affected.insert(tid.clone())
+            {
+                stack.push(tid.clone());
+            }
+        }
+    }
+
     while let Some(cur) = stack.pop() {
         if let Some(callers) = graph.reverse.get(&cur) {
             for caller in callers {

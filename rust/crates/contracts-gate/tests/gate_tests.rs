@@ -435,6 +435,8 @@ fn full_six_profile_pass_and_all_adversarial_negative_controls() {
     let mut req_hollow = req.clone();
     req_hollow.canonical_boundary_registry_path = Some(repo.join("contracts/boundaries.toml"));
     req_hollow.boundary_registry_path = Some(hollowed_path);
+    req_hollow.clean_reference_bundle = None;
+    req_hollow.incremental_bundle = None;
     let rep_hollow = evaluate_coverage_gate(&req_hollow).unwrap();
     assert_eq!(rep_hollow.exit_code, 1);
     assert!(rep_hollow
@@ -469,14 +471,24 @@ fn full_six_profile_pass_and_all_adversarial_negative_controls() {
         .any(|b| b.code == "progress-discharged-by-safety"));
 
     // Negative 10: Clean-vs-incremental replay bundle disagreement -> exit 1!
-    let (_, _, mut diverged_manifest) =
-        contracts_incremental::load_replay_bundle(&inc_dir).unwrap();
-    diverged_manifest.targets[0].outcome = ProofStatus::Unproved;
-    diverged_manifest.seal().unwrap();
-    let diverged_path = tmp.path().join("diverged-inc.json");
-    atomic_write_json(&diverged_path, &diverged_manifest).unwrap();
+    // Build a Phase-1-consistent bundle directory whose first target has Unproved (and overall_verdict=Unproved)
+    // so Phase 1 strict replay passes while Phase 2 catches clean-incremental-disagreement!
+    let diverged_dir = tmp.path().join("diverged-inc-bundle");
+    let mut div_cfg = pass_cfg.clone();
+    div_cfg.cache_dir = tmp.path().join("cache-div");
+    div_cfg.bundle_out_dir = diverged_dir.clone();
+    let mut first_unproved = true;
+    run_incremental_pass(&div_cfg, |closure, key_inputs| {
+        let mut out = full_passing_checker(closure, key_inputs)?;
+        if first_unproved {
+            first_unproved = false;
+            out.outcome = ProofStatus::Unproved;
+        }
+        Ok(out)
+    })
+    .unwrap();
     let mut req_div = req.clone();
-    req_div.incremental_bundle = Some(diverged_path);
+    req_div.incremental_bundle = Some(diverged_dir);
     let rep_div = evaluate_coverage_gate(&req_div).unwrap();
     assert_eq!(rep_div.exit_code, 1);
     assert!(rep_div
@@ -485,9 +497,9 @@ fn full_six_profile_pass_and_all_adversarial_negative_controls() {
         .any(|b| b.code == "clean-incremental-disagreement"));
 
     // Negative 11: Tampered replay bundle -> Exit 2 (`Err(GateError::Incremental(_))`)
-    let tampered_path = tmp.path().join("tampered-inc.json");
-    let mut tampered = diverged_manifest.clone();
+    let (_, _, mut tampered) = contracts_incremental::load_replay_bundle(&inc_dir).unwrap();
     tampered.bundle_sha256 = "0".repeat(64);
+    let tampered_path = tmp.path().join("tampered-inc.json");
     atomic_write_json(&tampered_path, &tampered).unwrap();
     let mut req_tamper = req.clone();
     req_tamper.incremental_bundle = Some(tampered_path);
@@ -507,6 +519,247 @@ fn full_six_profile_pass_and_all_adversarial_negative_controls() {
             Err(GateError::Integrity(_) | GateError::Schema(SchemaError::SymlinkRejected { .. }))
         ));
     }
+}
+
+#[test]
+fn review_cycle1_findings_5_6_7_8_10_regressions() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    write_synthetic_repo(&repo, false);
+    let rev = "e".repeat(40);
+
+    // Add a target that matches the #219 boundary `demo::sys_*` in core.hh!
+    let tid_sys = "clang:3333333333333333333333333333333333333333333333333333333333333333";
+    fs::write(
+        repo.join("include/demo/core.hh"),
+        "#pragma once\nnamespace demo {\ninline int add1(int x) { return x + 1; }\ninline int sys_call(int x) { return x; }\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("include/demo/core.hh.contracts.hpp"),
+        format!(
+            "#pragma once\n\n//@ target demo::add1\n//@ status ready\n//@ bind {{\"id\":\"{TID_A}\",\"canonical_signature\":\"int (int)\",\"owner\":{{\"file\":\"include/demo/core.hh\",\"line\":3,\"column\":1,\"offset\":0}},\"qualifiers\":{{\"const\":false,\"static\":false,\"exception_specification\":0,\"ref\":\"none\"}},\"template_context\":[],\"template_parameters\":[],\"profiles\":{{}}}}\n//@ pure\n//@ requires x >= 0\n//@ ensures result == x + 1\n//@ throws false\n//@ modifies nothing\nint add1(int x);\n\n//@ target demo::sys_call\n//@ status ready\n//@ bind {{\"id\":\"{tid_sys}\",\"canonical_signature\":\"int (int)\",\"owner\":{{\"file\":\"include/demo/core.hh\",\"line\":4,\"column\":1,\"offset\":0}},\"qualifiers\":{{\"const\":false,\"static\":false,\"exception_specification\":0,\"ref\":\"none\"}},\"template_context\":[],\"template_parameters\":[],\"profiles\":{{}}}}\n//@ requires x >= 0\n//@ ensures result >= 0\n//@ throws false\n//@ modifies nothing\nint sys_call(int x);\n"
+        ),
+    )
+    .unwrap();
+
+    let make_reports_with_sys = |sys_assumptions: Vec<String>| {
+        let mut reports = make_full_6_profile_reports(&rev);
+        for pr in &mut reports {
+            pr.functions.push(ProfileReportTarget {
+                target_id: tid_sys.to_string(),
+                qualified_name: "demo::sys_call".to_string(),
+                source_file: "include/demo/core.hh".to_string(),
+                annotation_status: AnnotationStatus::Ready,
+                proof_status: ProofStatus::Conditional,
+                assumptions: sys_assumptions.clone(),
+                progress: Some(ProgressRecord {
+                    outcome: ProofStatus::Unproved,
+                    discharged_by_safety: false,
+                    premises: vec!["scheduler:fair".to_string()],
+                }),
+            });
+        }
+        reports
+    };
+
+    // --- Finding 6: real #219 boundary-matched target passes WITH ffi_demo_syscall and FAILS without it! ---
+    let mut req_ok = CoverageGateRequest::for_repo(repo.clone());
+    req_ok.declared_profiles = seastar_declared_profiles();
+    req_ok.profile_reports = Some(make_reports_with_sys(vec!["ffi_demo_syscall".to_string()]));
+    let rep_ok = evaluate_coverage_gate(&req_ok).unwrap();
+    assert_eq!(rep_ok.exit_code, 0, "blockers: {:?}", rep_ok.blockers);
+    assert!(rep_ok.whole_project_complete);
+
+    // 6a. Omitting required assumption on boundary-matched target (empty rep.assumptions!) MUST fail closed!
+    let mut req_no_assump = req_ok.clone();
+    req_no_assump.profile_reports = Some(make_reports_with_sys(vec![]));
+    let rep_no_assump = evaluate_coverage_gate(&req_no_assump).unwrap();
+    assert_eq!(rep_no_assump.exit_code, 1);
+    assert!(
+        rep_no_assump
+            .blockers
+            .iter()
+            .any(|b| b.code == "boundary/missing_required_assumption"),
+        "expected missing_required_assumption blocker: {:?}",
+        rep_no_assump.blockers
+    );
+
+    // 6b. Spoofing qualified_name or source_file in profile_reports fails closed with Exit 2 (Integrity)!
+    let mut spoofed = make_reports_with_sys(vec!["ffi_demo_syscall".to_string()]);
+    spoofed[0].functions[2].qualified_name = "demo::innocent_fn".to_string();
+    let mut req_spoof = req_ok.clone();
+    req_spoof.profile_reports = Some(spoofed);
+    assert!(matches!(
+        evaluate_coverage_gate(&req_spoof),
+        Err(GateError::Integrity(_))
+    ));
+
+    // --- Finding 5: unknown ProfileReportInput.status -> Exit 2; `inventoried` -> NEVER exit 0 ---
+    let mut bad_status = make_reports_with_sys(vec!["ffi_demo_syscall".to_string()]);
+    bad_status[0].status = "bogus-status".to_string();
+    let mut req_bad_status = req_ok.clone();
+    req_bad_status.profile_reports = Some(bad_status);
+    assert!(matches!(
+        evaluate_coverage_gate(&req_bad_status),
+        Err(GateError::InvalidInput(_))
+    ));
+
+    let mut inv_status = make_reports_with_sys(vec!["ffi_demo_syscall".to_string()]);
+    inv_status[0].status = "inventoried".to_string();
+    let mut req_inv = req_ok.clone();
+    req_inv.profile_reports = Some(inv_status);
+    let rep_inv = evaluate_coverage_gate(&req_inv).unwrap();
+    assert_eq!(rep_inv.exit_code, 1);
+    assert!(!rep_inv.whole_project_complete);
+    assert!(rep_inv
+        .blockers
+        .iter()
+        .any(|b| b.code == "profile-not-checked"));
+
+    // --- Finding 7: replay bundle strictness, ProofScope::Full, boundary_registry_sha256, pair requirement, cfg mismatch ---
+    let mut bundle_profiles = BTreeMap::new();
+    for (pid, pcfg) in seastar_declared_profiles() {
+        bundle_profiles.insert(
+            pid.clone(),
+            json!({
+                "profile_id": pid,
+                "std": pcfg.std,
+                "mode": pcfg.mode,
+                "target_triple": pcfg.target_triple,
+            }),
+        );
+    }
+    let sc_bundle_dir = tmp.path().join("sc-only-bundle");
+    let sc_cfg = IncrementalPassConfig {
+        repo_root: repo.clone(),
+        cache_dir: tmp.path().join("cache-sc"),
+        bundle_out_dir: sc_bundle_dir.clone(),
+        selected_sources: vec![
+            "include/demo/core.hh".to_string(),
+            "include/demo/consumer.hh".to_string(),
+        ],
+        include_dirs: vec!["include".to_string()],
+        profiles: bundle_profiles.clone(),
+        boundary_registry_relpath: "contracts/boundaries.toml".to_string(),
+        validate_boundary_paths: true,
+        strategy: "async".to_string(),
+        proof_scope: ProofScope::SourceContracts,
+        toolchain: ToolchainIdentity {
+            image: "ghcr.io/dkropachev/cpp-contracts-toolchain:pinned".to_string(),
+            lock_file: "contracts/toolchain.lock".to_string(),
+            lock_sha256: sha256_bytes(b"lock"),
+            antt_kernel: "both".to_string(),
+            allow_axioms: false,
+            allow_holes: false,
+            toolkit_digest: sha256_bytes(b"toolkit"),
+        },
+        source_revision: Some(rev.clone()),
+        source_dirty: false,
+        progress_premises: DEFAULT_PROGRESS_PREMISES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        incomplete_closure_targets: BTreeSet::new(),
+    };
+    run_incremental_pass(&sc_cfg, default_source_contract_check).unwrap();
+
+    // 7a. Only one bundle supplied alongside profile_reports -> InvalidInput (exit 2)
+    let mut req_half = req_ok.clone();
+    req_half.clean_reference_bundle = Some(sc_bundle_dir.clone());
+    assert!(matches!(
+        evaluate_coverage_gate(&req_half),
+        Err(GateError::InvalidInput(_))
+    ));
+
+    // 7b. SourceContracts proof_scope bundle rejected for coverage gate -> Integrity (exit 2)
+    let mut req_sc = req_ok.clone();
+    req_sc.clean_reference_bundle = Some(sc_bundle_dir.clone());
+    req_sc.incremental_bundle = Some(sc_bundle_dir);
+    assert!(matches!(
+        evaluate_coverage_gate(&req_sc),
+        Err(GateError::Integrity(_))
+    ));
+
+    // --- Finding 8: top_level_source_dirty & budget_check without telemetry fails closed ---
+    let mut req_dirty = req_ok.clone();
+    req_dirty.top_level_source_dirty = true;
+    let rep_dirty = evaluate_coverage_gate(&req_dirty).unwrap();
+    assert_eq!(rep_dirty.exit_code, 1);
+    assert!(rep_dirty
+        .blockers
+        .iter()
+        .any(|b| b.code == "dirty-working-tree"));
+
+    let mut req_no_telem = req_ok.clone();
+    req_no_telem.budget_check = true;
+    assert!(matches!(
+        evaluate_coverage_gate(&req_no_telem),
+        Err(GateError::InvalidInput(_))
+    ));
+
+    // --- Finding 10: PR CI handles sidecar syntax errors with exit 1 (not exit 2 crash), symlinked default registry, bad git ref ---
+    let repo_ci = tmp.path().join("repo-ci");
+    fs::create_dir_all(&repo_ci).unwrap();
+    write_synthetic_repo(&repo_ci, false);
+    // Corrupt sidecar syntax -> run_pr_ci MUST return Ok(PrCiReport) with exit_code == 1!
+    fs::write(
+        repo_ci.join("include/demo/core.hh.contracts.hpp"),
+        "#pragma once\n//@ status proved\nint broken();\n",
+    )
+    .unwrap();
+    let mut req_syntax = PrCiRequest::for_repo(repo_ci.clone());
+    req_syntax.changed_files_override = Some(vec!["include/demo/core.hh".to_string()]);
+    let rep_syntax = run_pr_ci(&req_syntax).unwrap();
+    assert_eq!(rep_syntax.exit_code, 1);
+    assert!(rep_syntax
+        .findings
+        .iter()
+        .any(|f| f.rule_id == "syntax/parse-error"));
+
+    // Symlinked default boundary registry MUST fail closed (NOT silently skipped)!
+    #[cfg(unix)]
+    {
+        let repo_sym_reg = tmp.path().join("repo-sym-reg");
+        fs::create_dir_all(&repo_sym_reg).unwrap();
+        write_synthetic_repo(&repo_sym_reg, false);
+        let outside_reg = tmp.path().join("outside-reg.toml");
+        fs::copy(repo_sym_reg.join("contracts/boundaries.toml"), &outside_reg).unwrap();
+        fs::remove_file(repo_sym_reg.join("contracts/boundaries.toml")).unwrap();
+        symlink(&outside_reg, repo_sym_reg.join("contracts/boundaries.toml")).unwrap();
+        let mut req_sym_ci = PrCiRequest::for_repo(repo_sym_reg);
+        req_sym_ci.changed_files_override = Some(vec!["include/demo/core.hh".to_string()]);
+        assert!(
+            run_pr_ci(&req_sym_ci).is_err(),
+            "symlinked default boundaries.toml must fail closed"
+        );
+    }
+
+    // Real git repo: unresolvable --base fails closed; quoted/spaced filenames handled via -z
+    let repo_git = tmp.path().join("repo-git-ci");
+    fs::create_dir_all(&repo_git).unwrap();
+    write_synthetic_repo(&repo_git, false);
+    let git_run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo_git)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "T")
+            .env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .env("GIT_COMMITTER_NAME", "T")
+            .env("GIT_COMMITTER_EMAIL", "t@example.com")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    };
+    git_run(&["init", "-q"]);
+    git_run(&["add", "."]);
+    git_run(&["commit", "-q", "-m", "init"]);
+
+    // Unresolvable --base ref fails closed!
+    let mut req_bad_ref = PrCiRequest::for_repo(repo_git.clone());
+    req_bad_ref.base_ref = Some("nonexistent-ref-xyz".to_string());
+    assert!(matches!(run_pr_ci(&req_bad_ref), Err(GateError::InvalidInput(_))));
 }
 
 #[test]

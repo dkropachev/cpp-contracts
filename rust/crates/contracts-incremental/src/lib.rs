@@ -9,8 +9,9 @@ pub mod runner;
 pub mod widening;
 
 pub use budgets::{
-    evaluate_budgets, peak_rss_kib, BudgetCheckItem, BudgetEvaluation, BudgetSummary,
-    BudgetThresholds, PhaseTelemetry, BUDGET_REPORT_KIND, BUDGET_SCHEMA_VERSION,
+    evaluate_budgets, evaluate_incremental_only_budget, peak_rss_kib, BudgetCheckItem,
+    BudgetEvaluation, BudgetSummary, BudgetThresholds, PhaseTelemetry, BUDGET_REPORT_KIND,
+    BUDGET_SCHEMA_VERSION,
 };
 pub use bundle::{
     compare_clean_and_incremental, export_replay_bundle, export_replay_bundle_from_run,

@@ -29,8 +29,8 @@ use std::path::{Path, PathBuf};
 
 use crate::budgets::PhaseTelemetry;
 use crate::cache::{
-    parse_proof_input_key_hex, validate_required_check_receipts, validate_strategy, CheckReceipt,
-    ProofScope,
+    parse_proof_input_key_hex, validate_required_check_receipts, validate_strategy, CacheKeyInputs,
+    CheckReceipt, ProofScope,
 };
 use crate::error::IncrementalError;
 
@@ -502,15 +502,24 @@ pub fn export_replay_bundle_from_run(
         Some(p) => p.to_path_buf(),
         None => PathBuf::from(&validated.manifest.source_root),
     };
+    reject_symlink_ancestors(&source_root, None)?;
+    if let Ok(meta) = fs::symlink_metadata(&source_root) {
+        if meta.file_type().is_symlink() {
+            return Err(IncrementalError::Integrity(format!(
+                "refusing symlinked source_root `{}`",
+                source_root.display()
+            )));
+        }
+    }
 
     // Case 1: Sealed run carries a complete `replay-bundle.json` manifest artifact.
     if let Some(bundle_val) = validated.artifacts.get("replay-bundle.json") {
         let mut manifest: BundleManifest = serde_json::from_value(bundle_val.clone())?;
         let mut contents = BTreeMap::new();
         for (rel, rec) in &manifest.files {
-            // Look up file either in run_dir/files/<rel> or source_root/<rel>
-            let candidate_run_file = run_dir.join(&rec.bundle_relpath);
-            let bytes = if candidate_run_file.exists() {
+            // Strictly validate rec.bundle_relpath against run_dir BEFORE checking existence or reading!
+            let candidate_run_file = strict_contained_path(run_dir, &rec.bundle_relpath)?;
+            let bytes = if fs::symlink_metadata(&candidate_run_file).is_ok() {
                 read_regular_bytes(&candidate_run_file)?
             } else {
                 let src_file = strict_contained_path(&source_root, rel)?;
@@ -852,6 +861,18 @@ pub fn replay_bundle(
         }
     }
     manifest.progress.validate()?;
+    if manifest.progress.outcome == ProofStatus::Proved {
+        return Err(IncrementalError::Replay(
+            "top-level progress.outcome cannot claim unconditional `proved`".to_string(),
+        ));
+    }
+
+    if opts.strict && bundle_dir.is_none() {
+        return Err(IncrementalError::Integrity(
+            "strict replay requires a bundle directory containing pinned files (bare bundle.json rejected)"
+                .to_string(),
+        ));
+    }
 
     if opts.strict && manifest.source_dirty {
         return Err(IncrementalError::Replay(
@@ -860,7 +881,7 @@ pub fn replay_bundle(
         ));
     }
 
-    // 3. Validate boundary registry metadata & bundled boundary registry file.
+    // 3. Validate boundary registry metadata & mandatory pinned file presence/roles.
     if !is_normalized_relpath(&manifest.boundary_registry_path) {
         return Err(IncrementalError::Integrity(format!(
             "boundary_registry_path `{}` is not a normalized relative path",
@@ -872,9 +893,46 @@ pub fn replay_bundle(
             "boundary_registry_sha256 is not a valid 64-hex SHA-256".to_string(),
         ));
     }
+    let reg_rec = manifest
+        .files
+        .get(&manifest.boundary_registry_path)
+        .ok_or_else(|| {
+            IncrementalError::Integrity(format!(
+                "manifest.files is missing required pinned boundary registry `{}`",
+                manifest.boundary_registry_path
+            ))
+        })?;
+    if reg_rec.role != BundledFileRole::BoundaryRegistry {
+        return Err(IncrementalError::Integrity(format!(
+            "pinned boundary registry `{}` has wrong role {:?} (expected BoundaryRegistry)",
+            manifest.boundary_registry_path, reg_rec.role
+        )));
+    }
+
+    if let Some(ref pm_path) = manifest.project_manifest_path {
+        let pm_rec = manifest.files.get(pm_path).ok_or_else(|| {
+            IncrementalError::Integrity(format!(
+                "manifest.files is missing declared project manifest `{pm_path}`"
+            ))
+        })?;
+        if pm_rec.role != BundledFileRole::ProjectManifest {
+            return Err(IncrementalError::Integrity(format!(
+                "pinned project manifest `{pm_path}` has wrong role {:?} (expected ProjectManifest)",
+                pm_rec.role
+            )));
+        }
+        if let Some(ref pm_sha) = manifest.project_manifest_sha256 {
+            if pm_sha != &pm_rec.sha256 {
+                return Err(IncrementalError::Integrity(format!(
+                    "project_manifest_sha256 `{pm_sha}` disagrees with pinned file `{}`",
+                    pm_rec.sha256
+                )));
+            }
+        }
+    }
 
     // 4. Verify every pinned file inside the bundle directory (if directory bundle).
-    let mut verified_files = 0usize;
+    let mut verified_files_set: BTreeSet<String> = BTreeSet::new();
     let mut bundled_sources: Vec<String> = Vec::new();
     let mut bundled_header_digests: BTreeMap<String, String> = BTreeMap::new();
 
@@ -944,6 +1002,7 @@ pub fn replay_bundle(
                     )));
                 }
             }
+            verified_files_set.insert(relpath.clone());
         }
 
         match rec.role {
@@ -956,7 +1015,6 @@ pub fn replay_bundle(
             }
             _ => {}
         }
-        verified_files += 1;
     }
 
     // 5. Optional live `--verify-against-source <dir>` verification.
@@ -987,6 +1045,34 @@ pub fn replay_bundle(
                     rec.role, rec.sha256
                 )));
             }
+            if rec.role == BundledFileRole::BoundaryRegistry {
+                let text = String::from_utf8(live_bytes).map_err(|e| {
+                    IncrementalError::Integrity(format!(
+                        "live boundary registry `{relpath}` is not UTF-8: {e}"
+                    ))
+                })?;
+                let reg = if relpath.ends_with(".toml") {
+                    parse_registry_toml(&text)?
+                } else {
+                    parse_registry_json(&text)?
+                };
+                validate_registry(&reg, source_root, false)?;
+                let reg_sha = registry_digest(&reg)?;
+                if reg_sha != manifest.boundary_registry_sha256 {
+                    return Err(IncrementalError::Integrity(format!(
+                        "live boundary registry digest `{reg_sha}` disagrees with manifest `{}`",
+                        manifest.boundary_registry_sha256
+                    )));
+                }
+                if reg.entries.len() != manifest.boundary_entry_count {
+                    return Err(IncrementalError::Integrity(format!(
+                        "live boundary registry entry count {} disagrees with manifest {}",
+                        reg.entries.len(),
+                        manifest.boundary_entry_count
+                    )));
+                }
+            }
+            verified_files_set.insert(relpath.clone());
         }
 
         // Re-trace transitive #include closure of every bundled source file against live source_root
@@ -1018,6 +1104,8 @@ pub fn replay_bundle(
         }
         verified_against_source = true;
     }
+
+    let verified_files = verified_files_set.len();
 
     // 6. Validate profiles and block cross-profile configuration swaps.
     if manifest.profiles.is_empty() {
@@ -1054,18 +1142,19 @@ pub fn replay_bundle(
         }
     }
 
-    // 7. Validate EVERY target verdict (digests, stage separation, #219 boundary
+    // 7. Validate EVERY target verdict (digests, proof_input_key recomputation,
+    //    mandatory pinned source/sidecar files, stage separation, #219 boundary
     //    non-promotion, progress separation, and required check receipts).
     let mut seen_pt = BTreeSet::new();
     let mut checked_by_profile: BTreeMap<String, usize> = BTreeMap::new();
 
     for t in &manifest.targets {
-        if !manifest.profiles.contains_key(&t.profile_id) {
-            return Err(IncrementalError::Integrity(format!(
+        let pcfg = manifest.profiles.get(&t.profile_id).ok_or_else(|| {
+            IncrementalError::Integrity(format!(
                 "target `{}` references undeclared profile `{}`",
                 t.target_id, t.profile_id
-            )));
-        }
+            ))
+        })?;
         if !seen_pt.insert((t.profile_id.clone(), t.target_id.clone())) {
             return Err(IncrementalError::Integrity(format!(
                 "duplicate target verdict ({}, {}) in replay bundle",
@@ -1082,25 +1171,78 @@ pub fn replay_bundle(
             )));
         }
 
+        // Validate and RECOMPUTE proof_input_key fail-closed!
         parse_proof_input_key_hex(&t.proof_input_key)?;
-        t.progress.validate()?;
-
-        // Check pinned file consistency when source/sidecar are listed in files
-        if let Some(src_rec) = manifest.files.get(&t.source_file) {
-            if src_rec.sha256 != t.source_sha256 {
-                return Err(IncrementalError::Integrity(format!(
-                    "target `{}` source_sha256 disagrees with pinned file `{}`",
-                    t.target_id, t.source_file
-                )));
-            }
+        let expected_key = CacheKeyInputs {
+            profile_id: t.profile_id.clone(),
+            profile_configuration_fingerprint: pcfg.configuration_fingerprint.clone(),
+            target_id: t.target_id.clone(),
+            qualified_name: t.qualified_name.clone(),
+            strategy: manifest.strategy.clone(),
+            proof_scope: manifest.proof_scope,
+            source_sha256: t.source_sha256.clone(),
+            sidecar_sha256: t.sidecar_sha256.clone(),
+            transitive_headers_sha256: t.transitive_headers_sha256.clone(),
+            dependency_fingerprint: t.dependency_fingerprint.clone(),
+            boundary_registry_sha256: manifest.boundary_registry_sha256.clone(),
+            toolchain_digest: manifest.toolchain.toolkit_digest.clone(),
+            theorem_digest: t.theorem_digest.clone(),
+            assumptions: t.assumptions.clone(),
+            progress_premises: t.progress.premises.clone(),
         }
-        if let Some(sc_rec) = manifest.files.get(&t.sidecar_file) {
-            if sc_rec.sha256 != t.sidecar_sha256 {
-                return Err(IncrementalError::Integrity(format!(
-                    "target `{}` sidecar_sha256 disagrees with pinned file `{}`",
-                    t.target_id, t.sidecar_file
-                )));
-            }
+        .compute_key()?;
+        if t.proof_input_key != expected_key {
+            return Err(IncrementalError::Integrity(format!(
+                "target ({}, {}) proof_input_key `{}` != recomputed `{expected_key}`",
+                t.profile_id, t.target_id, t.proof_input_key
+            )));
+        }
+
+        t.progress.validate()?;
+        if t.progress.outcome == ProofStatus::Proved {
+            return Err(IncrementalError::Replay(format!(
+                "target ({}, {}) progress.outcome cannot claim unconditional `proved`",
+                t.profile_id, t.target_id
+            )));
+        }
+
+        // Require every target's source_file and sidecar_file to be pinned in manifest.files with exact roles & digests!
+        let src_rec = manifest.files.get(&t.source_file).ok_or_else(|| {
+            IncrementalError::Integrity(format!(
+                "manifest.files is missing source_file `{}` referenced by target `{}`",
+                t.source_file, t.target_id
+            ))
+        })?;
+        if src_rec.role != BundledFileRole::Source {
+            return Err(IncrementalError::Integrity(format!(
+                "pinned source `{}` for target `{}` has wrong role {:?} (expected Source)",
+                t.source_file, t.target_id, src_rec.role
+            )));
+        }
+        if src_rec.sha256 != t.source_sha256 {
+            return Err(IncrementalError::Integrity(format!(
+                "target `{}` source_sha256 disagrees with pinned file `{}`",
+                t.target_id, t.source_file
+            )));
+        }
+
+        let sc_rec = manifest.files.get(&t.sidecar_file).ok_or_else(|| {
+            IncrementalError::Integrity(format!(
+                "manifest.files is missing sidecar_file `{}` referenced by target `{}`",
+                t.sidecar_file, t.target_id
+            ))
+        })?;
+        if sc_rec.role != BundledFileRole::Sidecar {
+            return Err(IncrementalError::Integrity(format!(
+                "pinned sidecar `{}` for target `{}` has wrong role {:?} (expected Sidecar)",
+                t.sidecar_file, t.target_id, sc_rec.role
+            )));
+        }
+        if sc_rec.sha256 != t.sidecar_sha256 {
+            return Err(IncrementalError::Integrity(format!(
+                "target `{}` sidecar_sha256 disagrees with pinned file `{}`",
+                t.target_id, t.sidecar_file
+            )));
         }
 
         // Stage separation: Pending annotations NEVER claim Proved/Conditional.
@@ -1140,6 +1282,17 @@ pub fn replay_bundle(
         }
     }
 
+    // Enforce exact per-profile checked_targets accounting for EVERY profile!
+    for (pid, pcfg) in &manifest.profiles {
+        let actual_checked = checked_by_profile.get(pid).copied().unwrap_or(0);
+        if pcfg.checked_targets != actual_checked {
+            return Err(IncrementalError::Integrity(format!(
+                "profile `{pid}` checked_targets ({}) disagrees with actual checked targets ({actual_checked})",
+                pcfg.checked_targets
+            )));
+        }
+    }
+
     // 8. Top-level overall_verdict soundness invariants.
     if manifest.proof_scope == ProofScope::SourceContracts
         && matches!(manifest.overall_verdict, ProofStatus::Proved | ProofStatus::Conditional)
@@ -1169,6 +1322,35 @@ pub fn replay_bundle(
                 return Err(IncrementalError::Replay(format!(
                     "vacuous profile verdict rejected: profile `{pid}` has checked_targets=0 while overall_verdict is `{}`",
                     manifest.overall_verdict
+                )));
+            }
+        }
+        // Every target MUST be Ready and passing (`Proved` or `Conditional`) for a passing overall_verdict!
+        for t in &manifest.targets {
+            if t.annotation_status != AnnotationStatus::Ready
+                || !matches!(t.outcome, ProofStatus::Proved | ProofStatus::Conditional)
+            {
+                return Err(IncrementalError::Replay(format!(
+                    "overall_verdict `{}` contradicted by target ({}, {}) with annotation_status=`{}` and outcome=`{}`",
+                    manifest.overall_verdict,
+                    t.profile_id,
+                    t.target_id,
+                    t.annotation_status,
+                    t.outcome
+                )));
+            }
+            if manifest.overall_verdict == ProofStatus::Proved
+                && (t.outcome != ProofStatus::Proved
+                    || !t.assumptions.is_empty()
+                    || !t.matched_boundaries.is_empty())
+            {
+                return Err(IncrementalError::Replay(format!(
+                    "overall_verdict `proved` contradicted by target ({}, {}) with outcome=`{}`, assumptions={}, matched_boundaries={}",
+                    t.profile_id,
+                    t.target_id,
+                    t.outcome,
+                    t.assumptions.len(),
+                    t.matched_boundaries.len()
                 )));
             }
         }
@@ -1224,6 +1406,21 @@ pub fn compare_clean_and_incremental(
             incremental_value: incremental.strategy.clone(),
         });
     }
+    if clean.source_revision != incremental.source_revision {
+        mismatches.push(EquivalenceMismatch {
+            field: "source_revision".to_string(),
+            profile_id: None,
+            target_id: None,
+            clean_value: clean
+                .source_revision
+                .clone()
+                .unwrap_or_else(|| "<none>".to_string()),
+            incremental_value: incremental
+                .source_revision
+                .clone()
+                .unwrap_or_else(|| "<none>".to_string()),
+        });
+    }
     if clean.boundary_registry_sha256 != incremental.boundary_registry_sha256 {
         mismatches.push(EquivalenceMismatch {
             field: "boundary_registry_sha256".to_string(),
@@ -1231,6 +1428,24 @@ pub fn compare_clean_and_incremental(
             target_id: None,
             clean_value: clean.boundary_registry_sha256.clone(),
             incremental_value: incremental.boundary_registry_sha256.clone(),
+        });
+    }
+    if clean.boundary_entry_count != incremental.boundary_entry_count {
+        mismatches.push(EquivalenceMismatch {
+            field: "boundary_entry_count".to_string(),
+            profile_id: None,
+            target_id: None,
+            clean_value: clean.boundary_entry_count.to_string(),
+            incremental_value: incremental.boundary_entry_count.to_string(),
+        });
+    }
+    if clean.files != incremental.files {
+        mismatches.push(EquivalenceMismatch {
+            field: "files".to_string(),
+            profile_id: None,
+            target_id: None,
+            clean_value: canonical_json_sha256(&clean.files)?,
+            incremental_value: canonical_json_sha256(&incremental.files)?,
         });
     }
     if clean.toolchain.toolkit_digest != incremental.toolchain.toolkit_digest {
@@ -1302,17 +1517,27 @@ pub fn compare_clean_and_incremental(
         }
     }
 
-    // Compare target sets and every per-target verdict field.
-    let clean_map: BTreeMap<(&str, &str), &BundledTargetVerdict> = clean
-        .targets
-        .iter()
-        .map(|t| ((t.profile_id.as_str(), t.target_id.as_str()), t))
-        .collect();
-    let inc_map: BTreeMap<(&str, &str), &BundledTargetVerdict> = incremental
-        .targets
-        .iter()
-        .map(|t| ((t.profile_id.as_str(), t.target_id.as_str()), t))
-        .collect();
+    // Compare target sets and every per-target verdict field (rejecting duplicates fail-closed!).
+    let mut clean_map: BTreeMap<(&str, &str), &BundledTargetVerdict> = BTreeMap::new();
+    for t in &clean.targets {
+        let key = (t.profile_id.as_str(), t.target_id.as_str());
+        if clean_map.insert(key, t).is_some() {
+            return Err(IncrementalError::Integrity(format!(
+                "duplicate target ({}, {}) in clean replay bundle",
+                t.profile_id, t.target_id
+            )));
+        }
+    }
+    let mut inc_map: BTreeMap<(&str, &str), &BundledTargetVerdict> = BTreeMap::new();
+    for t in &incremental.targets {
+        let key = (t.profile_id.as_str(), t.target_id.as_str());
+        if inc_map.insert(key, t).is_some() {
+            return Err(IncrementalError::Integrity(format!(
+                "duplicate target ({}, {}) in incremental replay bundle",
+                t.profile_id, t.target_id
+            )));
+        }
+    }
 
     let all_keys: BTreeSet<(&str, &str)> = clean_map
         .keys()
@@ -1387,6 +1612,15 @@ pub fn compare_clean_and_incremental(
                         target_id: Some(tid.to_string()),
                         clean_value: serde_json::to_string(&ct.generated_inputs)?,
                         incremental_value: serde_json::to_string(&it.generated_inputs)?,
+                    });
+                }
+                if ct.checks != it.checks {
+                    mismatches.push(EquivalenceMismatch {
+                        field: "target.checks".to_string(),
+                        profile_id: Some(pid.to_string()),
+                        target_id: Some(tid.to_string()),
+                        clean_value: serde_json::to_string(&ct.checks)?,
+                        incremental_value: serde_json::to_string(&it.checks)?,
                     });
                 }
                 if ct.target_sha256 != it.target_sha256 {

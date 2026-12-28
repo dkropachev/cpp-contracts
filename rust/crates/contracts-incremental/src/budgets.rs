@@ -168,7 +168,9 @@ impl PhaseTelemetry {
                 "elapsed_ms must be finite and non-negative (got {elapsed_ms})"
             )));
         }
-        let total = cache_hits + cache_misses;
+        let total = cache_hits.checked_add(cache_misses).ok_or_else(|| {
+            IncrementalError::Validation("cache_hits + cache_misses overflowed u64".to_string())
+        })?;
         let hit_rate = if total > 0 {
             ((cache_hits as f64 / total as f64) * 1_000_000.0).round() / 1_000_000.0
         } else {
@@ -296,7 +298,12 @@ impl BudgetAccumulator {
         m: &PhaseTelemetry,
         max_elapsed: f64,
         max_peak_memory_kib: u64,
-    ) -> (u64, u64, f64) {
+    ) -> Result<(u64, u64, f64), IncrementalError> {
+        let total = m.cache_hits.checked_add(m.cache_misses).ok_or_else(|| {
+            IncrementalError::Validation(format!(
+                "{phase}: cache_hits + cache_misses overflowed u64"
+            ))
+        })?;
         if m.reverified_targets != m.cache_misses {
             self.record(
                 phase,
@@ -333,13 +340,12 @@ impl BudgetAccumulator {
                 "exceeded peak memory budget"
             },
         );
-        let total = m.cache_hits + m.cache_misses;
         let computed_hit_rate = if total > 0 {
             ((m.cache_hits as f64 / total as f64) * 1_000_000.0).round() / 1_000_000.0
         } else {
             0.0
         };
-        (m.cache_hits, m.cache_misses, computed_hit_rate)
+        Ok((m.cache_hits, m.cache_misses, computed_hit_rate))
     }
 }
 
@@ -369,7 +375,7 @@ pub fn evaluate_budgets(
         cold,
         thresholds.max_cold_elapsed_ms,
         thresholds.max_peak_memory_kib,
-    );
+    )?;
     let baseline_ok = cold_misses >= 1 && cold_hits == 0;
     acc.record(
         "cold",
@@ -392,9 +398,12 @@ pub fn evaluate_budgets(
             w,
             thresholds.max_warm_elapsed_ms,
             thresholds.max_peak_memory_kib,
-        );
+        )?;
+        let total_w = w_hits.checked_add(w_misses).ok_or_else(|| {
+            IncrementalError::Validation("warm: cache_hits + cache_misses overflowed u64".to_string())
+        })?;
         warm_hit_rate = Some(w_rate);
-        let ok = (w_hits + w_misses) > 0 && w_rate >= thresholds.min_warm_cache_hit_rate;
+        let ok = total_w > 0 && w_rate >= thresholds.min_warm_cache_hit_rate;
         acc.record(
             "warm",
             "cache_hit_rate",
@@ -418,8 +427,12 @@ pub fn evaluate_budgets(
             inc,
             thresholds.max_incremental_elapsed_ms,
             thresholds.max_peak_memory_kib,
-        );
-        let total_inc = i_hits + i_misses;
+        )?;
+        let total_inc = i_hits.checked_add(i_misses).ok_or_else(|| {
+            IncrementalError::Validation(
+                "incremental: cache_hits + cache_misses overflowed u64".to_string(),
+            )
+        })?;
         let rev_ratio = if total_inc > 0 {
             ((i_misses as f64 / total_inc as f64) * 1_000_000.0).round() / 1_000_000.0
         } else {
@@ -479,5 +492,82 @@ pub fn evaluate_budgets(
         },
         checks,
         violations,
+    })
+}
+
+/// Evaluate an incremental-only pass (e.g., when only an incremental bundle with warm hits
+/// is supplied) without fabricating a synthetic cold pass.
+pub fn evaluate_incremental_only_budget(
+    incremental: &PhaseTelemetry,
+    thresholds: &BudgetThresholds,
+) -> Result<BudgetEvaluation, IncrementalError> {
+    thresholds.validate()?;
+    incremental.validate("incremental")?;
+
+    let mut acc = BudgetAccumulator::default();
+    let (i_hits, i_misses, i_rate) = acc.check_common(
+        "incremental",
+        incremental,
+        thresholds.max_incremental_elapsed_ms,
+        thresholds.max_peak_memory_kib,
+    )?;
+    let total_inc = i_hits.checked_add(i_misses).ok_or_else(|| {
+        IncrementalError::Validation(
+            "incremental: cache_hits + cache_misses overflowed u64".to_string(),
+        )
+    })?;
+    let rev_ratio = if total_inc > 0 {
+        ((i_misses as f64 / total_inc as f64) * 1_000_000.0).round() / 1_000_000.0
+    } else {
+        1.0
+    };
+
+    let ok_hit = total_inc > 0 && i_rate >= thresholds.min_incremental_cache_hit_rate;
+    acc.record(
+        "incremental",
+        "cache_hit_rate",
+        format!("{i_rate:.6}"),
+        format!("{:.6}", thresholds.min_incremental_cache_hit_rate),
+        ok_hit,
+        if ok_hit {
+            "incremental cache reuse meets budget"
+        } else if incremental.broadened_to_full {
+            "incremental cache hit rate regressed (broadened to full profile)"
+        } else {
+            "incremental cache hit rate regressed below budget"
+        },
+    );
+
+    let ok_rev = total_inc > 0 && rev_ratio <= thresholds.max_incremental_reverified_ratio;
+    acc.record(
+        "incremental",
+        "reverified_ratio",
+        format!("{rev_ratio:.6}"),
+        format!("{:.6}", thresholds.max_incremental_reverified_ratio),
+        ok_rev,
+        if ok_rev {
+            "incremental re-verification scope within budget"
+        } else {
+            "incremental re-verified target ratio exceeded budget"
+        },
+    );
+
+    let passed = acc.violations.is_empty();
+    Ok(BudgetEvaluation {
+        schema_version: BUDGET_SCHEMA_VERSION,
+        kind: BUDGET_REPORT_KIND.to_string(),
+        status: if passed { "passed" } else { "failed" }.to_string(),
+        passed,
+        thresholds: thresholds.clone(),
+        summary: BudgetSummary {
+            cold_elapsed_ms: 0.0,
+            warm_elapsed_ms: None,
+            incremental_elapsed_ms: Some(incremental.elapsed_ms),
+            warm_cache_hit_rate: None,
+            incremental_cache_hit_rate: Some(i_rate),
+            incremental_reverified_ratio: Some(rev_ratio),
+        },
+        checks: acc.checks,
+        violations: acc.violations,
     })
 }

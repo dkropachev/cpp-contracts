@@ -901,3 +901,443 @@ fn budget_thresholds_and_telemetry_validation_fail_closed() {
     // Keep unused import check satisfied
     let _ = canonical_json_sha256(&json!({"ok": true})).unwrap();
 }
+
+#[test]
+fn review_cycle1_findings_1_2_3_4_9_11_12_regressions() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    write_demo_repo(&repo);
+
+    // Build a valid full-scope bundle directory first
+    let mut profiles = BTreeMap::new();
+    profiles.insert(
+        "c++23-dev".to_string(),
+        json!({ "profile_id": "c++23-dev", "std": "c++23", "mode": "dev" }),
+    );
+    let base_cfg = IncrementalPassConfig {
+        repo_root: repo.clone(),
+        cache_dir: tmp.path().join("cache"),
+        bundle_out_dir: tmp.path().join("bundle-valid"),
+        selected_sources: vec![
+            "include/demo/base.hh".to_string(),
+            "include/demo/consumer.hh".to_string(),
+        ],
+        include_dirs: vec!["include".to_string()],
+        profiles: profiles.clone(),
+        boundary_registry_relpath: "contracts/boundaries.toml".to_string(),
+        validate_boundary_paths: true,
+        strategy: "async".to_string(),
+        proof_scope: ProofScope::Full,
+        toolchain: demo_toolchain(),
+        source_revision: Some("a".repeat(40)),
+        source_dirty: false,
+        progress_premises: DEFAULT_PROGRESS_PREMISES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        incomplete_closure_targets: BTreeSet::new(),
+    };
+    let clean = run_incremental_pass(&base_cfg, full_scope_passing_checker).unwrap();
+
+    // --- Finding 1: mandatory files/roles, strict bare-JSON rejection, verified_files=0 on bare JSON ---
+    // 1a. Bare bundle.json under strict=true is rejected
+    let bare_path = tmp.path().join("bare-bundle.json");
+    atomic_write_json(&bare_path, &clean.manifest).unwrap();
+    assert!(matches!(
+        replay_bundle(
+            &bare_path,
+            &ReplayOptions {
+                strict: true,
+                ..Default::default()
+            }
+        ),
+        Err(IncrementalError::Integrity(_))
+    ));
+    // 1b. Bare bundle.json under strict=false without verify_against_source reports verified_files == 0!
+    let bare_rep = replay_bundle(&bare_path, &ReplayOptions::default()).unwrap();
+    assert_eq!(bare_rep.verified_files, 0);
+
+    // 1c. Dropping boundary_registry_path from manifest.files fails closed!
+    let mut missing_reg = clean.manifest.clone();
+    missing_reg.files.remove(&missing_reg.boundary_registry_path.clone());
+    missing_reg.seal().unwrap();
+    let missing_reg_path = tmp.path().join("missing-reg.json");
+    atomic_write_json(&missing_reg_path, &missing_reg).unwrap();
+    assert!(matches!(
+        replay_bundle(&missing_reg_path, &ReplayOptions::default()),
+        Err(IncrementalError::Integrity(_))
+    ));
+
+    // 1d. Dropping a target's source_file from manifest.files fails closed!
+    let mut missing_src = clean.manifest.clone();
+    let first_src = missing_src.targets[0].source_file.clone();
+    missing_src.files.remove(&first_src);
+    missing_src.seal().unwrap();
+    let missing_src_path = tmp.path().join("missing-src.json");
+    atomic_write_json(&missing_src_path, &missing_src).unwrap();
+    assert!(matches!(
+        replay_bundle(&missing_src_path, &ReplayOptions::default()),
+        Err(IncrementalError::Integrity(_))
+    ));
+
+    // --- Finding 2: overall_verdict contradiction, checked_targets mismatch, tampered proof_input_key, progress.outcome=Proved ---
+    // 2a. overall_verdict=Conditional contradicted by an Unproved target
+    let mut bad_overall = clean.manifest.clone();
+    bad_overall.targets[0].outcome = ProofStatus::Unproved;
+    bad_overall.profiles.get_mut("c++23-dev").unwrap().checked_targets -= 1;
+    bad_overall.seal().unwrap();
+    let bad_overall_path = tmp.path().join("bad-overall.json");
+    atomic_write_json(&bad_overall_path, &bad_overall).unwrap();
+    assert!(matches!(
+        replay_bundle(&bad_overall_path, &ReplayOptions::default()),
+        Err(IncrementalError::Replay(_))
+    ));
+
+    // 2b. checked_targets mismatch against actual checked target count
+    let mut bad_checked_cnt = clean.manifest.clone();
+    bad_checked_cnt.profiles.get_mut("c++23-dev").unwrap().checked_targets = 99;
+    bad_checked_cnt.seal().unwrap();
+    let bad_cnt_path = tmp.path().join("bad-cnt.json");
+    atomic_write_json(&bad_cnt_path, &bad_checked_cnt).unwrap();
+    assert!(matches!(
+        replay_bundle(&bad_cnt_path, &ReplayOptions::default()),
+        Err(IncrementalError::Integrity(_))
+    ));
+
+    // 2c. Tampered proof_input_key (valid hex format, re-sealed) fails recomputation!
+    let mut bad_pik = clean.manifest.clone();
+    bad_pik.targets[0].proof_input_key = format!("pik:v1:{}", "0".repeat(64));
+    bad_pik.seal().unwrap();
+    let bad_pik_path = tmp.path().join("bad-pik.json");
+    atomic_write_json(&bad_pik_path, &bad_pik).unwrap();
+    assert!(matches!(
+        replay_bundle(&bad_pik_path, &ReplayOptions::default()),
+        Err(IncrementalError::Integrity(_))
+    ));
+
+    // 2d. progress.outcome == ProofStatus::Proved rejected fail-closed!
+    let mut bad_prog_outcome = clean.manifest.clone();
+    bad_prog_outcome.progress.outcome = ProofStatus::Proved;
+    bad_prog_outcome.seal().unwrap();
+    let bad_po_path = tmp.path().join("bad-prog-outcome.json");
+    atomic_write_json(&bad_po_path, &bad_prog_outcome).unwrap();
+    assert!(matches!(
+        replay_bundle(&bad_po_path, &ReplayOptions::default()),
+        Err(IncrementalError::Replay(_))
+    ));
+
+    // --- Finding 3: path traversal in replay-bundle.json inside run dir & symlinked source_root ---
+    let mut run_trav = RunManager::create_fresh(&repo, "verify").unwrap();
+    let mut trav_manifest = clean.manifest.clone();
+    trav_manifest
+        .files
+        .values_mut()
+        .next()
+        .unwrap()
+        .bundle_relpath = "../escape.txt".to_string();
+    run_trav
+        .add_artifact("replay-bundle.json", &trav_manifest)
+        .unwrap();
+    run_trav.finish(ExitCode::Pass).unwrap();
+    let trav_out = tmp.path().join("export-trav");
+    assert!(export_replay_bundle_from_run(run_trav.directory(), &trav_out, Some(&repo)).is_err());
+
+    #[cfg(unix)]
+    {
+        let sym_src_root = tmp.path().join("sym-src-root");
+        symlink(&repo, &sym_src_root).unwrap();
+        let sym_out = tmp.path().join("export-sym-root");
+        assert!(
+            export_replay_bundle_from_run(run_trav.directory(), &sym_out, Some(&sym_src_root))
+                .is_err()
+        );
+    }
+
+    // --- Finding 4: check receipts reject violated selected_verdict, failing extra checks, empty obligations, progress=Proved ---
+    let key_in = CacheKeyInputs {
+        profile_id: "c++23-dev".to_string(),
+        profile_configuration_fingerprint: "1".repeat(64),
+        target_id: "clang:demo::chk".to_string(),
+        qualified_name: "demo::chk".to_string(),
+        strategy: "async".to_string(),
+        proof_scope: ProofScope::Full,
+        source_sha256: "2".repeat(64),
+        sidecar_sha256: "3".repeat(64),
+        transitive_headers_sha256: "4".repeat(64),
+        dependency_fingerprint: "5".repeat(64),
+        boundary_registry_sha256: "6".repeat(64),
+        toolchain_digest: "7".repeat(64),
+        theorem_digest: "8".repeat(64),
+        assumptions: vec![],
+        progress_premises: vec!["scheduler:fair".to_string()],
+    };
+    let make_full_checks = |verdict: &str, extra_status: Option<&str>| {
+        let mut checks = BTreeMap::new();
+        checks.insert(
+            "source_to_model".to_string(),
+            CheckReceipt {
+                status: "checked".to_string(),
+                log_sha256: None,
+                selected_verdict: None,
+                retained_artifacts: None,
+            },
+        );
+        checks.insert(
+            "source_contract".to_string(),
+            CheckReceipt {
+                status: "checked".to_string(),
+                log_sha256: None,
+                selected_verdict: None,
+                retained_artifacts: None,
+            },
+        );
+        checks.insert(
+            "source_contract_kernel".to_string(),
+            CheckReceipt {
+                status: "checked".to_string(),
+                log_sha256: Some("9".repeat(64)),
+                selected_verdict: None,
+                retained_artifacts: None,
+            },
+        );
+        let mut ret = BTreeMap::new();
+        ret.insert("checked-artifacts/checked".to_string(), "a".repeat(64));
+        ret.insert("checked-artifacts/checked.verdict".to_string(), "a".repeat(64));
+        ret.insert("checked-artifacts/checked.theorem".to_string(), "b".repeat(64));
+        checks.insert(
+            "ir_to_rattle_mir".to_string(),
+            CheckReceipt {
+                status: "checked".to_string(),
+                log_sha256: None,
+                selected_verdict: Some(verdict.to_string()),
+                retained_artifacts: Some(ret),
+            },
+        );
+        checks.insert(
+            "backend_action_graph".to_string(),
+            CheckReceipt {
+                status: "checked".to_string(),
+                log_sha256: None,
+                selected_verdict: Some(verdict.to_string()),
+                retained_artifacts: None,
+            },
+        );
+        if let Some(st) = extra_status {
+            checks.insert(
+                "extra_obligation".to_string(),
+                CheckReceipt {
+                    status: st.to_string(),
+                    log_sha256: None,
+                    selected_verdict: None,
+                    retained_artifacts: None,
+                },
+            );
+        }
+        checks
+    };
+    let mut obls = BTreeMap::new();
+    obls.insert("source_contract".to_string(), "demo.hh.contracts.hpp".to_string());
+    let ok_prog = ProgressRecord {
+        outcome: ProofStatus::Unproved,
+        discharged_by_safety: false,
+        premises: vec!["scheduler:fair".to_string()],
+    };
+    // 4a. selected_verdict = "violated" rejected for Conditional outcome
+    assert!(CacheEntry::build(
+        &key_in,
+        AnnotationStatus::Ready,
+        ProofStatus::Conditional,
+        ok_prog.clone(),
+        make_full_checks("violated", None),
+        obls.clone(),
+        BTreeMap::new(),
+    )
+    .is_err());
+    // 4b. extra check with status="failed" rejected
+    assert!(CacheEntry::build(
+        &key_in,
+        AnnotationStatus::Ready,
+        ProofStatus::Conditional,
+        ok_prog.clone(),
+        make_full_checks("conditional", Some("failed")),
+        obls.clone(),
+        BTreeMap::new(),
+    )
+    .is_err());
+    // 4c. empty obligation value rejected
+    let mut bad_obls = BTreeMap::new();
+    bad_obls.insert("source_contract".to_string(), "   ".to_string());
+    assert!(CacheEntry::build(
+        &key_in,
+        AnnotationStatus::Ready,
+        ProofStatus::Conditional,
+        ok_prog.clone(),
+        make_full_checks("conditional", None),
+        bad_obls,
+        BTreeMap::new(),
+    )
+    .is_err());
+    // 4d. progress.outcome == Proved rejected in CacheEntry
+    let mut bad_cache_prog = ok_prog.clone();
+    bad_cache_prog.outcome = ProofStatus::Proved;
+    assert!(CacheEntry::build(
+        &key_in,
+        AnnotationStatus::Ready,
+        ProofStatus::Conditional,
+        bad_cache_prog,
+        make_full_checks("conditional", None),
+        obls,
+        BTreeMap::new(),
+    )
+    .is_err());
+
+    // --- Finding 9: cache/bundle disjointness via non-existent subpath & symlinked contracts.toml ---
+    let mut overlap_cfg = base_cfg.clone();
+    overlap_cfg.bundle_out_dir = overlap_cfg.cache_dir.join("nested").join("bundle");
+    assert!(matches!(
+        run_incremental_pass(&overlap_cfg, full_scope_passing_checker),
+        Err(IncrementalError::Integrity(_))
+    ));
+
+    #[cfg(unix)]
+    {
+        let repo_sym_cfg = tmp.path().join("repo-sym-cfg");
+        fs::create_dir_all(&repo_sym_cfg).unwrap();
+        write_demo_repo(&repo_sym_cfg);
+        let outside_toml = tmp.path().join("outside.toml");
+        fs::write(&outside_toml, "schema_version = 1\n").unwrap();
+        symlink(&outside_toml, repo_sym_cfg.join("contracts.toml")).unwrap();
+        let mut sym_cfg = base_cfg.clone();
+        sym_cfg.repo_root = repo_sym_cfg;
+        sym_cfg.cache_dir = tmp.path().join("cache-sym");
+        sym_cfg.bundle_out_dir = tmp.path().join("bundle-sym");
+        assert!(
+            run_incremental_pass(&sym_cfg, full_scope_passing_checker).is_err(),
+            "symlinked contracts.toml must fail closed instead of being swallowed"
+        );
+    }
+
+    // --- Finding 11: C++14 digit separator, template calls, arrow calls, non-anchor cross-header select_affected_targets ---
+    let repo_w = tmp.path().join("repo-widen");
+    fs::create_dir_all(repo_w.join("include/w")).unwrap();
+    write_minimal_boundary_registry(&repo_w);
+    let h_src = "#pragma once\nnamespace w {\nclass box {\npublic:\n    template <typename T> int tpl_helper(T x) { return x; }\n    int inner_fn() { return 1; }\n    int caller() { int n = 1'000'000; (void)n; return this->inner_fn() + tpl_helper<int>(2); }\n};\n}\n";
+    fs::write(repo_w.join("include/w/box.hh"), h_src).unwrap();
+    let tpl_tid = "clang:1000000000000000000000000000000000000000000000000000000000000001";
+    let inner_tid = "clang:1000000000000000000000000000000000000000000000000000000000000002";
+    let caller_tid = "clang:1000000000000000000000000000000000000000000000000000000000000003";
+    let tpl_off = h_src.find("template <typename T>").unwrap() as u64;
+    let inner_off = h_src.find("int inner_fn").unwrap() as u64;
+    let caller_off = h_src.find("int caller").unwrap() as u64;
+    fs::write(
+        repo_w.join("include/w/box.hh.contracts.hpp"),
+        format!(
+            "#pragma once\n\n{}\n\n{}\n\n{}\n",
+            make_sidecar_target(
+                tpl_tid,
+                "w::box::tpl_helper",
+                "int (T)",
+                "include/w/box.hh",
+                5,
+                tpl_off,
+                "ready",
+                None,
+                &["//@ ensures true"],
+                "int tpl_helper();",
+            ),
+            make_sidecar_target(
+                inner_tid,
+                "w::box::inner_fn",
+                "int ()",
+                "include/w/box.hh",
+                6,
+                inner_off,
+                "ready",
+                None,
+                &["//@ ensures true"],
+                "int inner_fn();",
+            ),
+            make_sidecar_target(
+                caller_tid,
+                "w::box::caller",
+                "int ()",
+                "include/w/box.hh",
+                7,
+                caller_off,
+                "ready",
+                None,
+                &["//@ requires this->inner_fn() > 0"],
+                "int caller();",
+            ),
+        ),
+    )
+    .unwrap();
+    let c_src = "#pragma once\n#include \"w/box.hh\"\nnamespace w { inline int use_box() { return 0; } }\n";
+    fs::write(repo_w.join("include/w/use.hh"), c_src).unwrap();
+    let use_tid = "clang:1000000000000000000000000000000000000000000000000000000000000004";
+    fs::write(
+        repo_w.join("include/w/use.hh.contracts.hpp"),
+        format!(
+            "#pragma once\n\n{}\n",
+            make_sidecar_target(
+                use_tid,
+                "w::use_box",
+                "int ()",
+                "include/w/use.hh",
+                3,
+                c_src.find("inline int use_box").unwrap() as u64,
+                "ready",
+                None,
+                &["//@ ensures true"],
+                "int use_box();",
+            )
+        ),
+    )
+    .unwrap();
+    let wg = compute_profile_dependencies(
+        &repo_w,
+        &["include/w/box.hh".to_string(), "include/w/use.hh".to_string()],
+        &["c++23-dev".to_string()],
+        &["include".to_string()],
+        &BTreeSet::new(),
+    )
+    .unwrap();
+    let g_dev = &wg["c++23-dev"];
+    // caller() must depend on BOTH tpl_helper<int> AND this->inner_fn() despite 1'000'000 digit separator!
+    assert!(
+        g_dev.forward[caller_tid].contains(&tpl_tid.to_string()),
+        "template call after digit separator must be widened: {:?}",
+        g_dev.forward[caller_tid]
+    );
+    assert!(
+        g_dev.forward[caller_tid].contains(&inner_tid.to_string()),
+        "this->inner_fn() must be widened: {:?}",
+        g_dev.forward[caller_tid]
+    );
+    // Changing non-anchor tpl_tid in box.hh must widen to use_box in use.hh via transitive_selected_includes!
+    let mut changed_non_anchor = BTreeSet::new();
+    changed_non_anchor.insert(tpl_tid.to_string());
+    let aff_cross = select_affected_targets(g_dev, &changed_non_anchor);
+    assert!(
+        aff_cross.contains(use_tid),
+        "non-anchor target change in included header must widen to consumer: {aff_cross:?}"
+    );
+
+    // --- Finding 12: u64 overflow in budgets & duplicate targets / extra fields in compare_clean_and_incremental ---
+    assert!(PhaseTelemetry::from_measured(1.0, 100, u64::MAX, 1, false).is_err());
+
+    let mut dup_inc = clean.manifest.clone();
+    let dup_target = dup_inc.targets[0].clone();
+    dup_inc.targets.push(dup_target);
+    assert!(matches!(
+        compare_clean_and_incremental(&clean.manifest, &dup_inc),
+        Err(IncrementalError::Integrity(_))
+    ));
+
+    let mut rev_diff = clean.manifest.clone();
+    rev_diff.source_revision = Some("f".repeat(40));
+    let eq_rev = compare_clean_and_incremental(&clean.manifest, &rev_diff).unwrap();
+    assert!(!eq_rev.equivalent);
+    assert!(eq_rev.mismatches.iter().any(|m| m.field == "source_revision"));
+}

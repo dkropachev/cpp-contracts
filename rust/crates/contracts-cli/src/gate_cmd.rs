@@ -5,9 +5,7 @@ use contracts_gate::{
     render_ci_markdown, render_ci_sarif, render_gate_json, render_gate_markdown,
     render_gate_sarif, render_gate_table, run_pr_ci, CoverageGateRequest, PrCiRequest,
 };
-use contracts_incremental::{
-    evaluate_budgets, load_replay_bundle, BudgetThresholds, PhaseTelemetry,
-};
+use contracts_incremental::BudgetThresholds;
 use contracts_schema::{
     atomic_write_text, discover_config, load_config, read_regular_to_string, ContractsConfig,
     ExitCode, SchemaError,
@@ -232,6 +230,7 @@ pub fn run_gate<W1: Write, W2: Write>(
         match load_profile_reports_file(pr_path) {
             Ok(parsed) => {
                 req.top_level_source_revision = parsed.source_revision;
+                req.top_level_source_dirty = parsed.source_dirty;
                 req.profile_reports = Some(parsed.profiles);
             }
             Err(e) => {
@@ -245,36 +244,8 @@ pub fn run_gate<W1: Write, W2: Write>(
         }
     }
 
-    if args.budget_check {
-        // Evaluate telemetry from clean/incremental replay bundles when provided.
-        let clean_telem: Option<PhaseTelemetry> = args
-            .clean_reference
-            .as_deref()
-            .and_then(|p| load_replay_bundle(p).ok())
-            .and_then(|(_, _, m)| m.telemetry);
-        let inc_telem: Option<PhaseTelemetry> = args
-            .incremental
-            .as_deref()
-            .and_then(|p| load_replay_bundle(p).ok())
-            .and_then(|(_, _, m)| m.telemetry);
-        if let Some(ref cold) = clean_telem {
-            match evaluate_budgets(cold, None, inc_telem.as_ref(), &budget_thresholds) {
-                Ok(ev) => req.budget_evaluation = Some(ev),
-                Err(e) => {
-                    let _ = writeln!(err, "contracts gate: budget evaluation error: {e}");
-                    return ExitCode::ToolOrIntegrityError;
-                }
-            }
-        } else if let Some(ref inc) = inc_telem {
-            match evaluate_budgets(inc, None, None, &budget_thresholds) {
-                Ok(ev) => req.budget_evaluation = Some(ev),
-                Err(e) => {
-                    let _ = writeln!(err, "contracts gate: budget evaluation error: {e}");
-                    return ExitCode::ToolOrIntegrityError;
-                }
-            }
-        }
-    }
+    req.budget_check = args.budget_check;
+    req.budget_thresholds = Some(budget_thresholds);
 
     let report = match evaluate_coverage_gate(&req) {
         Ok(r) => r,

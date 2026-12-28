@@ -16,7 +16,8 @@ use contracts_incremental::{
     PhaseTelemetry, ProofScope, ToolchainIdentity, DEFAULT_PROGRESS_PREMISES,
 };
 use contracts_schema::{
-    reject_symlink_ancestors, sha256_bytes, ExitCode, ProgressRecord, ProofStatus,
+    reject_symlink_ancestors, sha256_bytes, strict_contained_path, ExitCode, ProgressRecord,
+    ProofStatus,
 };
 use contracts_sidecar::{
     discover_and_parse_parallel, discover_sidecars, lint_sidecars, LintDiagnostic, LintOptions,
@@ -139,28 +140,57 @@ fn validate_git_ref(raw: &str, label: &str) -> Result<String, GateError> {
     Ok(trimmed.to_string())
 }
 
+fn verify_git_ref_exists(repo_root: &Path, safe_ref: &str, label: &str) -> Result<(), GateError> {
+    let output = Command::new("git")
+        .args([
+            "--no-optional-locks",
+            "-C",
+            &repo_root.display().to_string(),
+            "rev-parse",
+            "--verify",
+            &format!("{safe_ref}^{{commit}}"),
+        ])
+        .output()
+        .map_err(|source| GateError::Io {
+            path: repo_root.to_path_buf(),
+            source,
+        })?;
+    if !output.status.success() {
+        return Err(GateError::InvalidInput(format!(
+            "git {label} ref `{safe_ref}` could not be resolved: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+    Ok(())
+}
+
 fn git_changed_files(
     repo_root: &Path,
     base_ref: &str,
     head_ref: Option<&str>,
 ) -> Result<Vec<String>, GateError> {
     let safe_base = validate_git_ref(base_ref, "--base")?;
-    let mut args = vec![
-        "--no-optional-locks".to_string(),
-        "-C".to_string(),
-        repo_root.display().to_string(),
-        "diff".to_string(),
-        "--name-only".to_string(),
-    ];
-    if let Some(h) = head_ref {
+    verify_git_ref_exists(repo_root, &safe_base, "--base")?;
+    let rev_spec = if let Some(h) = head_ref {
         let safe_head = validate_git_ref(h, "--head")?;
-        args.push(format!("{safe_base}...{safe_head}"));
+        verify_git_ref_exists(repo_root, &safe_head, "--head")?;
+        format!("{safe_base}...{safe_head}")
     } else {
-        args.push(safe_base);
-    }
+        safe_base
+    };
 
     let output = Command::new("git")
-        .args(&args)
+        .args([
+            "--no-optional-locks",
+            "-C",
+            &repo_root.display().to_string(),
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            &rev_spec,
+            "--",
+        ])
         .output()
         .map_err(|source| GateError::Io {
             path: repo_root.to_path_buf(),
@@ -173,12 +203,21 @@ fn git_changed_files(
             String::from_utf8_lossy(&output.stderr).trim()
         )));
     }
-    let mut files: Vec<String> = String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .map(|l| l.replace('\\', "/"))
-        .collect();
+
+    let mut files = Vec::new();
+    for raw_entry in output.stdout.split(|b| *b == 0) {
+        if raw_entry.is_empty() {
+            continue;
+        }
+        let path_str = std::str::from_utf8(raw_entry).map_err(|e| {
+            GateError::Integrity(format!(
+                "git diff produced non-UTF-8 path (rejected fail-closed): {e}"
+            ))
+        })?;
+        if !path_str.is_empty() {
+            files.push(path_str.replace('\\', "/"));
+        }
+    }
     files.sort();
     files.dedup();
     Ok(files)
@@ -186,6 +225,37 @@ fn git_changed_files(
 
 fn load_git_blob(repo_root: &Path, git_ref: &str, relpath: &str) -> Result<Option<String>, GateError> {
     let safe_ref = validate_git_ref(git_ref, "--base")?;
+    verify_git_ref_exists(repo_root, &safe_ref, "--base")?;
+
+    // Check whether the path exists in the base tree via `git ls-tree` so missing path at
+    // base_ref is cleanly distinguished from corrupt git repo / execution errors.
+    let ls_out = Command::new("git")
+        .args([
+            "--no-optional-locks",
+            "-C",
+            &repo_root.display().to_string(),
+            "ls-tree",
+            "--name-only",
+            "-z",
+            &safe_ref,
+            "--",
+            relpath,
+        ])
+        .output()
+        .map_err(|source| GateError::Io {
+            path: repo_root.to_path_buf(),
+            source,
+        })?;
+    if !ls_out.status.success() {
+        return Err(GateError::InvalidInput(format!(
+            "git ls-tree failed for `{safe_ref}` -- `{relpath}`: {}",
+            String::from_utf8_lossy(&ls_out.stderr).trim()
+        )));
+    }
+    if ls_out.stdout.is_empty() {
+        return Ok(None);
+    }
+
     let spec = format!("{safe_ref}:{relpath}");
     let output = Command::new("git")
         .args([
@@ -201,7 +271,10 @@ fn load_git_blob(repo_root: &Path, git_ref: &str, relpath: &str) -> Result<Optio
             source,
         })?;
     if !output.status.success() {
-        return Ok(None);
+        return Err(GateError::InvalidInput(format!(
+            "git show `{spec}` failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
     }
     String::from_utf8(output.stdout)
         .map(Some)
@@ -216,7 +289,8 @@ fn discover_boundary_registry_relpath(repo_root: &Path, explicit: Option<&str>) 
         "contracts/boundaries.toml",
         "contracts/boundaries/impossible-and-trusted.json",
     ] {
-        if repo_root.join(rel).is_file() {
+        // Use symlink_metadata so symlinked default registries are discovered and rejected fail-closed!
+        if fs::symlink_metadata(repo_root.join(rel)).is_ok() {
             return Some(rel.to_string());
         }
     }
@@ -284,8 +358,7 @@ pub fn run_pr_ci(req: &PrCiRequest) -> Result<PrCiReport, GateError> {
     let mut findings: Vec<CiFinding> = Vec::new();
 
     if let Some(ref rel) = reg_rel {
-        let head_path = req.repo_root.join(rel);
-        reject_symlink_ancestors(&head_path, Some(&req.repo_root))?;
+        let head_path = strict_contained_path(&req.repo_root, rel)?;
         let (head_reg, _) = load_registry(&head_path, &req.repo_root, req.validate_boundary_paths)?;
 
         if let Some(ref base_path) = req.base_boundary_registry_path {
@@ -391,11 +464,17 @@ pub fn run_pr_ci(req: &PrCiRequest) -> Result<PrCiReport, GateError> {
         });
     }
 
-    // 6. Run incremental cache check & telemetry when widened sources & boundary registry exist.
+    // 6. Run incremental cache check & telemetry when widened sources & boundary registry exist,
+    //    skipping if sidecar parse errors were already recorded so PR CI emits structured
+    //    PrCiReport + SARIF with exit 1 instead of crashing with exit 2.
+    let has_parse_errors = lint_report
+        .diagnostics
+        .iter()
+        .any(|d| d.rule_id == "syntax/parse-error");
     let mut incremental_telemetry: Option<PhaseTelemetry> = None;
     let mut budget_evaluation: Option<BudgetEvaluation> = None;
 
-    if !widened_sources.is_empty() {
+    if !widened_sources.is_empty() && !has_parse_errors {
         if let Some(ref rel) = reg_rel {
             let tmp_holder = tempfile::TempDir::new().map_err(|source| GateError::Io {
                 path: req.repo_root.clone(),
