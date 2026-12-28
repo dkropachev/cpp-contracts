@@ -261,8 +261,9 @@ pub struct AsyncProgressSpec {
 }
 
 /// Detailed async progress report strictly enforcing safety/progress separation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+///
+/// Custom `Deserialize` fails closed if any separation or premise invariant is violated.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AsyncProgressReport {
     pub status: ProofStatus,
     pub obligation: ProgressObligationKind,
@@ -278,6 +279,43 @@ pub struct AsyncProgressReport {
     pub safety_upgraded_by_progress_assumptions: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AsyncProgressReportWire {
+    status: ProofStatus,
+    obligation: ProgressObligationKind,
+    premises: Vec<SchedulingPremise>,
+    covered_categories: Vec<PremiseCategory>,
+    missing_categories: Vec<PremiseCategory>,
+    checked: bool,
+    discharged_by_safety: bool,
+    inferred_from_safety: bool,
+    safety_upgraded_by_progress_assumptions: bool,
+}
+
+impl<'de> Deserialize<'de> for AsyncProgressReport {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = AsyncProgressReportWire::deserialize(deserializer)?;
+        let report = Self {
+            status: raw.status,
+            obligation: raw.obligation,
+            premises: raw.premises,
+            covered_categories: raw.covered_categories,
+            missing_categories: raw.missing_categories,
+            checked: raw.checked,
+            discharged_by_safety: raw.discharged_by_safety,
+            inferred_from_safety: raw.inferred_from_safety,
+            safety_upgraded_by_progress_assumptions: raw.safety_upgraded_by_progress_assumptions,
+        };
+        crate::classify::validate_async_progress_report(&report)
+            .map_err(serde::de::Error::custom)?;
+        Ok(report)
+    }
+}
+
 /// Active `#219` external or impossible trust boundary affecting a verification target.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -290,14 +328,41 @@ pub struct ActiveBoundary {
 
 /// Internal callee dependency of a verification target.
 ///
-/// `used_as_axiom` MUST ALWAYS be `false` (fail closed if `true`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// `used_as_axiom` MUST ALWAYS be `false` (fail closed on deserialization and preflight).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct InternalDependency {
     pub target_id: String,
     pub verified: bool,
-    #[serde(default)]
     pub used_as_axiom: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InternalDependencyWire {
+    target_id: String,
+    verified: bool,
+    #[serde(default)]
+    used_as_axiom: bool,
+}
+
+impl<'de> Deserialize<'de> for InternalDependency {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = InternalDependencyWire::deserialize(deserializer)?;
+        if raw.used_as_axiom {
+            return Err(serde::de::Error::custom(format!(
+                "internal dependency `{}` cannot set `used_as_axiom = true`",
+                raw.target_id
+            )));
+        }
+        Ok(Self {
+            target_id: raw.target_id,
+            verified: raw.verified,
+            used_as_axiom: false,
+        })
+    }
 }
 
 /// Structured scalar expression for `Scalar` / `PreservationScalar` obligations.
@@ -518,8 +583,8 @@ pub struct VerificationTarget {
 ///
 /// Strictly separates `annotation_status` (`AnnotationStatus`) from `proof_status`
 /// (`ProofStatus`) and safety from progress (`progress.discharged_by_safety == false`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+/// Custom `Deserialize` runs `validate_target_verdict` fail-closed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TargetVerdict {
     pub target_id: String,
     pub qualified_name: String,
@@ -537,4 +602,51 @@ pub struct TargetVerdict {
     pub antt_receipt: Option<AnTTReceipt>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TargetVerdictWire {
+    target_id: String,
+    qualified_name: String,
+    source_file: String,
+    domain: VerificationDomain,
+    family: DomainFamily,
+    annotation_status: AnnotationStatus,
+    proof_status: ProofStatus,
+    theorem_names: Vec<String>,
+    active_boundaries: Vec<ActiveBoundary>,
+    progress: ProgressRecord,
+    #[serde(default)]
+    async_progress: Option<AsyncProgressReport>,
+    #[serde(default)]
+    antt_receipt: Option<AnTTReceipt>,
+    #[serde(default)]
+    diagnostic: Option<String>,
+}
+
+impl<'de> Deserialize<'de> for TargetVerdict {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = TargetVerdictWire::deserialize(deserializer)?;
+        let verdict = Self {
+            target_id: raw.target_id,
+            qualified_name: raw.qualified_name,
+            source_file: raw.source_file,
+            domain: raw.domain,
+            family: raw.family,
+            annotation_status: raw.annotation_status,
+            proof_status: raw.proof_status,
+            theorem_names: raw.theorem_names,
+            active_boundaries: raw.active_boundaries,
+            progress: raw.progress,
+            async_progress: raw.async_progress,
+            antt_receipt: raw.antt_receipt,
+            diagnostic: raw.diagnostic,
+        };
+        crate::classify::validate_target_verdict(&verdict).map_err(serde::de::Error::custom)?;
+        Ok(verdict)
+    }
 }

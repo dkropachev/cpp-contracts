@@ -1,6 +1,7 @@
 //! Fail-closed boundary-aware `ProofStatus` classifier, `#219` boundary cap,
 //! annotation/proof separation, and safety/progress separation validator.
 
+use contracts_antt::DualKernelVerdict;
 use contracts_boundaries::{match_target_boundaries, BoundaryRegistry};
 use contracts_schema::{AnnotationStatus, ProgressRecord, ProofStatus};
 use std::collections::BTreeSet;
@@ -172,19 +173,97 @@ pub fn validate_target_preflight(target: &VerificationTarget) -> Result<(), Veri
     Ok(())
 }
 
+/// Fail-closed validation of an `AsyncProgressReport` (invoked both during wire
+/// deserialization and `validate_target_verdict`).
+pub fn validate_async_progress_report(ap: &AsyncProgressReport) -> Result<(), VerifyError> {
+    if ap.discharged_by_safety || ap.inferred_from_safety {
+        return Err(VerifyError::SafetyCannotDischargeProgress);
+    }
+    if ap.safety_upgraded_by_progress_assumptions {
+        return Err(VerifyError::ProgressSeparation(
+            "progress assumptions cannot upgrade safety status".to_string(),
+        ));
+    }
+    if ap.status == ProofStatus::Proved {
+        return Err(VerifyError::ProgressSeparation(
+            "async progress cannot be unconditionally `proved` (max `conditional` with explicit scheduling premises)"
+                .to_string(),
+        ));
+    }
+
+    let mut covered_set = BTreeSet::new();
+    let mut seen_premises = BTreeSet::new();
+    for p in &ap.premises {
+        let stmt = p.statement.trim();
+        let scope = p.scope.trim();
+        if stmt.is_empty() {
+            return Err(VerifyError::ProgressSeparation(
+                "async progress premise statement must not be empty".to_string(),
+            ));
+        }
+        if scope.is_empty() {
+            return Err(VerifyError::ProgressSeparation(
+                "async progress premise scope must not be empty".to_string(),
+            ));
+        }
+        if !seen_premises.insert((p.category, stmt.to_string(), scope.to_string())) {
+            return Err(VerifyError::ProgressSeparation(format!(
+                "duplicate async progress premise `{stmt}`"
+            )));
+        }
+        covered_set.insert(p.category);
+    }
+
+    let expected_covered: Vec<PremiseCategory> = covered_set.iter().copied().collect();
+    let expected_missing: Vec<PremiseCategory> = PremiseCategory::ALL
+        .iter()
+        .copied()
+        .filter(|cat| !covered_set.contains(cat))
+        .collect();
+    if ap.covered_categories != expected_covered {
+        return Err(VerifyError::ProgressSeparation(format!(
+            "async progress covered_categories {:?} does not match premises {:?}",
+            ap.covered_categories, expected_covered
+        )));
+    }
+    if ap.missing_categories != expected_missing {
+        return Err(VerifyError::ProgressSeparation(format!(
+            "async progress missing_categories {:?} does not match premises {:?}",
+            ap.missing_categories, expected_missing
+        )));
+    }
+    if ap.status == ProofStatus::Conditional && !ap.checked {
+        return Err(VerifyError::ProgressSeparation(
+            "progress cannot be conditional without dedicated checked progress proof".to_string(),
+        ));
+    }
+    if ap.checked && !expected_missing.is_empty() {
+        return Err(VerifyError::ProgressSeparation(
+            "checked progress cannot have missing scheduling premise categories".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// Fail-closed post-validation of a `TargetVerdict` enforcing EVERY non-negotiable
 /// verification integrity rule:
-/// 1. `progress.discharged_by_safety == false`
+/// 1. `progress.discharged_by_safety == false` and `progress.outcome != ProofStatus::Proved`
 /// 2. `annotation_status == Pending` NEVER yields `Proved` or `Conditional`
 /// 3. Active `#219` boundaries NEVER yield unconditional `Proved`
-/// 4. If `async_progress` is present, `discharged_by_safety == false`,
-///    `inferred_from_safety == false`, `safety_upgraded_by_progress_assumptions == false`,
-///    no premise leaks into safety boundaries, and checked progress requires all 4 categories
-/// 5. If `antt_receipt` is present, its SHA-256 integrity seal and dual-kernel tokens validate
+/// 4. If `async_progress` is present: full `validate_async_progress_report`,
+///    `verdict.progress.outcome == ap.status`, and zero premise leakage into safety boundaries
+/// 5. Whenever `proof_status` is `Proved` or `Conditional`, `antt_receipt` MUST be `Some(r)`
+///    with `r.verdict == DualKernelVerdict::Passed` and valid cryptographic integrity
 pub fn validate_target_verdict(verdict: &TargetVerdict) -> Result<(), VerifyError> {
-    // 1. Safety NEVER discharges progress.
+    // 1. Safety NEVER discharges progress, and progress is NEVER unconditionally `proved`.
     if verdict.progress.discharged_by_safety {
         return Err(VerifyError::SafetyCannotDischargeProgress);
+    }
+    if verdict.progress.outcome == ProofStatus::Proved {
+        return Err(VerifyError::ProgressSeparation(
+            "progress.outcome cannot be unconditionally `proved` (max `conditional` with explicit premises)"
+                .to_string(),
+        ));
     }
     verdict.progress.validate()?;
 
@@ -209,26 +288,14 @@ pub fn validate_target_verdict(verdict: &TargetVerdict) -> Result<(), VerifyErro
         });
     }
 
-    // 4. Async progress separation.
+    // 4. Async progress separation & cross-field consistency.
     if let Some(ref ap) = verdict.async_progress {
-        if ap.discharged_by_safety || ap.inferred_from_safety {
-            return Err(VerifyError::SafetyCannotDischargeProgress);
-        }
-        if ap.safety_upgraded_by_progress_assumptions {
-            return Err(VerifyError::ProgressSeparation(
-                "progress assumptions cannot upgrade safety status".to_string(),
-            ));
-        }
-        if matches!(ap.status, ProofStatus::Proved | ProofStatus::Conditional) && !ap.checked {
-            return Err(VerifyError::ProgressSeparation(
-                "progress cannot be proved/conditional without dedicated checked progress proof"
-                    .to_string(),
-            ));
-        }
-        if ap.checked && !ap.missing_categories.is_empty() {
-            return Err(VerifyError::ProgressSeparation(
-                "checked progress cannot have missing scheduling premise categories".to_string(),
-            ));
+        validate_async_progress_report(ap)?;
+        if verdict.progress.outcome != ap.status {
+            return Err(VerifyError::ProgressSeparation(format!(
+                "progress.outcome `{}` disagrees with async_progress.status `{}`",
+                verdict.progress.outcome, ap.status
+            )));
         }
         // Reject premise leakage into safety boundary assumptions.
         let boundary_texts: BTreeSet<&str> = verdict
@@ -246,8 +313,25 @@ pub fn validate_target_verdict(verdict: &TargetVerdict) -> Result<(), VerifyErro
         }
     }
 
-    // 5. Verify attached AnTT receipt integrity if present.
-    if let Some(ref receipt) = verdict.antt_receipt {
+    // 5. Require passing, cryptographically valid AnTT receipt for any Proved/Conditional verdict.
+    if matches!(
+        verdict.proof_status,
+        ProofStatus::Proved | ProofStatus::Conditional
+    ) {
+        let receipt = verdict.antt_receipt.as_ref().ok_or_else(|| {
+            VerifyError::IntegrityViolation(format!(
+                "target `{}` with proof_status `{}` requires a verified AnTTReceipt",
+                verdict.target_id, verdict.proof_status
+            ))
+        })?;
+        if receipt.verdict != DualKernelVerdict::Passed {
+            return Err(VerifyError::IntegrityViolation(format!(
+                "target `{}` with proof_status `{}` cannot carry non-passing AnTTReceipt verdict `{:?}`",
+                verdict.target_id, verdict.proof_status, receipt.verdict
+            )));
+        }
+        receipt.verify_integrity()?;
+    } else if let Some(ref receipt) = verdict.antt_receipt {
         receipt.verify_integrity()?;
     }
 

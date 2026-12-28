@@ -1,11 +1,13 @@
 use contracts_antt::{
     all_packaged_libraries, audit_antt_source, derive_constructive_iprod, derive_constructive_opt,
     derive_constructive_pos_share, inspect_clean_oantt_file, inspect_oantt_cache_dir,
-    parse_antt_check_output, parse_antt_core_output, parse_oantt_bytes, stage_packaged_library,
-    validate_no_forbidden_flags, verify_embedded_manifest, AnTTError, AnTTProjectInput,
-    AnTTRunner, AnTTToolchain, AuditViolationKind, DualKernelVerdict,
+    materialize_constructive_closure, parse_antt_check_output, parse_antt_core_output,
+    parse_oantt_bytes, stage_packaged_library, validate_no_forbidden_flags,
+    verify_embedded_manifest, AnTTError, AnTTProjectInput, AnTTReceipt, AnTTRunner, AnTTToolchain,
+    AuditViolationKind, ConstructiveModuleRecord, ConstructiveOverlayReceipt, DualKernelVerdict,
 };
 use contracts_schema::sha256_bytes;
+use std::collections::BTreeMap;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::{symlink, PermissionsExt};
@@ -402,4 +404,326 @@ exit 0
         bad_runner.verify_project(&input),
         Err(AnTTError::DualKernelFailed { .. })
     ));
+}
+
+#[test]
+fn review1_adversarial_oantt_duplicate_headers_whitespace_digits_and_module_traversal() {
+    // 1. Duplicate `--@ axioms` trying to overwrite a real axiom list with `[]`.
+    let dup_axioms = b"--@ antt-checked 98\n--@ module obligations.Mod\n--@ axioms [\"Prim.Axiom.lem\"]\n--@ axioms []\n--@ holes []\n--@ digest xxh64:abcd\n--@ body 8\nATB2DATA";
+    assert!(matches!(
+        parse_oantt_bytes(dup_axioms, Path::new("dup_ax.oantt")),
+        Err(AnTTError::InvalidOantt { .. })
+    ));
+
+    // 2. Duplicate `--@ holes`, `--@ module`, `--@ refused`, `--@ antt-checked`, `--@ digest`.
+    let dup_holes = b"--@ antt-checked 98\n--@ module obligations.Mod\n--@ axioms []\n--@ holes [\"?0\"]\n--@ holes []\n--@ digest xxh64:abcd\n--@ body 8\nATB2DATA";
+    assert!(parse_oantt_bytes(dup_holes, Path::new("dup_h.oantt")).is_err());
+
+    let dup_mod = b"--@ antt-checked 98\n--@ module a\n--@ module b\n--@ axioms []\n--@ holes []\n--@ digest xxh64:abcd\n--@ body 8\nATB2DATA";
+    assert!(parse_oantt_bytes(dup_mod, Path::new("dup_m.oantt")).is_err());
+
+    let dup_refused = b"--@ antt-checked 98\n--@ module a\n--@ axioms []\n--@ holes []\n--@ refused [\"x\"]\n--@ refused []\n--@ digest xxh64:abcd\n--@ body 8\nATB2DATA";
+    assert!(parse_oantt_bytes(dup_refused, Path::new("dup_r.oantt")).is_err());
+
+    // 3. Leading space/tab in header key smuggled into wildcard branch.
+    let tab_key = b"--@ antt-checked 98\n--@ \taxioms [\"Prim.Axiom.lem\"]\n--@ axioms []\n--@ holes []\n--@ module a\n--@ digest xxh64:abcd\n--@ body 8\nATB2DATA";
+    assert!(parse_oantt_bytes(tab_key, Path::new("tab.oantt")).is_err());
+
+    // 4. Leading `+` on integer header fields rejected.
+    let plus_ver = b"--@ antt-checked +98\n--@ module a\n--@ axioms []\n--@ holes []\n--@ digest xxh64:abcd\n--@ body 8\nATB2DATA";
+    assert!(parse_oantt_bytes(plus_ver, Path::new("plus_v.oantt")).is_err());
+    let plus_body = b"--@ antt-checked 98\n--@ module a\n--@ axioms []\n--@ holes []\n--@ digest xxh64:abcd\n--@ body +8\nATB2DATA";
+    assert!(parse_oantt_bytes(plus_body, Path::new("plus_b.oantt")).is_err());
+
+    // 5. Path traversal in `--@ module` rejected.
+    for bad_mod in ["../evil", "a/b", "a\\b", "a..b", "a b"] {
+        let raw = format!(
+            "--@ antt-checked 98\n--@ module {bad_mod}\n--@ axioms []\n--@ holes []\n--@ digest xxh64:abcd\n--@ body 8\nATB2DATA"
+        );
+        assert!(
+            parse_oantt_bytes(raw.as_bytes(), Path::new("trav.oantt")).is_err(),
+            "expected unsafe module `{bad_mod}` to fail closed"
+        );
+    }
+
+    // 6. `materialize_constructive_closure` rejects invalid/incomplete overlay receipt.
+    let tmp = TempDir::new().unwrap();
+    let bad_overlay = ConstructiveOverlayReceipt {
+        schema_version: 1,
+        kind: "constructive-seplogic-overlay".to_string(),
+        allow_axioms_used: false,
+        allow_holes_used: false,
+        overlay_cache_dir: tmp.path().to_path_buf(),
+        modules: BTreeMap::new(),
+        overlay_items_checked: 0,
+        fingerprint: sha256_bytes(b"bad"),
+    };
+    assert!(bad_overlay.verify_integrity().is_err());
+    assert!(materialize_constructive_closure(
+        tmp.path(),
+        &bad_overlay,
+        &["a".to_string()],
+        &tmp.path().join("out"),
+    )
+    .is_err());
+}
+
+#[test]
+fn review1_adversarial_parser_two_token_kernel_trailing_text_and_theorem_binding() {
+    // 1. Two-token `--kernel` bypasses rejected; only single `--kernel both` allowed.
+    assert!(validate_no_forbidden_flags(&["--kernel", "both"]).is_ok());
+    assert!(validate_no_forbidden_flags(&["--kernel", "new"]).is_err());
+    assert!(validate_no_forbidden_flags(&["--kernel", "proved"]).is_err());
+    assert!(validate_no_forbidden_flags(&["--kernel"]).is_err());
+    assert!(validate_no_forbidden_flags(&["--kernel", "both", "--kernel", "both"]).is_err());
+    assert!(validate_no_forbidden_flags(&["--kernel=both"]).is_err());
+
+    // 2. Unexpected trailing text on `antt check` summary line rejected.
+    let trailing = "src/Lib.antt: 1 declaration(s) admitted, 0 rejected, 0 with holes; unexpected\n";
+    assert!(parse_antt_check_output(Some(0), trailing, "").is_err());
+
+    // 3. `parse_antt_core_output` rejects `not checked: 1 files`, duplicate phases, and unbound theorem witness.
+    let thms = vec!["obligations.a".to_string(), "obligations.b".to_string()];
+
+    let unchecked_files = "\
+kernel: new
+\"/tmp/c\": 1 modules checked; not checked: 1 files with statements alone, 0 second files with the same items
+kernel: proved
+\"/tmp/c\": 1 modules checked; not checked: 0 files with statements alone, 0 second files with the same items
+checked: 10 items
+\"obligations.a\" : Type 0
+-- it rests on 1 other items; axioms: none
+\"obligations.b\" : Type 0
+-- it rests on 1 other items; axioms: none
+passed
+";
+    assert!(parse_antt_core_output(Some(0), unchecked_files, "", &thms, true).is_err());
+
+    // Duplicate `kernel: new` rejected.
+    let dup_new = "\
+kernel: new
+kernel: new
+kernel: proved
+checked: 10 items
+\"obligations.a\" : Type 0
+-- it rests on 1 other items; axioms: none
+passed
+";
+    assert!(parse_antt_core_output(Some(0), dup_new, "", &["obligations.a".into()], true).is_err());
+
+    // `obligations.a` has NO paired `axioms: none` inside its own block (only `obligations.b` does!).
+    let stolen_witness = "\
+kernel: new
+kernel: proved
+checked: 10 items
+\"obligations.a\" : Type 0
+\"obligations.b\" : Type 0
+-- it rests on 1 other items; axioms: none
+-- it rests on 2 other items; axioms: none
+passed
+";
+    assert!(parse_antt_core_output(Some(0), stolen_witness, "", &thms, true).is_err());
+
+    // Theorem printed BEFORE `checked:` rejected.
+    let pre_checked_thm = "\
+kernel: new
+\"obligations.a\" : Type 0
+-- it rests on 1 other items; axioms: none
+kernel: proved
+checked: 10 items
+passed
+";
+    assert!(parse_antt_core_output(Some(0), pre_checked_thm, "", &["obligations.a".into()], true).is_err());
+}
+
+#[test]
+fn review1_adversarial_auditor_unterminated_tokens_qualified_keywords_and_receipt_wire_deser() {
+    // 1. Unterminated string before newline and at EOF.
+    assert!(audit_antt_source("pub s : String\ns = \"unterminated\npub x : Nat\n").is_err());
+    assert!(audit_antt_source("pub s = \"eof").is_err());
+    // Escaped newline inside string.
+    assert!(audit_antt_source("pub s = \"line1\\\nline2\"\n").is_err());
+    // Unterminated block comment at EOF.
+    assert!(audit_antt_source("{- never closed\npostulate hidden\n").is_err());
+    // Qualified forbidden keywords across dotted segments.
+    for bad in [
+        "Foo.postulate",
+        "Bar.axiom",
+        "Baz.hole",
+        "Qux.trust",
+        "Wrap.Prim.Axiom.lem",
+        "Pkg.reals-classical.X",
+    ] {
+        assert!(
+            audit_antt_source(bad).is_err(),
+            "expected qualified escape `{bad}` to be rejected"
+        );
+    }
+
+    // 2. Wire deserialization of `AnTTReceipt` rejects `allow_axioms_used: true` or `allow_holes_used: true`.
+    let sha = sha256_bytes(b"x");
+    let raw_json = serde_json::json!({
+        "schema_version": 1,
+        "kind": "antt-dual-kernel-receipt",
+        "project_name": "obligations",
+        "allow_axioms_used": true,
+        "allow_holes_used": false,
+        "native_extensions": ["nat"],
+        "input_digests": {},
+        "library_digests": {},
+        "oantt_digests": {},
+        "tools": {
+            "antt_version": "0.0.0",
+            "antt_sha256": sha,
+            "antt_core_sha256": sha
+        },
+        "elaboration": {
+            "exit_code": 0,
+            "modules_checked": 1,
+            "declarations_admitted": 1,
+            "declarations_rejected": 0,
+            "declarations_with_holes": 0,
+            "modules": [{"path": "src/Lib.antt", "admitted": 1, "rejected": 0, "with_holes": 0}]
+        },
+        "dual_kernel": {
+            "exit_code": 0,
+            "saw_kernel_new": true,
+            "saw_kernel_proved": true,
+            "items_checked": 1,
+            "shown_theorems": [],
+            "axioms_none_count": 0,
+            "terminal_passed": true
+        },
+        "verdict": "passed",
+        "receipt_sha256": sha
+    });
+    assert!(serde_json::from_value::<AnTTReceipt>(raw_json.clone()).is_err());
+    let mut holes_json = raw_json.clone();
+    holes_json["allow_axioms_used"] = serde_json::json!(false);
+    holes_json["allow_holes_used"] = serde_json::json!(true);
+    assert!(serde_json::from_value::<AnTTReceipt>(holes_json).is_err());
+
+    // 3. `AnTTReceipt::verify_integrity()` rejects `items_checked: 0` or empty `modules` even with valid SHA.
+    let mut zero_items = raw_json;
+    zero_items["allow_axioms_used"] = serde_json::json!(false);
+    zero_items["dual_kernel"]["items_checked"] = serde_json::json!(0);
+    let mut parsed: AnTTReceipt = serde_json::from_value(zero_items).unwrap();
+    parsed.receipt_sha256 = parsed.compute_sha256().unwrap();
+    assert!(parsed.verify_integrity().is_err());
+
+    // 4. `ConstructiveOverlayReceipt::verify_integrity()` rejects missing modules even with recomputed fingerprint.
+    let mut partial = ConstructiveOverlayReceipt {
+        schema_version: 1,
+        kind: "constructive-seplogic-overlay".to_string(),
+        allow_axioms_used: false,
+        allow_holes_used: false,
+        overlay_cache_dir: PathBuf::from("/tmp/x"),
+        modules: BTreeMap::from([(
+            "seplogic.Ra.IProd".to_string(),
+            ConstructiveModuleRecord {
+                module_name: "seplogic.Ra.IProd".to_string(),
+                relative_path: "src/Ra/IProd.antt".to_string(),
+                upstream_sha256: sha.clone(),
+                derived_sha256: sha.clone(),
+                oantt_path: PathBuf::from("/tmp/x/seplogic.Ra.IProd.oantt"),
+                oantt_sha256: sha.clone(),
+                oantt_digest: "xxh64:0".to_string(),
+            },
+        )]),
+        overlay_items_checked: 10,
+        fingerprint: String::new(),
+    };
+    partial.fingerprint = partial.compute_fingerprint().unwrap();
+    assert!(partial.verify_integrity().is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn review1_runner_rejects_reserved_mounts_bad_theorems_unknown_libs_and_strips_antt_env() {
+    let tmp = TempDir::new().unwrap();
+    let mock_antt = tmp.path().join("mock-antt");
+    let mock_core = tmp.path().join("mock-antt-core");
+    let mock_root = tmp.path().join("antt-root");
+    fs::create_dir_all(mock_root.join("lib/native")).unwrap();
+
+    // Mock `antt` fails if `ANTT_POISON` leaked into child environment!
+    let antt_script = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "antt 0.0.0 (env-test)"
+  exit 0
+fi
+if [ -n "${ANTT_POISON:-}" ]; then
+  echo "ANTT_POISON leaked!" >&2
+  exit 99
+fi
+printf -- '--@ antt-checked 98\n--@ module obligations\n--@ axioms []\n--@ holes []\n--@ digest xxh64:abcd\n--@ body 8\nATB2DATA' > "$ANTT_CACHE_DIR/obligations.oantt"
+echo "src/Lib.antt: 1 declaration(s) admitted, 0 rejected, 0 with holes"
+exit 0
+"#;
+    let core_script = r#"#!/bin/sh
+echo "kernel: new"
+echo "kernel: proved"
+echo "checked: 5 items"
+echo '"obligations.ok" : Type 0'
+echo "-- it rests on 1 other items; axioms: none"
+echo "passed"
+exit 0
+"#;
+    fs::write(&mock_antt, antt_script).unwrap();
+    fs::write(&mock_core, core_script).unwrap();
+    fs::set_permissions(&mock_antt, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&mock_core, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let runner = AnTTRunner::new(AnTTToolchain::explicit(
+        mock_antt,
+        mock_core,
+        mock_root.clone(),
+    ));
+
+    // Reserved extra mount (`std`) rejected.
+    let mut reserved_std = AnTTProjectInput::new("obligations");
+    reserved_std.add_file("src/Lib.antt", "pub ok : Type 0\n");
+    reserved_std
+        .extra_mounts
+        .insert("std".to_string(), mock_root.clone());
+    assert!(runner.verify_project(&reserved_std).is_err());
+
+    // Symlinked extra mount rejected.
+    let sym_mount = tmp.path().join("sym-mount");
+    symlink(&mock_root, &sym_mount).unwrap();
+    let mut bad_mount = AnTTProjectInput::new("obligations");
+    bad_mount.add_file("src/Lib.antt", "pub ok : Type 0\n");
+    bad_mount
+        .extra_mounts
+        .insert("custom".to_string(), sym_mount);
+    assert!(runner.verify_project(&bad_mount).is_err());
+
+    // Option-injected `shown_theorems` rejected.
+    let mut bad_thm = AnTTProjectInput::new("obligations");
+    bad_thm.add_file("src/Lib.antt", "pub ok : Type 0\n");
+    bad_thm.show_theorem("--allow-axioms");
+    assert!(runner.verify_project(&bad_thm).is_err());
+
+    // Unknown `packaged_libraries` entry fails closed.
+    let mut bad_lib = AnTTProjectInput::new("obligations");
+    bad_lib.add_file("src/Lib.antt", "pub ok : Type 0\n");
+    bad_lib
+        .packaged_libraries
+        .push("nonexistent/Lib".to_string());
+    assert!(matches!(
+        runner.verify_project(&bad_lib),
+        Err(AnTTError::LibraryError(_))
+    ));
+
+    // Inherited `ANTT_*` env vars are stripped before spawning `antt` / `antt-core`.
+    std::env::set_var("ANTT_POISON", "should-be-stripped");
+    let mut clean_input = AnTTProjectInput::new("obligations");
+    clean_input.add_file("src/Lib.antt", "pub ok : Type 0\n");
+    clean_input.show_theorem("obligations.ok");
+    let stripped_res = runner.verify_project(&clean_input);
+    std::env::remove_var("ANTT_POISON");
+    assert!(
+        stripped_res.is_ok(),
+        "expected inherited ANTT_POISON to be stripped, got: {stripped_res:?}"
+    );
 }

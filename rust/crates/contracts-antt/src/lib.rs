@@ -28,8 +28,8 @@ pub use library::{
     PackagedLibrary, EMBEDDED_MANIFEST_JSON, PACKAGED_LIBRARIES,
 };
 pub use oantt::{
-    inspect_clean_oantt_file, inspect_oantt_cache_dir, inspect_oantt_file, parse_oantt_bytes,
-    CacheInspection, OanttInfo, MIN_OANTT_FORMAT_VERSION, OANTT_BODY_MAGIC,
+    inspect_clean_oantt_file, inspect_oantt_cache_dir, inspect_oantt_file, is_safe_module_name,
+    parse_oantt_bytes, CacheInspection, OanttInfo, MIN_OANTT_FORMAT_VERSION, OANTT_BODY_MAGIC,
 };
 pub use parser::{
     parse_antt_check_output, parse_antt_core_output, validate_no_forbidden_flags,

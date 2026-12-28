@@ -5,16 +5,18 @@ use contracts_antt::{AnTTRunner, AnTTToolchain};
 use contracts_boundaries::load_registry;
 use contracts_schema::{
     atomic_write_json, discover_config, load_config, read_regular_to_string,
-    to_pretty_canonical_json_string, ExitCode, ProofStatus, RunManager,
+    reject_symlink_ancestors, to_pretty_canonical_json_string, ExitCode, ProofStatus, RunManager,
 };
 use contracts_verify::{VerificationEngine, VerificationTarget};
+use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
 use crate::cli::{Cli, OutputFormat, VerifyArgs};
 use crate::container::{
-    detect_in_container, plan_container_execution, ContainerPlan, ContainerRuntime, HostProbeEnv,
+    build_container_argv, detect_in_container, plan_container_execution, ContainerPlan,
+    ContainerRuntime, HostProbeEnv,
 };
 use crate::resolve_root;
 
@@ -138,7 +140,85 @@ pub(crate) fn build_host_probe_env(
     Ok((env, loaded_cfg))
 }
 
-fn build_delegated_verify_args(cli: &Cli, args: &VerifyArgs) -> Vec<String> {
+pub(crate) fn normalize_lexical_path(path: &Path) -> Result<PathBuf, String> {
+    let mut out = PathBuf::new();
+    let is_abs = path.is_absolute();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(p) => out.push(p.as_os_str()),
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(seg) => out.push(seg),
+            Component::ParentDir => {
+                if !out.pop() {
+                    if !is_abs {
+                        return Err(format!(
+                            "path `{}` traverses above root via `..`",
+                            path.display()
+                        ));
+                    }
+                } else if is_abs && out.as_os_str().is_empty() {
+                    out.push("/");
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Map a host path into `/workspace/...` for container delegation, failing closed
+/// on symlinks or any path outside `repo_root`.
+pub fn map_path_to_container(path: &Path, repo_root: &Path, label: &str) -> Result<String, String> {
+    reject_symlink_ancestors(repo_root, None)
+        .map_err(|e| format!("invalid repo_root for container delegation: {e}"))?;
+    let canonical_root = fs::canonicalize(repo_root)
+        .map_err(|e| format!("failed to canonicalize repo_root `{}`: {e}", repo_root.display()))?;
+
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        canonical_root.join(path)
+    };
+    reject_symlink_ancestors(&candidate, None)
+        .map_err(|e| format!("{label} path `{}` failed symlink check: {e}", path.display()))?;
+
+    let normalized = if candidate.exists() {
+        fs::canonicalize(&candidate)
+            .map_err(|e| format!("failed to resolve {label} `{}`: {e}", path.display()))?
+    } else {
+        normalize_lexical_path(&candidate)?
+    };
+
+    let rel = normalized.strip_prefix(&canonical_root).map_err(|_| {
+        format!(
+            "{label} path `{}` lies outside repository root `{}` and cannot be mapped into `/workspace` for container delegation",
+            path.display(),
+            canonical_root.display()
+        )
+    })?;
+    let rel_str = rel
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("/");
+    if rel_str.is_empty() {
+        Ok("/workspace".to_string())
+    } else {
+        Ok(format!("/workspace/{rel_str}"))
+    }
+}
+
+/// Build the container-delegated argument vector for `contracts verify`, mapping
+/// workspace-relative `--output`, `--spec`, `--boundaries`, and `--manifest-path`
+/// to `/workspace/...` and forwarding `--quiet`.
+pub fn build_delegated_verify_args(
+    cli: &Cli,
+    args: &VerifyArgs,
+    repo_root: &Path,
+) -> Result<Vec<String>, String> {
     let mut sub = Vec::new();
     let fmt = if args.json {
         OutputFormat::Json
@@ -156,6 +236,13 @@ fn build_delegated_verify_args(cli: &Cli, args: &VerifyArgs) -> Vec<String> {
         }
         .to_string(),
     );
+    if cli.quiet {
+        sub.push("--quiet".to_string());
+    }
+    if let Some(ref out_path) = cli.output {
+        sub.push("--output".to_string());
+        sub.push(map_path_to_container(out_path, repo_root, "--output")?);
+    }
     sub.push("verify".to_string());
     sub.push("--suite".to_string());
     sub.push(args.suite.clone());
@@ -169,7 +256,19 @@ fn build_delegated_verify_args(cli: &Cli, args: &VerifyArgs) -> Vec<String> {
         sub.push("--package".to_string());
         sub.push(package.clone());
     }
-    sub
+    if let Some(ref spec) = args.spec {
+        sub.push("--spec".to_string());
+        sub.push(map_path_to_container(spec, repo_root, "--spec")?);
+    }
+    if let Some(ref boundaries) = args.boundaries {
+        sub.push("--boundaries".to_string());
+        sub.push(map_path_to_container(boundaries, repo_root, "--boundaries")?);
+    }
+    if let Some(ref manifest) = args.manifest_path {
+        sub.push("--manifest-path".to_string());
+        sub.push(map_path_to_container(manifest, repo_root, "--manifest-path")?);
+    }
+    Ok(sub)
 }
 
 fn persist_output<T: serde::Serialize>(
@@ -180,26 +279,29 @@ fn persist_output<T: serde::Serialize>(
     value: &T,
     exit_code: ExitCode,
 ) -> Result<(), String> {
+    reject_symlink_ancestors(output_path, None).map_err(|e| e.to_string())?;
     if output_path.extension().and_then(|s| s.to_str()) == Some("json") {
         atomic_write_json(output_path, value).map_err(|e| e.to_string())?;
         return Ok(());
     }
-    // When `--output` is beneath `<root>/build/`, create a cryptographically sealed RunManager directory.
-    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    // When `--output` is strictly beneath `<root>/build/`, create a cryptographically sealed RunManager directory.
+    let canonical_root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let build_dir = canonical_root.join("build");
-    let resolved_out = if output_path.is_absolute() {
+    let raw_out = if output_path.is_absolute() {
         output_path.to_path_buf()
     } else {
         canonical_root.join(output_path)
     };
+    let resolved_out = normalize_lexical_path(&raw_out)?;
+    reject_symlink_ancestors(&resolved_out, None).map_err(|e| e.to_string())?;
     if resolved_out.starts_with(&build_dir) && resolved_out != build_dir {
-        let mut run =
-            RunManager::create_at(&resolved_out, &canonical_root, command).map_err(|e| e.to_string())?;
+        let mut run = RunManager::create_at(&resolved_out, &canonical_root, command)
+            .map_err(|e| e.to_string())?;
         run.add_artifact(artifact_name, value)
             .map_err(|e| e.to_string())?;
         run.finish(exit_code).map_err(|e| e.to_string())?;
     } else {
-        atomic_write_json(&output_path.join(artifact_name), value).map_err(|e| e.to_string())?;
+        atomic_write_json(&resolved_out.join(artifact_name), value).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -230,9 +332,35 @@ pub fn run<W1: Write, W2: Write>(
         }
     };
 
-    let sub_args = build_delegated_verify_args(cli, args);
-    let plan = plan_container_execution(cli.container, true, &probe_env, &sub_args);
-    if let Some(code) = execute_container_plan(&plan, out, err) {
+    // Determine delegation plan first; only map paths into `/workspace/...` when actually delegating.
+    let initial_plan = plan_container_execution(cli.container, true, &probe_env, &[]);
+    let effective_plan = match initial_plan {
+        ContainerPlan::Delegate {
+            runtime,
+            image,
+            reason,
+            ..
+        } => match build_delegated_verify_args(cli, args, &root) {
+            Ok(mapped_args) => match build_container_argv(
+                runtime,
+                &image,
+                &probe_env.repo_root,
+                probe_env.config_path.as_deref(),
+                &mapped_args,
+            ) {
+                Ok(argv) => ContainerPlan::Delegate {
+                    runtime,
+                    image,
+                    argv,
+                    reason,
+                },
+                Err(reason) => ContainerPlan::Unavailable { reason },
+            },
+            Err(reason) => ContainerPlan::Unavailable { reason },
+        },
+        other => other,
+    };
+    if let Some(code) = execute_container_plan(&effective_plan, out, err) {
         return code;
     }
 
@@ -250,13 +378,45 @@ pub fn run<W1: Write, W2: Write>(
 
     let mut engine = VerificationEngine::new(AnTTRunner::new(toolchain));
 
-    // Load explicit or config-declared `#219` boundary registry if available.
-    let boundary_path = args.boundaries.clone().or_else(|| {
-        loaded_cfg
-            .as_ref()
-            .map(|cfg| root.join(&cfg.boundaries.registry))
-            .filter(|p| p.is_file())
-    });
+    // Load explicit or config-declared `#219` boundary registry, failing closed on symlinks!
+    let boundary_path = if let Some(ref explicit) = args.boundaries {
+        Some(explicit.clone())
+    } else if let Some(ref cfg) = loaded_cfg {
+        let candidate = root.join(&cfg.boundaries.registry);
+        if let Err(e) = reject_symlink_ancestors(&candidate, None) {
+            let _ = writeln!(
+                err,
+                "contracts verify: config-declared boundary registry `{}` failed symlink check: {e}",
+                candidate.display()
+            );
+            return ExitCode::ToolOrIntegrityError;
+        }
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                    let _ = writeln!(
+                        err,
+                        "contracts verify: config-declared boundary registry `{}` must be a regular non-symlink file",
+                        candidate.display()
+                    );
+                    return ExitCode::ToolOrIntegrityError;
+                }
+                Some(candidate)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                let _ = writeln!(
+                    err,
+                    "contracts verify: failed to stat config-declared boundary registry `{}`: {e}",
+                    candidate.display()
+                );
+                return ExitCode::ToolOrIntegrityError;
+            }
+        }
+    } else {
+        None
+    };
+
     if let Some(ref reg_path) = boundary_path {
         match load_registry(reg_path, &root, false) {
             Ok((registry, _)) => {
@@ -304,6 +464,18 @@ pub fn run<W1: Write, W2: Write>(
                         || t.id.contains(filter.as_str())
                         || t.qualified_name.contains(filter.as_str())
                 });
+            }
+            if targets.is_empty() {
+                let _ = writeln!(
+                    err,
+                    "contracts verify: verification spec `{}` produced zero targets{}",
+                    spec_path.display(),
+                    args.target
+                        .as_deref()
+                        .map(|f| format!(" matching `--target {f}`"))
+                        .unwrap_or_default()
+                );
+                return ExitCode::ToolOrIntegrityError;
             }
             match engine.verify_targets(&args.suite, &args.profile, &targets) {
                 Ok(r) => r,

@@ -2,7 +2,7 @@
 //! across all 4 domain families (`verification`, `lifetime`, `asynchronous`,
 //! `preservation`).
 
-use contracts_antt::{AnTTError, AnTTProjectInput, AnTTReceipt, AnTTRunner};
+use contracts_antt::{AnTTError, AnTTProjectInput, AnTTReceipt, AnTTRunner, DualKernelVerdict};
 use contracts_boundaries::BoundaryRegistry;
 use contracts_schema::{AnnotationStatus, ProofStatus};
 use std::path::PathBuf;
@@ -134,7 +134,19 @@ impl<E: AnTTExecutor> VerificationEngine<E> {
         let (raw_status, receipt_opt, diagnostic) = match self.executor.execute(&project) {
             Ok(receipt) => {
                 receipt.verify_integrity()?;
-                (ProofStatus::Proved, Some(receipt), None)
+                match receipt.verdict {
+                    DualKernelVerdict::Passed => (ProofStatus::Proved, Some(receipt), None),
+                    DualKernelVerdict::Rejected => (
+                        ProofStatus::Violated,
+                        Some(receipt),
+                        Some("AnTT dual-kernel receipt reported `rejected` verdict".to_string()),
+                    ),
+                    DualKernelVerdict::ToolError => (
+                        ProofStatus::ToolError,
+                        Some(receipt),
+                        Some("AnTT dual-kernel receipt reported `tool-error` verdict".to_string()),
+                    ),
+                }
             }
             Err(AnTTError::ElaborationFailed {
                 exit_code: Some(1),
@@ -209,8 +221,11 @@ impl<E: AnTTExecutor> VerificationEngine<E> {
             }
             None => {
                 if is_conditional_progress_domain {
-                    // Conditional progress without explicit scheduling premises MUST fail closed as Unproved!
-                    proof_status = ProofStatus::Unproved;
+                    // Conditional progress without explicit scheduling premises cannot be Proved/Conditional,
+                    // while preserving Violated/Unsupported/ToolError failures!
+                    if matches!(proof_status, ProofStatus::Proved | ProofStatus::Conditional) {
+                        proof_status = ProofStatus::Unproved;
+                    }
                     let progress = build_progress_record(ProofStatus::Unproved, Vec::new())?;
                     (progress, None)
                 } else {

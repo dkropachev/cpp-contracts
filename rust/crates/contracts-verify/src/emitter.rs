@@ -8,7 +8,7 @@
 use contracts_antt::{find_library, AnTTProjectInput};
 
 use crate::error::VerifyError;
-use crate::model::{ObligationSpec, ScalarExpr, VerificationTarget};
+use crate::model::{ObligationSpec, ScalarExpr, VerificationDomain, VerificationTarget};
 
 fn render_scalar_expr(expr: &ScalarExpr) -> String {
     match expr {
@@ -85,9 +85,49 @@ fn antt_bool(b: bool) -> &'static str {
     if b { "true" } else { "false" }
 }
 
+fn validate_domain_obligation_match(
+    domain: VerificationDomain,
+    obligation: &ObligationSpec,
+) -> Result<(), VerifyError> {
+    let expected = match obligation {
+        ObligationSpec::RawAdversarial { .. } => return Ok(()),
+        ObligationSpec::ScalarEval { .. } => VerificationDomain::Scalar,
+        ObligationSpec::StructuredDowncast { .. } => VerificationDomain::Structured,
+        ObligationSpec::CollectionHandle { .. } => VerificationDomain::Collections,
+        ObligationSpec::CleanupDescent { .. } => VerificationDomain::Cleanup,
+        ObligationSpec::BoundaryPublish { .. } => VerificationDomain::Boundary,
+        ObligationSpec::CallbackAdmit { .. } => VerificationDomain::Callback,
+        ObligationSpec::ExitsOwnership { .. } => VerificationDomain::Exits,
+        ObligationSpec::ExternalResume { .. } => VerificationDomain::External,
+        ObligationSpec::InterferenceOrder { .. } => VerificationDomain::Interference,
+        ObligationSpec::LoansDisjoint { .. } => VerificationDomain::Loans,
+        ObligationSpec::MemoryBitProjection { .. } => VerificationDomain::Memory,
+        ObligationSpec::EventsTerminalPath { .. } => VerificationDomain::Events,
+        ObligationSpec::SpecializationFinish { .. } => VerificationDomain::Specialization,
+        ObligationSpec::TransferProgress { .. } => VerificationDomain::Transfer,
+        ObligationSpec::LifetimeStateWrite { .. } => VerificationDomain::Lifetime,
+        ObligationSpec::LoopInvariant { .. } => VerificationDomain::Loops,
+        ObligationSpec::AsyncFrameTransition { .. } => VerificationDomain::AsyncFrameLifetime,
+        ObligationSpec::AsyncTemporalSafety { .. } => VerificationDomain::AsyncTemporalSafety,
+        ObligationSpec::AsyncConditionalProgress { .. } => {
+            VerificationDomain::AsyncConditionalProgress
+        }
+        ObligationSpec::PreservationScalarEq { .. } => VerificationDomain::PreservationScalar,
+        ObligationSpec::PreservationStateEq { .. } => VerificationDomain::PreservationState,
+        ObligationSpec::PreservationLoopEq { .. } => VerificationDomain::PreservationLoops,
+    };
+    if domain != expected {
+        return Err(VerifyError::IntegrityViolation(format!(
+            "domain `{domain}` does not match obligation kind (expected domain `{expected}`)"
+        )));
+    }
+    Ok(())
+}
+
 /// Emit a complete self-contained `AnTTProjectInput` targeting the exact packaged
 /// `.antt` libraries required by `target.domain` and `target.obligation`.
 pub fn emit_antt_project(target: &VerificationTarget) -> Result<AnTTProjectInput, VerifyError> {
+    validate_domain_obligation_match(target.domain, &target.obligation)?;
     match &target.obligation {
         ObligationSpec::ScalarEval {
             expr,

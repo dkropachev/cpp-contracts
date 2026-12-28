@@ -13,8 +13,8 @@ pub mod mutate;
 
 pub use classify::{
     aggregate_proof_status, attach_registry_boundaries, build_async_progress_report,
-    build_progress_record, classify_with_boundaries, validate_target_preflight,
-    validate_target_verdict,
+    build_progress_record, classify_with_boundaries, validate_async_progress_report,
+    validate_target_preflight, validate_target_verdict,
 };
 pub use emitter::emit_antt_project;
 pub use engine::{
@@ -32,4 +32,5 @@ pub use model::{
 };
 pub use mutate::{
     MutationCaseResult, MutationKind, MutationOutcome, MutationReport, MutationSuite, Mutator,
+    ALLOWED_MUTATION_SUITES,
 };

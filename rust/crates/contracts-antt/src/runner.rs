@@ -17,7 +17,7 @@ use tempfile::TempDir;
 use crate::auditor::require_constructive_source;
 use crate::error::AnTTError;
 use crate::library::find_library;
-use crate::oantt::inspect_oantt_cache_dir;
+use crate::oantt::{inspect_oantt_cache_dir, is_safe_module_name};
 use crate::parser::{
     parse_antt_check_output, parse_antt_core_output, validate_no_forbidden_flags,
     AnTTCheckSummary, AnTTCoreSummary,
@@ -229,8 +229,10 @@ pub enum DualKernelVerdict {
 }
 
 /// Deterministic, canonical JSON receipt produced by `AnTTRunner::verify_project`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+///
+/// Custom `Deserialize` fails closed if `allow_axioms_used: true` or `allow_holes_used: true`
+/// appears on the wire.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct AnTTReceipt {
     pub schema_version: u32,
     pub kind: String,
@@ -246,6 +248,60 @@ pub struct AnTTReceipt {
     pub dual_kernel: AnTTCoreSummary,
     pub verdict: DualKernelVerdict,
     pub receipt_sha256: String,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AnTTReceiptWire {
+    schema_version: u32,
+    kind: String,
+    project_name: String,
+    allow_axioms_used: bool,
+    allow_holes_used: bool,
+    native_extensions: Vec<String>,
+    input_digests: BTreeMap<String, String>,
+    library_digests: BTreeMap<String, String>,
+    oantt_digests: BTreeMap<String, OanttReceiptEntry>,
+    tools: AnTTToolIdentity,
+    elaboration: AnTTCheckSummary,
+    dual_kernel: AnTTCoreSummary,
+    verdict: DualKernelVerdict,
+    receipt_sha256: String,
+}
+
+impl<'de> Deserialize<'de> for AnTTReceipt {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = AnTTReceiptWire::deserialize(deserializer)?;
+        if raw.allow_axioms_used {
+            return Err(serde::de::Error::custom(
+                "AnTTReceipt.allow_axioms_used must strictly be false",
+            ));
+        }
+        if raw.allow_holes_used {
+            return Err(serde::de::Error::custom(
+                "AnTTReceipt.allow_holes_used must strictly be false",
+            ));
+        }
+        Ok(Self {
+            schema_version: raw.schema_version,
+            kind: raw.kind,
+            project_name: raw.project_name,
+            allow_axioms_used: raw.allow_axioms_used,
+            allow_holes_used: raw.allow_holes_used,
+            native_extensions: raw.native_extensions,
+            input_digests: raw.input_digests,
+            library_digests: raw.library_digests,
+            oantt_digests: raw.oantt_digests,
+            tools: raw.tools,
+            elaboration: raw.elaboration,
+            dual_kernel: raw.dual_kernel,
+            verdict: raw.verdict,
+            receipt_sha256: raw.receipt_sha256,
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -315,22 +371,80 @@ impl AnTTReceipt {
                 self.receipt_sha256
             )));
         }
+        if !is_valid_sha256_hex(&self.tools.antt_sha256)
+            || !is_valid_sha256_hex(&self.tools.antt_core_sha256)
+        {
+            return Err(AnTTError::ReceiptIntegrity(
+                "tools.antt_sha256 and tools.antt_core_sha256 must be valid lowercase 64-hex SHA-256 digests"
+                    .to_string(),
+            ));
+        }
+        for (path, digest) in &self.input_digests {
+            if !is_valid_sha256_hex(digest) {
+                return Err(AnTTError::ReceiptIntegrity(format!(
+                    "input_digests[`{path}`] is not a valid SHA-256 hex digest"
+                )));
+            }
+        }
+        for (lib_id, digest) in &self.library_digests {
+            if !is_valid_sha256_hex(digest) {
+                return Err(AnTTError::ReceiptIntegrity(format!(
+                    "library_digests[`{lib_id}`] is not a valid SHA-256 hex digest"
+                )));
+            }
+        }
+        for (name, entry) in &self.oantt_digests {
+            if !is_valid_sha256_hex(&entry.sha256) {
+                return Err(AnTTError::ReceiptIntegrity(format!(
+                    "oantt_digests[`{name}`].sha256 is not a valid SHA-256 hex digest"
+                )));
+            }
+        }
+
         if self.verdict == DualKernelVerdict::Passed {
-            if self.elaboration.declarations_rejected != 0
+            if self.elaboration.modules_checked == 0
+                || self.elaboration.declarations_admitted == 0
+                || self.elaboration.declarations_rejected != 0
                 || self.elaboration.declarations_with_holes != 0
                 || self.elaboration.exit_code != 0
             {
                 return Err(AnTTError::ReceiptIntegrity(
-                    "passed receipt cannot have rejected declarations or holes".to_string(),
+                    "passed receipt requires modules_checked > 0, declarations_admitted > 0, 0 rejected, 0 holes, exit 0"
+                        .to_string(),
                 ));
+            }
+            if self.elaboration.modules.len() != self.elaboration.modules_checked {
+                return Err(AnTTError::ReceiptIntegrity(format!(
+                    "elaboration.modules length ({}) disagrees with modules_checked ({})",
+                    self.elaboration.modules.len(),
+                    self.elaboration.modules_checked
+                )));
+            }
+            let mut sum_admitted = 0u64;
+            for m in &self.elaboration.modules {
+                if m.rejected != 0 || m.with_holes != 0 {
+                    return Err(AnTTError::ReceiptIntegrity(format!(
+                        "elaboration module `{}` has non-zero rejected ({}) or holes ({})",
+                        m.path, m.rejected, m.with_holes
+                    )));
+                }
+                sum_admitted = sum_admitted.saturating_add(m.admitted);
+            }
+            if sum_admitted != self.elaboration.declarations_admitted {
+                return Err(AnTTError::ReceiptIntegrity(format!(
+                    "elaboration.declarations_admitted ({}) disagrees with sum of module counts ({sum_admitted})",
+                    self.elaboration.declarations_admitted
+                )));
             }
             if !self.dual_kernel.saw_kernel_new
                 || !self.dual_kernel.saw_kernel_proved
                 || !self.dual_kernel.terminal_passed
+                || self.dual_kernel.items_checked == 0
                 || self.dual_kernel.exit_code != 0
             {
                 return Err(AnTTError::ReceiptIntegrity(
-                    "passed receipt lacks both kernels or terminal `passed`".to_string(),
+                    "passed receipt lacks both kernels, items_checked > 0, exit 0, or terminal `passed`"
+                        .to_string(),
                 ));
             }
             if !self.dual_kernel.shown_theorems.is_empty()
@@ -382,6 +496,12 @@ pub(crate) fn run_process_with_timeout(
     validate_no_forbidden_flags(args)?;
 
     let mut cmd = Command::new(program);
+    // Strip all inherited ANTT_* env vars so external cache/override state can never leak in.
+    for (k, _) in std::env::vars() {
+        if k.starts_with("ANTT_") {
+            cmd.env_remove(&k);
+        }
+    }
     cmd.args(args)
         .current_dir(cwd)
         .env("TERM", "dumb")
@@ -513,7 +633,39 @@ impl AnTTRunner {
             ));
         }
 
-        // 1. Constructive subset audit BEFORE staging or invoking any binary.
+        // 1. Validate shown_theorems, extra_mounts, packaged_libraries, and constructive source purity.
+        for thm in &input.shown_theorems {
+            validate_shown_theorem_name(thm)?;
+        }
+        for (mount_name, mount_path) in &input.extra_mounts {
+            if mount_name == "std" || mount_name == "native" {
+                return Err(AnTTError::Toolchain(format!(
+                    "extra_mounts cannot override reserved mount `{mount_name}`"
+                )));
+            }
+            validate_project_name(mount_name)?;
+            reject_symlink_ancestors(mount_path, None)?;
+            let meta = fs::symlink_metadata(mount_path).map_err(|source| AnTTError::Io {
+                path: mount_path.clone(),
+                source,
+            })?;
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(AnTTError::Toolchain(format!(
+                    "extra mount `{mount_name}` path `{}` must be a regular non-symlink directory",
+                    mount_path.display()
+                )));
+            }
+        }
+        let mut library_digests = BTreeMap::new();
+        for lib_id in &input.packaged_libraries {
+            let lib = find_library(lib_id).ok_or_else(|| {
+                AnTTError::LibraryError(format!(
+                    "unknown packaged library `{lib_id}` in AnTTProjectInput"
+                ))
+            })?;
+            library_digests.insert(lib_id.clone(), sha256_bytes(lib.content.as_bytes()));
+        }
+
         for (rel, content) in &input.files {
             if !is_normalized_relpath(rel) || !rel.starts_with("src/") || !rel.ends_with(".antt") {
                 return Err(AnTTError::Toolchain(format!(
@@ -593,13 +745,6 @@ impl AnTTRunner {
             atomic_write_text(&dest, content)?;
             let digest = sha256_file(&dest)?;
             input_digests.insert(rel.clone(), digest);
-        }
-
-        let mut library_digests = BTreeMap::new();
-        for lib_id in &input.packaged_libraries {
-            if let Some(lib) = find_library(lib_id) {
-                library_digests.insert(lib_id.clone(), sha256_bytes(lib.content.as_bytes()));
-            }
         }
 
         let tools = self.probe_tool_identity()?;
@@ -723,6 +868,19 @@ impl AnTTRunner {
         receipt.verify_integrity()?;
         Ok(receipt)
     }
+}
+
+fn validate_shown_theorem_name(thm: &str) -> Result<(), AnTTError> {
+    if thm.is_empty()
+        || thm.starts_with('-')
+        || thm.chars().any(|c| c.is_whitespace() || c.is_control())
+        || !is_safe_module_name(thm)
+    {
+        return Err(AnTTError::Toolchain(format!(
+            "invalid shown_theorem identifier `{thm}` (must be non-empty dotted identifier without leading `-`, whitespace, or control chars)"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_project_name(name: &str) -> Result<(), AnTTError> {

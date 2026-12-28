@@ -19,10 +19,14 @@ pub const FORBIDDEN_ANTT_FLAGS: &[&str] = &[
     "--trust",
 ];
 
-/// Fail closed if any argument contains a forbidden weakening flag.
+/// Fail closed if any argument contains a forbidden weakening flag, or if
+/// `--kernel` is passed with any value other than `"both"` (in either
+/// `--kernel=X` or two-token `["--kernel", X]` form, or trailing `--kernel`).
 pub fn validate_no_forbidden_flags<S: AsRef<str>>(args: &[S]) -> Result<(), AnTTError> {
-    for raw in args {
-        let arg = raw.as_ref();
+    let mut kernel_seen = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].as_ref();
         for forbidden in FORBIDDEN_ANTT_FLAGS {
             if arg == *forbidden
                 || arg
@@ -39,6 +43,27 @@ pub fn validate_no_forbidden_flags<S: AsRef<str>>(args: &[S]) -> Result<(), AnTT
                 flag: arg.to_string(),
             });
         }
+        if arg == "--kernel" {
+            if kernel_seen {
+                return Err(AnTTError::ForbiddenFlag {
+                    flag: "--kernel (duplicate)".to_string(),
+                });
+            }
+            kernel_seen = true;
+            let Some(next) = args.get(i + 1).map(AsRef::as_ref) else {
+                return Err(AnTTError::ForbiddenFlag {
+                    flag: "--kernel (missing value)".to_string(),
+                });
+            };
+            if next != "both" {
+                return Err(AnTTError::ForbiddenFlag {
+                    flag: format!("--kernel {next}"),
+                });
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
     }
     Ok(())
 }
@@ -70,6 +95,14 @@ fn module_line_regex() -> &'static Regex {
             r"^(?P<path>[^:\n]+\.antt):\s+(?P<admitted>\d+)\s+declaration\(s\)\s+admitted,\s+(?P<rejected>\d+)\s+rejected,\s+(?P<holes>\d+)\s+with holes(?P<tail>.*)$",
         )
         .expect("valid antt check regex")
+    })
+}
+
+fn benign_fresh_cache_tail_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"^;\s+nothing from the cache \(\d+ imported module\(s\) elaborated\)$")
+            .expect("valid fresh-cache tail regex")
     })
 }
 
@@ -142,10 +175,12 @@ pub fn parse_antt_check_output(
                     stderr: stderr.to_string(),
                 });
             }
-            if !tail.is_empty() && tail.contains("stopped") {
+            if !tail.is_empty() && !benign_fresh_cache_tail_regex().is_match(tail) {
                 return Err(AnTTError::ElaborationFailed {
                     exit_code: Some(code),
-                    reason: format!("antt check stopped early in `{path}`: `{tail}`"),
+                    reason: format!(
+                        "unexpected trailing diagnostic on module summary for `{path}`: `{tail}`"
+                    ),
                     stdout: stdout.to_string(),
                     stderr: stderr.to_string(),
                 });
@@ -204,17 +239,25 @@ fn checked_items_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"^checked:\s+(?P<items>\d+)\s+items$").expect("valid regex"))
 }
 
+fn not_checked_files_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"not checked:\s+(?P<stmt_only>\d+)\s+files(?:[^,\n]*,\s+(?P<dups>\d+)\s+second files)?")
+            .expect("valid not-checked regex")
+    })
+}
+
 /// Strictly parse and validate `antt-core --kernel both` output fail-closed.
 ///
 /// Requires ALL of:
 /// - `exit_code == 0`
 /// - Zero diagnostic lines starting with `antt-core:` or `missing:` on stdout or stderr
-/// - Exact `kernel: new` line AND exact `kernel: proved` line, with `kernel: new` strictly before `kernel: proved`
-/// - `checked: <N> items` with `N > 0`
-/// - Every requested `shown_theorem` appears quoted (`"<theorem>"`)
-/// - When `require_axioms_none` is true (or `shown_theorems` is non-empty): `axioms: none` appears at least `max(1, shown_theorems.len())` times
-/// - ZERO lines mention `axioms:` without ending in `axioms: none`
+/// - Zero `not checked: <M> files` or `<M> second files` with `M > 0`
+/// - Unique `kernel: new` < unique `kernel: proved` < unique `checked: <N> items` (`N > 0`)
 /// - Terminal non-empty stdout line is EXACTLY `"passed"`
+/// - Every requested `shown_theorem` has its own `"<thm>" :` block strictly AFTER `checked:`
+///   paired with a `-- ...; axioms: none` witness line within that theorem block
+/// - ZERO lines mention `axioms:` without ending in `axioms: none`
 pub fn parse_antt_core_output(
     exit_code: Option<i32>,
     stdout: &str,
@@ -234,6 +277,7 @@ pub fn parse_antt_core_output(
         }
     };
 
+    let not_checked_re = not_checked_files_regex();
     for line in stdout.lines().chain(stderr.lines()) {
         let trimmed = line.trim();
         if trimmed.starts_with("antt-core:") || trimmed.starts_with("missing:") {
@@ -252,6 +296,23 @@ pub fn parse_antt_core_output(
                 stderr: stderr.to_string(),
             });
         }
+        if let Some(caps) = not_checked_re.captures(trimmed) {
+            let stmt_only: u64 = caps["stmt_only"].parse().unwrap_or(u64::MAX);
+            let dups: u64 = caps
+                .name("dups")
+                .and_then(|m| m.as_str().parse().ok())
+                .unwrap_or(0);
+            if stmt_only > 0 || dups > 0 {
+                return Err(AnTTError::DualKernelFailed {
+                    exit_code: Some(code),
+                    reason: format!(
+                        "antt-core left files unchecked (`{trimmed}`)"
+                    ),
+                    stdout: stdout.to_string(),
+                    stderr: stderr.to_string(),
+                });
+            }
+        }
     }
 
     let lines: Vec<&str> = stdout
@@ -268,24 +329,44 @@ pub fn parse_antt_core_output(
         });
     }
 
-    let new_idx = lines
+    let new_positions: Vec<usize> = lines
         .iter()
-        .position(|&l| l == "kernel: new")
-        .ok_or_else(|| AnTTError::DualKernelFailed {
+        .enumerate()
+        .filter(|(_, &l)| l == "kernel: new")
+        .map(|(i, _)| i)
+        .collect();
+    if new_positions.len() != 1 {
+        return Err(AnTTError::DualKernelFailed {
             exit_code: Some(code),
-            reason: "antt-core output missing required `kernel: new` phase".to_string(),
+            reason: format!(
+                "antt-core output must contain exactly one `kernel: new` phase (found {})",
+                new_positions.len()
+            ),
             stdout: stdout.to_string(),
             stderr: stderr.to_string(),
-        })?;
-    let proved_idx = lines
+        });
+    }
+    let new_idx = new_positions[0];
+
+    let proved_positions: Vec<usize> = lines
         .iter()
-        .position(|&l| l == "kernel: proved")
-        .ok_or_else(|| AnTTError::DualKernelFailed {
+        .enumerate()
+        .filter(|(_, &l)| l == "kernel: proved")
+        .map(|(i, _)| i)
+        .collect();
+    if proved_positions.len() != 1 {
+        return Err(AnTTError::DualKernelFailed {
             exit_code: Some(code),
-            reason: "antt-core output missing required `kernel: proved` phase".to_string(),
+            reason: format!(
+                "antt-core output must contain exactly one `kernel: proved` phase (found {})",
+                proved_positions.len()
+            ),
             stdout: stdout.to_string(),
             stderr: stderr.to_string(),
-        })?;
+        });
+    }
+    let proved_idx = proved_positions[0];
+
     if new_idx >= proved_idx {
         return Err(AnTTError::DualKernelFailed {
             exit_code: Some(code),
@@ -296,19 +377,37 @@ pub fn parse_antt_core_output(
     }
 
     let checked_re = checked_items_regex();
-    let items_checked = lines
+    let checked_matches: Vec<(usize, u64)> = lines
         .iter()
-        .find_map(|l| {
+        .enumerate()
+        .filter_map(|(idx, l)| {
             checked_re
                 .captures(l)
                 .and_then(|c| c["items"].parse::<u64>().ok())
+                .map(|n| (idx, n))
         })
-        .ok_or_else(|| AnTTError::DualKernelFailed {
+        .collect();
+    if checked_matches.len() != 1 {
+        return Err(AnTTError::DualKernelFailed {
             exit_code: Some(code),
-            reason: "antt-core output missing `checked: <N> items` line".to_string(),
+            reason: format!(
+                "antt-core output must contain exactly one `checked: <N> items` line (found {})",
+                checked_matches.len()
+            ),
             stdout: stdout.to_string(),
             stderr: stderr.to_string(),
-        })?;
+        });
+    }
+    let (checked_idx, items_checked) = checked_matches[0];
+    if proved_idx >= checked_idx {
+        return Err(AnTTError::DualKernelFailed {
+            exit_code: Some(code),
+            reason: "antt-core `checked: <N> items` must appear strictly after `kernel: proved`"
+                .to_string(),
+            stdout: stdout.to_string(),
+            stderr: stderr.to_string(),
+        });
+    }
     if items_checked == 0 {
         return Err(AnTTError::DualKernelFailed {
             exit_code: Some(code),
@@ -318,52 +417,94 @@ pub fn parse_antt_core_output(
         });
     }
 
-    if lines.last().copied() != Some("passed") {
+    let terminal_idx = lines.len() - 1;
+    if lines[terminal_idx] != "passed" {
         return Err(AnTTError::DualKernelFailed {
             exit_code: Some(code),
             reason: format!(
                 "antt-core terminal line must be `passed`, got `{}`",
-                lines.last().copied().unwrap_or("")
+                lines[terminal_idx]
             ),
             stdout: stdout.to_string(),
             stderr: stderr.to_string(),
         });
     }
 
-    let axioms_none_count = lines
-        .iter()
-        .filter(|l| l.ends_with("axioms: none"))
-        .count();
+    let post_checked = &lines[checked_idx + 1..terminal_idx];
 
+    // Bind each requested shown_theorem to its own `"<thm>" :` block strictly after `checked:`
+    // and verify a paired `-- ...axioms: none` witness line within that theorem's block.
+    let mut matched_axioms_witnesses = 0usize;
     for thm in shown_theorems {
-        let quoted = format!("\"{thm}\"");
-        if !stdout.contains(&quoted) {
+        let header_prefix = format!("\"{thm}\" :");
+        let def_positions: Vec<usize> = post_checked
+            .iter()
+            .enumerate()
+            .filter(|(_, line)| line.starts_with(&header_prefix))
+            .map(|(idx, _)| idx)
+            .collect();
+        if def_positions.is_empty() {
             return Err(AnTTError::DualKernelFailed {
                 exit_code: Some(code),
-                reason: format!("antt-core output missing shown theorem `{thm}`"),
+                reason: format!(
+                    "antt-core output missing definition block `\"{thm}\" :` after `checked:`"
+                ),
                 stdout: stdout.to_string(),
                 stderr: stderr.to_string(),
             });
         }
+        // Check that the theorem block has a paired `-- ...axioms: none` line before the next `"..." :` block.
+        let mut found_paired_witness = false;
+        for start in def_positions {
+            let mut j = start + 1;
+            while j < post_checked.len() {
+                let l = post_checked[j];
+                if l.starts_with('"') && l.contains("\" :") {
+                    break;
+                }
+                if l.starts_with("-- ") && l.ends_with("axioms: none") {
+                    found_paired_witness = true;
+                    break;
+                }
+                j += 1;
+            }
+            if found_paired_witness {
+                break;
+            }
+        }
+        if !found_paired_witness {
+            return Err(AnTTError::DualKernelFailed {
+                exit_code: Some(code),
+                reason: format!(
+                    "antt-core definition block for `{thm}` lacks paired `-- ...axioms: none` witness"
+                ),
+                stdout: stdout.to_string(),
+                stderr: stderr.to_string(),
+            });
+        }
+        matched_axioms_witnesses += 1;
     }
 
-    let min_axioms_none = if !shown_theorems.is_empty() {
-        shown_theorems.len()
-    } else if require_axioms_none {
-        1
-    } else {
-        0
-    };
-    if axioms_none_count < min_axioms_none {
+    let total_axioms_none = post_checked
+        .iter()
+        .filter(|l| l.starts_with("-- ") && l.ends_with("axioms: none"))
+        .count();
+
+    if shown_theorems.is_empty() && require_axioms_none && total_axioms_none == 0 {
         return Err(AnTTError::DualKernelFailed {
             exit_code: Some(code),
-            reason: format!(
-                "antt-core output missing required `axioms: none` witness (expected >= {min_axioms_none}, found {axioms_none_count})"
-            ),
+            reason: "antt-core output missing required `-- ...axioms: none` witness after `checked:`"
+                .to_string(),
             stdout: stdout.to_string(),
             stderr: stderr.to_string(),
         });
     }
+
+    let axioms_none_count = if !shown_theorems.is_empty() {
+        matched_axioms_witnesses
+    } else {
+        total_axioms_none
+    };
 
     Ok(AnTTCoreSummary {
         exit_code: code,

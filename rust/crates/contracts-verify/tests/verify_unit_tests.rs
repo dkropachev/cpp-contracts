@@ -8,9 +8,9 @@ use contracts_schema::{sha256_bytes, AnnotationStatus, ProgressRecord, ProofStat
 use contracts_verify::{
     builtin_suite_targets, canonical_async_premises, canonical_domain_target,
     classify_with_boundaries, emit_antt_project, validate_target_verdict, ActiveBoundary,
-    AnTTExecutor, AsyncProgressSpec, DomainFamily, InternalDependency, MutationOutcome,
-    MutationSuite, ObligationSpec, PremiseCategory, ProgressObligationKind, SchedulingPremise,
-    TargetVerdict, VerificationDomain, VerificationEngine, VerifyError,
+    AnTTExecutor, AsyncProgressReport, AsyncProgressSpec, DomainFamily, InternalDependency,
+    MutationOutcome, MutationSuite, ObligationSpec, PremiseCategory, ProgressObligationKind,
+    SchedulingPremise, TargetVerdict, VerificationDomain, VerificationEngine, VerifyError,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -81,7 +81,7 @@ impl AnTTExecutor for StrictMockExecutor {
             },
             elaboration: AnTTCheckSummary {
                 exit_code: 0,
-                modules_checked: project.files.len(),
+                modules_checked: 1,
                 declarations_admitted: 1,
                 declarations_rejected: 0,
                 declarations_with_holes: 0,
@@ -148,7 +148,12 @@ impl AnTTExecutor for RubberStampExecutor {
                 declarations_admitted: 1,
                 declarations_rejected: 0,
                 declarations_with_holes: 0,
-                modules: vec![],
+                modules: vec![ModuleCheckLine {
+                    path: "src/Lib.antt".to_string(),
+                    admitted: 1,
+                    rejected: 0,
+                    with_holes: 0,
+                }],
             },
             dual_kernel: AnTTCoreSummary {
                 exit_code: 0,
@@ -394,11 +399,154 @@ fn mutation_suite_kills_all_mutants_with_strict_engine_and_detects_survivors_wit
         .iter()
         .any(|c| c.outcome == MutationOutcome::Survived));
 
-    // 3. Deterministic seeding produces same total/killed counts and valid SHA-256.
-    let seeded = MutationSuite::new("seeded", 42, None).run(&strict_engine).unwrap();
+    // 3. Deterministic seeding & allowed suites (`all`, `prover`, `invariants`) pass with valid SHA-256.
+    let seeded = MutationSuite::new("all", 42, None).run(&strict_engine).unwrap();
     assert!(seeded.passed);
     assert_eq!(seeded.total_count, 12);
     assert!(seeded.verify_integrity().is_ok());
+
+    let prover_only = MutationSuite::new("prover", 0, None).run(&strict_engine).unwrap();
+    assert!(prover_only.passed);
+    assert_eq!(prover_only.total_count, 5);
+
+    let inv_only = MutationSuite::new("invariants", 0, None).run(&strict_engine).unwrap();
+    assert!(inv_only.passed);
+    assert_eq!(inv_only.total_count, 7);
+
+    // 4. Unknown mutation suite name fails closed with `UnknownSuite`!
+    assert!(matches!(
+        MutationSuite::new("bogus-suite", 0, None).run(&strict_engine),
+        Err(VerifyError::UnknownSuite(_))
+    ));
+}
+
+/// Executor that always fails with a toolchain I/O error (proves MutationSuite NEVER returns false-green!).
+struct BrokenToolchainExecutor;
+
+impl AnTTExecutor for BrokenToolchainExecutor {
+    fn execute(&self, _project: &AnTTProjectInput) -> Result<AnTTReceipt, AnTTError> {
+        Err(AnTTError::Toolchain("simulated missing antt binary".to_string()))
+    }
+}
+
+/// Executor returning a syntactically valid receipt whose verdict is `Rejected`.
+struct RejectedReceiptExecutor;
+
+impl AnTTExecutor for RejectedReceiptExecutor {
+    fn execute(&self, project: &AnTTProjectInput) -> Result<AnTTReceipt, AnTTError> {
+        let mut receipt = StrictMockExecutor.execute(project)?;
+        receipt.verdict = DualKernelVerdict::Rejected;
+        receipt.receipt_sha256 = receipt.compute_sha256()?;
+        Ok(receipt)
+    }
+}
+
+#[test]
+fn review1_adversarial_soundness_broken_toolchain_deserialization_and_receipt_counters() {
+    // 1. Broken toolchain MUST fail `MutationSuite::run` with Err (never false-green PASSED!).
+    let broken_engine = VerificationEngine::new(BrokenToolchainExecutor);
+    assert!(matches!(
+        MutationSuite::new("all", 0, None).run(&broken_engine),
+        Err(VerifyError::IntegrityViolation(_))
+    ));
+    assert!(matches!(
+        MutationSuite::new("prover", 0, None).run(&broken_engine),
+        Err(VerifyError::IntegrityViolation(_))
+    ));
+
+    // 2. Domain/obligation mismatch in `emit_antt_project` fails closed.
+    let mut mismatched = canonical_domain_target(VerificationDomain::Scalar);
+    mismatched.obligation = ObligationSpec::LoopInvariant {
+        fuel: 2,
+        init_counter: 0,
+        limit: 1,
+        expected_final: 1,
+    };
+    assert!(matches!(
+        emit_antt_project(&mismatched),
+        Err(VerifyError::IntegrityViolation(_))
+    ));
+
+    // 3. `DualKernelVerdict::Rejected` receipt MUST NOT produce `ProofStatus::Proved`.
+    let rej_engine = VerificationEngine::new(RejectedReceiptExecutor);
+    let scalar = canonical_domain_target(VerificationDomain::Scalar);
+    let rej_verdict = rej_engine.verify_target(&scalar).unwrap();
+    assert_eq!(rej_verdict.proof_status, ProofStatus::Violated);
+
+    // 4. AsyncConditionalProgress without `async_progress` preserves `Violated` / `ToolError` (never masks as Unproved).
+    let mut async_no_spec = canonical_domain_target(VerificationDomain::AsyncConditionalProgress);
+    async_no_spec.async_progress = None;
+    let av = rej_engine.verify_target(&async_no_spec).unwrap();
+    assert_eq!(av.proof_status, ProofStatus::Violated);
+
+    // 5. `validate_target_verdict` rejects missing `antt_receipt` on `Proved` and rejects `progress.outcome == Proved`.
+    let strict_engine = VerificationEngine::new(StrictMockExecutor);
+    let mut valid_v = strict_engine.verify_target(&scalar).unwrap();
+    let mut no_receipt = valid_v.clone();
+    no_receipt.antt_receipt = None;
+    assert!(validate_target_verdict(&no_receipt).is_err());
+
+    valid_v.progress.outcome = ProofStatus::Proved;
+    assert!(validate_target_verdict(&valid_v).is_err());
+
+    // 6. Custom `Deserialize` fails closed on `InternalDependency { used_as_axiom: true }`,
+    //    invalid `AsyncProgressReport` (e.g. `status: "proved"` or wrong `covered_categories`),
+    //    and invalid `TargetVerdict` (missing receipt on proved verdict).
+    let bad_dep = serde_json::json!({
+        "target_id": "x",
+        "verified": false,
+        "used_as_axiom": true
+    });
+    assert!(serde_json::from_value::<InternalDependency>(bad_dep).is_err());
+
+    let bad_ap = serde_json::json!({
+        "status": "proved",
+        "obligation": "eventual-completion",
+        "premises": [],
+        "covered_categories": [],
+        "missing_categories": ["fairness", "message_delivery", "producer_completion", "cancellation_policy"],
+        "checked": false,
+        "discharged_by_safety": false,
+        "inferred_from_safety": false,
+        "safety_upgraded_by_progress_assumptions": false
+    });
+    assert!(serde_json::from_value::<AsyncProgressReport>(bad_ap).is_err());
+
+    let bad_ap_cats = serde_json::json!({
+        "status": "conditional",
+        "obligation": "eventual-completion",
+        "premises": [],
+        "covered_categories": ["fairness", "message_delivery", "producer_completion", "cancellation_policy"],
+        "missing_categories": [],
+        "checked": true,
+        "discharged_by_safety": false,
+        "inferred_from_safety": false,
+        "safety_upgraded_by_progress_assumptions": false
+    });
+    assert!(serde_json::from_value::<AsyncProgressReport>(bad_ap_cats).is_err());
+
+    let no_receipt_json = serde_json::to_value(&no_receipt).unwrap();
+    assert!(serde_json::from_value::<TargetVerdict>(no_receipt_json).is_err());
+
+    // 7. `VerificationReceipt::verify_integrity()` rejects falsified counters even if `receipt_sha256` is recomputed!
+    let mut rec = strict_engine.verify_suite("scalar", "test", None).unwrap();
+    rec.proved_count = 999;
+    rec.receipt_sha256 = rec.compute_sha256().unwrap();
+    assert!(rec.verify_integrity().is_err());
+
+    let mut rec_bad_manifest = strict_engine.verify_suite("scalar", "test", None).unwrap();
+    rec_bad_manifest.library_manifest_sha256 = "not-hex".to_string();
+    rec_bad_manifest.receipt_sha256 = rec_bad_manifest.compute_sha256().unwrap();
+    assert!(rec_bad_manifest.verify_integrity().is_err());
+
+    // 8. `MutationReport::verify_integrity()` rejects falsified `killed_count`/`passed` even with recomputed SHA-256!
+    let mut mrep = MutationSuite::new("invariants", 0, None)
+        .run(&strict_engine)
+        .unwrap();
+    mrep.cases[0].outcome = MutationOutcome::Survived;
+    // Keep falsified counts (`survived_count = 0`, `passed = true`) and recompute hash -> MUST STILL FAIL!
+    mrep.report_sha256 = mrep.compute_sha256().unwrap();
+    assert!(mrep.verify_integrity().is_err());
 }
 
 #[test]

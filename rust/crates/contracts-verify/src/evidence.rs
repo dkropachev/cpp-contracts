@@ -145,6 +145,11 @@ impl VerificationReceipt {
                 "invalid VerificationReceipt schema_version or kind".to_string(),
             ));
         }
+        if !is_valid_sha256_hex(&self.library_manifest_sha256) {
+            return Err(VerifyError::IntegrityViolation(
+                "library_manifest_sha256 is not a valid lowercase 64-hex SHA-256".to_string(),
+            ));
+        }
         if !is_valid_sha256_hex(&self.receipt_sha256) {
             return Err(VerifyError::IntegrityViolation(
                 "receipt_sha256 is not a valid lowercase 64-hex SHA-256".to_string(),
@@ -152,6 +157,48 @@ impl VerificationReceipt {
         }
         for v in &self.verdicts {
             validate_target_verdict(v)?;
+        }
+        let actual_proved = self
+            .verdicts
+            .iter()
+            .filter(|v| v.proof_status == ProofStatus::Proved)
+            .count();
+        let actual_conditional = self
+            .verdicts
+            .iter()
+            .filter(|v| v.proof_status == ProofStatus::Conditional)
+            .count();
+        let actual_violated = self
+            .verdicts
+            .iter()
+            .filter(|v| v.proof_status == ProofStatus::Violated)
+            .count();
+        let actual_unproved = self
+            .verdicts
+            .iter()
+            .filter(|v| v.proof_status == ProofStatus::Unproved)
+            .count();
+        let actual_unsupported = self
+            .verdicts
+            .iter()
+            .filter(|v| v.proof_status == ProofStatus::Unsupported)
+            .count();
+        let actual_tool_error = self
+            .verdicts
+            .iter()
+            .filter(|v| v.proof_status == ProofStatus::ToolError)
+            .count();
+        if self.target_count != self.verdicts.len()
+            || self.proved_count != actual_proved
+            || self.conditional_count != actual_conditional
+            || self.violated_count != actual_violated
+            || self.unproved_count != actual_unproved
+            || self.unsupported_count != actual_unsupported
+            || self.tool_error_count != actual_tool_error
+        {
+            return Err(VerifyError::IntegrityViolation(
+                "VerificationReceipt status counters disagree with verdicts".to_string(),
+            ));
         }
         let expected_overall = aggregate_proof_status(&self.verdicts);
         if self.overall_status != expected_overall {

@@ -742,4 +742,166 @@ exit 0
     assert_eq!(mjson["killed_count"], 12);
     assert_eq!(mjson["survived_count"], 0);
     assert!(mut_out_file.is_file());
+
+    // 3. Unknown `--suite bogus` on `contracts mutate` exits 2 (ToolOrIntegrityError).
+    let (bad_mcode, _, bad_merr) = run_args(&[
+        "contracts",
+        "--root",
+        root_str,
+        "--container",
+        "never",
+        "mutate",
+        "--suite",
+        "bogus",
+        "--antt-bin",
+        antt_str,
+        "--antt-core-bin",
+        core_str,
+        "--antt-root",
+        antt_root_str,
+    ]);
+    assert_eq!(bad_mcode, ExitCode::ToolOrIntegrityError, "err={bad_merr}");
+
+    // 4. Empty `--spec` JSON or non-matching `--target` fails closed with exit code 2.
+    let empty_spec = root.join("empty-spec.json");
+    fs::write(&empty_spec, "[]\n").unwrap();
+    let (ec, _, eerr) = run_args(&[
+        "contracts",
+        "--root",
+        root_str,
+        "--container",
+        "never",
+        "verify",
+        "--spec",
+        empty_spec.to_str().unwrap(),
+        "--antt-bin",
+        antt_str,
+        "--antt-core-bin",
+        core_str,
+        "--antt-root",
+        antt_root_str,
+    ]);
+    assert_eq!(ec, ExitCode::ToolOrIntegrityError, "err={eerr}");
+    assert!(eerr.contains("zero targets"), "err={eerr}");
+
+    // 5. Symlinked config-declared boundary registry fails closed (never silently skipped!).
+    let sym_repo = TempDir::new().unwrap();
+    let sym_root_str = sym_repo.path().to_str().unwrap();
+    let (ic, _, ie) = run_args(&[
+        "contracts",
+        "--root",
+        sym_root_str,
+        "init",
+        "--lang",
+        "cpp",
+        "--name",
+        "sym_boundary_test",
+    ]);
+    assert_eq!(ic, ExitCode::Pass, "err={ie}");
+    let real_b = sym_repo.path().join("real-boundaries.toml");
+    fs::rename(sym_repo.path().join("contracts/boundaries.toml"), &real_b).unwrap();
+    symlink(&real_b, sym_repo.path().join("contracts/boundaries.toml")).unwrap();
+    let (sbc, _, sberr) = run_args(&[
+        "contracts",
+        "--root",
+        sym_root_str,
+        "--container",
+        "never",
+        "verify",
+        "--suite",
+        "scalar",
+        "--antt-bin",
+        antt_str,
+        "--antt-core-bin",
+        core_str,
+        "--antt-root",
+        antt_root_str,
+    ]);
+    assert_eq!(sbc, ExitCode::ToolOrIntegrityError, "err={sberr}");
+    assert!(
+        sberr.to_ascii_lowercase().contains("symlink"),
+        "expected symlink rejection, got: {sberr}"
+    );
+
+    // 6. Container delegation path mapping: workspace paths translate to `/workspace/...` & forward `--quiet`;
+    //    outside-workspace paths fail closed!
+    let ws_spec = root.join("specs/custom.json");
+    fs::create_dir_all(ws_spec.parent().unwrap()).unwrap();
+    fs::write(&ws_spec, "[]").unwrap();
+    let mapped = contracts_cli::verify_cmd::map_path_to_container(&ws_spec, root, "--spec").unwrap();
+    assert_eq!(mapped, "/workspace/specs/custom.json");
+
+    let outside = TempDir::new().unwrap();
+    let outside_spec = outside.path().join("escape.json");
+    fs::write(&outside_spec, "[]").unwrap();
+    assert!(contracts_cli::verify_cmd::map_path_to_container(&outside_spec, root, "--spec").is_err());
+
+    // Direct test of `build_delegated_verify_args` and `build_delegated_mutate_args`.
+    use clap::Parser;
+    let parsed_verify = contracts_cli::cli::Cli::try_parse_from([
+        "contracts",
+        "--quiet",
+        "--output",
+        "build/out.json",
+        "verify",
+        "--suite",
+        "scalar",
+        "--spec",
+        "specs/custom.json",
+    ])
+    .unwrap();
+    if let contracts_cli::cli::Commands::Verify(ref vargs) = parsed_verify.command {
+        let delegated =
+            contracts_cli::verify_cmd::build_delegated_verify_args(&parsed_verify, vargs, root)
+                .unwrap();
+        assert!(delegated.contains(&"--quiet".to_string()));
+        assert!(delegated.contains(&"/workspace/build/out.json".to_string()));
+        assert!(delegated.contains(&"/workspace/specs/custom.json".to_string()));
+    } else {
+        panic!("expected Verify command");
+    }
+
+    let parsed_mutate = contracts_cli::cli::Cli::try_parse_from([
+        "contracts",
+        "--quiet",
+        "--output",
+        "build/mut.json",
+        "mutate",
+        "--suite",
+        "invariants",
+    ])
+    .unwrap();
+    if let contracts_cli::cli::Commands::Mutate(ref margs) = parsed_mutate.command {
+        let delegated =
+            contracts_cli::mutate_cmd::build_delegated_mutate_args(&parsed_mutate, margs, root)
+                .unwrap();
+        assert!(delegated.contains(&"--quiet".to_string()));
+        assert!(delegated.contains(&"/workspace/build/mut.json".to_string()));
+        assert!(delegated.contains(&"invariants".to_string()));
+    } else {
+        panic!("expected Mutate command");
+    }
+
+    // Symlinked `--output` rejected fail-closed!
+    let sym_out = root.join("sym-out.json");
+    symlink(&mut_out_file, &sym_out).unwrap();
+    let (soc, _, soerr) = run_args(&[
+        "contracts",
+        "--root",
+        root_str,
+        "--container",
+        "never",
+        "--output",
+        sym_out.to_str().unwrap(),
+        "verify",
+        "--suite",
+        "scalar",
+        "--antt-bin",
+        antt_str,
+        "--antt-core-bin",
+        core_str,
+        "--antt-root",
+        antt_root_str,
+    ]);
+    assert_eq!(soc, ExitCode::ToolOrIntegrityError, "err={soerr}");
 }

@@ -2,17 +2,26 @@
 //! closed if ANY mutant survives.
 
 use contracts_antt::AnTTRunner;
-use contracts_schema::{atomic_write_json, ExitCode, RunManager};
+use contracts_schema::{atomic_write_json, reject_symlink_ancestors, ExitCode, RunManager};
 use contracts_verify::{MutationSuite, VerificationEngine};
 use std::io::Write;
 use std::path::Path;
 
 use crate::cli::{Cli, MutateArgs, OutputFormat};
-use crate::container::plan_container_execution;
+use crate::container::{build_container_argv, plan_container_execution, ContainerPlan};
 use crate::resolve_root;
-use crate::verify_cmd::{build_host_probe_env, execute_container_plan, resolve_toolchain};
+use crate::verify_cmd::{
+    build_host_probe_env, execute_container_plan, map_path_to_container, normalize_lexical_path,
+    resolve_toolchain,
+};
 
-fn build_delegated_mutate_args(cli: &Cli, args: &MutateArgs) -> Vec<String> {
+/// Build the container-delegated argument vector for `contracts mutate`, mapping
+/// workspace-relative `--output` to `/workspace/...` and forwarding `--quiet`.
+pub fn build_delegated_mutate_args(
+    cli: &Cli,
+    args: &MutateArgs,
+    repo_root: &Path,
+) -> Result<Vec<String>, String> {
     let mut sub = Vec::new();
     let fmt = if args.json {
         OutputFormat::Json
@@ -30,6 +39,13 @@ fn build_delegated_mutate_args(cli: &Cli, args: &MutateArgs) -> Vec<String> {
         }
         .to_string(),
     );
+    if cli.quiet {
+        sub.push("--quiet".to_string());
+    }
+    if let Some(ref out_path) = cli.output {
+        sub.push("--output".to_string());
+        sub.push(map_path_to_container(out_path, repo_root, "--output")?);
+    }
     sub.push("mutate".to_string());
     sub.push("--suite".to_string());
     sub.push(args.suite.clone());
@@ -39,7 +55,7 @@ fn build_delegated_mutate_args(cli: &Cli, args: &MutateArgs) -> Vec<String> {
         sub.push("--target".to_string());
         sub.push(target.clone());
     }
-    sub
+    Ok(sub)
 }
 
 fn persist_mutation_output<T: serde::Serialize>(
@@ -48,17 +64,20 @@ fn persist_mutation_output<T: serde::Serialize>(
     value: &T,
     exit_code: ExitCode,
 ) -> Result<(), String> {
+    reject_symlink_ancestors(output_path, None).map_err(|e| e.to_string())?;
     if output_path.extension().and_then(|s| s.to_str()) == Some("json") {
         atomic_write_json(output_path, value).map_err(|e| e.to_string())?;
         return Ok(());
     }
     let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     let build_dir = canonical_root.join("build");
-    let resolved_out = if output_path.is_absolute() {
+    let raw_out = if output_path.is_absolute() {
         output_path.to_path_buf()
     } else {
         canonical_root.join(output_path)
     };
+    let resolved_out = normalize_lexical_path(&raw_out)?;
+    reject_symlink_ancestors(&resolved_out, None).map_err(|e| e.to_string())?;
     if resolved_out.starts_with(&build_dir) && resolved_out != build_dir {
         let mut run = RunManager::create_at(&resolved_out, &canonical_root, "mutate")
             .map_err(|e| e.to_string())?;
@@ -66,7 +85,7 @@ fn persist_mutation_output<T: serde::Serialize>(
             .map_err(|e| e.to_string())?;
         run.finish(exit_code).map_err(|e| e.to_string())?;
     } else {
-        atomic_write_json(&output_path.join("mutation-report.json"), value)
+        atomic_write_json(&resolved_out.join("mutation-report.json"), value)
             .map_err(|e| e.to_string())?;
     }
     Ok(())
@@ -98,9 +117,34 @@ pub fn run<W1: Write, W2: Write>(
         }
     };
 
-    let sub_args = build_delegated_mutate_args(cli, args);
-    let plan = plan_container_execution(cli.container, true, &probe_env, &sub_args);
-    if let Some(code) = execute_container_plan(&plan, out, err) {
+    let initial_plan = plan_container_execution(cli.container, true, &probe_env, &[]);
+    let effective_plan = match initial_plan {
+        ContainerPlan::Delegate {
+            runtime,
+            image,
+            reason,
+            ..
+        } => match build_delegated_mutate_args(cli, args, &root) {
+            Ok(mapped_args) => match build_container_argv(
+                runtime,
+                &image,
+                &probe_env.repo_root,
+                probe_env.config_path.as_deref(),
+                &mapped_args,
+            ) {
+                Ok(argv) => ContainerPlan::Delegate {
+                    runtime,
+                    image,
+                    argv,
+                    reason,
+                },
+                Err(reason) => ContainerPlan::Unavailable { reason },
+            },
+            Err(reason) => ContainerPlan::Unavailable { reason },
+        },
+        other => other,
+    };
+    if let Some(code) = execute_container_plan(&effective_plan, out, err) {
         return code;
     }
 

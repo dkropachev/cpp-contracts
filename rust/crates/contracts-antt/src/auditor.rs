@@ -79,13 +79,27 @@ pub fn audit_antt_source(source: &str) -> Result<(), Vec<AuditDiagnostic>> {
     let mut line = 1usize;
     let mut col = 1usize;
     let mut block_comment_depth = 0usize;
+    let mut block_comment_start: Option<(usize, usize)> = None;
     let mut in_line_comment = false;
     let mut in_string = false;
+    let mut string_start: Option<(usize, usize)> = None;
 
     while i < len {
         let ch = chars[i];
 
         if ch == '\n' {
+            if in_string {
+                let (sline, scol) = string_start.unwrap_or((line, col));
+                diagnostics.push(AuditDiagnostic {
+                    line: sline,
+                    column: scol,
+                    kind: AuditViolationKind::UnsafeEscape,
+                    token: "\"".to_string(),
+                    message: "unterminated string literal before newline".to_string(),
+                });
+                in_string = false;
+                string_start = None;
+            }
             in_line_comment = false;
             line += 1;
             col = 1;
@@ -108,6 +122,9 @@ pub fn audit_antt_source(source: &str) -> Result<(), Vec<AuditDiagnostic>> {
             }
             if ch == '-' && i + 1 < len && chars[i + 1] == '}' {
                 block_comment_depth -= 1;
+                if block_comment_depth == 0 {
+                    block_comment_start = None;
+                }
                 col += 2;
                 i += 2;
                 continue;
@@ -119,12 +136,30 @@ pub fn audit_antt_source(source: &str) -> Result<(), Vec<AuditDiagnostic>> {
 
         if in_string {
             if ch == '\\' && i + 1 < len {
+                if chars[i + 1] == '\n' {
+                    // Do not swallow newline: emit unterminated string and update line/col accurately.
+                    let (sline, scol) = string_start.unwrap_or((line, col));
+                    diagnostics.push(AuditDiagnostic {
+                        line: sline,
+                        column: scol,
+                        kind: AuditViolationKind::UnsafeEscape,
+                        token: "\\\n".to_string(),
+                        message: "unterminated string literal across escaped newline".to_string(),
+                    });
+                    in_string = false;
+                    string_start = None;
+                    line += 1;
+                    col = 1;
+                    i += 2;
+                    continue;
+                }
                 col += 2;
                 i += 2;
                 continue;
             }
             if ch == '"' {
                 in_string = false;
+                string_start = None;
             }
             col += 1;
             i += 1;
@@ -142,6 +177,7 @@ pub fn audit_antt_source(source: &str) -> Result<(), Vec<AuditDiagnostic>> {
         // Start of `{-` block comment
         if ch == '{' && i + 1 < len && chars[i + 1] == '-' {
             block_comment_depth = 1;
+            block_comment_start = Some((line, col));
             col += 2;
             i += 2;
             continue;
@@ -179,6 +215,7 @@ pub fn audit_antt_source(source: &str) -> Result<(), Vec<AuditDiagnostic>> {
         // String literal
         if ch == '"' {
             in_string = true;
+            string_start = Some((line, col));
             col += 1;
             i += 1;
             continue;
@@ -205,6 +242,27 @@ pub fn audit_antt_source(source: &str) -> Result<(), Vec<AuditDiagnostic>> {
         i += 1;
     }
 
+    if in_string {
+        let (sline, scol) = string_start.unwrap_or((line, col));
+        diagnostics.push(AuditDiagnostic {
+            line: sline,
+            column: scol,
+            kind: AuditViolationKind::UnsafeEscape,
+            token: "\"".to_string(),
+            message: "unterminated string literal at end of file".to_string(),
+        });
+    }
+    if block_comment_depth > 0 {
+        let (cline, ccol) = block_comment_start.unwrap_or((line, col));
+        diagnostics.push(AuditDiagnostic {
+            line: cline,
+            column: ccol,
+            kind: AuditViolationKind::UnsafeEscape,
+            token: "{-".to_string(),
+            message: "unterminated block comment at end of file".to_string(),
+        });
+    }
+
     if diagnostics.is_empty() {
         Ok(())
     } else {
@@ -218,13 +276,17 @@ fn check_identifier_token(
     column: usize,
     diagnostics: &mut Vec<AuditDiagnostic>,
 ) {
-    // Check full dotted module paths for classical or unsafe imports first.
-    if word == "Prim.Axiom"
-        || word.starts_with("Prim.Axiom.")
-        || word == "reals-classical"
-        || word.starts_with("reals-classical.")
-        || word.split('.').any(|seg| seg == "Classical")
-    {
+    let segments: Vec<&str> = word.split('.').collect();
+
+    // Check segment-bounded classical imports (`Prim.Axiom`, `reals-classical`, `Classical`).
+    let has_prim_axiom = segments
+        .windows(2)
+        .any(|pair| pair[0] == "Prim" && pair[1] == "Axiom");
+    let has_classical = has_prim_axiom
+        || segments
+            .iter()
+            .any(|&seg| seg == "reals-classical" || seg == "Classical");
+    if has_classical {
         diagnostics.push(AuditDiagnostic {
             line,
             column,
@@ -237,7 +299,8 @@ fn check_identifier_token(
         return;
     }
 
-    if word.split('.').any(|seg| {
+    // Check every `.`-separated segment for unsafe escapes.
+    if segments.iter().any(|&seg| {
         matches!(
             seg,
             "Unsafe" | "unsafe" | "unsafe_cast" | "trustMe" | "believe_me" | "sorry" | "admit"
@@ -253,37 +316,52 @@ fn check_identifier_token(
         return;
     }
 
-    // Check individual segments for forbidden keywords (`postulate`, `axiom`, `hole`, `trust`).
-    match word {
-        "postulate" => diagnostics.push(AuditDiagnostic {
-            line,
-            column,
-            kind: AuditViolationKind::Postulate,
-            token: word.to_string(),
-            message: "`postulate` is forbidden; zero axioms allowed".to_string(),
-        }),
-        "axiom" => diagnostics.push(AuditDiagnostic {
-            line,
-            column,
-            kind: AuditViolationKind::Axiom,
-            token: word.to_string(),
-            message: "`axiom` is forbidden; zero axioms allowed".to_string(),
-        }),
-        "hole" => diagnostics.push(AuditDiagnostic {
-            line,
-            column,
-            kind: AuditViolationKind::Hole,
-            token: word.to_string(),
-            message: "`hole` is forbidden; zero holes allowed".to_string(),
-        }),
-        "trust" => diagnostics.push(AuditDiagnostic {
-            line,
-            column,
-            kind: AuditViolationKind::Trust,
-            token: word.to_string(),
-            message: "`trust` escape is forbidden in constructive proofs".to_string(),
-        }),
-        _ => {}
+    // Check EVERY `.`-separated segment for forbidden keywords (`postulate`, `axiom`, `hole`, `trust`)
+    // so qualified paths like `Foo.postulate` or `Bar.axiom` cannot bypass auditing.
+    for &seg in &segments {
+        match seg {
+            "postulate" => {
+                diagnostics.push(AuditDiagnostic {
+                    line,
+                    column,
+                    kind: AuditViolationKind::Postulate,
+                    token: word.to_string(),
+                    message: "`postulate` is forbidden; zero axioms allowed".to_string(),
+                });
+                return;
+            }
+            "axiom" => {
+                diagnostics.push(AuditDiagnostic {
+                    line,
+                    column,
+                    kind: AuditViolationKind::Axiom,
+                    token: word.to_string(),
+                    message: "`axiom` is forbidden; zero axioms allowed".to_string(),
+                });
+                return;
+            }
+            "hole" => {
+                diagnostics.push(AuditDiagnostic {
+                    line,
+                    column,
+                    kind: AuditViolationKind::Hole,
+                    token: word.to_string(),
+                    message: "`hole` is forbidden; zero holes allowed".to_string(),
+                });
+                return;
+            }
+            "trust" => {
+                diagnostics.push(AuditDiagnostic {
+                    line,
+                    column,
+                    kind: AuditViolationKind::Trust,
+                    token: word.to_string(),
+                    message: "`trust` escape is forbidden in constructive proofs".to_string(),
+                });
+                return;
+            }
+            _ => {}
+        }
     }
 }
 

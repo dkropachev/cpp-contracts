@@ -8,8 +8,8 @@
 //! ZERO `--allow-holes`).
 
 use contracts_schema::{
-    atomic_write_text, canonical_json_sha256, read_regular_to_string, reject_symlink_ancestors,
-    sha256_file, to_pretty_canonical_json_string,
+    atomic_write_text, canonical_json_sha256, is_valid_sha256_hex, read_regular_to_string,
+    reject_symlink_ancestors, sha256_file, strict_contained_path, to_pretty_canonical_json_string,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -224,7 +224,13 @@ pub fn build_constructive_seplogic_overlay(
     let driver_src = driver_dir.join("src").join("Lib.antt");
     atomic_write_text(
         &driver_src,
-        "use seplogic.Ra.IProd\nuse seplogic.Ra.Constructions.Opt\nuse seplogic.Ra.Share\n",
+        "use seplogic.Ra.IProd\n\
+         use seplogic.Ra.Constructions.Opt\n\
+         use seplogic.Ra.Share\n\
+         from std.Bool use true\n\
+         from std.Path use refl, ◌≡◌\n\
+         pub overlay_driver_ok : true ≡ true\n\
+         overlay_driver_ok = refl\n",
     )?;
 
     let timeout = Duration::from_secs(toolchain.timeout_secs.max(1));
@@ -235,7 +241,7 @@ pub fn build_constructive_seplogic_overlay(
         "check".to_string(),
         "-j".to_string(),
         jobs.clone(),
-        driver_src.display().to_string(),
+        "src".to_string(),
     ];
     let elab_out = run_process_with_timeout(
         &toolchain.antt_bin,
@@ -244,23 +250,12 @@ pub fn build_constructive_seplogic_overlay(
         &[("ANTT_CACHE_DIR", overlay_cache.display().to_string())],
         timeout,
     )?;
-    if elab_out.timed_out || elab_out.exit_code != Some(0) {
-        return Err(AnTTError::ConstructiveIsolation(format!(
-            "constructive seplogic elaboration failed (exit {:?}): {}{}",
-            elab_out.exit_code, elab_out.stdout, elab_out.stderr
-        )));
+    if elab_out.timed_out {
+        return Err(AnTTError::ConstructiveIsolation(
+            "constructive seplogic elaboration timed out".to_string(),
+        ));
     }
-    // Check that elaboration did not reject or introduce holes across stdout+stderr.
-    let combined = format!("{}\n{}", elab_out.stdout, elab_out.stderr);
-    if combined.contains("with errors")
-        || combined.contains("stopped before the end")
-        || !combined.contains("0 rejected, 0 with holes")
-    {
-        return Err(AnTTError::ConstructiveIsolation(format!(
-            "constructive seplogic elaboration reported errors/holes: {combined}"
-        )));
-    }
-    let _ = parse_antt_check_output; // module-line parser used by runner for full projects
+    parse_antt_check_output(elab_out.exit_code, &elab_out.stdout, &elab_out.stderr)?;
 
     // Inspect EVERY `.oantt` in `overlay_cache` and verify the 3 derived modules.
     let _cache_inspection = inspect_oantt_cache_dir(&overlay_cache)?;
@@ -348,9 +343,52 @@ impl ConstructiveOverlayReceipt {
     }
 
     pub fn verify_integrity(&self) -> Result<(), AnTTError> {
+        if self.schema_version != 1 || self.kind != "constructive-seplogic-overlay" {
+            return Err(AnTTError::ConstructiveIsolation(
+                "invalid constructive overlay receipt schema_version or kind".to_string(),
+            ));
+        }
         if self.allow_axioms_used || self.allow_holes_used {
             return Err(AnTTError::ConstructiveIsolation(
                 "constructive overlay receipt must never allow axioms or holes".to_string(),
+            ));
+        }
+        if self.overlay_items_checked == 0 {
+            return Err(AnTTError::ConstructiveIsolation(
+                "constructive overlay receipt has 0 items checked".to_string(),
+            ));
+        }
+        if self.modules.len() != UPSTREAM_AXIOM_MODULES.len() {
+            return Err(AnTTError::ConstructiveIsolation(format!(
+                "constructive overlay must cover all {} upstream seplogic modules (found {})",
+                UPSTREAM_AXIOM_MODULES.len(),
+                self.modules.len()
+            )));
+        }
+        for &required in &UPSTREAM_AXIOM_MODULES {
+            let rec = self.modules.get(required).ok_or_else(|| {
+                AnTTError::ConstructiveIsolation(format!(
+                    "constructive overlay missing required module `{required}`"
+                ))
+            })?;
+            if rec.module_name != required {
+                return Err(AnTTError::ConstructiveIsolation(format!(
+                    "constructive overlay module key `{required}` mismatches record `{}`",
+                    rec.module_name
+                )));
+            }
+            if !is_valid_sha256_hex(&rec.upstream_sha256)
+                || !is_valid_sha256_hex(&rec.derived_sha256)
+                || !is_valid_sha256_hex(&rec.oantt_sha256)
+            {
+                return Err(AnTTError::ConstructiveIsolation(format!(
+                    "constructive overlay module `{required}` has invalid SHA-256 digest"
+                )));
+            }
+        }
+        if !is_valid_sha256_hex(&self.fingerprint) {
+            return Err(AnTTError::ConstructiveIsolation(
+                "constructive overlay fingerprint is not a valid SHA-256 hex digest".to_string(),
             ));
         }
         let expected = self.compute_fingerprint()?;
@@ -372,6 +410,7 @@ pub fn materialize_constructive_closure(
     seed_modules: &[String],
     dest_dir: &Path,
 ) -> Result<BTreeMap<String, String>, AnTTError> {
+    overlay.verify_integrity()?;
     reject_symlink_ancestors(logic_cache_dir, None)?;
     reject_symlink_ancestors(dest_dir, None)?;
     if fs::symlink_metadata(dest_dir).is_ok() {
@@ -431,7 +470,7 @@ pub fn materialize_constructive_closure(
     for mod_name in reachable {
         let (src_path, _) = &by_module[&mod_name];
         let file_name = format!("{mod_name}.oantt");
-        let dst_path = dest_dir.join(&file_name);
+        let dst_path = strict_contained_path(dest_dir, &file_name)?;
         fs::copy(src_path, &dst_path).map_err(|source| AnTTError::Io {
             path: dst_path.clone(),
             source,

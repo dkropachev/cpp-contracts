@@ -87,13 +87,67 @@ fn parse_json_array_items(path: &Path, key: &str, raw: &str) -> Result<Vec<Strin
         .collect())
 }
 
+fn parse_ascii_digits<T: std::str::FromStr>(
+    path: &Path,
+    key: &str,
+    raw: &str,
+) -> Result<T, AnTTError> {
+    if raw.is_empty() || !raw.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AnTTError::InvalidOantt {
+            path: path.to_path_buf(),
+            reason: format!(
+                "`--@ {key}` must be a non-empty unsigned ASCII decimal integer, got `{raw}`"
+            ),
+        });
+    }
+    raw.parse::<T>().map_err(|_| AnTTError::InvalidOantt {
+        path: path.to_path_buf(),
+        reason: format!("`--@ {key}` integer overflow/parse error: `{raw}`"),
+    })
+}
+
+/// Validate a dotted AnTT module identifier (no `/`, `\`, `..`, NUL, or whitespace).
+pub fn is_safe_module_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.contains("..")
+        || name.chars().any(char::is_whitespace)
+    {
+        return false;
+    }
+    name.split('.').all(|seg| {
+        !seg.is_empty()
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    })
+}
+
+fn reject_duplicate<T>(
+    slot: &Option<T>,
+    path: &Path,
+    key: &str,
+) -> Result<(), AnTTError> {
+    if slot.is_some() {
+        return Err(AnTTError::InvalidOantt {
+            path: path.to_path_buf(),
+            reason: format!("duplicate singleton `--@ {key}` header is forbidden"),
+        });
+    }
+    Ok(())
+}
+
 /// Inspect raw `.oantt` bytes fail-closed.
 ///
 /// Validates:
 /// - Rejects `--@ antt-source-only`
+/// - Rejects duplicate singleton `--@` headers (prevents header-overwrite bypass)
+/// - Rejects malformed/tab-padded header keys and non-ASCII-digit counts
+/// - Validates `--@ module` is a safe dotted identifier (no path traversal)
 /// - Requires valid `--@ antt-checked <version>` (version >= 1)
-/// - Requires `--@ module <nonempty>` and `--@ digest <nonempty>`
-/// - Parses `--@ axioms [...]`, `--@ holes [...]`, `--@ refused [...]`
+/// - Requires `--@ module <safe>`, `--@ digest <nonempty>`, `--@ axioms [...]`, `--@ holes [...]`
 /// - Requires `--@ body <len>` with exact trailing byte length (`body_offset + len == bytes.len()`)
 /// - Requires non-empty binary payload starting with magic `b"ATB2"`
 pub fn parse_oantt_bytes(bytes: &[u8], path: &Path) -> Result<OanttInfo, AnTTError> {
@@ -116,7 +170,7 @@ pub fn parse_oantt_bytes(bytes: &[u8], path: &Path) -> Result<OanttInfo, AnTTErr
     let mut declarations: Option<u64> = None;
     let mut axioms: Option<Vec<String>> = None;
     let mut holes: Option<Vec<String>> = None;
-    let mut refused = Vec::new();
+    let mut refused: Option<Vec<String>> = None;
     let mut declared_body_len: Option<usize> = None;
 
     let mut pos = 0usize;
@@ -142,10 +196,28 @@ pub fn parse_oantt_bytes(bytes: &[u8], path: &Path) -> Result<OanttInfo, AnTTErr
             .trim_end_matches('\r');
         pos += rel_nl + 1;
 
+        // Reject extra leading whitespace or tabs before the header key (prevents key-smuggling).
+        if line_str.is_empty() || line_str.starts_with(|c: char| c.is_whitespace()) {
+            return Err(AnTTError::InvalidOantt {
+                path: path.to_path_buf(),
+                reason: format!("malformed `--@` header line with leading whitespace: `{line_str}`"),
+            });
+        }
+
         let (key, value) = match line_str.split_once(' ') {
             Some((k, v)) => (k, v.trim()),
             None => (line_str, ""),
         };
+        if key.is_empty()
+            || !key
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        {
+            return Err(AnTTError::InvalidOantt {
+                path: path.to_path_buf(),
+                reason: format!("invalid `--@` header key `{key}`"),
+            });
+        }
 
         match key {
             "antt-source-only" => {
@@ -156,10 +228,8 @@ pub fn parse_oantt_bytes(bytes: &[u8], path: &Path) -> Result<OanttInfo, AnTTErr
                 });
             }
             "antt-checked" => {
-                let ver: u32 = value.parse().map_err(|_| AnTTError::InvalidOantt {
-                    path: path.to_path_buf(),
-                    reason: format!("invalid `--@ antt-checked` format version `{value}`"),
-                })?;
+                reject_duplicate(&format_version, path, "antt-checked")?;
+                let ver: u32 = parse_ascii_digits(path, "antt-checked", value)?;
                 if ver < MIN_OANTT_FORMAT_VERSION {
                     return Err(AnTTError::InvalidOantt {
                         path: path.to_path_buf(),
@@ -169,24 +239,48 @@ pub fn parse_oantt_bytes(bytes: &[u8], path: &Path) -> Result<OanttInfo, AnTTErr
                 format_version = Some(ver);
             }
             "seal" => {
-                if !value.is_empty() {
-                    seal = Some(value.to_string());
+                reject_duplicate(&seal, path, "seal")?;
+                if value.is_empty() {
+                    return Err(AnTTError::InvalidOantt {
+                        path: path.to_path_buf(),
+                        reason: "empty `--@ seal` header".to_string(),
+                    });
                 }
+                seal = Some(value.to_string());
             }
             "kernel" => {
-                if !value.is_empty() {
-                    kernel = Some(value.to_string());
+                reject_duplicate(&kernel, path, "kernel")?;
+                if value.is_empty() {
+                    return Err(AnTTError::InvalidOantt {
+                        path: path.to_path_buf(),
+                        reason: "empty `--@ kernel` header".to_string(),
+                    });
                 }
+                kernel = Some(value.to_string());
             }
             "module" => {
-                if !value.is_empty() {
-                    module = Some(value.to_string());
+                reject_duplicate(&module, path, "module")?;
+                if !is_safe_module_name(value) {
+                    return Err(AnTTError::InvalidOantt {
+                        path: path.to_path_buf(),
+                        reason: format!(
+                            "unsafe or malformed `--@ module` identifier `{value}`"
+                        ),
+                    });
                 }
+                module = Some(value.to_string());
             }
             "library" => {
-                if !value.is_empty() {
-                    library = Some(value.to_string());
+                reject_duplicate(&library, path, "library")?;
+                if !is_safe_module_name(value) {
+                    return Err(AnTTError::InvalidOantt {
+                        path: path.to_path_buf(),
+                        reason: format!(
+                            "unsafe or malformed `--@ library` identifier `{value}`"
+                        ),
+                    });
                 }
+                library = Some(value.to_string());
             }
             "import" => {
                 if let Some(target) = value.split_whitespace().next() {
@@ -206,31 +300,35 @@ pub fn parse_oantt_bytes(bytes: &[u8], path: &Path) -> Result<OanttInfo, AnTTErr
                 is_part = true;
             }
             "declarations" => {
-                let n: u64 = value.parse().map_err(|_| AnTTError::InvalidOantt {
-                    path: path.to_path_buf(),
-                    reason: format!("invalid `--@ declarations` count `{value}`"),
-                })?;
+                reject_duplicate(&declarations, path, "declarations")?;
+                let n: u64 = parse_ascii_digits(path, "declarations", value)?;
                 declarations = Some(n);
             }
             "axioms" => {
+                reject_duplicate(&axioms, path, "axioms")?;
                 axioms = Some(parse_json_array_items(path, "axioms", value)?);
             }
             "holes" => {
+                reject_duplicate(&holes, path, "holes")?;
                 holes = Some(parse_json_array_items(path, "holes", value)?);
             }
             "refused" => {
-                refused = parse_json_array_items(path, "refused", value)?;
+                reject_duplicate(&refused, path, "refused")?;
+                refused = Some(parse_json_array_items(path, "refused", value)?);
             }
             "digest" => {
-                if !value.is_empty() {
-                    digest = Some(value.to_string());
+                reject_duplicate(&digest, path, "digest")?;
+                if value.is_empty() {
+                    return Err(AnTTError::InvalidOantt {
+                        path: path.to_path_buf(),
+                        reason: "empty `--@ digest` header".to_string(),
+                    });
                 }
+                digest = Some(value.to_string());
             }
             "body" => {
-                let len: usize = value.parse().map_err(|_| AnTTError::InvalidOantt {
-                    path: path.to_path_buf(),
-                    reason: format!("invalid `--@ body` byte length `{value}`"),
-                })?;
+                reject_duplicate(&declared_body_len, path, "body")?;
+                let len: usize = parse_ascii_digits(path, "body", value)?;
                 declared_body_len = Some(len);
                 body_offset = Some(pos);
                 break;
@@ -303,7 +401,7 @@ pub fn parse_oantt_bytes(bytes: &[u8], path: &Path) -> Result<OanttInfo, AnTTErr
         declarations,
         axioms,
         holes,
-        refused,
+        refused: refused.unwrap_or_default(),
         body_offset,
         body_len: actual_body.len(),
         total_len: bytes.len(),
