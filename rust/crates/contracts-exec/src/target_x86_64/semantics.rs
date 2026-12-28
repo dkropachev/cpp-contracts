@@ -118,7 +118,14 @@ pub struct XCond {
 enum XFlags {
     Undef,
     Cmp { bits: u8, lhs: XExpr, rhs: XExpr },
-    Add { bits: u8, lhs: XExpr, rhs: XExpr },
+    Add { bits: u8, lhs: XExpr, rhs: XExpr, result: XExpr },
+    IncDec {
+        bits: u8,
+        old_val: XExpr,
+        delta: i8, // +1 for inc, -1 for dec
+        result: XExpr,
+        prev_flags: Box<XFlags>,
+    },
     Test { bits: u8, result: XExpr },
 }
 
@@ -201,7 +208,7 @@ fn negate_cond(c: &XCond) -> XCond {
     }
 }
 
-fn trunc_x(val: XExpr, dst_bits: u8) -> XExpr {
+pub fn trunc_x(val: XExpr, dst_bits: u8) -> XExpr {
     match val {
         XExpr::Const { value, .. } => XExpr::Const {
             value: value & mask_bits(dst_bits),
@@ -296,9 +303,72 @@ fn simplify_x(expr: XExpr) -> XExpr {
                     }
                 }
             }
+            if op == "and" {
+                let all_ones = mask_bits(bits);
+                if matches!(r, XExpr::Const { value, .. } if (value & all_ones) == all_ones) {
+                    return l;
+                }
+                if matches!(l, XExpr::Const { value, .. } if (value & all_ones) == all_ones) {
+                    return r;
+                }
+            }
             if op == "and" && bits == 8 {
-                if let (XExpr::Cond(c), XExpr::Const { value: 1, .. }) = (&l, &r) {
+                if let (XExpr::Cond(c), XExpr::Const { value: 1, .. })
+                | (XExpr::Const { value: 1, .. }, XExpr::Cond(c)) = (&l, &r)
+                {
                     return XExpr::Cond(c.clone());
+                }
+            }
+            if op == "add" && bits == 64 {
+                if matches!(l, XExpr::Const { value: 0, .. }) {
+                    return r;
+                }
+                if matches!(r, XExpr::Const { value: 0, .. }) {
+                    return l;
+                }
+                // Pointer + integer offset arithmetic (e.g., Rust -O0 `add rax, rdx` for slice indexing)
+                match (&l, &r) {
+                    (
+                        XExpr::Ptr {
+                            region,
+                            offset,
+                            nonnull_kind,
+                        },
+                        other,
+                    ) if !matches!(other, XExpr::Ptr { .. } | XExpr::StackPtr { .. }) => {
+                        let new_off = simplify_x(XExpr::BinOp {
+                            op: "add".to_string(),
+                            bits: 64,
+                            lhs: offset.clone(),
+                            rhs: Box::new(other.clone()),
+                        });
+                        return XExpr::Ptr {
+                            region: region.clone(),
+                            offset: Box::new(new_off),
+                            nonnull_kind: nonnull_kind.clone(),
+                        };
+                    }
+                    (
+                        other,
+                        XExpr::Ptr {
+                            region,
+                            offset,
+                            nonnull_kind,
+                        },
+                    ) if !matches!(other, XExpr::Ptr { .. } | XExpr::StackPtr { .. }) => {
+                        let new_off = simplify_x(XExpr::BinOp {
+                            op: "add".to_string(),
+                            bits: 64,
+                            lhs: offset.clone(),
+                            rhs: Box::new(other.clone()),
+                        });
+                        return XExpr::Ptr {
+                            region: region.clone(),
+                            offset: Box::new(new_off),
+                            nonnull_kind: nonnull_kind.clone(),
+                        };
+                    }
+                    _ => {}
                 }
             }
             if let (XExpr::Const { value: a, .. }, XExpr::Const { value: b, .. }) = (&l, &r) {
@@ -335,6 +405,26 @@ fn eval_cond_from_flags(cc: &str, flags: &XFlags) -> Result<XCond, ExecError> {
             "condition `{cc}` reads undefined RFLAGS"
         ))),
         XFlags::Cmp { bits, lhs, rhs } => {
+            if let (XExpr::Cond(c), XExpr::Const { value: 0, .. })
+            | (XExpr::Const { value: 0, .. }, XExpr::Cond(c)) = (lhs, rhs)
+            {
+                if cc == "ne" {
+                    return Ok((**c).clone());
+                }
+                if cc == "e" {
+                    return Ok(negate_cond(c));
+                }
+            }
+            if let (XExpr::Cond(c), XExpr::Const { value: 1, .. })
+            | (XExpr::Const { value: 1, .. }, XExpr::Cond(c)) = (lhs, rhs)
+            {
+                if cc == "e" {
+                    return Ok((**c).clone());
+                }
+                if cc == "ne" {
+                    return Ok(negate_cond(c));
+                }
+            }
             let pred = match cc {
                 "e" => "eq",
                 "ne" => "ne",
@@ -359,28 +449,123 @@ fn eval_cond_from_flags(cc: &str, flags: &XFlags) -> Result<XCond, ExecError> {
                 rhs: rhs.clone(),
             })
         }
-        XFlags::Add { bits, lhs, rhs } => {
-            let pred = match cc {
-                "o" => "add_of",
-                "no" => "add_nof",
-                "b" => "add_cf",
-                "ae" => "add_ncf",
-                "e" => "eq",
-                "ne" => "ne",
-                "s" => "sbit",
-                "ns" => "nsbit",
-                _ => {
-                    return Err(ExecError::X86Unsupported(format!(
-                        "unsupported add-flags condition `{cc}`"
-                    )));
-                }
-            };
-            Ok(XCond {
-                pred: pred.to_string(),
+        XFlags::Add { bits, lhs, rhs, result } => {
+            let zero = XExpr::Const {
+                value: 0,
                 bits: *bits,
-                lhs: lhs.clone(),
-                rhs: rhs.clone(),
-            })
+            };
+            match cc {
+                "o" => Ok(XCond {
+                    pred: "add_of".to_string(),
+                    bits: *bits,
+                    lhs: lhs.clone(),
+                    rhs: rhs.clone(),
+                }),
+                "no" => Ok(XCond {
+                    pred: "add_nof".to_string(),
+                    bits: *bits,
+                    lhs: lhs.clone(),
+                    rhs: rhs.clone(),
+                }),
+                "b" => Ok(XCond {
+                    pred: "add_cf".to_string(),
+                    bits: *bits,
+                    lhs: lhs.clone(),
+                    rhs: rhs.clone(),
+                }),
+                "ae" => Ok(XCond {
+                    pred: "add_ncf".to_string(),
+                    bits: *bits,
+                    lhs: lhs.clone(),
+                    rhs: rhs.clone(),
+                }),
+                "e" => Ok(XCond {
+                    pred: "eq".to_string(),
+                    bits: *bits,
+                    lhs: result.clone(),
+                    rhs: zero,
+                }),
+                "ne" => Ok(XCond {
+                    pred: "ne".to_string(),
+                    bits: *bits,
+                    lhs: result.clone(),
+                    rhs: zero,
+                }),
+                "s" => Ok(XCond {
+                    pred: "sbit".to_string(),
+                    bits: *bits,
+                    lhs: result.clone(),
+                    rhs: zero,
+                }),
+                "ns" => Ok(XCond {
+                    pred: "nsbit".to_string(),
+                    bits: *bits,
+                    lhs: result.clone(),
+                    rhs: zero,
+                }),
+                _ => Err(ExecError::X86Unsupported(format!(
+                    "unsupported add-flags condition `{cc}`"
+                ))),
+            }
+        }
+        XFlags::IncDec {
+            bits,
+            old_val,
+            delta,
+            result,
+            prev_flags,
+        } => {
+            let zero = XExpr::Const {
+                value: 0,
+                bits: *bits,
+            };
+            let one = XExpr::Const {
+                value: 1,
+                bits: *bits,
+            };
+            match cc {
+                // `inc`/`dec` preserve CF from `prev_flags`!
+                "b" | "ae" => eval_cond_from_flags(cc, prev_flags),
+                "e" => Ok(XCond {
+                    pred: "eq".to_string(),
+                    bits: *bits,
+                    lhs: result.clone(),
+                    rhs: zero,
+                }),
+                "ne" => Ok(XCond {
+                    pred: "ne".to_string(),
+                    bits: *bits,
+                    lhs: result.clone(),
+                    rhs: zero,
+                }),
+                "s" => Ok(XCond {
+                    pred: "sbit".to_string(),
+                    bits: *bits,
+                    lhs: result.clone(),
+                    rhs: zero,
+                }),
+                "ns" => Ok(XCond {
+                    pred: "nsbit".to_string(),
+                    bits: *bits,
+                    lhs: result.clone(),
+                    rhs: zero,
+                }),
+                "o" if *delta == 1 => Ok(XCond {
+                    pred: "add_of".to_string(),
+                    bits: *bits,
+                    lhs: old_val.clone(),
+                    rhs: one,
+                }),
+                "no" if *delta == 1 => Ok(XCond {
+                    pred: "add_nof".to_string(),
+                    bits: *bits,
+                    lhs: old_val.clone(),
+                    rhs: one,
+                }),
+                _ => Err(ExecError::X86Unsupported(format!(
+                    "unsupported inc/dec condition `{cc}` (delta={delta})"
+                ))),
+            }
         }
         XFlags::Test { bits, result } => {
             let zero = XExpr::Const {
@@ -425,32 +610,107 @@ fn xcond_truth_under(cond: &XCond, path_conds: &[XCond]) -> Option<bool> {
     if path_conds.contains(&negate_cond(cond)) {
         return Some(false);
     }
-    // Check null-pointer check on non-null pointers (e.g. Rust -O0 debug check)
-    if (cond.pred == "eq" || cond.pred == "ne")
-        && matches!(cond.rhs, XExpr::Const { value: 0, .. })
-    {
-        if let XExpr::Ptr { nonnull_kind, .. } = &cond.lhs {
+    // Check null-pointer check on non-null pointers (e.g. Rust -O0 debug check), in either operand order!
+    if cond.pred == "eq" || cond.pred == "ne" {
+        let maybe_ptr = match (&cond.lhs, &cond.rhs) {
+            (XExpr::Ptr { nonnull_kind, .. }, XExpr::Const { value: 0, .. })
+            | (XExpr::Const { value: 0, .. }, XExpr::Ptr { nonnull_kind, .. }) => {
+                Some(nonnull_kind.as_str())
+            }
+            _ => None,
+        };
+        if let Some(nonnull_kind) = maybe_ptr {
             if nonnull_kind == "always" {
                 return Some(cond.pred == "ne");
             }
-            if nonnull_kind == "guarded_slice"
-                && path_conds.iter().any(|pc| pc.pred == "ult")
-            {
-                return Some(cond.pred == "ne");
-            }
-            if nonnull_kind == "guarded_buf_data"
-                && path_conds.iter().any(|pc| pc.pred == "ult")
+            if (nonnull_kind == "guarded_slice" || nonnull_kind == "guarded_buf_data")
+                && path_conds
+                    .iter()
+                    .any(|pc| pc.pred == "ult" || pc.pred == "ugt")
             {
                 return Some(cond.pred == "ne");
             }
         }
     }
-    // Unsigned add carry `add_cf(x, 1)` is false whenever `ult(x, y)` holds in path_conds.
+    // Same-region in-bounds pointer no-wraparound check (`ptr.add(idx) >= ptr`, emitted by Rust -O0 ub_checks)
+    if let (
+        XExpr::Ptr {
+            region: r1,
+            offset: o1,
+            nonnull_kind: nk1,
+        },
+        XExpr::Ptr {
+            region: r2,
+            offset: o2,
+            ..
+        },
+    ) = (&cond.lhs, &cond.rhs)
+    {
+        if r1 == r2
+            && matches!(o2.as_ref(), XExpr::Const { value: 0, .. })
+            && (nk1 == "guarded_slice" || nk1 == "guarded_buf_data")
+            && path_conds.iter().any(|pc| {
+                (pc.pred == "ult" && pc.lhs == **o1) || (pc.pred == "ugt" && pc.rhs == **o1)
+            })
+        {
+            match cond.pred.as_str() {
+                "ult" => return Some(false),
+                "uge" => return Some(true),
+                _ => {}
+            }
+        }
+    }
+    // Pointer + in-bounds offset unsigned carry check (`add ptr, idx; jb panic`)
+    if let XExpr::Ptr { nonnull_kind, .. } = &cond.lhs {
+        if (nonnull_kind == "guarded_slice" || nonnull_kind == "guarded_buf_data")
+            && path_conds.iter().any(|pc| {
+                (pc.pred == "ult" && pc.lhs == cond.rhs) || (pc.pred == "ugt" && pc.rhs == cond.rhs)
+            })
+        {
+            if cond.pred == "add_cf" {
+                return Some(false);
+            }
+            if cond.pred == "add_ncf" {
+                return Some(true);
+            }
+        }
+    }
+    // Unsigned wraparound check `(x + 1) <u x` (emitted by Rust -O0 for `uadd.with.overflow(x, 1)`):
+    // whenever `ult(x, y)` or `ugt(y, x)` holds in `path_conds`, `x < u64::MAX`, so `x + 1` cannot wrap!
+    let is_plus_one_of = |sum: &XExpr, base: &XExpr| -> bool {
+        matches!(
+            sum,
+            XExpr::BinOp { op, lhs, rhs, .. }
+                if op == "add"
+                    && ((lhs.as_ref() == base && matches!(rhs.as_ref(), XExpr::Const { value: 1, .. }))
+                        || (rhs.as_ref() == base && matches!(lhs.as_ref(), XExpr::Const { value: 1, .. })))
+        )
+    };
+    let bounded_below_max = |x: &XExpr| -> bool {
+        path_conds
+            .iter()
+            .any(|pc| (pc.pred == "ult" && &pc.lhs == x) || (pc.pred == "ugt" && &pc.rhs == x))
+    };
+    if is_plus_one_of(&cond.lhs, &cond.rhs) && bounded_below_max(&cond.rhs) {
+        match cond.pred.as_str() {
+            "ult" | "ule" => return Some(false),
+            "uge" | "ugt" => return Some(true),
+            _ => {}
+        }
+    }
+    if is_plus_one_of(&cond.rhs, &cond.lhs) && bounded_below_max(&cond.lhs) {
+        match cond.pred.as_str() {
+            "ugt" | "uge" => return Some(false),
+            "ule" | "ult" => return Some(true),
+            _ => {}
+        }
+    }
+    // Unsigned add carry `add_cf(x, 1)` is false whenever `ult(x, y)` or `ugt(y, x)` holds in path_conds.
     if cond.pred == "add_cf"
         && matches!(cond.rhs, XExpr::Const { value: 1, .. })
         && path_conds
             .iter()
-            .any(|pc| pc.pred == "ult" && pc.lhs == cond.lhs)
+            .any(|pc| (pc.pred == "ult" && pc.lhs == cond.lhs) || (pc.pred == "ugt" && pc.rhs == cond.lhs))
     {
         return Some(false);
     }
@@ -458,7 +718,7 @@ fn xcond_truth_under(cond: &XCond, path_conds: &[XCond]) -> Option<bool> {
         && matches!(cond.rhs, XExpr::Const { value: 1, .. })
         && path_conds
             .iter()
-            .any(|pc| pc.pred == "ult" && pc.lhs == cond.lhs)
+            .any(|pc| (pc.pred == "ult" && pc.lhs == cond.lhs) || (pc.pred == "ugt" && pc.rhs == cond.lhs))
     {
         return Some(true);
     }
@@ -479,13 +739,18 @@ pub fn xexpr_to_antt_mexpr(expr: &XExpr) -> Result<String, ExecError> {
                 .unwrap_or(0);
             Ok(format!("(m_field {pidx} {offset})"))
         }
-        XExpr::MemLoad { offset, signed, width_bytes, .. } => {
+        XExpr::MemLoad {
+            offset,
+            signed,
+            width_bytes,
+            ..
+        } => {
             let idx = xexpr_to_antt_mexpr(offset)?;
             let base = format!("(m_mem 0 {idx})");
             if *signed {
                 Ok(format!("(m_sext {} 32 {base})", width_bytes * 8))
             } else {
-                Ok(format!("(m_zext {} 32 {base})", width_bytes * 8))
+                Ok(base)
             }
         }
         XExpr::BinOp { op, bits, lhs, rhs } => {
@@ -537,7 +802,7 @@ pub fn xexpr_to_antt_mexpr(expr: &XExpr) -> Result<String, ExecError> {
     }
 }
 
-fn xcond_to_antt_mexpr(c: &XCond) -> Result<String, ExecError> {
+pub fn xcond_to_antt_mexpr(c: &XCond) -> Result<String, ExecError> {
     let l = xexpr_to_antt_mexpr(&c.lhs)?;
     let r = xexpr_to_antt_mexpr(&c.rhs)?;
     let pred = match c.pred.as_str() {
@@ -1133,12 +1398,15 @@ pub fn execute_x86_64_symbolic(
                             bits: insn.op_bits,
                             lhs: l,
                             rhs: r,
+                            result: res.clone(),
                         },
                         "sub" => XFlags::Cmp {
                             bits: insn.op_bits,
                             lhs: l,
                             rhs: r,
                         },
+                        // x86-64 `imul` leaves ZF/SF/PF/AF undefined!
+                        "mul" => XFlags::Undef,
                         _ => XFlags::Test {
                             bits: insn.op_bits,
                             result: res.clone(),
@@ -1153,17 +1421,24 @@ pub fn execute_x86_64_symbolic(
                         value: 1,
                         bits: insn.op_bits,
                     };
-                    let op = if insn.mnemonic == "inc" { "add" } else { "sub" };
+                    let (op, delta) = if insn.mnemonic == "inc" {
+                        ("add", 1i8)
+                    } else {
+                        ("sub", -1i8)
+                    };
                     let res = simplify_x(XExpr::BinOp {
                         op: op.to_string(),
                         bits: insn.op_bits,
                         lhs: Box::new(l.clone()),
-                        rhs: Box::new(one.clone()),
+                        rhs: Box::new(one),
                     });
-                    st.flags = XFlags::Add {
+                    let prev = std::mem::replace(&mut st.flags, XFlags::Undef);
+                    st.flags = XFlags::IncDec {
                         bits: insn.op_bits,
-                        lhs: l,
-                        rhs: one,
+                        old_val: l,
+                        delta,
+                        result: res.clone(),
+                        prev_flags: Box::new(prev),
                     };
                     st.write_operand(&insn.operands[0], insn.op_bits, res, pc, &struct_regions)?;
                     pc = next_pc;
@@ -1228,6 +1503,26 @@ pub fn execute_x86_64_symbolic(
                     pc = next_pc;
                 }
                 "jmp" => {
+                    if let Some(ref reloc) = insn.relocation {
+                        if is_rust_panic_symbol(&reloc.symbol_name) {
+                            let rsp = st.rsp_delta().unwrap_or(0);
+                            dead_panic_paths.push(X86Path {
+                                conditions: st.path_conds,
+                                return_value: None,
+                                stores: st.stores,
+                                calls: st.calls,
+                                rsp_delta_at_ret: rsp,
+                                callee_saved_preserved: BTreeMap::new(),
+                                terminated_by: "dead-panic".to_string(),
+                                insn_count: st.insn_count,
+                            });
+                            break;
+                        }
+                        return Err(ExecError::X86Unsupported(format!(
+                            "relocated tail-call jmp to `{}` ({}) at 0x{pc:x} is unsupported",
+                            reloc.symbol_name, reloc.r_type_name
+                        )));
+                    }
                     let Operand::Rel { target, .. } = insn.operands[0] else {
                         return Err(ExecError::X86Unsupported(format!(
                             "indirect jump forbidden at 0x{pc:x}"

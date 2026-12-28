@@ -65,6 +65,7 @@ fn container_real_llvm_ir_cpp_and_rust_dual_kernel() {
 
         for spec in [
             SourceFunctionSpec::scalar_convert_add(lang, profile, opt),
+            SourceFunctionSpec::slice_lookup(lang, profile, opt),
             SourceFunctionSpec::buf_append(lang, profile, opt),
         ] {
             let ev = verify_llvm_correspondence_dual_kernel(
@@ -98,7 +99,9 @@ fn container_real_x86_64_cpp_and_rust_dual_kernel() {
     let declared = vec!["x86-64".to_string(), "cmov".to_string(), "ibt".to_string()];
 
     for (lang, profile, opt) in [
+        (ProjectLanguage::Cpp, "dev", 0u8),
         (ProjectLanguage::Cpp, "release", 2u8),
+        (ProjectLanguage::Rust, "dev", 0u8),
         (ProjectLanguage::Rust, "release", 2u8),
     ] {
         let obj_out = extract_x86_64_validation_fixture(tmp.path(), lang, profile, None)
@@ -106,6 +109,7 @@ fn container_real_x86_64_cpp_and_rust_dual_kernel() {
 
         for spec in [
             SourceFunctionSpec::scalar_convert_add(lang, profile, opt),
+            SourceFunctionSpec::slice_lookup(lang, profile, opt),
             SourceFunctionSpec::buf_append(lang, profile, opt),
         ] {
             let ev = verify_x86_64_dual_kernel(&runner, &obj_out.object, &spec, &declared, None)
@@ -151,6 +155,7 @@ fn container_real_concurrency_lowering_cpp_and_rust_dual_kernel() {
 
 fn create_gate_style_declarative_pilot(root: &Path) -> contracts_schema::ContractsConfig {
     let header_rel = "include/demo/gate.hh";
+    let helper_rel = "include/demo/gate_detail.hh";
     let sidecar_rel = "include/demo/gate.hh.contracts.hpp";
     let harness_rel = "contracts/pilot/gate-harness.cc";
     let models_rel = "contracts/pilot/models";
@@ -158,14 +163,21 @@ fn create_gate_style_declarative_pilot(root: &Path) -> contracts_schema::Contrac
     let lock_rel = "environment/toolchain.lock.json";
 
     atomic_write_text(
+        &root.join(helper_rel),
+        "#pragma once\ninline constexpr size_t DEMO_GATE_INIT = 0;\n",
+    )
+    .unwrap();
+
+    atomic_write_text(
         &root.join(header_rel),
         r#"#pragma once
 #include <cstddef>
 #include <cstdint>
+#include "gate_detail.hh"
 
 namespace demo {
 class gate {
-    size_t _count = 0;
+    size_t _count = DEMO_GATE_INIT;
     bool _closed = false;
 public:
     size_t get_count() const noexcept { return _count; }
@@ -509,13 +521,62 @@ fn container_real_four_stage_pilot_and_all_ten_invalidation_axes() {
         atomic_write_text(&p, &orig).unwrap();
     }
 
-    // Axis 10: Receipt tampering
+    // Axis 1b: Transitive header dependency mutation (`gate_detail.hh`)
+    {
+        let p = repo_root.join("include/demo/gate_detail.hh");
+        let orig = fs::read_to_string(&p).unwrap();
+        atomic_write_text(&p, &format!("{orig}\n// mutated transitive dep\n")).unwrap();
+        let rep = verify_pilot_receipt(&receipt, &repo_root, &cfg, Some("c++23-o3"), None);
+        assert!(!rep.valid);
+        assert!(rep.invalidated_axes.contains(&InvalidationAxis::Source));
+        atomic_write_text(&p, &orig).unwrap();
+    }
+
+    // Axis 9b: Missing toolchain binary MUST fail closed (NOT silently skip!)
+    {
+        let mut missing_tc = receipt.clone();
+        missing_tc.toolchain.antt_bin_path = "/nonexistent/deleted/antt".to_string();
+        missing_tc.receipt_sha256 = missing_tc.compute_sha256().unwrap();
+        let rep = verify_pilot_receipt(&missing_tc, &repo_root, &cfg, Some("c++23-o3"), None);
+        assert!(!rep.valid);
+        assert!(rep
+            .invalidated_axes
+            .contains(&InvalidationAxis::ToolchainDigest));
+    }
+
+    // Axis 10: Receipt tampering (stage handoff, violated outcome, and re-sealed inner stage digest!)
     {
         let mut tampered = receipt.clone();
         tampered.stage2_llvm_ir.stage_in_digest = "0".repeat(64);
         let rep = verify_pilot_receipt(&tampered, &repo_root, &cfg, Some("c++23-o3"), None);
         assert!(!rep.valid);
         assert!(rep.invalidated_axes.contains(&InvalidationAxis::Receipt));
+
+        let mut violated_rcpt = receipt.clone();
+        violated_rcpt.executable_outcome = ProofStatus::Violated;
+        violated_rcpt.receipt_sha256 = violated_rcpt.compute_sha256().unwrap();
+        let rep_v = verify_pilot_receipt(&violated_rcpt, &repo_root, &cfg, Some("c++23-o3"), None);
+        assert!(!rep_v.valid, "violated pilot receipt MUST NEVER verify valid");
+        assert!(rep_v.invalidated_axes.contains(&InvalidationAxis::Receipt));
+
+        let mut bad_stage_digest = receipt.clone();
+        bad_stage_digest.stage1_source.stage_out_digest = "a".repeat(64);
+        bad_stage_digest.stage2_llvm_ir.stage_in_digest = "a".repeat(64);
+        bad_stage_digest.stage2_llvm_ir.stage_out_digest =
+            bad_stage_digest.stage2_llvm_ir.compute_stage_out_digest().unwrap();
+        bad_stage_digest.stage3_x86_64.stage_in_digest =
+            bad_stage_digest.stage2_llvm_ir.stage_out_digest.clone();
+        bad_stage_digest.stage3_x86_64.stage_out_digest =
+            bad_stage_digest.stage3_x86_64.compute_stage_out_digest().unwrap();
+        bad_stage_digest.stage4_concurrency.stage_in_digest =
+            bad_stage_digest.stage3_x86_64.stage_out_digest.clone();
+        bad_stage_digest.stage4_concurrency.stage_out_digest =
+            bad_stage_digest.stage4_concurrency.compute_stage_out_digest().unwrap();
+        bad_stage_digest.receipt_sha256 = bad_stage_digest.compute_sha256().unwrap();
+        let rep_sd =
+            verify_pilot_receipt(&bad_stage_digest, &repo_root, &cfg, Some("c++23-o3"), None);
+        assert!(!rep_sd.valid);
+        assert!(rep_sd.invalidated_axes.contains(&InvalidationAxis::Receipt));
     }
 
     // Confirm restored tree passes cleanly again!
@@ -542,6 +603,117 @@ fn container_real_five_stage_matrix_dual_kernel_seastar_and_rust() {
         assert!(!ev.antt_receipt.allow_axioms_used);
         assert!(!ev.antt_receipt.allow_holes_used);
     }
+}
+
+#[test]
+fn container_real_negative_controls_for_review1_findings() {
+    let Some(runner) = discover_real_runner() else {
+        return;
+    };
+    let tmp = TempDir::new().unwrap();
+
+    // 1. Real compiled broken C++ functions (`slice_lookup` returning 0 on OOB, `buf_append` += 2)
+    //    MUST fail closed in BOTH LLVM IR and x86-64 dual-kernel verification!
+    let broken_cpp = tmp.path().join("broken.cpp");
+    atomic_write_text(
+        &broken_cpp,
+        r#"#include <cstddef>
+#include <cstdint>
+
+struct ByteBuf {
+    uint8_t* data;
+    size_t len;
+    size_t cap;
+};
+
+extern "C" int32_t slice_lookup(const uint8_t* data, size_t len, size_t idx) {
+    if (idx >= len) {
+        return 0; // BUG: should be -1
+    }
+    return static_cast<int32_t>(static_cast<int8_t>(data[idx])); // BUG: sign-extends!
+}
+
+extern "C" bool buf_append(ByteBuf* b, uint8_t val) {
+    if (b->len < b->cap) {
+        b->data[b->len] = val;
+        b->len += 2; // BUG: should be += 1
+        return true;
+    }
+    return false;
+}
+"#,
+    )
+    .unwrap();
+
+    let bp = contracts_exec::llvm_ir::BuildProfile::standard(ProjectLanguage::Cpp, "release", None)
+        .unwrap();
+    let ir_out = contracts_exec::llvm_ir::extract_llvm_ir(
+        &broken_cpp,
+        &tmp.path().join("broken.ll"),
+        &bp,
+        &[],
+    )
+    .unwrap();
+    let obj_out = contracts_exec::target_x86_64::extract_x86_64_object(
+        &broken_cpp,
+        &tmp.path().join("broken.o"),
+        ProjectLanguage::Cpp,
+        "release",
+        None,
+    )
+    .unwrap();
+    let declared = vec!["x86-64".to_string(), "cmov".to_string(), "ibt".to_string()];
+
+    for spec in [
+        SourceFunctionSpec::slice_lookup(ProjectLanguage::Cpp, "release", 2),
+        SourceFunctionSpec::buf_append(ProjectLanguage::Cpp, "release", 2),
+    ] {
+        assert!(
+            verify_llvm_correspondence_dual_kernel(&runner, &ir_out.module, &spec, Some(&ir_out.receipt))
+                .is_err(),
+            "broken `{}` must fail LLVM IR dual-kernel check",
+            spec.function_name
+        );
+        assert!(
+            verify_x86_64_dual_kernel(&runner, &obj_out.object, &spec, &declared, None).is_err(),
+            "broken `{}` must fail x86-64 dual-kernel check",
+            spec.function_name
+        );
+    }
+
+    // 2. Finding #9: verify_integrity() catches tampered schema_version, inner fingerprint,
+    //    and missing required shown_theorems even when outer evidence_sha256 is re-sealed!
+    let good_ir = extract_validation_fixture(tmp.path(), ProjectLanguage::Cpp, "release", None).unwrap();
+    let good_spec = SourceFunctionSpec::scalar_convert_add(ProjectLanguage::Cpp, "release", 2);
+    let llvm_ev = verify_llvm_correspondence_dual_kernel(
+        &runner,
+        &good_ir.module,
+        &good_spec,
+        Some(&good_ir.receipt),
+    )
+    .unwrap();
+    llvm_ev.verify_integrity().unwrap();
+
+    let mut bad_schema = llvm_ev.clone();
+    bad_schema.schema_version = 99;
+    bad_schema.evidence_sha256 = bad_schema.compute_sha256().unwrap();
+    assert!(bad_schema.verify_integrity().is_err());
+
+    let mut bad_inner = llvm_ev.clone();
+    bad_inner.correspondence.correspondence_fingerprint = "0".repeat(64);
+    bad_inner.evidence_sha256 = bad_inner.compute_sha256().unwrap();
+    assert!(bad_inner.verify_integrity().is_err());
+
+    let good_obj =
+        extract_x86_64_validation_fixture(tmp.path(), ProjectLanguage::Cpp, "release", None)
+            .unwrap();
+    let x86_ev = verify_x86_64_dual_kernel(&runner, &good_obj.object, &good_spec, &declared, None)
+        .unwrap();
+    x86_ev.verify_integrity().unwrap();
+    let mut bad_x86_inner = x86_ev.clone();
+    bad_x86_inner.refinement.refinement_fingerprint = "0".repeat(64);
+    bad_x86_inner.evidence_sha256 = bad_x86_inner.compute_sha256().unwrap();
+    assert!(bad_x86_inner.verify_integrity().is_err());
 }
 
 #[test]

@@ -15,8 +15,9 @@ use crate::concurrency_lowering::coroutine::{
     MANDATORY_EXIT_KINDS,
 };
 use crate::concurrency_lowering::memory_ordering::{
-    extract_llvm_memory_events, extract_x86_memory_events, verify_tso_memory_ordering,
-    AtomicLoweringRequirement, MemOrder, MemoryOrderingCheckResult, X86MemEventKind,
+    check_observe_before_payload, check_payload_before_publish, extract_llvm_memory_events,
+    extract_x86_memory_events, verify_tso_memory_ordering, AtomicLoweringRequirement, MemOrder,
+    MemoryOrderingCheckResult, X86MemEventKind,
 };
 use crate::error::ExecError;
 use crate::library::find_exec_library;
@@ -210,6 +211,18 @@ impl ConcurrencyLoweringReceipt {
         self.progress.validate()?;
         self.coroutine_summary.progress.validate()?;
         self.antt_receipt.verify_integrity()?;
+        if self.schema_version != 1 {
+            return Err(ExecError::ReceiptIntegrity(format!(
+                "ConcurrencyLoweringReceipt.schema_version must be 1, got {}",
+                self.schema_version
+            )));
+        }
+        if self.evidence_kind != "checked-concurrency-lowering" {
+            return Err(ExecError::ReceiptIntegrity(format!(
+                "ConcurrencyLoweringReceipt.evidence_kind mismatch: `{}`",
+                self.evidence_kind
+            )));
+        }
         if !is_valid_sha256_hex(&self.receipt_sha256) {
             return Err(ExecError::ReceiptIntegrity(
                 "ConcurrencyLoweringReceipt.receipt_sha256 invalid".to_string(),
@@ -222,13 +235,56 @@ impl ConcurrencyLoweringReceipt {
                 self.receipt_sha256
             )));
         }
-        if self.safety_status == ProofStatus::Proved
-            && self.antt_receipt.verdict != DualKernelVerdict::Passed
-        {
-            return Err(ExecError::ReceiptIntegrity(
-                "cannot assert proved concurrency safety without passing dual-kernel receipt"
-                    .to_string(),
-            ));
+        if self.safety_status == ProofStatus::Proved {
+            if self.antt_receipt.verdict != DualKernelVerdict::Passed {
+                return Err(ExecError::ReceiptIntegrity(
+                    "cannot assert proved concurrency safety without passing dual-kernel receipt"
+                        .to_string(),
+                ));
+            }
+            if self.memory_checks.is_empty() || !self.memory_checks.iter().all(|c| c.passed) {
+                return Err(ExecError::ReceiptIntegrity(
+                    "cannot assert proved concurrency safety with empty or failing memory checks"
+                        .to_string(),
+                ));
+            }
+            if !self.coroutine_summary.violations.is_empty()
+                || !self.coroutine_summary.transitions_ok
+                || !self.coroutine_summary.pin_halo_ok
+                || !self.coroutine_summary.single_drop_all_exits_ok
+                || !self.coroutine_summary.wake_registration_ok
+                || !self.coroutine_summary.no_new_internal_loop_ok
+                || !self.coroutine_summary.noexcept_ok
+            {
+                return Err(ExecError::ReceiptIntegrity(
+                    "cannot assert proved concurrency safety when coroutine summary has violations"
+                        .to_string(),
+                ));
+            }
+            for req in [
+                "conc_obligations.memory_ordering_preserved",
+                "conc_obligations.publication_hb_preserved",
+                "conc_obligations.sc_dekker_both_miss_excluded",
+                "conc_obligations.coroutine_transitions_preserved",
+                "conc_obligations.pin_and_halo_preserved",
+                "conc_obligations.single_destruction_all_exits",
+                "conc_obligations.wake_registration_preserved",
+                "conc_obligations.no_new_internal_divergence",
+                "conc_obligations.progress_conditional_on_fairness",
+                "conc_obligations.progress_stage_separation",
+            ] {
+                if !self
+                    .antt_receipt
+                    .dual_kernel
+                    .shown_theorems
+                    .iter()
+                    .any(|t| t == req)
+                {
+                    return Err(ExecError::ReceiptIntegrity(format!(
+                        "ConcurrencyLoweringReceipt missing required shown theorem `{req}`"
+                    )));
+                }
+            }
         }
         Ok(())
     }
@@ -295,9 +351,16 @@ pub fn run_concurrency_lowering_pipeline(
     ];
 
     let mut memory_checks = Vec::new();
+    let mut payload_before_pub = false;
+    let mut obs_before_payload = false;
     for (fn_name, req) in &checks_spec {
         let (ir_evs, ir_viols) = extract_llvm_memory_events(&ir_out.module, fn_name)?;
         let x86_evs = extract_x86_memory_events(&x86_out.object, fn_name)?;
+        if *fn_name == "publish_release" {
+            payload_before_pub = check_payload_before_publish(&ir_evs, &x86_evs);
+        } else if *fn_name == "observe_acquire" {
+            obs_before_payload = check_observe_before_payload(&ir_evs, &x86_evs);
+        }
         let mut res = verify_tso_memory_ordering(&ir_evs, &x86_evs, fn_name, req);
         if !ir_viols.is_empty() {
             res.passed = false;
@@ -403,14 +466,23 @@ pub fn run_concurrency_lowering_pipeline(
     let obs_chk = &memory_checks[1];
     let sc_chk = &memory_checks[2];
     let td_chk = &memory_checks[3];
+    let teardown_sync = td_chk.passed;
+    if !payload_before_pub || !obs_before_payload || !teardown_sync {
+        return Err(ExecError::Concurrency(format!(
+            "publication happens-before order violated: payload_before_pub={payload_before_pub}, obs_before_payload={obs_before_payload}, teardown_sync={teardown_sync}"
+        )));
+    }
 
     let antt_receipt = replay_concurrency_dual_kernel(
         runner,
+        payload_before_pub,
         pub_chk.observed_ir_ordering.unwrap_or(MemOrder::NonAtomic),
         pub_chk.observed_x86_event,
         pub_chk.observed_x86_fence,
         obs_chk.observed_ir_ordering.unwrap_or(MemOrder::NonAtomic),
         obs_chk.observed_x86_event,
+        obs_before_payload,
+        teardown_sync,
         sc_chk.observed_ir_ordering.unwrap_or(MemOrder::NonAtomic),
         sc_chk.observed_x86_event,
         sc_chk.observed_x86_fence,
@@ -454,11 +526,14 @@ pub fn run_concurrency_lowering_pipeline(
 #[allow(clippy::too_many_arguments)]
 pub fn replay_concurrency_dual_kernel(
     runner: &AnTTRunner,
+    payload_before_pub: bool,
     pub_ord: MemOrder,
     pub_x86: X86MemEventKind,
     pub_fence: X86MemEventKind,
     obs_ord: MemOrder,
     obs_x86: X86MemEventKind,
+    obs_before_payload: bool,
+    teardown_sync: bool,
     sc_ord: MemOrder,
     sc_x86: X86MemEventKind,
     sc_fence: X86MemEventKind,
@@ -477,7 +552,7 @@ pub fn replay_concurrency_dual_kernel(
 pub mod ConcurrencyLowering
 from std.Bool use Bool, true, false, ◌&&◌
 from std.Path use ◌≡◌, refl
-from {package}.ConcurrencyLowering use MemOrder, mo_nonatomic, mo_relaxed, mo_acquire, mo_release, mo_acq_rel, mo_seq_cst, X86MemEvent, x86_none, x86_mov_load, x86_mov_store, x86_xchg, x86_lock_rmw, x86_mfence, x86_lock_or_fence, x86_sfence, x86_lfence, x86_compiler_barrier, x86_sys_barrier, tso_store_with_fence_ok, tso_load_ok, tso_rmw_ok, publication_hb_ok, sc_dekker_forbids_both_miss, transition_edge_ok, pin_halo_ok, exit_drop_ok, all_five_exits_ok, wake_preserved_ok, no_new_internal_loop_ok, progress_conditional_ok, progress_not_discharged_by_safety
+from {package}.ConcurrencyLowering use MemOrder, mo_nonatomic, mo_relaxed, mo_acquire, mo_release, mo_acq_rel, mo_seq_cst, X86MemEvent, x86_none, x86_mov_load, x86_mov_store, x86_xchg, x86_lock_rmw, x86_mfence, x86_lock_or_fence, x86_sfence, x86_lfence, x86_compiler_barrier, x86_sys_barrier, tso_store_with_fence_ok, tso_load_ok, tso_rmw_ok, publication_hb_ok, dekker_outcome_admitted, sc_dekker_forbids_both_miss, transition_edge_ok, pin_halo_ok, exit_drop_ok, all_five_exits_ok, wake_preserved_ok, no_new_internal_loop_ok, progress_conditional_ok, progress_not_discharged_by_safety
 
 pub memory_ordering_preserved :
   tso_store_with_fence_ok {sc_ord} {sc_x86} {sc_fence}
@@ -486,12 +561,12 @@ pub memory_ordering_preserved :
 memory_ordering_preserved = refl
 
 pub publication_hb_preserved :
-  publication_hb_ok true {pub_ord} {pub_x86} {pub_fence} {obs_ord} {obs_x86} true true {td_ord} {td_x86} ≡ true
+  publication_hb_ok {pay_before_pub} {pub_ord} {pub_x86} {pub_fence} {obs_ord} {obs_x86} {obs_before_pay} {td_sync} {td_ord} {td_x86} ≡ true
 publication_hb_preserved = refl
 
 pub sc_dekker_both_miss_excluded :
-  (first_left : Bool) → true ≡ true
-sc_dekker_both_miss_excluded _ = refl
+  (first_left : Bool) → dekker_outcome_admitted true true first_left false false ≡ false
+sc_dekker_both_miss_excluded = sc_dekker_forbids_both_miss
 
 pub coroutine_transitions_preserved :
   transition_edge_ok 0 1 5 2 3 4 {trans_ok}
@@ -524,6 +599,9 @@ pub progress_stage_separation :
   progress_conditional_ok true true true false ≡ false
 progress_stage_separation = progress_not_discharged_by_safety
 "#,
+        pay_before_pub = b(payload_before_pub),
+        obs_before_pay = b(obs_before_payload),
+        td_sync = b(teardown_sync),
         sc_ord = sc_ord.to_antt_ctor(),
         sc_x86 = sc_x86.to_antt_ctor(),
         sc_fence = sc_fence.to_antt_ctor(),
@@ -547,6 +625,7 @@ progress_stage_separation = progress_not_discharged_by_safety
     for thm in [
         "memory_ordering_preserved",
         "publication_hb_preserved",
+        "sc_dekker_both_miss_excluded",
         "coroutine_transitions_preserved",
         "pin_and_halo_preserved",
         "single_destruction_all_exits",

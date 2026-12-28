@@ -728,3 +728,589 @@ fn fail_closed_deserialization_blocks_forbidden_states_and_unknown_fields() {
     assert!(serde_json::from_str::<X86VerificationEvidence>("{}").is_err());
     assert!(serde_json::from_str::<PilotEvidenceReceipt>("{}").is_err());
 }
+
+// ---------------------------------------------------------------------------
+// 5. Review Cycle 1 Regression Tests (Findings #1–#9)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn review1_finding1_x86_nonvacuous_mexpr_bare_ret_movsbl_and_buf_append() {
+    let declared = vec!["x86-64".to_string(), "cmov".to_string()];
+
+    // 1. Bare `ret` (0xC3) MUST fail as Violated for ALL three BehaviorKinds!
+    for spec in [
+        SourceFunctionSpec::scalar_convert_add(ProjectLanguage::Cpp, "release", 2),
+        SourceFunctionSpec::slice_lookup(ProjectLanguage::Cpp, "release", 2),
+        SourceFunctionSpec::buf_append(ProjectLanguage::Cpp, "release", 2),
+    ] {
+        let bare_ret = synthetic_obj(&spec.function_name, vec![0xC3]);
+        let (res, _, _) = check_x86_64_refinement(&bare_ret, &spec, &declared, None).unwrap();
+        assert_eq!(
+            res.refinement_status,
+            ProofStatus::Violated,
+            "bare `ret` must be Violated for {}",
+            spec.function_name
+        );
+    }
+
+    // 2. `movsbl eax, byte ptr [rdi + rdx]` (0F BE 04 17) MUST be caught even wrapped in zext 32->64!
+    // cmp rdx, rsi (48 39 F2); jae +5 (73 05); movsbl eax, [rdi+rdx] (0F BE 04 17); ret (C3); mov eax, -1 (B8 FF FF FF FF); ret (C3)
+    let slice_spec = SourceFunctionSpec::slice_lookup(ProjectLanguage::Cpp, "release", 2);
+    let movsbl_obj = synthetic_obj(
+        "slice_lookup",
+        vec![
+            0x48, 0x39, 0xF2, 0x73, 0x05, 0x0F, 0xBE, 0x04, 0x17, 0xC3, 0xB8, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xC3,
+        ],
+    );
+    let (res_sext, _, _) =
+        check_x86_64_refinement(&movsbl_obj, &slice_spec, &declared, None).unwrap();
+    assert_eq!(res_sext.refinement_status, ProofStatus::Violated);
+    assert!(
+        res_sext.violations.iter().any(|v| v.contains("movsbl")),
+        "expected movsbl violation, got {:?}",
+        res_sext.violations
+    );
+    assert!(
+        res_sext
+            .extracted_x86_mexpr
+            .as_deref()
+            .unwrap_or("")
+            .contains("m_sext"),
+        "extracted MExpr must reflect actual movsbl m_sext, got {:?}",
+        res_sext.extracted_x86_mexpr
+    );
+    assert_ne!(res_sext.extracted_x86_mexpr, res_sext.expected_llvm_mexpr);
+
+    // 3. Valid `movzbl eax, byte ptr [rdi + rdx]` (0F B6 04 17) passes and derives real MExpr
+    let movzbl_obj = synthetic_obj(
+        "slice_lookup",
+        vec![
+            0x48, 0x39, 0xF2, 0x73, 0x05, 0x0F, 0xB6, 0x04, 0x17, 0xC3, 0xB8, 0xFF, 0xFF, 0xFF,
+            0xFF, 0xC3,
+        ],
+    );
+    let (res_zext, _, _) =
+        check_x86_64_refinement(&movzbl_obj, &slice_spec, &declared, None).unwrap();
+    assert_eq!(
+        res_zext.refinement_status,
+        ProofStatus::Proved,
+        "violations={:?}",
+        res_zext.violations
+    );
+    assert!(res_zext
+        .extracted_x86_mexpr
+        .as_deref()
+        .unwrap()
+        .contains("m_zext 8 32 (m_mem 0 (m_param 2))"));
+
+    // 4. Unguarded `buf_append` (stores without len < cap branch) MUST fail as Violated!
+    // mov rax, [rdi+8] (48 8B 47 08); mov rcx, [rdi] (48 8B 0F); mov [rcx+rax], sil (40 88 34 01);
+    // add rax, 1 (48 83 C0 01); mov [rdi+8], rax (48 89 47 08); mov al, 1 (B0 01); ret (C3)
+    let buf_spec = SourceFunctionSpec::buf_append(ProjectLanguage::Cpp, "release", 2);
+    let unguarded_buf = synthetic_obj(
+        "buf_append",
+        vec![
+            0x48, 0x8B, 0x47, 0x08, 0x48, 0x8B, 0x0F, 0x40, 0x88, 0x34, 0x01, 0x48, 0x83, 0xC0,
+            0x01, 0x48, 0x89, 0x47, 0x08, 0xB0, 0x01, 0xC3,
+        ],
+    );
+    let (res_ubuf, _, _) =
+        check_x86_64_refinement(&unguarded_buf, &buf_spec, &declared, None).unwrap();
+    assert_eq!(res_ubuf.refinement_status, ProofStatus::Violated);
+}
+
+#[test]
+fn review1_finding2_llvm_signature_slice_buf_poison_assume_lifetime_and_align() {
+    let scalar_spec = SourceFunctionSpec::scalar_convert_add(ProjectLanguage::Cpp, "release", 2);
+    let slice_spec = SourceFunctionSpec::slice_lookup(ProjectLanguage::Cpp, "release", 2);
+    let buf_spec = SourceFunctionSpec::buf_append(ProjectLanguage::Cpp, "release", 2);
+
+    // 1. Signature mismatch: wrong return type (i32 instead of i64)
+    let bad_ret_ir = format!(
+        r#"
+target datalayout = "{X86_64_DL}"
+target triple = "x86_64-unknown-linux-gnu"
+define i32 @scalar_convert_add(i32 %a, i32 %b) {{
+entry:
+  %sum = add i32 %a, %b
+  ret i32 %sum
+}}
+"#
+    );
+    let r = check_llvm_correspondence(&parse_llvm_ir(&bad_ret_ir).unwrap(), &scalar_spec, None)
+        .unwrap();
+    assert_eq!(r.llvm_refinement, ProofStatus::Violated);
+
+    // 2. SliceLookup: OOB returns 0 instead of -1, and sext instead of zext
+    let bad_slice_oob = format!(
+        r#"
+target datalayout = "{X86_64_DL}"
+target triple = "x86_64-unknown-linux-gnu"
+define i32 @slice_lookup(ptr %data, i64 %len, i64 %idx) {{
+entry:
+  %cmp = icmp ult i64 %idx, %len
+  br i1 %cmp, label %inb, label %oob
+inb:
+  %p = getelementptr i8, ptr %data, i64 %idx
+  %b = load i8, ptr %p, align 1
+  %z = zext i8 %b to i32
+  ret i32 %z
+oob:
+  ret i32 0
+}}
+"#
+    );
+    let r_sl_oob =
+        check_llvm_correspondence(&parse_llvm_ir(&bad_slice_oob).unwrap(), &slice_spec, None)
+            .unwrap();
+    assert_eq!(r_sl_oob.llvm_refinement, ProofStatus::Violated);
+
+    let bad_slice_sext = bad_slice_oob
+        .replace("zext i8 %b to i32", "sext i8 %b to i32")
+        .replace("ret i32 0", "ret i32 -1");
+    let r_sl_sext =
+        check_llvm_correspondence(&parse_llvm_ir(&bad_slice_sext).unwrap(), &slice_spec, None)
+            .unwrap();
+    assert_eq!(r_sl_sext.llvm_refinement, ProofStatus::Violated);
+
+    // 3. BufferAppend: increments len by +99 instead of +1
+    let bad_buf_99 = format!(
+        r#"
+target datalayout = "{X86_64_DL}"
+target triple = "x86_64-unknown-linux-gnu"
+define i1 @buf_append(ptr %b, i8 %val) {{
+entry:
+  %p_len = getelementptr i8, ptr %b, i64 8
+  %len = load i64, ptr %p_len, align 8
+  %p_cap = getelementptr i8, ptr %b, i64 16
+  %cap = load i64, ptr %p_cap, align 8
+  %ok = icmp ult i64 %len, %cap
+  br i1 %ok, label %app, label %full
+app:
+  %data = load ptr, ptr %b, align 8
+  %dst = getelementptr i8, ptr %data, i64 %len
+  store i8 %val, ptr %dst, align 1
+  %next = add i64 %len, 99
+  store i64 %next, ptr %p_len, align 8
+  ret i1 true
+full:
+  ret i1 false
+}}
+"#
+    );
+    let r_b99 =
+        check_llvm_correspondence(&parse_llvm_ir(&bad_buf_99).unwrap(), &buf_spec, None).unwrap();
+    assert_eq!(r_b99.llvm_refinement, ProofStatus::Violated);
+
+    // 4. BufferAppend: unguarded `mul nuw` / `nneg` poison flags MUST NOT be waived by allow_nuw_add!
+    let bad_buf_mul_nuw = bad_buf_99.replace("add i64 %len, 99", "mul nuw i64 %len, 1");
+    let r_bmul =
+        check_llvm_correspondence(&parse_llvm_ir(&bad_buf_mul_nuw).unwrap(), &buf_spec, None)
+            .unwrap();
+    assert_eq!(r_bmul.llvm_refinement, ProofStatus::Violated);
+
+    let bad_nneg = format!(
+        r#"
+target datalayout = "{X86_64_DL}"
+target triple = "x86_64-unknown-linux-gnu"
+define i64 @scalar_convert_add(i32 %a, i32 %b) {{
+entry:
+  %sum = add i32 %a, %b
+  %ext = zext nneg i32 %sum to i64
+  ret i64 %ext
+}}
+"#
+    );
+    let r_nneg =
+        check_llvm_correspondence(&parse_llvm_ir(&bad_nneg).unwrap(), &scalar_spec, None).unwrap();
+    assert_eq!(r_nneg.llvm_refinement, ProofStatus::Violated);
+
+    // 5. Unproved `call void @llvm.assume(i1 false)` MUST fail closed (NOT debug no-op!)
+    let bad_assume = format!(
+        r#"
+target datalayout = "{X86_64_DL}"
+target triple = "x86_64-unknown-linux-gnu"
+define i64 @scalar_convert_add(i32 %a, i32 %b) {{
+entry:
+  call void @llvm.assume(i1 false)
+  %sum = add i32 %a, %b
+  %ext = zext i32 %sum to i64
+  ret i64 %ext
+}}
+"#
+    );
+    let r_ass =
+        check_llvm_correspondence(&parse_llvm_ir(&bad_assume).unwrap(), &scalar_spec, None)
+            .unwrap();
+    assert_eq!(r_ass.llvm_refinement, ProofStatus::Violated);
+
+    // 6. Alloca alignment violation (`alloca i32, align 4` loaded with `align 8`)
+    let bad_alloca_align = format!(
+        r#"
+target datalayout = "{X86_64_DL}"
+target triple = "x86_64-unknown-linux-gnu"
+define i64 @scalar_convert_add(i32 %a, i32 %b) {{
+entry:
+  %slot = alloca i32, align 4
+  store i32 %a, ptr %slot, align 4
+  %v = load i32, ptr %slot, align 8
+  %sum = add i32 %v, %b
+  %ext = zext i32 %sum to i64
+  ret i64 %ext
+}}
+"#
+    );
+    let r_aa =
+        check_llvm_correspondence(&parse_llvm_ir(&bad_alloca_align).unwrap(), &scalar_spec, None)
+            .unwrap();
+    assert_eq!(r_aa.llvm_refinement, ProofStatus::Violated);
+
+    // 7. Lifetime restart clears stale stack contents -> reading without re-store is uninit UB!
+    let stale_lifetime = format!(
+        r#"
+target datalayout = "{X86_64_DL}"
+target triple = "x86_64-unknown-linux-gnu"
+define i64 @scalar_convert_add(i32 %a, i32 %b) {{
+entry:
+  %slot = alloca i32, align 4
+  store i32 %a, ptr %slot, align 4
+  call void @llvm.lifetime.end.p0(i64 4, ptr %slot)
+  call void @llvm.lifetime.start.p0(i64 4, ptr %slot)
+  %v = load i32, ptr %slot, align 4
+  %sum = add i32 %v, %b
+  %ext = zext i32 %sum to i64
+  ret i64 %ext
+}}
+"#
+    );
+    let r_lt =
+        check_llvm_correspondence(&parse_llvm_ir(&stale_lifetime).unwrap(), &scalar_spec, None)
+            .unwrap();
+    assert_eq!(r_lt.llvm_refinement, ProofStatus::Violated);
+}
+
+#[test]
+fn review1_finding3_x86_tail_call_inc_rflags_prefixes_lock_and_elf_overflow() {
+    let baseline = vec!["x86-64".to_string()];
+    let spec = SourceFunctionSpec::scalar_convert_add(ProjectLanguage::Cpp, "release", 2);
+
+    // 1. Relocated tail-call `jmp` MUST NOT silently fall through as NOP!
+    let tail_reloc = ElfRelocation {
+        offset_in_function: 1,
+        section_offset: 1,
+        r_type: 4,
+        r_type_name: "R_X86_64_PLT32".into(),
+        patch_width: 4,
+        symbol_index: 1,
+        symbol_name: "evil_tail_callee".into(),
+        symbol_bind: "GLOBAL".into(),
+        symbol_type: "FUNC".into(),
+        symbol_section: None,
+        is_undefined: true,
+        addend: -4,
+    };
+    let dec_tail =
+        decode_x86_64_function(&[0xE9, 0x00, 0x00, 0x00, 0x00, 0xC3], &[tail_reloc], &baseline, false)
+            .unwrap();
+    assert!(matches!(
+        execute_x86_64_symbolic(&dec_tail, &spec, 64),
+        Err(ExecError::X86Unsupported(_))
+    ));
+
+    // 2. `0xFF 0xC0` (`inc eax`) and `0xFF 0xC8` (`dec eax`) decode as 32-bit (NOT 64-bit!)
+    let dec_inc = decode_x86_64_function(&[0xFF, 0xC0, 0xFF, 0xC8, 0xC3], &[], &baseline, false)
+        .unwrap();
+    assert_eq!(dec_inc.instructions[0].mnemonic, "inc");
+    assert_eq!(dec_inc.instructions[0].op_bits, 32);
+    assert_eq!(dec_inc.instructions[1].mnemonic, "dec");
+    assert_eq!(dec_inc.instructions[1].op_bits, 32);
+
+    // 3. `XFlags::Add` `je` tests `(lhs + rhs) == 0` (NOT `lhs == rhs`)!
+    // `add edi, esi` (01 F7); `je +2` (74 02); `xor eax, eax` (31 C0); `ret` (C3)
+    let dec_add_je =
+        decode_x86_64_function(&[0x01, 0xF7, 0x74, 0x02, 0x31, 0xC0, 0xC3], &[], &baseline, false)
+            .unwrap();
+    let sum_add_je = execute_x86_64_symbolic(&dec_add_je, &spec, 64).unwrap();
+    assert_eq!(sum_add_je.return_paths.len(), 2);
+    for p in &sum_add_je.return_paths {
+        let cond = &p.conditions[0];
+        assert!(
+            matches!(cond.rhs, contracts_exec::target_x86_64::XExpr::Const { value: 0, .. }),
+            "Add je condition must compare sum against 0, got {cond:?}"
+        );
+    }
+
+    // 4. `imul` leaves ZF/SF undefined -> `je` after `imul` fails closed!
+    // `0F AF FE` = `imul edi, esi`; `74 02` = `je +2`; `31 C0` = `xor eax, eax`; `C3` = `ret`
+    let dec_imul =
+        decode_x86_64_function(&[0x0F, 0xAF, 0xFE, 0x74, 0x02, 0x31, 0xC0, 0xC3], &[], &baseline, false)
+            .unwrap();
+    assert!(matches!(
+        execute_x86_64_symbolic(&dec_imul, &spec, 64),
+        Err(ExecError::X86Violation(_))
+    ));
+
+    // 5. `F2`/`F3` on non-`endbr64` `0x0F` opcode rejected fail-closed
+    assert!(decode_x86_64_function(&[0xF3, 0x0F, 0xB6, 0x07, 0xC3], &[], &baseline, false).is_err());
+    assert!(decode_x86_64_function(&[0xF2, 0x0F, 0xB6, 0x07, 0xC3], &[], &baseline, false).is_err());
+
+    // 6. `0x66 0xA9 0x01 0x00` (`test ax, 1`) reads exact 2-byte immediate followed by `ret`
+    let dec_test16 =
+        decode_x86_64_function(&[0x66, 0xA9, 0x01, 0x00, 0xC3], &[], &baseline, false).unwrap();
+    assert_eq!(dec_test16.instructions.len(), 2);
+    assert_eq!(dec_test16.instructions[0].mnemonic, "test");
+    assert_eq!(dec_test16.instructions[0].op_bits, 16);
+    assert_eq!(dec_test16.instructions[0].length, 4);
+
+    // 7. `0xF0` (`LOCK`) on non-memory / non-LOCKable instructions rejected fail-closed
+    assert!(decode_x86_64_function(&[0xF0, 0x90, 0xC3], &[], &baseline, false).is_err()); // lock nop
+    assert!(decode_x86_64_function(&[0xF0, 0xC3], &[], &baseline, false).is_err()); // lock ret
+    assert!(decode_x86_64_function(&[0xF0, 0x83, 0xC8, 0x00, 0xC3], &[], &baseline, false).is_err()); // lock or eax, 0
+
+    // 8. Crafted ELF64 header with u64::MAX `e_phoff` fails cleanly without integer overflow panic!
+    let mut overflow_elf = vec![0u8; 64];
+    overflow_elf[0..4].copy_from_slice(b"\x7fELF");
+    overflow_elf[4] = 2; // 64-bit
+    overflow_elf[5] = 1; // little endian
+    overflow_elf[6] = 1;
+    overflow_elf[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+    overflow_elf[18..20].copy_from_slice(&62u16.to_le_bytes()); // EM_X86_64
+    overflow_elf[32..40].copy_from_slice(&u64::MAX.to_le_bytes()); // e_phoff = MAX
+    overflow_elf[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    overflow_elf[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+    assert!(contracts_exec::target_x86_64::inspect_elf64_executable_bytes(
+        &overflow_elf,
+        "<overflow>"
+    )
+    .is_err());
+}
+
+#[test]
+fn review1_finding4_halo_gep_invoke_atomic_and_tso_unknown_unaligned_multistore() {
+    // 1. HALO escape through GEP-addressed local slot -> reload -> @global store
+    let gep_escape_ir = format!(
+        r#"
+target datalayout = "{X86_64_DL}"
+target triple = "x86_64-unknown-linux-gnu"
+@g_leak = global ptr null, align 8
+define void @gep_escape() {{
+entry:
+  %frame = alloca [16 x i8], align 8
+  %box = alloca [2 x ptr], align 8
+  %slot1 = getelementptr ptr, ptr %box, i64 1
+  store ptr %frame, ptr %slot1, align 8
+  %reloaded = load ptr, ptr %slot1, align 8
+  store ptr %reloaded, ptr @g_leak, align 8
+  ret void
+}}
+"#
+    );
+    let m_gep = parse_llvm_ir(&gep_escape_ir).unwrap();
+    let h_gep = analyze_halo_taint_escape(&m_gep, &m_gep.functions["gep_escape"], &[]);
+    assert!(!h_gep.halo_safe, "GEP-addressed local slot escape must be caught");
+    assert!(h_gep.escapes.iter().any(|e| e.kind == HaloEscapeKind::GlobalStore));
+
+    // 2. HALO escape through `invoke` + `insertvalue`/`extractvalue` + `atomicrmw`
+    let invoke_escape_ir = format!(
+        r#"
+target datalayout = "{X86_64_DL}"
+target triple = "x86_64-unknown-linux-gnu"
+declare void @ext_sink(ptr)
+define void @invoke_escape() {{
+entry:
+  %frame = alloca [16 x i8], align 8
+  %agg = insertvalue {{ ptr, i64 }} undef, ptr %frame, 0
+  %p = extractvalue {{ ptr, i64 }} %agg, 0
+  invoke void @ext_sink(ptr %p) to label %ok unwind label %lpad
+ok:
+  ret void
+lpad:
+  %lp = landingpad {{ ptr, i32 }} cleanup
+  ret void
+}}
+"#
+    );
+    let m_inv = parse_llvm_ir(&invoke_escape_ir).unwrap();
+    let h_inv = analyze_halo_taint_escape(&m_inv, &m_inv.functions["invoke_escape"], &[]);
+    assert!(!h_inv.halo_safe, "invoke + insert/extractvalue escape must be caught");
+    assert!(h_inv.escapes.iter().any(|e| e.kind == HaloEscapeKind::ExternalCall));
+
+    let armw_escape_ir = format!(
+        r#"
+target datalayout = "{X86_64_DL}"
+target triple = "x86_64-unknown-linux-gnu"
+@g_atomic = global i64 0, align 8
+define void @armw_escape(ptr %out) {{
+entry:
+  %frame = alloca i64, align 8
+  %old = atomicrmw xchg ptr %out, ptr %frame seq_cst, align 8
+  ret void
+}}
+"#
+    );
+    let m_armw = parse_llvm_ir(&armw_escape_ir).unwrap();
+    let h_armw = analyze_halo_taint_escape(&m_armw, &m_armw.functions["armw_escape"], &[]);
+    assert!(!h_armw.halo_safe, "atomicrmw out-param escape must be caught");
+
+    // 3. TSO: unknown instruction, i128 atomic, and unaligned atomic fail closed!
+    let bad_atomic_ir = format!(
+        r#"
+target datalayout = "{X86_64_DL}"
+target triple = "x86_64-unknown-linux-gnu"
+define void @bad_atomics(ptr %p) {{
+entry:
+  store atomic i64 1, ptr %p seq_cst, align 4
+  store atomic i128 1, ptr %p seq_cst, align 16
+  %x = bogus_unmodeled_op i64 1, 2
+  ret void
+}}
+"#
+    );
+    let m_ba = parse_llvm_ir(&bad_atomic_ir).unwrap();
+    let (_, viols) = extract_llvm_memory_events(&m_ba, "bad_atomics").unwrap();
+    assert!(
+        viols.iter().any(|v| v.contains("unaligned")),
+        "expected unaligned atomic violation, got {viols:?}"
+    );
+    assert!(
+        viols.iter().any(|v| v.contains("i128")),
+        "expected i128 atomic width violation, got {viols:?}"
+    );
+    assert!(
+        viols.iter().any(|v| v.contains("unknown LLVM instruction")),
+        "expected Unknown instruction violation, got {viols:?}"
+    );
+
+    // 4. TSO: multi-store where 1st is SeqCst `xchg` and 2nd is bare `mov` MUST FAIL!
+    let two_sc_ir = vec![
+        LlvmMemEvent {
+            index: 0,
+            kind: "atomic_store".into(),
+            ordering: MemOrder::SeqCst,
+            failure_ordering: None,
+            syncscope: None,
+            symbol: None,
+        },
+        LlvmMemEvent {
+            index: 1,
+            kind: "atomic_store".into(),
+            ordering: MemOrder::SeqCst,
+            failure_ordering: None,
+            syncscope: None,
+            symbol: None,
+        },
+    ];
+    let one_xchg_one_mov = vec![
+        X86MemEvent {
+            index: 0,
+            offset: 0,
+            event: X86MemEventKind::X86Xchg,
+            mnemonic: "xchg".into(),
+            symbol: None,
+        },
+        X86MemEvent {
+            index: 1,
+            offset: 4,
+            event: X86MemEventKind::X86MovStore,
+            mnemonic: "mov".into(),
+            symbol: None,
+        },
+    ];
+    let req = AtomicLoweringRequirement {
+        operation: "store".into(),
+        required_ordering: MemOrder::SeqCst,
+    };
+    let multi_res =
+        verify_tso_memory_ordering(&two_sc_ir, &one_xchg_one_mov, "two_sc_stores", &req);
+    assert!(
+        !multi_res.passed,
+        "second downgraded SeqCst store MUST NOT pass behind first xchg"
+    );
+}
+
+#[test]
+fn review1_finding6_matrix_complete_conditional_serde_duplicates_and_utf8_safety() {
+    // 1. Custom Deserialize rejects `complete-conditional` with violations or unobserved profiles!
+    let spec = build_canonical_matrix_fixture(MatrixRepoKind::Seastar, true);
+    let rep = evaluate_executable_matrix(&spec, Some(&spec)).unwrap();
+    let mut forged = serde_json::to_value(&rep).unwrap();
+    forged["overall_verdict"] = serde_json::json!("complete-conditional");
+    forged["unobserved_profiles"] = serde_json::json!(["c++26-release"]);
+    assert!(serde_json::from_value::<MatrixEvaluationReport>(forged).is_err());
+
+    let mut forged_v = serde_json::to_value(&rep).unwrap();
+    forged_v["violations"] = serde_json::json!(["forged violation"]);
+    assert!(serde_json::from_value::<MatrixEvaluationReport>(forged_v).is_err());
+
+    // 2. Duplicate (root_id, config_id, profile_id) cell key rejected!
+    let mut dup_spec = spec.clone();
+    dup_spec.cells.push(dup_spec.cells[0].clone());
+    assert!(evaluate_executable_matrix(&dup_spec, None).is_err());
+
+    // 3. Semantic digest detects artifact_digest drift between clean & incremental!
+    let mut inc_drift = spec.clone();
+    let new_art = sha256_bytes(b"different-incremental-artifact");
+    inc_drift.cells[0].stages[4].out_digest = new_art.clone();
+    inc_drift.cells[0].artifact_digest = new_art;
+    let drift_rep = evaluate_executable_matrix(&spec, Some(&inc_drift)).unwrap();
+    assert!(!drift_rep.clean_equals_incremental);
+    assert_eq!(drift_rep.overall_verdict, MatrixVerdict::Violated);
+
+    // 4. Invalid stages[0].in_digest rejected!
+    let mut bad_in = spec.clone();
+    bad_in.cells[0].stages[0].in_digest = "not-a-sha256".to_string();
+    let bad_in_rep = evaluate_executable_matrix(&bad_in, None).unwrap();
+    assert_eq!(bad_in_rep.overall_verdict, MatrixVerdict::Violated);
+
+    // 5. Non-ASCII UTF-8 input to hex64_to_nat NEVER panics!
+    assert_eq!(contracts_exec::matrix::hex64_to_nat("🦀🦀🦀🦀🦀🦀"), 1);
+}
+
+#[test]
+fn review1_finding8_parser_malformed_token_gep_overflow_and_extract_flags() {
+    // 1. Malformed single "(" token in parameter attributes does not panic!
+    let bad_attr_ir = format!(
+        r#"
+target datalayout = "{X86_64_DL}"
+target triple = "x86_64-unknown-linux-gnu"
+define void @weird(ptr ( %p) {{
+entry:
+  ret void
+}}
+"#
+    );
+    let _ = parse_llvm_ir(&bad_attr_ir);
+
+    // 2. GEP index overflow fails cleanly without panic or silent wrap!
+    let dl = DataLayout::parse(X86_64_DL).unwrap();
+    let named = BTreeMap::new();
+    let arr_ty = parse_llvm_type("[1024 x i64]").unwrap();
+    let gep_err = compute_gep_offset(
+        &arr_ty,
+        &[(LlvmType::Int(128), i128::MAX.to_string())],
+        &dl,
+        &named,
+    );
+    assert!(gep_err.is_err());
+
+    // 3. Conflicting -O / --target flags in extra_flags rejected fail-closed!
+    let tmp = tempfile::TempDir::new().unwrap();
+    let src = tmp.path().join("t.cpp");
+    std::fs::write(&src, "int f() { return 0; }\n").unwrap();
+    let out_ll = tmp.path().join("t.ll");
+    let prof = contracts_exec::llvm_ir::BuildProfile::standard(
+        ProjectLanguage::Cpp,
+        "release",
+        Some(std::path::PathBuf::from("/bin/true")),
+    )
+    .unwrap();
+    assert!(contracts_exec::llvm_ir::extract_llvm_ir(&src, &out_ll, &prof, &["-O0".into()]).is_err());
+    assert!(contracts_exec::llvm_ir::extract_llvm_ir(
+        &src,
+        &out_ll,
+        &prof,
+        &["--target=aarch64-unknown-linux-gnu".into()],
+    )
+    .is_err());
+}

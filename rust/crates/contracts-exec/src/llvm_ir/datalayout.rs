@@ -774,7 +774,12 @@ pub fn compute_gep_offset(
     let first_layout = compute_type_layout(base_type, datalayout, named_types)?;
     let first_stride = align_up(first_layout.size_bytes, first_layout.abi_align_bytes);
     if let Some(first_val) = parse_signed_int_literal(first_tok, first_bits) {
-        const_offset += first_val * (first_stride as i128);
+        let delta = first_val
+            .checked_mul(first_stride as i128)
+            .ok_or_else(|| ExecError::DataLayout("GEP first-index byte offset overflow".to_string()))?;
+        const_offset = const_offset
+            .checked_add(delta)
+            .ok_or_else(|| ExecError::DataLayout("GEP constant offset overflow".to_string()))?;
     } else {
         dynamic_terms.push(DynamicGepTerm {
             operand: first_tok.trim().to_string(),
@@ -807,14 +812,21 @@ pub fn compute_gep_offset(
                 }
                 let field_idx = field_idx_i as usize;
                 let layout = compute_type_layout(&current_ty, datalayout, named_types)?;
-                const_offset += layout.field_offsets[field_idx] as i128;
+                const_offset = const_offset
+                    .checked_add(layout.field_offsets[field_idx] as i128)
+                    .ok_or_else(|| ExecError::DataLayout("GEP struct offset overflow".to_string()))?;
                 current_ty = resolve_type(&fields[field_idx], named_types)?.clone();
             }
             LlvmType::Array { element, .. } => {
                 let elem_layout = compute_type_layout(element, datalayout, named_types)?;
                 let stride = align_up(elem_layout.size_bytes, elem_layout.abi_align_bytes);
                 if let Some(v) = idx_val {
-                    const_offset += v * (stride as i128);
+                    let delta = v
+                        .checked_mul(stride as i128)
+                        .ok_or_else(|| ExecError::DataLayout("GEP array stride overflow".to_string()))?;
+                    const_offset = const_offset
+                        .checked_add(delta)
+                        .ok_or_else(|| ExecError::DataLayout("GEP array offset overflow".to_string()))?;
                 } else {
                     dynamic_terms.push(DynamicGepTerm {
                         operand: idx_tok.trim().to_string(),

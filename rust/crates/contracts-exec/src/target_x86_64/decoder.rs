@@ -505,9 +505,28 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
                 op_bits: u8,
                 cond: Option<&str>,
                 feature: &str,
-                end_pos: usize| {
+                end_pos: usize|
+     -> Result<DecodedInstruction, ExecError> {
         finalize_rip(&mut operands, end_pos);
-        DecodedInstruction {
+        // Validate LOCK prefix (0xF0): ONLY legal on memory-dest LOCKable RMW instructions!
+        if p_lock {
+            let lockable_mnem = matches!(
+                mnemonic,
+                "add" | "adc" | "and" | "or" | "sbb" | "sub" | "xor" | "inc" | "dec" | "neg"
+                    | "not" | "xchg" | "xadd" | "cmpxchg"
+            );
+            let has_mem_dest = matches!(operands.first(), Some(Operand::Mem { .. }));
+            if !lockable_mnem || !has_mem_dest {
+                return Err(ExecError::Decode {
+                    offset: start,
+                    message: format!(
+                        "illegal LOCK prefix (0xF0) on `{mnemonic}` without memory destination"
+                    ),
+                    required_feature: None,
+                });
+            }
+        }
+        Ok(DecodedInstruction {
             offset: start,
             length: end_pos - start,
             hex: hex::encode(&cur.data[start..end_pos]),
@@ -518,7 +537,7 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
             lock_prefix: p_lock,
             required_feature: feature.to_string(),
             relocation: None,
-        }
+        })
     };
 
     // Multi-byte NOPs with CS prefix are ONLY legal for `0F 1F`
@@ -533,11 +552,11 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
     // Two-byte escape `0x0F`
     if op == 0x0F {
         let op2 = cur.u8()?;
-        // `endbr64`: F3 0F 1E FA
+        // `endbr64`: F3 0F 1E FA — the ONLY legal F3-prefixed 0x0F instruction we decode!
         if p_f3 && op2 == 0x1E {
             let b3 = cur.u8()?;
             if b3 == 0xFA {
-                return Ok(make("endbr64", vec![], 0, None, "ibt", cur.pos));
+                return make("endbr64", vec![], 0, None, "ibt", cur.pos);
             }
             return Err(ExecError::Decode {
                 offset: start,
@@ -545,21 +564,37 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
                 required_feature: None,
             });
         }
+        // Reject F2/F3 on ALL other 0x0F opcodes fail-closed!
+        if p_f2 || p_f3 {
+            return Err(ExecError::Decode {
+                offset: start,
+                message: format!("unsupported REP/REPNE prefix before 0x0F 0x{op2:02x}"),
+                required_feature: None,
+            });
+        }
+        // Reject CS segment override on 0x0F opcodes other than 0F 1F NOP!
+        if p_cs && op2 != 0x1F {
+            return Err(ExecError::Decode {
+                offset: start,
+                message: format!("unexpected CS prefix before 0x0F 0x{op2:02x}"),
+                required_feature: None,
+            });
+        }
         // `ud2`: 0F 0B
         if op2 == 0x0B {
-            return Ok(make("ud2", vec![], 0, None, "x86-64", cur.pos));
+            return make("ud2", vec![], 0, None, "x86-64", cur.pos);
         }
         // Multi-byte NOP: 0F 1F /0
         if op2 == 0x1F {
             let _ = decode_modrm(cur, rex_r, rex_x, rex_b, has_rex, 32, 32, start)?;
-            return Ok(make("nop", vec![], 0, None, "x86-64", cur.pos));
+            return make("nop", vec![], 0, None, "x86-64", cur.pos);
         }
         // `cmovcc r, r/m`: 0F 40..4F
         if (0x40..=0x4F).contains(&op2) {
             let cc = COND_CODES[(op2 - 0x40) as usize];
             let (reg, rm) = decode_modrm(cur, rex_r, rex_x, rex_b, has_rex, default_bits, default_bits, start)?;
             let dst = reg_op(reg, default_bits, has_rex, start)?;
-            return Ok(make(&format!("cmov{cc}"), vec![dst, rm], default_bits, Some(cc), "cmov", cur.pos));
+            return make(&format!("cmov{cc}"), vec![dst, rm], default_bits, Some(cc), "cmov", cur.pos);
         }
         // `jcc rel32`: 0F 80..8F
         if (0x80..=0x8F).contains(&op2) {
@@ -567,7 +602,7 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
             let rel_off = cur.pos;
             let disp = cur.i32()?;
             let target = (cur.pos as isize) + (disp as isize);
-            return Ok(make(
+            return make(
                 &format!("j{cc}"),
                 vec![Operand::Rel {
                     target,
@@ -580,33 +615,33 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
                 Some(cc),
                 "x86-64",
                 cur.pos,
-            ));
+            );
         }
         // `setcc r/m8`: 0F 90..9F
         if (0x90..=0x9F).contains(&op2) {
             let cc = COND_CODES[(op2 - 0x90) as usize];
             let (_, rm) = decode_modrm(cur, rex_r, rex_x, rex_b, has_rex, 8, 8, start)?;
-            return Ok(make(&format!("set{cc}"), vec![rm], 8, Some(cc), "x86-64", cur.pos));
+            return make(&format!("set{cc}"), vec![rm], 8, Some(cc), "x86-64", cur.pos);
         }
         // `imul r, r/m`: 0F AF
         if op2 == 0xAF {
             let (reg, rm) = decode_modrm(cur, rex_r, rex_x, rex_b, has_rex, default_bits, default_bits, start)?;
             let dst = reg_op(reg, default_bits, has_rex, start)?;
-            return Ok(make("imul", vec![dst, rm], default_bits, None, "x86-64", cur.pos));
+            return make("imul", vec![dst, rm], default_bits, None, "x86-64", cur.pos);
         }
         // `cmpxchg r/m, r`: 0F B0 (8-bit) / 0F B1 (16/32/64-bit)
         if allow_lock_and_fences && (op2 == 0xB0 || op2 == 0xB1) {
             let bits = if op2 == 0xB0 { 8 } else { default_bits };
             let (reg, rm) = decode_modrm(cur, rex_r, rex_x, rex_b, has_rex, bits, bits, start)?;
             let src = reg_op(reg, bits, has_rex, start)?;
-            return Ok(make("cmpxchg", vec![rm, src], bits, None, "x86-64", cur.pos));
+            return make("cmpxchg", vec![rm, src], bits, None, "x86-64", cur.pos);
         }
         // `xadd r/m, r`: 0F C0 (8-bit) / 0F C1 (16/32/64-bit)
         if allow_lock_and_fences && (op2 == 0xC0 || op2 == 0xC1) {
             let bits = if op2 == 0xC0 { 8 } else { default_bits };
             let (reg, rm) = decode_modrm(cur, rex_r, rex_x, rex_b, has_rex, bits, bits, start)?;
             let src = reg_op(reg, bits, has_rex, start)?;
-            return Ok(make("xadd", vec![rm, src], bits, None, "x86-64", cur.pos));
+            return make("xadd", vec![rm, src], bits, None, "x86-64", cur.pos);
         }
         // `lfence`/`mfence`/`sfence`: 0F AE E8 / F0 / F8
         if allow_lock_and_fences && op2 == 0xAE {
@@ -623,21 +658,21 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
                     });
                 }
             };
-            return Ok(make(mnem, vec![], 0, None, "sse2", cur.pos));
+            return make(mnem, vec![], 0, None, "sse2", cur.pos);
         }
         // `movzx`: 0F B6 (r/m8), 0F B7 (r/m16)
         if op2 == 0xB6 || op2 == 0xB7 {
             let src_bits = if op2 == 0xB6 { 8 } else { 16 };
             let (reg, rm) = decode_modrm(cur, rex_r, rex_x, rex_b, has_rex, src_bits, src_bits, start)?;
             let dst = reg_op(reg, default_bits, has_rex, start)?;
-            return Ok(make("movzx", vec![dst, rm], default_bits, None, "x86-64", cur.pos));
+            return make("movzx", vec![dst, rm], default_bits, None, "x86-64", cur.pos);
         }
         // `movsx`: 0F BE (r/m8), 0F BF (r/m16)
         if op2 == 0xBE || op2 == 0xBF {
             let src_bits = if op2 == 0xBE { 8 } else { 16 };
             let (reg, rm) = decode_modrm(cur, rex_r, rex_x, rex_b, has_rex, src_bits, src_bits, start)?;
             let dst = reg_op(reg, default_bits, has_rex, start)?;
-            return Ok(make("movsx", vec![dst, rm], default_bits, None, "x86-64", cur.pos));
+            return make("movsx", vec![dst, rm], default_bits, None, "x86-64", cur.pos);
         }
 
         return Err(ExecError::Decode {
@@ -662,19 +697,19 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
         0x50..=0x57 => {
             let r = ((op - 0x50) as usize) | (rex_b << 3);
             let reg = reg_op(r, 64, has_rex, start)?;
-            Ok(make("push", vec![reg], 64, None, "x86-64", cur.pos))
+            make("push", vec![reg], 64, None, "x86-64", cur.pos)
         }
         // `pop r64`: 58..5F
         0x58..=0x5F => {
             let r = ((op - 0x58) as usize) | (rex_b << 3);
             let reg = reg_op(r, 64, has_rex, start)?;
-            Ok(make("pop", vec![reg], 64, None, "x86-64", cur.pos))
+            make("pop", vec![reg], 64, None, "x86-64", cur.pos)
         }
         // `movsxd r64, r/m32`: 63
         0x63 => {
             let (reg, rm) = decode_modrm(cur, rex_r, rex_x, rex_b, has_rex, 32, 32, start)?;
             let dst = reg_op(reg, default_bits, has_rex, start)?;
-            Ok(make("movsxd", vec![dst, rm], default_bits, None, "x86-64", cur.pos))
+            make("movsxd", vec![dst, rm], default_bits, None, "x86-64", cur.pos)
         }
         // `jcc rel8`: 70..7F
         0x70..=0x7F => {
@@ -682,7 +717,7 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
             let rel_off = cur.pos;
             let disp = cur.i8()? as i32;
             let target = (cur.pos as isize) + (disp as isize);
-            Ok(make(
+            make(
                 &format!("j{cc}"),
                 vec![Operand::Rel {
                     target,
@@ -695,7 +730,7 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
                 Some(cc),
                 "x86-64",
                 cur.pos,
-            ))
+            )
         }
         // Standard ALU r/m, r and r, r/m + AL/rAX imm
         // add(00..05), or(08..0D), adc(10..15), sbb(18..1D), and(20..25), sub(28..2D), xor(30..35), cmp(38..3D)
@@ -713,27 +748,27 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
                 0 => {
                     let (reg, rm) = decode_modrm(cur, rex_r, rex_x, rex_b, has_rex, 8, 8, start)?;
                     let src = reg_op(reg, 8, has_rex, start)?;
-                    Ok(make(mnem, vec![rm, src], 8, None, "x86-64", cur.pos))
+                    make(mnem, vec![rm, src], 8, None, "x86-64", cur.pos)
                 }
                 1 => {
                     let (reg, rm) = decode_modrm(cur, rex_r, rex_x, rex_b, has_rex, default_bits, default_bits, start)?;
                     let src = reg_op(reg, default_bits, has_rex, start)?;
-                    Ok(make(mnem, vec![rm, src], default_bits, None, "x86-64", cur.pos))
+                    make(mnem, vec![rm, src], default_bits, None, "x86-64", cur.pos)
                 }
                 2 => {
                     let (reg, rm) = decode_modrm(cur, rex_r, rex_x, rex_b, has_rex, 8, 8, start)?;
                     let dst = reg_op(reg, 8, has_rex, start)?;
-                    Ok(make(mnem, vec![dst, rm], 8, None, "x86-64", cur.pos))
+                    make(mnem, vec![dst, rm], 8, None, "x86-64", cur.pos)
                 }
                 3 => {
                     let (reg, rm) = decode_modrm(cur, rex_r, rex_x, rex_b, has_rex, default_bits, default_bits, start)?;
                     let dst = reg_op(reg, default_bits, has_rex, start)?;
-                    Ok(make(mnem, vec![dst, rm], default_bits, None, "x86-64", cur.pos))
+                    make(mnem, vec![dst, rm], default_bits, None, "x86-64", cur.pos)
                 }
                 4 => {
                     let imm = cur.i8()? as i128;
                     let dst = reg_op(0, 8, has_rex, start)?;
-                    Ok(make(mnem, vec![dst, Operand::Imm { value: imm, bits: 8, signed: true }], 8, None, "x86-64", cur.pos))
+                    make(mnem, vec![dst, Operand::Imm { value: imm, bits: 8, signed: true }], 8, None, "x86-64", cur.pos)
                 }
                 5 => {
                     let imm = if default_bits == 16 {
@@ -742,7 +777,7 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
                         cur.i32()? as i128
                     };
                     let dst = reg_op(0, default_bits, has_rex, start)?;
-                    Ok(make(mnem, vec![dst, Operand::Imm { value: imm, bits: default_bits.min(32), signed: true }], default_bits, None, "x86-64", cur.pos))
+                    make(mnem, vec![dst, Operand::Imm { value: imm, bits: default_bits.min(32), signed: true }], default_bits, None, "x86-64", cur.pos)
                 }
                 _ => unreachable!(),
             }
@@ -752,14 +787,14 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
             let (reg, rm) = decode_modrm(cur, 0, rex_x, rex_b, has_rex, 8, 8, start)?;
             let mnem = group1_mnemonic(reg, start)?;
             let imm = cur.i8()? as i128;
-            Ok(make(
+            make(
                 mnem,
                 vec![rm, Operand::Imm { value: imm, bits: 8, signed: true }],
                 8,
                 None,
                 "x86-64",
                 cur.pos,
-            ))
+            )
         }
         0x81 => {
             let (reg, rm) = decode_modrm(cur, 0, rex_x, rex_b, has_rex, default_bits, default_bits, start)?;
@@ -769,76 +804,80 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
             } else {
                 (cur.i32()? as i128, 32)
             };
-            Ok(make(
+            make(
                 mnem,
                 vec![rm, Operand::Imm { value: imm, bits: ibits, signed: true }],
                 default_bits,
                 None,
                 "x86-64",
                 cur.pos,
-            ))
+            )
         }
         0x83 => {
             let (reg, rm) = decode_modrm(cur, 0, rex_x, rex_b, has_rex, default_bits, default_bits, start)?;
             let mnem = group1_mnemonic(reg, start)?;
             let imm = cur.i8()? as i128;
-            Ok(make(
+            make(
                 mnem,
                 vec![rm, Operand::Imm { value: imm, bits: 8, signed: true }],
                 default_bits,
                 None,
                 "x86-64",
                 cur.pos,
-            ))
+            )
         }
-        // `test`: 84 (r/m8, r8), 85 (r/m, r), A8 (AL, imm8), A9 (rAX, imm32)
+        // `test`: 84 (r/m8, r8), 85 (r/m, r), A8 (AL, imm8), A9 (AX imm16 / rAX imm32)
         0x84 => {
             let (reg, rm) = decode_modrm(cur, rex_r, rex_x, rex_b, has_rex, 8, 8, start)?;
             let src = reg_op(reg, 8, has_rex, start)?;
-            Ok(make("test", vec![rm, src], 8, None, "x86-64", cur.pos))
+            make("test", vec![rm, src], 8, None, "x86-64", cur.pos)
         }
         0x85 => {
             let (reg, rm) = decode_modrm(cur, rex_r, rex_x, rex_b, has_rex, default_bits, default_bits, start)?;
             let src = reg_op(reg, default_bits, has_rex, start)?;
-            Ok(make("test", vec![rm, src], default_bits, None, "x86-64", cur.pos))
+            make("test", vec![rm, src], default_bits, None, "x86-64", cur.pos)
         }
         0xA8 => {
             let imm = cur.u8()? as i128;
             let dst = reg_op(0, 8, has_rex, start)?;
-            Ok(make("test", vec![dst, Operand::Imm { value: imm, bits: 8, signed: false }], 8, None, "x86-64", cur.pos))
+            make("test", vec![dst, Operand::Imm { value: imm, bits: 8, signed: false }], 8, None, "x86-64", cur.pos)
         }
         0xA9 => {
-            let imm = cur.i32()? as i128;
+            let (imm, ibits) = if default_bits == 16 {
+                ((cur.u16()? as i16) as i128, 16)
+            } else {
+                (cur.i32()? as i128, 32)
+            };
             let dst = reg_op(0, default_bits, has_rex, start)?;
-            Ok(make("test", vec![dst, Operand::Imm { value: imm, bits: 32, signed: true }], default_bits, None, "x86-64", cur.pos))
+            make("test", vec![dst, Operand::Imm { value: imm, bits: ibits, signed: true }], default_bits, None, "x86-64", cur.pos)
         }
         // `xchg r/m, r`: 86 (8-bit), 87 (16/32/64-bit) — implicit LOCK when operand is memory!
         0x86 | 0x87 if allow_lock_and_fences => {
             let bits = if op == 0x86 { 8 } else { default_bits };
             let (reg, rm) = decode_modrm(cur, rex_r, rex_x, rex_b, has_rex, bits, bits, start)?;
             let src = reg_op(reg, bits, has_rex, start)?;
-            Ok(make("xchg", vec![rm, src], bits, None, "x86-64", cur.pos))
+            make("xchg", vec![rm, src], bits, None, "x86-64", cur.pos)
         }
         // `mov`: 88 (r/m8, r8), 89 (r/m, r), 8A (r8, r/m8), 8B (r, r/m)
         0x88 => {
             let (reg, rm) = decode_modrm(cur, rex_r, rex_x, rex_b, has_rex, 8, 8, start)?;
             let src = reg_op(reg, 8, has_rex, start)?;
-            Ok(make("mov", vec![rm, src], 8, None, "x86-64", cur.pos))
+            make("mov", vec![rm, src], 8, None, "x86-64", cur.pos)
         }
         0x89 => {
             let (reg, rm) = decode_modrm(cur, rex_r, rex_x, rex_b, has_rex, default_bits, default_bits, start)?;
             let src = reg_op(reg, default_bits, has_rex, start)?;
-            Ok(make("mov", vec![rm, src], default_bits, None, "x86-64", cur.pos))
+            make("mov", vec![rm, src], default_bits, None, "x86-64", cur.pos)
         }
         0x8A => {
             let (reg, rm) = decode_modrm(cur, rex_r, rex_x, rex_b, has_rex, 8, 8, start)?;
             let dst = reg_op(reg, 8, has_rex, start)?;
-            Ok(make("mov", vec![dst, rm], 8, None, "x86-64", cur.pos))
+            make("mov", vec![dst, rm], 8, None, "x86-64", cur.pos)
         }
         0x8B => {
             let (reg, rm) = decode_modrm(cur, rex_r, rex_x, rex_b, has_rex, default_bits, default_bits, start)?;
             let dst = reg_op(reg, default_bits, has_rex, start)?;
-            Ok(make("mov", vec![dst, rm], default_bits, None, "x86-64", cur.pos))
+            make("mov", vec![dst, rm], default_bits, None, "x86-64", cur.pos)
         }
         // `lea r, m`: 8D
         0x8D => {
@@ -851,19 +890,19 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
                 });
             }
             let dst = reg_op(reg, default_bits, has_rex, start)?;
-            Ok(make("lea", vec![dst, rm], default_bits, None, "x86-64", cur.pos))
+            make("lea", vec![dst, rm], default_bits, None, "x86-64", cur.pos)
         }
         // `nop`: 90
-        0x90 => Ok(make("nop", vec![], 0, None, "x86-64", cur.pos)),
+        0x90 => make("nop", vec![], 0, None, "x86-64", cur.pos),
         // `cdqe`/`cltq`: 48 98, `cdq`/`cqo`: 99
-        0x98 => Ok(make(if rex_w != 0 { "cdqe" } else { "cwde" }, vec![], default_bits, None, "x86-64", cur.pos)),
-        0x99 => Ok(make(if rex_w != 0 { "cqo" } else { "cdq" }, vec![], default_bits, None, "x86-64", cur.pos)),
+        0x98 => make(if rex_w != 0 { "cdqe" } else { "cwde" }, vec![], default_bits, None, "x86-64", cur.pos),
+        0x99 => make(if rex_w != 0 { "cqo" } else { "cdq" }, vec![], default_bits, None, "x86-64", cur.pos),
         // `mov r8, imm8`: B0..B7
         0xB0..=0xB7 => {
             let r = ((op - 0xB0) as usize) | (rex_b << 3);
             let imm = cur.u8()? as i128;
             let dst = reg_op(r, 8, has_rex, start)?;
-            Ok(make("mov", vec![dst, Operand::Imm { value: imm, bits: 8, signed: false }], 8, None, "x86-64", cur.pos))
+            make("mov", vec![dst, Operand::Imm { value: imm, bits: 8, signed: false }], 8, None, "x86-64", cur.pos)
         }
         // `mov r, imm`: B8..BF (64-bit movabs if REX.W, else 32/16)
         0xB8..=0xBF => {
@@ -876,7 +915,7 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
             } else {
                 Operand::Imm { value: (cur.i32()? as u32) as i128, bits: 32, signed: false }
             };
-            Ok(make("mov", vec![dst, imm], default_bits, None, "x86-64", cur.pos))
+            make("mov", vec![dst, imm], default_bits, None, "x86-64", cur.pos)
         }
         // Group 2 shifts: C0 (r/m8, imm8), C1 (r/m, imm8), D0/D1 (by 1)
         0xC0 | 0xC1 | 0xD0 | 0xD1 => {
@@ -899,10 +938,10 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
             } else {
                 1
             };
-            Ok(make(mnem, vec![rm, Operand::Imm { value: cnt, bits: 8, signed: false }], bits, None, "x86-64", cur.pos))
+            make(mnem, vec![rm, Operand::Imm { value: cnt, bits: 8, signed: false }], bits, None, "x86-64", cur.pos)
         }
         // `ret`: C3
-        0xC3 => Ok(make("ret", vec![], 0, None, "x86-64", cur.pos)),
+        0xC3 => make("ret", vec![], 0, None, "x86-64", cur.pos),
         // `mov r/m8, imm8`: C6 /0, `mov r/m, imm32`: C7 /0
         0xC6 => {
             let (reg, rm) = decode_modrm(cur, 0, rex_x, rex_b, has_rex, 8, 8, start)?;
@@ -914,7 +953,7 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
                 });
             }
             let imm = cur.u8()? as i128;
-            Ok(make("mov", vec![rm, Operand::Imm { value: imm, bits: 8, signed: false }], 8, None, "x86-64", cur.pos))
+            make("mov", vec![rm, Operand::Imm { value: imm, bits: 8, signed: false }], 8, None, "x86-64", cur.pos)
         }
         0xC7 => {
             let (reg, rm) = decode_modrm(cur, 0, rex_x, rex_b, has_rex, default_bits, default_bits, start)?;
@@ -930,14 +969,14 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
             } else {
                 (cur.i32()? as i128, 32)
             };
-            Ok(make("mov", vec![rm, Operand::Imm { value: imm, bits: ibits, signed: true }], default_bits, None, "x86-64", cur.pos))
+            make("mov", vec![rm, Operand::Imm { value: imm, bits: ibits, signed: true }], default_bits, None, "x86-64", cur.pos)
         }
         // `call rel32`: E8
         0xE8 => {
             let rel_off = cur.pos;
             let disp = cur.i32()?;
             let target = (cur.pos as isize) + (disp as isize);
-            Ok(make(
+            make(
                 "call",
                 vec![Operand::Rel {
                     target,
@@ -950,14 +989,14 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
                 None,
                 "x86-64",
                 cur.pos,
-            ))
+            )
         }
         // `jmp rel32`: E9, `jmp rel8`: EB
         0xE9 => {
             let rel_off = cur.pos;
             let disp = cur.i32()?;
             let target = (cur.pos as isize) + (disp as isize);
-            Ok(make(
+            make(
                 "jmp",
                 vec![Operand::Rel {
                     target,
@@ -970,13 +1009,13 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
                 None,
                 "x86-64",
                 cur.pos,
-            ))
+            )
         }
         0xEB => {
             let rel_off = cur.pos;
             let disp = cur.i8()? as i32;
             let target = (cur.pos as isize) + (disp as isize);
-            Ok(make(
+            make(
                 "jmp",
                 vec![Operand::Rel {
                     target,
@@ -989,7 +1028,7 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
                 None,
                 "x86-64",
                 cur.pos,
-            ))
+            )
         }
         // Group 3: F6 (8-bit), F7 (16/32/64-bit) — test(/0,/1), not(/2), neg(/3)
         0xF6 | 0xF7 => {
@@ -1004,10 +1043,10 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
                     } else {
                         (cur.i32()? as i128, 32)
                     };
-                    Ok(make("test", vec![rm, Operand::Imm { value: imm, bits: ibits, signed: false }], bits, None, "x86-64", cur.pos))
+                    make("test", vec![rm, Operand::Imm { value: imm, bits: ibits, signed: false }], bits, None, "x86-64", cur.pos)
                 }
-                2 => Ok(make("not", vec![rm], bits, None, "x86-64", cur.pos)),
-                3 => Ok(make("neg", vec![rm], bits, None, "x86-64", cur.pos)),
+                2 => make("not", vec![rm], bits, None, "x86-64", cur.pos),
+                3 => make("neg", vec![rm], bits, None, "x86-64", cur.pos),
                 other => Err(ExecError::Decode {
                     offset: start,
                     message: format!("unsupported Group 3 opcode 0x{op:02x} /{other}"),
@@ -1015,12 +1054,12 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
                 }),
             }
         }
-        // Group 5: FE (8-bit inc/dec), FF (inc /0, dec /1, call /2, jmp /4, push /6)
+        // Group 5: FE (8-bit inc/dec), FF (inc /0, dec /1 with default_bits; call /2, jmp /4, push /6 with 64-bit)
         0xFE => {
             let (reg, rm) = decode_modrm(cur, 0, rex_x, rex_b, has_rex, 8, 8, start)?;
             match reg & 0x7 {
-                0 => Ok(make("inc", vec![rm], 8, None, "x86-64", cur.pos)),
-                1 => Ok(make("dec", vec![rm], 8, None, "x86-64", cur.pos)),
+                0 => make("inc", vec![rm], 8, None, "x86-64", cur.pos),
+                1 => make("dec", vec![rm], 8, None, "x86-64", cur.pos),
                 other => Err(ExecError::Decode {
                     offset: start,
                     message: format!("unsupported 0xFE /{other}"),
@@ -1029,13 +1068,15 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
             }
         }
         0xFF => {
-            let (reg, rm) = decode_modrm(cur, 0, rex_x, rex_b, has_rex, 64, 64, start)?;
+            let subop = (cur.peek()? >> 3) & 0x7;
+            let rm_bits = if subop <= 1 { default_bits } else { 64 };
+            let (reg, rm) = decode_modrm(cur, 0, rex_x, rex_b, has_rex, rm_bits, rm_bits, start)?;
             match reg & 0x7 {
-                0 => Ok(make("inc", vec![rm], default_bits, None, "x86-64", cur.pos)),
-                1 => Ok(make("dec", vec![rm], default_bits, None, "x86-64", cur.pos)),
-                2 => Ok(make("call", vec![rm], 64, None, "x86-64", cur.pos)),
-                4 => Ok(make("jmp", vec![rm], 64, None, "x86-64", cur.pos)),
-                6 => Ok(make("push", vec![rm], 64, None, "x86-64", cur.pos)),
+                0 => make("inc", vec![rm], default_bits, None, "x86-64", cur.pos),
+                1 => make("dec", vec![rm], default_bits, None, "x86-64", cur.pos),
+                2 => make("call", vec![rm], 64, None, "x86-64", cur.pos),
+                4 => make("jmp", vec![rm], 64, None, "x86-64", cur.pos),
+                6 => make("push", vec![rm], 64, None, "x86-64", cur.pos),
                 other => Err(ExecError::Decode {
                     offset: start,
                     message: format!("unsupported 0xFF /{other}"),

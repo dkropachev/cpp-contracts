@@ -116,6 +116,7 @@ pub enum InstOperands {
         ptr: String,
         val_type: String,
         value: String,
+        align: Option<usize>,
         ordering: String,
         syncscope: Option<String>,
     },
@@ -126,6 +127,7 @@ pub enum InstOperands {
         cmp_val: String,
         new_type: String,
         new_val: String,
+        align: Option<usize>,
         success_ordering: String,
         failure_ordering: String,
         syncscope: Option<String>,
@@ -1029,6 +1031,14 @@ fn parse_instruction(raw_inst: &str) -> LlvmInstruction {
             let rest = tokens[i + 1..].join(" ");
             let parts = split_top_level(&rest, ',');
             if parts.len() >= 2 {
+                let mut align = None;
+                for p in &parts[2..] {
+                    if let Some(rest_a) = p.trim().strip_prefix("align ") {
+                        if let Ok(a) = rest_a.trim().parse::<usize>() {
+                            align = Some(a);
+                        }
+                    }
+                }
                 let (val_clean, syncscope, ordering) = extract_syncscope_and_ordering(&parts[1]);
                 if let (Ok((ptr_type, ptr)), Ok((val_type, value)), Some(ord)) = (
                     split_type_and_value(&parts[0]),
@@ -1045,6 +1055,7 @@ fn parse_instruction(raw_inst: &str) -> LlvmInstruction {
                             ptr,
                             val_type,
                             value,
+                            align,
                             ordering: ord,
                             syncscope,
                         },
@@ -1067,6 +1078,14 @@ fn parse_instruction(raw_inst: &str) -> LlvmInstruction {
         let rest = tokens[i..].join(" ");
         let parts = split_top_level(&rest, ',');
         if parts.len() >= 3 {
+            let mut align = None;
+            for p in &parts[3..] {
+                if let Some(rest_a) = p.trim().strip_prefix("align ") {
+                    if let Ok(a) = rest_a.trim().parse::<usize>() {
+                        align = Some(a);
+                    }
+                }
+            }
             let new_tokens = tokenize_with_parens(&parts[2]);
             let mut syncscope = None;
             let mut orderings = Vec::new();
@@ -1104,6 +1123,7 @@ fn parse_instruction(raw_inst: &str) -> LlvmInstruction {
                             cmp_val,
                             new_type,
                             new_val,
+                            align,
                             success_ordering: orderings[0].clone(),
                             failure_ordering: orderings[1].clone(),
                             syncscope,
@@ -1569,7 +1589,11 @@ fn parse_call_like(text: &str) -> Option<(String, String, bool, Vec<String>)> {
                 return Some((ret_ty, callee, is_indirect, args));
             } else {
                 let callee = extract_symbol_name(tok);
-                let args = if i + 1 < tokens.len() && tokens[i + 1].starts_with('(') {
+                let args = if i + 1 < tokens.len()
+                    && tokens[i + 1].len() >= 2
+                    && tokens[i + 1].starts_with('(')
+                    && tokens[i + 1].ends_with(')')
+                {
                     let arg_tok = &tokens[i + 1];
                     let inner = arg_tok[1..arg_tok.len() - 1].trim();
                     if inner.is_empty() {
@@ -1577,6 +1601,8 @@ fn parse_call_like(text: &str) -> Option<(String, String, bool, Vec<String>)> {
                     } else {
                         split_top_level(inner, ',')
                     }
+                } else if i + 1 < tokens.len() && tokens[i + 1].starts_with('(') {
+                    return None;
                 } else {
                     Vec::new()
                 };
@@ -1692,7 +1718,16 @@ pub fn parse_llvm_ir(text: &str) -> Result<LlvmModule, ExecError> {
                 )));
             }
             let mut func = parse_function_header(&header, false)?;
-            let mut current_label = "entry".to_string();
+            let unnamed_params = func
+                .params
+                .iter()
+                .filter(|p| {
+                    p.name
+                        .strip_prefix('%')
+                        .is_some_and(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+                })
+                .count();
+            let mut current_label = unnamed_params.to_string();
             let mut current_insts: Vec<LlvmInstruction> = Vec::new();
             let mut blocks: Vec<LlvmBasicBlock> = Vec::new();
             let mut closed = false;

@@ -1519,3 +1519,136 @@ fn cli_exec_subcommands_matrix_and_verify_fail_closed() {
     ]);
     assert_eq!(vcode, ExitCode::ToolOrIntegrityError, "err={verr}");
 }
+
+#[test]
+fn review1_finding7_exec_container_delegation_forwards_all_flags_and_fails_closed() {
+    use clap::Parser;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("build")).unwrap();
+    fs::write(root.join("src/sample.cpp"), "int f() { return 0; }\n").unwrap();
+    fs::write(root.join("build/sample.o"), b"obj").unwrap();
+    fs::write(root.join("build/clean.json"), "{}").unwrap();
+    fs::write(root.join("build/inc.json"), "{}").unwrap();
+    fs::write(root.join("build/receipt.json"), "{}").unwrap();
+
+    // 1. `exec ir` forwards --quiet, --output, --source, --pilot
+    let parsed_ir = contracts_cli::cli::Cli::try_parse_from([
+        "contracts",
+        "--quiet",
+        "--output",
+        "build/ir-out.json",
+        "exec",
+        "ir",
+        "--pilot",
+        "gate",
+        "--source",
+        "src/sample.cpp",
+        "--function",
+        "slice_lookup",
+    ])
+    .unwrap();
+    if let contracts_cli::cli::Commands::Exec(ref eargs) = parsed_ir.command {
+        let argv =
+            contracts_cli::exec_cmd::build_delegated_exec_args(&parsed_ir, eargs, root).unwrap();
+        assert!(argv.contains(&"--quiet".to_string()));
+        assert!(argv.contains(&"/workspace/build/ir-out.json".to_string()));
+        assert!(argv.contains(&"/workspace/src/sample.cpp".to_string()));
+        assert!(argv.contains(&"--pilot".to_string()));
+        assert!(argv.contains(&"gate".to_string()));
+    } else {
+        panic!("expected Exec");
+    }
+
+    // 2. `exec x86` forwards --object & --output
+    let parsed_x86 = contracts_cli::cli::Cli::try_parse_from([
+        "contracts",
+        "--output",
+        "build/x86-out.json",
+        "exec",
+        "x86",
+        "--object",
+        "build/sample.o",
+        "--function",
+        "buf_append",
+    ])
+    .unwrap();
+    if let contracts_cli::cli::Commands::Exec(ref eargs) = parsed_x86.command {
+        let argv =
+            contracts_cli::exec_cmd::build_delegated_exec_args(&parsed_x86, eargs, root).unwrap();
+        assert!(argv.contains(&"/workspace/build/sample.o".to_string()));
+        assert!(argv.contains(&"/workspace/build/x86-out.json".to_string()));
+    } else {
+        panic!("expected Exec");
+    }
+
+    // 3. `exec matrix` forwards --spec, --incremental-spec, --eval-only
+    let parsed_mat = contracts_cli::cli::Cli::try_parse_from([
+        "contracts",
+        "exec",
+        "matrix",
+        "--spec",
+        "build/clean.json",
+        "--incremental-spec",
+        "build/inc.json",
+        "--eval-only",
+    ])
+    .unwrap();
+    if let contracts_cli::cli::Commands::Exec(ref eargs) = parsed_mat.command {
+        let argv =
+            contracts_cli::exec_cmd::build_delegated_exec_args(&parsed_mat, eargs, root).unwrap();
+        assert!(argv.contains(&"/workspace/build/clean.json".to_string()));
+        assert!(argv.contains(&"/workspace/build/inc.json".to_string()));
+        assert!(argv.contains(&"--eval-only".to_string()));
+    } else {
+        panic!("expected Exec");
+    }
+
+    // 4. `exec verify` forwards --receipt, --pilot, --expected-profile
+    let parsed_ver = contracts_cli::cli::Cli::try_parse_from([
+        "contracts",
+        "exec",
+        "verify",
+        "--receipt",
+        "build/receipt.json",
+        "--pilot",
+        "gate",
+        "--expected-profile",
+        "c++23-o3",
+    ])
+    .unwrap();
+    if let contracts_cli::cli::Commands::Exec(ref eargs) = parsed_ver.command {
+        let argv =
+            contracts_cli::exec_cmd::build_delegated_exec_args(&parsed_ver, eargs, root).unwrap();
+        assert!(argv.contains(&"/workspace/build/receipt.json".to_string()));
+        assert!(argv.contains(&"gate".to_string()));
+        assert!(argv.contains(&"c++23-o3".to_string()));
+    } else {
+        panic!("expected Exec");
+    }
+
+    // 5. Out-of-root --source / --object / --spec MUST FAIL CLOSED (NEVER silently dropped!)
+    let outside = TempDir::new().unwrap();
+    let outside_src = outside.path().join("outside.cpp");
+    fs::write(&outside_src, "int f() { return 0; }\n").unwrap();
+    let parsed_bad = contracts_cli::cli::Cli::try_parse_from([
+        "contracts",
+        "exec",
+        "ir",
+        "--source",
+        outside_src.to_str().unwrap(),
+    ])
+    .unwrap();
+    if let contracts_cli::cli::Commands::Exec(ref eargs) = parsed_bad.command {
+        let err = contracts_cli::exec_cmd::build_delegated_exec_args(&parsed_bad, eargs, root)
+            .unwrap_err();
+        assert!(
+            err.contains("outside repository root"),
+            "expected fail-closed outside-root error, got: {err}"
+        );
+    } else {
+        panic!("expected Exec");
+    }
+}

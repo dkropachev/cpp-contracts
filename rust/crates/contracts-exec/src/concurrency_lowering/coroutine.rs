@@ -97,16 +97,21 @@ pub fn analyze_halo_taint_escape(
     allowed_local_callees: &[String],
 ) -> HaloTaintAnalysis {
     let mut tainted: BTreeSet<String> = BTreeSet::new();
-    let mut local_allocas: BTreeSet<String> = BTreeSet::new();
+    let mut alloca_aliases: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut nonlocal_ptrs: BTreeSet<String> = BTreeSet::new();
     let mut escapes = Vec::new();
     let mut heap_alloc_present = false;
+
+    for p in &fn_ir.params {
+        nonlocal_ptrs.insert(p.name.clone());
+    }
 
     // Seed taint from all local `alloca`s and `llvm.coro.begin` frame handles.
     for inst in fn_ir.all_instructions() {
         match &inst.operands {
             InstOperands::Alloca { .. } => {
                 if let Some(ref d) = inst.dest {
-                    local_allocas.insert(d.clone());
+                    alloca_aliases.entry(d.clone()).or_default().insert(d.clone());
                     tainted.insert(d.clone());
                 }
             }
@@ -115,6 +120,8 @@ pub fn analyze_halo_taint_escape(
                     if let Some(ref d) = inst.dest {
                         tainted.insert(d.clone());
                     }
+                } else if let Some(ref d) = inst.dest {
+                    nonlocal_ptrs.insert(d.clone());
                 }
                 if HEAP_ALLOC_SYMBOLS.contains(&callee.as_str()) {
                     heap_alloc_present = true;
@@ -125,65 +132,256 @@ pub fn analyze_halo_taint_escape(
                     });
                 }
             }
+            InstOperands::Invoke { callee, .. } => {
+                if callee == "llvm.coro.begin" || callee.starts_with("llvm.coro.begin.") {
+                    if let Some(ref d) = inst.dest {
+                        tainted.insert(d.clone());
+                    }
+                } else if let Some(ref d) = inst.dest {
+                    nonlocal_ptrs.insert(d.clone());
+                }
+                if HEAP_ALLOC_SYMBOLS.contains(&callee.as_str()) {
+                    heap_alloc_present = true;
+                    escapes.push(HaloEscapeFinding {
+                        kind: HaloEscapeKind::HeapAllocationNotElided,
+                        location: format!("{}:invoke:@{callee}", fn_ir.name),
+                        detail: format!("HALO frame still invokes heap allocator `@{callee}`"),
+                    });
+                }
+            }
             _ => {}
         }
     }
 
-    // Propagate taint to fixpoint across GEP, bitcast, addrspacecast, phi, select, and local stack store/load.
+    // Propagate alias sets and taint to fixpoint across GEP, bitcast, addrspacecast,
+    // phi, select, insertvalue, extractvalue, atomicrmw, cmpxchg, and GEP-addressed stack slots.
     let mut tainted_stack_slots: BTreeSet<String> = BTreeSet::new();
+    let is_global_sym = |p: &str| {
+        p.starts_with('@') || module.globals.contains_key(p.trim_start_matches('@'))
+    };
     loop {
-        let before = tainted.len() + tainted_stack_slots.len();
+        let alias_count: usize = alloca_aliases.values().map(BTreeSet::len).sum();
+        let before =
+            tainted.len() + tainted_stack_slots.len() + alias_count + nonlocal_ptrs.len();
         for inst in fn_ir.all_instructions() {
             match &inst.operands {
-                InstOperands::Gep { ptr, .. } if tainted.contains(ptr) => {
+                InstOperands::Gep { ptr, .. } => {
                     if let Some(ref d) = inst.dest {
-                        tainted.insert(d.clone());
+                        if let Some(bases) = alloca_aliases.get(ptr).cloned() {
+                            alloca_aliases.entry(d.clone()).or_default().extend(bases);
+                        }
+                        if nonlocal_ptrs.contains(ptr) || is_global_sym(ptr) {
+                            nonlocal_ptrs.insert(d.clone());
+                        }
+                        if tainted.contains(ptr) {
+                            tainted.insert(d.clone());
+                        }
                     }
                 }
                 InstOperands::Cast { value, .. }
-                    if matches!(inst.opcode.as_str(), "bitcast" | "addrspacecast")
-                        && tainted.contains(value) =>
+                    if matches!(inst.opcode.as_str(), "bitcast" | "addrspacecast") =>
                 {
                     if let Some(ref d) = inst.dest {
-                        tainted.insert(d.clone());
+                        if let Some(bases) = alloca_aliases.get(value).cloned() {
+                            alloca_aliases.entry(d.clone()).or_default().extend(bases);
+                        }
+                        if nonlocal_ptrs.contains(value) || is_global_sym(value) {
+                            nonlocal_ptrs.insert(d.clone());
+                        }
+                        if tainted.contains(value) {
+                            tainted.insert(d.clone());
+                        }
                     }
                 }
-                InstOperands::Phi { incoming, .. }
-                    if incoming.iter().any(|inc| tainted.contains(&inc.value)) =>
-                {
+                InstOperands::Phi { incoming, .. } => {
                     if let Some(ref d) = inst.dest {
-                        tainted.insert(d.clone());
+                        for inc in incoming {
+                            if let Some(bases) = alloca_aliases.get(&inc.value).cloned() {
+                                alloca_aliases.entry(d.clone()).or_default().extend(bases);
+                            }
+                            if nonlocal_ptrs.contains(&inc.value) || is_global_sym(&inc.value) {
+                                nonlocal_ptrs.insert(d.clone());
+                            }
+                            if tainted.contains(&inc.value) {
+                                tainted.insert(d.clone());
+                            }
+                        }
                     }
                 }
                 InstOperands::Select {
                     true_value,
                     false_value,
                     ..
-                } if tainted.contains(true_value) || tainted.contains(false_value) => {
+                } => {
                     if let Some(ref d) = inst.dest {
-                        tainted.insert(d.clone());
+                        for src in [true_value, false_value] {
+                            if let Some(bases) = alloca_aliases.get(src).cloned() {
+                                alloca_aliases.entry(d.clone()).or_default().extend(bases);
+                            }
+                            if nonlocal_ptrs.contains(src) || is_global_sym(src) {
+                                nonlocal_ptrs.insert(d.clone());
+                            }
+                            if tainted.contains(src) {
+                                tainted.insert(d.clone());
+                            }
+                        }
                     }
                 }
-                InstOperands::Store { value, ptr, .. }
-                    if tainted.contains(value) && local_allocas.contains(ptr) =>
-                {
-                    tainted_stack_slots.insert(ptr.clone());
-                }
-                InstOperands::Load { ptr, .. } if tainted_stack_slots.contains(ptr) => {
+                InstOperands::InsertValue { value, elt, .. } => {
                     if let Some(ref d) = inst.dest {
-                        tainted.insert(d.clone());
+                        if tainted.contains(value) || tainted.contains(elt) {
+                            tainted.insert(d.clone());
+                        }
+                    }
+                }
+                InstOperands::ExtractValue { value, .. } => {
+                    if let Some(ref d) = inst.dest {
+                        if tainted.contains(value) {
+                            tainted.insert(d.clone());
+                        }
+                    }
+                }
+                InstOperands::Store { value, ptr, .. } => {
+                    if tainted.contains(value) {
+                        if let Some(bases) = alloca_aliases.get(ptr) {
+                            for b in bases {
+                                tainted_stack_slots.insert(b.clone());
+                            }
+                        }
+                    }
+                }
+                InstOperands::Load { ptr, .. } => {
+                    if let Some(ref d) = inst.dest {
+                        let reads_tainted_slot = alloca_aliases
+                            .get(ptr)
+                            .is_some_and(|bases| {
+                                bases.iter().any(|b| tainted_stack_slots.contains(b))
+                            });
+                        if reads_tainted_slot {
+                            tainted.insert(d.clone());
+                        }
+                        if alloca_aliases.get(ptr).is_none_or(BTreeSet::is_empty)
+                            || nonlocal_ptrs.contains(ptr)
+                            || is_global_sym(ptr)
+                        {
+                            nonlocal_ptrs.insert(d.clone());
+                        }
+                    }
+                }
+                InstOperands::AtomicRmw { value, ptr, .. } => {
+                    if tainted.contains(value) {
+                        if let Some(bases) = alloca_aliases.get(ptr) {
+                            for b in bases {
+                                tainted_stack_slots.insert(b.clone());
+                            }
+                        }
+                    }
+                    if let Some(ref d) = inst.dest {
+                        if alloca_aliases
+                            .get(ptr)
+                            .is_some_and(|bases| {
+                                bases.iter().any(|b| tainted_stack_slots.contains(b))
+                            })
+                        {
+                            tainted.insert(d.clone());
+                        }
+                    }
+                }
+                InstOperands::CmpXchg { new_val, ptr, .. } => {
+                    if tainted.contains(new_val) {
+                        if let Some(bases) = alloca_aliases.get(ptr) {
+                            for b in bases {
+                                tainted_stack_slots.insert(b.clone());
+                            }
+                        }
+                    }
+                    if let Some(ref d) = inst.dest {
+                        if alloca_aliases
+                            .get(ptr)
+                            .is_some_and(|bases| {
+                                bases.iter().any(|b| tainted_stack_slots.contains(b))
+                            })
+                        {
+                            tainted.insert(d.clone());
+                        }
                     }
                 }
                 _ => {}
             }
         }
-        if tainted.len() + tainted_stack_slots.len() == before {
+        let after_alias: usize = alloca_aliases.values().map(BTreeSet::len).sum();
+        if tainted.len() + tainted_stack_slots.len() + after_alias + nonlocal_ptrs.len() == before {
             break;
         }
     }
 
     // Check every sink instruction for frame pointer escapes!
     let param_names: BTreeSet<&str> = fn_ir.params.iter().map(|p| p.name.as_str()).collect();
+    let check_ptr_store_sink = |value: &str,
+                                ptr: &str,
+                                loc: &str,
+                                escapes: &mut Vec<HaloEscapeFinding>| {
+        if !tainted.contains(value) {
+            return;
+        }
+        if is_global_sym(ptr) {
+            escapes.push(HaloEscapeFinding {
+                kind: HaloEscapeKind::GlobalStore,
+                location: loc.to_string(),
+                detail: format!("HALO frame pointer `{value}` stored into global `{ptr}`"),
+            });
+        } else {
+            let purely_local = alloca_aliases
+                .get(ptr)
+                .is_some_and(|bases| !bases.is_empty())
+                && !nonlocal_ptrs.contains(ptr);
+            if !purely_local {
+                let reason = if param_names.contains(ptr) {
+                    format!("HALO frame pointer `{value}` stored into out-parameter `{ptr}`")
+                } else {
+                    format!("HALO frame pointer `{value}` stored into escaping pointer `{ptr}`")
+                };
+                escapes.push(HaloEscapeFinding {
+                    kind: HaloEscapeKind::OutParamStore,
+                    location: loc.to_string(),
+                    detail: reason,
+                });
+            }
+        }
+    };
+    let check_call_sink = |callee: &str,
+                           is_indirect: bool,
+                           args: &[String],
+                           loc: &str,
+                           escapes: &mut Vec<HaloEscapeFinding>| {
+        let passes_tainted = args.iter().any(|arg| {
+            arg.split_whitespace()
+                .any(|tok| tainted.contains(tok.trim_end_matches(',')))
+        });
+        if !passes_tainted {
+            return;
+        }
+        if is_indirect {
+            escapes.push(HaloEscapeFinding {
+                kind: HaloEscapeKind::IndirectCall,
+                location: loc.to_string(),
+                detail: format!("HALO frame pointer passed to indirect call `{callee}`"),
+            });
+        } else if !BENIGN_INTRINSIC_PREFIXES
+            .iter()
+            .any(|p| callee.starts_with(p))
+            && !allowed_local_callees.iter().any(|a| a == callee)
+        {
+            escapes.push(HaloEscapeFinding {
+                kind: HaloEscapeKind::ExternalCall,
+                location: loc.to_string(),
+                detail: format!(
+                    "HALO frame pointer passed to unmodeled external call `@{callee}`"
+                ),
+            });
+        }
+    };
+
     for bb in &fn_ir.blocks {
         for inst in &bb.instructions {
             let loc = format!(
@@ -198,37 +396,18 @@ pub fn analyze_halo_taint_escape(
                         escapes.push(HaloEscapeFinding {
                             kind: HaloEscapeKind::PtrToInt,
                             location: loc,
-                            detail: format!(
-                                "HALO frame pointer `{value}` escapes via `ptrtoint`"
-                            ),
+                            detail: format!("HALO frame pointer `{value}` escapes via `ptrtoint`"),
                         });
                     }
                 }
                 InstOperands::Store { value, ptr, .. } => {
-                    if tainted.contains(value) {
-                        if ptr.starts_with('@')
-                            || module.globals.contains_key(ptr.trim_start_matches('@'))
-                        {
-                            escapes.push(HaloEscapeFinding {
-                                kind: HaloEscapeKind::GlobalStore,
-                                location: loc,
-                                detail: format!(
-                                    "HALO frame pointer `{value}` stored into global `{ptr}`"
-                                ),
-                            });
-                        } else if !local_allocas.contains(ptr) && !tainted.contains(ptr) {
-                            let reason = if param_names.contains(ptr.as_str()) {
-                                format!("HALO frame pointer `{value}` stored into out-parameter `{ptr}`")
-                            } else {
-                                format!("HALO frame pointer `{value}` stored into escaping pointer `{ptr}`")
-                            };
-                            escapes.push(HaloEscapeFinding {
-                                kind: HaloEscapeKind::OutParamStore,
-                                location: loc,
-                                detail: reason,
-                            });
-                        }
-                    }
+                    check_ptr_store_sink(value, ptr, &loc, &mut escapes);
+                }
+                InstOperands::AtomicRmw { value, ptr, .. } => {
+                    check_ptr_store_sink(value, ptr, &loc, &mut escapes);
+                }
+                InstOperands::CmpXchg { new_val, ptr, .. } => {
+                    check_ptr_store_sink(new_val, ptr, &loc, &mut escapes);
                 }
                 InstOperands::Ret {
                     value: Some(ret_val),
@@ -250,34 +429,15 @@ pub fn analyze_halo_taint_escape(
                     args,
                     ..
                 } => {
-                    let passes_tainted = args.iter().any(|arg| {
-                        arg.split_whitespace()
-                            .any(|tok| tainted.contains(tok.trim_end_matches(',')))
-                    });
-                    if !passes_tainted {
-                        continue;
-                    }
-                    if *is_indirect {
-                        escapes.push(HaloEscapeFinding {
-                            kind: HaloEscapeKind::IndirectCall,
-                            location: loc,
-                            detail: format!(
-                                "HALO frame pointer passed to indirect call `{callee}`"
-                            ),
-                        });
-                    } else if !BENIGN_INTRINSIC_PREFIXES
-                        .iter()
-                        .any(|p| callee.starts_with(p))
-                        && !allowed_local_callees.iter().any(|a| a == callee)
-                    {
-                        escapes.push(HaloEscapeFinding {
-                            kind: HaloEscapeKind::ExternalCall,
-                            location: loc,
-                            detail: format!(
-                                "HALO frame pointer passed to unmodeled external call `@{callee}`"
-                            ),
-                        });
-                    }
+                    check_call_sink(callee, *is_indirect, args, &loc, &mut escapes);
+                }
+                InstOperands::Invoke {
+                    callee,
+                    is_indirect,
+                    args,
+                    ..
+                } => {
+                    check_call_sink(callee, *is_indirect, args, &loc, &mut escapes);
                 }
                 _ => {}
             }

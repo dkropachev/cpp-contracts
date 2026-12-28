@@ -20,6 +20,6 @@ pub use refinement::{
     verify_x86_64_dual_kernel, X86ExtractionOutput, X86RefinementResult, X86VerificationEvidence,
 };
 pub use semantics::{
-    execute_x86_64_symbolic, xexpr_to_antt_mexpr, X86Path, X86SymbolicSummary, XCallEffect, XCond,
-    XExpr, XStoreEffect,
+    execute_x86_64_symbolic, trunc_x, xcond_to_antt_mexpr, xexpr_to_antt_mexpr, X86Path,
+    X86SymbolicSummary, XCallEffect, XCond, XExpr, XStoreEffect,
 };

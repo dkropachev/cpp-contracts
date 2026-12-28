@@ -213,6 +213,21 @@ pub struct CompilerIdentity {
     pub version_line: String,
 }
 
+/// Build a `Command` that executes the exact canonicalized `compiler.binary_path`
+/// whose SHA-256 was pinned in `CompilerIdentity`, while preserving `argv[0]`
+/// (`compiler.name`, e.g. `clang++` or `rustc`) for multicall binaries (`clang`, `rustup`).
+pub fn compiler_command(compiler: &CompilerIdentity) -> Command {
+    let mut cmd = Command::new(&compiler.binary_path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        if !compiler.name.is_empty() {
+            cmd.arg0(&compiler.name);
+        }
+    }
+    cmd
+}
+
 /// Probe compiler version and SHA-256 of the resolved binary.
 pub fn probe_compiler_identity(compiler_bin: &Path) -> Result<CompilerIdentity, ExecError> {
     let resolved = std::fs::canonicalize(compiler_bin).map_err(|source| ExecError::Io {
@@ -220,7 +235,18 @@ pub fn probe_compiler_identity(compiler_bin: &Path) -> Result<CompilerIdentity, 
         source,
     })?;
     let binary_sha256 = sha256_file(&resolved)?;
-    let out = Command::new(&resolved)
+    let name = compiler_bin
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("compiler")
+        .to_string();
+    let mut ver_cmd = Command::new(&resolved);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        ver_cmd.arg0(&name);
+    }
+    let out = ver_cmd
         .arg("--version")
         .output()
         .map_err(|source| ExecError::Io {
@@ -370,18 +396,33 @@ pub fn extract_llvm_ir(
         reject_symlink_ancestors(parent, None)?;
     }
 
+    for flag in extra_flags {
+        if flag.starts_with("-O")
+            || flag == "-target"
+            || flag == "--target"
+            || flag.starts_with("--target=")
+            || flag.starts_with("-target=")
+            || flag.starts_with("opt-level=")
+            || flag.starts_with("-Copt-level=")
+        {
+            return Err(ExecError::Extraction(format!(
+                "extra_flags cannot override profile optimization or target triple (`{flag}`)"
+            )));
+        }
+    }
+
     let compiler = probe_compiler_identity(&profile.compiler_bin)?;
     let mut all_flags = profile.flags.clone();
     all_flags.extend(extra_flags.iter().cloned());
 
-    let mut cmd = Command::new(&profile.compiler_bin);
+    let mut cmd = compiler_command(&compiler);
     cmd.args(&all_flags)
         .arg(source_path)
         .arg("-o")
         .arg(output_ll_path);
 
     let out = cmd.output().map_err(|source| ExecError::Io {
-        path: profile.compiler_bin.clone(),
+        path: PathBuf::from(&compiler.binary_path),
         source,
     })?;
     if !out.status.success() {

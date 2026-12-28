@@ -12,9 +12,9 @@ pub use datalayout::{
     GepOffsetResult, LlvmType, PointerLayout, TypeLayout,
 };
 pub use extract::{
-    discover_compiler, extract_llvm_ir, extract_validation_fixture, probe_compiler_identity,
-    BuildProfile, CompilerIdentity, LlvmExtractionOutput, LlvmExtractionReceipt,
-    CPP_VALIDATION_FIXTURE, REQUIRED_TARGET_TRIPLE, RUST_VALIDATION_FIXTURE,
+    compiler_command, discover_compiler, extract_llvm_ir, extract_validation_fixture,
+    probe_compiler_identity, BuildProfile, CompilerIdentity, LlvmExtractionOutput,
+    LlvmExtractionReceipt, CPP_VALIDATION_FIXTURE, REQUIRED_TARGET_TRIPLE, RUST_VALIDATION_FIXTURE,
 };
 pub use parser::{
     parse_llvm_ir, AttrValue, GepIndex, InstOperands, LlvmBasicBlock, LlvmFunction,

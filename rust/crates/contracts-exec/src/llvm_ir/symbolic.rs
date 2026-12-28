@@ -322,6 +322,7 @@ pub struct SymWrite {
 pub struct SymEffect {
     pub kind: String,
     pub target: String,
+    pub expr: Option<SymExpr>,
     pub flags: Vec<String>,
     pub path_conds: Vec<SymExpr>,
     pub location: String,
@@ -853,6 +854,7 @@ pub fn explore_symbolic_cfg(
         struct_alloc_sizes: BTreeMap<String, usize>,
         struct_param_specs: BTreeMap<String, &'a StructLayoutSpec>,
         alloca_sizes: BTreeMap<String, usize>,
+        alloca_aligns: BTreeMap<String, usize>,
         paths: Vec<SymPath>,
         max_paths: usize,
     }
@@ -987,8 +989,10 @@ pub fn explore_symbolic_cfg(
                         ExecError::SymbolicViolation(format!("alloca without dest at {loc}"))
                     })?;
                     let reg = format!("alloca:{dest}");
+                    let eff_align = align.unwrap_or(alloc_layout.abi_align_bytes.max(1));
                     ctx.alloca_sizes
                         .insert(reg.clone(), alloc_layout.size_bytes * elem_count);
+                    ctx.alloca_aligns.insert(reg.clone(), eff_align);
                     env.insert(
                         dest.clone(),
                         SymExpr::Ptr {
@@ -1096,6 +1100,7 @@ pub fn explore_symbolic_cfg(
                         effects.push(SymEffect {
                             kind: "gep_inbounds".to_string(),
                             target: region.clone(),
+                            expr: Some(new_off.clone()),
                             flags: inst.flags.clone(),
                             path_conds: path_conds.clone(),
                             location: loc.clone(),
@@ -1178,15 +1183,6 @@ pub fn explore_symbolic_cfg(
                     let val_ty = parse_llvm_type(value_type)?;
                     let val_layout =
                         compute_type_layout(&val_ty, ctx.dl, &ctx.module.named_types)?;
-                    if let Some(req_align) = align {
-                        if !alignment_divides(val_layout.abi_align_bytes.max(1), *req_align)
-                            && *req_align > 8
-                        {
-                            return Err(ExecError::SymbolicViolation(format!(
-                                "over-aligned store align {req_align} exceeds guaranteed alignment at {loc}"
-                            )));
-                        }
-                    }
                     let val_size = val_layout.size_bytes;
                     let val_bits = bit_width(value_type);
                     let val_is_ptr = val_ty.is_ptr();
@@ -1213,6 +1209,17 @@ pub fn explore_symbolic_cfg(
                             return Err(ExecError::SymbolicViolation(format!(
                                 "out-of-bounds stack store of {val_size}B at {region}+{off} (size {alloc_sz})"
                             )));
+                        }
+                        if let Some(req_align) = align {
+                            let alloca_align =
+                                ctx.alloca_aligns.get(&region).copied().unwrap_or(1);
+                            if !alignment_divides(alloca_align, *req_align)
+                                || !off.is_multiple_of(*req_align)
+                            {
+                                return Err(ExecError::SymbolicViolation(format!(
+                                    "misaligned stack store align {req_align} at {region}+{off} (alloca align {alloca_align}) at {loc}"
+                                )));
+                            }
                         }
                         let val_fmt = val_ty.format();
                         for (e_off, e_slot) in overlapping_slots(&stack_mem, &region, off, val_size)
@@ -1318,6 +1325,7 @@ pub fn explore_symbolic_cfg(
                         effects.push(SymEffect {
                             kind: "byte_store".to_string(),
                             target: region,
+                            expr: Some((*ptr_off).clone()),
                             flags: inst.flags.clone(),
                             path_conds: path_conds.clone(),
                             location: loc,
@@ -1374,6 +1382,17 @@ pub fn explore_symbolic_cfg(
                             return Err(ExecError::SymbolicViolation(format!(
                                 "out-of-bounds stack load of {load_size}B at {region}+{off} (size {alloc_sz})"
                             )));
+                        }
+                        if let Some(req_align) = align {
+                            let alloca_align =
+                                ctx.alloca_aligns.get(&region).copied().unwrap_or(1);
+                            if !alignment_divides(alloca_align, *req_align)
+                                || !off.is_multiple_of(*req_align)
+                            {
+                                return Err(ExecError::SymbolicViolation(format!(
+                                    "misaligned stack load align {req_align} at {region}+{off} (alloca align {alloca_align}) at {loc}"
+                                )));
+                            }
                         }
                         let key = (region.clone(), off);
                         if let Some(slot) = stack_mem.get(&key) {
@@ -1466,6 +1485,7 @@ pub fn explore_symbolic_cfg(
                         effects.push(SymEffect {
                             kind: "byte_load".to_string(),
                             target: region.clone(),
+                            expr: Some((*ptr_off).clone()),
                             flags: inst.flags.clone(),
                             path_conds: path_conds.clone(),
                             location: loc,
@@ -1508,26 +1528,25 @@ pub fn explore_symbolic_cfg(
                         .filter(|f| matches!(f.as_str(), "nuw" | "nsw" | "exact" | "disjoint"))
                         .cloned()
                         .collect();
+                    let bin_expr = simplify_expr(SymExpr::BinOp {
+                        op: op.to_string(),
+                        bits,
+                        lhs: Box::new(l),
+                        rhs: Box::new(r),
+                        flags: inst.flags.clone(),
+                    });
                     if !poison_flags.is_empty() {
                         effects.push(SymEffect {
                             kind: "poison_arith".to_string(),
                             target: op.to_string(),
+                            expr: Some(bin_expr.clone()),
                             flags: poison_flags,
                             path_conds: path_conds.clone(),
                             location: loc,
                         });
                     }
                     if let Some(ref d) = inst.dest {
-                        env.insert(
-                            d.clone(),
-                            simplify_expr(SymExpr::BinOp {
-                                op: op.to_string(),
-                                bits,
-                                lhs: Box::new(l),
-                                rhs: Box::new(r),
-                                flags: inst.flags.clone(),
-                            }),
-                        );
+                        env.insert(d.clone(), bin_expr);
                     }
                 }
 
@@ -1537,6 +1556,16 @@ pub fn explore_symbolic_cfg(
                     lhs,
                     rhs,
                 } => {
+                    if inst.has_flag("samesign") {
+                        effects.push(SymEffect {
+                            kind: "poison_arith".to_string(),
+                            target: "icmp".to_string(),
+                            expr: None,
+                            flags: vec!["samesign".to_string()],
+                            path_conds: path_conds.clone(),
+                            location: loc.clone(),
+                        });
+                    }
                     let bits = bit_width(ty);
                     let l = resolve(lhs, ty, &env)?;
                     let r = resolve(rhs, ty, &env)?;
@@ -1624,6 +1653,7 @@ pub fn explore_symbolic_cfg(
                         effects.push(SymEffect {
                             kind: "ptrtoint".to_string(),
                             target: value.clone(),
+                            expr: None,
                             flags: Vec::new(),
                             path_conds: path_conds.clone(),
                             location: loc,
@@ -1664,31 +1694,49 @@ pub fn explore_symbolic_cfg(
                         let sb = bit_width(src_type);
                         let db = bit_width(dst_type);
                         let v = resolve(value, src_type, &env)?;
+                        let provably_bool = matches!(
+                            &v,
+                            SymExpr::Const { value: 0 | 1, .. }
+                                | SymExpr::ICmp { .. }
+                                | SymExpr::Not(_)
+                        ) || matches!(
+                            &v,
+                            SymExpr::Cast {
+                                op,
+                                src_bits: 1,
+                                ..
+                            } if op == "zext"
+                        );
                         let poison_flags: Vec<String> = inst
                             .flags
                             .iter()
-                            .filter(|f| matches!(f.as_str(), "nuw" | "nsw" | "nneg"))
+                            .filter(|f| {
+                                if inst.opcode == "trunc" && db == 1 && f.as_str() == "nuw" && provably_bool {
+                                    false
+                                } else {
+                                    matches!(f.as_str(), "nuw" | "nsw" | "nneg")
+                                }
+                            })
                             .cloned()
                             .collect();
+                        let cast_expr = simplify_expr(SymExpr::Cast {
+                            op: inst.opcode.clone(),
+                            src_bits: sb,
+                            dst_bits: db,
+                            val: Box::new(v),
+                        });
                         if !poison_flags.is_empty() {
                             effects.push(SymEffect {
                                 kind: "poison_arith".to_string(),
                                 target: inst.opcode.clone(),
+                                expr: Some(cast_expr.clone()),
                                 flags: poison_flags,
                                 path_conds: path_conds.clone(),
                                 location: loc,
                             });
                         }
                         if let Some(ref d) = inst.dest {
-                            env.insert(
-                                d.clone(),
-                                simplify_expr(SymExpr::Cast {
-                                    op: inst.opcode.clone(),
-                                    src_bits: sb,
-                                    dst_bits: db,
-                                    val: Box::new(v),
-                                }),
-                            );
+                            env.insert(d.clone(), cast_expr);
                         }
                     }
                     other => {
@@ -1792,14 +1840,37 @@ pub fn explore_symbolic_cfg(
                         let ptr_tok = extract_lifetime_ptr_arg(args)?;
                         if let SymExpr::Ptr { region, .. } = resolve(&ptr_tok, "ptr", &env)? {
                             ended_allocas.remove(&region);
+                            // Lifetime start resets the alloca contents to uninitialized!
+                            stack_mem.retain(|(r, _), _| r != &region);
                         }
                     } else if callee.starts_with("llvm.lifetime.end.") {
                         let ptr_tok = extract_lifetime_ptr_arg(args)?;
                         if let SymExpr::Ptr { region, .. } = resolve(&ptr_tok, "ptr", &env)? {
-                            ended_allocas.insert(region);
+                            ended_allocas.insert(region.clone());
+                            stack_mem.retain(|(r, _), _| r != &region);
+                        }
+                    } else if callee == "llvm.assume" {
+                        // Fail closed unless the assumed predicate is provably true under path_conds!
+                        if args.is_empty() {
+                            return Err(ExecError::SymbolicViolation(format!(
+                                "malformed llvm.assume without condition at {loc}"
+                            )));
+                        }
+                        let parts: Vec<&str> = args[0].split_whitespace().collect();
+                        if parts.len() < 2 {
+                            return Err(ExecError::SymbolicViolation(format!(
+                                "malformed llvm.assume operand `{}` at {loc}",
+                                args[0]
+                            )));
+                        }
+                        let cond_expr = resolve(parts[parts.len() - 1], parts[0], &env)?;
+                        if condition_truth_under(&cond_expr, &path_conds) != Some(true) {
+                            return Err(ExecError::SymbolicViolation(format!(
+                                "unproved llvm.assume condition at {loc}: `{}`",
+                                args[0]
+                            )));
                         }
                     } else if callee.starts_with("llvm.dbg.")
-                        || callee == "llvm.assume"
                         || callee.starts_with("llvm.experimental.noalias.")
                     {
                         // Debug / metadata intrinsic.
@@ -1992,6 +2063,7 @@ pub fn explore_symbolic_cfg(
         struct_alloc_sizes,
         struct_param_specs,
         alloca_sizes: BTreeMap::new(),
+        alloca_aligns: BTreeMap::new(),
         paths: Vec::new(),
         max_paths,
     };
@@ -2186,6 +2258,35 @@ pub fn check_llvm_correspondence(
         ));
     }
 
+    // Strict exact function signature validation (return type, arity, and parameter types)!
+    if fn_ir.return_type.format() != spec.return_type {
+        violations.push(format!(
+            "function `@{}` return type `{}` != expected `{}`",
+            spec.function_name,
+            fn_ir.return_type.format(),
+            spec.return_type
+        ));
+    }
+    if fn_ir.params.len() != spec.parameters.len() {
+        violations.push(format!(
+            "function `@{}` parameter count {} != expected {}",
+            spec.function_name,
+            fn_ir.params.len(),
+            spec.parameters.len()
+        ));
+    } else {
+        for (lp, sp) in fn_ir.params.iter().zip(spec.parameters.iter()) {
+            if lp.ty.format() != sp.llvm_type {
+                violations.push(format!(
+                    "parameter `{}` LLVM type `{}` != expected `{}`",
+                    sp.name,
+                    lp.ty.format(),
+                    sp.llvm_type
+                ));
+            }
+        }
+    }
+
     // Check parameter alignment attributes
     let mut observed_alignments = Vec::new();
     for (lp, sp) in fn_ir.params.iter().zip(spec.parameters.iter()) {
@@ -2226,25 +2327,75 @@ pub fn check_llvm_correspondence(
         }
     }
 
-    // Inspect poison/overflow flags across all explored effects
+    let len_field = SymExpr::FieldLoad {
+        region: "param:0".to_string(),
+        offset: 8,
+        bits: 64,
+    };
+    let cap_field = SymExpr::FieldLoad {
+        region: "param:0".to_string(),
+        offset: 16,
+        bits: 64,
+    };
+    let buf_guard = SymExpr::ICmp {
+        pred: "ult".to_string(),
+        bits: 64,
+        lhs: Box::new(len_field.clone()),
+        rhs: Box::new(cap_field.clone()),
+    };
+
+    // Inspect EVERY poison/overflow flag across all explored effects!
+    // Reject `exact`, `disjoint`, `nneg`, `samesign` unconditionally;
+    // restrict `allow_nuw_add` STRICTLY to guarded `add nuw (len, 1)` under `ult(len, cap)`.
     let mut has_forbidden_flag = false;
     for p in &paths {
         for eff in &p.effects {
             if eff.kind == "poison_arith" {
                 for fl in &eff.flags {
-                    if fl == "nsw" && !spec.allow_nsw_add {
-                        has_forbidden_flag = true;
-                        violations.push(format!(
-                            "unjustified signed overflow flag `nsw` on `{}` at {}",
-                            eff.target, eff.location
-                        ));
-                    }
-                    if fl == "nuw" && !spec.allow_nuw_add {
-                        has_forbidden_flag = true;
-                        violations.push(format!(
-                            "unjustified unsigned overflow flag `nuw` on `{}` at {}",
-                            eff.target, eff.location
-                        ));
+                    match fl.as_str() {
+                        "exact" | "disjoint" | "nneg" | "samesign" => {
+                            has_forbidden_flag = true;
+                            violations.push(format!(
+                                "unjustified poison flag `{fl}` on `{}` at {}",
+                                eff.target, eff.location
+                            ));
+                        }
+                        "nsw" => {
+                            if !spec.allow_nsw_add {
+                                has_forbidden_flag = true;
+                                violations.push(format!(
+                                    "unjustified signed overflow flag `nsw` on `{}` at {}",
+                                    eff.target, eff.location
+                                ));
+                            }
+                        }
+                        "nuw" => {
+                            let is_justified_buf_inc = spec.allow_nuw_add
+                                && spec.behavior_kind == BehaviorKind::BufferAppend
+                                && eff.target == "add"
+                                && eff.path_conds.contains(&buf_guard)
+                                && matches!(
+                                    &eff.expr,
+                                    Some(SymExpr::BinOp { op, bits: 64, lhs, rhs, .. })
+                                    if op == "add"
+                                        && ((lhs.as_ref() == &len_field && matches!(rhs.as_ref(), SymExpr::Const { value: 1, .. }))
+                                            || (rhs.as_ref() == &len_field && matches!(lhs.as_ref(), SymExpr::Const { value: 1, .. })))
+                                );
+                            if !is_justified_buf_inc {
+                                has_forbidden_flag = true;
+                                violations.push(format!(
+                                    "unjustified unsigned overflow flag `nuw` on `{}` at {}",
+                                    eff.target, eff.location
+                                ));
+                            }
+                        }
+                        other => {
+                            has_forbidden_flag = true;
+                            violations.push(format!(
+                                "unmodeled poison flag `{other}` on `{}` at {}",
+                                eff.target, eff.location
+                            ));
+                        }
                     }
                 }
             }
@@ -2267,6 +2418,9 @@ pub fn check_llvm_correspondence(
                     return_paths.len()
                 ));
             } else if let Some(rv) = &return_paths[0].return_val {
+                if !return_paths[0].writes.is_empty() {
+                    violations.push("scalar_convert_add must not perform external writes".to_string());
+                }
                 match sym_expr_to_antt(rv) {
                     Ok(s) => {
                         extracted_sexpr_antt = Some(s);
@@ -2281,110 +2435,251 @@ pub fn check_llvm_correspondence(
             }
         }
         BehaviorKind::SliceLookup => {
-            // Find the branch reading ByteLoad and the branch returning OOB sentinel
-            for rp in &return_paths {
-                for pc in &rp.path_conds {
-                    if let SymExpr::ICmp { pred, lhs, rhs, .. } = pc {
-                        if matches!(lhs.as_ref(), SymExpr::Param { index: 2, .. })
-                            && matches!(rhs.as_ref(), SymExpr::Param { index: 1, .. })
-                            && matches!(pred.as_str(), "ult" | "ule")
-                        {
-                            extracted_cmp_pred = Some(pred.clone());
-                        }
-                    }
-                }
-                if let Some(SymExpr::Const { value, .. }) = &rp.return_val {
-                    extracted_oob_sentinel = Some((*value & 0xFFFF_FFFF) as u64);
-                }
-            }
-            if extracted_cmp_pred.is_none() {
-                // Check single-path select lowering (Clang -O2 can emit select/icmp)
-                for rp in &return_paths {
-                    if let Some(SymExpr::Select {
-                        cond, fval, ..
-                    }) = &rp.return_val
+            let expected_idx = SymExpr::Param {
+                index: 2,
+                name: "idx".to_string(),
+                bits: 64,
+            };
+            let expected_len = SymExpr::Param {
+                index: 1,
+                name: "len".to_string(),
+                bits: 64,
+            };
+            let expected_inbounds_guard = SymExpr::ICmp {
+                pred: "ult".to_string(),
+                bits: 64,
+                lhs: Box::new(expected_idx.clone()),
+                rhs: Box::new(expected_len.clone()),
+            };
+            let expected_oob_guard = SymExpr::ICmp {
+                pred: "uge".to_string(),
+                bits: 64,
+                lhs: Box::new(expected_idx.clone()),
+                rhs: Box::new(expected_len.clone()),
+            };
+            let expected_zext_load = SymExpr::Cast {
+                op: "zext".to_string(),
+                src_bits: 8,
+                dst_bits: 32,
+                val: Box::new(SymExpr::ByteLoad {
+                    region: "param:0".to_string(),
+                    index: Box::new(expected_idx.clone()),
+                }),
+            };
+
+            let mut saw_inbounds_ok = false;
+            let mut saw_oob_ok = false;
+
+            if return_paths.len() == 1 {
+                if let Some(SymExpr::Select {
+                    cond, tval, fval, ..
+                }) = &return_paths[0].return_val
+                {
+                    if cond.as_ref() == &expected_inbounds_guard
+                        && tval.as_ref() == &expected_zext_load
+                        && matches!(fval.as_ref(), SymExpr::Const { value, bits: 32 } if (*value & 0xFFFF_FFFF) == 0xFFFF_FFFF)
                     {
-                        if let SymExpr::ICmp { pred, .. } = cond.as_ref() {
-                            extracted_cmp_pred = Some(pred.clone());
+                        extracted_cmp_pred = Some("ult".to_string());
+                        extracted_oob_sentinel = Some(4_294_967_295);
+                        saw_inbounds_ok = true;
+                        saw_oob_ok = true;
+                    }
+                }
+            } else {
+                for rp in &return_paths {
+                    if !rp.writes.is_empty() {
+                        violations.push("slice_lookup must not write to memory".to_string());
+                    }
+                    if rp.path_conds.contains(&expected_inbounds_guard) {
+                        extracted_cmp_pred = Some("ult".to_string());
+                        if rp.return_val.as_ref() == Some(&expected_zext_load) {
+                            saw_inbounds_ok = true;
+                        } else {
+                            violations.push(format!(
+                                "slice_lookup in-bounds path returned {:?}, expected zext i8->i32 ByteLoad(param:0[idx])",
+                                rp.return_val
+                            ));
                         }
-                        if let SymExpr::Const { value, .. } = fval.as_ref() {
-                            extracted_oob_sentinel = Some((*value & 0xFFFF_FFFF) as u64);
+                    } else if rp.path_conds.contains(&expected_oob_guard) {
+                        if let Some(SymExpr::Const { value, bits: 32 }) = &rp.return_val {
+                            let u32_val = (*value & 0xFFFF_FFFF) as u64;
+                            extracted_oob_sentinel = Some(u32_val);
+                            if u32_val == 4_294_967_295 {
+                                saw_oob_ok = true;
+                            } else {
+                                violations.push(format!(
+                                    "slice_lookup OOB path returned {u32_val}, expected 4294967295 (-1i32)"
+                                ));
+                            }
+                        } else {
+                            violations.push(format!(
+                                "slice_lookup OOB path returned non-constant {:?}",
+                                rp.return_val
+                            ));
                         }
+                        if rp.effects.iter().any(|e| e.kind == "byte_load") {
+                            violations.push("slice_lookup OOB path performed unsafe byte load".to_string());
+                        }
+                    } else {
+                        violations.push(format!(
+                            "slice_lookup path has unexpected condition {:?}",
+                            rp.path_conds
+                        ));
                     }
                 }
             }
-            if extracted_cmp_pred.as_deref() != Some("ult") {
-                violations.push(format!(
-                    "slice_lookup requires `icmp ult idx, len` bounds check (observed {:?})",
-                    extracted_cmp_pred
-                ));
+
+            if !saw_inbounds_ok {
+                violations.push(
+                    "slice_lookup missing valid in-bounds `ult(idx, len)` -> `zext i8->i32 ByteLoad` path"
+                        .to_string(),
+                );
             }
-            if extracted_oob_sentinel != Some(4_294_967_295) {
-                violations.push(format!(
-                    "slice_lookup OOB sentinel {:?} != 4294967295 (-1i32)",
-                    extracted_oob_sentinel
-                ));
+            if !saw_oob_ok {
+                violations.push(
+                    "slice_lookup missing valid OOB `uge(idx, len)` -> `-1i32` path".to_string(),
+                );
             }
         }
         BehaviorKind::BufferAppend => {
+            let expected_full_guard = SymExpr::ICmp {
+                pred: "uge".to_string(),
+                bits: 64,
+                lhs: Box::new(len_field.clone()),
+                rhs: Box::new(cap_field.clone()),
+            };
+            let expected_val_param = SymExpr::Param {
+                index: 1,
+                name: "val".to_string(),
+                bits: 8,
+            };
+
+            let mut saw_append_ok = false;
+            let mut saw_full_ok = false;
+
+            let is_path_bool = |rv: &Option<SymExpr>, conds: &[SymExpr], want: bool| -> bool {
+                let want_u = if want { 1u128 } else { 0u128 };
+                let inner = match rv {
+                    Some(SymExpr::Cast { op, val, .. }) if op == "trunc" || op == "zext" => {
+                        val.as_ref()
+                    }
+                    Some(e) => e,
+                    None => return false,
+                };
+                match inner {
+                    SymExpr::Const { value, .. } => (*value & 1) == want_u,
+                    other => condition_truth_under(other, conds) == Some(want),
+                }
+            };
+
             for rp in &return_paths {
-                for pc in &rp.path_conds {
-                    if let SymExpr::ICmp { pred, lhs, rhs, .. } = pc {
-                        if let (
-                            SymExpr::FieldLoad { offset: lo, .. },
-                            SymExpr::FieldLoad { offset: ro, .. },
-                        ) = (lhs.as_ref(), rhs.as_ref())
-                        {
-                            if *lo == 8 && *ro == 16 && matches!(pred.as_str(), "ult" | "ule") {
-                                extracted_cmp_pred = Some(pred.clone());
-                                observed_field_roles.insert("len_read".to_string(), *lo);
-                                observed_field_roles.insert("cap_read".to_string(), *ro);
+                if rp.path_conds.contains(&buf_guard) {
+                    extracted_cmp_pred = Some("ult".to_string());
+                    observed_field_roles.insert("len_read".to_string(), 8);
+                    observed_field_roles.insert("cap_read".to_string(), 16);
+
+                    if !is_path_bool(&rp.return_val, &rp.path_conds, true) {
+                        violations.push(format!(
+                            "buf_append append path returned {:?}, expected `i1 true`",
+                            rp.return_val
+                        ));
+                    }
+
+                    let byte_writes: Vec<&SymWrite> =
+                        rp.writes.iter().filter(|w| w.kind == "byte").collect();
+                    let field_writes: Vec<&SymWrite> =
+                        rp.writes.iter().filter(|w| w.kind == "field").collect();
+
+                    if byte_writes.len() != 1 {
+                        violations.push(format!(
+                            "buf_append append path expected exactly 1 byte write, observed {}",
+                            byte_writes.len()
+                        ));
+                    } else {
+                        let bw = byte_writes[0];
+                        if bw.region == "field_ptr:param:0@0" {
+                            observed_field_roles.insert("ptr_read".to_string(), 0);
+                        } else {
+                            violations.push(format!(
+                                "buf_append byte write targeted wrong region `{}`",
+                                bw.region
+                            ));
+                        }
+                        if bw.offset != len_field {
+                            violations.push(format!(
+                                "buf_append byte write offset {:?} != FieldLoad(param:0@8)",
+                                bw.offset
+                            ));
+                        }
+                        if bw.value != expected_val_param {
+                            violations.push(format!(
+                                "buf_append byte write value {:?} != Param(1, val)",
+                                bw.value
+                            ));
+                        }
+                    }
+
+                    if field_writes.len() != 1 {
+                        violations.push(format!(
+                            "buf_append append path expected exactly 1 field write, observed {}",
+                            field_writes.len()
+                        ));
+                    } else {
+                        let fw = field_writes[0];
+                        if matches!(fw.offset, SymExpr::Const { value: 8, .. }) {
+                            observed_field_roles.insert("len_write".to_string(), 8);
+                        } else {
+                            violations.push(format!(
+                                "buf_append field write offset {:?} != 8",
+                                fw.offset
+                            ));
+                        }
+                        let is_exact_inc = match &fw.value {
+                            SymExpr::BinOp { op, bits: 64, lhs, rhs, .. } if op == "add" => {
+                                (lhs.as_ref() == &len_field
+                                    && matches!(rhs.as_ref(), SymExpr::Const { value: 1, .. }))
+                                    || (rhs.as_ref() == &len_field
+                                        && matches!(lhs.as_ref(), SymExpr::Const { value: 1, .. }))
                             }
+                            _ => false,
+                        };
+                        if is_exact_inc {
+                            extracted_inc_op = Some("add".to_string());
+                        } else {
+                            violations.push(format!(
+                                "buf_append length store value {:?} != exact `len + 1`",
+                                fw.value
+                            ));
                         }
                     }
-                }
-                for w in &rp.writes {
-                    if w.kind == "byte" && w.region.starts_with("field_ptr:param:0@") {
-                        if let Some(off_str) = w.region.rsplit('@').next() {
-                            if let Ok(off) = off_str.parse::<usize>() {
-                                observed_field_roles.insert("ptr_read".to_string(), off);
-                            }
-                        }
+                    saw_append_ok = true;
+                } else if rp.path_conds.contains(&expected_full_guard) {
+                    if !is_path_bool(&rp.return_val, &rp.path_conds, false) {
+                        violations.push(format!(
+                            "buf_append full path returned {:?}, expected `i1 false`",
+                            rp.return_val
+                        ));
                     }
-                    if w.kind == "field" {
-                        if let SymExpr::Const { value, .. } = w.offset {
-                            observed_field_roles.insert("len_write".to_string(), value as usize);
-                        }
-                        if let SymExpr::BinOp { op, .. } = &w.value {
-                            extracted_inc_op = Some(op.clone());
-                        }
+                    if !rp.writes.is_empty() {
+                        violations.push(format!(
+                            "buf_append full path must perform ZERO writes (observed {})",
+                            rp.writes.len()
+                        ));
                     }
-                }
-            }
-            if extracted_cmp_pred.as_deref() != Some("ult") {
-                violations.push(format!(
-                    "buf_append requires `icmp ult len, cap` guard (observed {:?})",
-                    extracted_cmp_pred
-                ));
-            }
-            if extracted_inc_op.as_deref() != Some("add") {
-                violations.push(format!(
-                    "buf_append length increment must be `add` (observed {:?})",
-                    extracted_inc_op
-                ));
-            }
-            for (role, expected_off) in [
-                ("ptr_read", 0usize),
-                ("len_read", 8usize),
-                ("cap_read", 16usize),
-                ("len_write", 8usize),
-            ] {
-                if observed_field_roles.get(role).copied() != Some(expected_off) {
+                    saw_full_ok = true;
+                } else {
                     violations.push(format!(
-                        "buf_append field role `{role}` offset {:?} != expected {expected_off}",
-                        observed_field_roles.get(role)
+                        "buf_append path has unexpected condition {:?}",
+                        rp.path_conds
                     ));
                 }
+            }
+
+            if !saw_append_ok {
+                violations.push("buf_append missing valid append (`ult len, cap`) path".to_string());
+            }
+            if !saw_full_ok {
+                violations.push("buf_append missing valid full (`uge len, cap`) path".to_string());
             }
         }
     }
@@ -2554,8 +2849,48 @@ impl LlvmVerificationEvidence {
 
     /// Re-verify every fail-closed cryptographic & stage-separation invariant.
     pub fn verify_integrity(&self) -> Result<(), ExecError> {
+        if self.schema_version != 1 {
+            return Err(ExecError::ReceiptIntegrity(format!(
+                "unsupported LlvmVerificationEvidence schema_version {}",
+                self.schema_version
+            )));
+        }
+        if self.evidence_kind != "checked-llvm-ir-correspondence" {
+            return Err(ExecError::ReceiptIntegrity(format!(
+                "invalid LlvmVerificationEvidence evidence_kind `{}`",
+                self.evidence_kind
+            )));
+        }
         self.progress.validate()?;
         self.antt_receipt.verify_integrity()?;
+
+        // Recompute inner correspondence_fingerprint
+        #[derive(Serialize)]
+        struct CorrSeal<'a> {
+            extracted_facts: &'a Option<ExtractedLlvmFacts>,
+            function_name: &'a str,
+            language: ProjectLanguage,
+            llvm_refinement: ProofStatus,
+            profile_id: &'a str,
+            spec_fingerprint: &'a str,
+            target_id: &'a str,
+        }
+        let expected_corr_fp = canonical_json_sha256(&CorrSeal {
+            extracted_facts: &self.correspondence.extracted_facts,
+            function_name: &self.correspondence.function_name,
+            language: self.correspondence.language,
+            llvm_refinement: self.correspondence.llvm_refinement,
+            profile_id: &self.correspondence.profile_id,
+            spec_fingerprint: &self.correspondence.spec_fingerprint,
+            target_id: &self.correspondence.target_id,
+        })?;
+        if self.correspondence.correspondence_fingerprint != expected_corr_fp {
+            return Err(ExecError::ReceiptIntegrity(format!(
+                "correspondence_fingerprint mismatch: expected `{expected_corr_fp}`, got `{}`",
+                self.correspondence.correspondence_fingerprint
+            )));
+        }
+
         if !is_valid_sha256_hex(&self.evidence_sha256) {
             return Err(ExecError::ReceiptIntegrity(
                 "evidence_sha256 is not a valid lowercase 64-hex digest".to_string(),
@@ -2569,14 +2904,35 @@ impl LlvmVerificationEvidence {
             )));
         }
         if self.correspondence.overall_outcome == ProofStatus::Proved
-            && (self.correspondence.llvm_refinement != ProofStatus::Proved
-                || self.correspondence.dual_kernel_replay != ProofStatus::Proved
-                || self.antt_receipt.verdict != DualKernelVerdict::Passed)
+            || self.correspondence.overall_outcome == ProofStatus::Conditional
         {
-            return Err(ExecError::ReceiptIntegrity(
-                "stage separation violation: overall_outcome=proved without proved refinement and dual-kernel pass"
-                    .to_string(),
-            ));
+            if self.correspondence.llvm_refinement != ProofStatus::Proved
+                || self.correspondence.dual_kernel_replay != ProofStatus::Proved
+                || self.antt_receipt.verdict != DualKernelVerdict::Passed
+            {
+                return Err(ExecError::ReceiptIntegrity(
+                    "stage separation violation: passing outcome without proved refinement and dual-kernel pass"
+                        .to_string(),
+                ));
+            }
+            for req_thm in [
+                "llvm_obligations.datalayout_ptr_width_ok",
+                "llvm_obligations.alignment_obligations_ok",
+                "llvm_obligations.overflow_flag_sound",
+                "llvm_obligations.behavior_refinement",
+            ] {
+                if !self
+                    .antt_receipt
+                    .dual_kernel
+                    .shown_theorems
+                    .iter()
+                    .any(|t| t == req_thm)
+                {
+                    return Err(ExecError::ReceiptIntegrity(format!(
+                        "LlvmVerificationEvidence missing required dual-kernel theorem `{req_thm}`"
+                    )));
+                }
+            }
         }
         Ok(())
     }

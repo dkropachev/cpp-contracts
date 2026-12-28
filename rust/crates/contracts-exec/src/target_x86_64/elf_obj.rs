@@ -216,41 +216,66 @@ fn parse_gnu_property_note(data: &[u8]) -> Result<(Vec<String>, Vec<String>), Ex
     let mut features = Vec::new();
     let mut isa_needed = Vec::new();
     let mut pos = 0usize;
-    while pos + 12 <= data.len() {
+    while pos.checked_add(12).is_some_and(|e| e <= data.len()) {
         let namesz = read_u32(data, pos)? as usize;
         let descsz = read_u32(data, pos + 4)? as usize;
         let ntype = read_u32(data, pos + 8)?;
         pos += 12;
-        let name_aligned = (namesz + 7) & !7;
-        let desc_aligned = (descsz + 7) & !7;
-        if pos + namesz > data.len() {
+        let name_aligned = namesz
+            .checked_add(7)
+            .ok_or_else(|| ExecError::Elf(".note.gnu.property namesz overflow".to_string()))?
+            & !7;
+        let desc_aligned = descsz
+            .checked_add(7)
+            .ok_or_else(|| ExecError::Elf(".note.gnu.property descsz overflow".to_string()))?
+            & !7;
+        let name_end = pos
+            .checked_add(namesz)
+            .ok_or_else(|| ExecError::Elf(".note.gnu.property name offset overflow".to_string()))?;
+        if name_end > data.len() {
             return Err(ExecError::Elf(
                 "truncated .note.gnu.property name".to_string(),
             ));
         }
-        let name = &data[pos..pos + namesz];
-        pos = pos.saturating_add(name_aligned);
-        if pos + descsz > data.len() {
+        let name = &data[pos..name_end];
+        pos = pos
+            .checked_add(name_aligned)
+            .ok_or_else(|| ExecError::Elf(".note.gnu.property name_aligned overflow".to_string()))?;
+        let desc_end = pos
+            .checked_add(descsz)
+            .ok_or_else(|| ExecError::Elf(".note.gnu.property desc offset overflow".to_string()))?;
+        if desc_end > data.len() {
             return Err(ExecError::Elf(
                 "truncated .note.gnu.property descriptor".to_string(),
             ));
         }
-        let desc = &data[pos..pos + descsz];
-        pos = pos.saturating_add(desc_aligned);
+        let desc = &data[pos..desc_end];
+        pos = pos
+            .checked_add(desc_aligned)
+            .ok_or_else(|| ExecError::Elf(".note.gnu.property desc_aligned overflow".to_string()))?;
         let name_trimmed = name.strip_suffix(b"\x00").unwrap_or(name);
         if name_trimmed != b"GNU" || ntype != NT_GNU_PROPERTY_TYPE_0 {
             continue;
         }
         let mut dpos = 0usize;
-        while dpos + 8 <= desc.len() {
+        while dpos.checked_add(8).is_some_and(|e| e <= desc.len()) {
             let pr_type = read_u32(desc, dpos)?;
             let pr_datasz = read_u32(desc, dpos + 4)? as usize;
             dpos += 8;
-            if dpos + pr_datasz > desc.len() {
+            let pdata_end = dpos
+                .checked_add(pr_datasz)
+                .ok_or_else(|| ExecError::Elf("GNU property entry offset overflow".to_string()))?;
+            if pdata_end > desc.len() {
                 return Err(ExecError::Elf("truncated GNU property entry".to_string()));
             }
-            let pdata = &desc[dpos..dpos + pr_datasz];
-            dpos = dpos.saturating_add((pr_datasz + 7) & !7);
+            let pdata = &desc[dpos..pdata_end];
+            let pdata_aligned = pr_datasz
+                .checked_add(7)
+                .ok_or_else(|| ExecError::Elf("GNU property align overflow".to_string()))?
+                & !7;
+            dpos = dpos
+                .checked_add(pdata_aligned)
+                .ok_or_else(|| ExecError::Elf("GNU property cursor overflow".to_string()))?;
             if pr_type == GNU_PROPERTY_X86_FEATURE_1_AND && pr_datasz == 4 {
                 let bits = read_u32(pdata, 0)?;
                 if (bits & GNU_PROPERTY_X86_FEATURE_1_IBT) != 0 {
@@ -792,7 +817,13 @@ pub fn inspect_elf64_executable_bytes(
     let e_phoff = read_u64(data, 32)? as usize;
     let e_phentsize = read_u16(data, 54)? as usize;
     let e_phnum = read_u16(data, 56)? as usize;
-    if e_phentsize < 56 || e_phoff + e_phnum * e_phentsize > data.len() {
+    let ph_table_size = e_phnum
+        .checked_mul(e_phentsize)
+        .ok_or_else(|| ExecError::Elf("ELF program header table size overflow".to_string()))?;
+    let ph_table_end = e_phoff
+        .checked_add(ph_table_size)
+        .ok_or_else(|| ExecError::Elf("ELF program header table offset overflow".to_string()))?;
+    if e_phentsize < 56 || ph_table_end > data.len() {
         return Err(ExecError::Elf(
             "ELF program header table out of bounds".to_string(),
         ));
@@ -804,7 +835,12 @@ pub fn inspect_elf64_executable_bytes(
     let mut has_wx_segment = false;
 
     for i in 0..e_phnum {
-        let base = e_phoff + i * e_phentsize;
+        let base = e_phoff
+            .checked_add(
+                i.checked_mul(e_phentsize)
+                    .ok_or_else(|| ExecError::Elf("program header index overflow".to_string()))?,
+            )
+            .ok_or_else(|| ExecError::Elf("program header offset overflow".to_string()))?;
         let p_type = read_u32(data, base)?;
         let p_flags = read_u32(data, base + 4)?;
         if p_type == PT_LOAD && (p_flags & (PF_W | PF_X)) == (PF_W | PF_X) {

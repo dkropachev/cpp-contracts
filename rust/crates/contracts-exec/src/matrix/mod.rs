@@ -329,15 +329,27 @@ impl<'de> Deserialize<'de> for MatrixEvaluationReport {
         raw.progress
             .validate()
             .map_err(serde::de::Error::custom)?;
-        if raw.overall_verdict == MatrixVerdict::CompleteProved
-            && (!raw.active_boundary_ids.is_empty()
-                || !raw.unobserved_profiles.is_empty()
+        let is_complete = matches!(
+            raw.overall_verdict,
+            MatrixVerdict::CompleteProved | MatrixVerdict::CompleteConditional
+        );
+        if is_complete
+            && (!raw.unobserved_profiles.is_empty()
                 || !raw.missing_root_profile_pairs.is_empty()
                 || !raw.clean_equals_incremental
-                || raw.weakened_boundary_count > 0)
+                || raw.weakened_boundary_count > 0
+                || raw.promoted_excluded_count > 0
+                || !raw.violations.is_empty())
         {
             return Err(serde::de::Error::custom(
-                "MatrixEvaluationReport cannot claim complete-proved with active #219 boundaries, unobserved profiles, missing pairs, weakened boundaries, or clean/incremental divergence",
+                "MatrixEvaluationReport cannot claim complete-proved or complete-conditional with unobserved profiles, missing pairs, weakened boundaries, promoted excluded extensions, violations, or clean/incremental divergence",
+            ));
+        }
+        if raw.overall_verdict == MatrixVerdict::CompleteProved
+            && !raw.active_boundary_ids.is_empty()
+        {
+            return Err(serde::de::Error::custom(
+                "MatrixEvaluationReport cannot claim complete-proved with active #219 boundaries",
             ));
         }
         Ok(Self {
@@ -400,27 +412,124 @@ fn feature_set_digest(features: &[String]) -> String {
     sha256_bytes(sorted.join(",").as_bytes())
 }
 
-/// Compute a deterministic semantic digest of the matrix's evaluated cells & outcomes
+/// Compute a deterministic semantic digest of the matrix spec + evaluated cells
 /// so clean vs incremental replay equivalence can be verified cryptographically.
-pub fn compute_matrix_semantic_digest(cells: &[EvaluatedMatrixCell]) -> Result<String, ExecError> {
-    let mut map = BTreeMap::new();
-    for c in cells {
-        map.insert(
-            format!("{}::{}::{}", c.root_id, c.config_id, c.profile_id),
-            (
-                c.computed_outcome,
-                c.annotation_status,
-                c.handoff_chain_ok,
-                c.config_binding_ok,
-                c.deps_ok,
-                c.symbols_relocs_ok,
-                c.stages_sound,
-                c.boundary_honest,
-                c.progress_separated,
-            ),
-        );
+/// Rejects duplicate `(root_id, config_id, profile_id)` cell keys and binds
+/// artifact/dependency/stage digests, boundaries, assumptions, and excluded extensions.
+pub fn compute_matrix_semantic_digest(
+    spec: &ExecutableMatrixSpec,
+    cells: &[EvaluatedMatrixCell],
+) -> Result<String, ExecError> {
+    if spec.cells.len() != cells.len() {
+        return Err(ExecError::Matrix(format!(
+            "semantic digest cell count mismatch: spec has {}, evaluated has {}",
+            spec.cells.len(),
+            cells.len()
+        )));
     }
-    Ok(canonical_json_sha256(&map)?)
+
+    #[derive(Serialize)]
+    struct StageDigestItem<'a> {
+        axioms_none: bool,
+        evidence_kind: &'a str,
+        holes_zero: bool,
+        in_digest: &'a str,
+        out_digest: &'a str,
+        outcome: ProofStatus,
+        receipt_valid: bool,
+        stage: MatrixStageKind,
+    }
+
+    #[derive(Serialize)]
+    struct CellDigestItem<'a> {
+        active_boundary_ids: &'a [String],
+        annotation_status: AnnotationStatus,
+        artifact_digest: &'a str,
+        assumptions: &'a [String],
+        boundary_honest: bool,
+        computed_outcome: ProofStatus,
+        config_binding_ok: bool,
+        declared_deps_digest: &'a str,
+        deps_ok: bool,
+        feature_set_digest: String,
+        handoff_chain_ok: bool,
+        linked_deps_digest: &'a str,
+        progress_separated: bool,
+        stages: Vec<StageDigestItem<'a>>,
+        stages_sound: bool,
+        symbols_relocs_ok: bool,
+    }
+
+    let mut cell_map = BTreeMap::new();
+    for (sc, ec) in spec.cells.iter().zip(cells.iter()) {
+        let key = format!("{}::{}::{}", ec.root_id, ec.config_id, ec.profile_id);
+        let stages = sc
+            .stages
+            .iter()
+            .map(|st| StageDigestItem {
+                axioms_none: st.axioms_none,
+                evidence_kind: &st.evidence_kind,
+                holes_zero: st.holes_zero,
+                in_digest: &st.in_digest,
+                out_digest: &st.out_digest,
+                outcome: st.outcome,
+                receipt_valid: st.receipt_valid,
+                stage: st.stage,
+            })
+            .collect();
+        let prev = cell_map.insert(
+            key.clone(),
+            CellDigestItem {
+                active_boundary_ids: &sc.active_boundary_ids,
+                annotation_status: ec.annotation_status,
+                artifact_digest: &sc.artifact_digest,
+                assumptions: &sc.assumptions,
+                boundary_honest: ec.boundary_honest,
+                computed_outcome: ec.computed_outcome,
+                config_binding_ok: ec.config_binding_ok,
+                declared_deps_digest: &sc.declared_deps_digest,
+                deps_ok: ec.deps_ok,
+                feature_set_digest: feature_set_digest(&sc.feature_set),
+                handoff_chain_ok: ec.handoff_chain_ok,
+                linked_deps_digest: &sc.linked_deps_digest,
+                progress_separated: ec.progress_separated,
+                stages,
+                stages_sound: ec.stages_sound,
+                symbols_relocs_ok: ec.symbols_relocs_ok,
+            },
+        );
+        if prev.is_some() {
+            return Err(ExecError::Matrix(format!(
+                "duplicate matrix cell key `(root_id, config_id, profile_id)` = `{key}`"
+            )));
+        }
+    }
+
+    let mut boundaries_map = BTreeMap::new();
+    for b in &spec.boundaries {
+        boundaries_map.insert(&b.boundary_id, (b.verdict, b.enforced, &b.assumptions));
+    }
+    let mut excluded_map = BTreeMap::new();
+    for ext in &spec.excluded_extensions {
+        excluded_map.insert(&ext.id, (&ext.category, ext.status, &ext.rationale));
+    }
+
+    #[derive(Serialize)]
+    struct MatrixSemanticSeal<'a, C, B, E> {
+        boundaries: B,
+        cells: C,
+        declared_profiles: &'a [String],
+        excluded_extensions: E,
+        required_roots: &'a [String],
+    }
+
+    Ok(canonical_json_sha256(&MatrixSemanticSeal {
+        boundaries: boundaries_map,
+        cells: cell_map,
+        declared_profiles: &spec.declared_profiles,
+        excluded_extensions: excluded_map,
+        required_roots: &spec.required_roots,
+    })?)
 }
 
 /// Evaluate a 5-stage executable coverage matrix fail-closed, optionally comparing
@@ -500,8 +609,15 @@ pub fn evaluate_executable_matrix(
             }
         }
 
-        // 2. Verify continuous cryptographic handoff chain
+        // 2. Verify continuous cryptographic handoff chain (including stage[0].in_digest!)
         let mut handoff_ok = stages_ordered && is_valid_sha256_hex(&cell.artifact_digest);
+        if !is_valid_sha256_hex(&cell.stages[0].in_digest) {
+            handoff_ok = false;
+            cell_viols.push(format!(
+                "cell `{}` stage[0].in_digest `{}` is not a valid SHA-256 hex digest",
+                cell.cell_id, cell.stages[0].in_digest
+            ));
+        }
         for i in 0..4 {
             if !is_valid_sha256_hex(&cell.stages[i].out_digest)
                 || !is_valid_sha256_hex(&cell.stages[i + 1].in_digest)
@@ -691,7 +807,7 @@ pub fn evaluate_executable_matrix(
     }
 
     // 9. Clean vs incremental semantic equivalence
-    let clean_semantic_digest = compute_matrix_semantic_digest(&evaluated_cells)?;
+    let clean_semantic_digest = compute_matrix_semantic_digest(clean_spec, &evaluated_cells)?;
     let (incremental_semantic_digest, clean_equals_incremental) =
         if let Some(inc_spec) = incremental_spec {
             let inc_report = evaluate_executable_matrix(inc_spec, None)?;
@@ -886,6 +1002,18 @@ impl MatrixVerificationEvidence {
     pub fn verify_integrity(&self) -> Result<(), ExecError> {
         self.report.progress.validate()?;
         self.antt_receipt.verify_integrity()?;
+        if self.schema_version != MATRIX_SCHEMA_VERSION {
+            return Err(ExecError::ReceiptIntegrity(format!(
+                "MatrixVerificationEvidence.schema_version must be {MATRIX_SCHEMA_VERSION}, got {}",
+                self.schema_version
+            )));
+        }
+        if self.evidence_kind != MATRIX_RECEIPT_KIND {
+            return Err(ExecError::ReceiptIntegrity(format!(
+                "MatrixVerificationEvidence.evidence_kind mismatch: `{}`",
+                self.evidence_kind
+            )));
+        }
         let expected_report_sha = compute_matrix_report_sha256(&self.report)?;
         if self.report.report_sha256 != expected_report_sha {
             return Err(ExecError::ReceiptIntegrity(
@@ -902,20 +1030,66 @@ impl MatrixVerificationEvidence {
         if matches!(
             self.report.overall_verdict,
             MatrixVerdict::CompleteProved | MatrixVerdict::CompleteConditional
-        ) && self.antt_receipt.verdict != DualKernelVerdict::Passed
-        {
-            return Err(ExecError::ReceiptIntegrity(
-                "matrix claims complete verdict without passing dual-kernel AnTT receipt"
-                    .to_string(),
-            ));
+        ) {
+            if self.antt_receipt.verdict != DualKernelVerdict::Passed {
+                return Err(ExecError::ReceiptIntegrity(
+                    "matrix claims complete verdict without passing dual-kernel AnTT receipt"
+                        .to_string(),
+                ));
+            }
+            if !self.report.unobserved_profiles.is_empty()
+                || !self.report.missing_root_profile_pairs.is_empty()
+                || !self.report.clean_equals_incremental
+                || self.report.weakened_boundary_count > 0
+                || self.report.promoted_excluded_count > 0
+                || !self.report.violations.is_empty()
+            {
+                return Err(ExecError::ReceiptIntegrity(
+                    "matrix claims complete verdict despite unobserved profiles, missing pairs, weakened/promoted entries, violations, or clean/incremental divergence"
+                        .to_string(),
+                ));
+            }
+            if self.report.overall_verdict == MatrixVerdict::CompleteProved
+                && !self.report.active_boundary_ids.is_empty()
+            {
+                return Err(ExecError::ReceiptIntegrity(
+                    "matrix claims complete-proved with active #219 boundaries".to_string(),
+                ));
+            }
+            for req in [
+                "matrix_obligations.handoff_chain_ok",
+                "matrix_obligations.config_binding_ok",
+                "matrix_obligations.dep_digests_ok",
+                "matrix_obligations.all_roots_covered",
+                "matrix_obligations.stages_sound_ok",
+                "matrix_obligations.equiv_classes_justified",
+                "matrix_obligations.incremental_equiv_clean",
+                "matrix_obligations.no_boundary_promoted_to_unconditional_proved",
+                "matrix_obligations.progress_not_discharged_by_safety",
+            ] {
+                if !self
+                    .antt_receipt
+                    .dual_kernel
+                    .shown_theorems
+                    .iter()
+                    .any(|t| t == req)
+                {
+                    return Err(ExecError::ReceiptIntegrity(format!(
+                        "MatrixVerificationEvidence missing required shown theorem `{req}`"
+                    )));
+                }
+            }
         }
         Ok(())
     }
 }
 
-fn hex64_to_nat(hex: &str) -> u64 {
+pub fn hex64_to_nat(hex: &str) -> u64 {
     if hex.is_empty() || hex.bytes().all(|b| b == b'0') {
         return 0;
+    }
+    if !hex.is_ascii() {
+        return 1;
     }
     let v = u64::from_str_radix(&hex[..hex.len().min(16)], 16).unwrap_or(1);
     if v == 0 { 1 } else { v }

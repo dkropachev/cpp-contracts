@@ -17,7 +17,8 @@ use contracts_exec::matrix::{
     ExecutableMatrixSpec, MatrixRepoKind, MatrixVerdict,
 };
 use contracts_exec::pilot::{
-    run_declarative_pilot, verify_pilot_receipt, PilotEvidenceReceipt, PilotRunOptions,
+    run_declarative_pilot, verify_pilot_receipt, InvalidationAxis, PilotEvidenceReceipt,
+    PilotRunOptions,
 };
 use contracts_exec::target_x86_64::{
     extract_x86_64_validation_fixture, parse_elf64_object, verify_x86_64_dual_kernel,
@@ -113,12 +114,206 @@ fn render_output<T: serde::Serialize, W: Write>(
     }
 }
 
+/// Construct the delegated in-container CLI argv for ANY `contracts exec <subcommand>`,
+/// mapping and forwarding EVERY user-supplied path and flag fail-closed.
+///
+/// Returns `Err` (never silently dropping user inputs!) if any path cannot be mapped
+/// into `/workspace` (e.g. lies outside `repo_root` or traverses a symlink).
+pub fn build_delegated_exec_args(
+    cli: &Cli,
+    args: &ExecArgs,
+    repo_root: &Path,
+) -> Result<Vec<String>, String> {
+    let sub_json = match &args.command {
+        ExecCommand::Ir { json, .. }
+        | ExecCommand::X86 { json, .. }
+        | ExecCommand::Conc { json, .. }
+        | ExecCommand::Pilot { json, .. }
+        | ExecCommand::Verify { json, .. }
+        | ExecCommand::Matrix { json, .. } => *json,
+    };
+    let fmt = if sub_json { OutputFormat::Json } else { cli.format };
+
+    let mut sub = vec!["--format".to_string(), format_str(fmt).to_string()];
+    if cli.quiet {
+        sub.push("--quiet".to_string());
+    }
+    if let Some(ref o) = cli.output {
+        let mapped = map_path_to_container(o, repo_root, "--output")?;
+        sub.push("--output".to_string());
+        sub.push(mapped);
+    }
+
+    sub.push("exec".to_string());
+
+    let lang_str = |l: &InitLang| match l {
+        InitLang::Cpp => "cpp",
+        InitLang::Rust => "rust",
+    };
+
+    match &args.command {
+        ExecCommand::Ir {
+            pilot,
+            lang,
+            profile,
+            source,
+            function,
+            compiler_bin,
+            ..
+        } => {
+            sub.push("ir".to_string());
+            if let Some(ref p) = pilot {
+                sub.push("--pilot".to_string());
+                sub.push(p.clone());
+            }
+            sub.push("--lang".to_string());
+            sub.push(lang_str(lang).to_string());
+            sub.push("--profile".to_string());
+            sub.push(profile.clone());
+            sub.push("--function".to_string());
+            sub.push(function.clone());
+            if let Some(ref s) = source {
+                let mapped = map_path_to_container(s, repo_root, "--source")?;
+                sub.push("--source".to_string());
+                sub.push(mapped);
+            }
+            if let Some(ref cb) = compiler_bin {
+                let mapped = map_path_to_container(cb, repo_root, "--compiler-bin")?;
+                sub.push("--compiler-bin".to_string());
+                sub.push(mapped);
+            }
+        }
+        ExecCommand::X86 {
+            pilot,
+            lang,
+            profile,
+            object,
+            function,
+            compiler_bin,
+            ..
+        } => {
+            sub.push("x86".to_string());
+            if let Some(ref p) = pilot {
+                sub.push("--pilot".to_string());
+                sub.push(p.clone());
+            }
+            sub.push("--lang".to_string());
+            sub.push(lang_str(lang).to_string());
+            sub.push("--profile".to_string());
+            sub.push(profile.clone());
+            sub.push("--function".to_string());
+            sub.push(function.clone());
+            if let Some(ref o) = object {
+                let mapped = map_path_to_container(o, repo_root, "--object")?;
+                sub.push("--object".to_string());
+                sub.push(mapped);
+            }
+            if let Some(ref cb) = compiler_bin {
+                let mapped = map_path_to_container(cb, repo_root, "--compiler-bin")?;
+                sub.push("--compiler-bin".to_string());
+                sub.push(mapped);
+            }
+        }
+        ExecCommand::Conc {
+            pilot,
+            lang,
+            profile,
+            compiler_bin,
+            ..
+        } => {
+            sub.push("conc".to_string());
+            if let Some(ref p) = pilot {
+                sub.push("--pilot".to_string());
+                sub.push(p.clone());
+            }
+            sub.push("--lang".to_string());
+            sub.push(lang_str(lang).to_string());
+            sub.push("--profile".to_string());
+            sub.push(profile.clone());
+            if let Some(ref cb) = compiler_bin {
+                let mapped = map_path_to_container(cb, repo_root, "--compiler-bin")?;
+                sub.push("--compiler-bin".to_string());
+                sub.push(mapped);
+            }
+        }
+        ExecCommand::Pilot {
+            name,
+            profile,
+            clang_bin,
+            ..
+        } => {
+            sub.push("pilot".to_string());
+            sub.push("--name".to_string());
+            sub.push(name.clone());
+            if let Some(ref p) = profile {
+                sub.push("--profile".to_string());
+                sub.push(p.clone());
+            }
+            if let Some(ref cb) = clang_bin {
+                let mapped = map_path_to_container(cb, repo_root, "--clang-bin")?;
+                sub.push("--clang-bin".to_string());
+                sub.push(mapped);
+            }
+        }
+        ExecCommand::Verify {
+            receipt,
+            pilot,
+            expected_profile,
+            ..
+        } => {
+            sub.push("verify".to_string());
+            let mapped = map_path_to_container(receipt, repo_root, "--receipt")?;
+            sub.push("--receipt".to_string());
+            sub.push(mapped);
+            if let Some(ref p) = pilot {
+                sub.push("--pilot".to_string());
+                sub.push(p.clone());
+            }
+            if let Some(ref ep) = expected_profile {
+                sub.push("--expected-profile".to_string());
+                sub.push(ep.clone());
+            }
+        }
+        ExecCommand::Matrix {
+            spec,
+            incremental_spec,
+            repo,
+            profile,
+            eval_only,
+            ..
+        } => {
+            sub.push("matrix".to_string());
+            sub.push("--repo".to_string());
+            sub.push(repo.clone());
+            if let Some(ref p) = profile {
+                sub.push("--profile".to_string());
+                sub.push(p.clone());
+            }
+            if let Some(ref sp) = spec {
+                let mapped = map_path_to_container(sp, repo_root, "--spec")?;
+                sub.push("--spec".to_string());
+                sub.push(mapped);
+            }
+            if let Some(ref inc) = incremental_spec {
+                let mapped = map_path_to_container(inc, repo_root, "--incremental-spec")?;
+                sub.push("--incremental-spec".to_string());
+                sub.push(mapped);
+            }
+            if *eval_only {
+                sub.push("--eval-only".to_string());
+            }
+        }
+    }
+
+    Ok(sub)
+}
+
 fn maybe_delegate_container<W1: Write, W2: Write>(
     cli: &Cli,
+    args: &ExecArgs,
     root: &Path,
     needs_toolchain: bool,
     explicit_tools: bool,
-    sub_args: &[String],
     out: &mut W1,
     err: &mut W2,
 ) -> Result<Option<ExitCode>, String> {
@@ -130,21 +325,24 @@ fn maybe_delegate_container<W1: Write, W2: Write>(
             image,
             reason,
             ..
-        } => match build_container_argv(
-            runtime,
-            &image,
-            &probe_env.repo_root,
-            probe_env.config_path.as_deref(),
-            sub_args,
-        ) {
-            Ok(argv) => ContainerPlan::Delegate {
+        } => {
+            let sub_args = build_delegated_exec_args(cli, args, &probe_env.repo_root)?;
+            match build_container_argv(
                 runtime,
-                image,
-                argv,
-                reason,
-            },
-            Err(r) => ContainerPlan::Unavailable { reason: r },
-        },
+                &image,
+                &probe_env.repo_root,
+                probe_env.config_path.as_deref(),
+                &sub_args,
+            ) {
+                Ok(argv) => ContainerPlan::Delegate {
+                    runtime,
+                    image,
+                    argv,
+                    reason,
+                },
+                Err(r) => ContainerPlan::Unavailable { reason: r },
+            }
+        }
         other => other,
     };
     Ok(execute_container_plan(&effective, out, err))
@@ -188,35 +386,7 @@ pub fn run<W1: Write, W2: Write>(
             let fmt = if *json { OutputFormat::Json } else { cli.format };
             let explicit_tools =
                 antt_bin.is_some() && antt_core_bin.is_some() && antt_root.is_some();
-            let mut sub = vec![
-                "--format".to_string(),
-                format_str(fmt).to_string(),
-                "exec".to_string(),
-                "ir".to_string(),
-                "--lang".to_string(),
-                match lang {
-                    InitLang::Cpp => "cpp",
-                    InitLang::Rust => "rust",
-                }
-                .to_string(),
-                "--profile".to_string(),
-                profile.clone(),
-                "--function".to_string(),
-                function.clone(),
-            ];
-            if let Some(ref s) = source {
-                if let Ok(mapped) = map_path_to_container(s, &root, "--source") {
-                    sub.push("--source".to_string());
-                    sub.push(mapped);
-                }
-            }
-            if let Some(ref o) = cli.output {
-                if let Ok(mapped) = map_path_to_container(o, &root, "--output") {
-                    sub.insert(0, mapped);
-                    sub.insert(0, "--output".to_string());
-                }
-            }
-            match maybe_delegate_container(cli, &root, true, explicit_tools, &sub, out, err) {
+            match maybe_delegate_container(cli, args, &root, true, explicit_tools, out, err) {
                 Ok(Some(code)) => return code,
                 Ok(None) => {}
                 Err(msg) => {
@@ -342,23 +512,7 @@ pub fn run<W1: Write, W2: Write>(
             let fmt = if *json { OutputFormat::Json } else { cli.format };
             let explicit_tools =
                 antt_bin.is_some() && antt_core_bin.is_some() && antt_root.is_some();
-            let sub = vec![
-                "--format".to_string(),
-                format_str(fmt).to_string(),
-                "exec".to_string(),
-                "x86".to_string(),
-                "--lang".to_string(),
-                match lang {
-                    InitLang::Cpp => "cpp",
-                    InitLang::Rust => "rust",
-                }
-                .to_string(),
-                "--profile".to_string(),
-                profile.clone(),
-                "--function".to_string(),
-                function.clone(),
-            ];
-            match maybe_delegate_container(cli, &root, true, explicit_tools, &sub, out, err) {
+            match maybe_delegate_container(cli, args, &root, true, explicit_tools, out, err) {
                 Ok(Some(code)) => return code,
                 Ok(None) => {}
                 Err(msg) => {
@@ -477,21 +631,7 @@ pub fn run<W1: Write, W2: Write>(
             let fmt = if *json { OutputFormat::Json } else { cli.format };
             let explicit_tools =
                 antt_bin.is_some() && antt_core_bin.is_some() && antt_root.is_some();
-            let sub = vec![
-                "--format".to_string(),
-                format_str(fmt).to_string(),
-                "exec".to_string(),
-                "conc".to_string(),
-                "--lang".to_string(),
-                match lang {
-                    InitLang::Cpp => "cpp",
-                    InitLang::Rust => "rust",
-                }
-                .to_string(),
-                "--profile".to_string(),
-                profile.clone(),
-            ];
-            match maybe_delegate_container(cli, &root, true, explicit_tools, &sub, out, err) {
+            match maybe_delegate_container(cli, args, &root, true, explicit_tools, out, err) {
                 Ok(Some(code)) => return code,
                 Ok(None) => {}
                 Err(msg) => {
@@ -583,19 +723,7 @@ pub fn run<W1: Write, W2: Write>(
             let fmt = if *json { OutputFormat::Json } else { cli.format };
             let explicit_tools =
                 antt_bin.is_some() && antt_core_bin.is_some() && antt_root.is_some();
-            let mut sub = vec![
-                "--format".to_string(),
-                format_str(fmt).to_string(),
-                "exec".to_string(),
-                "pilot".to_string(),
-                "--name".to_string(),
-                name.clone(),
-            ];
-            if let Some(ref p) = profile {
-                sub.push("--profile".to_string());
-                sub.push(p.clone());
-            }
-            match maybe_delegate_container(cli, &root, true, explicit_tools, &sub, out, err) {
+            match maybe_delegate_container(cli, args, &root, true, explicit_tools, out, err) {
                 Ok(Some(code)) => return code,
                 Ok(None) => {}
                 Err(msg) => {
@@ -692,11 +820,19 @@ pub fn run<W1: Write, W2: Write>(
 
         ExecCommand::Verify {
             receipt: receipt_path,
-            pilot: _,
+            pilot,
             expected_profile,
             json,
         } => {
             let fmt = if *json { OutputFormat::Json } else { cli.format };
+            match maybe_delegate_container(cli, args, &root, false, false, out, err) {
+                Ok(Some(code)) => return code,
+                Ok(None) => {}
+                Err(msg) => {
+                    let _ = writeln!(err, "contracts exec verify: {msg}");
+                    return ExitCode::ToolOrIntegrityError;
+                }
+            }
             let cfg = match load_contracts_cfg(cli, &root) {
                 Ok(c) => c,
                 Err(msg) => {
@@ -725,13 +861,25 @@ pub fn run<W1: Write, W2: Write>(
                     return ExitCode::ToolOrIntegrityError;
                 }
             };
-            let report = verify_pilot_receipt(
+            let mut report = verify_pilot_receipt(
                 &receipt,
                 &root,
                 &cfg,
                 expected_profile.as_deref(),
                 None,
             );
+            if let Some(ref expected_pilot) = pilot {
+                if receipt.pilot_name != *expected_pilot {
+                    report.valid = false;
+                    if !report.invalidated_axes.contains(&InvalidationAxis::Receipt) {
+                        report.invalidated_axes.push(InvalidationAxis::Receipt);
+                    }
+                    report.diagnostics.push(format!(
+                        "pilot name mismatch: receipt=`{}`, expected=`{expected_pilot}`",
+                        receipt.pilot_name
+                    ));
+                }
+            }
             if let Err(msg) =
                 write_output_artifact(cli.output.as_deref(), "invalidation-report.json", &report)
             {
@@ -769,22 +917,12 @@ pub fn run<W1: Write, W2: Write>(
             let fmt = if *json { OutputFormat::Json } else { cli.format };
             let explicit_tools =
                 antt_bin.is_some() && antt_core_bin.is_some() && antt_root.is_some();
-            if !*eval_only {
-                let sub = vec![
-                    "--format".to_string(),
-                    format_str(fmt).to_string(),
-                    "exec".to_string(),
-                    "matrix".to_string(),
-                    "--repo".to_string(),
-                    repo.clone(),
-                ];
-                match maybe_delegate_container(cli, &root, true, explicit_tools, &sub, out, err) {
-                    Ok(Some(code)) => return code,
-                    Ok(None) => {}
-                    Err(msg) => {
-                        let _ = writeln!(err, "contracts exec matrix: {msg}");
-                        return ExitCode::ToolOrIntegrityError;
-                    }
+            match maybe_delegate_container(cli, args, &root, !*eval_only, explicit_tools, out, err) {
+                Ok(Some(code)) => return code,
+                Ok(None) => {}
+                Err(msg) => {
+                    let _ = writeln!(err, "contracts exec matrix: {msg}");
+                    return ExitCode::ToolOrIntegrityError;
                 }
             }
 

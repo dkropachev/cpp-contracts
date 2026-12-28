@@ -12,9 +12,10 @@ pub use coroutine::{
     MANDATORY_EXIT_KINDS,
 };
 pub use memory_ordering::{
-    extract_llvm_memory_events, extract_x86_memory_events, tso_fence_ok, tso_load_ok, tso_rmw_ok,
-    tso_store_ok, tso_store_with_fence_ok, verify_tso_memory_ordering, AtomicLoweringRequirement,
-    LlvmMemEvent, MemOrder, MemoryOrderingCheckResult, X86MemEvent, X86MemEventKind,
+    check_observe_before_payload, check_payload_before_publish, extract_llvm_memory_events,
+    extract_x86_memory_events, tso_fence_ok, tso_load_ok, tso_rmw_ok, tso_store_ok,
+    tso_store_with_fence_ok, verify_tso_memory_ordering, AtomicLoweringRequirement, LlvmMemEvent,
+    MemOrder, MemoryOrderingCheckResult, X86MemEvent, X86MemEventKind,
 };
 pub use proof::{
     replay_concurrency_dual_kernel, run_concurrency_lowering_pipeline, ConcurrencyLoweringReceipt,

@@ -28,7 +28,6 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use crate::concurrency_lowering::{
     analyze_halo_taint_escape, extract_llvm_memory_events, extract_x86_memory_events,
@@ -36,7 +35,7 @@ use crate::concurrency_lowering::{
 use crate::error::ExecError;
 use crate::library::{embedded_exec_manifest_sha256, find_exec_library, verify_embedded_exec_manifest};
 use crate::llvm_ir::{
-    discover_compiler, parse_llvm_ir, probe_compiler_identity, CompilerIdentity,
+    compiler_command, discover_compiler, parse_llvm_ir, probe_compiler_identity, CompilerIdentity,
     REQUIRED_TARGET_TRIPLE,
 };
 use crate::target_x86_64::{
@@ -125,6 +124,14 @@ pub struct PilotStage1Source {
     pub stage_out_digest: String,
 }
 
+impl PilotStage1Source {
+    pub fn compute_stage_out_digest(&self) -> Result<String, ExecError> {
+        let mut copy = self.clone();
+        copy.stage_out_digest = String::new();
+        Ok(canonical_json_sha256(&copy)?)
+    }
+}
+
 /// Stage 2 output: real LLVM IR extraction, header dependencies, and DataLayout/IR checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -141,6 +148,14 @@ pub struct PilotStage2LlvmIr {
     pub stage_out_digest: String,
 }
 
+impl PilotStage2LlvmIr {
+    pub fn compute_stage_out_digest(&self) -> Result<String, ExecError> {
+        let mut copy = self.clone();
+        copy.stage_out_digest = String::new();
+        Ok(canonical_json_sha256(&copy)?)
+    }
+}
+
 /// Stage 3 output: real x86-64 `ET_REL` object parsing, byte decoding, and optional PIE inspection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -152,6 +167,14 @@ pub struct PilotStage3X86 {
     pub required_cpu_features: Vec<String>,
     pub executable_inspection: Option<ElfExecutableInspection>,
     pub stage_out_digest: String,
+}
+
+impl PilotStage3X86 {
+    pub fn compute_stage_out_digest(&self) -> Result<String, ExecError> {
+        let mut copy = self.clone();
+        copy.stage_out_digest = String::new();
+        Ok(canonical_json_sha256(&copy)?)
+    }
 }
 
 /// Stage 4 output: concurrency/HALO/RAII check, `#219` boundary policy, and dual-kernel AnTT receipt.
@@ -168,6 +191,14 @@ pub struct PilotStage4ConcurrencyAndProof {
     pub memory_event_count_x86: usize,
     pub antt_receipt: AnTTReceipt,
     pub stage_out_digest: String,
+}
+
+impl PilotStage4ConcurrencyAndProof {
+    pub fn compute_stage_out_digest(&self) -> Result<String, ExecError> {
+        let mut copy = self.clone();
+        copy.stage_out_digest = String::new();
+        Ok(canonical_json_sha256(&copy)?)
+    }
 }
 
 /// Toolchain digest commitments tracked by Axis 9 (`ToolchainDigest`).
@@ -590,7 +621,7 @@ pub fn run_declarative_pilot(
         pending_anchor_count,
         stage_out_digest: String::new(),
     };
-    stage1.stage_out_digest = canonical_json_sha256(&stage1)?;
+    stage1.stage_out_digest = stage1.compute_stage_out_digest()?;
 
     // --- Stage 2: LLVM IR Extraction & Header Dependency Closure ---
     let clang_bin = match &opts.clang_bin {
@@ -598,6 +629,7 @@ pub fn run_declarative_pilot(
         None => discover_compiler("clang++")?,
     };
     let compiler_id = probe_compiler_identity(&clang_bin)?;
+    let canonical_clang = PathBuf::from(&compiler_id.binary_path);
     let base_flags = build_pilot_compiler_flags(
         &lang_std,
         &opt_flag,
@@ -613,7 +645,7 @@ pub fn run_declarative_pilot(
         .work_dir
         .join(format!("{}_{}.d", opts.pilot_name, opts.profile_id));
 
-    let ir_out = Command::new(&clang_bin)
+    let ir_out = compiler_command(&compiler_id)
         .args(&base_flags)
         .args(["-S", "-emit-llvm", "-MD", "-MF"])
         .arg(&dep_path)
@@ -622,7 +654,7 @@ pub fn run_declarative_pilot(
         .arg(&ll_path)
         .output()
         .map_err(|source| ExecError::Io {
-            path: clang_bin.clone(),
+            path: canonical_clang.clone(),
             source,
         })?;
     if !ir_out.status.success() {
@@ -667,13 +699,13 @@ pub fn run_declarative_pilot(
         dep_file_sha256s,
         stage_out_digest: String::new(),
     };
-    stage2.stage_out_digest = canonical_json_sha256(&stage2)?;
+    stage2.stage_out_digest = stage2.compute_stage_out_digest()?;
 
     // --- Stage 3: x86-64 ET_REL Object Lowering & Hardened PIE Executable ---
     let obj_path = opts
         .work_dir
         .join(format!("{}_{}.o", opts.pilot_name, opts.profile_id));
-    let obj_cmd = Command::new(&clang_bin)
+    let obj_cmd = compiler_command(&compiler_id)
         .args(&base_flags)
         .arg("-c")
         .arg(&harness_path)
@@ -681,7 +713,7 @@ pub fn run_declarative_pilot(
         .arg(&obj_path)
         .output()
         .map_err(|source| ExecError::Io {
-            path: clang_bin.clone(),
+            path: canonical_clang.clone(),
             source,
         })?;
     if !obj_cmd.status.success() {
@@ -703,20 +735,23 @@ pub fn run_declarative_pilot(
     let mut req_features_set = std::collections::BTreeSet::new();
     req_features_set.insert("x86-64".to_string());
     for (fname, sym) in &elf_obj.functions {
-        if let Ok(dec) =
+        let dec =
             decode_x86_64_function(&sym.raw_bytes, &sym.relocations, &declared_features, true)
-        {
-            if !dec.unadvertised_features.is_empty() {
-                return Err(ExecError::Pilot(format!(
-                    "Stage 3 function `{fname}` uses undeclared CPU features: {:?}",
-                    dec.unadvertised_features
-                )));
-            }
-            for f in dec.required_features {
-                req_features_set.insert(f);
-            }
-            decoded_functions.push(fname.clone());
+                .map_err(|e| {
+                    ExecError::Pilot(format!(
+                        "Stage 3 fail-closed decode error in function `{fname}`: {e}"
+                    ))
+                })?;
+        if !dec.unadvertised_features.is_empty() {
+            return Err(ExecError::Pilot(format!(
+                "Stage 3 function `{fname}` uses undeclared CPU features: {:?}",
+                dec.unadvertised_features
+            )));
         }
+        for f in dec.required_features {
+            req_features_set.insert(f);
+        }
+        decoded_functions.push(fname.clone());
     }
     if decoded_functions.is_empty() {
         return Err(ExecError::Pilot(
@@ -729,7 +764,7 @@ pub fn run_declarative_pilot(
         let bin_path = opts
             .work_dir
             .join(format!("{}_{}.bin", opts.pilot_name, opts.profile_id));
-        let link_cmd = Command::new(&clang_bin)
+        let link_cmd = compiler_command(&compiler_id)
             .args([
                 "-fPIE",
                 "-pie",
@@ -742,7 +777,7 @@ pub fn run_declarative_pilot(
             .arg(&bin_path)
             .output()
             .map_err(|source| ExecError::Io {
-                path: clang_bin.clone(),
+                path: canonical_clang.clone(),
                 source,
             })?;
         if !link_cmd.status.success() {
@@ -766,7 +801,7 @@ pub fn run_declarative_pilot(
         executable_inspection,
         stage_out_digest: String::new(),
     };
-    stage3.stage_out_digest = canonical_json_sha256(&stage3)?;
+    stage3.stage_out_digest = stage3.compute_stage_out_digest()?;
 
     // --- Stage 4: Concurrency/HALO, #219 Boundary Policy, & Dual-Kernel AnTT ---
     let boundary_path = strict_contained_path(repo_root, &cfg.boundaries.registry)?;
@@ -789,13 +824,24 @@ pub fn run_declarative_pilot(
         if !halo.halo_safe {
             halo_all_safe = false;
         }
-        if let Ok((evs, _)) = extract_llvm_memory_events(&llvm_module, fname) {
-            mem_ev_ir += evs.len();
+        let (evs, ir_viols) = extract_llvm_memory_events(&llvm_module, fname).map_err(|e| {
+            ExecError::Pilot(format!(
+                "Stage 4 fail-closed LLVM memory event extraction error in `{fname}`: {e}"
+            ))
+        })?;
+        if !ir_viols.is_empty() {
+            return Err(ExecError::Pilot(format!(
+                "Stage 4 concurrency IR violations in `{fname}`: {ir_viols:?}"
+            )));
         }
+        mem_ev_ir += evs.len();
         if elf_obj.functions.contains_key(fname) {
-            if let Ok(xevs) = extract_x86_memory_events(&elf_obj, fname) {
-                mem_ev_x86 += xevs.len();
-            }
+            let xevs = extract_x86_memory_events(&elf_obj, fname).map_err(|e| {
+                ExecError::Pilot(format!(
+                    "Stage 4 fail-closed x86 memory event extraction error in `{fname}`: {e}"
+                ))
+            })?;
+            mem_ev_x86 += xevs.len();
         }
     }
 
@@ -863,12 +909,12 @@ pilot_progress_separated = progress_not_discharged_by_safety
         antt_receipt: antt_receipt.clone(),
         stage_out_digest: String::new(),
     };
-    stage4.stage_out_digest = canonical_json_sha256(&stage4)?;
+    stage4.stage_out_digest = stage4.compute_stage_out_digest()?;
 
-    let lock_path = repo_root.join(&cfg.toolchain.lock_file);
-    let lock_file_sha256 = if lock_path.is_file() {
-        reject_symlink_ancestors(&lock_path, Some(repo_root))?;
-        Some(sha256_file(&lock_path)?)
+    let raw_lock_path = repo_root.join(&cfg.toolchain.lock_file);
+    let lock_file_sha256 = if raw_lock_path.exists() {
+        let contained_lock = strict_contained_path(repo_root, &cfg.toolchain.lock_file)?;
+        Some(sha256_file(&contained_lock)?)
     } else {
         None
     };
@@ -988,6 +1034,42 @@ pub fn verify_pilot_receipt(
         axes.insert(InvalidationAxis::Receipt);
         diagnostics.push("broken 4-stage cryptographic handoff chain".to_string());
     }
+    for (stage_label, computed, recorded) in [
+        (
+            "stage1_source",
+            receipt.stage1_source.compute_stage_out_digest(),
+            &receipt.stage1_source.stage_out_digest,
+        ),
+        (
+            "stage2_llvm_ir",
+            receipt.stage2_llvm_ir.compute_stage_out_digest(),
+            &receipt.stage2_llvm_ir.stage_out_digest,
+        ),
+        (
+            "stage3_x86_64",
+            receipt.stage3_x86_64.compute_stage_out_digest(),
+            &receipt.stage3_x86_64.stage_out_digest,
+        ),
+        (
+            "stage4_concurrency",
+            receipt.stage4_concurrency.compute_stage_out_digest(),
+            &receipt.stage4_concurrency.stage_out_digest,
+        ),
+    ] {
+        match computed {
+            Ok(exp) if &exp == recorded => {}
+            Ok(exp) => {
+                axes.insert(InvalidationAxis::Receipt);
+                diagnostics.push(format!(
+                    "{stage_label}.stage_out_digest mismatch: expected `{exp}`, got `{recorded}`"
+                ));
+            }
+            Err(e) => {
+                axes.insert(InvalidationAxis::Receipt);
+                diagnostics.push(format!("failed to recompute {stage_label}.stage_out_digest: {e}"));
+            }
+        }
+    }
     if let Err(e) = receipt.progress.validate() {
         axes.insert(InvalidationAxis::Receipt);
         diagnostics.push(format!("progress separation violation: {e}"));
@@ -1002,8 +1084,47 @@ pub fn verify_pilot_receipt(
         axes.insert(InvalidationAxis::Receipt);
         diagnostics.push(format!("dual-kernel AnTT receipt integrity failed: {e}"));
     }
+    if receipt.stage4_concurrency.antt_receipt.verdict != DualKernelVerdict::Passed {
+        axes.insert(InvalidationAxis::Receipt);
+        diagnostics.push(format!(
+            "dual-kernel AnTT verdict is {:?}, not Passed",
+            receipt.stage4_concurrency.antt_receipt.verdict
+        ));
+    }
+    if !receipt.stage4_concurrency.halo_all_safe {
+        axes.insert(InvalidationAxis::Receipt);
+        diagnostics.push("stage4_concurrency.halo_all_safe is false".to_string());
+    }
+    if !matches!(
+        receipt.executable_outcome,
+        ProofStatus::Proved | ProofStatus::Conditional
+    ) {
+        axes.insert(InvalidationAxis::Receipt);
+        diagnostics.push(format!(
+            "receipt executable_outcome is `{}` (non-passing receipt cannot verify valid)",
+            receipt.executable_outcome
+        ));
+    }
+    for req_thm in [
+        "pilot_obligations.profile_tag_matches",
+        "pilot_obligations.four_stage_continuity_bound",
+        "pilot_obligations.pilot_halo_safe",
+        "pilot_obligations.pilot_progress_separated",
+    ] {
+        if !receipt
+            .stage4_concurrency
+            .antt_receipt
+            .dual_kernel
+            .shown_theorems
+            .iter()
+            .any(|t| t == req_thm)
+        {
+            axes.insert(InvalidationAxis::Receipt);
+            diagnostics.push(format!("pilot receipt missing required shown theorem `{req_thm}`"));
+        }
+    }
 
-    // Axis 1: Source header SHA-256
+    // Axis 1: Source header SHA-256 + harness + ALL transitive header dependencies
     match strict_contained_path(repo_root, &receipt.stage1_source.header_relpath)
         .and_then(|p| sha256_file(&p))
     {
@@ -1020,7 +1141,6 @@ pub fn verify_pilot_receipt(
             diagnostics.push(format!("source header inaccessible: {e}"));
         }
     }
-    // Also check harness source file under Source axis
     match strict_contained_path(repo_root, &receipt.stage1_source.harness_relpath)
         .and_then(|p| sha256_file(&p))
     {
@@ -1035,6 +1155,23 @@ pub fn verify_pilot_receipt(
         Err(e) => {
             axes.insert(InvalidationAxis::Source);
             diagnostics.push(format!("pilot harness inaccessible: {e}"));
+        }
+    }
+    for (dep_rel, expected_sha) in &receipt.stage2_llvm_ir.dep_file_sha256s {
+        match strict_contained_path(repo_root, dep_rel).and_then(|p| sha256_file(&p)) {
+            Ok(live_sha) if &live_sha == expected_sha => {}
+            Ok(live_sha) => {
+                axes.insert(InvalidationAxis::Source);
+                diagnostics.push(format!(
+                    "transitive header dependency `{dep_rel}` changed on disk (expected {expected_sha}, got {live_sha})"
+                ));
+            }
+            Err(e) => {
+                axes.insert(InvalidationAxis::Source);
+                diagnostics.push(format!(
+                    "transitive header dependency `{dep_rel}` inaccessible: {e}"
+                ));
+            }
         }
     }
 
@@ -1222,43 +1359,76 @@ pub fn verify_pilot_receipt(
         }
     }
 
-    // Axis 9: Toolchain digest (lock file + compiler + antt + antt-core binaries)
-    if let Some(ref expected_lock_sha) = receipt.toolchain.lock_file_sha256 {
-        let lock_path = repo_root.join(&receipt.toolchain.lock_file_relpath);
-        match sha256_file(&lock_path) {
-            Ok(live_sha) if &live_sha == expected_lock_sha => {}
-            Ok(live_sha) => {
+    // Axis 9: Toolchain digest (lock file + compiler + antt + antt-core binaries — fail-closed!)
+    if receipt.toolchain.lock_file_relpath != cfg.toolchain.lock_file {
+        axes.insert(InvalidationAxis::ToolchainDigest);
+        diagnostics.push(format!(
+            "toolchain lock_file config drifted: receipt=`{}`, config=`{}`",
+            receipt.toolchain.lock_file_relpath, cfg.toolchain.lock_file
+        ));
+    }
+    match &receipt.toolchain.lock_file_sha256 {
+        Some(expected_lock_sha) => {
+            match strict_contained_path(repo_root, &receipt.toolchain.lock_file_relpath)
+                .and_then(|p| sha256_file(&p))
+            {
+                Ok(live_sha) if &live_sha == expected_lock_sha => {}
+                Ok(live_sha) => {
+                    axes.insert(InvalidationAxis::ToolchainDigest);
+                    diagnostics.push(format!(
+                        "toolchain lock file `{}` changed on disk (expected {expected_lock_sha}, got {live_sha})",
+                        receipt.toolchain.lock_file_relpath
+                    ));
+                }
+                Err(e) => {
+                    axes.insert(InvalidationAxis::ToolchainDigest);
+                    diagnostics.push(format!("toolchain lock file inaccessible: {e}"));
+                }
+            }
+        }
+        None => {
+            if repo_root.join(&cfg.toolchain.lock_file).exists() {
                 axes.insert(InvalidationAxis::ToolchainDigest);
                 diagnostics.push(format!(
-                    "toolchain lock file `{}` changed on disk (expected {expected_lock_sha}, got {live_sha})",
-                    receipt.toolchain.lock_file_relpath
+                    "toolchain lock file `{}` was added on disk after receipt generation",
+                    cfg.toolchain.lock_file
                 ));
-            }
-            Err(e) => {
-                axes.insert(InvalidationAxis::ToolchainDigest);
-                diagnostics.push(format!("toolchain lock file unreadable: {e}"));
             }
         }
     }
     for (label, bin_path, expected_sha) in [
-        ("compiler", &receipt.toolchain.compiler.binary_path, &receipt.toolchain.compiler.binary_sha256),
-        ("antt", &receipt.toolchain.antt_bin_path, &receipt.toolchain.antt_sha256),
-        ("antt-core", &receipt.toolchain.antt_core_bin_path, &receipt.toolchain.antt_core_sha256),
+        (
+            "compiler",
+            &receipt.toolchain.compiler.binary_path,
+            &receipt.toolchain.compiler.binary_sha256,
+        ),
+        (
+            "antt",
+            &receipt.toolchain.antt_bin_path,
+            &receipt.toolchain.antt_sha256,
+        ),
+        (
+            "antt-core",
+            &receipt.toolchain.antt_core_bin_path,
+            &receipt.toolchain.antt_core_sha256,
+        ),
     ] {
         let p = Path::new(bin_path);
-        if p.exists() {
-            match fs::canonicalize(p).ok().and_then(|c| sha256_file(&c).ok()) {
-                Some(live_sha) if &live_sha == expected_sha => {}
-                Some(live_sha) => {
-                    axes.insert(InvalidationAxis::ToolchainDigest);
-                    diagnostics.push(format!(
-                        "{label} binary `{bin_path}` digest drifted (expected {expected_sha}, got {live_sha})"
-                    ));
-                }
-                None => {
-                    axes.insert(InvalidationAxis::ToolchainDigest);
-                    diagnostics.push(format!("failed to hash {label} binary `{bin_path}`"));
-                }
+        match fs::canonicalize(p).and_then(|c| {
+            sha256_file(&c).map_err(|e| std::io::Error::other(e.to_string()))
+        }) {
+            Ok(live_sha) if &live_sha == expected_sha => {}
+            Ok(live_sha) => {
+                axes.insert(InvalidationAxis::ToolchainDigest);
+                diagnostics.push(format!(
+                    "{label} binary `{bin_path}` digest drifted (expected {expected_sha}, got {live_sha})"
+                ));
+            }
+            Err(e) => {
+                axes.insert(InvalidationAxis::ToolchainDigest);
+                diagnostics.push(format!(
+                    "{label} binary `{bin_path}` missing or unreadable: {e}"
+                ));
             }
         }
     }
