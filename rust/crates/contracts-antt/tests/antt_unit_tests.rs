@@ -1,12 +1,17 @@
 use contracts_antt::{
-    all_packaged_libraries, audit_antt_source, derive_constructive_iprod, derive_constructive_opt,
-    derive_constructive_pos_share, inspect_clean_oantt_file, inspect_oantt_cache_dir,
-    materialize_constructive_closure, parse_antt_check_output, parse_antt_core_output,
-    parse_oantt_bytes, stage_packaged_library, validate_no_forbidden_flags,
-    verify_embedded_manifest, AnTTError, AnTTProjectInput, AnTTReceipt, AnTTRunner, AnTTToolchain,
-    AuditViolationKind, ConstructiveModuleRecord, ConstructiveOverlayReceipt, DualKernelVerdict,
+    all_packaged_libraries, audit_antt_source, build_constructive_seplogic_overlay,
+    derive_constructive_iprod, derive_constructive_opt, derive_constructive_pos_share,
+    enable_child_subreaper, has_upstream_axiom_modules, inspect_clean_oantt_file,
+    inspect_oantt_cache_dir, materialize_constructive_closure, parse_antt_check_output,
+    parse_antt_core_output, parse_oantt_bytes, prepare_constructive_caches_with_overlay,
+    rattle_module_file, run_command_isolated, stage_packaged_library, validate_no_forbidden_flags,
+    validate_verdict_action_graph, verify_constructive_isolation, verify_embedded_manifest,
+    AnTTError, AnTTProjectInput, AnTTReceipt, AnTTRunner, AnTTToolchain, AuditViolationKind,
+    BackendConfig, BackendPreset, BuildResources, ConstructiveModuleRecord,
+    ConstructiveOverlayReceipt, DualKernelVerdict, IsolationVerifyOptions, OverlayCommandCheck,
+    PinnedBinaryIdentity,
 };
-use contracts_schema::sha256_bytes;
+use contracts_schema::{sha256_bytes, sha256_file};
 use std::collections::BTreeMap;
 use std::fs;
 #[cfg(unix)]
@@ -448,15 +453,30 @@ fn review1_adversarial_oantt_duplicate_headers_whitespace_digits_and_module_trav
 
     // 6. `materialize_constructive_closure` rejects invalid/incomplete overlay receipt.
     let tmp = TempDir::new().unwrap();
+    let bad_sha = sha256_bytes(b"bad");
+    let bad_check = OverlayCommandCheck {
+        status: "checked".to_string(),
+        exit_code: 0,
+        command: vec!["antt".to_string(), "check".to_string(), "src".to_string()],
+        log_path: tmp.path().join("bad.log"),
+        log_sha256: bad_sha.clone(),
+    };
     let bad_overlay = ConstructiveOverlayReceipt {
         schema_version: 1,
         kind: "constructive-seplogic-overlay".to_string(),
         allow_axioms_used: false,
         allow_holes_used: false,
+        antt_root: tmp.path().to_path_buf(),
+        upstream_project_file: tmp.path().join("antt-project.json"),
+        upstream_project_sha256: bad_sha.clone(),
+        derived_project_file: tmp.path().join("derived-antt-project.json"),
+        derived_project_sha256: bad_sha.clone(),
         overlay_cache_dir: tmp.path().to_path_buf(),
         modules: BTreeMap::new(),
+        elaboration_check: bad_check.clone(),
+        overlay_kernel_check: bad_check,
         overlay_items_checked: 0,
-        fingerprint: sha256_bytes(b"bad"),
+        fingerprint: bad_sha,
     };
     assert!(bad_overlay.verify_integrity().is_err());
     assert!(materialize_constructive_closure(
@@ -612,24 +632,42 @@ fn review1_adversarial_auditor_unterminated_tokens_qualified_keywords_and_receip
     assert!(parsed.verify_integrity().is_err());
 
     // 4. `ConstructiveOverlayReceipt::verify_integrity()` rejects missing modules even with recomputed fingerprint.
+    let dummy_check = OverlayCommandCheck {
+        status: "checked".to_string(),
+        exit_code: 0,
+        command: vec!["antt".to_string(), "check".to_string(), "src".to_string()],
+        log_path: PathBuf::from("/tmp/x/log"),
+        log_sha256: sha.clone(),
+    };
     let mut partial = ConstructiveOverlayReceipt {
         schema_version: 1,
         kind: "constructive-seplogic-overlay".to_string(),
         allow_axioms_used: false,
         allow_holes_used: false,
+        antt_root: PathBuf::from("/tmp/antt"),
+        upstream_project_file: PathBuf::from("/tmp/antt/port/seplogic/antt-project.json"),
+        upstream_project_sha256: sha.clone(),
+        derived_project_file: PathBuf::from("/tmp/x/seplogic-src/antt-project.json"),
+        derived_project_sha256: sha.clone(),
         overlay_cache_dir: PathBuf::from("/tmp/x"),
         modules: BTreeMap::from([(
             "seplogic.Ra.IProd".to_string(),
             ConstructiveModuleRecord {
                 module_name: "seplogic.Ra.IProd".to_string(),
                 relative_path: "src/Ra/IProd.antt".to_string(),
+                upstream_file: PathBuf::from("/tmp/antt/port/seplogic/src/Ra/IProd.antt"),
                 upstream_sha256: sha.clone(),
+                derived_file: PathBuf::from("/tmp/x/seplogic-src/src/Ra/IProd.antt"),
                 derived_sha256: sha.clone(),
                 oantt_path: PathBuf::from("/tmp/x/seplogic.Ra.IProd.oantt"),
                 oantt_sha256: sha.clone(),
                 oantt_digest: "xxh64:0".to_string(),
+                axiom: "Prim.Axiom.ac".to_string(),
+                omitted_items: vec!["seplogic.Ra.IProd.le_iff".to_string()],
             },
         )]),
+        elaboration_check: dummy_check.clone(),
+        overlay_kernel_check: dummy_check,
         overlay_items_checked: 10,
         fingerprint: String::new(),
     };
@@ -726,4 +764,597 @@ exit 0
         stripped_res.is_ok(),
         "expected inherited ANTT_POISON to be stripped, got: {stripped_res:?}"
     );
+}
+
+fn oantt_with_deps(module: &str, imports: &[&str], saw: &[&str], is_part: bool) -> Vec<u8> {
+    let body = b"ATB2\x00\x00\x00\x00PAYLOAD";
+    let mut header = format!(
+        "--@ antt-checked 98\n\
+         --@ seal 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n\
+         --@ kernel antt-checked-98/0.0.0/test\n\
+         --@ module {module}\n"
+    );
+    if is_part {
+        header.push_str("--@ part 1\n");
+    }
+    for imp in imports {
+        header.push_str(&format!("--@ import {imp} xxh64:1111111111111111\n"));
+    }
+    for s in saw {
+        header.push_str(&format!("--@ saw {s} xxh64:2222222222222222\n"));
+    }
+    header.push_str(&format!(
+        "--@ library obligations\n\
+         --@ declarations 1\n\
+         --@ holes []\n\
+         --@ axioms []\n\
+         --@ digest xxh64:0123456789abcdef\n\
+         --@ body {}\n",
+        body.len()
+    ));
+    let mut bytes = header.into_bytes();
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+#[test]
+fn issue321_build_resources_and_backend_config_validation() {
+    let def = BuildResources::default();
+    assert_eq!(def.jobs, 2);
+    assert_eq!(def.memory_mb, 12_000);
+    assert_eq!(
+        def.bazel_args().unwrap(),
+        vec!["--jobs=2", "--local_resources=memory=12000"]
+    );
+    assert!(BuildResources::new(0, 12_000).is_err());
+    assert!(BuildResources::new(257, 12_000).is_err());
+    assert!(BuildResources::new(2, 127).is_err());
+    assert!(BuildResources::new(2, 1_048_577).is_err());
+    assert!(BuildResources::new(1, 128).is_ok());
+    assert!(BuildResources::new(256, 1_048_576).is_ok());
+
+    // BackendConfig rejects whole_program under Dev.
+    assert!(BackendConfig::new(BackendPreset::Dev, true, false).is_err());
+    let dev = BackendConfig::new(BackendPreset::Dev, false, false).unwrap();
+    let dev_id = dev.identity().unwrap();
+    assert_eq!(dev_id.passes, "pinned-rattle-dev-preset");
+    assert_eq!(dev_id.fingerprint.len(), 64);
+    assert!(dev
+        .rattle_build_file()
+        .unwrap()
+        .contains("o3 = False, whole_program = False, fallback = False"));
+
+    let o3 = BackendConfig::new(BackendPreset::O3, true, true).unwrap();
+    let o3_id = o3.identity().unwrap();
+    assert_ne!(dev_id.fingerprint, o3_id.fingerprint);
+    assert!(o3
+        .rattle_build_file()
+        .unwrap()
+        .contains("o3 = True, whole_program = True, fallback = True"));
+
+    let tmp = TempDir::new().unwrap();
+    let rattle_dir = tmp.path().join("rattle");
+    fs::create_dir(&rattle_dir).unwrap();
+    let module_text = rattle_module_file(&rattle_dir).unwrap();
+    assert!(module_text.contains("bazel_dep(name = \"rattle\")"));
+    assert!(module_text.contains("local_path_override(module_name = \"rattle\""));
+
+    #[cfg(unix)]
+    {
+        let sym = tmp.path().join("rattle-sym");
+        symlink(&rattle_dir, &sym).unwrap();
+        assert!(rattle_module_file(&sym).is_err());
+    }
+}
+
+#[test]
+fn issue321_validate_verdict_action_graph_positive_and_adversarial() {
+    let tmp = TempDir::new().unwrap();
+    let pkg = sha256_bytes(b"binding-1");
+    let cfg = BackendConfig::new(BackendPreset::O3, true, false).unwrap();
+
+    let make_graph = |args: Vec<&str>, no_cache: bool, extra_verdict: bool| -> PathBuf {
+        let exec_info = if no_cache {
+            serde_json::json!([{"key": "no-cache", "value": ""}])
+        } else {
+            serde_json::json!([])
+        };
+        let mut actions = vec![
+            serde_json::json!({
+                "targetId": 1,
+                "mnemonic": "RattleCompile",
+                "executionInfo": exec_info,
+                "arguments": ["rattle", "compile"]
+            }),
+            serde_json::json!({
+                "targetId": 1,
+                "mnemonic": "RattleVerdict",
+                "executionInfo": exec_info,
+                "arguments": args,
+                "configurationId": 7,
+                "actionKey": "ak-1"
+            }),
+        ];
+        if extra_verdict {
+            actions.push(actions[1].clone());
+        }
+        let g = serde_json::json!({
+            "targets": [{"id": 1, "label": format!("//{pkg}:checked")}],
+            "actions": actions
+        });
+        let p = tmp.path().join("aquery.json");
+        fs::write(&p, serde_json::to_string_pretty(&g).unwrap()).unwrap();
+        p
+    };
+
+    let out_arg = format!("bazel-out/k8-fastbuild/bin/{pkg}/checked.verdict");
+    let good = make_graph(
+        vec![
+            "rattle",
+            "verdict",
+            "-O3",
+            "--whole-program",
+            "--no-fallback",
+            "--output",
+            &out_arg,
+        ],
+        true,
+        false,
+    );
+    let summary = validate_verdict_action_graph(&good, &cfg, &pkg, true).unwrap();
+    assert_eq!(summary.target, format!("//{pkg}:checked"));
+    assert_eq!(summary.output, out_arg);
+
+    // Reject invalid package hash.
+    assert!(validate_verdict_action_graph(&good, &cfg, "not-a-hex-digest", true).is_err());
+
+    // Reject missing `no-cache` when required.
+    let cached = make_graph(
+        vec![
+            "rattle",
+            "verdict",
+            "-O3",
+            "--whole-program",
+            "--no-fallback",
+            "--output",
+            &out_arg,
+        ],
+        false,
+        false,
+    );
+    assert!(validate_verdict_action_graph(&cached, &cfg, &pkg, true).is_err());
+    assert!(validate_verdict_action_graph(&cached, &cfg, &pkg, false).is_ok());
+
+    // Reject duplicate RattleVerdict actions.
+    let dup = make_graph(
+        vec![
+            "rattle",
+            "verdict",
+            "-O3",
+            "--whole-program",
+            "--no-fallback",
+            "--output",
+            &out_arg,
+        ],
+        true,
+        true,
+    );
+    assert!(validate_verdict_action_graph(&dup, &cfg, &pkg, true).is_err());
+
+    // Reject forbidden weakening flags.
+    for bad_flag in [
+        "--unproved",
+        "--axiom",
+        "--axiom=lem",
+        "--baseline=x86",
+        "--mir",
+    ] {
+        let g = make_graph(
+            vec![
+                "rattle",
+                "verdict",
+                "-O3",
+                "--whole-program",
+                "--no-fallback",
+                bad_flag,
+                "--output",
+                &out_arg,
+            ],
+            true,
+            false,
+        );
+        assert!(
+            validate_verdict_action_graph(&g, &cfg, &pkg, true).is_err(),
+            "expected `{bad_flag}` to be rejected"
+        );
+    }
+
+    // Reject option mismatch (e.g. missing --no-fallback when fallback == false).
+    let mismatch = make_graph(
+        vec!["rattle", "verdict", "-O3", "--whole-program", "--output", &out_arg],
+        true,
+        false,
+    );
+    assert!(validate_verdict_action_graph(&mismatch, &cfg, &pkg, true).is_err());
+
+    // Reject wrong output path.
+    let wrong_out = make_graph(
+        vec![
+            "rattle",
+            "verdict",
+            "-O3",
+            "--whole-program",
+            "--no-fallback",
+            "--output",
+            "/tmp/checked.verdict",
+        ],
+        true,
+        false,
+    );
+    assert!(validate_verdict_action_graph(&wrong_out, &cfg, &pkg, true).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn issue321_isolated_process_group_kills_grandchild_on_timeout() {
+    enable_child_subreaper().expect("subreaper setup must succeed on Linux");
+    let tmp = TempDir::new().unwrap();
+    let pid_file = tmp.path().join("grandchild.pid");
+    let script = tmp.path().join("spawn_grandchild.sh");
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nsleep 30 &\necho $! > {}\nwait\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let out = run_command_isolated(
+        &script,
+        &[],
+        tmp.path(),
+        &[],
+        true,
+        std::time::Duration::from_millis(250),
+    )
+    .unwrap();
+    assert!(out.timed_out, "expected isolated command to time out");
+
+    // Verify the spawned grandchild in the same process group was also killed.
+    // Because `enable_child_subreaper()` reparents killed descendants to this
+    // process, reap `gc_pid` specifically (never `-1` under parallel tests)
+    // before checking liveness.
+    if let Ok(pid_text) = fs::read_to_string(&pid_file) {
+        if let Ok(gc_pid) = pid_text.trim().parse::<libc::pid_t>() {
+            let mut killed = false;
+            for _ in 0..20 {
+                let mut status: libc::c_int = 0;
+                let waited = unsafe { libc::waitpid(gc_pid, &mut status, libc::WNOHANG) };
+                if waited == gc_pid || unsafe { libc::kill(gc_pid, 0) } != 0 {
+                    killed = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            assert!(
+                killed,
+                "grandchild pid {gc_pid} survived process-group SIGKILL"
+            );
+        }
+    }
+}
+
+#[test]
+fn issue321_has_upstream_axiom_modules_and_symlink_rejection() {
+    let tmp = TempDir::new().unwrap();
+    let c1 = tmp.path().join("c1");
+    fs::create_dir_all(c1.join("records")).unwrap();
+    fs::write(
+        c1.join("std.Bool.oantt"),
+        oantt_with_deps("std.Bool", &[], &[], false),
+    )
+    .unwrap();
+    // Module inside `records/` is ignored.
+    fs::write(
+        c1.join("records").join("seplogic.Ra.IProd.oantt"),
+        oantt_with_deps("seplogic.Ra.IProd", &[], &[], false),
+    )
+    .unwrap();
+    assert!(!has_upstream_axiom_modules(tmp.path(), &[PathBuf::from("c1")]).unwrap());
+    assert!(!has_upstream_axiom_modules(tmp.path(), &[PathBuf::from("nonexistent")]).unwrap());
+
+    // Detecting by renamed filename via `seplogic.*` header inspection.
+    fs::write(
+        c1.join("seplogic.alias.oantt"),
+        oantt_with_deps("seplogic.Ra.Constructions.Opt", &[], &[], false),
+    )
+    .unwrap();
+    assert!(has_upstream_axiom_modules(tmp.path(), &[PathBuf::from("c1")]).unwrap());
+
+    #[cfg(unix)]
+    {
+        let sym_cache = tmp.path().join("sym-cache");
+        symlink(&c1, &sym_cache).unwrap();
+        assert!(has_upstream_axiom_modules(tmp.path(), &[PathBuf::from("sym-cache")]).is_err());
+
+        let c2 = tmp.path().join("c2");
+        fs::create_dir_all(&c2).unwrap();
+        symlink(tmp.path(), c2.join("records")).unwrap();
+        assert!(has_upstream_axiom_modules(tmp.path(), &[PathBuf::from("c2")]).is_err());
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn issue321_multi_cache_isolation_and_full_on_disk_verification_and_tamper_controls() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    let antt_root = tmp.path().join("antt-root");
+    fs::create_dir_all(antt_root.join("lib")).unwrap();
+    fs::create_dir_all(antt_root.join("port/collections")).unwrap();
+    fs::create_dir_all(antt_root.join("port/seplogic/src/Ra/Constructions")).unwrap();
+    fs::create_dir_all(antt_root.join("port/seplogic/src/Ra/Share/Defs")).unwrap();
+
+    // Populate pinned `antt_root/lib` & upstream `port/seplogic` with exact derivation markers.
+    let lib_bool = antt_root.join("lib/Bool.antt");
+    fs::write(&lib_bool, "pub Bool : Type 0\n").unwrap();
+    let expected_lib = BTreeMap::from([(
+        "lib/Bool.antt".to_string(),
+        sha256_file(&lib_bool).unwrap(),
+    )]);
+
+    fs::write(
+        antt_root.join("port/seplogic/antt-project.json"),
+        r#"{"name": "seplogic", "axioms": ["Prim.Axiom.ac", "Prim.Axiom.lem"]}"#,
+    )
+    .unwrap();
+    let iprod_src = "\
+from Prim.Axiom use ac
+from std.Path use refl
+pub inst_ura : IsUra (IProd A) op (one ε)
+inst_ura = refl
+mod _ (Iset : IsSet I) where
+  pub le_iff = ac
+";
+    let opt_src = "\
+from Prim.Axiom use lem
+pub opt_ok : Type 0
+  mod _ (𝓡 : IsRa A ◌·ᴬ◌) where
+    pub bad = lem HasIdem HasIdem-prop
+-- (the port's) Lemma 14 as the paper proves it, with no axiom:
+pub opt_lemma14 : Type 0
+";
+    let pos_share_src = "\
+from Prim.Axiom use lem
+pub pos_ok : Type 0
+pub le_iff_le : {s t : PosShare} → le op s t ↔ (s.0 ≤ t.0)
+le_iff_le = lem (s.0 ≡ t.0)
+mod _ {ℓ} {S : Type ℓ}
+  pub after_ok : Type 0
+";
+    let iprod_up = antt_root.join("port/seplogic/src/Ra/IProd.antt");
+    let opt_up = antt_root.join("port/seplogic/src/Ra/Constructions/Opt.antt");
+    let pos_up = antt_root.join("port/seplogic/src/Ra/Share/Defs/PosShare.antt");
+    fs::write(&iprod_up, iprod_src).unwrap();
+    fs::write(&opt_up, opt_src).unwrap();
+    fs::write(&pos_up, pos_share_src).unwrap();
+
+    // Mock `antt` and `antt-core` binaries producing clean overlay `.oantt` files.
+    let mock_antt = tmp.path().join("mock-antt");
+    let mock_core = tmp.path().join("mock-antt-core");
+    let iprod_oantt_b = oantt_with_deps("seplogic.Ra.IProd", &["nested.Helper"], &[], false);
+    let opt_oantt_b = oantt_with_deps("seplogic.Ra.Constructions.Opt", &[], &[], false);
+    let pos_oantt_b = oantt_with_deps("seplogic.Ra.Share.Defs.PosShare", &[], &[], false);
+    let fixtures_dir = tmp.path().join("mock-oantt");
+    fs::create_dir_all(&fixtures_dir).unwrap();
+    fs::write(fixtures_dir.join("seplogic.Ra.IProd.oantt"), &iprod_oantt_b).unwrap();
+    fs::write(
+        fixtures_dir.join("seplogic.Ra.Constructions.Opt.oantt"),
+        &opt_oantt_b,
+    )
+    .unwrap();
+    fs::write(
+        fixtures_dir.join("seplogic.Ra.Share.Defs.PosShare.oantt"),
+        &pos_oantt_b,
+    )
+    .unwrap();
+
+    fs::write(
+        &mock_antt,
+        format!(
+            "#!/bin/sh\ncp {}/*.oantt \"$ANTT_CACHE_DIR/\"\necho 'src/Lib.antt: 1 declaration(s) admitted, 0 rejected, 0 with holes'\nexit 0\n",
+            fixtures_dir.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        &mock_core,
+        "#!/bin/sh\necho 'kernel: new'\necho 'kernel: proved'\necho 'checked: 42 items'\necho 'passed'\nexit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&mock_antt, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&mock_core, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let toolchain = AnTTToolchain::explicit(mock_antt.clone(), mock_core.clone(), antt_root.clone());
+    let overlay_dir = tmp.path().join("overlay");
+    let overlay = build_constructive_seplogic_overlay(&toolchain, &overlay_dir)
+        .expect("mock constructive overlay must build cleanly");
+    assert!(overlay.verify_integrity().is_ok());
+
+    // Build original logic cache (caches[0]) and downstream cache (caches[1]).
+    let logic_dir = root.join("caches/logic");
+    let downstream_dir = root.join("caches/downstream");
+    fs::create_dir_all(logic_dir.join("nested")).unwrap();
+    fs::create_dir_all(&downstream_dir).unwrap();
+    // Original classical `seplogic.Ra.IProd` (has axiom in header — replaced by overlay!)
+    fs::write(
+        logic_dir.join("seplogic.Ra.IProd.oantt"),
+        valid_oantt_bytes("seplogic.Ra.IProd", r#"["Prim.Axiom.ac"]"#, "[]", None),
+    )
+    .unwrap();
+    // Unreachable classical module (pruned!)
+    fs::write(
+        logic_dir.join("seplogic.Ra.Share.Defs.PosShare.oantt"),
+        valid_oantt_bytes(
+            "seplogic.Ra.Share.Defs.PosShare",
+            r#"["Prim.Axiom.lem"]"#,
+            "[]",
+            None,
+        ),
+    )
+    .unwrap();
+    // Reachable helper inside a nested relative subdirectory (must preserve subpath!)
+    fs::write(
+        logic_dir.join("nested/Helper.oantt"),
+        oantt_with_deps("nested.Helper", &[], &[], false),
+    )
+    .unwrap();
+    // Unreachable extra module (pruned!)
+    fs::write(
+        logic_dir.join("Unused.oantt"),
+        oantt_with_deps("Unused", &[], &[], false),
+    )
+    .unwrap();
+    // Downstream module importing `seplogic.Ra.IProd`.
+    fs::write(
+        downstream_dir.join("App.oantt"),
+        oantt_with_deps("App", &["seplogic.Ra.IProd"], &[], false),
+    )
+    .unwrap();
+
+    let orig_caches = vec![
+        PathBuf::from("caches/logic"),
+        PathBuf::from("caches/downstream"),
+    ];
+    let iso_out = tmp.path().join("iso-out");
+    let (effective, record) = prepare_constructive_caches_with_overlay(
+        &root,
+        &orig_caches,
+        overlay.clone(),
+        &iso_out,
+        &[],
+    )
+    .expect("multi-cache isolation must succeed");
+
+    assert_eq!(effective.len(), 2);
+    assert_eq!(effective[1], "caches/downstream");
+    assert_eq!(
+        record.replaced_modules_in_closure,
+        vec!["seplogic.Ra.IProd".to_string()]
+    );
+    assert_eq!(
+        record.pruned_axiom_modules,
+        vec!["seplogic.Ra.Share.Defs.PosShare".to_string()]
+    );
+    assert!(record.materialized_files.contains_key("nested/Helper.oantt"));
+    assert!(record
+        .materialized_files
+        .contains_key("seplogic.Ra.IProd.oantt"));
+    assert!(!record.materialized_files.contains_key("Unused.oantt"));
+
+    let pinned_antt = PinnedBinaryIdentity::pinned(mock_antt.clone(), sha256_file(&mock_antt).unwrap());
+    let pinned_core = PinnedBinaryIdentity::pinned(mock_core.clone(), sha256_file(&mock_core).unwrap());
+    let verify_opts = IsolationVerifyOptions {
+        root: &root,
+        original_caches: &orig_caches,
+        antt_root: &antt_root,
+        pinned_antt_core: Some(&pinned_core),
+        pinned_antt: Some(&pinned_antt),
+        expected_antt_library: Some(&expected_lib),
+    };
+    verify_constructive_isolation(&record, &verify_opts)
+        .expect("freshly built constructive isolation must pass full on-disk verification");
+
+    // --- Adversarial negative controls on `prepare_constructive_caches_with_overlay` ---
+    // 1. Downstream cache containing an upstream axiom module fails closed.
+    let bad_ds = root.join("caches/bad_downstream");
+    fs::create_dir_all(&bad_ds).unwrap();
+    fs::write(
+        bad_ds.join("seplogic.Ra.IProd.oantt"),
+        oantt_with_deps("seplogic.Ra.IProd", &[], &[], false),
+    )
+    .unwrap();
+    assert!(prepare_constructive_caches_with_overlay(
+        &root,
+        &[PathBuf::from("caches/logic"), PathBuf::from("caches/bad_downstream")],
+        overlay.clone(),
+        &tmp.path().join("iso-bad-ds"),
+        &[],
+    )
+    .is_err());
+
+    // 2. Replaced module having a `.part` file in logic cache fails closed.
+    let bad_part_logic = root.join("caches/logic_part");
+    fs::create_dir_all(&bad_part_logic).unwrap();
+    fs::write(
+        bad_part_logic.join("seplogic.Ra.IProd.part.oantt"),
+        oantt_with_deps("seplogic.Ra.IProd", &[], &[], true),
+    )
+    .unwrap();
+    assert!(prepare_constructive_caches_with_overlay(
+        &root,
+        &[PathBuf::from("caches/logic_part"), PathBuf::from("caches/downstream")],
+        overlay.clone(),
+        &tmp.path().join("iso-bad-part"),
+        &[],
+    )
+    .is_err());
+
+    // --- Adversarial negative controls on `verify_constructive_isolation` ---
+    // 3. Tampered `allow_axioms_flags_used` rejected.
+    let mut bad_ax = record.clone();
+    bad_ax.allow_axioms_flags_used = true;
+    bad_ax.isolation_fingerprint = bad_ax.compute_fingerprint().unwrap();
+    assert!(verify_constructive_isolation(&bad_ax, &verify_opts).is_err());
+
+    // 4. Wrong pinned binary SHA rejected.
+    let bad_core_id = PinnedBinaryIdentity::pinned(mock_core.clone(), sha256_bytes(b"wrong"));
+    let mut bad_opts = verify_opts.clone();
+    bad_opts.pinned_antt_core = Some(&bad_core_id);
+    assert!(verify_constructive_isolation(&record, &bad_opts).is_err());
+
+    // 5. Wrong `expected_antt_library` rejected.
+    let wrong_lib = BTreeMap::from([("lib/Bool.antt".to_string(), sha256_bytes(b"wrong"))]);
+    let mut bad_lib_opts = verify_opts.clone();
+    bad_lib_opts.expected_antt_library = Some(&wrong_lib);
+    assert!(verify_constructive_isolation(&record, &bad_lib_opts).is_err());
+
+    // 6. Extra stray file injected into `constructive-logic/` rejected.
+    let stray = record.constructive_logic_cache.join("stray.oantt");
+    fs::write(&stray, oantt_with_deps("Stray", &[], &[], false)).unwrap();
+    assert!(verify_constructive_isolation(&record, &verify_opts).is_err());
+    fs::remove_file(&stray).unwrap();
+
+    // 7. `records/` directory injected into `constructive-logic/` rejected.
+    let rec_dir = record.constructive_logic_cache.join("records");
+    fs::create_dir(&rec_dir).unwrap();
+    assert!(verify_constructive_isolation(&record, &verify_opts).is_err());
+    fs::remove_dir(&rec_dir).unwrap();
+
+    // 8. Symlink injected into `constructive-logic/` rejected.
+    let sym_entry = record.constructive_logic_cache.join("link.oantt");
+    symlink(&lib_bool, &sym_entry).unwrap();
+    assert!(verify_constructive_isolation(&record, &verify_opts).is_err());
+    fs::remove_file(&sym_entry).unwrap();
+
+    // 9. Modifying an unreplaced module in `original_logic_cache` rejected.
+    let orig_helper = logic_dir.join("nested/Helper.oantt");
+    let saved_helper = fs::read(&orig_helper).unwrap();
+    fs::write(
+        &orig_helper,
+        oantt_with_deps("nested.Helper", &["Other"], &[], false),
+    )
+    .unwrap();
+    assert!(verify_constructive_isolation(&record, &verify_opts).is_err());
+    fs::write(&orig_helper, &saved_helper).unwrap();
+
+    // 10. Modifying the upstream `seplogic` source file rejected.
+    fs::write(&iprod_up, format!("{iprod_src}-- tampered\n")).unwrap();
+    assert!(verify_constructive_isolation(&record, &verify_opts).is_err());
+    fs::write(&iprod_up, iprod_src).unwrap();
+
+    // Clean state verifies again!
+    verify_constructive_isolation(&record, &verify_opts).unwrap();
 }
