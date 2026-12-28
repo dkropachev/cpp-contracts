@@ -1,0 +1,510 @@
+//! The pinned driver emits one primary crate, with typed observations even for
+//! definitions it cannot lower. Retain those records regardless of translation.
+
+use super::lowering;
+use crate::{RustFrontendError as Error, SharedVerificationUnit, SourceSpan};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use contracts_schema::{canonical_json_sha256, sha256_bytes, ProofStatus};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawDriverExtraction {
+    pub schema_version: u32,
+    pub kind: String,
+    pub driver_version: String,
+    pub mir_stage: String,
+    pub nonce: String,
+    pub crate_name: String,
+    pub target_triple: String,
+    pub opt_level: String,
+    pub panic: String,
+    pub cfg: Vec<(String, Option<String>)>,
+    pub overflow_checks: bool,
+    pub debug_assertions: bool,
+    pub features: Vec<String>,
+    pub source_files: Vec<String>,
+    pub pointer_width: u16,
+    pub rustc_args: Vec<String>,
+    pub functions: Vec<RawRustFunction>,
+    pub events: Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Parameter {
+    pub id: String,
+    pub name: String,
+    #[serde(rename = "type")]
+    pub ty: Value,
+    pub source: SourceSpan,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dependency {
+    pub callee_path: String,
+    pub crate_name: String,
+    pub def_hash: String,
+    pub kind: String,
+}
+
+/// Non-scalar subgraphs are retained as JSON. Their presence cannot justify
+/// discarding an operation or assigning it a simpler, pure scalar semantics.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RawRustFunction {
+    pub crate_name: String,
+    pub def_path: String,
+    pub qualified_name: String,
+    pub def_hash: String,
+    pub source: SourceSpan,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub source_text: Option<String>,
+    pub contract_docs: Vec<String>,
+    pub parameters: Vec<Parameter>,
+    pub projections: Vec<Value>,
+    pub mutable_parameters: Vec<String>,
+    pub atomic_event: Value,
+    pub cursor_split: Value,
+    pub cleanups: Vec<Value>,
+    pub induction: Value,
+    pub unrolled_backedges: u32,
+    pub result_type: Value,
+    pub result_variants: Value,
+    pub synchronization: Value,
+    pub constructor: Value,
+    pub guarded_take: Value,
+    pub reader_paths: Value,
+    pub effects: Value,
+    pub preservation: Value,
+    pub exits: Value,
+    pub coroutines: Vec<Value>,
+    pub extraction_status: String,
+    #[serde(deserialize_with = "Deserialize::deserialize")]
+    pub unsupported_reason: Option<String>,
+    pub body: Value,
+    pub dependencies: Vec<Dependency>,
+    pub is_unsafe: bool,
+    pub is_async: bool,
+    pub is_generic: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ContractMetadata {
+    pub schema_version: u32,
+    pub macro_version: String,
+    pub requires: Vec<String>,
+    pub ensures: Vec<String>,
+    pub modifies: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ordering: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "kebab-case")]
+pub enum Translation {
+    Shared { unit: Box<SharedVerificationUnit> },
+    Unsupported { reason: String },
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RustDefinition {
+    /// Position in the unchanged compiler listing, including unsupported rows.
+    pub function_index: usize,
+    pub id: String,
+    pub source_sha256: Option<String>,
+    pub annotation: Option<ContractMetadata>,
+    pub translation: Translation,
+}
+
+/// A parsed receipt is evidence of extraction only. Import it through
+/// `parse_driver_output` so no input can dictate a computed verdict.
+#[derive(Debug, Clone, Serialize)]
+pub struct RustExtractionReport {
+    pub schema_version: u32,
+    pub kind: String,
+    pub profile: String,
+    pub proof_status: ProofStatus,
+    pub receipt_sha256: String,
+    pub extraction: RawDriverExtraction,
+    pub units: Vec<RustDefinition>,
+    pub fingerprint: String,
+}
+
+fn valid_hash(hash: &str) -> bool {
+    let part = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 16
+            && s.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    };
+    hash.split_once('-')
+        .is_some_and(|(a, b)| part(a) && part(b))
+}
+
+fn valid_name(s: &str) -> bool {
+    !s.trim().is_empty() && !s.chars().any(char::is_control)
+}
+
+fn check_envelope(raw: &RawDriverExtraction, nonce: &str, profile: &str) -> Result<()> {
+    if nonce.trim().is_empty() || nonce.contains('\0') || raw.nonce != nonce {
+        return Err(Error::Driver("missing or stale extraction nonce".into()));
+    }
+    if raw.schema_version != 1
+        || raw.kind != "rust-mir-extraction"
+        || raw.driver_version != "0.1.0"
+        || raw.mir_stage != "mir_drops_elaborated_and_const_checked"
+    {
+        return Err(Error::Driver(
+            "unknown rustc driver schema, version or MIR stage".into(),
+        ));
+    }
+    let args = &raw.rustc_args;
+    let mut names = args.iter().enumerate().filter_map(|(i, s)| {
+        s.strip_prefix("--crate-name=")
+            .or_else(|| (s == "--crate-name").then(|| args.get(i + 1).map_or("", String::as_str)))
+    });
+    let flags: BTreeSet<_> = raw
+        .cfg
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_deref()))
+        .collect();
+    let features: Vec<_> = raw
+        .cfg
+        .iter()
+        .filter(|(k, _)| k == "feature")
+        .filter_map(|(_, v)| v.as_ref())
+        .collect();
+    let argument_features: BTreeSet<_> = args
+        .windows(2)
+        .filter(|pair| pair[0] == "--cfg")
+        .filter_map(|pair| pair[1].strip_prefix("feature=\"")?.strip_suffix('"'))
+        .collect();
+    let width = raw.pointer_width.to_string();
+    let singleton = |key: &str, value: &str| {
+        let mut iter = raw.cfg.iter().filter(|(k, _)| k == key);
+        iter.next().and_then(|(_, v)| v.as_deref()) == Some(value) && iter.next().is_none()
+    };
+    if !super::is_safe_cargo_identifier(profile)
+        || !valid_name(&raw.crate_name)
+        || !raw
+            .crate_name
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_')
+        || names.next() != Some(raw.crate_name.as_str())
+        || names.next().is_some()
+        || !valid_name(&raw.target_triple)
+        || !matches!(raw.pointer_width, 16 | 32 | 64)
+        || !matches!(
+            raw.opt_level.as_str(),
+            "No" | "Less" | "More" | "Aggressive" | "Size" | "SizeMin"
+        )
+        || !matches!(raw.panic.as_str(), "abort" | "unwind")
+        || !singleton("panic", &raw.panic)
+        || !singleton("target_pointer_width", &width)
+        || !raw.cfg.windows(2).all(|pair| pair[0] < pair[1])
+        || !(raw.events.is_null() || raw.events.is_object())
+        || flags.contains(&("debug_assertions", None)) != raw.debug_assertions
+        || flags.contains(&("overflow_checks", None)) != raw.overflow_checks
+        || !argument_features
+            .into_iter()
+            .eq(raw.features.iter().map(String::as_str))
+        || !features.into_iter().eq(&raw.features)
+        || raw.source_files.is_empty()
+        || raw.source_files.iter().any(|s| !valid_name(s))
+        || !raw.source_files.windows(2).all(|p| p[0] < p[1])
+    {
+        return Err(Error::Driver(
+            "inconsistent compiler configuration or crate identity".into(),
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn span(span: &SourceSpan) -> Result<()> {
+    span.validate("rustc source")?;
+    coordinates(span)
+}
+
+fn coordinates(span: &SourceSpan) -> Result<()> {
+    let (b, e) = (&span.begin, &span.end);
+    if b.file != e.file
+        || b.offset > e.offset
+        || b.line == 0
+        || b.column == 0
+        || e.column == 0
+        || (b.line, b.column) > (e.line, e.column)
+        || ((b.line, b.column) == (e.line, e.column)) != (b.offset == e.offset)
+    {
+        return Err(Error::Driver("inconsistent rustc source span".into()));
+    }
+    Ok(())
+}
+
+fn metadata(docs: &[String]) -> Result<Option<ContractMetadata>> {
+    let doc = match docs {
+        [] => return Ok(None),
+        [doc] => doc,
+        _ => return Err(Error::Driver("duplicate contract metadata".into())),
+    };
+    let encoded = doc
+        .strip_prefix("cpp-contracts:v1:")
+        .ok_or_else(|| Error::Driver("unknown contract encoding".into()))?;
+    let bytes = STANDARD
+        .decode(encoded)
+        .map_err(|e| Error::Driver(format!("invalid contract encoding: {e}")))?;
+    let data: ContractMetadata = serde_json::from_slice(&bytes)?;
+    if data.schema_version != 1
+        || !valid_name(&data.macro_version)
+        || data.requires.len() > 1
+        || data.ensures.len() > 1
+        || (data.requires.is_empty() && data.ensures.is_empty())
+        || data
+            .requires
+            .iter()
+            .chain(&data.ensures)
+            .chain(&data.modifies)
+            .any(|s| s.trim().is_empty())
+        || data.modifies.iter().collect::<BTreeSet<_>>().len() != data.modifies.len()
+        || data
+            .ordering
+            .as_deref()
+            .is_some_and(|s| !matches!(s, "Relaxed" | "Acquire" | "Release" | "AcqRel" | "SeqCst"))
+    {
+        return Err(Error::Driver("invalid contract metadata".into()));
+    }
+    Ok(Some(data))
+}
+
+// An expansion in imported code can point into an absolute sysroot path.
+// These locations are identities only. Never use them to open files.
+fn observations(value: &Value, files: &[String]) -> Result<()> {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                observations(item, files)?;
+            }
+        }
+        Value::Object(map) if map.contains_key("begin") || map.contains_key("end") => {
+            let src = SourceSpan::deserialize(value)?;
+            coordinates(&src)?;
+            if files.binary_search(&src.begin.file).is_err() {
+                return Err(Error::Driver(
+                    "unbound compiler observation location".into(),
+                ));
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values() {
+                observations(item, files)?;
+            }
+        }
+        _ => (),
+    }
+    Ok(())
+}
+
+fn check_function(f: &RawRustFunction, raw: &RawDriverExtraction) -> Result<()> {
+    let bad = || Error::Driver(format!("malformed definition {}", f.qualified_name));
+    if f.crate_name != raw.crate_name
+        || !valid_name(&f.def_path)
+        || !valid_hash(&f.def_hash)
+        || f.qualified_name != format!("{}::{}", f.crate_name, f.def_path)
+        || raw
+            .source_files
+            .binary_search(&f.source.begin.file)
+            .is_err()
+    {
+        return Err(bad());
+    }
+    span(&f.source)?;
+    if let Some(text) = &f.source_text {
+        let (b, e) = (&f.source.begin, &f.source.end);
+        let lines = text.matches('\n').count();
+        let column = match text.rsplit_once('\n') {
+            Some((_, last)) => 1 + last.chars().count(),
+            None => b.column as usize + text.chars().count(),
+        };
+        if text.len() != (e.offset - b.offset) as usize
+            || b.line as usize + lines != e.line as usize
+            || column != e.column as usize
+        {
+            return Err(bad());
+        }
+    }
+    let mut params = BTreeSet::new();
+    for (index, p) in f.parameters.iter().enumerate() {
+        if !valid_name(&p.id)
+            || !params.insert(&p.id)
+            || (f.projections.is_empty() && p.id != format!("p{index}"))
+        {
+            return Err(bad());
+        }
+        span(&p.source)?;
+        if raw
+            .source_files
+            .binary_search(&p.source.begin.file)
+            .is_err()
+        {
+            return Err(bad());
+        }
+        lowering::ty(&p.ty, raw.pointer_width)?;
+    }
+    lowering::ty(&f.result_type, raw.pointer_width)?;
+    if f.mutable_parameters.iter().any(|id| !params.contains(id)) {
+        return Err(bad());
+    }
+    let mut deps = BTreeSet::new();
+    for d in &f.dependencies {
+        if !valid_hash(&d.def_hash)
+            || !valid_name(&d.callee_path)
+            || !valid_name(&d.crate_name)
+            || !matches!(d.kind.as_str(), "internal" | "external")
+            || !deps.insert(&d.def_hash)
+            || (d.kind == "internal" && d.crate_name != raw.crate_name)
+        {
+            return Err(bad());
+        }
+    }
+    for item in [
+        &f.atomic_event,
+        &f.cursor_split,
+        &f.induction,
+        &f.constructor,
+        &f.guarded_take,
+        &f.effects,
+        &f.preservation,
+        &f.exits,
+        &f.body,
+    ] {
+        if !item.is_null() && !item.is_object() {
+            return Err(bad());
+        }
+        observations(item, &raw.source_files)?;
+    }
+    for item in [&f.synchronization, &f.reader_paths, &f.result_variants] {
+        if !item.is_null() && !item.is_array() {
+            return Err(bad());
+        }
+        observations(item, &raw.source_files)?;
+    }
+    for item in f.projections.iter().chain(&f.cleanups).chain(&f.coroutines) {
+        if !item.is_object() {
+            return Err(bad());
+        }
+        observations(item, &raw.source_files)?;
+    }
+    match f.extraction_status.as_str() {
+        "unsupported"
+            if f.body.is_null()
+                && f.unsupported_reason
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty()) => {}
+        "extracted"
+            if f.body["op"] == "scope"
+                && f.unsupported_reason.is_none()
+                && !f.is_async
+                && !f.is_generic
+                && !f.is_unsafe
+                && f.body["id"] == "m0"
+                && f.body["type"] == f.result_type
+                && SourceSpan::deserialize(&f.body["source"])? == f.source
+                && f.body["statements"]
+                    .as_array()
+                    .is_some_and(|s| s.len() == 1) => {}
+        _ => return Err(bad()),
+    }
+    let mut frames = BTreeSet::new();
+    for frame in &f.coroutines {
+        if !frame["def_hash"]
+            .as_str()
+            .is_some_and(|s| valid_hash(s) && frames.insert(s))
+            || !frame["closures"].is_array()
+            || !frame["blocks"].is_array()
+            || !frame["poll_blocks"].is_array()
+            || !frame["await_locals"].is_array()
+            || !frame["def_path"].as_str().is_some_and(valid_name)
+        {
+            return Err(bad());
+        }
+        span(&SourceSpan::deserialize(&frame["source"])?)?;
+    }
+    Ok(())
+}
+
+/// Parse one ordinary (non-coverage) pinned compiler receipt. A definition
+/// remains in the inventory even if no shared IR can represent its behavior.
+pub fn parse_driver_output(
+    raw_json: &str,
+    expected_nonce: &str,
+    profile: &str,
+) -> Result<RustExtractionReport> {
+    let extraction: RawDriverExtraction = serde_json::from_str(raw_json)?;
+    check_envelope(&extraction, expected_nonce, profile)?;
+    let receipt_sha256 = sha256_bytes(raw_json.as_bytes());
+    let mut seen_paths = BTreeSet::new();
+    let mut seen_hashes = BTreeSet::new();
+    let mut units = Vec::with_capacity(extraction.functions.len());
+    for (function_index, f) in extraction.functions.iter().enumerate() {
+        check_function(f, &extraction)?;
+        if f.def_hash.split('-').next() != extraction.functions[0].def_hash.split('-').next() {
+            return Err(Error::Driver(format!(
+                "wrong rustc crate hash for {}",
+                f.qualified_name
+            )));
+        }
+        if !seen_paths.insert(&f.def_path) || !seen_hashes.insert(&f.def_hash) {
+            return Err(Error::Driver(format!(
+                "duplicate rustc definition {}",
+                f.qualified_name
+            )));
+        }
+        let id = format!(
+            "rustc:{}",
+            canonical_json_sha256(
+                &json!({"crate_name":f.crate_name,"def_path":f.def_path,"def_hash":f.def_hash})
+            )?
+        );
+        let annotation = metadata(&f.contract_docs)?;
+        let source_sha256 = f
+            .source_text
+            .as_ref()
+            .map(|text| sha256_bytes(text.as_bytes()));
+        let translation = lowering::translate(
+            f,
+            &id,
+            source_sha256.as_deref(),
+            annotation.as_ref(),
+            profile,
+            &receipt_sha256,
+            extraction.pointer_width,
+        )?;
+        units.push(RustDefinition {
+            function_index,
+            id,
+            source_sha256,
+            annotation,
+            translation,
+        });
+    }
+    let kind = "rust-driver-extraction".to_owned();
+    let proof_status = ProofStatus::Unproved;
+    let fingerprint =
+        canonical_json_sha256(&(1, &kind, profile, proof_status, &receipt_sha256, &units))?;
+    Ok(RustExtractionReport {
+        schema_version: 1,
+        kind,
+        profile: profile.into(),
+        proof_status,
+        receipt_sha256,
+        extraction,
+        units,
+        fingerprint,
+    })
+}

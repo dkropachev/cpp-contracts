@@ -1,5 +1,5 @@
 use contracts_frontend_rust::{
-    build_driver_plan, build_equivalence_justification, enumerate_requests, parse_driver_output,
+    build_driver_plan, build_equivalence_justification, enumerate_requests,
     partition_feature_space, validate_equivalence_justification, ArithmeticDomain, DriverConfig,
     ExprDomain, FeatureMemberEvidence, FeatureRequest, FeatureSpace, OutcomeKind, OverflowMode,
     PackageFeatureSpec, PinnedDriver, SharedContract, SharedExpr, SharedLanguage, SharedParameter,
@@ -63,7 +63,9 @@ fn sample_valid_unit(lang: SharedLanguage) -> SharedVerificationUnit {
         qualified_name: "demo::wrapping_add".to_string(),
         profile: "release".to_string(),
         source: sample_span(),
-        source_sha256: sha256_bytes(b"fn wrapping_add(a: u32, b: u32) -> u32 { a.wrapping_add(b) }"),
+        source_sha256: sha256_bytes(
+            b"fn wrapping_add(a: u32, b: u32) -> u32 { a.wrapping_add(b) }",
+        ),
         parameters: vec![
             SharedParameter {
                 name: "a".to_string(),
@@ -149,12 +151,23 @@ fn shared_ir_positive_roundtrip_and_negative_controls_fail_closed() {
 
     // Negative 6: progress.discharged_by_safety == true rejected
     let mut bad_progress = rust_unit.clone();
-    bad_progress.contract.progress.as_mut().unwrap().discharged_by_safety = true;
+    bad_progress
+        .contract
+        .progress
+        .as_mut()
+        .unwrap()
+        .discharged_by_safety = true;
     assert!(bad_progress.seal().is_err());
 
     // Negative 7: conditional progress with empty premises rejected
     let mut empty_premises = rust_unit.clone();
-    empty_premises.contract.progress.as_mut().unwrap().premises.clear();
+    empty_premises
+        .contract
+        .progress
+        .as_mut()
+        .unwrap()
+        .premises
+        .clear();
     assert!(empty_premises.seal().is_err());
 
     // Negative 8: tampered fingerprint rejected
@@ -169,7 +182,7 @@ fn shared_ir_positive_roundtrip_and_negative_controls_fail_closed() {
 }
 
 #[test]
-fn pinned_driver_sha256_symlink_plan_and_output_parsing() {
+fn pinned_driver_sha256_symlink_and_plan() {
     let tmp = TempDir::new().unwrap();
     let driver_bin = tmp.path().join("cpp-contracts-rustc-driver");
     fs::write(&driver_bin, b"fake-driver-binary-v1").unwrap();
@@ -193,7 +206,11 @@ fn pinned_driver_sha256_symlink_plan_and_output_parsing() {
 
     // Build deterministic Cargo invocation plan
     let manifest = tmp.path().join("Cargo.toml");
-    fs::write(&manifest, "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(
+        &manifest,
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
     let cfg = DriverConfig {
         manifest_path: manifest,
         packages: vec!["demo-core".to_string()],
@@ -209,7 +226,10 @@ fn pinned_driver_sha256_symlink_plan_and_output_parsing() {
     assert!(plan.args.contains(&"+nightly-2026-08-20".to_string()));
     assert!(plan.args.contains(&"--no-default-features".to_string()));
     assert!(plan.args.contains(&"--features".to_string()));
-    assert_eq!(plan.env.get("CARGO_INCREMENTAL").map(String::as_str), Some("0"));
+    assert_eq!(
+        plan.env.get("CARGO_INCREMENTAL").map(String::as_str),
+        Some("0")
+    );
     assert_eq!(
         plan.env
             .get("CPP_CONTRACTS_RUST_EXTRACT_NONCE")
@@ -222,57 +242,6 @@ fn pinned_driver_sha256_symlink_plan_and_output_parsing() {
             .map(String::as_str),
         Some("demo_core")
     );
-
-    // Positive driver JSON parsing
-    let src_sha = sha256_bytes(b"pub fn inc(x: u32) -> u32 { x.wrapping_add(1) }");
-    let raw_json = json!({
-        "driver_version": "0.1.0",
-        "crate_name": "demo_core",
-        "mir_stage": "mir_drops_elaborated_and_const_checked",
-        "nonce": "nonce-42",
-        "rustc_args": ["--crate-name", "demo_core"],
-        "functions": [{
-            "def_path": "demo_core::inc",
-            "file": "src/lib.rs",
-            "line": 1,
-            "column": 1,
-            "offset": 0,
-            "source_sha256": src_sha,
-            "parameters": [{
-                "name": "x",
-                "type": {"kind": "integer", "bits": 32, "signed": false, "source_type": "u32"},
-                "source_type": "u32"
-            }],
-            "return_type": {"kind": "integer", "bits": 32, "signed": false, "source_type": "u32"},
-            "annotation_status": "ready",
-            "requires": ["true"],
-            "ensures": ["result == x.wrapping_add(1)"],
-            "progress": {
-                "outcome": "conditional",
-                "discharged_by_safety": false,
-                "premises": ["tokio-executor-polls-ready-tasks"]
-            }
-        }]
-    });
-
-    let report = parse_driver_output(&raw_json.to_string(), "nonce-42", "dev").unwrap();
-    assert_eq!(report.proof_status, ProofStatus::Unproved);
-    assert_eq!(report.units.len(), 1);
-    assert_eq!(report.units[0].contract.annotation_status, AnnotationStatus::Ready);
-    assert_eq!(report.units[0].contract.proof_status, ProofStatus::Unproved);
-
-    // Negative 3: warm-cache nonce mismatch fails closed
-    assert!(parse_driver_output(&raw_json.to_string(), "wrong-nonce", "dev").is_err());
-
-    // Negative 4: driver claiming annotation_status="proved" fails closed
-    let mut bad_status = raw_json.clone();
-    bad_status["functions"][0]["annotation_status"] = json!("proved");
-    assert!(parse_driver_output(&bad_status.to_string(), "nonce-42", "dev").is_err());
-
-    // Negative 5: driver claiming discharged_by_safety=true fails closed
-    let mut bad_safety = raw_json.clone();
-    bad_safety["functions"][0]["progress"]["discharged_by_safety"] = json!(true);
-    assert!(parse_driver_output(&bad_safety.to_string(), "nonce-42", "dev").is_err());
 }
 
 fn build_test_feature_space() -> FeatureSpace {
@@ -321,7 +290,7 @@ fn feature_185_partition_and_equivalence_justification_positive_and_negative() {
     // Stable axes: driver-core/default, driver-core/full, driver-core/std, driver-tls/openssl (4 axes)
     assert_eq!(space.axes.len(), 4);
     assert_eq!(space.requests, 1 << 5); // 32 raw requests (defaults={false,true} x 2^4)
-    // driver-tls/openssl is an external switch (`dep:openssl-sys`).
+                                        // driver-tls/openssl is an external switch (`dep:openssl-sys`).
     assert_eq!(space.external_axes, vec!["driver-tls/openssl".to_string()]);
 
     let all_reqs = enumerate_requests(&space, false);
@@ -373,8 +342,7 @@ fn feature_185_partition_and_equivalence_justification_positive_and_negative() {
     }
 
     // Positive: complete equivalence justification validates cleanly with require_complete=true
-    let justification =
-        build_equivalence_justification(&space, "release", &evidence).unwrap();
+    let justification = build_equivalence_justification(&space, "release", &evidence).unwrap();
     assert_eq!(justification.examined_requests, 32);
     assert_eq!(justification.unexamined_requests, 0);
     assert!(justification.unexamined_axes.is_empty());
@@ -408,13 +376,19 @@ fn feature_185_partition_and_equivalence_justification_positive_and_negative() {
     // Negative 3: mismatched artifact digest against retained justification fails closed!
     let mut tampered_ev = evidence.clone();
     tampered_ev[0].lowered_artifact_digest = sha256_bytes(b"different-binary");
-    assert!(validate_equivalence_justification(&justification, &space, &tampered_ev, true).is_err());
+    assert!(
+        validate_equivalence_justification(&justification, &space, &tampered_ev, true).is_err()
+    );
 
     // Negative 4: unexamined feature axis / incomplete coverage fails closed when require_complete=true!
     let partial_ev: Vec<FeatureMemberEvidence> = evidence
         .iter()
-        .filter(|e| !e.request.features.contains(&"driver-tls/openssl".to_string())
-            && !e.request.features.contains(&"driver-core/full".to_string()))
+        .filter(|e| {
+            !e.request
+                .features
+                .contains(&"driver-tls/openssl".to_string())
+                && !e.request.features.contains(&"driver-core/full".to_string())
+        })
         .cloned()
         .collect();
     let partial_just = build_equivalence_justification(&space, "release", &partial_ev).unwrap();
@@ -510,14 +484,17 @@ fn review_cycle1_serde_deserialization_driver_hardening_div_guards_and_feature_c
         unguarded_div.clone().seal().is_err(),
         "unguarded '/' with OverflowMode::NotApplicable must fail closed"
     );
-    if let Some(SharedExpr::Binary { ref mut requires, .. }) = unguarded_div.body {
+    if let Some(SharedExpr::Binary {
+        ref mut requires, ..
+    }) = unguarded_div.body
+    {
         requires.push("nonzero-divisor".to_string());
     }
     unguarded_div
         .seal()
         .expect("guarded '/' with nonzero-divisor must pass");
 
-    // Finding #4: Cryptographic random nonces, driver argument validation, symlink rejection, duplicate def_path!
+    // Finding #4: Cryptographic random nonces, driver argument validation, symlink rejection.
     let n1 = contracts_frontend_rust::generate_random_nonce().unwrap();
     let n2 = contracts_frontend_rust::generate_random_nonce().unwrap();
     assert_eq!(n1.len(), 32);
@@ -528,7 +505,11 @@ fn review_cycle1_serde_deserialization_driver_hardening_div_guards_and_feature_c
     fs::write(&driver_bin, b"driver-bytes").unwrap();
     let pinned = PinnedDriver::locate_and_pin(&driver_bin, None).unwrap();
     let manifest = tmp.path().join("Cargo.toml");
-    fs::write(&manifest, "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n").unwrap();
+    fs::write(
+        &manifest,
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
 
     // Leading `-` in package name rejected
     let bad_pkg_cfg = DriverConfig {
@@ -541,7 +522,13 @@ fn review_cycle1_serde_deserialization_driver_hardening_div_guards_and_feature_c
         target_dir: tmp.path().join("target"),
         coverage_mode: false,
     };
-    assert!(build_driver_plan(&bad_pkg_cfg, pinned.clone(), tmp.path().join("out.json"), "n").is_err());
+    assert!(build_driver_plan(
+        &bad_pkg_cfg,
+        pinned.clone(),
+        tmp.path().join("out.json"),
+        "n"
+    )
+    .is_err());
 
     // Symlinked target_dir / output_path rejected
     #[cfg(unix)]
@@ -560,7 +547,9 @@ fn review_cycle1_serde_deserialization_driver_hardening_div_guards_and_feature_c
             target_dir: sym_target,
             coverage_mode: false,
         };
-        assert!(build_driver_plan(&sym_cfg, pinned.clone(), tmp.path().join("out.json"), "n").is_err());
+        assert!(
+            build_driver_plan(&sym_cfg, pinned.clone(), tmp.path().join("out.json"), "n").is_err()
+        );
 
         let sym_out = tmp.path().join("sym_out.json");
         symlink(tmp.path().join("other.json"), &sym_out).unwrap();
@@ -576,32 +565,6 @@ fn review_cycle1_serde_deserialization_driver_hardening_div_guards_and_feature_c
         };
         assert!(build_driver_plan(&ok_cfg, pinned, sym_out, "n").is_err());
     }
-
-    // Duplicate def_path in parse_driver_output fails closed
-    let src_sha = sha256_bytes(b"pub fn dup() {}");
-    let dup_json = json!({
-        "driver_version": "0.1.0",
-        "crate_name": "demo",
-        "mir_stage": "mir_drops_elaborated_and_const_checked",
-        "nonce": "n1",
-        "functions": [
-            {
-                "def_path": "demo::dup",
-                "file": "src/lib.rs",
-                "line": 1,
-                "source_sha256": src_sha,
-                "return_type": {"kind": "unit"}
-            },
-            {
-                "def_path": "demo::dup",
-                "file": "src/lib.rs",
-                "line": 5,
-                "source_sha256": src_sha,
-                "return_type": {"kind": "unit"}
-            }
-        ]
-    });
-    assert!(parse_driver_output(&dup_json.to_string(), "n1", "dev").is_err());
 
     // Finding #11: Symlinked Cargo.lock fails closed in FeatureSpace::from_cargo_manifest,
     // and cross-member feature_only_symbols inconsistencies/omissions fail closed!

@@ -1,0 +1,356 @@
+use contracts_frontend_rust::{
+    build_driver_plan, execute_driver_plan, parse_driver_output, DriverConfig, PinnedDriver,
+    RustExtractionReport, SharedExpr, Translation,
+};
+use contracts_schema::{sha256_bytes, AnnotationStatus, ProofStatus};
+use serde_json::{json, Value};
+use std::{env, fs, path::PathBuf, process::Command};
+
+// Captured from the pinned driver. Only the machine-local sysroot prefix
+// and indentation have changed. The live test regenerates this input.
+const RECEIPT: &str = include_str!("fixtures/driver.json");
+const NONCE: &str = "receipt-test";
+
+fn parse(raw: &str) -> RustExtractionReport {
+    parse_driver_output(raw, NONCE, "dev").unwrap()
+}
+
+fn fixture() -> Value {
+    serde_json::from_str(RECEIPT).unwrap()
+}
+
+#[test]
+fn real_driver_extracts_evidence_without_proof_credit() {
+    let report = parse(RECEIPT);
+    assert_eq!(report.proof_status, ProofStatus::Unproved);
+    assert_eq!(report.units.len(), 2);
+    assert_eq!(report.receipt_sha256, sha256_bytes(RECEIPT.as_bytes()));
+    assert_eq!(serde_json::to_value(&report.extraction).unwrap(), fixture());
+    let Translation::Shared { unit } = &report.units[0].translation else {
+        panic!("identity must lower")
+    };
+    assert_eq!(unit.contract.annotation_status, AnnotationStatus::Ready);
+    assert_eq!(unit.contract.proof_status, ProofStatus::Unproved);
+    assert_eq!(unit.contract.ensures, ["(result == x)"]);
+    assert!(unit.contract.progress.is_none());
+    assert!(matches!(&unit.body,Some(SharedExpr::Parameter{name,..}) if name=="x"));
+    assert_eq!(
+        unit.source_sha256,
+        sha256_bytes(b"pub fn identity(x: u32) -> u32 { x }")
+    );
+    unit.validate().unwrap();
+    let Translation::Unsupported { reason } = &report.units[1].translation else {
+        panic!("generic body cannot lower")
+    };
+    assert!(reason.contains("generic"));
+    assert!(report.extraction.functions[1].is_generic);
+}
+
+#[test]
+fn rejects_stale_invocations_and_malformed_definitions() {
+    assert!(parse_driver_output(RECEIPT, "stale", "dev").is_err());
+    assert!(parse_driver_output(RECEIPT, NONCE, "").is_err());
+    let mut missing = fixture();
+    missing["functions"][1]
+        .as_object_mut()
+        .unwrap()
+        .remove("body");
+    assert!(parse_driver_output(&missing.to_string(), NONCE, "dev").is_err());
+    for (path, value) in [
+        ("/schema_version", json!(2)),
+        ("/kind", json!("rust-driver-extraction")),
+        ("/mir_stage", json!("optimized_mir")),
+        ("/driver_version", json!("999.0")),
+        ("/pointer_width", json!(32)),
+        ("/rustc_args/1", json!("other")),
+        ("/features", json!(["extra"])),
+        ("/functions/0/parameters/0/id", json!("x")),
+        ("/functions/0/crate_name", json!("other")),
+        ("/functions/0/qualified_name", json!("unbound")),
+        ("/functions/0/def_hash", json!("invalid")),
+        ("/functions/0/body", Value::Null),
+        ("/functions/0/effects", json!("unknown")),
+        (
+            "/functions/0/body/statements/0/source/end/file",
+            json!("src/missing.rs"),
+        ),
+        (
+            "/functions/0/parameters/0/source/begin/file",
+            json!("src/missing.rs"),
+        ),
+        ("/functions/1/def_hash", json!("123-456")),
+        ("/functions/0/source/begin/file", json!("../src/lib.rs")),
+        ("/functions/0/source/end/offset", json!(0)),
+        ("/functions/0/source/begin/line", json!(0)),
+        ("/functions/0/parameters/0/type/bits", json!(31)),
+        (
+            "/functions/0/body/statements/0/value/parameter",
+            json!("p7"),
+        ),
+        ("/functions/0/contract_docs/0", json!("cpp-contracts:v1:!!")),
+        ("/functions/1/unsupported_reason", Value::Null),
+    ] {
+        let mut raw = fixture();
+        *raw.pointer_mut(path).unwrap() = value;
+        assert!(
+            parse_driver_output(&raw.to_string(), NONCE, "dev").is_err(),
+            "accepted {path}"
+        );
+    }
+    for field in [
+        "annotation_status",
+        "progress",
+        "proof_status",
+        "future_schema",
+    ] {
+        let mut raw = fixture();
+        raw["functions"][0][field] = json!("proved");
+        assert!(
+            parse_driver_output(&raw.to_string(), NONCE, "dev").is_err(),
+            "accepted {field}"
+        );
+    }
+    let mut raw = fixture();
+    raw["functions"][1] = raw["functions"][0].clone();
+    assert!(parse_driver_output(&raw.to_string(), NONCE, "dev")
+        .unwrap_err()
+        .to_string()
+        .contains("duplicate"));
+}
+
+#[test]
+fn only_resolved_typed_predicates_are_ready() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    for (clause, ready) in [
+        ("((result == x) && ((x & 1) <= 1))", true),
+        ("(result == x.wrapping_add(1))", true),
+        ("(result == x.wrapping_add(true))", false),
+        ("(result == 4294967296)", false),
+        ("(result == 1u16)", false),
+        ("(result && true)", false),
+    ] {
+        let mut raw = fixture();
+        let doc = STANDARD.encode(
+            json!({"schema_version":1,"macro_version":"0.1.0","requires":[],
+            "ensures":[clause],"modifies":[]})
+            .to_string(),
+        );
+        raw["functions"][0]["contract_docs"] = json!([format!("cpp-contracts:v1:{doc}")]);
+        let report = parse(&raw.to_string());
+        assert_eq!(
+            report.units[0].annotation.as_ref().unwrap().ensures,
+            [clause]
+        );
+        match &report.units[0].translation {
+            Translation::Shared { unit } => {
+                assert!(ready, "{clause}");
+                assert_eq!(unit.contract.annotation_status, AnnotationStatus::Ready);
+                assert_eq!(unit.contract.proof_status, ProofStatus::Unproved);
+            }
+            Translation::Unsupported { .. } => assert!(!ready, "{clause}"),
+        }
+    }
+}
+
+#[test]
+fn retains_unresolved_annotations_and_binds_the_full_receipt() {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let mut raw = fixture();
+    let before = parse(&raw.to_string());
+    raw["functions"][0]["contract_docs"] = json!([]);
+    let pending = parse(&raw.to_string());
+    let Translation::Shared { unit } = &pending.units[0].translation else {
+        panic!()
+    };
+    assert_eq!(unit.contract.annotation_status, AnnotationStatus::Pending);
+    assert_ne!(before.fingerprint, pending.fingerprint);
+    let doc = STANDARD.encode(
+        json!({"schema_version":1,"macro_version":"0.1.0","requires":[],
+        "ensures":["unknown(x)"],"modifies":[]})
+        .to_string(),
+    );
+    raw["functions"][0]["contract_docs"] = json!([format!("cpp-contracts:v1:{doc}")]);
+    let unresolved = parse(&raw.to_string());
+    assert!(matches!(
+        unresolved.units[0].translation,
+        Translation::Unsupported { .. }
+    ));
+    assert_eq!(
+        unresolved.units[0].annotation.as_ref().unwrap().ensures,
+        ["unknown(x)"]
+    );
+    let mut raw = fixture();
+    raw["functions"][1]["source_text"] = json!("pub fn generic<T>(x: T) -> T { y }");
+    let changed = parse(&raw.to_string());
+    assert_ne!(
+        before.units[1].source_sha256,
+        changed.units[1].source_sha256
+    );
+    assert_ne!(before.fingerprint, changed.fingerprint);
+    let Translation::Shared { unit } = &changed.units[0].translation else {
+        panic!()
+    };
+    assert_eq!(
+        unit.lifetime_extensions["rustc_receipt_sha256"],
+        changed.receipt_sha256
+    );
+}
+
+#[test]
+#[cfg(unix)]
+fn ordinary_extraction_binds_cargo_selection_to_one_receipt() {
+    let temp = tempfile::tempdir().unwrap();
+    let manifest = temp.path().join("Cargo.toml");
+    fs::write(
+        &manifest,
+        "[package]\nname = \"other\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    let pinned = PinnedDriver::locate_and_pin(&manifest, None).unwrap();
+    let cfg = DriverConfig {
+        manifest_path: manifest,
+        packages: vec!["other".into()],
+        profile: "dev".into(),
+        features: vec![],
+        no_default_features: false,
+        toolchain: None,
+        target_dir: temp.path().join("target"),
+        coverage_mode: false,
+    };
+    let output = temp.path().join("out.json");
+    let build =
+        |config: &DriverConfig| build_driver_plan(config, pinned.clone(), output.clone(), NONCE);
+    assert!(build(&DriverConfig {
+        packages: vec!["a".into(), "b".into()],
+        ..cfg.clone()
+    })
+    .is_err());
+    assert!(build(&DriverConfig {
+        packages: vec!["a,b".into()],
+        ..cfg.clone()
+    })
+    .is_err());
+    assert!(build(&DriverConfig {
+        coverage_mode: true,
+        ..cfg.clone()
+    })
+    .is_err());
+    let mut plan = build(&cfg).unwrap();
+    // Substitute a fixed compiler response so its nonce matches but its crate does not.
+    plan.program = "sh".into();
+    plan.args.splice(
+        ..0,
+        [
+            "-c".into(),
+            r#"cp "$INPUT" "$CPP_CONTRACTS_RUST_EXTRACT_OUT""#.into(),
+        ],
+    );
+    plan.env.insert(
+        "INPUT".into(),
+        concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/driver.json").into(),
+    );
+    assert!(execute_driver_plan(&plan, "release").is_err());
+    assert!(!output.exists());
+    let mut wrong = plan.clone();
+    wrong.env.insert(
+        "CPP_CONTRACTS_RUST_TARGET_CRATE".into(),
+        "receipt_demo".into(),
+    );
+    assert!(execute_driver_plan(&wrong, "dev").is_err());
+    assert!(!output.exists());
+    assert!(execute_driver_plan(&plan, "dev")
+        .unwrap_err()
+        .to_string()
+        .contains("driver returned receipt_demo instead of other"));
+}
+
+#[test]
+#[ignore = "set RUSTC_RECEIPT_DRIVER to the pinned driver executable"]
+fn real_cargo_wrapper() {
+    let bin = PathBuf::from(env::var_os("RUSTC_RECEIPT_DRIVER").unwrap())
+        .canonicalize()
+        .unwrap();
+    let pinned = PinnedDriver::locate_and_pin(&bin, None).unwrap();
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    fs::create_dir(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname=\"receipt-demo\"\nversion=\"0.1.0\"\nedition=\"2021\"\n",
+    )
+    .unwrap();
+    let doc = fixture()["functions"][0]["contract_docs"][0]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    fs::write(root.join("src/lib.rs"),format!("#[doc = \"{doc}\"]\npub fn identity(x: u32) -> u32 {{ x }}\npub fn generic<T>(x: T) -> T {{ x }}\npub async fn waiter() {{ std::future::pending::<()>().await }}\npub fn wrapping(x:u32) -> u32 {{ x.wrapping_add(1) }}\npub fn checked(x:u32) -> u32 {{ x+1 }}\npub fn largest() -> u128 {{ u128::MAX }}\n")).unwrap();
+    assert!(Command::new("cargo")
+        .current_dir(root)
+        .args(["generate-lockfile", "--offline"])
+        .status()
+        .unwrap()
+        .success());
+    let cfg = DriverConfig {
+        manifest_path: root.join("Cargo.toml"),
+        packages: vec!["receipt-demo".into()],
+        profile: "dev".into(),
+        features: vec![],
+        no_default_features: false,
+        toolchain: Some("nightly-2026-08-20".into()),
+        target_dir: root.join("target"),
+        coverage_mode: false,
+    };
+    let plan = build_driver_plan(&cfg, pinned, root.join("result.json"), NONCE).unwrap();
+    let report = execute_driver_plan(&plan, "dev").unwrap();
+    assert_eq!(report.units.len(), 6);
+    for row in &report.units {
+        let f = &report.extraction.functions[row.function_index];
+        match (f.def_path.as_str(), &row.translation) {
+            ("identity", Translation::Shared { unit }) => {
+                assert_eq!(unit.contract.annotation_status, AnnotationStatus::Ready)
+            }
+            ("wrapping", Translation::Shared { unit }) => {
+                assert!(matches!(&unit.body, Some(SharedExpr::Binary { .. })))
+            }
+            ("largest", Translation::Shared { unit }) => assert!(
+                matches!(&unit.body,Some(SharedExpr::Literal{value,..}) if value.as_number().and_then(|n|n.as_u128())==Some(u128::MAX))
+            ),
+            ("generic" | "checked", Translation::Unsupported { .. }) => (),
+            ("waiter", Translation::Unsupported { .. }) => assert!(!f.coroutines.is_empty()),
+            (path, other) => panic!("unexpected {path}: {other:?}"),
+        }
+    }
+}
+
+#[test]
+#[ignore = "set SCYLLA_RECEIPTS to the three retained compiler output directories"]
+fn observed_scylla_snapshot() {
+    let dir = PathBuf::from(env::var_os("SCYLLA_RECEIPTS").unwrap());
+    for (pkg, total, expected) in [
+        ("scylla", 1949, 6),
+        ("scylla-cql", 253, 0),
+        ("scylla-cql-core", 1191, 2),
+    ] {
+        let raw = fs::read_to_string(dir.join(pkg).join("extraction.json")).unwrap();
+        let data: Value = serde_json::from_str(&raw).unwrap();
+        let report = parse_driver_output(&raw, data["nonce"].as_str().unwrap(), "dev").unwrap();
+        assert_eq!(report.units.len(), total);
+        assert_eq!(report.extraction.functions.len(), total);
+        let mut shared = 0;
+        for (i, row) in report.units.iter().enumerate() {
+            assert_eq!(row.function_index, i);
+            let f = &report.extraction.functions[i];
+            assert_eq!(serde_json::to_value(f).unwrap(), data["functions"][i]);
+            if let Translation::Shared { unit } = &row.translation {
+                unit.validate().unwrap();
+                assert_eq!(unit.contract.proof_status, ProofStatus::Unproved);
+                let encoded = serde_json::to_string(unit).unwrap();
+                serde_json::from_str::<contracts_frontend_rust::SharedVerificationUnit>(&encoded)
+                    .unwrap();
+                shared += 1;
+            }
+        }
+        assert_eq!(shared, expected, "{pkg}");
+        eprintln!("{pkg}: {total} definitions, {shared} shared IR units");
+    }
+}

@@ -49,6 +49,81 @@ units. The source text is read from rustc’s source map. Reports retain its
 digest. When a target directory already exists without Cargo's cache tag,
 the extractor uses a dedicated `cpp-contracts-target` child for its builds.
 
+## Inventory a Cargo workspace with the native CLI
+
+Build the pinned helper and run the CLI from the verifier checkout.
+Set `PROJECT` to the absolute path of a prepared Cargo workspace with
+a lockfile and a Rust `contracts.toml`.
+
+```sh
+cargo +nightly-2026-08-20 build --locked --manifest-path rust/driver/Cargo.toml
+cargo +stable run --locked --manifest-path rust/Cargo.toml -p contracts-cli -- \
+  --root "$PROJECT" --container never inventory --all-profiles --format json \
+  --driver "$PWD/rust/driver/target/debug/cpp-contracts-rustc-driver"
+```
+
+The CLI runs one compiler invocation per selected ordinary library and
+profile. Each has an independent Cargo target directory and a fresh nonce.
+Follow `profiles[].driver_extractions` in `inventory.json` to the sealed
+package reports. The counts include unsupported definitions. A library
+whose crate name differs from its package name after replacing hyphens
+with underscores needs a separate target mapping.
+
+The source roots select packages by their Cargo target files. The ordinary
+wrapper skips proc macros and build scripts. The inventory lists unobserved
+target files inside those roots. The generic feature space includes unstable
+features. The Scylla proof job selects its own stable request domain and
+checks additional compiler observations. See [Scylla jobs](rust-scylla.md).
+
+## Native Rust receipt parser
+
+`contracts_frontend_rust::parse_driver_output` reads an ordinary
+`rust-mir-extraction` v1 receipt from driver 0.1.0 at the pinned MIR stage.
+It checks the expected nonce, crate identity, compiler configuration,
+definition identities, source locations and contract encoding.
+`execute_driver_plan` additionally checks the wrapper digest, the requested
+Cargo profile and the returned target crate. An ordinary invocation selects
+one library package per file, with hyphens in the package name mapped to
+underscores in the crate name. Workspace coverage has a separate format.
+When replaying saved receipts directly, supply the profile from the invocation
+record. The compiler receipt carries optimization flags but no Cargo profile name.
+
+The report keeps the compiler records in `extraction`. Each entry in `units`
+points to one record by `function_index` and retains any decoded annotation.
+The receipt digest covers the original JSON bytes, including the compiler
+arguments, source file list, dependencies and coroutine observations. A source
+digest covers the function text when rustc supplied it. The parser never reads
+paths from a receipt. To check freshness against a checkout, regenerate the
+receipt with a fresh nonce.
+
+Only `Translation::Shared` carries a shared verification unit. The native
+translator handles pure scalar returns and branches over booleans and machine
+integers, including typed literals, comparisons, integer casts, wrapping
+arithmetic, bit operations and masked shifts. It accepts simple typed predicates
+over parameters and the result, including nested comparisons and bitwise
+expressions. A missing annotation stays pending. A resolved annotation can
+be ready for verification. **All extracted units remain unproved.**
+
+`Translation::Unsupported` gives a reason for each remaining definition.
+Examples include missing source text, generic or async bodies, assertions,
+calls, projected or mutable parameters, cleanup, effects and unresolved
+annotations. Their compiler observations remain available for subsequent
+translation. The broader backend capabilities below describe the specialized
+extractor and proof path.
+
+The regular frontend tests use a small captured receipt. To also run the
+pinned wrapper on a temporary crate and check the three observed Scylla
+snapshots, set `SCYLLA_RECEIPTS` to the directory containing
+`{scylla,scylla-cql,scylla-cql-core}/extraction.json`. On Linux, run the
+following commands from the repository root after building the pinned driver.
+
+```sh
+export RUSTC_RECEIPT_DRIVER="$PWD/rust/driver/target/debug/cpp-contracts-rustc-driver"
+export LD_LIBRARY_PATH="$(rustc +nightly-2026-08-20 --print sysroot)/lib:${LD_LIBRARY_PATH:-}"
+cargo +stable test --manifest-path rust/Cargo.toml --locked --release \
+  -p contracts-frontend-rust --test receipts -- --include-ignored
+```
+
 ## Supported Subset and Explicit Refusals
 
 - The scalar backend accepts signed and unsigned integer parameters and results
