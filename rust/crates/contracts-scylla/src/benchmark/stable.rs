@@ -12,7 +12,7 @@ use std::{
     time::Instant,
 };
 
-const ORDER: [bool; 4] = [true, false, false, true];
+pub(super) const ORDER: [bool; 4] = [true, false, false, true];
 
 #[derive(Default)]
 struct Annotations {

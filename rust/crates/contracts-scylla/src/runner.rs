@@ -110,6 +110,11 @@ impl Checkout<'_> {
             Task::Cluster => {
                 cmd.args(["make", "up"]);
             }
+            Task::Loaded => {
+                cmd.arg(&exe)
+                    .args(["scylla", "loaded", "build/check/loaded", "--verifier"])
+                    .arg(self.verifier);
+            }
             Task::Benchmark => {
                 cmd.arg(&exe)
                     .arg("scylla")
@@ -165,8 +170,8 @@ pub fn reconstruct(driver: &Path, job: &str, binding: &Value) -> Result<Value> {
     let rev = binding["driver"].as_str().ok_or("no driver revision")?;
     match job {
         "runtime" => runtime::runtime_selection(&driver.join("build/logs")),
-        "loaded" => io::read(&root.join("loaded/matrix.json")),
-        "benchmark" => io::read(&root.join("benchmark.json")),
+        "loaded" => replay::loaded::reconstruct(&root.join("loaded"), binding),
+        "benchmark" => crate::benchmark::reconstruct(&root, rev),
         "matrix" => {
             let mut selection = features::summarize(driver, &root, rev)?;
             selection["request_replay"] = replay::request_summary(&root, binding)?;

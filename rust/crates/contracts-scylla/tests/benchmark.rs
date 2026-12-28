@@ -1,7 +1,7 @@
 //! Reconstruct phase reports without running costly proofs or timed samples.
 
 use contracts_scylla::{
-    benchmark::{phase_summary, run},
+    benchmark::{phase_summary, reconstruct, run},
     canonical_digest, io,
 };
 use serde_json::{json, Value};
@@ -228,4 +228,20 @@ fn retained() {
         let metrics = phase_summary(&root, revision, phase).unwrap();
         assert_eq!(metrics, receipt["phases"][phase]);
     }
+}
+
+#[test]
+fn summary_must_match_every_independently_read_phase() {
+    let tmp = tempdir().unwrap();
+    let root = tmp.path();
+    let mut summary = json!({"phases":{}});
+    for phase in ["cold", "warm", "edit", "reference"] {
+        trial(root, phase);
+        summary["phases"][phase] = phase_summary(root, "rev", phase).unwrap();
+    }
+    io::save(&root.join("benchmark.json"), &summary).unwrap();
+    assert_eq!(reconstruct(root, "rev").unwrap(), summary);
+    summary["phases"]["edit"]["rechecked"] = json!([]);
+    io::save(&root.join("benchmark.json"), &summary).unwrap();
+    assert!(reconstruct(root, "rev").is_err());
 }

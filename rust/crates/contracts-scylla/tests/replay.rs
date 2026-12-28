@@ -157,8 +157,8 @@ fn loaded_totals_and_authority_cannot_expand_or_drop_a_profile() {
 
 #[test]
 fn benchmark_requires_both_incremental_checks_and_runtime_samples() {
-    let observed = json!({"warm_matches_cold":true, "edit_matches_fresh_verification":true,
-        "stable":{"runtime":{"calls_per_sample":20_000_000}}});
+    let observed: Value =
+        serde_json::from_str(include_str!("fixtures/replay/benchmark.json")).unwrap();
     validate_benchmark(&observed).unwrap();
     for key in [
         "warm_matches_cold",
@@ -173,5 +173,41 @@ fn benchmark_requires_both_incremental_checks_and_runtime_samples() {
         let mut bad = observed.clone();
         bad["stable"]["runtime"]["calls_per_sample"] = value;
         assert!(validate_benchmark(&bad).is_err());
+    }
+}
+
+#[test]
+fn changed_loaded_packages_and_conditions_are_rejected() {
+    let fixture = loaded();
+    let matrix = &fixture["selected"];
+    let identity = &fixture["binding"];
+    validate_loaded(matrix, identity).unwrap();
+    let key = matrix["builds"].as_object().unwrap().keys().next().unwrap();
+    for field in [
+        "dynamic",
+        "runtime_obligations",
+        "premises",
+        "instances",
+        "checked",
+    ] {
+        let mut changed = matrix.clone();
+        changed["builds"][key]["primed"]["cells"][1][field] = Value::Null;
+        assert!(validate_loaded(&changed, identity).is_err(), "{field}");
+    }
+    let mut changed = matrix.clone();
+    for stage in ["empty", "primed"] {
+        changed["builds"][key][stage]["cells"][0]["premises"][0] =
+            serde_json::json!("different premise");
+    }
+    assert!(validate_loaded(&changed, identity).is_err());
+    for file in ["proof/proved.log", "image/session", "entries.json"] {
+        let mut changed = matrix.clone();
+        let name = format!("{key}/primed/dev/{file}");
+        changed["files"]
+            .as_object_mut()
+            .unwrap()
+            .remove(&name)
+            .unwrap();
+        assert!(validate_loaded(&changed, identity).is_err(), "{file}");
     }
 }

@@ -80,6 +80,20 @@ A successful collection identifies dev targets. It leaves scalar
 translation and contract type checking unexamined. Use the source or full
 job to check proof obligations and the release profile.
 
+## Loaded executable replay
+
+Use `contracts scylla loaded build/matrix --verifier "$VERIFIER"`
+from the prepared driver checkout in the proof image. Add
+`--requests FILE` to include more stable Cargo requests. The file must
+contain an array of objects such as
+`[{"defaults":false,"features":["scylla/metrics"]}]`.
+The Rust CLI matches each cold result to its primed build, checks the
+selected predicate and its assumptions and hashes the retained files.
+The compiler and executable adapter runs once per request and cache
+state. The CI selection always uses the two standard requests.
+`--require-whole` rejects a conditional entry as evidence for the entire
+executable.
+
 ## Checking retained packages
 
 Keep the entire worker checkout, including the uncompressed proof
@@ -92,7 +106,8 @@ SCYLLA_JOB=source SCYLLA_JOB_ROOT=/driver cargo +stable test --release --locked 
   --manifest-path rust/Cargo.toml -p contracts-scylla --test jobs -- --ignored
 ```
 
-Use `SCYLLA_JOB=full` with a full worker checkout. For a matrix checkout,
+Use `SCYLLA_JOB=full` with a full worker checkout or `SCYLLA_JOB=loaded`
+to check the retained executable packages. For a matrix checkout,
 set `SCYLLA_REPLAY_BUILD=/driver/build` and run the ignored
 `features_retained` and `replay_retained` tests. These controls exercise
 missing kernel logs, changed compiler inputs and incomplete selections on

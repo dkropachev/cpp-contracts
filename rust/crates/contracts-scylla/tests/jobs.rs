@@ -62,8 +62,10 @@ fn retained_selection() {
 
 fn benchmark() -> Value {
     let plan = plan("benchmark").unwrap();
-    let selection = json!({"scope":"full","revision":"a","cargo_lock_sha256":"b","warm_matches_cold":true,
-        "edit_matches_fresh_verification":true,"stable":{"runtime":{"calls_per_sample":42}}});
+    let mut selection: Value =
+        serde_json::from_str(include_str!("fixtures/replay/benchmark.json")).unwrap();
+    selection["revision"] = json!("a");
+    selection["cargo_lock_sha256"] = json!("b");
     json!({"identity":{"driver":"a","lock":"b","run_id":"1"},"job":"benchmark","passed":true,
         "budget_seconds":plan.seconds,"seconds":25,
         "stages":{"costs":{"command":plan.stages[0].1,"exit_code":0,"seconds":24,"log":"costs.log",
@@ -88,6 +90,12 @@ fn mismatched_or_failed_attempts_are_ineligible() {
         ("/stages/costs/peak_process_kib", json!(0)),
         ("/stages/costs/minimum_free_bytes", json!(45)),
         ("/selection/revision", json!("c")),
+        ("/selection/phases/edit/hits", json!(0)),
+        ("/selection/phases/warm/rechecked", json!(["changed"])),
+        ("/selection/phases/cold", Value::Null),
+        ("/selection/phases/reference/evidence_misses", json!(0)),
+        ("/selection/stable/observations/2/annotated", json!(true)),
+        ("/selection/stable/runtime/annotated_ns", json!([])),
         ("/selection/scope", json!("other")),
         ("/selection/cargo_lock_sha256", json!("d")),
         ("/selection_sha256", json!("stale")),

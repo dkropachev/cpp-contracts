@@ -87,6 +87,7 @@ pub fn validate(driver: &Path, job: &str, receipt: &Value, identity: &Value) -> 
             {
                 return Err("missing current loaded entry records".into());
             }
+            features::requests(driver, &s["space"])?;
             replay::validate_loaded(s, identity)
         }
         "benchmark" => {

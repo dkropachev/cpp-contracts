@@ -1,4 +1,4 @@
-"""Prove selected public entries and account for each driver build and executable gap."""
+"""Capture one Cargo selection and prove its loaded entry in both compiler profiles."""
 
 import argparse
 import json
@@ -152,70 +152,16 @@ def replay(base, space, request, prime, revision, tools):
     return result
 
 
-def compare(empty, primed):
-    require(empty["build"]["cache"] == "empty" and primed["build"]["cache"] == "primed",
-            "missing independent incremental replay")
-    for key in ("profile", "request", "revision", "verifier", "inventory", "workspace", "specs", "target"):
-        require(empty["build"][key] == primed["build"][key], "different replay " + key)
-    for key in ("checked", "outcomes", "roots", "instances", "linked_instances", "premises", "dynamic",
-                "runtime_obligations", "executable"):
-        require(empty[key] == primed[key], "different replay " + key)
-    return dict(profile=empty["profile"], entry="conditional", same_image=empty["image"] == primed["image"])
-
-
 def pinned():
     require(_git_state(LOCK.parents[1]) == ((HERE / "verifier.rev").read_text().strip(), False),
             "missing, dirty or different verifier checkout")
     return head()
 
 
-def run(output, extra=(), *, tools=TOOLS):
-    revision = pinned()
-    space = domain()
-    requests = [dict(defaults=True, features=axes) for axes in ([], space["axes"])] + list(extra)
-    require(len(set(map(canonical_digest, requests))) == len(requests), "duplicate matrix request")
-    output.mkdir(parents=True)
-    summary = dict(revision=revision, space=space, requests=requests, builds={}, agreement=[])
-    selected, files = [], {}
-    for request in requests:
-        label = canonical_digest(request)
-        print("Cargo selection", request, flush=True)
-        def phase(cache):
-            base = output / label / cache
-            try:
-                result = replay(base, space, request, cache == "primed", revision, tools)
-                for path in base.rglob("*"):
-                    require(not path.is_symlink(), "symlink in executable evidence")
-                    if path.is_file() and "proof-cache" not in path.parts:
-                        files[str(path.relative_to(output))] = file_hash(path)
-                return result
-            except Exception as error:
-                save(output / "failure.json", dict(request=request, cache=cache, complete=False,
-                                                  error=type(error).__name__, reason=str(error)))
-                raise
-
-        cold, warm = phase("empty"), phase("primed")
-        for first, second in zip(cold["cells"], warm["cells"], strict=True):
-            summary["agreement"].append(dict(compare(first, second), request=label))
-        summary["builds"][label] = dict(empty=cold, primed=warm)
-        selected.extend(cold["cells"])
-    require(pinned() == revision and domain() == space, "workspace changed during executable replay")
-    summary.update(matrix.totals(space, requests, selected))
-    for relative, digest in files.items():
-        path = output / relative
-        require(not path.is_symlink() and file_hash(path) == digest, "changed matrix evidence " + relative)
-    summary["files"] = files
-    save(output / "matrix.json", summary)
-    return summary
-
-
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--requests", type=Path, help="Additional stable Cargo requests in JSON.")
-    parser.add_argument("--require-whole", action="store_true")
+    parser.add_argument("request", type=json.loads)
     args = parser.parse_args()
-    report = run(args.output.resolve(), json.loads(args.requests.read_text()) if args.requests else [])
-    print(report["outcomes"], report["missing_cells"], "unexamined cells. Whole executable", report["whole_executable"])
-    if args.require_whole and not report["complete"]:
-        raise SystemExit(1)
+    require(args.output.name in ("empty", "primed"), "unknown executable replay phase")
+    replay(args.output.resolve(), domain(), args.request, args.output.name == "primed", pinned(), TOOLS)

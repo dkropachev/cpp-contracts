@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 from unittest.mock import patch
 
-from executable_matrix import METRICS, SERIAL, client, compare, domain, entry_claim, file_hash, matrix, pinned, require, runtime_link
+from executable_matrix import METRICS, SERIAL, client, domain, entry_claim, file_hash, matrix, pinned, require, runtime_link
 from cpp_contracts.rust_frontend.coverage import validate_coverage
 from cpp_contracts.shared.schema import canonical_digest
 
@@ -40,8 +40,6 @@ def check(output):
         pair = report["builds"][label]
         cold = pair["empty"]["cells"]
         cells.extend(cold)
-        for first, second in zip(cold, pair["primed"]["cells"], strict=True):
-            compare(first, second)
         root = output / label / "empty"
         inventory = read(root / "coverage.json")
         validate_coverage(inventory)

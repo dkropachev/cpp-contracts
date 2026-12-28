@@ -59,6 +59,17 @@ enum Action {
         #[command(flatten)]
         attempt: Attempt,
     },
+    /// Replay the loaded executable for default and all stable features.
+    Loaded {
+        directory: PathBuf,
+        #[arg(long)]
+        verifier: PathBuf,
+        /// Append stable Cargo requests from a JSON array.
+        #[arg(long)]
+        requests: Option<PathBuf>,
+        #[arg(long)]
+        require_whole: bool,
+    },
     /// Extract the production package inventories. Translation remains unexamined.
     Collect {
         directory: PathBuf,
@@ -137,6 +148,33 @@ pub fn execute(root: &Path, cli: &Args, out: &mut impl Write) -> Result<bool> {
         } => {
             gate::validate(&driver, &job, &io::read(&receipt)?, &id(&attempt)?)?;
             return Ok(true);
+        }
+        Action::Loaded {
+            directory,
+            verifier,
+            requests,
+            require_whole,
+        } => {
+            let extra = requests
+                .as_deref()
+                .map(io::read)
+                .transpose()?
+                .unwrap_or_else(|| json!([]));
+            let report = replay::loaded::run(
+                &driver,
+                &absolute(&verifier)?,
+                &directory,
+                extra
+                    .as_array()
+                    .ok_or("expected an array of Cargo requests")?,
+            )?;
+            writeln!(
+                out,
+                "{} outcomes, {} unexamined cells. Whole executable {}",
+                report["outcomes"], report["missing_cells"], report["whole_executable"]
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok(!require_whole || report["complete"] == true);
         }
         Action::Collect {
             directory,

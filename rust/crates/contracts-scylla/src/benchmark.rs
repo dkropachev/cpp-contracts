@@ -7,8 +7,90 @@ mod stable;
 pub use phases::phase_summary;
 
 use crate::{io, Result};
-use serde_json::json;
-use std::{fs, path::Path, process::Command};
+use serde_json::{json, Value};
+use std::{collections::BTreeSet, fs, path::Path, process::Command};
+
+const PHASES: [&str; 4] = ["cold", "warm", "edit", "reference"];
+
+/// Recheck the underlying proofs, even when the summary claims equivalence.
+pub fn reconstruct(root: &Path, revision: &str) -> Result<Value> {
+    let summary = io::read(&root.join("benchmark.json"))?;
+    for phase in PHASES {
+        if phase_summary(root, revision, phase)? != summary["phases"][phase] {
+            return Err(format!("changed {phase} benchmark evidence"));
+        }
+    }
+    Ok(summary)
+}
+
+/// The final join receives the summary alone. Require all four phases,
+/// explicit cache accounting and both sides of the runtime comparison.
+pub fn validate(s: &Value) -> Result<()> {
+    let targets = phases::targets()?;
+    if s["package"] != "scylla"
+        || s["profile"] != "dev"
+        || s["warm_matches_cold"] != true
+        || s["edit_matches_fresh_verification"] != true
+        || !s["phases"]
+            .as_object()
+            .is_some_and(|p| p.len() == PHASES.len())
+    {
+        return Err("missing incremental benchmark observations".into());
+    }
+    for phase in PHASES {
+        let row = &s["phases"][phase];
+        let rows = row["rechecked"]
+            .as_array()
+            .ok_or("missing rechecked targets")?;
+        let names = rows
+            .iter()
+            .filter_map(Value::as_str)
+            .collect::<BTreeSet<_>>();
+        let n = names.len();
+        let expected = match phase {
+            "warm" => n == 0,
+            "edit" => {
+                names.contains("scylla::routing::sharding::bias_token")
+                    && names.contains("scylla::routing::sharding::Sharder::shard_of")
+            }
+            _ => n == targets.len(),
+        };
+        if !expected
+            || n != rows.len()
+            || !names.iter().all(|name| targets.contains(*name))
+            || row["misses"] != n
+            || row["evidence_misses"] != n
+            || row["hits"] != targets.len() - n
+            || row["evidence_hits"] != row["hits"]
+        {
+            return Err(format!("incomplete {phase} cache accounting"));
+        }
+    }
+    let timings = &s["stable"];
+    let observations = timings["observations"]
+        .as_array()
+        .ok_or("missing compile observations")?;
+    let runtime = &timings["runtime"];
+    let positive = |v: &Value| v.as_f64().is_some_and(|n| n.is_finite() && n > 0.);
+    if observations.len() != stable::ORDER.len()
+        || observations
+            .iter()
+            .zip(stable::ORDER)
+            .any(|(r, enabled)| r["annotated"] != enabled || !positive(&r["seconds"]))
+        || runtime["operation"] != "Sharder::shard_of"
+        || ["calls_per_sample", "checksum"]
+            .iter()
+            .any(|k| runtime[k].as_u64().unwrap_or_default() == 0)
+        || ["annotated_ns", "stripped_ns"].iter().any(|k| {
+            !runtime[k]
+                .as_array()
+                .is_some_and(|a| a.len() == 6 && a.iter().all(positive))
+        })
+    {
+        return Err("missing balanced benchmark observations".into());
+    }
+    Ok(())
+}
 
 fn checked(command: &mut Command) -> Result<()> {
     let status = command.status().map_err(|e| format!("{command:?}: {e}"))?;
@@ -85,7 +167,7 @@ fn measure(driver: &Path, verifier: &Path, root: &Path) -> Result<()> {
     let sharding = source.join("scylla/src/routing/sharding.rs");
     let original =
         fs::read_to_string(&sharding).map_err(|e| format!("{}: {e}", sharding.display()))?;
-    for phase in ["cold", "warm", "edit", "reference"] {
+    for phase in PHASES {
         if phase == "edit" {
             fs::write(&sharding, edit(&original)?).map_err(|e| e.to_string())?;
             summary["edit"] = json!("explicit u64 suffix on the token bias constant");

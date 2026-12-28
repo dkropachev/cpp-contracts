@@ -8,7 +8,7 @@ use std::{
     path::Path,
 };
 
-fn targets() -> Result<BTreeSet<String>> {
+pub(super) fn targets() -> Result<BTreeSet<String>> {
     #[derive(Deserialize)]
     struct Law {
         function: String,

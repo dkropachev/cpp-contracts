@@ -10,6 +10,7 @@ pub const FULL: [&str; 5] = ["full", "matrix", "loaded", "benchmark", "runtime"]
 pub enum Task {
     Proof(Vec<String>),
     KernelControls,
+    Loaded,
     Benchmark,
     ReplayControls,
     Cargo(Vec<String>),
@@ -66,7 +67,7 @@ pub fn plan(name: &str) -> Result<Job> {
             ]);
         }
         "loaded" => stages.extend([
-            ("replay", proof("executable_matrix build/check/loaded")),
+            ("replay", Loaded),
             (
                 "controls",
                 proof("test_executable_matrix build/check/loaded"),
