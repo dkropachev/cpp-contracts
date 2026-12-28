@@ -9,14 +9,15 @@ use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use crate::{run_command_measured, validate_existing_dir, validate_output_file_path, XtaskError};
 
 pub const GIB: u64 = 1024 * 1024 * 1024;
 pub const PROOF_MEMORY_BYTES: u64 = 12 * GIB;
 pub const HOST_RESERVE_BYTES: u64 = GIB;
-pub const MIN_DISK_BYTES: u64 = 50 * GIB;
+pub const MIN_DISK_GIB: u64 = 50;
+pub const MIN_DISK_BYTES: u64 = MIN_DISK_GIB * GIB;
 pub const MIN_EFFECTIVE_CPUS: f64 = 2.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
@@ -48,6 +49,10 @@ pub struct ProofResourcesArgs {
     /// Optional explicit absolute directory for disk free-space check (defaults to container storage root)
     #[arg(long)]
     pub disk_path: Option<PathBuf>,
+
+    /// Minimum free disk space in GiB required for `host` scope (default: 50 GiB; must be >= 1)
+    #[arg(long, default_value_t = MIN_DISK_GIB)]
+    pub min_disk_gib: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -96,6 +101,8 @@ pub struct ResourceReport {
     pub cgroups: Option<Vec<CgroupRecord>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub disk: Option<DiskObservation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min_disk_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_available_bytes: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -237,13 +244,34 @@ pub fn cgroup_snapshot(pid: &str) -> Result<Vec<CgroupRecord>, XtaskError> {
     Ok(records)
 }
 
-/// Pure, deterministic evaluation of resource limits against proof thresholds.
+/// Pure, deterministic evaluation of resource limits against proof thresholds
+/// (using the default 50 GiB host disk requirement).
 pub fn evaluate_resources(
     memory_available: u64,
     affinity_cpus: usize,
     groups: &[CgroupRecord],
     scope: ResourceScope,
     disk_free: Option<u64>,
+) -> Result<ResourceEvaluation, XtaskError> {
+    evaluate_resources_with_min_disk(
+        memory_available,
+        affinity_cpus,
+        groups,
+        scope,
+        disk_free,
+        MIN_DISK_BYTES,
+    )
+}
+
+/// Pure, deterministic evaluation of resource limits with an explicit host
+/// minimum free-disk threshold in bytes.
+pub fn evaluate_resources_with_min_disk(
+    memory_available: u64,
+    affinity_cpus: usize,
+    groups: &[CgroupRecord],
+    scope: ResourceScope,
+    disk_free: Option<u64>,
+    min_disk_bytes: u64,
 ) -> Result<ResourceEvaluation, XtaskError> {
     let mut limits: Vec<u64> = Vec::new();
     let mut headroom: Vec<u64> = vec![memory_available];
@@ -325,10 +353,13 @@ pub fn evaluate_resources(
                 );
             }
             match disk_free {
-                Some(free) if free >= MIN_DISK_BYTES => {}
-                _ => failures.push(
-                    "requires 50 GiB free on the container storage filesystem".to_string(),
-                ),
+                Some(free) if free >= min_disk_bytes => {}
+                _ => {
+                    let gib = min_disk_bytes / GIB;
+                    failures.push(format!(
+                        "requires {gib} GiB free on the container storage filesystem"
+                    ));
+                }
             }
         }
         ResourceScope::Container => match effective_limit {
@@ -393,10 +424,43 @@ pub fn statvfs_bytes(directory: &Path) -> Result<(u64, u64), XtaskError> {
             std::io::Error::last_os_error()
         )));
     }
-    let frsize = stat.f_frsize as u64;
-    let free = (stat.f_bavail as u64).saturating_mul(frsize);
-    let total = (stat.f_blocks as u64).saturating_mul(frsize);
+    let block_size = if stat.f_frsize > 0 {
+        stat.f_frsize as u64
+    } else {
+        stat.f_bsize as u64
+    };
+    if block_size == 0 {
+        return Err(XtaskError::IntegrityOrTool(format!(
+            "statvfs returned zero block size for `{}`",
+            directory.display()
+        )));
+    }
+    let free = (stat.f_bavail as u64).saturating_mul(block_size);
+    let total = (stat.f_blocks as u64).saturating_mul(block_size);
     Ok((free, total))
+}
+
+/// Validate a container storage directory string reported by `docker info` or `podman info`,
+/// rejecting NUL bytes, control characters, relative paths, `..` traversal components,
+/// and symlinked paths/ancestors.
+pub fn validate_probed_storage_dir(raw: &str, detector: &str) -> Result<PathBuf, XtaskError> {
+    if raw.is_empty() || raw.contains('\0') || raw.chars().any(char::is_control) {
+        return Err(XtaskError::IntegrityOrTool(format!(
+            "{detector}: reported empty or control-character storage path"
+        )));
+    }
+    let dir = PathBuf::from(raw);
+    if !dir.is_absolute() {
+        return Err(XtaskError::IntegrityOrTool(format!(
+            "{detector}: reported non-absolute storage path `{raw}`"
+        )));
+    }
+    if dir.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err(XtaskError::IntegrityOrTool(format!(
+            "{detector}: reported storage path `{raw}` containing forbidden `..` component"
+        )));
+    }
+    validate_existing_dir(&dir, detector)
 }
 
 /// Detect the container storage root directory on the host, supporting both
@@ -425,13 +489,10 @@ fn detect_container_storage_root(override_path: Option<&Path>) -> Result<(PathBu
         match run_command_measured(bin, &owned_args, None, &[], None) {
             Ok(cap) if cap.exit_code == 0 => {
                 let raw = cap.stdout.trim();
-                let dir = PathBuf::from(raw);
-                if dir.is_absolute() && dir.is_dir() {
-                    return Ok((dir, (*detector).to_string()));
+                match validate_probed_storage_dir(raw, detector) {
+                    Ok(dir) => return Ok((dir, (*detector).to_string())),
+                    Err(e) => errors.push(e.to_string()),
                 }
-                errors.push(format!(
-                    "{detector}: reported non-absolute or missing path `{raw}`"
-                ));
             }
             Ok(cap) => {
                 errors.push(format!(
@@ -456,7 +517,17 @@ fn detect_container_storage_root(override_path: Option<&Path>) -> Result<(PathBu
 pub fn inspect_resources(
     scope: ResourceScope,
     disk_path_override: Option<&Path>,
+    min_disk_gib: u64,
 ) -> Result<ResourceReport, XtaskError> {
+    if min_disk_gib == 0 {
+        return Err(XtaskError::IntegrityOrTool(
+            "--min-disk-gib must be >= 1".to_string(),
+        ));
+    }
+    let min_disk_bytes = min_disk_gib.checked_mul(GIB).ok_or_else(|| {
+        XtaskError::IntegrityOrTool(format!("--min-disk-gib `{min_disk_gib}` overflows bytes"))
+    })?;
+
     let meminfo_text = fs::read_to_string("/proc/meminfo").map_err(|e| {
         XtaskError::IntegrityOrTool(format!("failed to read /proc/meminfo: {e}"))
     })?;
@@ -489,12 +560,13 @@ pub fn inspect_resources(
         None
     };
 
-    let eval = evaluate_resources(
+    let eval = evaluate_resources_with_min_disk(
         mem_available,
         affinity,
         &groups,
         scope,
         disk.as_ref().map(|d| d.free_bytes),
+        min_disk_bytes,
     )?;
 
     let status = if eval.failures.is_empty() {
@@ -513,6 +585,7 @@ pub fn inspect_resources(
         host_memory: Some(host_memory),
         cgroups: Some(groups),
         disk,
+        min_disk_bytes: (scope == ResourceScope::Host).then_some(min_disk_bytes),
         effective_available_bytes: Some(eval.effective_available_bytes),
         effective_memory_limit_bytes: Some(eval.effective_memory_limit_bytes),
         effective_cpus: Some(eval.effective_cpus),
@@ -534,7 +607,7 @@ pub fn run<W1: Write, W2: Write>(
     // Reject symlinks and traversal BEFORE doing any work or writing anything.
     validate_output_file_path(&args.output, "output path")?;
 
-    match inspect_resources(args.scope, args.disk_path.as_deref()) {
+    match inspect_resources(args.scope, args.disk_path.as_deref(), args.min_disk_gib) {
         Ok(report) => {
             atomic_write_json(&args.output, &report).map_err(|e| {
                 XtaskError::IntegrityOrTool(format!(
@@ -567,6 +640,7 @@ pub fn run<W1: Write, W2: Write>(
                 host_memory: None,
                 cgroups: None,
                 disk: None,
+                min_disk_bytes: None,
                 effective_available_bytes: None,
                 effective_memory_limit_bytes: None,
                 effective_cpus: None,

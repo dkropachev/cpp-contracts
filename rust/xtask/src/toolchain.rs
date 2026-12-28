@@ -76,11 +76,11 @@ pub struct ToolchainCheckArgs {
     pub strict_accepted: bool,
 
     /// Pull/inspect the pinned image and probe tool versions inside a hardened network-isolated container
-    #[arg(long)]
+    #[arg(long, conflicts_with = "probe_local")]
     pub probe_container: bool,
 
     /// Probe the current local/in-container toolchain binaries and installed lockfile directly
-    #[arg(long)]
+    #[arg(long, conflicts_with = "probe_container")]
     pub probe_local: bool,
 
     /// Optional directory of workflow/config files to scan for forbidden flags (--allow-axioms / --allow-holes)
@@ -118,6 +118,10 @@ pub struct ToolchainPublishArgs {
     /// Destination OCI repository (defaults to ghcr.io/dkropachev/cpp-contracts-toolchain)
     #[arg(long, default_value = DEFAULT_DESTINATION)]
     pub destination: String,
+
+    /// Registry username for authenticated --push login (password always read from PACKAGE_TOKEN env var)
+    #[arg(long, default_value = "dkropachev")]
+    pub username: String,
 
     /// Optional reviewed 40-hex commit SHA
     #[arg(long)]
@@ -238,6 +242,8 @@ pub struct ToolchainCheckReport {
     pub workflows_scanned: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub probe: Option<LocalProbeReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostic: Option<String>,
     pub failures: Vec<String>,
     pub limits: Vec<String>,
 }
@@ -419,7 +425,76 @@ pub fn compute_build_digest(lock_bytes: &[u8], dockerfile_bytes: &[u8]) -> Strin
     sha256_bytes(&combined)
 }
 
-/// Scan a directory of workflow YAML files (refusing symlinks) for forbidden flags.
+fn python3_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\bpython3\b").expect("valid regex"))
+}
+
+fn tracked_toolchain_image_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(ghcr\.io/dkropachev/cpp-contracts-toolchain|scylladb/scylla-toolchain)([^\s'"`\\)]*)"#,
+        )
+        .expect("valid regex")
+    })
+}
+
+/// Extract the registry host component from a validated OCI repository string
+/// (e.g. `ghcr.io/dkropachev/cpp-contracts-toolchain` -> `ghcr.io`).
+pub fn extract_registry_host(destination: &str) -> Result<String, XtaskError> {
+    if !destination_repo_re().is_match(destination) {
+        return Err(XtaskError::IntegrityOrTool(format!(
+            "invalid destination repository `{destination}`"
+        )));
+    }
+    let host = destination.split('/').next().unwrap_or("");
+    if host.is_empty() || (!host.contains('.') && !host.contains(':')) {
+        return Err(XtaskError::IntegrityOrTool(format!(
+            "destination repository `{destination}` must include an explicit registry host (e.g. `ghcr.io/...`)"
+        )));
+    }
+    Ok(host.to_string())
+}
+
+/// Read non-empty `PACKAGE_TOKEN` from the environment, failing closed on missing/empty token.
+pub fn require_package_token() -> Result<String, XtaskError> {
+    match std::env::var("PACKAGE_TOKEN") {
+        Ok(val) if !val.trim().is_empty() => Ok(val),
+        _ => Err(XtaskError::IntegrityOrTool(
+            "PACKAGE_TOKEN environment variable must be set and non-empty for `--push`".to_string(),
+        )),
+    }
+}
+
+/// Scan workflow YAML text for forbidden flags (`--allow-axioms`/`--allow-holes`),
+/// `python3` invocations, and any unpinned toolchain image references.
+pub fn scan_workflow_text(text: &str, source_label: &str) -> Result<(), XtaskError> {
+    scan_text_for_forbidden_flags(text, source_label)?;
+    if python3_re().is_match(text) {
+        return Err(XtaskError::IntegrityOrTool(format!(
+            "{source_label} contains forbidden `python3` invocation (workflows must be native Rust)"
+        )));
+    }
+    for cap in tracked_toolchain_image_re().captures_iter(text) {
+        let repo = &cap[1];
+        let suffix = &cap[2];
+        let Some(digest) = suffix.strip_prefix('@') else {
+            return Err(XtaskError::IntegrityOrTool(format!(
+                "{source_label} contains unpinned toolchain image reference `{repo}{suffix}` (must be pinned by `@sha256:<64-hex>`)"
+            )));
+        };
+        if !sha256_prefixed_re().is_match(digest) {
+            return Err(XtaskError::IntegrityOrTool(format!(
+                "{source_label} contains invalid toolchain image digest `{repo}{suffix}` (must be pinned by `@sha256:<64-hex>`)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Scan a directory of workflow YAML files (refusing symlinks) for forbidden flags,
+/// `python3` invocations, and unpinned mutable toolchain image tags.
 pub fn scan_workflows_dir(dir: &Path) -> Result<usize, XtaskError> {
     let canonical = validate_existing_dir(dir, "workflows directory")?;
     let mut entries: Vec<PathBuf> = Vec::new();
@@ -460,7 +535,7 @@ pub fn scan_workflows_dir(dir: &Path) -> Result<usize, XtaskError> {
                 path.display()
             ))
         })?;
-        scan_text_for_forbidden_flags(&text, &path.display().to_string())?;
+        scan_workflow_text(&text, &path.display().to_string())?;
     }
     Ok(entries.len())
 }
@@ -621,48 +696,50 @@ fn probe_container_image(
 ) -> Result<(String, LocalProbeReport), XtaskError> {
     validate_immutable_image_ref(image)?;
 
-    // Pull image using isolated temporary auth config when PACKAGE_TOKEN is provided.
-    if let Ok(token) = std::env::var("PACKAGE_TOKEN") {
-        if !token.is_empty() {
-            let auth_dir = tempfile::tempdir().map_err(|e| {
-                XtaskError::IntegrityOrTool(format!("failed to create temp auth dir: {e}"))
-            })?;
-            let config_flag = auth_dir.path().display().to_string();
-            let login_args = vec![
-                "--config".to_string(),
-                config_flag.clone(),
-                "login".to_string(),
-                "ghcr.io".to_string(),
-                "--username".to_string(),
-                "dkropachev".to_string(),
-                "--password-stdin".to_string(),
-            ];
-            let login = run_command_measured(
-                runtime,
-                &login_args,
-                None,
-                &[],
-                Some(format!("{token}\n").as_bytes()),
-            )?;
-            if login.exit_code != 0 {
-                return Err(XtaskError::IntegrityOrTool(format!(
-                    "{runtime} login to ghcr.io failed (exit {})",
-                    login.exit_code
-                )));
-            }
-            let pull_args = vec![
-                "--config".to_string(),
-                config_flag,
-                "pull".to_string(),
-                image.to_string(),
-            ];
-            let pull = run_command_measured(runtime, &pull_args, None, &[], None)?;
-            if pull.exit_code != 0 {
-                return Err(XtaskError::IntegrityOrTool(format!(
-                    "{runtime} pull `{image}` failed (exit {})",
-                    pull.exit_code
-                )));
-            }
+    // Pull image using isolated temporary auth config when non-empty PACKAGE_TOKEN is provided;
+    // an empty or unset PACKAGE_TOKEN falls through cleanly to anonymous pull.
+    let package_token = std::env::var("PACKAGE_TOKEN")
+        .ok()
+        .filter(|t| !t.trim().is_empty());
+    if let Some(token) = package_token {
+        let auth_dir = tempfile::tempdir().map_err(|e| {
+            XtaskError::IntegrityOrTool(format!("failed to create temp auth dir: {e}"))
+        })?;
+        let config_flag = auth_dir.path().display().to_string();
+        let login_args = vec![
+            "--config".to_string(),
+            config_flag.clone(),
+            "login".to_string(),
+            "ghcr.io".to_string(),
+            "--username".to_string(),
+            "dkropachev".to_string(),
+            "--password-stdin".to_string(),
+        ];
+        let login = run_command_measured(
+            runtime,
+            &login_args,
+            None,
+            &[],
+            Some(format!("{token}\n").as_bytes()),
+        )?;
+        if login.exit_code != 0 {
+            return Err(XtaskError::IntegrityOrTool(format!(
+                "{runtime} login to ghcr.io failed (exit {})",
+                login.exit_code
+            )));
+        }
+        let pull_args = vec![
+            "--config".to_string(),
+            config_flag,
+            "pull".to_string(),
+            image.to_string(),
+        ];
+        let pull = run_command_measured(runtime, &pull_args, None, &[], None)?;
+        if pull.exit_code != 0 {
+            return Err(XtaskError::IntegrityOrTool(format!(
+                "{runtime} pull `{image}` failed (exit {})",
+                pull.exit_code
+            )));
         }
     } else {
         let pull_args = vec!["pull".to_string(), image.to_string()];
@@ -937,40 +1014,72 @@ fn run_check<W1: Write, W2: Write>(
         }
     }
 
+    let mut probe_err: Option<XtaskError> = None;
     let workflows_scanned = if let Some(ref wf_dir) = args.check_workflows {
-        Some(scan_workflows_dir(wf_dir)?)
+        match scan_workflows_dir(wf_dir) {
+            Ok(n) => Some(n),
+            Err(e) => {
+                probe_err = Some(e);
+                None
+            }
+        }
     } else {
         None
     };
 
     let mut observed_config = None;
     let mut probe = None;
-    if args.probe_local {
-        let local = run_local_probe(&lock, &lock_sha256)?;
-        if local.status != "passed" {
-            failures.extend(local.failures.clone());
+    if probe_err.is_none() && args.probe_local {
+        match run_local_probe(&lock, &lock_sha256) {
+            Ok(local) => {
+                if local.status != "passed" {
+                    failures.extend(local.failures.clone());
+                }
+                probe = Some(local);
+            }
+            Err(e) => {
+                probe_err = Some(e);
+            }
         }
-        probe = Some(local);
-    } else if args.probe_container {
-        let img = resolved_image.as_deref().ok_or_else(|| {
+    } else if probe_err.is_none() && args.probe_container {
+        match resolved_image.as_deref().ok_or_else(|| {
             XtaskError::IntegrityOrTool(
                 "--probe-container requires --image or --manifest-digest".to_string(),
             )
-        })?;
-        let runtime = select_container_runtime()?;
-        let (cfg_id, container_probe) =
-            probe_container_image(runtime, img, expected_config.as_deref(), &lock, &lock_sha256)?;
-        observed_config = Some(cfg_id);
-        if container_probe.status != "passed" {
-            failures.extend(container_probe.failures.clone());
+        }) {
+            Ok(img) => match select_container_runtime().and_then(|runtime| {
+                probe_container_image(runtime, img, expected_config.as_deref(), &lock, &lock_sha256)
+            }) {
+                Ok((cfg_id, container_probe)) => {
+                    observed_config = Some(cfg_id);
+                    if container_probe.status != "passed" {
+                        failures.extend(container_probe.failures.clone());
+                    }
+                    probe = Some(container_probe);
+                }
+                Err(e) => {
+                    probe_err = Some(e);
+                }
+            },
+            Err(e) => {
+                probe_err = Some(e);
+            }
         }
-        probe = Some(container_probe);
     }
 
-    let status = if failures.is_empty() {
-        "verified".to_string()
-    } else {
-        "failed".to_string()
+    let (status, diagnostic) = match &probe_err {
+        Some(XtaskError::CheckFailed(msg)) => {
+            failures.push(msg.clone());
+            ("failed".to_string(), Some(msg.clone()))
+        }
+        Some(XtaskError::IntegrityOrTool(msg)) => ("tool-error".to_string(), Some(msg.clone())),
+        None => {
+            if failures.is_empty() {
+                ("verified".to_string(), None)
+            } else {
+                ("failed".to_string(), None)
+            }
+        }
     };
 
     let report = ToolchainCheckReport {
@@ -989,6 +1098,7 @@ fn run_check<W1: Write, W2: Write>(
         forbidden_flags_checked: true,
         workflows_scanned,
         probe,
+        diagnostic,
         failures: failures.clone(),
         limits: vec![
             "toolchain identity and runtime preflight do not establish source-linked or executable proof verdicts"
@@ -1008,6 +1118,11 @@ fn run_check<W1: Write, W2: Write>(
     let rendered = to_pretty_canonical_json_string(&report)
         .map_err(|e| XtaskError::IntegrityOrTool(format!("JSON serialization failed: {e}")))?;
 
+    if let Some(err_val) = probe_err {
+        let _ = write!(err, "{rendered}");
+        return Err(err_val);
+    }
+
     if status == "verified" {
         let _ = write!(out, "{rendered}");
         Ok(())
@@ -1020,10 +1135,13 @@ fn run_check<W1: Write, W2: Write>(
     }
 }
 
-/// Build the exact `docker build` argument list from `ToolchainLock`.
+/// Build the exact `docker build` argument list from `ToolchainLock`,
+/// explicitly passing `-f <dockerfile_path>` so custom `--dockerfile` paths
+/// are always honored.
 pub fn build_docker_build_argv(
     lock: &ToolchainLock,
     local_tag: &str,
+    dockerfile_path: &Path,
     context_dir: &Path,
 ) -> Vec<String> {
     let build_args: BTreeMap<&str, &str> = BTreeMap::from([
@@ -1043,6 +1161,8 @@ pub fn build_docker_build_argv(
         lock.platform.clone(),
         "--progress".to_string(),
         "plain".to_string(),
+        "-f".to_string(),
+        dockerfile_path.display().to_string(),
         "--tag".to_string(),
         local_tag.to_string(),
     ];
@@ -1059,10 +1179,15 @@ fn run_publish<W1: Write, W2: Write>(
     out: &mut W1,
     _err: &mut W2,
 ) -> Result<(), XtaskError> {
-    if !destination_repo_re().is_match(&args.destination) {
+    let registry_host = extract_registry_host(&args.destination)?;
+    if args.username.trim().is_empty()
+        || args.username.contains(':')
+        || args.username.contains('\0')
+        || args.username.chars().any(char::is_whitespace)
+    {
         return Err(XtaskError::IntegrityOrTool(format!(
-            "invalid destination repository `{}`",
-            args.destination
+            "invalid registry username `{}`",
+            args.username
         )));
     }
     if let Some(ref rev) = args.revision {
@@ -1116,33 +1241,74 @@ fn run_publish<W1: Write, W2: Write>(
     let local_tag = format!("cpp-contracts-toolchain:{}", &build_digest[..16]);
     let context_dir = dockerfile_path
         .parent()
+        .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("environment"));
-    let build_argv = build_docker_build_argv(&lock, &local_tag, context_dir);
+    let build_argv = build_docker_build_argv(&lock, &local_tag, &dockerfile_path, context_dir);
     let remote_tag = format!("{}:accepted-{}", args.destination, &build_digest[..16]);
     let push_argv = if let Some(ref archive_path) = args.archive {
         vec![
             "skopeo".to_string(),
             "copy".to_string(),
+            "--authfile".to_string(),
+            "<isolated-temp-config>/config.json".to_string(),
             format!("docker-archive:{}", archive_path.display()),
             format!("docker://{remote_tag}"),
         ]
     } else {
-        vec!["docker".to_string(), "push".to_string(), remote_tag.clone()]
+        vec![
+            "docker".to_string(),
+            "--config".to_string(),
+            "<isolated-temp-config>".to_string(),
+            "push".to_string(),
+            remote_tag.clone(),
+        ]
     };
 
     let mut immutable_image = None;
     let status = if args.dry_run {
         "planned".to_string()
     } else {
-        // Real --push path
+        // Real --push path: require non-empty PACKAGE_TOKEN and authenticate via
+        // an isolated temporary Docker config (never passing credentials in argv).
+        let token = require_package_token()?;
         let runtime = select_container_runtime()?;
+        let auth_dir = tempfile::tempdir().map_err(|e| {
+            XtaskError::IntegrityOrTool(format!("failed to create temp auth dir: {e}"))
+        })?;
+        let config_flag = auth_dir.path().display().to_string();
+        let login_args = vec![
+            "--config".to_string(),
+            config_flag.clone(),
+            "login".to_string(),
+            registry_host,
+            "--username".to_string(),
+            args.username.clone(),
+            "--password-stdin".to_string(),
+        ];
+        let login_cap = run_command_measured(
+            runtime,
+            &login_args,
+            None,
+            &[],
+            Some(format!("{token}\n").as_bytes()),
+        )?;
+        if login_cap.exit_code != 0 {
+            return Err(XtaskError::IntegrityOrTool(format!(
+                "{runtime} login failed (exit {})",
+                login_cap.exit_code
+            )));
+        }
+
         if let Some(ref archive_path) = args.archive {
+            let authfile = auth_dir.path().join("config.json");
             let digest_dir = tempfile::tempdir().map_err(|e| {
                 XtaskError::IntegrityOrTool(format!("failed to create temp digest dir: {e}"))
             })?;
             let digest_file = digest_dir.path().join("manifest-digest");
             let skopeo_args = vec![
                 "copy".to_string(),
+                "--authfile".to_string(),
+                authfile.display().to_string(),
                 "--digestfile".to_string(),
                 digest_file.display().to_string(),
                 format!("docker-archive:{}", archive_path.display()),
@@ -1190,7 +1356,12 @@ fn run_publish<W1: Write, W2: Write>(
             }
             let push_cap = run_command_measured(
                 runtime,
-                &["push".to_string(), remote_tag.clone()],
+                &[
+                    "--config".to_string(),
+                    config_flag,
+                    "push".to_string(),
+                    remote_tag.clone(),
+                ],
                 None,
                 &[],
                 None,
@@ -1215,6 +1386,13 @@ fn run_publish<W1: Write, W2: Write>(
                 &[],
                 None,
             )?;
+            if inspect_cap.exit_code != 0 {
+                return Err(XtaskError::IntegrityOrTool(format!(
+                    "{runtime} image inspect failed after push (exit {}): {}",
+                    inspect_cap.exit_code,
+                    inspect_cap.stderr.trim()
+                )));
+            }
             let observed = inspect_cap.stdout.trim().to_string();
             validate_immutable_image_ref(&observed)?;
             immutable_image = Some(observed);

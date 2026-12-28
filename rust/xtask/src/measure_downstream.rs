@@ -4,16 +4,16 @@
 use chrono::Utc;
 use clap::{Args, ValueEnum};
 use contracts_schema::{
-    atomic_write_json, load_config, read_regular_to_string, to_pretty_canonical_json_string,
-    ProjectLanguage,
+    atomic_write_json, load_config, open_regular_no_symlink, read_regular_to_string,
+    to_pretty_canonical_json_string, ProjectLanguage,
 };
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::{
-    guard_no_forbidden_flags, run_command_measured, validate_existing_dir,
-    validate_output_file_path, XtaskError,
+    find_on_path, guard_no_forbidden_flags, resolve_repo_root, run_command_measured,
+    validate_existing_dir, validate_output_file_path, XtaskError,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
@@ -49,6 +49,10 @@ pub struct MeasureDownstreamArgs {
     /// Optional proof scope to measure (`none`, `source-contracts`, `full`)
     #[arg(long, value_enum, default_value_t = ProofScope::None)]
     pub proof_scope: ProofScope,
+
+    /// Optional explicit path to native `contracts` binary for verification measurement phases
+    #[arg(long)]
+    pub contracts_bin: Option<PathBuf>,
 
     /// Optional incremental verification report JSON to extract cache hit/miss telemetry from
     #[arg(long)]
@@ -203,18 +207,69 @@ fn repo_git_revision(repo: &Path) -> Option<String> {
     .map(|c| c.stdout.trim().to_string())
 }
 
-struct MeasurementCommand {
-    phase: String,
-    program: String,
-    args: Vec<String>,
-    envs: Vec<(String, String)>,
+pub struct MeasurementCommand {
+    pub phase: String,
+    pub program: String,
+    pub args: Vec<String>,
+    pub envs: Vec<(String, String)>,
 }
 
-fn build_measurement_commands(
+fn resolve_contracts_invocation(
+    explicit_bin: Option<&Path>,
+) -> Result<(String, Vec<String>), XtaskError> {
+    if let Some(bin) = explicit_bin {
+        open_regular_no_symlink(bin).map_err(|e| {
+            XtaskError::IntegrityOrTool(format!(
+                "invalid --contracts-bin `{}`: {e}",
+                bin.display()
+            ))
+        })?;
+        return Ok((bin.display().to_string(), Vec::new()));
+    }
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join("contracts");
+            if sibling.is_file() {
+                return Ok((sibling.display().to_string(), Vec::new()));
+            }
+        }
+    }
+
+    if let Some(found) = find_on_path("contracts") {
+        return Ok((found.display().to_string(), Vec::new()));
+    }
+
+    if let Ok(root) = resolve_repo_root(None) {
+        let manifest = root.join("rust/Cargo.toml");
+        if manifest.is_file() {
+            return Ok((
+                "cargo".to_string(),
+                vec![
+                    "run".to_string(),
+                    "--manifest-path".to_string(),
+                    manifest.display().to_string(),
+                    "-p".to_string(),
+                    "contracts-cli".to_string(),
+                    "--locked".to_string(),
+                    "--".to_string(),
+                ],
+            ));
+        }
+    }
+
+    Err(XtaskError::IntegrityOrTool(
+        "proof measurement requires a native `contracts` binary (pass --contracts-bin or build contracts-cli)".to_string(),
+    ))
+}
+
+pub fn build_measurement_commands(
     repo: &Path,
     lang: ProjectLanguage,
     target_dir: &Path,
     iterations: usize,
+    proof_scope: ProofScope,
+    contracts_bin: Option<&Path>,
 ) -> Result<Vec<MeasurementCommand>, XtaskError> {
     let mut cmds = Vec::new();
     match lang {
@@ -308,6 +363,63 @@ fn build_measurement_commands(
             }
         }
     }
+
+    if proof_scope != ProofScope::None {
+        let (prog, prefix) = resolve_contracts_invocation(contracts_bin)?;
+        let push_contracts =
+            |cmds: &mut Vec<MeasurementCommand>, phase: &str, subargs: &[&str]| -> Result<(), XtaskError> {
+                let mut full_args = prefix.clone();
+                full_args.extend([
+                    "--root".to_string(),
+                    repo.display().to_string(),
+                    "--container".to_string(),
+                    "never".to_string(),
+                ]);
+                for a in subargs {
+                    full_args.push((*a).to_string());
+                }
+                guard_no_forbidden_flags(&full_args)?;
+                cmds.push(MeasurementCommand {
+                    phase: phase.to_string(),
+                    program: prog.clone(),
+                    args: full_args,
+                    envs: vec![],
+                });
+                Ok(())
+            };
+
+        push_contracts(&mut cmds, "contracts-lint", &["lint", "--format", "json"])?;
+        if repo.join("contracts/boundaries.toml").is_file() {
+            push_contracts(
+                &mut cmds,
+                "contracts-boundaries-validate",
+                &["boundaries", "validate"],
+            )?;
+        }
+        push_contracts(
+            &mut cmds,
+            "contracts-verify-scalar",
+            &["verify", "--suite", "scalar", "--json"],
+        )?;
+
+        if proof_scope == ProofScope::Full {
+            let repo_kind = match lang {
+                ProjectLanguage::Cpp => "seastar",
+                ProjectLanguage::Rust => "rust-driver",
+            };
+            push_contracts(
+                &mut cmds,
+                "contracts-exec-matrix",
+                &["exec", "matrix", "--repo", repo_kind, "--eval-only", "--json"],
+            )?;
+            push_contracts(
+                &mut cmds,
+                "contracts-gate",
+                &["gate", "--all-profiles", "--format", "json"],
+            )?;
+        }
+    }
+
     Ok(cmds)
 }
 
@@ -336,7 +448,14 @@ pub fn run<W1: Write, W2: Write>(
     let tmp_target = tempfile::tempdir().map_err(|e| {
         XtaskError::IntegrityOrTool(format!("failed to create temporary build directory: {e}"))
     })?;
-    let commands = build_measurement_commands(&repo, lang, tmp_target.path(), args.iterations)?;
+    let commands = build_measurement_commands(
+        &repo,
+        lang,
+        tmp_target.path(),
+        args.iterations,
+        args.proof_scope,
+        args.contracts_bin.as_deref(),
+    )?;
 
     let mut phases = Vec::with_capacity(commands.len());
     let mut overall_peak_rss: u64 = 0;

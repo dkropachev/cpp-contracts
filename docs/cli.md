@@ -333,7 +333,7 @@ Orchestrates native Rust host and pinned-container CI lanes and writes a determi
 
 ```bash
 cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
-  proof-resources <host|container> --output <PATH> [--disk-path <ABS_DIR>]
+  proof-resources <host|container> --output <PATH> [--disk-path <ABS_DIR>] [--min-disk-gib <N>]
 ```
 
 Inspects Linux `/proc/meminfo`, `/proc/sys/kernel/osrelease`, CPU affinity (`sched_getaffinity`), unified cgroup v2 (`memory.max`, `memory.current`, `memory.peak`, `memory.events`, `cpu.max`), and container storage free space (`statvfs` on Docker `DockerRootDir` or Podman `Store.GraphRoot`).
@@ -351,10 +351,10 @@ cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
   [--strict-accepted] [--probe-local | --probe-container] \
   [--check-workflows <DIR>] [--output <PATH>]
 
-# Plan (--dry-run) or execute (--push) toolchain image build/publication
+# Plan (--dry-run) or execute (--push) toolchain image build/publication (requires PACKAGE_TOKEN on --push)
 cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
   toolchain publish (--dry-run | --push) \
-  [--lock <PATH>] [--dockerfile <PATH>] [--destination <REPO>] \
+  [--lock <PATH>] [--dockerfile <PATH>] [--destination <REPO>] [--username <USER>] \
   [--revision <40-HEX>] [--archive <TAR_PATH>] [--update-lock <PATH>] [--output <PATH>]
 
 # Print deterministic lockfile + Dockerfile build digest identity
@@ -368,7 +368,7 @@ cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
 cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
   measure-downstream --repo <DIR> \
   [--lang <auto|cpp|rust>] [--iterations <N>] \
-  [--proof-scope <none|source-contracts|full>] \
+  [--proof-scope <none|source-contracts|full>] [--contracts-bin <PATH>] \
   [--cache-report <PATH>] [--output <PATH>] [--dry-run]
 ```
 

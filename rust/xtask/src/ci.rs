@@ -176,6 +176,19 @@ fn cargo_step(
     })
 }
 
+/// Container `PATH` preserving `/opt/rattle/rattle/build` and
+/// `/opt/rattle/rattle/build/cargo/release` alongside host Cargo binaries.
+pub const CONTAINER_PATH_WITH_HOST_CARGO: &str =
+    "/host-cargo/bin:/opt/rattle/rattle/build:/opt/rattle/rattle/build/cargo/release:/usr/local/bin:/usr/bin:/bin";
+
+/// Container `PATH` when using the image's embedded Rust toolchain.
+pub const CONTAINER_PATH_DEFAULT: &str =
+    "/opt/rust/cargo/bin:/opt/rattle/rattle/build:/opt/rattle/rattle/build/cargo/release:/usr/local/bin:/usr/bin:/bin";
+
+/// Isolated Cargo target directory inside proof containers so host and
+/// container build artifacts never collide.
+pub const CONTAINER_CARGO_TARGET_DIR: &str = "/workspace/rust/target-container";
+
 fn wrap_in_container(
     runtime: &str,
     image: &str,
@@ -208,6 +221,14 @@ fn wrap_in_container(
     ];
     if runtime == "podman" {
         args.push("--userns=keep-id".to_string());
+    } else if runtime == "docker" {
+        #[cfg(unix)]
+        {
+            let uid = unsafe { libc::geteuid() };
+            let gid = unsafe { libc::getegid() };
+            args.push("--user".to_string());
+            args.push(format!("{uid}:{gid}"));
+        }
     }
     args.extend([
         "-v".to_string(),
@@ -222,8 +243,12 @@ fn wrap_in_container(
         "LIBCLANG_LIBRARY=/usr/local/lib64/libclang.so".to_string(),
     ]);
     // Mount host Cargo/Rustup caches read-only so `--network none` container
-    // invocations reuse pre-fetched workspace crates and toolchains cleanly.
+    // invocations reuse pre-fetched workspace crates and toolchains cleanly,
+    // while isolating CARGO_TARGET_DIR and preserving Rattle's PATH entries.
+    let mut mounted_host_cargo = false;
     if step.program == "cargo" {
+        args.push("-e".to_string());
+        args.push(format!("CARGO_TARGET_DIR={CONTAINER_CARGO_TARGET_DIR}"));
         let home_dir = std::env::var_os("HOME").map(PathBuf::from);
         let cargo_home = std::env::var_os("CARGO_HOME")
             .map(PathBuf::from)
@@ -240,6 +265,7 @@ fn wrap_in_container(
                 args.push("CARGO_HOME=/host-cargo".to_string());
                 args.push("-e".to_string());
                 args.push("CARGO_NET_OFFLINE=true".to_string());
+                mounted_host_cargo = true;
             }
         }
         if let Some(rh) = rustup_home.filter(|p| p.is_dir()) {
@@ -249,11 +275,18 @@ fn wrap_in_container(
                 args.push(format!("{rh_str}:/host-rustup:ro"));
                 args.push("-e".to_string());
                 args.push("RUSTUP_HOME=/host-rustup".to_string());
-                args.push("-e".to_string());
-                args.push("PATH=/host-cargo/bin:/usr/local/bin:/usr/bin:/bin".to_string());
             }
         }
     }
+    args.push("-e".to_string());
+    args.push(format!(
+        "PATH={}",
+        if mounted_host_cargo {
+            CONTAINER_PATH_WITH_HOST_CARGO
+        } else {
+            CONTAINER_PATH_DEFAULT
+        }
+    ));
     for (k, v) in &step.envs {
         args.push("-e".to_string());
         args.push(format!("{k}={v}"));

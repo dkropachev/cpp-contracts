@@ -39,6 +39,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check host resources before building workspace
+        run: |
+          set -euo pipefail
+          cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
+            proof-resources host --min-disk-gib 10 --output build/ci/source/host-preflight.json
       - name: Run native Rust workspace build, clippy, and unit tests
         run: |
           set -euo pipefail
@@ -57,13 +62,12 @@ jobs:
             --strict-accepted \
             --check-workflows .github/workflows \
             --output build/ci/source/toolchain-check.json
-          cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
-            proof-resources host --output build/ci/source/host-preflight.json
           timeout --kill-after=30s 1200s docker pull "$PROOF_IMAGE"
           if [[ "$(docker image inspect "$PROOF_IMAGE" --format '{{.Id}}')" != 'sha256:7702c5d1fda92a5c02e6f19d70c5f1f631a4b0a5e52f6f3b3fbdd5c6d4d0b04d' ]]; then
             echo "The pulled image config differs from the accepted local image."
             exit 1
           fi
+          CONTAINER_PATH="/host-cargo/bin:/opt/rattle/rattle/build:/opt/rattle/rattle/build/cargo/release:/usr/local/bin:/usr/bin:/bin"
           timeout --kill-after=60s 1800s docker run --rm \
             --network none \
             --user "$(id -u):$(id -g)" \
@@ -73,8 +77,9 @@ jobs:
             -e HOME=/tmp \
             -e RUSTUP_HOME=/host-rustup \
             -e CARGO_HOME=/host-cargo \
+            -e CARGO_TARGET_DIR=/workspace/rust/target-container \
             -e CARGO_NET_OFFLINE=true \
-            -e PATH="/host-cargo/bin:/usr/local/bin:/usr/bin:/bin" \
+            -e "PATH=$CONTAINER_PATH" \
             -e CPP_CONTRACTS_IN_CONTAINER=1 \
             -e LIBCLANG_LIBRARY=/usr/local/lib64/libclang.so \
             -e ANTT_REQUIRE_REAL_TOOLS=1 \
@@ -90,8 +95,9 @@ jobs:
             -e HOME=/tmp \
             -e RUSTUP_HOME=/host-rustup \
             -e CARGO_HOME=/host-cargo \
+            -e CARGO_TARGET_DIR=/workspace/rust/target-container \
             -e CARGO_NET_OFFLINE=true \
-            -e PATH="/host-cargo/bin:/usr/local/bin:/usr/bin:/bin" \
+            -e "PATH=$CONTAINER_PATH" \
             -e CPP_CONTRACTS_IN_CONTAINER=1 \
             -e ANTT_REQUIRE_REAL_TOOLS=1 \
             "$PROOF_IMAGE" \
@@ -106,8 +112,9 @@ jobs:
             -e HOME=/tmp \
             -e RUSTUP_HOME=/host-rustup \
             -e CARGO_HOME=/host-cargo \
+            -e CARGO_TARGET_DIR=/workspace/rust/target-container \
             -e CARGO_NET_OFFLINE=true \
-            -e PATH="/host-cargo/bin:/usr/local/bin:/usr/bin:/bin" \
+            -e "PATH=$CONTAINER_PATH" \
             -e CPP_CONTRACTS_IN_CONTAINER=1 \
             -e ANTT_REQUIRE_REAL_TOOLS=1 \
             "$PROOF_IMAGE" \
@@ -122,8 +129,9 @@ jobs:
             -e HOME=/tmp \
             -e RUSTUP_HOME=/host-rustup \
             -e CARGO_HOME=/host-cargo \
+            -e CARGO_TARGET_DIR=/workspace/rust/target-container \
             -e CARGO_NET_OFFLINE=true \
-            -e PATH="/host-cargo/bin:/usr/local/bin:/usr/bin:/bin" \
+            -e "PATH=$CONTAINER_PATH" \
             -e CPP_CONTRACTS_IN_CONTAINER=1 \
             -e ANTT_REQUIRE_REAL_TOOLS=1 \
             "$PROOF_IMAGE" \

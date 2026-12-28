@@ -151,6 +151,8 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p build/ci/rust-bounded-proof
+          cargo fetch --manifest-path rust/Cargo.toml --locked
+          CONTAINER_PATH="/host-cargo/bin:/opt/rattle/rattle/build:/opt/rattle/rattle/build/cargo/release:/usr/local/bin:/usr/bin:/bin"
           timeout --kill-after=60s 1800s docker run --rm \
             --network none \
             --user "$(id -u):$(id -g)" \
@@ -160,10 +162,11 @@ jobs:
             -e HOME=/tmp \
             -e RUSTUP_HOME=/host-rustup \
             -e CARGO_HOME=/host-cargo \
+            -e CARGO_TARGET_DIR=/workspace/rust/target-container \
             -e CARGO_NET_OFFLINE=true \
             -e CPP_CONTRACTS_IN_CONTAINER=1 \
             -e ANTT_REQUIRE_REAL_TOOLS=1 \
-            -e PATH="/host-cargo/bin:/usr/local/bin:/usr/bin:/bin" \
+            -e "PATH=$CONTAINER_PATH" \
             "$PROOF_IMAGE" \
             cargo test --manifest-path rust/Cargo.toml --locked \
               -p contracts-antt -p contracts-verify -p contracts-exec -p contracts-frontend-rust
@@ -176,10 +179,11 @@ jobs:
             -e HOME=/tmp \
             -e RUSTUP_HOME=/host-rustup \
             -e CARGO_HOME=/host-cargo \
+            -e CARGO_TARGET_DIR=/workspace/rust/target-container \
             -e CARGO_NET_OFFLINE=true \
             -e CPP_CONTRACTS_IN_CONTAINER=1 \
             -e ANTT_REQUIRE_REAL_TOOLS=1 \
-            -e PATH="/host-cargo/bin:/usr/local/bin:/usr/bin:/bin" \
+            -e "PATH=$CONTAINER_PATH" \
             "$PROOF_IMAGE" \
             cargo run --manifest-path rust/Cargo.toml -p contracts-cli --locked -- \
               --container never verify --suite all --json \
@@ -193,10 +197,11 @@ jobs:
             -e HOME=/tmp \
             -e RUSTUP_HOME=/host-rustup \
             -e CARGO_HOME=/host-cargo \
+            -e CARGO_TARGET_DIR=/workspace/rust/target-container \
             -e CARGO_NET_OFFLINE=true \
             -e CPP_CONTRACTS_IN_CONTAINER=1 \
             -e ANTT_REQUIRE_REAL_TOOLS=1 \
-            -e PATH="/host-cargo/bin:/usr/local/bin:/usr/bin:/bin" \
+            -e "PATH=$CONTAINER_PATH" \
             "$PROOF_IMAGE" \
             cargo run --manifest-path rust/Cargo.toml -p contracts-cli --locked -- \
               --container never exec matrix --repo rust-driver --json \

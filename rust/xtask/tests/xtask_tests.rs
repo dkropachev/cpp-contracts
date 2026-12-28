@@ -2,15 +2,19 @@
 
 use contracts_schema::ExitCode;
 use std::fs;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
-use xtask::ci::{build_ci_plan, CiLane, ProofSelection, RuntimeChoice};
+use std::process::Command;
+use xtask::ci::{
+    build_ci_plan, CiLane, ProofSelection, RuntimeChoice, CONTAINER_CARGO_TARGET_DIR,
+};
 use xtask::proof_resources::{
-    evaluate_resources, parse_meminfo, CgroupRecord, ResourceScope, GIB,
+    evaluate_resources, evaluate_resources_with_min_disk, parse_meminfo,
+    validate_probed_storage_dir, CgroupRecord, ResourceScope, GIB,
 };
 use xtask::toolchain::{
-    compute_build_digest, scan_workflows_dir, validate_immutable_image_ref,
-    ACCEPTED_MANIFEST_DIGEST, DEFAULT_DESTINATION,
+    compute_build_digest, extract_registry_host, scan_workflow_text, scan_workflows_dir,
+    validate_immutable_image_ref, ACCEPTED_MANIFEST_DIGEST, DEFAULT_DESTINATION,
 };
 use xtask::{guard_no_forbidden_flags, run_with_io, scan_text_for_forbidden_flags};
 
@@ -573,4 +577,377 @@ fn measure_downstream_execution_telemetry_and_negative_controls() {
         "--dry-run",
     ]);
     assert_eq!(empty_code, ExitCode::ToolOrIntegrityError);
+}
+
+#[test]
+fn review1_f1_publish_custom_dockerfile_and_missing_package_token() {
+    let root = repo_root();
+    let lock = root.join("environment/toolchain.lock.json");
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let custom_dir = tmp.path().join("custom-env");
+    fs::create_dir_all(&custom_dir).unwrap();
+    let custom_df = custom_dir.join("Custom.Dockerfile");
+    fs::write(&custom_df, "FROM scratch\nLABEL test=1\n").unwrap();
+
+    // Custom --dockerfile must appear explicitly via `-f <path>` in build_argv.
+    let (code, stdout, stderr) = run_args(&[
+        "xtask",
+        "toolchain",
+        "publish",
+        "--dry-run",
+        "--lock",
+        &lock.display().to_string(),
+        "--dockerfile",
+        &custom_df.display().to_string(),
+    ]);
+    assert_eq!(code, ExitCode::Pass, "stderr: {stderr}");
+    let val: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    let build_argv: Vec<&str> = val["build_argv"]
+        .as_array()
+        .expect("build_argv")
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    let f_pos = build_argv
+        .iter()
+        .position(|a| *a == "-f")
+        .expect("missing -f flag in build_argv");
+    assert_eq!(build_argv[f_pos + 1], custom_df.display().to_string());
+    assert_eq!(build_argv.last().copied(), Some(custom_dir.to_str().unwrap()));
+
+    // extract_registry_host accepts valid registry paths and rejects hostless paths.
+    assert_eq!(
+        extract_registry_host("ghcr.io/dkropachev/cpp-contracts-toolchain").unwrap(),
+        "ghcr.io"
+    );
+    assert!(extract_registry_host("no-host/repo").is_err());
+
+    // Negative control: --push with missing or empty PACKAGE_TOKEN fails closed (exit 2)
+    // in a fresh subprocess (never mutating current test process env).
+    let bin = env!("CARGO_BIN_EXE_xtask");
+    let out_missing = Command::new(bin)
+        .env_remove("PACKAGE_TOKEN")
+        .args([
+            "toolchain",
+            "publish",
+            "--push",
+            "--lock",
+            &lock.display().to_string(),
+            "--dockerfile",
+            &custom_df.display().to_string(),
+        ])
+        .output()
+        .expect("spawn xtask");
+    assert_eq!(out_missing.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out_missing.stderr).contains("PACKAGE_TOKEN"));
+
+    let out_empty = Command::new(bin)
+        .env("PACKAGE_TOKEN", "   ")
+        .args([
+            "toolchain",
+            "publish",
+            "--push",
+            "--lock",
+            &lock.display().to_string(),
+            "--dockerfile",
+            &custom_df.display().to_string(),
+        ])
+        .output()
+        .expect("spawn xtask");
+    assert_eq!(out_empty.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out_empty.stderr).contains("PACKAGE_TOKEN"));
+}
+
+#[test]
+fn review1_f2_probe_mutual_exclusion_and_failure_receipt_persistence() {
+    let root = repo_root();
+    let lock = root.join("environment/toolchain.lock.json");
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // Passing both --probe-local and --probe-container fails closed with exit 2.
+    let (both_code, _, both_err) = run_args(&[
+        "xtask",
+        "toolchain",
+        "check",
+        "--lock",
+        &lock.display().to_string(),
+        "--probe-local",
+        "--probe-container",
+    ]);
+    assert_eq!(both_code, ExitCode::ToolOrIntegrityError);
+    assert!(both_err.contains("cannot be used with"));
+
+    // Probe failure (--probe-container without --image) MUST still write canonical receipt.
+    let receipt1 = tmp.path().join("probe-err-receipt.json");
+    let (code1, _, _) = run_args(&[
+        "xtask",
+        "toolchain",
+        "check",
+        "--lock",
+        &lock.display().to_string(),
+        "--probe-container",
+        "--output",
+        &receipt1.display().to_string(),
+    ]);
+    assert_eq!(code1, ExitCode::ToolOrIntegrityError);
+    let j1: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&receipt1).expect("receipt written")).unwrap();
+    assert_eq!(j1["status"], "tool-error");
+    assert!(j1["diagnostic"].as_str().is_some_and(|s| s.contains("--image")));
+
+    // Workflow scan failure MUST also persist canonical tool-error receipt to --output.
+    let bad_wf = tmp.path().join("bad-wf");
+    fs::create_dir_all(&bad_wf).unwrap();
+    fs::write(bad_wf.join("ci.yml"), "jobs:\n  a:\n    steps:\n      - run: python3 foo.py\n")
+        .unwrap();
+    let receipt2 = tmp.path().join("wf-err-receipt.json");
+    let (code2, _, _) = run_args(&[
+        "xtask",
+        "toolchain",
+        "check",
+        "--lock",
+        &lock.display().to_string(),
+        "--check-workflows",
+        &bad_wf.display().to_string(),
+        "--output",
+        &receipt2.display().to_string(),
+    ]);
+    assert_eq!(code2, ExitCode::ToolOrIntegrityError);
+    let j2: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&receipt2).expect("wf receipt written")).unwrap();
+    assert_eq!(j2["status"], "tool-error");
+    assert!(j2["diagnostic"].as_str().is_some_and(|s| s.contains("python3")));
+}
+
+#[test]
+fn review1_f3_container_wrap_preserves_rattle_path_docker_user_and_target_dir() {
+    let root = repo_root();
+    let accepted_image = format!("{DEFAULT_DESTINATION}@{ACCEPTED_MANIFEST_DIGEST}");
+
+    let docker_steps = build_ci_plan(
+        CiLane::Proof,
+        ProofSelection::Codegen,
+        &root,
+        Some(&accepted_image),
+        RuntimeChoice::Docker,
+        true,
+        true,
+    )
+    .expect("docker proof plan");
+    assert!(!docker_steps.is_empty());
+    for step in &docker_steps {
+        assert_eq!(step.program, "docker");
+        assert!(
+            step.args.iter().any(|a| a == "--user"),
+            "docker container wrap must pass --user <uid>:<gid>: {:?}",
+            step.args
+        );
+        assert!(
+            step.args
+                .iter()
+                .any(|a| a == &format!("CARGO_TARGET_DIR={CONTAINER_CARGO_TARGET_DIR}")),
+            "container wrap must isolate CARGO_TARGET_DIR: {:?}",
+            step.args
+        );
+        let path_env = step
+            .args
+            .iter()
+            .find(|a| a.starts_with("PATH="))
+            .expect("container wrap must set PATH");
+        assert!(
+            path_env.contains("/opt/rattle/rattle/build")
+                && path_env.contains("/opt/rattle/rattle/build/cargo/release"),
+            "container PATH dropped Rattle directories: {path_env}"
+        );
+    }
+
+    let podman_steps = build_ci_plan(
+        CiLane::Proof,
+        ProofSelection::Codegen,
+        &root,
+        Some(&accepted_image),
+        RuntimeChoice::Podman,
+        true,
+        true,
+    )
+    .expect("podman proof plan");
+    for step in &podman_steps {
+        assert_eq!(step.program, "podman");
+        assert!(step.args.iter().any(|a| a == "--userns=keep-id"));
+        assert!(!step.args.iter().any(|a| a == "--user"));
+        let path_env = step
+            .args
+            .iter()
+            .find(|a| a.starts_with("PATH="))
+            .expect("podman wrap must set PATH");
+        assert!(path_env.contains("/opt/rattle/rattle/build"));
+    }
+}
+
+#[test]
+fn review1_f4_measure_downstream_proof_scope_executes_contracts_and_fails_closed() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let cpp_repo = tmp.path().join("cpp-proof-scope");
+    fs::create_dir_all(cpp_repo.join("scripts")).unwrap();
+    fs::create_dir_all(cpp_repo.join("contracts")).unwrap();
+    fs::write(
+        cpp_repo.join("scripts/build_and_test.sh"),
+        "#!/usr/bin/env bash\nset -euo pipefail\necho ok > \"$BUILD_DIR/ok\"\n",
+    )
+    .unwrap();
+    fs::write(cpp_repo.join("contracts/boundaries.toml"), "# stub\n").unwrap();
+
+    // Synthetic passing & failing `contracts` executables for deterministic testing.
+    let ok_contracts = tmp.path().join("fake-contracts-ok.sh");
+    fs::write(&ok_contracts, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+    fs::set_permissions(&ok_contracts, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fail_contracts = tmp.path().join("fake-contracts-fail.sh");
+    fs::write(&fail_contracts, "#!/usr/bin/env bash\nexit 1\n").unwrap();
+    fs::set_permissions(&fail_contracts, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Positive control: --proof-scope full genuinely executes all build + contracts phases.
+    let full_receipt = tmp.path().join("full-ok.json");
+    let (code_ok, stdout_ok, stderr_ok) = run_args(&[
+        "xtask",
+        "measure-downstream",
+        "--repo",
+        &cpp_repo.display().to_string(),
+        "--iterations",
+        "1",
+        "--proof-scope",
+        "full",
+        "--contracts-bin",
+        &ok_contracts.display().to_string(),
+        "--output",
+        &full_receipt.display().to_string(),
+    ]);
+    assert_eq!(code_ok, ExitCode::Pass, "stderr: {stderr_ok}");
+    let val_ok: serde_json::Value = serde_json::from_str(&stdout_ok).expect("json");
+    let phase_names: Vec<&str> = val_ok["phases"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["phase"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        phase_names,
+        vec![
+            "cold-build-test",
+            "warm-build-test-1",
+            "contracts-lint",
+            "contracts-boundaries-validate",
+            "contracts-verify-scalar",
+            "contracts-exec-matrix",
+            "contracts-gate",
+        ]
+    );
+
+    // Negative control: failing contracts phase under --proof-scope source-contracts MUST fail (exit 1).
+    let fail_receipt = tmp.path().join("source-fail.json");
+    let (code_fail, _, _) = run_args(&[
+        "xtask",
+        "measure-downstream",
+        "--repo",
+        &cpp_repo.display().to_string(),
+        "--iterations",
+        "1",
+        "--proof-scope",
+        "source-contracts",
+        "--contracts-bin",
+        &fail_contracts.display().to_string(),
+        "--output",
+        &fail_receipt.display().to_string(),
+    ]);
+    assert_eq!(code_fail, ExitCode::GateFailed);
+    let val_fail: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&fail_receipt).unwrap()).unwrap();
+    assert_eq!(val_fail["status"], "failed");
+    assert_eq!(
+        val_fail["phases"].as_array().unwrap().last().unwrap()["phase"],
+        "contracts-lint"
+    );
+}
+
+#[test]
+fn review1_f5_workflow_scanner_rejects_unpinned_images_and_python3() {
+    // Valid pinned references pass.
+    let valid_yaml = format!(
+        "jobs:\n  a:\n    env:\n      IMG: '{DEFAULT_DESTINATION}@{ACCEPTED_MANIFEST_DIGEST}'\n      BASE: 'scylladb/scylla-toolchain@sha256:14a537cf3815cfa5147ee780356d31b2dc0c3298a3a20089b88d746d4b66d299'\n    steps:\n      - run: cargo test --workspace --locked\n"
+    );
+    assert!(scan_workflow_text(&valid_yaml, "ok.yml").is_ok());
+
+    // Negative controls: unpinned mutable tags, bare repos, malformed hashes, and python3 fail closed.
+    for bad_snippet in [
+        "run: docker pull ghcr.io/dkropachev/cpp-contracts-toolchain:latest",
+        "run: docker pull ghcr.io/dkropachev/cpp-contracts-toolchain",
+        "run: docker pull scylladb/scylla-toolchain:2026",
+        "run: docker pull scylladb/scylla-toolchain@sha256:1234",
+        "run: docker pull ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837B23221169FBFFD84C8C29ADF4EC374090E17B3DD61E51107CFE8E29FF8C9E",
+        "run: python3 -m unittest",
+    ] {
+        assert!(
+            scan_workflow_text(bad_snippet, "bad.yml").is_err(),
+            "expected workflow scanner to reject `{bad_snippet}`"
+        );
+    }
+}
+
+#[test]
+fn review1_f6_f7_proof_resources_storage_validation_and_min_disk_gib() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+
+    // Storage path validator accepts real absolute dir and rejects unsafe paths.
+    assert!(validate_probed_storage_dir(&tmp.path().display().to_string(), "test").is_ok());
+    assert!(validate_probed_storage_dir("", "test").is_err());
+    assert!(validate_probed_storage_dir("relative/path", "test").is_err());
+    assert!(validate_probed_storage_dir("/tmp/../etc", "test").is_err());
+    assert!(validate_probed_storage_dir("/tmp/bad\0dir", "test").is_err());
+    let link_dir = tmp.path().join("link-storage");
+    symlink(tmp.path(), &link_dir).unwrap();
+    assert!(validate_probed_storage_dir(&link_dir.display().to_string(), "test").is_err());
+
+    // Custom min_disk_gib threshold behaves accurately.
+    let uncapped = vec![CgroupRecord {
+        path: "/sys/fs/cgroup".to_string(),
+        memory_max: Some("max".to_string()),
+        memory_current: Some("0".to_string()),
+        memory_peak: None,
+        memory_events: None,
+        cpu_max: Some("max 100000".to_string()),
+    }];
+    let pass_10g = evaluate_resources_with_min_disk(
+        16 * GIB,
+        4,
+        &uncapped,
+        ResourceScope::Host,
+        Some(12 * GIB),
+        10 * GIB,
+    )
+    .unwrap();
+    assert!(pass_10g.failures.is_empty());
+
+    let fail_10g = evaluate_resources_with_min_disk(
+        16 * GIB,
+        4,
+        &uncapped,
+        ResourceScope::Host,
+        Some(9 * GIB),
+        10 * GIB,
+    )
+    .unwrap();
+    assert!(fail_10g.failures.iter().any(|f| f.contains("10 GiB free")));
+
+    // --min-disk-gib 0 fails closed with exit 2.
+    let out_file = tmp.path().join("zero-disk.json");
+    let (code_zero, _, _) = run_args(&[
+        "xtask",
+        "proof-resources",
+        "host",
+        "--min-disk-gib",
+        "0",
+        "--output",
+        &out_file.display().to_string(),
+    ]);
+    assert_eq!(code_zero, ExitCode::ToolOrIntegrityError);
 }
