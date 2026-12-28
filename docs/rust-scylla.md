@@ -94,6 +94,13 @@ state. The CI selection always uses the two standard requests.
 `--require-whole` rejects a conditional entry as evidence for the entire
 executable.
 
+The default job records 852 files. Each request has a cold and a primed
+build. Each build has three shared files and 105 files per profile.
+The gate derives their paths from the selection. It requires a digest for
+every path and checks the image, link, entry index and operation listing
+against the profile record. The worker also reads and hashes the files.
+Keep the complete packages to repeat that check.
+
 ## Checking retained packages
 
 Keep the entire worker checkout, including the uncompressed proof
