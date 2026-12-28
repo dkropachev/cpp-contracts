@@ -151,6 +151,12 @@ def _regular_with_identity(path):
         os.close(fd)
 
 
+def _decode_record(payload, expected):
+    if hashlib.sha256(payload.encode()).hexdigest() != expected:
+        raise DurableError("corrupt durable journal record")
+    return json.loads(payload)
+
+
 class _Database:
     def __init__(self, path, *, readonly=False):
         self.path = Path(path)
@@ -189,10 +195,18 @@ class _Database:
         row = self.connection.execute("SELECT payload,sha FROM records WHERE collection=? AND key=?", (collection, key)).fetchone()
         if row is None:
             raise KeyError(key)
-        payload, expected = row
-        if hashlib.sha256(payload.encode()).hexdigest() != expected:
-            raise DurableError("corrupt durable journal record")
-        return json.loads(payload)
+        return _decode_record(*row)
+
+    @contextmanager
+    def readonly_rows(self, collection):
+        cursor = self.connection.execute(
+            "SELECT key,payload,sha FROM records WHERE collection=? ORDER BY key", (collection,))
+        try:
+            yield cursor
+        finally:
+            # A suspended iterator can outlive its reader.
+            if self.guard is not None:
+                cursor.close()
 
     def keys(self, collection):
         # Finalization updates payloads while traversing canonical keys. Do not
@@ -302,13 +316,29 @@ class _DiskList(Sequence):
 
     def __iter__(self):
         self.flush()
-        # Missing, duplicate, nonnumeric or reordered rows cannot be hidden by
-        # reading only a convenient subset of the ordered journal.
-        for index, key in enumerate(self.database.keys(self.collection)):
-            if key != f"{index:09d}":
+        visited = 0
+
+        def check_key(key):
+            nonlocal visited
+            if key != f"{visited:09d}":
                 raise DurableError("durable array journal order is invalid")
-            yield self.database.get(self.collection, key)
-        if self.database.count(self.collection) != self.length:
+            visited += 1
+
+        if self.database.readonly:
+            def decode(row):
+                key, payload, expected = row
+                check_key(key)
+                return _decode_record(payload, expected)
+
+            # Drop the raw payload before yielding a potentially large TU.
+            with self.database.readonly_rows(self.collection) as rows:
+                yield from map(decode, rows)
+        else:
+            # Finalization rewrites rows between yields. Fetch each value live.
+            for key in self.database.keys(self.collection):
+                check_key(key)
+                yield self.database.get(self.collection, key)
+        if self.database.count(self.collection) != self.length or visited != self.length:
             raise DurableError("durable array journal length changed")
 
 

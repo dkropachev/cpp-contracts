@@ -30,6 +30,12 @@ TU writes commit together. Once a profile is finalized, its function rows move
 from the canonical ID index into the ordered function array. Each row keeps its
 payload and checksum until the profile visibility update.
 
+For each full scan of a sealed function or TU array, the reader streams keys,
+payloads and checksums through one ordered SQLite cursor. It checks each
+position and checksum before decoding a fresh record, then verifies the array
+length. Indexed reads still fetch one record. Writable finalization pages
+through keys so it can update rows between reads.
+
 Native parsing and per-TU extraction retain their existing resource needs.
 Only profile accumulation moves to disk. The original
 full record fields remain in storage and in `inventory.json.gz`. A canonical

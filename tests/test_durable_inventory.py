@@ -38,6 +38,73 @@ class DurableStorageTests(unittest.TestCase):
         self.database = _Database(self.root / 'records.sqlite')
         self.addCleanup(self.database.close)
 
+    def reader(self):
+        self.database.connection.commit()
+        reader = _Database(self.database.path, readonly=True)
+        self.addCleanup(reader.close)
+        return reader
+
+    def test_readonly_arrays_stream_in_order_with_constant_query_count(self):
+        values = [{'receipt': [i // 2, 'é']} for i in range(129)]
+        for i in reversed(range(len(values))):
+            self.database.put('commands', f'{i:09d}', values[i])
+        reader = self.reader()
+        for name, expected in [('empty', []), ('commands', values)]:
+            array = _DiskList(reader, name)
+            statements = []
+            reader.connection.set_trace_callback(statements.append)
+            self.assertEqual(list(array), expected)
+            reader.connection.set_trace_callback(None)
+            self.assertEqual(len(statements), 2, statements)
+            self.assertIn('count(*)', statements[-1].lower())
+            self.assertEqual(stream_digest(array), digest(expected))
+
+    def test_readonly_iterators_are_independent_and_can_close_early(self):
+        values = [{'receipt': [i]} for i in range(3)]
+        for i, value in enumerate(values):
+            self.database.put('commands', f'{i:09d}', value)
+        reader = self.reader()
+        array = _DiskList(reader, 'commands')
+        first, second = iter(array), iter(array)
+        next(first)['receipt'].clear()
+        self.assertEqual(next(second), values[0])
+        self.assertEqual(array[0], values[0])
+        first.close()
+        self.assertEqual(list(second), values[1:])
+        self.assertEqual(list(array), values)
+        suspended = iter(array)
+        next(suspended)
+        reader.close()
+        suspended.close()
+
+    def test_readonly_arrays_check_position_before_checksum_and_decode(self):
+        for name, key in [('gap', '000000002'), ('invalid', 'x'), ('empty', ''), ('null', None),
+                          ('corrupt', '000000001')]:
+            self.database.put(name, '000000000', {'id': 'first'})
+            self.database.connection.execute('INSERT INTO records VALUES(?,?,?,?)', (name, key, '{', 'bad'))
+        reader = self.reader()
+        for name in ('gap', 'invalid', 'empty', 'null'):
+            with self.subTest(name=name), self.assertRaisesRegex(DurableError, 'journal order'):
+                list(_DiskList(reader, name))
+        array = _DiskList(reader, 'corrupt')
+        rows = iter(array)
+        self.assertEqual(next(rows), {'id': 'first'})
+        with self.assertRaisesRegex(DurableError, 'corrupt durable journal record'):
+            next(rows)
+        with self.assertRaisesRegex(DurableError, 'corrupt durable journal record'):
+            array[1]
+        with self.assertRaises(KeyError):
+            reader.get('corrupt', '000000002')
+
+    def test_writable_scan_sees_rewrites_to_upcoming_rows(self):
+        array = _DiskList(self.database, 'functions')
+        array.append('first')
+        array.append('pending')
+        rows = iter(array)
+        self.assertEqual(next(rows), 'first')
+        array[1] = 'updated'
+        self.assertEqual(list(rows), ['updated'])
+
     def test_exact_canonical_hash_and_ordered_complete_arrays(self):
         array = _DiskList(self.database, 'commands')
         values = [{'z': 'nonascii é\n', 'n': 1.5, 'b': [True, None]}, {'a': 'two'}]
@@ -300,12 +367,18 @@ class DurableInventoryTests(unittest.TestCase):
         picks = [f for f in actual['profiles'][0]['functions'] if f['qualified_name'] == 'pick']
         self.assertEqual(len(picks), 2)
         self.assertNotEqual(picks[0]['id'], picks[1]['id'])
-        with patch.object(_Database, 'get', autospec=True, side_effect=_Database.get) as get, \
-                open_inventory(self.output) as stored:
-            reads = [collection for (_, collection, _), _ in get.call_args_list]
-            profile = expected['profiles'][0]
-            self.assertEqual(reads.count('c++23-dev:functions'), len(profile['functions']))
-            self.assertEqual(reads.count('c++23-dev:translation_units'), 2 * len(self.commands))
+        statements = []
+        connect = sqlite3.connect
+
+        def trace(*args, **kwargs):
+            connection = connect(*args, **kwargs)
+            connection.set_trace_callback(statements.append)
+            return connection
+
+        with patch.object(sqlite3, 'connect', trace), open_inventory(self.output) as stored:
+            reads = [sql for sql in statements if 'payload' in sql]
+            self.assertEqual(sum('c++23-dev:functions' in sql for sql in reads), 1)
+            self.assertEqual(sum('c++23-dev:translation_units' in sql for sql in reads), 2)
             self.assertEqual(stream_digest(stored.report), digest(expected))
         with self.assertRaises(FileExistsError):
             self.extract(durable=True)

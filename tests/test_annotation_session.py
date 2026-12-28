@@ -111,16 +111,16 @@ class AnnotationSessionTests(unittest.TestCase):
         class TrackedRecord(dict):
             pass
 
-        read = fixtures._Database.get
+        decode = fixtures.durable._decode_record
 
-        def track(database, collection, key):
-            value = read(database, collection, key)
+        def track(payload, expected):
+            value = decode(payload, expected)
             if isinstance(value, dict) and value.get('status') == 'parsed' and 'native_roles' in value:
                 value = TrackedRecord(value)
                 references.append(weakref.ref(value))
             return value
 
-        with patch.object(fixtures._Database, 'get', track), self.session() as session:
+        with patch.object(fixtures.durable, '_decode_record', track), self.session() as session:
             self.assertGreaterEqual(len(references), 2)
             self.assertTrue(all(ref() is None for ref in references))
             self.assertEqual(session._locators, tuple(
