@@ -71,6 +71,7 @@ pub struct SeastarFullVerificationReport {
     pub lint_files_checked: usize,
     pub lint_targets_checked: usize,
     pub lint_error_count: usize,
+    pub subsystem_coverage: crate::CoverageBySubsystem,
     pub core_suite_report: SuiteRunReport,
     pub domain_controls: Vec<VerifiedDomainReceiptSummary>,
     pub deleted_overload_checks: BTreeMap<String, Value>,
@@ -357,7 +358,6 @@ pub fn run_seastar_full_verification(
         .collect::<BTreeSet<_>>()
         .into_iter()
         .collect();
-    drop(sidecars);
 
     let mut profiles_map: BTreeMap<String, Value> = BTreeMap::new();
     for &pid in SEASTAR_DECLARED_PROFILES {
@@ -521,11 +521,21 @@ pub fn run_seastar_full_verification(
     replay_bundle(&clean_bundle_dir, &replay_opts)?;
     replay_bundle(&incremental_bundle_dir, &replay_opts)?;
 
-    let equivalence = {
+    let (equivalence, subsystem_coverage) = {
         let (_, _, clean_manifest) = load_replay_bundle(&clean_bundle_dir)?;
         let (_, _, inc_manifest) = load_replay_bundle(&incremental_bundle_dir)?;
-        compare_clean_and_incremental(&clean_manifest, &inc_manifest)?
+        let coverage = crate::subsystems::reconcile(&sidecars, &clean_manifest.targets)?;
+        if coverage != crate::subsystems::reconcile(&sidecars, &inc_manifest.targets)? {
+            return Err(SeastarError::FullVerify(
+                "subsystem coverage differs across replays".into(),
+            ));
+        }
+        (
+            compare_clean_and_incremental(&clean_manifest, &inc_manifest)?,
+            coverage,
+        )
     };
+    drop(sidecars);
     if !equivalence.equivalent {
         return Err(SeastarError::FullVerify(format!(
             "clean vs incremental replay equivalence failed ({} mismatch(es))",
@@ -559,13 +569,14 @@ pub fn run_seastar_full_verification(
     let whole_project_complete = gate_report.whole_project_complete;
 
     let mut report = SeastarFullVerificationReport {
-        schema_version: 3,
+        schema_version: 4,
         kind: "seastar-full-verification-report".to_string(),
         source_revision,
         source_dirty,
         lint_files_checked,
         lint_targets_checked,
         lint_error_count,
+        subsystem_coverage,
         core_suite_report,
         domain_controls: verified_domains,
         gate_method_reports,
