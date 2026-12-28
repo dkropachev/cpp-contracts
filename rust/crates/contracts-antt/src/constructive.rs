@@ -343,7 +343,7 @@ fn iter_oantt_files(directory: &Path) -> Result<Vec<(PathBuf, PathBuf)>, AnTTErr
             }
         }
     }
-    entries.sort_by(|a, b| path_to_posix(&a.0).cmp(&path_to_posix(&b.0)));
+    entries.sort_by_key(|a| path_to_posix(&a.0));
     Ok(entries)
 }
 
