@@ -93,10 +93,9 @@ class AsyncProofStrategy(LifetimeStrategy):
         suffix += "pub mod StateRules\nfrom cpp_contracts_checked.StateRules use sequence_go, sequence_stop, branch_yes, branch_no, branch_both, cleanup_go, cleanup_stop, invoke_equal, nonthrowing_equal, recover_go, recover_stop\n"
         suffix += "from cpp_contracts_checked.Lifetime use eval, bit, truth, put, control, after_cleanup\n"
         cases, coverage = [], []
+        reusable = {}
         for vector in itertools.product((0, 1), repeat=len(choices)):
-            bits = dict(zip(choices, vector))
-            case = next((case for case in cases if all(bits[int(i)] == bit
-                        for i, bit in case["decoder_values"].items())), None)
+            case = reusable.get(vector)
             if case is None:
                 label = "async_state_" + str(len(cases))
                 declarations, case = States(encoding["program"], inputs, vector, label=label).generate()
@@ -107,6 +106,13 @@ class AsyncProofStrategy(LifetimeStrategy):
                     [*case["premises"], application + " ≡ " + case["root_memory"]]) + "\n"
                 suffix += case["name"] + " " + " ".join([*params, *case["hypotheses"]]) + " = " + case["root_proof"] + "\n"
                 cases.append(case)
+                # Each vector occurs once. Only partial decoders can match later
+                # vectors, and the first matching case wins for each of the ≤256.
+                decoder = case["decoder_values"]
+                if len(decoder) < len(choices):
+                    domains = [(decoder[i],) if i in decoder else (0, 1) for i in map(str, choices)]
+                    for match in itertools.product(*domains):
+                        reusable.setdefault(match, case)
             coverage.append({"vector": list(vector), "case": case["name"]})
         rewritten, observed = [], {name: set() for name in names}
         by_name = {case["name"]: case for case in cases}

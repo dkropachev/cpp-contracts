@@ -126,6 +126,12 @@ strengthened. The retained receipt maps each original predicate to its observed
 control, result, exception-tag and allocation-storage cells; whole-store case
 lemmas also retain the source effects on all other cells.
 
+Factoring visits each zero/successor vector once, in input order. A case
+that uses every environmental slot applies only to its own vector. For a
+partial case, the generator indexes both values of each unused slot and
+keeps the first matching case for each vector. The eight-slot limit bounds
+this index to 256 entries. The receipt still lists every vector in order.
+
 The installed strategy binds its Python generator, checked AnTT rules and shared
 lifetime implementation. Generated projects retain the unchanged model bytes,
 original theorem scripts, full environmental coverage and intermediate states.

@@ -3,6 +3,7 @@
 These checks never parse C++, run a compiler, or invoke a proof checker.
 """
 import importlib
+import itertools
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
@@ -15,6 +16,7 @@ from cpp_contracts.asynchronous.language import component_adapter
 from cpp_contracts.asynchronous.proofs import AsyncProofStrategy
 from cpp_contracts.cli import verification_strategy
 from cpp_contracts.ir import IRError, current_implementation
+from cpp_contracts.lifetime.components import proof_clauses
 from cpp_contracts.lifetime.verification import LifetimeStrategy
 from cpp_contracts.verification.generate import Unsupported as BackendUnsupported
 
@@ -96,6 +98,40 @@ class AcceptedInterfaceTests(unittest.TestCase):
                 strategy.generate(*([None] * 8))
         with self.assertRaisesRegex(BackendUnsupported, "counterexample observation rule"):
             strategy.generate_counterexample(*([None] * 8))
+
+    def test_factoring_reuses_partial_cases_across_nonadjacent_vectors(self):
+        choice = {"kind": "allocation-failure"}
+        inputs = [choice, {"kind": "source-parameter", "type": {"bits": 32}}, choice, choice]
+        # The last choice controls whether the first is needed.
+        program = ("sequence", ("branch", ("input", 3),
+                                ("branch", ("input", 0), ("skip",), ("skip",)), ("skip",)),
+                   ("branch", ("input", 2), ("skip",), ("skip",)))
+        original = ("safety : (p0 p1 p2 p3 : ℕ) → p1 < 4294967296 → eqb ((source p0 p1 p2 p3) 0) 0 ≡ true\n"
+                    + proof_clauses("safety", inputs, ["h1"]))
+        _, proof, receipt, names = AsyncProofStrategy.factor(
+            original, {"inputs": inputs, "program": program}, ("obligations.safety",))
+        cases = [f"async_source_case_{i}" for i in range(6)]
+        self.assertEqual(names, tuple("cpp_contracts_checked." + name for name in cases))
+        self.assertEqual([case["decoder_values"] for case in receipt["cases"]], [
+            {"2": 0, "3": 0}, {"0": 0, "2": 0, "3": 1},
+            {"2": 1, "3": 0}, {"0": 0, "2": 1, "3": 1},
+            {"0": 1, "2": 0, "3": 1}, {"0": 1, "2": 1, "3": 1}])
+        self.assertEqual(receipt["coverage"], [
+            {"vector": list(vector), "case": cases[index]}
+            for vector, index in zip(itertools.product((0, 1), repeat=3), (0, 1, 2, 3, 0, 4, 2, 5))])
+        self.assertIn("(async_source_case_2 (suc failure0) p1 (suc failure2) zero h1 (failure_nonzero failure2) refl)", proof)
+
+    def test_factoring_reuses_an_empty_decoder_for_every_vector(self):
+        inputs = [{"kind": "allocation-failure"} for _ in range(8)]
+        original = ("safety : (p0 p1 p2 p3 p4 p5 p6 p7 : ℕ) → eqb ((source p0 p1 p2 p3 p4 p5 p6 p7) 0) 0 ≡ true\n"
+                    + proof_clauses("safety", inputs, []))
+        _, _, receipt, names = AsyncProofStrategy.factor(
+            original, {"inputs": inputs, "program": ("skip",)}, ("obligations.safety",))
+        self.assertEqual(names, ("cpp_contracts_checked.async_source_case_0",))
+        self.assertEqual(receipt["cases"][0]["decoder_values"], {})
+        self.assertEqual(receipt["coverage"], [
+            {"vector": list(vector), "case": "async_source_case_0"}
+            for vector in itertools.product((0, 1), repeat=8)])
 
     def test_async_proof_factoring_enforces_environmental_bounds_and_clause_completeness(self):
         from cpp_contracts.lifetime.algebra import Unsupported as AlgebraUnsupported
