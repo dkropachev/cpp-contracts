@@ -231,7 +231,13 @@ fn live_seastar_repo_scan_and_boundary_integrity_when_present() {
 
     let mut req = CoverageGateRequest::for_repo(seastar_root.clone());
     req.declared_profiles = seastar_declared_profiles();
-    req.boundary_registry_path = Some(seastar_root.join("contracts/boundaries/impossible-and-trusted.json"));
+    let toml_reg = seastar_root.join("contracts/boundaries.toml");
+    let json_reg = seastar_root.join("contracts/boundaries/impossible-and-trusted.json");
+    req.boundary_registry_path = Some(if toml_reg.symlink_metadata().is_ok() {
+        toml_reg
+    } else {
+        json_reg
+    });
     req.validate_boundary_paths = true;
 
     let report = evaluate_coverage_gate(&req).expect("live Seastar gate evaluation should succeed");

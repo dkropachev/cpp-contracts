@@ -2,11 +2,13 @@
   "schema_version": 1,
   "release_channel": "pre-release",
   "core": {
-    "package": "cpp-contracts",
+    "workspace": "rust/Cargo.toml",
+    "cli_package": "contracts-cli",
+    "xtask_package": "xtask",
     "version": "0.1.0",
     "shared_interface_schema_version": 1,
     "shared_semantics": "cpp-contracts.shared-scalar.v1",
-    "python": ">=3.12 (pinned image: 3.14.8)"
+    "msrv": "1.93.0 (stable)"
   },
   "cpp_adapter": {
     "version": "1.0.0",
@@ -33,7 +35,7 @@
     "cargo_command": {
       "package": "cargo-contracts",
       "version": "0.1.0",
-      "msrv": "1.75+ (stable)"
+      "msrv": "1.93.0 (stable)"
     }
   },
   "proof_tools": {

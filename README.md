@@ -1,55 +1,84 @@
 # cpp-contracts
 
-Reusable infrastructure for contracts and verification linked to actual C++ source, with Seastar as the pilot.
+Source-linked formal contract verification infrastructure for C++ and Rust, with Seastar and `scylla-rust-driver` as pilots.
 
-The planned pipeline is:
+All core contract inventory, sidecar authoring/linting, boundary registry auditing, dual-kernel axiom-free AnTT verification, mutation testing, incremental replay, complete-coverage gating, M2 executable assurance, and CI/toolchain automation run natively in Rust via the workspace in [`rust/`](rust/Cargo.toml):
+
+- **`contracts`** (`rust/crates/contracts-cli`) — unified native CLI for C++ and Rust repositories.
+- **`cargo contracts`** (`rust/cargo-contracts`) — native Cargo subcommand forwarding identically to `contracts-cli`.
+- **`xtask`** (`rust/xtask`) — native CI orchestration, Linux proof-resource preflight, accepted-toolchain verification/publication, and downstream CI telemetry (`cargo run --manifest-path rust/Cargo.toml -p xtask -- ...`).
+- **`cpp-contracts-macros`** (`rust/contracts-macros`) — zero-dependency stable Rust annotation macro crate emitting inert `#[doc = "cpp-contracts:v1:..."]` metadata only.
+- **`cpp-contracts-rustc-driver`** (`rust/driver`) — pinned nightly `rustc_driver` MIR extractor (`nightly-2026-08-20`).
 
 ```text
-Actual C++ AST
-  → explicit verification IR
-  → generated Rattle verification programs and AnTT obligations
-  → checked reports
+Actual C++ AST (libclang) / Rust MIR (rustc_driver)
+  → declarative contracts.toml & contracts/boundaries.toml
+  → adjacent <source>.contracts.hpp sidecars / #[contract(...)] annotations
+  → dual-kernel axiom-free AnTT obligations (antt + antt-core) & M2 executable checks
+  → fail-closed JSON / Markdown / SARIF reports, replay bundles, and complete-coverage gates
 ```
 
-Contracts will live in adjacent `<source-filename>.contracts.hpp` sidecars containing declarations and typed comment annotations. Implementations stay in the original C++ source. Generated artifacts belong in the build directory.
+> **Note on `cpp_contracts/scylla/`:** Legacy C++ Python CLIs, `scripts/*.py`, `pyproject.toml`, and legacy Python unit tests have been retired in favor of the native Rust binaries above. `cpp_contracts/scylla/` (together with its transitive Python runtime closure, `.antt` reference parity files, and `tests/test_complete_coverage_gate.py`) remains temporarily to support the parallel `driver-153` `contracts-scylla` migration.
 
-The repository provides a [pinned development environment](environment/README.md), a [Clang source inventory](docs/inventory.md) and [adjacent typed contract sidecars](docs/contracts.md), including scaffolding, canonical source binding and comment linting. The [Seastar baseline](docs/baselines/seastar.md) records completed fork synchronization; Seastar-specific contracts and experiments live in the fork. Inventory and contract results describe the supplied translation units and declared profiles. Annotation typing is separate from verification: proof obligations remain unproved. Environment smoke results do not certify C++ functions, and no source-linked proof result is claimed.
+## Documentation
+
+| Document | Scope |
+| --- | --- |
+| [End-to-End User Flows](docs/user-flows.md) | Day-0 bootstrap, author loop, bounded PR CI, release complete-coverage gate, and M2 executable assurance walkthroughs. |
+| [CLI Reference](docs/cli.md) | Complete command, flag, output format (`human`/`table`/`json`/`markdown`/`sarif`), container delegation, and exit-code reference for `contracts`, `cargo contracts`, and `xtask`. |
+| [`contracts.toml` & `boundaries.toml` Reference](docs/contracts-toml.md) | Strict `deny_unknown_fields` manifest schemas, profile declarations, budget enforcement, and fail-closed boundary registry rules. |
+| [Packaging & Compatibility](docs/packaging.md) | Installing `contracts`, `cargo-contracts`, `cpp-contracts-macros`, and `cpp-contracts-rustc-driver` (see also [`docs/compatibility.json`](docs/compatibility.json)). |
+| [Downstream CI Adoption](docs/downstream-ci.md) | Copyable C++ and Rust downstream CI lanes, measured cold/warm budgets, and warm-cache vs. immutable evidence separation. |
+| [Pinned Development Environment](environment/README.md) | Digest-pinned proof toolchain container (`environment/toolchain.lock.json`) containing Clang 22.1.8, Rattle, AnTT, `antt-core`, and Bazel. |
+
+## Quick Start
+
+```bash
+# Build and test the native Rust workspace
+cargo test --manifest-path rust/Cargo.toml --workspace --locked
+
+# Initialize declarative contracts.toml and contracts/boundaries.toml in a repository
+cargo run --manifest-path rust/Cargo.toml -p contracts-cli --locked -- \
+  init --lang cpp --build cmake --name my_cpp_lib
+# Or via the Cargo subcommand for Rust repositories:
+cargo contracts init --lang rust --build cargo --name my_rust_crate
+
+# Inspect environment, contracts.toml, and container delegation plan
+contracts doctor --check-container
+
+# Validate the trust & impossibility boundary registry
+contracts boundaries validate
+
+# Verify locked toolchain manifest, accepted @sha256 image, and workflow policies via xtask
+cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
+  toolchain check --check-workflows .github/workflows
+
+# Run host CI checks via xtask
+cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
+  ci source --output build/ci/source
+```
 
 ## Repository boundaries
 
 | Repository | Purpose |
 | --- | --- |
-| [dkropachev/cpp-contracts](https://github.com/dkropachev/cpp-contracts) | Reusable tooling, development environment, verification infrastructure and project planning. |
-| [dkropachev/seastar](https://github.com/dkropachev/seastar) | Seastar contracts, experiments, proof-suite inputs and findings. |
-| [scylladb/seastar](https://github.com/scylladb/seastar) | Read-only synchronization source. |
+| [dkropachev/cpp-contracts](https://github.com/dkropachev/cpp-contracts) | Reusable native Rust tooling, pinned proof environment, verification infrastructure, and project planning (`main`). |
+| [dkropachev/seastar](https://github.com/dkropachev/seastar) | Seastar contracts, `contracts.toml`, `contracts/boundaries.toml`, experiments, and proof-suite inputs (`experiments/cpp-contracts`). |
+| [scylladb/seastar](https://github.com/scylladb/seastar) | Read-only upstream synchronization source. |
+| [scylladb/scylla-rust-driver](https://github.com/scylladb/scylla-rust-driver) | Read-only upstream synchronization source. |
 
-Before experiments, synchronize upstream into the fork, preserve fork-only work, record the resulting SHA and create `experiments/cpp-contracts` in `dkropachev/seastar`. Never force-reset existing branches. This project creates no upstream branches, PRs, issues, comments or workflow runs.
-
-## Planning
-
-| Epic | Scope |
-| --- | --- |
-| [C++ contract verification infrastructure (#1)](https://github.com/dkropachev/cpp-contracts/issues/1) | Complete agreed design and 11 child issues for baseline synchronization, reproducible environment, inventory, sidecars, coverage, IR extraction, Rattle/AnTT integration, ownership/exceptions, async/shards, the core Seastar proof suite, and CLI/reports/CI. |
-| [Executable-level assurance (#2)](https://github.com/dkropachev/cpp-contracts/issues/2) | Five dependent child issues covering route assessment, compiler IR preservation, optimization/code generation, ABI/linking/runtime boundaries and a Seastar executable pilot. |
-
-Each child issue defines its objective, deliverables, dependencies, acceptance criteria and repository destinations.
-
-The [executable assurance route assessment](docs/executable/route.md) selects a
-restricted generated-program pilot, compares alternatives, and defines the
-preservation evidence still required before any executable guarantee.
-
-Seastar work starts from the [recorded baseline](docs/baselines/seastar.md), established by [fork synchronization and baseline recording (#3)](https://github.com/dkropachev/cpp-contracts/issues/3). The [full issue backlog](https://github.com/dkropachev/cpp-contracts/issues) tracks subsequent work.
+Never push, open PRs, comment, or trigger workflows on read-only upstream repositories. Seastar work starts from the [recorded baseline](docs/baselines/seastar.md); the [full issue backlog](https://github.com/dkropachev/cpp-contracts/issues) tracks ongoing work.
 
 ## Verification principles
 
-- Inventory all in-scope first-party library functions. Bootstrap explicit pending contracts, reject missing entries, and require completed contracts for new or changed functions.
-- Keep annotation completeness separate from proof success. Source-linked correspondence is required; a handwritten model alone cannot certify the original C++ function.
-- State trusted components, external assumptions and examined build profiles. Unsupported constructs and incomplete dependencies propagate to callers.
-- Distinguish proved, conditional, violated, unproved, unsupported and tool-error outcomes. A failed proof alone is unproved.
-- Bind evidence and caches to source, contracts, dependencies, models, profiles and toolchains. Executable assurance also identifies build/link inputs and the binary artifact.
-- Run bounded checks on PRs and full verification manually on local compute. Demonstrate ownership, exceptions, async and shard semantics in the core proof suite; treat eventual completion as separate progress obligations.
+- **Inventory and explicit coverage:** Inventory all in-scope first-party library functions. Bootstrap explicit `pending` contracts, reject missing entries, and require completed contracts for new or changed functions.
+- **Annotation readiness != proof verdict:** Keep annotation readiness (`ready`/`pending`) strictly separate from proof outcomes (`proved`, `conditional`, `violated`, `unproved`, `unsupported`, `tool-error`, `unexamined`). Source-linked correspondence is required; a handwritten model alone cannot certify the original C++ or Rust function.
+- **Safety != progress:** Safety proofs never discharge liveness/progress (`progress.discharged_by_safety = false`). Conditional progress requires explicit scheduler, fairness, wakeup, timer, memory, and I/O premises.
+- **Dual-kernel, axiom-free checking:** Verification requires both `antt` and `antt-core` (`antt_kernel = "both"`) with `allow_axioms = false` and `allow_holes = false`; `--allow-axioms` and `--allow-holes` fail closed everywhere.
+- **Explicit trust boundaries & provenance:** State trusted components, external assumptions, and examined build profiles in `contracts/boundaries.toml`. Unsupported constructs and incomplete dependencies propagate to callers. Bind evidence and caches to source, contracts, dependencies, models, profiles, and toolchains; executable assurance also binds build/link inputs and binary artifacts.
+- **Fail-closed CI & bounded PR lanes:** Run bounded incremental checks on PRs and full multi-profile verification / complete-coverage gating (`contracts gate`) on wider lanes.
 
-Initial target profiles are Linux x86-64, C++23/26 and dev/debug/release. Unexamined configurations must be reported explicitly.
+Initial C++ target profiles are Linux x86-64, C++23/26 and dev/debug/release; Rust target profiles are `rust-dev` and `rust-release`. Unexamined configurations must be reported explicitly.
 
 ## License
 

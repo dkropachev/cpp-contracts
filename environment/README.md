@@ -15,12 +15,12 @@ embedded AnTT image build clears that setting; it and later bootstrap
 stages can use more cores. Docker and the host kernel are
 prerequisites outside the image.
 
-From the repository root:
+From the repository root, use the native Rust `xtask` CLI (which replaced the retired `scripts/environment.py`):
 
 ```sh
-python3 scripts/environment.py identity
-python3 scripts/environment.py build
-python3 scripts/environment.py smoke --seastar /path/to/clean/seastar
+cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- toolchain identity
+cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- toolchain check --strict-accepted --check-workflows .github/workflows
+cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- toolchain publish --dry-run
 ```
 
 The Seastar checkout must be clean and match the synchronized revision in
@@ -55,7 +55,7 @@ systemd-run --user --unit=cpp-contracts-toolchain-build --remain-after-exit \
   --working-directory="$PWD" \
   --property=StandardOutput=append:/tmp/cpp-contracts-toolchain-build.log \
   --property=StandardError=inherit \
-  /usr/bin/python3 "$PWD/scripts/environment.py" build
+  cargo run --manifest-path "$PWD/rust/Cargo.toml" -p xtask --locked -- toolchain publish --push
 systemctl --user status cpp-contracts-toolchain-build.service
 ```
 
@@ -116,20 +116,21 @@ The [recorded acceptance run](validation.md) identifies a completed image
 recreation and full smoke check. Generated reports remain local; rerun the
 commands above to obtain evidence for your environment.
 
-For a quick Clang-only check while the full compiler builds:
+For a quick host/container diagnostic without running full proof suites:
 
 ```sh
-python3 scripts/environment.py smoke --extraction-only --seastar /path/to/clean/seastar
+cargo run --manifest-path rust/Cargo.toml -p contracts-cli --locked -- doctor --check-container
 ```
 
-This runs offline in the pinned base image and returns `partial`, with proof
-tools unexamined. It cannot replace the complete smoke check. Omit
-`--seastar` for generic environment work; the report then has no Seastar
-baseline evidence. Profiles that were not examined remain unexamined, and
-unsupported platforms fail explicitly. An installed `-std=c++26` option and
-passing fixture do not establish complete C++26 conformance. Rattle accepts
-Rattle programs, not C++; direct C++ input is unsupported. Source-linked C++
-proofs and executable assurance require downstream correspondence work.
+This validates `contracts.toml` (when present), probes host tool binaries
+(`clang++`, `clang-query`, `rustc`, `cargo`, `antt`, `antt-core`, `podman`,
+`docker`), and previews the hardened container delegation plan (`--rm --network
+none`). It is a local environment diagnostic only — it does not invoke proof
+checkers or replace full verification, and unexamined profiles remain
+explicitly unexamined. An installed `-std=c++26` option and passing fixture do
+not establish complete C++26 conformance. Rattle accepts Rattle programs, not
+C++; direct C++ input is unsupported. Source-linked C++ proofs and executable
+assurance require downstream correspondence work.
 
 ## Trusted components and assumptions
 
@@ -157,8 +158,8 @@ The pinned [bootstrap explanation](https://github.com/anthropics/rattle/blob/323
 and [threat model](https://github.com/anthropics/rattle/blob/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/docs/THREAT_MODEL.md)
 define these boundaries.
 
-Run the evidence-runner regression checks with:
+Run the native Rust toolchain/environment regression checks with:
 
 ```sh
-python3 -m unittest discover -s tests/environment -v
+cargo test --manifest-path rust/Cargo.toml -p xtask --locked
 ```
