@@ -1,7 +1,7 @@
 use contracts_boundaries::{
-    build_compliant_template, convert_json_to_toml, diff_registries, evaluate_report, fnmatchcase,
-    load_registry, parse_registry_json, parse_registry_toml, registry_digest,
-    registry_to_toml_string, strip_template_args, validate_registry, BoundaryError,
+    build_compliant_template, diff_registries, evaluate_report, fnmatchcase, load_registry,
+    parse_registry_toml, registry_digest, registry_to_toml_string, strip_template_args,
+    validate_registry, BoundaryError,
 };
 use serde_json::json;
 use std::fs;
@@ -10,9 +10,8 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-fn fixture_seastar_json_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/seastar-impossible-and-trusted.json")
+fn fixture_seastar_toml_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/seastar-boundaries.toml")
 }
 
 const NATIVE_BOUNDARIES_TOML: &str = r#"
@@ -78,7 +77,7 @@ note = "TLS handshake completion requires peer network liveness."
 
 #[test]
 fn seastar_fixture_validates_all_27_entries_and_5_categories_and_roundtrips_toml() {
-    let fixture_path = fixture_seastar_json_path();
+    let fixture_path = fixture_seastar_toml_path();
     let tmp = TempDir::new().unwrap();
     let (registry, summary) = load_registry(&fixture_path, tmp.path(), false).unwrap();
 
@@ -87,8 +86,8 @@ fn seastar_fixture_validates_all_27_entries_and_5_categories_and_roundtrips_toml
     assert_eq!(summary.entry_count, 27);
     assert_eq!(registry.entries.len(), 27);
 
-    // JSON -> TOML conversion roundtrips with exact equality & identical digest
-    let toml_text = convert_json_to_toml(&fixture_path, tmp.path(), false).unwrap();
+    // TOML serialization roundtrips with exact equality & identical digest
+    let toml_text = registry_to_toml_string(&registry).unwrap();
     let from_toml = parse_registry_toml(&toml_text).unwrap();
     assert_eq!(registry, from_toml);
     assert_eq!(
@@ -109,21 +108,16 @@ fn seastar_fixture_validates_all_27_entries_and_5_categories_and_roundtrips_toml
 #[test]
 fn live_seastar_repo_paths_validate_when_present() {
     let seastar_root = Path::new("/home/dkropachev/.local/state/cpp-contracts-split-P45hOPUE/gate");
+    let toml_registry = seastar_root.join("contracts/boundaries.toml");
     if !seastar_root
         .join("include/seastar/core/gate.hh.contracts.hpp")
         .is_file()
+        || !toml_registry.is_file()
     {
         // CI outside this host tests all 27 entries via the embedded fixture above.
         return;
     }
-    let toml_registry = seastar_root.join("contracts/boundaries.toml");
-    let json_registry = seastar_root.join("contracts/boundaries/impossible-and-trusted.json");
-    let live_registry = if toml_registry.symlink_metadata().is_ok() {
-        toml_registry
-    } else {
-        json_registry
-    };
-    let (registry, summary) = load_registry(&live_registry, seastar_root, true).unwrap();
+    let (registry, summary) = load_registry(&toml_registry, seastar_root, true).unwrap();
     assert_eq!(summary.entry_count, 27);
     assert_eq!(summary.category_count, 5);
     assert_eq!(registry.entries.len(), 27);
@@ -453,15 +447,19 @@ fn template_stripping_and_fnmatch_preserve_cpp_operators_and_nested_templates() 
 }
 
 #[test]
-fn seastar_json_rejects_unknown_weakening_field() {
-    let raw = fs::read_to_string(fixture_seastar_json_path()).unwrap();
-    let mut parsed: serde_json::Value = serde_json::from_str(&raw).unwrap();
-    parsed["entries"][0]["weakened"] = json!(true);
-    let mutated = serde_json::to_string(&parsed).unwrap();
-    assert!(parse_registry_json(&mutated).is_err());
+fn seastar_toml_rejects_unknown_weakening_field_and_json_extension() {
+    let raw = fs::read_to_string(fixture_seastar_toml_path()).unwrap();
+    let mutated = format!("{raw}\nweakened = true\n");
+    assert!(parse_registry_toml(&mutated).is_err());
 
     // Roundtrip to TOML string works cleanly
-    let valid = parse_registry_json(&raw).unwrap();
+    let valid = parse_registry_toml(&raw).unwrap();
     let toml_out = registry_to_toml_string(&valid).unwrap();
     assert!(toml_out.contains("seastar-boundary-registry"));
+
+    // Legacy .json extension is rejected fail-closed
+    let tmp = TempDir::new().unwrap();
+    let json_path = tmp.path().join("legacy.json");
+    fs::write(&json_path, "{}").unwrap();
+    assert!(load_registry(&json_path, tmp.path(), false).is_err());
 }

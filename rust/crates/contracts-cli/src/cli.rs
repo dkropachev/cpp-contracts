@@ -74,7 +74,7 @@ pub enum Commands {
     /// Initialize contracts.toml, contracts/boundaries.toml, and CI workflow
     Init(InitArgs),
 
-    /// Validate, audit, diff, or convert trust/impossibility boundary registries (#211-#219)
+    /// Validate, audit, or diff trust/impossibility boundary registries (#211-#219)
     Boundaries(BoundariesArgs),
 
     /// Validate a sealed run directory and render table/Markdown/JSON/SARIF reports
@@ -186,21 +186,6 @@ pub enum BoundariesCommand {
         /// Path to head boundary registry (.toml or .json)
         #[arg(long)]
         head: PathBuf,
-
-        /// Skip on-disk source path existence verification
-        #[arg(long)]
-        no_path_check: bool,
-    },
-
-    /// Convert a legacy JSON boundary registry into canonical boundaries.toml
-    Convert {
-        /// Input JSON boundary registry
-        #[arg(long)]
-        input: PathBuf,
-
-        /// Output TOML file path (writes atomically, refusing symlinks)
-        #[arg(long)]
-        output: PathBuf,
 
         /// Skip on-disk source path existence verification
         #[arg(long)]

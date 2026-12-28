@@ -8,7 +8,7 @@
 //! 5. Incremental cache check & measured telemetry + optional budget evaluation.
 
 use contracts_boundaries::{
-    diff_registries, load_registry, parse_registry_json, parse_registry_toml, DiffReport,
+    diff_registries, load_registry, parse_registry_toml, DiffReport,
 };
 use contracts_incremental::{
     default_source_contract_check, evaluate_budgets, peak_rss_kib, run_incremental_pass,
@@ -379,11 +379,7 @@ pub fn run_pr_ci(req: &PrCiRequest) -> Result<PrCiReport, GateError> {
             boundary_diff = Some(diff);
         } else if let Some(ref base_ref) = req.base_ref {
             if let Some(base_text) = load_git_blob(&req.repo_root, base_ref, rel)? {
-                let base_reg = if rel.ends_with(".toml") {
-                    parse_registry_toml(&base_text)?
-                } else {
-                    parse_registry_json(&base_text)?
-                };
+                let base_reg = parse_registry_toml(&base_text)?;
                 let diff = diff_registries(&base_reg, &head_reg);
                 if !diff.passed() {
                     for r in &diff.regressions {

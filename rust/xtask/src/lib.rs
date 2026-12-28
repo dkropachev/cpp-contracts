@@ -11,6 +11,7 @@
 pub mod ci;
 pub mod measure_downstream;
 pub mod proof_resources;
+pub mod publication;
 pub mod toolchain;
 
 use clap::{Parser, Subcommand};

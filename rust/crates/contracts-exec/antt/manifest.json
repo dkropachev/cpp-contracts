@@ -6,7 +6,6 @@
       "domain": "codegen",
       "id": "codegen/Producer",
       "module_name": "Producer",
-      "python_reference_path": "cpp_contracts/executable/codegen/proofs/Producer.antt",
       "relative_path": "codegen/Producer.antt",
       "sha256": "28a1efd073556461423a20fab693e0f86434f8140afd3ee81d4c4b129e528c59"
     },
@@ -15,7 +14,6 @@
       "domain": "codegen",
       "id": "codegen/ScalarCpu",
       "module_name": "ScalarCpu",
-      "python_reference_path": "cpp_contracts/executable/codegen/proofs/ScalarCpu.antt",
       "relative_path": "codegen/ScalarCpu.antt",
       "sha256": "c5f882e08b83b1a4574f8d4a97265d01c8f84dc600703e5b2a0fde0db2e724f4"
     },
@@ -24,7 +22,6 @@
       "domain": "codegen",
       "id": "codegen/Stack",
       "module_name": "Stack",
-      "python_reference_path": "cpp_contracts/executable/codegen/proofs/Stack.antt",
       "relative_path": "codegen/Stack.antt",
       "sha256": "e4a45429266d54774b1e861e1118cf8b52cb773f44a9ea21529d12dd384844c4"
     },
@@ -33,7 +30,6 @@
       "domain": "composition",
       "id": "composition/Baseline",
       "module_name": "Baseline",
-      "python_reference_path": "cpp_contracts/executable/composition/model/Baseline.antt",
       "relative_path": "composition/Baseline.antt",
       "sha256": "576267c614ced8854b8afaf88762ee09e6e784810af2bea13024242ce80baafd"
     },
@@ -42,7 +38,6 @@
       "domain": "composition",
       "id": "composition/Lib",
       "module_name": "Lib",
-      "python_reference_path": "cpp_contracts/executable/composition/model/Lib.antt",
       "relative_path": "composition/Lib.antt",
       "sha256": "14ad064470b923c04971ccfd45fccb0003f95a417ed28c5d77997a12ddb81569"
     },
@@ -51,7 +46,6 @@
       "domain": "concurrency_lowering",
       "id": "concurrency_lowering/ConcurrencyLowering",
       "module_name": "ConcurrencyLowering",
-      "python_reference_path": "cpp_contracts/executable/concurrency_lowering/ConcurrencyLowering.antt",
       "relative_path": "concurrency_lowering/ConcurrencyLowering.antt",
       "sha256": "ad01ae256e197a70f93b1c290fd6a5996328703407d562bcb48a4c134296774e"
     },
@@ -60,7 +54,6 @@
       "domain": "llvm_ir",
       "id": "llvm_ir/LlvmCorrespondence",
       "module_name": "LlvmCorrespondence",
-      "python_reference_path": "cpp_contracts/executable/llvm_ir/LlvmCorrespondence.antt",
       "relative_path": "llvm_ir/LlvmCorrespondence.antt",
       "sha256": "7ce3405c6d4743f1948358d471ecdba323e9d03f7fe5f761b5651449482e1ffa"
     },
@@ -69,7 +62,6 @@
       "domain": "matrix",
       "id": "matrix/ExecutableMatrix",
       "module_name": "ExecutableMatrix",
-      "python_reference_path": "cpp_contracts/executable/matrix/ExecutableMatrix.antt",
       "relative_path": "matrix/ExecutableMatrix.antt",
       "sha256": "8398bd340a52910d049ec6e9121414d00ba2414bee235495bae60b0633c93331"
     },
@@ -78,7 +70,6 @@
       "domain": "target_x86_64",
       "id": "target_x86_64/TargetX86_64",
       "module_name": "TargetX86_64",
-      "python_reference_path": "cpp_contracts/executable/target_x86_64/TargetX86_64.antt",
       "relative_path": "target_x86_64/TargetX86_64.antt",
       "sha256": "8b3cb0d9578024938581ee44529a6f4029865ab935ca3450c41afba8dbe0c099"
     }

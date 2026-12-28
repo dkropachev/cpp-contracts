@@ -12,7 +12,7 @@
 
 use chrono::Utc;
 use contracts_boundaries::{
-    parse_registry_json, parse_registry_toml, registry_digest, validate_registry,
+    parse_registry_toml, registry_digest, validate_registry,
 };
 use contracts_schema::{
     atomic_write_bytes, atomic_write_json, canonical_json_sha256, is_normalized_relpath,
@@ -652,7 +652,6 @@ pub fn export_replay_bundle_from_run(
         // Pin boundary registry if present
         let reg_candidates = [
             boundary_registry_path.clone(),
-            "contracts/boundaries/impossible-and-trusted.json".to_string(),
             "contracts/boundaries.toml".to_string(),
         ];
         for cand in reg_candidates {
@@ -664,11 +663,7 @@ pub fn export_replay_bundle_from_run(
                             "boundary registry `{cand}` is not valid UTF-8: {e}"
                         ))
                     })?;
-                    let reg = if cand.ends_with(".toml") {
-                        parse_registry_toml(&reg_text)?
-                    } else {
-                        parse_registry_json(&reg_text)?
-                    };
+                    let reg = parse_registry_toml(&reg_text)?;
                     validate_registry(&reg, &source_root, false)?;
                     boundary_registry_path = cand.clone();
                     boundary_registry_sha256 = registry_digest(&reg)?;
@@ -981,11 +976,7 @@ pub fn replay_bundle(
                         "bundled boundary registry `{relpath}` is not UTF-8: {e}"
                     ))
                 })?;
-                let reg = if relpath.ends_with(".toml") {
-                    parse_registry_toml(&text)?
-                } else {
-                    parse_registry_json(&text)?
-                };
+                let reg = parse_registry_toml(&text)?;
                 validate_registry(&reg, bdir, false)?;
                 let reg_sha = registry_digest(&reg)?;
                 if reg_sha != manifest.boundary_registry_sha256 {
@@ -1051,11 +1042,7 @@ pub fn replay_bundle(
                         "live boundary registry `{relpath}` is not UTF-8: {e}"
                     ))
                 })?;
-                let reg = if relpath.ends_with(".toml") {
-                    parse_registry_toml(&text)?
-                } else {
-                    parse_registry_json(&text)?
-                };
+                let reg = parse_registry_toml(&text)?;
                 validate_registry(&reg, source_root, false)?;
                 let reg_sha = registry_digest(&reg)?;
                 if reg_sha != manifest.boundary_registry_sha256 {

@@ -25,7 +25,6 @@ pub struct ExecLibraryManifestEntry {
     pub domain: String,
     pub module_name: String,
     pub relative_path: String,
-    pub python_reference_path: String,
     pub sha256: String,
     pub byte_len: usize,
 }
@@ -46,7 +45,6 @@ pub struct PackagedExecLibrary {
     pub domain: &'static str,
     pub module_name: &'static str,
     pub relative_path: &'static str,
-    pub python_reference_path: &'static str,
     pub content: &'static str,
 }
 
@@ -57,7 +55,6 @@ pub static PACKAGED_EXEC_LIBRARIES: &[PackagedExecLibrary] = &[
         domain: "codegen",
         module_name: "Producer",
         relative_path: "codegen/Producer.antt",
-        python_reference_path: "cpp_contracts/executable/codegen/proofs/Producer.antt",
         content: include_str!("../antt/codegen/Producer.antt"),
     },
     PackagedExecLibrary {
@@ -65,7 +62,6 @@ pub static PACKAGED_EXEC_LIBRARIES: &[PackagedExecLibrary] = &[
         domain: "codegen",
         module_name: "ScalarCpu",
         relative_path: "codegen/ScalarCpu.antt",
-        python_reference_path: "cpp_contracts/executable/codegen/proofs/ScalarCpu.antt",
         content: include_str!("../antt/codegen/ScalarCpu.antt"),
     },
     PackagedExecLibrary {
@@ -73,7 +69,6 @@ pub static PACKAGED_EXEC_LIBRARIES: &[PackagedExecLibrary] = &[
         domain: "codegen",
         module_name: "Stack",
         relative_path: "codegen/Stack.antt",
-        python_reference_path: "cpp_contracts/executable/codegen/proofs/Stack.antt",
         content: include_str!("../antt/codegen/Stack.antt"),
     },
     PackagedExecLibrary {
@@ -81,7 +76,6 @@ pub static PACKAGED_EXEC_LIBRARIES: &[PackagedExecLibrary] = &[
         domain: "composition",
         module_name: "Baseline",
         relative_path: "composition/Baseline.antt",
-        python_reference_path: "cpp_contracts/executable/composition/model/Baseline.antt",
         content: include_str!("../antt/composition/Baseline.antt"),
     },
     PackagedExecLibrary {
@@ -89,7 +83,6 @@ pub static PACKAGED_EXEC_LIBRARIES: &[PackagedExecLibrary] = &[
         domain: "composition",
         module_name: "Lib",
         relative_path: "composition/Lib.antt",
-        python_reference_path: "cpp_contracts/executable/composition/model/Lib.antt",
         content: include_str!("../antt/composition/Lib.antt"),
     },
     PackagedExecLibrary {
@@ -97,8 +90,6 @@ pub static PACKAGED_EXEC_LIBRARIES: &[PackagedExecLibrary] = &[
         domain: "concurrency_lowering",
         module_name: "ConcurrencyLowering",
         relative_path: "concurrency_lowering/ConcurrencyLowering.antt",
-        python_reference_path:
-            "cpp_contracts/executable/concurrency_lowering/ConcurrencyLowering.antt",
         content: include_str!("../antt/concurrency_lowering/ConcurrencyLowering.antt"),
     },
     PackagedExecLibrary {
@@ -106,7 +97,6 @@ pub static PACKAGED_EXEC_LIBRARIES: &[PackagedExecLibrary] = &[
         domain: "llvm_ir",
         module_name: "LlvmCorrespondence",
         relative_path: "llvm_ir/LlvmCorrespondence.antt",
-        python_reference_path: "cpp_contracts/executable/llvm_ir/LlvmCorrespondence.antt",
         content: include_str!("../antt/llvm_ir/LlvmCorrespondence.antt"),
     },
     PackagedExecLibrary {
@@ -114,7 +104,6 @@ pub static PACKAGED_EXEC_LIBRARIES: &[PackagedExecLibrary] = &[
         domain: "matrix",
         module_name: "ExecutableMatrix",
         relative_path: "matrix/ExecutableMatrix.antt",
-        python_reference_path: "cpp_contracts/executable/matrix/ExecutableMatrix.antt",
         content: include_str!("../antt/matrix/ExecutableMatrix.antt"),
     },
     PackagedExecLibrary {
@@ -122,7 +111,6 @@ pub static PACKAGED_EXEC_LIBRARIES: &[PackagedExecLibrary] = &[
         domain: "target_x86_64",
         module_name: "TargetX86_64",
         relative_path: "target_x86_64/TargetX86_64.antt",
-        python_reference_path: "cpp_contracts/executable/target_x86_64/TargetX86_64.antt",
         content: include_str!("../antt/target_x86_64/TargetX86_64.antt"),
     },
 ];
@@ -175,7 +163,6 @@ pub fn verify_embedded_exec_manifest() -> Result<BTreeMap<String, String>, ExecE
         if lib.domain != entry.domain
             || lib.module_name != entry.module_name
             || lib.relative_path != entry.relative_path
-            || lib.python_reference_path != entry.python_reference_path
         {
             return Err(ExecError::Library(format!(
                 "metadata mismatch between manifest and embedded library `{}`",

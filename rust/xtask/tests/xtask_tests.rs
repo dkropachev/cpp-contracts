@@ -951,3 +951,98 @@ fn review1_f6_f7_proof_resources_storage_validation_and_min_disk_gib() {
     ]);
     assert_eq!(code_zero, ExitCode::ToolOrIntegrityError);
 }
+
+#[test]
+fn publication_guard_selftest_runner_bom_and_zero_python_assets() {
+    use std::collections::BTreeMap;
+    use xtask::publication::{
+        parse_runner_identity, validate_guard_env, PublicationExpectedState,
+    };
+
+    let expected = PublicationExpectedState {
+        nonce: "pub-nonce-1".to_string(),
+        revision: "0123456789abcdef0123456789abcdef01234567".to_string(),
+        git_ref: "refs/tags/toolchain-publication-0123456789abcdef0123456789abcdef01234567"
+            .to_string(),
+        run_id: serde_json::json!(987654321u64),
+        archive_sha256: None,
+        accepted_image: None,
+    };
+
+    let mut env_map = BTreeMap::new();
+    env_map.insert(
+        "GITHUB_REPOSITORY".to_string(),
+        "dkropachev/cpp-contracts".to_string(),
+    );
+    env_map.insert("GITHUB_ACTOR".to_string(), "dkropachev".to_string());
+    env_map.insert(
+        "GITHUB_TRIGGERING_ACTOR".to_string(),
+        "dkropachev".to_string(),
+    );
+    env_map.insert(
+        "GITHUB_EVENT_NAME".to_string(),
+        "workflow_dispatch".to_string(),
+    );
+    env_map.insert("GITHUB_SHA".to_string(), expected.revision.clone());
+    env_map.insert("GITHUB_REF".to_string(), expected.git_ref.clone());
+    env_map.insert("GITHUB_RUN_ID".to_string(), "987654321".to_string());
+    env_map.insert(
+        "GITHUB_WORKFLOW_REF".to_string(),
+        format!(
+            "dkropachev/cpp-contracts/.github/workflows/publish-accepted-toolchain.yml@{}",
+            expected.git_ref
+        ),
+    );
+    assert!(validate_guard_env(&expected, &env_map).is_ok());
+
+    // Negative controls: mismatched actor, sha, event, or missing variable must fail closed.
+    for (k, v) in [
+        ("GITHUB_ACTOR", "intruder"),
+        ("GITHUB_SHA", "ffffffffffffffffffffffffffffffffffffffff"),
+        ("GITHUB_EVENT_NAME", "pull_request"),
+        ("GITHUB_RUN_ID", "111"),
+    ] {
+        let mut bad = env_map.clone();
+        bad.insert(k.to_string(), v.to_string());
+        assert!(validate_guard_env(&expected, &bad).is_err(), "must reject bad {k}");
+    }
+    let mut missing = env_map.clone();
+    missing.remove("GITHUB_WORKFLOW_REF");
+    assert!(validate_guard_env(&expected, &missing).is_err());
+
+    // Runner identity parser handles UTF-8 BOM from Actions runner 2.338.2 and rejects invalid IDs.
+    let tmp = tempfile::tempdir().unwrap();
+    let runner_file = tmp.path().join(".runner");
+    fs::write(
+        &runner_file,
+        "\u{feff}{\"agentId\": 42, \"agentName\": \"pub-nonce-1\"}",
+    )
+    .unwrap();
+    let id = parse_runner_identity(&runner_file).unwrap();
+    assert_eq!(id.id, 42);
+    assert_eq!(id.name, "pub-nonce-1");
+
+    let bad_runner = tmp.path().join(".runner-bad");
+    fs::write(&bad_runner, "{\"agentId\": 0, \"agentName\": \"x\"}").unwrap();
+    assert!(parse_runner_identity(&bad_runner).is_err());
+
+    // Selftest CLI succeeds and emits uid + helper_sha256.
+    let (code, out, err) = run_args(&["xtask", "toolchain", "publish-selftest"]);
+    assert_eq!(code, ExitCode::Pass, "err={err}");
+    let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert!(v["uid"].is_u64());
+    assert_eq!(v["helper_sha256"].as_str().unwrap().len(), 64);
+
+    // Publication Dockerfile and guard.sh must contain zero python3 or publish_toolchain.py references.
+    let root = repo_root();
+    for rel in [
+        "environment/publication/Dockerfile",
+        "environment/publication/guard.sh",
+    ] {
+        let text = fs::read_to_string(root.join(rel)).unwrap();
+        assert!(
+            !text.contains("python3") && !text.contains("publish_toolchain.py"),
+            "{rel} still references python3 or retired publish_toolchain.py"
+        );
+    }
+}

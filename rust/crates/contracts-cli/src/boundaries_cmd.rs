@@ -1,12 +1,12 @@
-//! `contracts boundaries validate|audit|diff|convert`.
+//! `contracts boundaries validate|audit|diff`.
 
 use contracts_boundaries::{
-    convert_json_to_toml, diff_registries, evaluate_report, load_registry, BoundaryError,
-    DiffReport, EvaluationReport, ValidationSummary,
+    diff_registries, evaluate_report, load_registry, BoundaryError, DiffReport, EvaluationReport,
+    ValidationSummary,
 };
 use contracts_schema::{
-    atomic_write_text, discover_config, load_config, read_regular_to_string,
-    to_pretty_canonical_json_string, ExitCode,
+    discover_config, load_config, read_regular_to_string, to_pretty_canonical_json_string,
+    ExitCode,
 };
 use serde_json::{json, Value};
 use std::io::Write;
@@ -208,36 +208,6 @@ pub fn run<W1: Write, W2: Write>(
                 ExitCode::GateFailed
             }
         }
-
-        BoundariesCommand::Convert {
-            input,
-            output,
-            no_path_check,
-        } => match convert_json_to_toml(input, &root, !no_path_check) {
-            Ok(toml_text) => {
-                if let Err(e) = atomic_write_text(output, &toml_text) {
-                    let _ = writeln!(
-                        err_sink,
-                        "contracts boundaries convert: failed to write `{}`: {e}",
-                        output.display()
-                    );
-                    return ExitCode::ToolOrIntegrityError;
-                }
-                if !cli.quiet {
-                    let _ = writeln!(
-                        out,
-                        "Converted `{}` -> `{}`",
-                        input.display(),
-                        output.display()
-                    );
-                }
-                ExitCode::Pass
-            }
-            Err(e) => {
-                write_error(cli.format, &e, out, err_sink);
-                boundary_error_exit(&e)
-            }
-        },
     }
 }
 

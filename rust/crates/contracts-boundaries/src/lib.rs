@@ -1,9 +1,8 @@
 //! Native Rust `#211`–`#219` boundary policy engine.
 //!
-//! Validates `boundaries.toml` and Seastar's `impossible-and-trusted.json`,
-//! evaluates verification reports against cataloged trust/impossibility
-//! boundaries, diffs registries to reject weakening/hollowing regressions, and
-//! converts legacy JSON registries into canonical `boundaries.toml`.
+//! Validates canonical `boundaries.toml` registries, evaluates verification
+//! reports against cataloged trust/impossibility boundaries, and diffs
+//! registries to reject weakening/hollowing regressions.
 
 pub mod audit;
 pub mod diff;
@@ -26,6 +25,6 @@ pub use model::{
     SEASTAR_CANONICAL_CATEGORIES, SEASTAR_REGISTRY_KIND, SOURCE_SCOPES,
 };
 pub use validate::{
-    convert_json_to_toml, load_registry, parse_registry_json, parse_registry_toml, registry_digest,
-    registry_to_toml_string, validate_registry, ValidationSummary,
+    load_registry, parse_registry_toml, registry_digest, registry_to_toml_string,
+    validate_registry, ValidationSummary,
 };

@@ -19,18 +19,6 @@ use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-fn repo_root() -> PathBuf {
-    // rust/crates/contracts-antt -> ../../../
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
-
 fn valid_oantt_bytes(module: &str, axioms: &str, holes: &str, refused: Option<&str>) -> Vec<u8> {
     let body = b"ATB2\x00\x00\x00\x00PAYLOAD";
     let mut header = format!(
@@ -57,26 +45,15 @@ fn valid_oantt_bytes(module: &str, axioms: &str, holes: &str, refused: Option<&s
 }
 
 #[test]
-fn packaged_libraries_match_manifest_and_cpp_contracts_byte_for_byte() {
+fn packaged_libraries_match_embedded_manifest_and_stage_cleanly() {
     let digests = verify_embedded_manifest().expect("embedded manifest must verify cleanly");
     assert_eq!(digests.len(), 25, "expected all 25 packaged .antt libraries");
 
-    let root = repo_root();
-    let cpp_dir = root.join("cpp_contracts");
     for lib in all_packaged_libraries() {
-        let source_path = cpp_dir.join(lib.relative_path);
-        let disk_bytes = fs::read(&source_path)
-            .unwrap_or_else(|e| panic!("failed to read {}: {e}", source_path.display()));
-        assert_eq!(
-            lib.content.as_bytes(),
-            disk_bytes.as_slice(),
-            "packaged library `{}` must be byte-for-byte identical to `{}`",
-            lib.id,
-            source_path.display()
-        );
+        assert!(!lib.content.is_empty(), "empty embedded library `{}`", lib.id);
         assert_eq!(
             digests[lib.id],
-            sha256_bytes(&disk_bytes),
+            sha256_bytes(lib.content.as_bytes()),
             "manifest SHA-256 mismatch for `{}`",
             lib.id
         );

@@ -1,5 +1,4 @@
-//! Fail-closed boundary registry loader, validator, canonical digest, and
-//! JSON-to-TOML converter.
+//! Fail-closed TOML boundary registry loader, validator, and canonical digest.
 
 use contracts_schema::{
     canonical_json_sha256, is_normalized_relpath, open_regular_no_symlink, read_regular_to_string,
@@ -56,18 +55,13 @@ pub fn parse_registry_toml(input: &str) -> Result<BoundaryRegistry, BoundaryErro
     Ok(toml::from_str(input)?)
 }
 
-/// Parse a `boundaries.json` / `impossible-and-trusted.json` string (`deny_unknown_fields`).
-pub fn parse_registry_json(input: &str) -> Result<BoundaryRegistry, BoundaryError> {
-    Ok(serde_json::from_str(input)?)
-}
-
 /// Serialize a `BoundaryRegistry` into clean TOML.
 pub fn registry_to_toml_string(registry: &BoundaryRegistry) -> Result<String, BoundaryError> {
     Ok(toml::to_string_pretty(registry)?)
 }
 
-/// Load a boundary registry (auto-detecting `.toml` or `.json`), refusing
-/// symlinks at the file or any ancestor, and validate all invariants fail-closed.
+/// Load a canonical `.toml` boundary registry, refusing symlinks at the file or
+/// any ancestor, and validate all invariants fail-closed.
 pub fn load_registry(
     path: &Path,
     repo_root: &Path,
@@ -80,23 +74,10 @@ pub fn load_registry(
         .map(str::to_ascii_lowercase);
     let registry = match ext.as_deref() {
         Some("toml") => parse_registry_toml(&text)?,
-        Some("json") => parse_registry_json(&text)?,
         _ => return Err(BoundaryError::UnsupportedExtension(path.display().to_string())),
     };
     let summary = validate_registry(&registry, repo_root, validate_paths)?;
     Ok((registry, summary))
-}
-
-/// Convert a validated JSON registry file into canonical `boundaries.toml` text.
-pub fn convert_json_to_toml(
-    json_path: &Path,
-    repo_root: &Path,
-    validate_paths: bool,
-) -> Result<String, BoundaryError> {
-    let text = read_regular_to_string(json_path)?;
-    let registry = parse_registry_json(&text)?;
-    validate_registry(&registry, repo_root, validate_paths)?;
-    registry_to_toml_string(&registry)
 }
 
 fn check_regular_source_file(
