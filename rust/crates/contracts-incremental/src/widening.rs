@@ -625,9 +625,11 @@ pub(crate) fn compute_single_profile_dependency_graph(
                 t.effective_profiles.is_empty() || t.effective_profiles.iter().any(|p| p == pid)
             })
             .collect();
-        if let Some(anchor) = active.iter().copied().min_by(|a, b| {
-            (&a.qualified_name, &a.bind.id).cmp(&(&b.qualified_name, &b.bind.id))
-        }) {
+        if let Some(anchor) = active
+            .iter()
+            .copied()
+            .min_by(|a, b| (&a.qualified_name, &a.bind.id).cmp(&(&b.qualified_name, &b.bind.id)))
+        {
             anchor_by_file.insert(rel.clone(), anchor);
         }
         active_by_file.insert(rel.clone(), active);
@@ -657,9 +659,7 @@ pub(crate) fn compute_single_profile_dependency_graph(
                 .entry((owner_cls.to_string(), short_m.to_string()))
                 .or_default()
                 .push(t);
-            if !short_m.is_empty()
-                && !short_m.starts_with("operator")
-                && !short_m.starts_with('~')
+            if !short_m.is_empty() && !short_m.starts_with("operator") && !short_m.starts_with('~')
             {
                 by_short_name
                     .entry(short_m.to_string())
@@ -763,8 +763,7 @@ pub(crate) fn compute_single_profile_dependency_graph(
                         }
                     }
                     for ident in idents {
-                        let same_cls =
-                            by_class_method.get(&(owner_cls.to_string(), ident.clone()));
+                        let same_cls = by_class_method.get(&(owner_cls.to_string(), ident.clone()));
                         let matched = same_cls.or_else(|| by_short_name.get(&ident));
                         if let Some(callees) = matched {
                             for callee in callees {
@@ -781,8 +780,7 @@ pub(crate) fn compute_single_profile_dependency_graph(
                 is_namespace_only_prefix(owner_cls) || qname.contains("(lambda at ");
             let mut referenced_classes = BTreeSet::new();
             if is_free_or_lambda {
-                let searchable =
-                    format!("{qname} {} {clause_text}", t.bind.canonical_signature);
+                let searchable = format!("{qname} {} {clause_text}", t.bind.canonical_signature);
                 for (cls_short, full_classes) in &short_to_full_classes {
                     if contains_class_reference(&searchable, cls_short) {
                         referenced_classes.extend(full_classes.iter().cloned());
@@ -837,13 +835,12 @@ pub(crate) fn compute_single_profile_dependency_graph(
             // Fold the verified transitive_headers_sha256 (covering selected
             // transitive (source, sidecar) digests + ALL repo transitive header
             // digests) + internal dependency edges into dependency_fingerprint!
-            let dependency_fingerprint =
-                canonical_json_sha256(&DependencyFingerprintPayload {
-                    dependencies: &deps_list,
-                    profile_id: pid,
-                    source_relpath: rel.as_str(),
-                    transitive_headers_sha256: unit.transitive_headers_sha256.as_str(),
-                })?;
+            let dependency_fingerprint = canonical_json_sha256(&DependencyFingerprintPayload {
+                dependencies: &deps_list,
+                profile_id: pid,
+                source_relpath: rel.as_str(),
+                transitive_headers_sha256: unit.transitive_headers_sha256.as_str(),
+            })?;
 
             let fwd_ids: Vec<String> = deps_list
                 .iter()

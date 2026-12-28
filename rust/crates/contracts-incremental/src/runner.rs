@@ -32,8 +32,8 @@ use crate::cache::{
 };
 use crate::error::IncrementalError;
 use crate::widening::{
-    compute_single_profile_dependency_graph, parse_and_pin_selected_sources, TargetDependencyClosure,
-    VerifiedPinnedSources,
+    compute_single_profile_dependency_graph, parse_and_pin_selected_sources,
+    TargetDependencyClosure, VerifiedPinnedSources,
 };
 
 /// Default explicit `#216` progress premises (safety NEVER discharges progress).

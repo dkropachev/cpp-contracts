@@ -2,10 +2,11 @@ use contracts_incremental::{
     compare_clean_and_incremental, compute_profile_dependencies,
     compute_profile_dependencies_from_pinned, default_source_contract_check, evaluate_budgets,
     export_replay_bundle, export_replay_bundle_from_run, inspect_replay_bundle, load_replay_bundle,
-    parse_and_pin_selected_sources, replay_bundle, run_incremental_pass, select_affected_targets,
-    BudgetThresholds, CacheEntry, CacheKeyInputs, CacheStore, CheckReceipt, IncrementalError,
-    IncrementalPassConfig, PhaseTelemetry, ProofScope, ReplayOptions, TargetCheckOutput,
-    ToolchainIdentity, DEFAULT_PROGRESS_PREMISES,
+    parse_and_pin_selected_sources, replay_bundle, run_incremental_pass,
+    run_incremental_pass_parallel, select_affected_targets, BudgetThresholds, CacheEntry,
+    CacheKeyInputs, CacheStore, CheckReceipt, IncrementalError, IncrementalPassConfig,
+    PhaseTelemetry, ProofScope, ReplayOptions, TargetCheckOutput, ToolchainIdentity,
+    DEFAULT_PROGRESS_PREMISES,
 };
 use contracts_schema::{
     atomic_write_json, canonical_json_sha256, sha256_bytes, AnnotationStatus, ExitCode,
@@ -1707,22 +1708,31 @@ fn checked_header_digest_fingerprint_soundness_and_fail_closed_integrity() {
         "does not match unit.source_relpath",
     );
 
+    // Helper to recompute transitive_headers_sha256 from mutated header lists.
+    let recompute_headers_digest = |selected_vals: serde_json::Value,
+                                    all_headers: &[contracts_sidecar::PinnedHeader]|
+     -> String {
+        let all_hdrs: Vec<_> = all_headers
+            .iter()
+            .map(|h| json!({"path": h.relpath, "sha256": h.sha256}))
+            .collect();
+        canonical_json_sha256(&json!({
+            "selected": selected_vals,
+            "all_headers": all_hdrs,
+        }))
+        .unwrap()
+    };
+
     // 4h. Omitting a selected include from transitive_selected_includes (even with a recomputed
     //     transitive_headers_sha256!) fails closed.
     let mut omitted_selected = pinned.clone();
     {
-        let consumer = omitted_selected.get_mut("include/demo/consumer.hh").unwrap();
+        let consumer = omitted_selected
+            .get_mut("include/demo/consumer.hh")
+            .unwrap();
         consumer.transitive_selected_includes.clear();
-        let all_hdrs: Vec<_> = consumer
-            .transitive_all_headers
-            .iter()
-            .map(|h| json!({"path": h.relpath, "sha256": h.sha256}))
-            .collect();
-        consumer.transitive_headers_sha256 = canonical_json_sha256(&json!({
-            "selected": [],
-            "all_headers": all_hdrs,
-        }))
-        .unwrap();
+        consumer.transitive_headers_sha256 =
+            recompute_headers_digest(json!([]), &consumer.transitive_all_headers);
     }
     assert_integrity_contains(
         compute_profile_dependencies_from_pinned(&omitted_selected, &profiles, &BTreeSet::new()),
@@ -1736,20 +1746,14 @@ fn checked_header_digest_fingerprint_soundness_and_fail_closed_integrity() {
         base_u
             .transitive_selected_includes
             .push("include/demo/base.hh".to_string());
-        let all_hdrs: Vec<_> = base_u
-            .transitive_all_headers
-            .iter()
-            .map(|h| json!({"path": h.relpath, "sha256": h.sha256}))
-            .collect();
-        base_u.transitive_headers_sha256 = canonical_json_sha256(&json!({
-            "selected": [{
+        base_u.transitive_headers_sha256 = recompute_headers_digest(
+            json!([{
                 "path": "include/demo/base.hh",
                 "source_sha256": base_u.source_sha256,
                 "sidecar_sha256": base_u.sidecar_sha256,
-            }],
-            "all_headers": all_hdrs,
-        }))
-        .unwrap();
+            }]),
+            &base_u.transitive_all_headers,
+        );
     }
     assert_integrity_contains(
         compute_profile_dependencies_from_pinned(&self_selected, &profiles, &BTreeSet::new()),
@@ -1766,5 +1770,70 @@ fn checked_header_digest_fingerprint_soundness_and_fail_closed_integrity() {
     assert_integrity_contains(
         compute_profile_dependencies_from_pinned(&unsorted_headers, &profiles, &BTreeSet::new()),
         "unsorted or duplicate transitive_all_headers",
+    );
+
+    let mut duplicate_headers = pinned.clone();
+    {
+        let consumer = duplicate_headers
+            .get_mut("include/demo/consumer.hh")
+            .unwrap();
+        let first = consumer.transitive_all_headers[0].clone();
+        consumer.transitive_all_headers.insert(0, first);
+    }
+    assert_integrity_contains(
+        compute_profile_dependencies_from_pinned(&duplicate_headers, &profiles, &BTreeSet::new()),
+        "unsorted or duplicate transitive_all_headers",
+    );
+
+    // 5. Multi-profile end-to-end verification through both run_incremental_pass and
+    //    run_incremental_pass_parallel confirms single pre-loop verification and warm reuse.
+    write_minimal_boundary_registry(repo);
+    let mut runner_profiles = BTreeMap::new();
+    runner_profiles.insert("c++23-dev".to_string(), json!({"opt": "O2"}));
+    runner_profiles.insert("c++23-release".to_string(), json!({"opt": "O3"}));
+    let cache_serial = tmp.path().join("cache-serial");
+    let bundle_serial_1 = tmp.path().join("bundle-serial-1");
+    let bundle_serial_2 = tmp.path().join("bundle-serial-2");
+    let make_cfg =
+        |cache_dir: std::path::PathBuf, bundle_out_dir: std::path::PathBuf| IncrementalPassConfig {
+            repo_root: repo.to_path_buf(),
+            selected_sources: selected.clone(),
+            include_dirs: include_dirs.clone(),
+            profiles: runner_profiles.clone(),
+            boundary_registry_relpath: "contracts/boundaries.toml".to_string(),
+            validate_boundary_paths: false,
+            strategy: "shared".to_string(),
+            proof_scope: ProofScope::Full,
+            toolchain: demo_toolchain(),
+            progress_premises: Vec::new(),
+            incomplete_closure_targets: BTreeSet::new(),
+            cache_dir,
+            bundle_out_dir,
+            source_revision: None,
+            source_dirty: false,
+        };
+    let s1 = run_incremental_pass(
+        &make_cfg(cache_serial.clone(), bundle_serial_1),
+        full_scope_passing_checker,
+    )
+    .unwrap();
+    // c++23-dev has 3 targets (base_fn, helper, caller); c++23-release has 2 (helper, caller).
+    assert_eq!(s1.manifest.targets.len(), 5);
+    assert_eq!(s1.cache_misses, 5);
+    assert_eq!(s1.cache_hits, 0);
+
+    let s2 = run_incremental_pass_parallel(
+        &make_cfg(cache_serial, bundle_serial_2),
+        2,
+        full_scope_passing_checker,
+    )
+    .unwrap();
+    assert_eq!(s2.manifest.targets.len(), 5);
+    assert_eq!(s2.cache_hits, 5);
+    assert_eq!(s2.cache_misses, 0);
+    assert!(
+        compare_clean_and_incremental(&s1.manifest, &s2.manifest)
+            .unwrap()
+            .equivalent
     );
 }
