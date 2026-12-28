@@ -54,6 +54,17 @@ def walk_nodes(value):
 STATEMENTS = {"scope", "declare", "evaluate", "if", "while", "return", "break", "continue", "try", "nop"}
 PLACES = {"variable", "deref"}
 EXPRESSIONS = set(NODE_FIELDS) - STATEMENTS - PLACES - {"catch"}
+_OPS_BY_ROLE = {"statement": STATEMENTS, "expression": EXPRESSIONS, "place": PLACES, "handler": {"catch"}}
+_OPERATORS = {
+    "unary": {"+", "-", "~", "!"},
+    "binary": {"+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^", "==", "!=", "<", "<=", ">", ">=", "&&", "||", ","},
+    "assign": {"=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "&=", "|=", "^="},
+}
+_EVALUATIONS = {
+    "binary": {"short-circuit", "left-before-right", "pure-operands"},
+    "assign": {"right-before-left"},
+    "call": {"pure-arguments"},
+}
 CHILD_FIELDS = {
     "scope": {"statements": "statements"}, "declare": {"initializer": "expression?"},
     "evaluate": {"expression": "expression"},
@@ -134,9 +145,7 @@ def validate_node_descriptors(value, *, type_validator=_type):
     if "outcomes" in value and (not isinstance(value["outcomes"], list) or not value["outcomes"]
                                or any(not isinstance(item, str) or not item for item in value["outcomes"])):
         raise IRError("invalid outcome descriptor")
-    evaluations = {"binary": {"short-circuit", "left-before-right", "pure-operands"},
-                   "assign": {"right-before-left"}, "call": {"pure-arguments"}}
-    if op in evaluations and (not isinstance(value["evaluation"], str) or value["evaluation"] not in evaluations[op]):
+    if op in _EVALUATIONS and (not isinstance(value["evaluation"], str) or value["evaluation"] not in _EVALUATIONS[op]):
         raise IRError("invalid evaluation order")
     if op in {"allocate", "deallocate"} and value["allocation_kind"] != "scalar-new":
         raise IRError("invalid scalar allocation kind")
@@ -171,8 +180,7 @@ def _node(value, seen, node_fields, role="statement", type_validator=_type, node
     expected = node_fields.get(op)
     if expected is None or set(value) != expected | {"id", "op", "source", "type"}:
         raise IRError("invalid fields for IR node " + op)
-    allowed = {"statement": STATEMENTS, "expression": EXPRESSIONS, "place": PLACES, "handler": {"catch"}}
-    if op in NODE_FIELDS and op not in allowed.get(role, set(NODE_FIELDS)):
+    if op in NODE_FIELDS and op not in _OPS_BY_ROLE.get(role, NODE_FIELDS):
         raise IRError("invalid operation for IR " + role)
     if not isinstance(value["id"], str) or not value["id"] or value["id"] in seen:
         raise IRError("invalid or duplicate node identity")
@@ -189,10 +197,7 @@ def _node(value, seen, node_fields, role="statement", type_validator=_type, node
                             or (value["type"]["kind"] == "null" and value["value"] is not None)
                             or (value["type"]["kind"] != "null" and type(value["value"]) is not int)):
         raise IRError("invalid scalar literal")
-    operators = {"unary": {"+", "-", "~", "!"},
-                 "binary": {"+", "-", "*", "/", "%", "<<", ">>", "&", "|", "^", "==", "!=", "<", "<=", ">", ">=", "&&", "||", ","},
-                 "assign": {"=", "+=", "-=", "*=", "/=", "%=", "<<=", ">>=", "&=", "|=", "^="}}
-    if op in operators and (not isinstance(value["operator"], str) or value["operator"] not in operators[op]):
+    if op in _OPERATORS and (not isinstance(value["operator"], str) or value["operator"] not in _OPERATORS[op]):
         raise IRError("invalid IR operator")
     if op == "convert" and (not isinstance(value["rule"], str) or value["rule"] not in {"nonzero", "nonnull", "null-pointer", "congruent-modulo-destination-width"}):
         raise IRError("invalid conversion rule")
