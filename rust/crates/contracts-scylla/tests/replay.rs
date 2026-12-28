@@ -81,7 +81,38 @@ fn rehashing_cannot_weaken_a_premise_or_delete_a_control() {
 }
 
 fn loaded() -> Value {
-    serde_json::from_str(include_str!("fixtures/replay/loaded.json")).unwrap()
+    let mut fixture: Value =
+        serde_json::from_str(include_str!("fixtures/replay/loaded.json")).unwrap();
+    // The recorded paths are identical across profiles after substituting the
+    // profile name. Keep one copy and synthesize unbound digests for these tests.
+    let mut files = json!({});
+    for (key, pair) in fixture["selected"]["builds"].as_object().unwrap() {
+        for stage in ["empty", "primed"] {
+            let prefix = format!("{key}/{stage}");
+            for name in fixture["phase_files"].as_array().unwrap() {
+                let path = format!("{prefix}/{}", name.as_str().unwrap());
+                files[&path] = json!(digest(&json!(path)).unwrap());
+            }
+            for row in pair[stage]["cells"].as_array().unwrap() {
+                let profile = row["profile"].as_str().unwrap();
+                for pattern in fixture["profile_files"].as_array().unwrap() {
+                    let name = pattern.as_str().unwrap().replace("{profile}", profile);
+                    let path = format!("{prefix}/{profile}/{name}");
+                    files[&path] = match name.as_str() {
+                        "entries.json" => row["entries"].clone(),
+                        "link.json" => row["link"].clone(),
+                        "image/session" => row["image"].clone(),
+                        listing if row["ledger"]["listing"] == listing => {
+                            row["ledger"]["sha256"].clone()
+                        }
+                        _ => json!(digest(&json!(path)).unwrap()),
+                    };
+                }
+            }
+        }
+    }
+    fixture["selected"]["files"] = files;
+    fixture
 }
 
 #[test]
@@ -200,14 +231,85 @@ fn changed_loaded_packages_and_conditions_are_rejected() {
             serde_json::json!("different premise");
     }
     assert!(validate_loaded(&changed, identity).is_err());
-    for file in ["proof/proved.log", "image/session", "entries.json"] {
-        let mut changed = matrix.clone();
-        let name = format!("{key}/primed/dev/{file}");
-        changed["files"]
+}
+
+#[test]
+fn loaded_requires_every_retained_file() {
+    let mut fixture = loaded();
+    let binding = fixture["binding"].take();
+    let selected = &mut fixture["selected"];
+    validate_loaded(selected, &binding).unwrap();
+    let names: Vec<_> = selected["files"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(names.len(), 852);
+    assert!(names
+        .iter()
+        .any(|n| n.ends_with("/empty/dev/cleanup-dev/proved.log")));
+    for name in names {
+        let digest = selected["files"]
             .as_object_mut()
             .unwrap()
             .remove(&name)
             .unwrap();
-        assert!(validate_loaded(&changed, identity).is_err(), "{file}");
+        let error = validate_loaded(selected, &binding).unwrap_err();
+        assert!(error.contains(&name), "{error}");
+        selected["files"][name] = digest;
     }
+}
+
+#[test]
+fn loaded_rejects_bad_digests_relabelled_and_extra_files() {
+    let fixture = loaded();
+    let binding = &fixture["binding"];
+    let selected = &fixture["selected"];
+    let key = selected["builds"]
+        .as_object()
+        .unwrap()
+        .keys()
+        .next()
+        .unwrap();
+    for (name, invalid) in [
+        ("empty/dev/cleanup-dev/proved.log", json!("z".repeat(64))),
+        ("primed/coverage.json", Value::Null),
+        (
+            "empty/release/specializations-release/new.log",
+            json!("0".repeat(63)),
+        ),
+        (
+            "primed/dev/registrationdev/negative/unwind/antt.log",
+            json!("A".repeat(64)),
+        ),
+        ("primed/release/wakerelease/taken.log", json!("")),
+        ("empty/dev/dev.jsonl", json!("0".repeat(64))),
+        ("primed/dev/link.json", json!("0".repeat(64))),
+        ("primed/release/image/session", json!("0".repeat(64))),
+        ("empty/release/entries.json", json!("0".repeat(64))),
+    ] {
+        let mut changed = selected.clone();
+        let path = format!("{key}/{name}");
+        changed["files"][&path] = invalid;
+        assert!(validate_loaded(&changed, binding)
+            .unwrap_err()
+            .contains(&path));
+    }
+
+    let mut changed = selected.clone();
+    let name = format!("{key}/primed/dev/callbacksdev/negative/timeout/src/Callback.antt");
+    let other = format!("{key}/primed/dev/callbacksdev/negative/timeout/src/Other.antt");
+    changed["files"][&other] = changed["files"][&name].clone();
+    assert!(validate_loaded(&changed, binding)
+        .unwrap_err()
+        .contains(&other));
+    changed["files"]
+        .as_object_mut()
+        .unwrap()
+        .remove(&name)
+        .unwrap();
+    assert!(validate_loaded(&changed, binding)
+        .unwrap_err()
+        .contains(&name));
 }

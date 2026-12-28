@@ -159,42 +159,123 @@ fn summarize(space: &Value, plan: &[Value], builds: &Value, binding: &Value) -> 
     )
 }
 
+const PHASE_FILES: [&str; 3] = ["result.json", "specification.json", "coverage.json"];
+
+// Every AnTT package, including each negative control, retains its inputs
+// and elaboration log. Only the parent project produces a report.
+fn add_package(paths: &mut Vec<String>, folder: &str, modules: &[&str]) {
+    for name in ["antt-project.json", "antt.log", "src/Lib.antt"]
+        .iter()
+        .chain(modules)
+    {
+        paths.push(format!("{folder}/{name}"));
+    }
+}
+
+fn profile_files(profile: &str) -> Vec<String> {
+    let mut paths = vec![format!("{profile}.jsonl")];
+    paths.extend(["client.rs", "link.json", "entries.json"].map(str::to_owned));
+    for name in [
+        "bindings.txt",
+        "command.json",
+        "libraries.txt",
+        "link.map",
+        "link.tar",
+        "observations.txt",
+        "session",
+        "session.rs",
+    ] {
+        paths.push(format!("image/{name}"));
+    }
+
+    // Source transfers run the two kernels separately.
+    for (dir, modules) in [
+        (String::from("proof"), &["src/Scalar.antt"][..]),
+        (format!("cleanup-{profile}"), &["src/Cleanup.antt"]),
+        (format!("external-{profile}"), &["src/External.antt"]),
+        (format!("origins-{profile}"), &[]),
+        (
+            format!("specializations-{profile}"),
+            &["src/Specialization.antt"],
+        ),
+    ] {
+        add_package(&mut paths, &dir, modules);
+        for name in ["report.json", "spec.json", "new.log", "proved.log"] {
+            paths.push(format!("{dir}/{name}"));
+        }
+    }
+    paths.push(format!("external-{profile}/groups.json"));
+
+    // Models retain one joint kernel log and a separate rejected package
+    // for each theorem, including the imported callback module.
+    for (name, modules, laws) in [
+        (
+            "callbacks",
+            &["src/Callback.antt"][..],
+            &["all_targets", "fallthrough", "forwarding", "timeout"][..],
+        ),
+        ("registration", &[], &["normal", "unwind"]),
+        ("wake", &[], &["prior_close", "replacement", "taken"]),
+    ] {
+        let dir = format!("{name}{profile}");
+        add_package(&mut paths, &dir, modules);
+        paths.push(format!("{dir}/report.json"));
+        for law in laws {
+            paths.push(format!("{dir}/{law}.log"));
+            add_package(&mut paths, &format!("{dir}/negative/{law}"), modules);
+        }
+    }
+    paths
+}
+
 fn check_files(report: &Value, plan: &[Value]) -> Result<()> {
     let files = object(&report["files"])?;
+    let mut unclaimed = files
+        .iter()
+        .map(|(k, v)| (k.as_str(), v))
+        .collect::<BTreeMap<_, _>>();
+    let mut require = |path: String| match unclaimed.remove(path.as_str()) {
+        Some(value) if hash(value) => Ok(()),
+        Some(_) => Err(format!("invalid executable file digest for {path}")),
+        None => Err(format!("missing executable file {path}")),
+    };
+    let profiles = ["dev", "release"].map(|profile| (profile, profile_files(profile)));
+    // Derive the paths from the requested builds, independently of the
+    // contents of any other request, profile or cache phase.
     for request in plan {
         let label = canonical_digest(request)?;
         for phase in STAGES {
             let prefix = format!("{label}/{phase}");
-            let pair = &report["builds"][&label][phase];
-            for name in ["result.json", "specification.json", "coverage.json"] {
-                if !files.get(&format!("{prefix}/{name}")).is_some_and(hash) {
-                    return Err(format!("missing {phase} {name}"));
-                }
+            for name in PHASE_FILES {
+                require(format!("{prefix}/{name}"))?;
             }
-            for row in pair["cells"].as_array().ok_or("missing cells")? {
-                let profile = string(&row["profile"])?;
+            let pair = &report["builds"][&label][phase];
+            for (index, (profile, paths)) in profiles.iter().enumerate() {
                 let folder = format!("{prefix}/{profile}");
-                for (key, file) in [
-                    ("link", "link.json"),
-                    ("entries", "entries.json"),
-                    ("image", "image/session"),
-                ] {
-                    if files.get(&format!("{folder}/{file}")) != Some(&row[key]) {
-                        return Err(format!("different {folder}/{file}"));
-                    }
+                for path in paths {
+                    require(format!("{folder}/{path}"))?;
                 }
-                for file in [
-                    "proof/report.json",
-                    "proof/spec.json",
-                    "proof/new.log",
-                    "proof/proved.log",
+                let cell = &pair["cells"][index];
+                let ledger = &cell["ledger"];
+                let listing = format!("{profile}.jsonl");
+                if ledger["id"] != *profile || ledger["listing"] != listing {
+                    return Err(format!("wrong executable listing for {folder}"));
+                }
+                for (path, digest) in [
+                    ("link.json", &cell["link"]),
+                    ("entries.json", &cell["entries"]),
+                    ("image/session", &cell["image"]),
+                    (listing.as_str(), &ledger["sha256"]),
                 ] {
-                    if !files.get(&format!("{folder}/{file}")).is_some_and(hash) {
-                        return Err(format!("missing {folder}/{file}"));
+                    if files.get(&format!("{folder}/{path}")) != Some(digest) {
+                        return Err(format!("different {folder}/{path}"));
                     }
                 }
             }
         }
+    }
+    if let Some((path, _)) = unclaimed.first_key_value() {
+        return Err(format!("unexpected executable file {path}"));
     }
     Ok(())
 }
@@ -352,6 +433,41 @@ mod tests {
         ] {
             assert!(requests(&space, &[extra.clone(), bad]).is_err());
         }
+    }
+
+    #[test]
+    fn standalone_requests_have_their_own_proof_files() {
+        let extra = json!({"defaults":false,"features":["a"]});
+        let plan = requests(&json!({"axes":["a","b"]}), std::slice::from_ref(&extra)).unwrap();
+        let digest = "f".repeat(64);
+        let mut report = json!({"files":{}, "builds":{}});
+        for request in &plan {
+            let label = canonical_digest(request).unwrap();
+            for phase in STAGES {
+                let prefix = format!("{label}/{phase}");
+                for name in PHASE_FILES {
+                    report["files"][format!("{prefix}/{name}")] = json!(digest);
+                }
+                let mut cells = Vec::new();
+                for profile in ["dev", "release"] {
+                    for name in profile_files(profile) {
+                        report["files"][format!("{prefix}/{profile}/{name}")] = json!(digest);
+                    }
+                    cells.push(json!({"image":digest, "entries":digest, "link":digest,
+                        "ledger":{"id":profile,"listing":format!("{profile}.jsonl"),"sha256":digest}}));
+                }
+                report["builds"][&label][phase] = json!({"cells":cells});
+            }
+        }
+        check_files(&report, &plan).unwrap();
+        let label = canonical_digest(&extra).unwrap();
+        let path = format!("{label}/primed/release/external-release/groups.json");
+        report["files"]
+            .as_object_mut()
+            .unwrap()
+            .remove(&path)
+            .unwrap();
+        assert!(check_files(&report, &plan).unwrap_err().contains(&path));
     }
 
     #[test]
