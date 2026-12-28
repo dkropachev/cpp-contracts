@@ -11,13 +11,13 @@ type Graphs = HashMap<LocalDefId, Vec<(&'static str, Json)>>;
 static FLOWS: std::sync::LazyLock<Mutex<Graphs>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
-pub(super) fn install(config: &mut interface::Config) {
+pub(super) fn install<const COVERAGE: bool>(config: &mut interface::Config) {
     config.override_queries = Some(|_, providers| {
         providers.queries.mir_promoted = |tcx, local| {
             let result = (rustc_interface::DEFAULT_QUERY_PROVIDERS
                 .queries
                 .mir_promoted)(tcx, local);
-            if tcx.is_coroutine(local.to_def_id()) {
+            if (!COVERAGE || cleanup::enabled()) && tcx.is_coroutine(local.to_def_id()) {
                 let body = result.0.borrow();
                 let graph = with_facts(tcx, &body);
                 FLOWS.lock().unwrap().entry(local).or_default().extend([
@@ -32,7 +32,10 @@ pub(super) fn install(config: &mut interface::Config) {
                 .queries
                 .mir_drops_elaborated_and_const_checked;
             let mir = original(tcx, local);
-            if tcx.is_coroutine(local.to_def_id()) {
+            if COVERAGE {
+                coverage::snapshot(tcx, local, &mir.borrow());
+            }
+            if (!COVERAGE || cleanup::enabled()) && tcx.is_coroutine(local.to_def_id()) {
                 let body = mir.borrow();
                 let mut graphs = vec![
                     ("poll_blocks", flow_with_frame(tcx, &body, true)),

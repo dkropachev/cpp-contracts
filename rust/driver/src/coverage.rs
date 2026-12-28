@@ -16,26 +16,17 @@ static SNAPSHOTS: LazyLock<Mutex<HashMap<LocalDefId, (Uses, boundaries::Sites)>>
 
 // Some queries consume MIR before after_analysis (e.g. synthetic closures).
 // Record edges at the provider boundary without stealing or rewriting the body.
-pub(super) fn install(config: &mut interface::Config) {
-    config.override_queries = Some(|_, providers| {
-        providers.queries.mir_drops_elaborated_and_const_checked = |tcx, local| {
-            let original = rustc_interface::DEFAULT_QUERY_PROVIDERS
-                .queries
-                .mir_drops_elaborated_and_const_checked;
-            let body = original(tcx, local);
-            let mut edges = Edges {
-                tcx,
-                uses: Uses::new(),
-                sites: boundaries::Sites::default(),
-            };
-            edges.scan(&body.borrow());
-            SNAPSHOTS
-                .lock()
-                .unwrap()
-                .insert(local, (edges.uses, edges.sites));
-            body
-        }
-    });
+pub(super) fn snapshot<'tcx>(tcx: TyCtxt<'tcx>, local: LocalDefId, body: &Body<'tcx>) {
+    let mut edges = Edges {
+        tcx,
+        uses: Uses::new(),
+        sites: boundaries::Sites::default(),
+    };
+    edges.scan(body);
+    SNAPSHOTS
+        .lock()
+        .unwrap()
+        .insert(local, (edges.uses, edges.sites));
 }
 
 pub(super) fn id(tcx: TyCtxt<'_>, def: DefId) -> String {
@@ -214,6 +205,7 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
     } else {
         Json::Null
     };
+    let mut cleanup_effects = Json::Null;
     let lowering_error;
     let scalar = if function
         && !tcx
@@ -224,6 +216,9 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
         let Json::Obj(mut receipt) = extract_function(tcx, local).unwrap() else {
             unreachable!()
         };
+        if cleanup::observes(&name(tcx, def)) {
+            cleanup_effects = receipt["effects"].clone();
+        }
         lowering_error = receipt.remove("unsupported_reason").unwrap();
         // Keep candidate MIR through the shared signature and translation
         // checks. Cursor projections can recover a rejected Rust lowering,
@@ -317,6 +312,7 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
             method.map_or(Json::Null, |m| Json::Str(id(tcx, m))),
         ),
         ("boundaries", edges.sites.finish(tcx, local)),
+        ("cleanup_effects", cleanup_effects),
         ("scalar", scalar),
         ("structured", structured::observe(tcx, local, stage).unwrap_or(Json::Null)),
         ("lowering_error", lowering_error),
@@ -380,6 +376,7 @@ fn instances(tcx: TyCtxt<'_>) -> Json {
         };
         let def = item.def_id();
         let row = Json::obj(vec![
+            ("glue_flow", cleanup::glue(tcx, item)),
             ("definition", Json::Str(id(tcx, def))),
             ("external", external::emitted(tcx, item, kind)),
             ("name", Json::Str(name(tcx, def))),
@@ -397,6 +394,11 @@ fn instances(tcx: TyCtxt<'_>) -> Json {
 
 pub(super) fn collect(tcx: TyCtxt<'_>) -> Json {
     let mut definitions = Vec::new();
+    let mut coroutines = if cleanup::enabled() {
+        suspension::collect(tcx)
+    } else {
+        HashMap::new()
+    };
     let mut exports = Vec::new();
     let mut declarations = BTreeMap::new();
     for local in tcx.iter_local_def_id() {
@@ -470,7 +472,14 @@ pub(super) fn collect(tcx: TyCtxt<'_>) -> Json {
                     | DefKind::GlobalAsm
             )
         {
-            definitions.push(definition(tcx, local));
+            let mut row = definition(tcx, local);
+            if let Some(frames) = coroutines.remove(&local) {
+                let Json::Obj(fields) = &mut row else {
+                    unreachable!()
+                };
+                fields.insert("frames".into(), Json::Arr(frames));
+            }
+            definitions.push(row);
         }
     }
     // Clone while the generic MIR is available. Partitioning can consume it.

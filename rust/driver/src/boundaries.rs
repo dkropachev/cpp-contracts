@@ -143,6 +143,7 @@ pub(super) struct Sites {
     raw: Vec<Json>,
     calls: Vec<Json>,
     bodies: usize,
+    exit_flow: Vec<Json>,
     adapter: Option<Json>,
     captures: Vec<Json>,
     callback: Option<Json>,
@@ -152,6 +153,9 @@ impl Sites {
     pub(super) fn scan<'tcx>(&mut self, tcx: TyCtxt<'tcx>, body: &Body<'tcx>) {
         self.bodies += 1;
         callbacks::captures(tcx, body, self.bodies, &mut self.captures);
+        if cleanup::enabled() {
+            self.exit_flow.push(cleanup::source(tcx, body));
+        }
         if self.bodies == 1 {
             self.adapter = buffer_adapter(tcx, body);
             self.callback = callbacks::linear(tcx, body);
@@ -209,6 +213,7 @@ impl Sites {
             ("callback", self.callback.unwrap_or(Json::Null)),
             ("references", Json::Arr(self.references)),
             ("raw_uses", Json::Arr(self.raw)),
+            ("exit_flow", Json::Arr(self.exit_flow)),
             ("adapter", self.adapter.unwrap_or(Json::Null)),
         ])
     }

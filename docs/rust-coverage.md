@@ -366,3 +366,47 @@ clean compiler capture before reusing evidence.
 Run `python3 -m unittest tests.test_rust_external` to exercise a
 same-name replacement, separate address taking, transitive omissions,
 changed effects and an altered kernel equation.
+
+## Coroutine and exceptional cleanup
+
+Pass `cleanup_observers=()` to `inventory_workspace` to request exceptional
+graphs and coroutine receipts. A sequence of qualified function names also
+retains their effect graphs, for example to check a waker protocol. The
+compiler records individual assertions, drops and diverging calls before
+the dependency graph combines equal uses. The optional capture includes
+the promoted and lowered frame graphs, the compiler's drop dispatch and
+the instance MIR for each emitted drop shim.
+
+Use `cpp_contracts.verification.cleanup.verify_cleanup(profile, lock, output, tools)`
+with a fresh directory per profile. Retain the compiler inventory and
+validate it against an independent clean build. Both kernels check the
+certificate in each directory. Each application of a shared reduction
+links to the profile, invocation digest and actual blocks in `spec.json`.
+
+* Exceptional continuations must have a strictly descending rank on each
+  branch to an unwind resume or process abort. This checks routing if the
+  assertion fails, a destructor unwinds or another call in that graph
+  unwinds. Assertion truth, explicit panic calls and arbitrary callee
+  behavior require separate proofs.
+* Check generated drop dispatch from the frame discriminant for every
+  saved variant. Rank every ordinary and panic successor, including both
+  arms of any drop flag. Completed and poisoned states must return directly.
+  This weaker routing law stays separate from exact resource accounting.
+* The [frame interpreter](../cpp_contracts/rust_frontend/frame.py)
+  checks saved values, temporary loans, move origins, drop flags and
+  reachable poll, return and poison transitions. Replay every cancellation
+  dispatch, including the unresumed state. Every recorded loan needs a
+  live root. Every owned slot must be dropped once on normal completion
+  of destruction or resumed unwind. Dropping a returned or poisoned frame
+  must release nothing again.
+* For direct struct glue with no custom destructor or intervening
+  statements, check each field needing destruction in declaration order.
+  Model each destructor both returning and unwinding. Process abort can
+  leave a suffix of the fields intact.
+
+Trust the compiler layout, type and borrow checks, edge interpreter and
+the transfer of moved inputs into callees. A destructor consumes its field
+on entry. Calls and drops must return or unwind for finite completion.
+Runtime wake delivery, scheduling, library internals, effects of detached
+work and observable panic freedom remain separate. Open records identify
+unsupported frame operations, loops and nonstructural shims.

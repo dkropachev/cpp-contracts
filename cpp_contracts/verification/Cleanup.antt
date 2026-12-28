@@ -1,0 +1,49 @@
+-- Finite descent of the compiler's exceptional graph. The adapter maps
+-- every branch to its successor rank, including secondary unwind edges.
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb, ltb
+from std.Bool use Bool, true, false, cond, ◌&&◌
+
+pub data Fields : Type 0 where
+  nil : Fields
+  add : ℕ → Fields → Fields
+
+abbrev pub descent : ℕ → Fields → Bool
+descent r nil = true
+descent r (add a rest) = ltb a r && descent r rest
+
+pub data Exit : Type 0 where
+  resume abort normal branch : Exit
+
+abbrev pub step : Exit → ℕ → Fields → Bool
+step normal r nil = eqb r 0
+step resume r nil = eqb r 0
+step abort r nil = eqb r 0
+step branch r (add x xs) = ltb x r && descent r xs
+step _ _ _ = false
+
+-- Each loan needs a live root at suspension. An owned resource must be
+-- released exactly once, even if its destructor initiates unwinding.
+abbrev pub present : ℕ → Fields → Bool
+present n nil = false
+present n (add a xs) = cond (eqb n a) true (present n xs)
+
+abbrev pub rooted : Fields → Fields → Bool
+rooted nil live = true
+rooted (add n ns) live = present n live && rooted ns live
+
+abbrev remove : ℕ → Fields → Fields
+remove n nil = nil
+remove n (add a xs) = cond (eqb n a) xs (add a (remove n xs))
+
+abbrev pub drain : Fields → Fields → Exit → Bool
+drain nil nil e = true
+drain (add _ _) nil abort = true
+drain _ nil _ = false
+drain live (add a xs) e = present a live && drain (remove a live) xs e
+
+abbrev pub ordered : Fields → Fields → Exit → Bool
+ordered nil nil e = true
+ordered (add _ _) nil abort = true
+ordered (add a ax) (add b bs) e = eqb a b && ordered ax bs e
+ordered _ _ _ = false
