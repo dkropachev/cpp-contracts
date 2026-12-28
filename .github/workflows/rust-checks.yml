@@ -4,77 +4,15 @@ on:
   pull_request:
     paths:
       - "rust/**"
-      - "cpp_contracts/scylla/**"
-      - "cpp_contracts/rust_frontend/**"
-      - "cpp_contracts/shared/**"
-      - "cpp_contracts/suites/**"
-      - "cpp_contracts/verification/**"
-      - "cpp_contracts/incremental/**"
-      - "cpp_contracts/coverage_gate.py"
-      - "cpp_contracts/cli.py"
-      - "cpp_contracts/reports.py"
       - "examples/downstream-rust/**"
-      - "tests/test_shared_interface.py"
-      - "tests/test_rust_exits.py"
-      - "tests/test_rust_preservation.py"
-      - "docs/rust-preservation.md"
-      - "docs/rust-lowering.md"
-      - "tests/test_rust_lowering.py"
-      - "tests/test_rust_llvm.py"
-      - "tests/test_rust_machine.py"
-      - "tests/test_rust_events.py"
-      - "tests/test_rust_linkage.py"
-      - "docs/rust-linkage.md"
-      - "cpp_contracts/executable/composition/**"
-      - "docs/rust-machine.md"
-      - "docs/rust-events.md"
-      - "cpp_contracts/executable/target_x86_64/**"
-      - "docs/rust-llvm.md"
-      - "cpp_contracts/executable/llvm_ir/**"
-      - "tests/test_rust_profiles.py"
-      - "tests/test_rust_features.py"
-      - "tests/test_rust_replay.py"
-      - "tests/fixtures/exits/**"
-      - "tests/test_rust_boundaries.py"
-      - "tests/fixtures/boundaries/**"
-      - "tests/test_rust_extractor.py"
-      - "tests/test_rust_coverage.py"
-      - "tests/test_rust_dispatch.py"
-      - "tests/test_rust_structured.py"
-      - "tests/test_rust_origins.py"
-      - "tests/test_rust_external.py"
-      - "tests/test_rust_cleanup.py"
-      - "tests/test_rust_loans.py"
-      - "tests/test_rust_specialization.py"
-      - "tests/test_rust_integers.py"
-      - "tests/test_rust_data.py"
-      - "cpp_contracts/asynchronous/Temporal.antt"
-      - "tests/test_temporal_models.py"
-      - "tests/test_rust_transfer.py"
-      - "tests/test_rust_ownership.py"
-      - "tests/test_rust_cursor.py"
-      - "tests/test_rust_suspension.py"
-      - "tests/test_rust_frame.py"
-      - "tests/test_rust_waker.py"
-      - "tests/fixtures/waker/**"
-      - "tests/test_rust_refinement.py"
-      - "tests/test_rust_synchronization.py"
-      - "tests/test_rust_interference.py"
-      - "tests/test_rust_nested.py"
-      - "tests/test_rust_concurrent.py"
       - "tests/fixtures/concurrency/**"
-      - "tests/test_rust_collections.py"
       - "tests/fixtures/collections/**"
-      - "tests/test_rust_atomics.py"
-      - "tests/test_rust_composition.py"
-      - "tests/test_rust_source_proofs.py"
-      - "tests/test_rust_suites.py"
-      - "tests/test_cross_language_verification.py"
-      - "tests/test_incremental_verification.py"
-      - "tests/test_complete_coverage_gate.py"
-      - "tests/test_incremental_rust.py"
-      - "tests/test_packaging_and_examples.py"
-      - "pyproject.toml"
+      - "tests/fixtures/boundaries/**"
+      - "tests/fixtures/exits/**"
+      - "docs/cli.md"
+      - "docs/contracts-toml.md"
+      - "docs/user-flows.md"
+      - "docs/rust-*.md"
       - "docs/compatibility.json"
       - "docs/packaging.md"
       - "docs/downstream-ci.md"
@@ -84,77 +22,15 @@ on:
     branches: [main]
     paths:
       - "rust/**"
-      - "cpp_contracts/scylla/**"
-      - "cpp_contracts/rust_frontend/**"
-      - "cpp_contracts/shared/**"
-      - "cpp_contracts/suites/**"
-      - "cpp_contracts/verification/**"
-      - "cpp_contracts/incremental/**"
-      - "cpp_contracts/coverage_gate.py"
-      - "cpp_contracts/cli.py"
-      - "cpp_contracts/reports.py"
       - "examples/downstream-rust/**"
-      - "tests/test_shared_interface.py"
-      - "tests/test_rust_exits.py"
-      - "tests/test_rust_preservation.py"
-      - "docs/rust-preservation.md"
-      - "docs/rust-lowering.md"
-      - "tests/test_rust_lowering.py"
-      - "tests/test_rust_llvm.py"
-      - "tests/test_rust_machine.py"
-      - "tests/test_rust_events.py"
-      - "tests/test_rust_linkage.py"
-      - "docs/rust-linkage.md"
-      - "cpp_contracts/executable/composition/**"
-      - "docs/rust-machine.md"
-      - "docs/rust-events.md"
-      - "cpp_contracts/executable/target_x86_64/**"
-      - "docs/rust-llvm.md"
-      - "cpp_contracts/executable/llvm_ir/**"
-      - "tests/test_rust_profiles.py"
-      - "tests/test_rust_features.py"
-      - "tests/test_rust_replay.py"
-      - "tests/fixtures/exits/**"
-      - "tests/test_rust_boundaries.py"
-      - "tests/fixtures/boundaries/**"
-      - "tests/test_rust_extractor.py"
-      - "tests/test_rust_coverage.py"
-      - "tests/test_rust_dispatch.py"
-      - "tests/test_rust_structured.py"
-      - "tests/test_rust_origins.py"
-      - "tests/test_rust_external.py"
-      - "tests/test_rust_cleanup.py"
-      - "tests/test_rust_loans.py"
-      - "tests/test_rust_specialization.py"
-      - "tests/test_rust_integers.py"
-      - "tests/test_rust_data.py"
-      - "cpp_contracts/asynchronous/Temporal.antt"
-      - "tests/test_temporal_models.py"
-      - "tests/test_rust_transfer.py"
-      - "tests/test_rust_ownership.py"
-      - "tests/test_rust_cursor.py"
-      - "tests/test_rust_suspension.py"
-      - "tests/test_rust_frame.py"
-      - "tests/test_rust_waker.py"
-      - "tests/fixtures/waker/**"
-      - "tests/test_rust_refinement.py"
-      - "tests/test_rust_synchronization.py"
-      - "tests/test_rust_interference.py"
-      - "tests/test_rust_nested.py"
-      - "tests/test_rust_concurrent.py"
       - "tests/fixtures/concurrency/**"
-      - "tests/test_rust_collections.py"
       - "tests/fixtures/collections/**"
-      - "tests/test_rust_atomics.py"
-      - "tests/test_rust_composition.py"
-      - "tests/test_rust_source_proofs.py"
-      - "tests/test_rust_suites.py"
-      - "tests/test_cross_language_verification.py"
-      - "tests/test_incremental_verification.py"
-      - "tests/test_complete_coverage_gate.py"
-      - "tests/test_incremental_rust.py"
-      - "tests/test_packaging_and_examples.py"
-      - "pyproject.toml"
+      - "tests/fixtures/boundaries/**"
+      - "tests/fixtures/exits/**"
+      - "docs/cli.md"
+      - "docs/contracts-toml.md"
+      - "docs/user-flows.md"
+      - "docs/rust-*.md"
       - "docs/compatibility.json"
       - "docs/packaging.md"
       - "docs/downstream-ci.md"
@@ -166,75 +42,74 @@ permissions:
   contents: read
 
 jobs:
-  rust-stable-macro-and-example:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Test stable annotation macro crate without Clang or proof tools
-        run: cargo +stable test --manifest-path rust/contracts-macros/Cargo.toml
-      - name: Build stable cargo-contracts CLI crate
-        run: cargo +stable build --manifest-path rust/cargo-contracts/Cargo.toml
-      - name: Test and lint the stable Rust workspace
-        run: |
-          cargo +stable fmt --manifest-path rust/Cargo.toml -p contracts-scylla --check
-          cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace
-          cargo +stable clippy --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
-      - name: Test downstream Rust example on stable Cargo only
-        run: cargo +stable test --manifest-path examples/downstream-rust/Cargo.toml
-
-  rust-mir-extraction-and-shared-schema:
+  rust-stable-workspace:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install pinned nightly toolchain with rustc-dev (no Clang)
+      - name: Test stable annotation macro crate without Clang or proof tools
+        run: cargo +stable test --locked --manifest-path rust/contracts-macros/Cargo.toml
+      - name: Build and E2E-check native cargo-contracts binary
+        run: |
+          set -euo pipefail
+          cargo +stable build --locked --manifest-path rust/cargo-contracts/Cargo.toml
+          ./rust/target/debug/cargo-contracts --help >/dev/null
+          ./rust/target/debug/cargo-contracts doctor --format json >/dev/null
+          ./rust/target/debug/cargo-contracts exec matrix --repo rust-driver --eval-only --json >/dev/null
+      - name: Test and lint the entire stable Rust workspace
+        run: |
+          set -euo pipefail
+          cargo +stable fmt --manifest-path rust/Cargo.toml -p contracts-scylla --check
+          cargo +stable clippy --locked --manifest-path rust/Cargo.toml --workspace --all-targets -- -D warnings
+          cargo +stable test --locked --manifest-path rust/Cargo.toml --workspace
+      - name: Run xtask Rust CI lane and workflow policy check
+        run: |
+          set -euo pipefail
+          cargo +stable run --manifest-path rust/Cargo.toml -p xtask --locked -- \
+            toolchain check \
+            --check-workflows .github/workflows \
+            --output build/ci/rust/toolchain-check.json
+          cargo +stable run --manifest-path rust/Cargo.toml -p xtask --locked -- \
+            ci rust --output build/ci/rust
+      - name: Test downstream Rust example on stable Cargo only
+        run: cargo +stable test --manifest-path examples/downstream-rust/Cargo.toml
+
+  rust-nightly-driver-and-miri:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned nightly toolchain with rustc-dev and Miri (no Clang)
         run: |
           rustup toolchain install nightly-2026-08-20 --profile minimal \
-            --component rustc-dev --component llvm-tools-preview --component rust-src
-      - name: Run reservation interleavings
-        run: cargo +stable test --manifest-path tests/fixtures/concurrency/Cargo.toml
-      - name: Run reservation tests under Miri
+            --component rustc-dev --component llvm-tools-preview --component rust-src --component miri
+      - name: Check concurrency, collections, boundaries, and exits fixtures on stable and Miri
         run: |
-          rustup component add miri --toolchain nightly-2026-08-20
+          set -euo pipefail
+          cargo +stable test --manifest-path tests/fixtures/concurrency/Cargo.toml
           cargo +nightly-2026-08-20 miri test --manifest-path tests/fixtures/concurrency/Cargo.toml
-      - name: Check collection ownership and cancellation on stable and Miri
-        run: |
           cargo +stable test --manifest-path tests/fixtures/collections/Cargo.toml
           cargo +nightly-2026-08-20 miri test --manifest-path tests/fixtures/collections/Cargo.toml
-          python3 -m unittest tests.test_rust_collections -v
-      - name: Build pinned rustc_driver helper
-        run: cargo +nightly-2026-08-20 build --manifest-path rust/driver/Cargo.toml
-      - name: Check native Scylla inventory and repeatability with the pinned compiler
-        env:
-          SCYLLA_RUSTC_DRIVER: ${{ github.workspace }}/rust/driver/target/debug/cpp-contracts-rustc-driver
-        run: cargo +stable test --locked --manifest-path rust/Cargo.toml -p contracts-scylla --test inventory -- --ignored --exact collect_with_native_wrapper
-      - name: Run Rust MIR extraction test in clean interpreter (no Clang or C++ inventory import)
-        run: python3 -m unittest tests/test_rust_extractor.py tests/test_rust_coverage.py tests/test_rust_dispatch.py tests/test_rust_structured.py tests/test_rust_origins.py tests/test_rust_external.py tests/test_rust_cleanup.py tests/test_rust_loans.py tests/test_rust_specialization.py tests/test_rust_integers.py tests/test_rust_data.py tests/test_rust_atomics.py tests/test_rust_suspension.py tests/test_rust_refinement.py tests/test_rust_synchronization.py tests/test_rust_effects.py tests/test_rust_ownership.py tests/test_rust_cursor.py tests/test_rust_composition.py tests/test_rust_suites.py -v
-      - name: Check the borrowed buffer and C ABI mock
-        run: |
           cargo +stable test --locked --manifest-path tests/fixtures/boundaries/Cargo.toml
           cargo +nightly-2026-08-20 miri test --locked --manifest-path tests/fixtures/boundaries/Cargo.toml
-      - name: Check caller and external contract correspondence
-        run: python3 -m unittest tests.test_rust_boundaries -v
-      - name: Check Rust arithmetic and exceptional cleanup
-        run: |
           cargo +stable test --locked --manifest-path tests/fixtures/exits/Cargo.toml
           cargo +stable test --locked --release --manifest-path tests/fixtures/exits/Cargo.toml
           cargo +nightly-2026-08-20 miri test --locked --manifest-path tests/fixtures/exits/Cargo.toml
-          python3 -m unittest tests.test_rust_exits tests.test_rust_preservation tests.test_rust_lowering tests.test_rust_llvm tests.test_rust_machine tests.test_rust_events tests.test_rust_linkage tests.test_rust_executable_matrix tests.test_rust_profiles tests.test_rust_features tests.test_rust_replay -v
-      - name: Run shared schema, incremental, and packaging tests (no Clang)
+      - name: Build pinned rustc_driver helper and test contracts-frontend-rust + contracts-scylla
         run: |
-          python3 -m unittest \
-            tests/test_shared_interface.py \
-            tests/test_incremental_verification.py \
-            tests/test_complete_coverage_gate.py \
-            tests/test_incremental_rust.py \
-            tests/test_packaging_and_examples.py -v
+          set -euo pipefail
+          cargo +nightly-2026-08-20 build --manifest-path rust/driver/Cargo.toml
+          cargo +stable test --locked --manifest-path rust/Cargo.toml -p contracts-frontend-rust -p contracts-scylla
+      - name: Check native Scylla inventory and repeatability with the pinned compiler
+        env:
+          SCYLLA_RUSTC_DRIVER: ${{ github.workspace }}/rust/driver/target/debug/cpp-contracts-rustc-driver
+        run: |
+          cargo +stable test --locked --manifest-path rust/Cargo.toml -p contracts-scylla \
+            --test inventory -- --ignored --exact collect_with_native_wrapper
 
   rust-bounded-proof:
     runs-on: ubuntu-24.04
@@ -243,29 +118,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Prepare the pinned Rust tools and accepted proof image in parallel
+      - name: Verify accepted proof image and prepare pinned Rust tools in parallel
         shell: bash
         env:
           PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}
         run: |
-          if [[ ! "$PROOF_IMAGE" =~ ^ghcr\.io/dkropachev/cpp-contracts-toolchain@sha256:[0-9a-f]{64}$ ]]; then
-            echo "Set CPP_CONTRACTS_PROOF_IMAGE to the accepted toolchain's published immutable digest."
-            exit 1
-          fi
-          if [[ "$PROOF_IMAGE" != 'ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e' ]]; then
-            echo "The configured image differs from the reviewed accepted publication."
-            exit 1
-          fi
+          set -euo pipefail
+          cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
+            toolchain check \
+            --image "$PROOF_IMAGE" \
+            --strict-accepted \
+            --check-workflows .github/workflows \
+            --output build/ci/rust-proof-toolchain.json
 
-          # Stop and reap the pull if Rust setup fails. Both must succeed
-          # before checking the image ID and launching the proof.
           timeout --kill-after=30s 1200s docker pull "$PROOF_IMAGE" &
           pull_pid=$!
           trap 'kill "$pull_pid" 2>/dev/null || :; wait "$pull_pid" 2>/dev/null || :' EXIT
           rustup toolchain install nightly-2026-08-20 --profile minimal \
             --component rustc-dev --component llvm-tools-preview --component rust-src
           cargo +nightly-2026-08-20 build --manifest-path rust/driver/Cargo.toml
-          cargo +stable build --manifest-path rust/cargo-contracts/Cargo.toml
+          cargo +stable build --locked --manifest-path rust/cargo-contracts/Cargo.toml
           wait "$pull_pid"
           trap - EXIT
 
@@ -273,80 +145,74 @@ jobs:
             echo "The pulled image config differs from the accepted local image."
             exit 1
           fi
-      - name: Check Rust arithmetic, state and bounds fixtures in both kernels
+      - name: Run native Rust dual-kernel proof and executable matrix checks in pinned container
         env:
           PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}
         run: |
-          # Allocate independent deadlines to the core fixtures, MIR
-          # preservation, LLVM, machine, profile checks and replay. Any failure stops the job.
-          mkdir -p build/ci/rust-replay
-          run_rust_proof_suite() {
-            local budget="$1"
-            shift
-            timeout --kill-after=30s "$budget" docker run --rm \
-              --user "$(id -u):$(id -g)" \
-              -v "$GITHUB_WORKSPACE:/workspace:ro" -w /workspace \
-              -v "$GITHUB_WORKSPACE/build/ci/rust-replay:/replay:rw" \
-              -e CPP_CONTRACTS_REPLAY_ARTIFACTS=/replay \
-              -v "$HOME/.rustup:/host-rustup:ro" \
-              -v "$HOME/.cargo:/host-cargo:ro" \
-              -e RUSTUP_HOME=/host-rustup \
-              -e CARGO_HOME=/host-cargo \
-              -e CARGO_NET_OFFLINE=true \
-              -e CPP_CONTRACTS_DRIVER_TARGET_DIR=/tmp/rust-proof-driver \
-              -e PATH="/host-cargo/bin:/usr/local/bin:/usr/bin:/bin" \
-              -e PYTHONDONTWRITEBYTECODE=1 \
-              "$PROOF_IMAGE" \
-              sh -ec 'test -x /usr/local/bin/antt && test -x /usr/local/bin/antt-core && exec python3 -m unittest "$@" -v' sh "$@"
-          }
-          run_rust_proof_suite 1200s tests.test_rust_source_proofs tests.test_rust_dispatch tests.test_rust_structured tests.test_rust_origins tests.test_rust_external tests.test_rust_cleanup tests.test_rust_loans tests.test_rust_specialization tests.test_temporal_models tests.test_rust_transfer tests.test_rust_frame tests.test_rust_concurrent tests.test_rust_interference tests.test_rust_nested tests.test_rust_collections tests.test_rust_waker tests.test_rust_boundaries tests.test_rust_exits
-          run_rust_proof_suite 900s tests.test_rust_preservation tests.test_rust_lowering
-          run_rust_proof_suite 900s tests.test_rust_llvm
-          run_rust_proof_suite 900s tests.test_rust_machine
-          run_rust_proof_suite 900s tests.test_rust_events
-          run_rust_proof_suite 900s tests.test_rust_linkage tests.test_rust_executable_matrix
-          run_rust_proof_suite 900s tests.test_rust_profiles tests.test_rust_features
-          run_rust_proof_suite 900s tests.test_rust_replay
-      - name: Run bounded Rust proof path without Clang or C++ extraction
-        env:
-          PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}
-        run: |
-          # Checker failures exit non-zero and stay visible; rust-release stays unexamined.
+          set -euo pipefail
+          mkdir -p build/ci/rust-bounded-proof
+          cargo fetch --manifest-path rust/Cargo.toml --locked
+          CONTAINER_PATH="/host-cargo/bin:/opt/rattle/rattle/build:/opt/rattle/rattle/build/cargo/release:/usr/local/bin:/usr/bin:/bin"
           timeout --kill-after=60s 1800s docker run --rm \
+            --network none \
             --user "$(id -u):$(id -g)" \
-            -v "$GITHUB_WORKSPACE:/workspace" -w /workspace \
+            -v "$GITHUB_WORKSPACE:/workspace:rw" -w /workspace \
             -v "$HOME/.rustup:/host-rustup:ro" \
             -v "$HOME/.cargo:/host-cargo:ro" \
+            -e HOME=/tmp \
             -e RUSTUP_HOME=/host-rustup \
             -e CARGO_HOME=/host-cargo \
-            -e PATH="/host-cargo/bin:/usr/local/bin:/usr/bin:/bin" \
-            -e PYTHONDONTWRITEBYTECODE=1 \
-            -e CPP_CONTRACTS_ROOT=/workspace \
-            -e PYTHONPATH=/workspace \
+            -e CARGO_TARGET_DIR=/workspace/rust/target-container \
+            -e CARGO_NET_OFFLINE=true \
+            -e CPP_CONTRACTS_IN_CONTAINER=1 \
+            -e ANTT_REQUIRE_REAL_TOOLS=1 \
+            -e "PATH=$CONTAINER_PATH" \
             "$PROOF_IMAGE" \
-            python3 -m cpp_contracts.cli verify-rust \
-              --manifest-path /workspace/examples/downstream-rust/Cargo.toml \
-              --package downstream_rust_example \
-              --profile dev \
-              --declared-profile rust-dev \
-              --declared-profile rust-release \
-              --target-dir /workspace/build/ci/rust-target \
-              --driver-binary /workspace/rust/driver/target/debug/cpp-contracts-rustc-driver \
-              --toolchain-lock /workspace/environment/toolchain.lock.json \
-              --rattle-root /opt/rattle/rattle \
-              --antt /usr/local/bin/antt \
-              --antt-core /usr/local/bin/antt-core \
-              --bazel /usr/local/bin/bazel \
-              --output-directory /workspace/examples/downstream-rust/build/ci/rust-bounded-proof
+            cargo test --manifest-path rust/Cargo.toml --locked \
+              -p contracts-antt -p contracts-verify -p contracts-exec -p contracts-frontend-rust
+          timeout --kill-after=60s 1800s docker run --rm \
+            --network none \
+            --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/workspace:rw" -w /workspace \
+            -v "$HOME/.rustup:/host-rustup:ro" \
+            -v "$HOME/.cargo:/host-cargo:ro" \
+            -e HOME=/tmp \
+            -e RUSTUP_HOME=/host-rustup \
+            -e CARGO_HOME=/host-cargo \
+            -e CARGO_TARGET_DIR=/workspace/rust/target-container \
+            -e CARGO_NET_OFFLINE=true \
+            -e CPP_CONTRACTS_IN_CONTAINER=1 \
+            -e ANTT_REQUIRE_REAL_TOOLS=1 \
+            -e "PATH=$CONTAINER_PATH" \
+            "$PROOF_IMAGE" \
+            cargo run --manifest-path rust/Cargo.toml -p contracts-cli --locked -- \
+              --container never verify --suite all --json \
+              > build/ci/rust-bounded-proof/verify.json
+          timeout --kill-after=60s 1800s docker run --rm \
+            --network none \
+            --user "$(id -u):$(id -g)" \
+            -v "$GITHUB_WORKSPACE:/workspace:rw" -w /workspace \
+            -v "$HOME/.rustup:/host-rustup:ro" \
+            -v "$HOME/.cargo:/host-cargo:ro" \
+            -e HOME=/tmp \
+            -e RUSTUP_HOME=/host-rustup \
+            -e CARGO_HOME=/host-cargo \
+            -e CARGO_TARGET_DIR=/workspace/rust/target-container \
+            -e CARGO_NET_OFFLINE=true \
+            -e CPP_CONTRACTS_IN_CONTAINER=1 \
+            -e ANTT_REQUIRE_REAL_TOOLS=1 \
+            -e "PATH=$CONTAINER_PATH" \
+            "$PROOF_IMAGE" \
+            cargo run --manifest-path rust/Cargo.toml -p contracts-cli --locked -- \
+              --container never exec matrix --repo rust-driver --json \
+              > build/ci/rust-bounded-proof/exec-matrix.json
       - name: Retain bounded Rust proof evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: rust-bounded-proof-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
-            build/ci/rust-replay
-            examples/downstream-rust/build/ci/rust-bounded-proof
-            !examples/downstream-rust/build/ci/rust-bounded-proof/**/bazel-output/**
-            !examples/downstream-rust/build/ci/rust-bounded-proof/bazel-deps-*/**
+            build/ci/rust-bounded-proof
+            build/ci/rust-proof-toolchain.json
           retention-days: 14
           if-no-files-found: warn

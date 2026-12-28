@@ -31,9 +31,9 @@ pub fn validate(s: &Value) -> Result<()> {
         || s["profile"] != "dev"
         || s["warm_matches_cold"] != true
         || s["edit_matches_fresh_verification"] != true
-        || !s["phases"]
+        || s["phases"]
             .as_object()
-            .is_some_and(|p| p.len() == PHASES.len())
+            .is_none_or(|p| p.len() != PHASES.len())
     {
         return Err("missing incremental benchmark observations".into());
     }
