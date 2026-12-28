@@ -2,16 +2,8 @@ name: Contract tooling checks
 
 on:
   pull_request:
-    paths-ignore:
-      - "examples/downstream-rust/**"
-      - "docs/rust-*.md"
-      - ".github/workflows/rust-checks.yml"
   push:
     branches: [main]
-    paths-ignore:
-      - "examples/downstream-rust/**"
-      - "docs/rust-*.md"
-      - ".github/workflows/rust-checks.yml"
   workflow_dispatch:
     inputs:
       proof_selection:
@@ -30,46 +22,193 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_TERM_COLOR: always
+
 jobs:
-  source-regressions:
+  host-checks:
     if: ${{ github.event_name != 'workflow_dispatch' || inputs.proof_selection != 'preservation-exceptional' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Check host resources before building workspace
+      - name: Compute Rust toolchain cache key
+        id: rustc
+        run: echo "hash=$(rustc --version --verbose | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - name: Cache Cargo registry and host build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rust/target
+            examples/downstream-rust/target
+          key: host-cargo-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles('rust/Cargo.lock', 'examples/downstream-rust/Cargo.lock') }}
+          restore-keys: |
+            host-cargo-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-
+      - name: Check host resources and workflow/toolchain policy
         run: |
           set -euo pipefail
+          mkdir -p build/ci/host
           cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
-            proof-resources host --min-disk-gib 10 --output build/ci/source/host-preflight.json
-      - name: Run native Rust workspace build, clippy, and unit tests
+            proof-resources host --min-disk-gib 10 --output build/ci/host/host-preflight.json
+          cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
+            toolchain check --check-workflows .github/workflows --output build/ci/host/toolchain-check.json
+      - name: Format, lint, and test the entire stable Rust workspace
         run: |
           set -euo pipefail
+          cargo fmt --manifest-path rust/Cargo.toml -p contracts-scylla --check
           cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings
           cargo test --manifest-path rust/Cargo.toml --workspace --locked
-          cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
-            ci source --output build/ci/source
-      - name: Run container-backed proof and executable assurance regressions
+      - name: Smoke-check CLI binaries and downstream Rust example
+        run: |
+          set -euo pipefail
+          cargo build --locked --manifest-path rust/cargo-contracts/Cargo.toml
+          ./rust/target/debug/cargo-contracts --help >/dev/null
+          ./rust/target/debug/cargo-contracts doctor --format json >/dev/null
+          ./rust/target/debug/cargo-contracts exec matrix --repo rust-driver --eval-only --json >/dev/null
+          cargo run --manifest-path rust/Cargo.toml -p contracts-cli --locked -- \
+            exec matrix --eval-only --json >/dev/null
+          cargo test --manifest-path examples/downstream-rust/Cargo.toml
+      - name: Retain host check records
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: contract-host-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/ci/host
+          retention-days: 14
+          if-no-files-found: warn
+
+  nightly-driver-and-miri:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.proof_selection != 'preservation-exceptional' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compute Rust toolchain cache key
+        id: rustc
+        run: echo "hash=$(rustc --version --verbose | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - name: Cache Cargo registry, driver, and fixture targets
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rust/target
+            rust/driver/target
+            tests/fixtures/concurrency/target
+            tests/fixtures/collections/target
+            tests/fixtures/boundaries/target
+            tests/fixtures/exits/target
+          key: nightly-miri-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-nightly-2026-08-20-${{ hashFiles('rust/Cargo.lock', 'rust/driver/Cargo.lock', 'tests/fixtures/**/Cargo.lock') }}
+          restore-keys: |
+            nightly-miri-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-nightly-2026-08-20-
+            host-cargo-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-
+      - name: Install pinned nightly toolchain with rustc-dev and Miri (no Clang)
+        run: |
+          rustup toolchain install nightly-2026-08-20 --profile minimal \
+            --component rustc-dev --component llvm-tools-preview --component rust-src --component miri
+      - name: Check concurrency, collections, boundaries, and exits fixtures on stable and Miri
+        run: |
+          set -euo pipefail
+          cargo +stable test --manifest-path tests/fixtures/concurrency/Cargo.toml
+          cargo +nightly-2026-08-20 miri test --manifest-path tests/fixtures/concurrency/Cargo.toml
+          cargo +stable test --manifest-path tests/fixtures/collections/Cargo.toml
+          cargo +nightly-2026-08-20 miri test --manifest-path tests/fixtures/collections/Cargo.toml
+          cargo +stable test --locked --manifest-path tests/fixtures/boundaries/Cargo.toml
+          cargo +nightly-2026-08-20 miri test --locked --manifest-path tests/fixtures/boundaries/Cargo.toml
+          cargo +stable test --locked --manifest-path tests/fixtures/exits/Cargo.toml
+          cargo +stable test --locked --release --manifest-path tests/fixtures/exits/Cargo.toml
+          cargo +nightly-2026-08-20 miri test --locked --manifest-path tests/fixtures/exits/Cargo.toml
+      - name: Build pinned rustc_driver helper and test contracts-frontend-rust + contracts-scylla
+        env:
+          RUSTC_DRIVER_REQUIRE_LIVE: "1"
+        run: |
+          set -euo pipefail
+          cargo +nightly-2026-08-20 build --manifest-path rust/driver/Cargo.toml
+          cargo +stable test --locked --manifest-path rust/Cargo.toml -p contracts-frontend-rust -p contracts-scylla
+      - name: Check native Scylla inventory and repeatability with the pinned compiler
+        env:
+          SCYLLA_RUSTC_DRIVER: ${{ github.workspace }}/rust/driver/target/debug/cpp-contracts-rustc-driver
+        run: |
+          cargo +stable test --locked --manifest-path rust/Cargo.toml -p contracts-scylla \
+            --test inventory -- --ignored --exact collect_with_native_wrapper
+
+  container-proof-suite:
+    if: ${{ github.event_name != 'workflow_dispatch' || inputs.proof_selection != 'preservation-exceptional' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Compute Rust toolchain cache key
+        id: rustc
+        run: echo "hash=$(rustc --version --verbose | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - name: Cache Cargo registry, driver, and container build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rust/target
+            rust/driver/target
+            rust/target-container
+          key: container-proof-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles('rust/Cargo.lock', 'rust/driver/Cargo.lock', 'environment/toolchain.lock.json') }}
+          restore-keys: |
+            container-proof-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-
+            host-cargo-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-
+      - name: Verify accepted proof image, host resources, and prepare pinned Rust tools in parallel
+        shell: bash
         env:
           PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE || 'ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e' }}
         run: |
           set -euo pipefail
+          mkdir -p build/ci/proof
           cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
             toolchain check \
             --image "$PROOF_IMAGE" \
             --strict-accepted \
             --check-workflows .github/workflows \
-            --output build/ci/source/toolchain-check.json
-          timeout --kill-after=30s 1200s docker pull "$PROOF_IMAGE"
+            --output build/ci/proof/toolchain-check.json
+          cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
+            proof-resources host --output build/ci/proof/proof-preflight.json
+
+          timeout --kill-after=30s 1200s docker pull "$PROOF_IMAGE" &
+          pull_pid=$!
+          trap 'kill "$pull_pid" 2>/dev/null || :; wait "$pull_pid" 2>/dev/null || :' EXIT
+
+          rustup toolchain install nightly-2026-08-20 --profile minimal \
+            --component rustc-dev --component llvm-tools-preview --component rust-src
+          cargo +nightly-2026-08-20 build --manifest-path rust/driver/Cargo.toml
+          cargo fetch --manifest-path rust/Cargo.toml --locked
+
+          wait "$pull_pid"
+          trap - EXIT
+
           if [[ "$(docker image inspect "$PROOF_IMAGE" --format '{{.Id}}')" != 'sha256:7702c5d1fda92a5c02e6f19d70c5f1f631a4b0a5e52f6f3b3fbdd5c6d4d0b04d' ]]; then
             echo "The pulled image config differs from the accepted local image."
             exit 1
           fi
+      - name: Run all container-backed proof tests and CLI suites in pinned container
+        env:
+          PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE || 'ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e' }}
+        run: |
+          set -euo pipefail
           CONTAINER_PATH="/host-cargo/bin:/opt/rattle/rattle/build:/opt/rattle/rattle/build/cargo/release:/usr/local/bin:/usr/bin:/bin"
           timeout --kill-after=60s 1800s docker run --rm \
             --network none \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
             --user "$(id -u):$(id -g)" \
             -v "$GITHUB_WORKSPACE:/workspace:rw" -w /workspace \
             -v "$HOME/.rustup:/host-rustup:ro" \
@@ -78,162 +217,44 @@ jobs:
             -e RUSTUP_HOME=/host-rustup \
             -e CARGO_HOME=/host-cargo \
             -e CARGO_TARGET_DIR=/workspace/rust/target-container \
+            -e CARGO_INCREMENTAL=0 \
+            -e CARGO_PROFILE_DEV_DEBUG=0 \
             -e CARGO_NET_OFFLINE=true \
-            -e "PATH=$CONTAINER_PATH" \
             -e CPP_CONTRACTS_IN_CONTAINER=1 \
             -e LIBCLANG_LIBRARY=/usr/local/lib64/libclang.so \
             -e ANTT_REQUIRE_REAL_TOOLS=1 \
-            "$PROOF_IMAGE" \
-            cargo test --manifest-path rust/Cargo.toml --locked \
-              -p contracts-frontend-cpp -p contracts-antt -p contracts-verify -p contracts-exec
-          timeout --kill-after=60s 900s docker run --rm \
-            --network none \
-            --user "$(id -u):$(id -g)" \
-            -v "$GITHUB_WORKSPACE:/workspace:rw" -w /workspace \
-            -v "$HOME/.rustup:/host-rustup:ro" \
-            -v "$HOME/.cargo:/host-cargo:ro" \
-            -e HOME=/tmp \
-            -e RUSTUP_HOME=/host-rustup \
-            -e CARGO_HOME=/host-cargo \
-            -e CARGO_TARGET_DIR=/workspace/rust/target-container \
-            -e CARGO_NET_OFFLINE=true \
+            -e RUSTC_DRIVER_REQUIRE_LIVE=1 \
             -e "PATH=$CONTAINER_PATH" \
-            -e CPP_CONTRACTS_IN_CONTAINER=1 \
-            -e ANTT_REQUIRE_REAL_TOOLS=1 \
             "$PROOF_IMAGE" \
-            cargo run --manifest-path rust/Cargo.toml -p contracts-cli --locked -- \
-              --container never verify --suite all --json
-          timeout --kill-after=60s 900s docker run --rm \
-            --network none \
-            --user "$(id -u):$(id -g)" \
-            -v "$GITHUB_WORKSPACE:/workspace:rw" -w /workspace \
-            -v "$HOME/.rustup:/host-rustup:ro" \
-            -v "$HOME/.cargo:/host-cargo:ro" \
-            -e HOME=/tmp \
-            -e RUSTUP_HOME=/host-rustup \
-            -e CARGO_HOME=/host-cargo \
-            -e CARGO_TARGET_DIR=/workspace/rust/target-container \
-            -e CARGO_NET_OFFLINE=true \
-            -e "PATH=$CONTAINER_PATH" \
-            -e CPP_CONTRACTS_IN_CONTAINER=1 \
-            -e ANTT_REQUIRE_REAL_TOOLS=1 \
-            "$PROOF_IMAGE" \
-            cargo run --manifest-path rust/Cargo.toml -p contracts-cli --locked -- \
-              --container never mutate --suite all --json
-          timeout --kill-after=60s 900s docker run --rm \
-            --network none \
-            --user "$(id -u):$(id -g)" \
-            -v "$GITHUB_WORKSPACE:/workspace:rw" -w /workspace \
-            -v "$HOME/.rustup:/host-rustup:ro" \
-            -v "$HOME/.cargo:/host-cargo:ro" \
-            -e HOME=/tmp \
-            -e RUSTUP_HOME=/host-rustup \
-            -e CARGO_HOME=/host-cargo \
-            -e CARGO_TARGET_DIR=/workspace/rust/target-container \
-            -e CARGO_NET_OFFLINE=true \
-            -e "PATH=$CONTAINER_PATH" \
-            -e CPP_CONTRACTS_IN_CONTAINER=1 \
-            -e ANTT_REQUIRE_REAL_TOOLS=1 \
-            "$PROOF_IMAGE" \
-            cargo run --manifest-path rust/Cargo.toml -p contracts-cli --locked -- \
-              --container never exec matrix --json
-      - name: Retain source check records
+            bash -euo pipefail -c '
+              cargo test --manifest-path rust/Cargo.toml --locked \
+                -p contracts-antt \
+                -p contracts-frontend-cpp \
+                -p contracts-frontend-rust \
+                -p contracts-verify \
+                -p contracts-incremental \
+                -p contracts-exec \
+                -p contracts-gate \
+                -p contracts-cli
+
+              cargo build --manifest-path rust/Cargo.toml -p contracts-cli --locked
+              CLI=/workspace/rust/target-container/debug/contracts
+
+              "$CLI" --container never verify --suite all --json > build/ci/proof/verify.json
+              "$CLI" --container never mutate --suite all --json > build/ci/proof/mutate.json
+              "$CLI" --container never exec ir --json > build/ci/proof/exec-ir.json
+              "$CLI" --container never exec x86 --json > build/ci/proof/exec-x86.json
+              "$CLI" --container never exec conc --json > build/ci/proof/exec-conc.json
+              "$CLI" --container never exec matrix --json > build/ci/proof/exec-matrix.json
+              "$CLI" --container never exec matrix --repo rust-driver --json > build/ci/proof/exec-matrix-rust.json
+            '
+      - name: Retain container proof evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: contract-source-${{ github.run_id }}-${{ github.run_attempt }}
-          path: build/ci/source
-          retention-days: 14
-          if-no-files-found: warn
-
-  proof-cli-positive:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.proof_selection != 'preservation-exceptional' }}
-    uses: ./.github/workflows/proof-shard.yml
-    with:
-      selection: cli-positive
-
-  proof-closed-calls:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.proof_selection != 'preservation-exceptional' }}
-    uses: ./.github/workflows/proof-shard.yml
-    with:
-      selection: closed-calls
-
-  proof-cli-violation:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.proof_selection != 'preservation-exceptional' }}
-    uses: ./.github/workflows/proof-shard.yml
-    with:
-      selection: cli-violation
-
-  proof-source-freshness:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.proof_selection != 'preservation-exceptional' }}
-    uses: ./.github/workflows/proof-shard.yml
-    with:
-      selection: source-freshness
-
-  proof-codegen:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.proof_selection != 'preservation-exceptional' }}
-    uses: ./.github/workflows/proof-shard.yml
-    with:
-      selection: codegen
-
-  proof-regressions:
-    if: ${{ always() && (github.event_name != 'workflow_dispatch' || inputs.proof_selection != 'preservation-exceptional') }}
-    needs: [proof-cli-positive, proof-closed-calls, proof-cli-violation, proof-source-freshness, proof-codegen]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Require success from every proof shard
-        env:
-          PROOF_RESULTS: ${{ join(needs.*.result, ' ') }}
-        run: test "$PROOF_RESULTS" = "success success success success success"
-
-  tool-freshness-regression:
-    if: ${{ github.event_name != 'workflow_dispatch' || inputs.proof_selection != 'preservation-exceptional' }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Verify accepted immutable proof image and host resources
-        env:
-          PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}
-        run: |
-          set -euo pipefail
-          cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
-            toolchain check \
-            --image "$PROOF_IMAGE" \
-            --strict-accepted \
-            --check-workflows .github/workflows \
-            --output build/ci/tool-freshness-toolchain.json
-          cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
-            proof-resources host --output build/ci/tool-freshness-preflight.json
-          timeout --kill-after=30s 1200s docker pull "$PROOF_IMAGE"
-          if [[ "$(docker image inspect "$PROOF_IMAGE" --format '{{.Id}}')" != 'sha256:7702c5d1fda92a5c02e6f19d70c5f1f631a4b0a5e52f6f3b3fbdd5c6d4d0b04d' ]]; then
-            echo "The pulled image config differs from the accepted local image."
-            exit 1
-          fi
-      - name: Run native Rust tool-freshness and invalidation regressions
-        env:
-          PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}
-        run: |
-          set -euo pipefail
-          cargo fetch --manifest-path rust/Cargo.toml --locked
-          timeout --kill-after=180s 5700s cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
-            ci proof \
-            --proof-selection tool-freshness \
-            --image "$PROOF_IMAGE" \
-            --require-real-tools \
-            --output build/ci/tool-freshness
-      - name: Retain tool-freshness records
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: contract-tool-freshness-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            build/ci/tool-freshness
-            build/ci/tool-freshness-preflight.json
-            build/ci/tool-freshness-toolchain.json
+          name: contract-proof-${{ github.run_id }}-${{ github.run_attempt }}
+          path: build/ci/proof
+          compression-level: 5
           retention-days: 14
           if-no-files-found: warn
 
@@ -245,9 +266,24 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Compute Rust toolchain cache key
+        id: rustc
+        run: echo "hash=$(rustc --version --verbose | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
+      - name: Cache Cargo registry and container build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            rust/target
+            rust/target-container
+          key: container-proof-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-${{ hashFiles('rust/Cargo.lock', 'rust/driver/Cargo.lock', 'environment/toolchain.lock.json') }}
+          restore-keys: |
+            container-proof-${{ runner.os }}-${{ steps.rustc.outputs.hash }}-
       - name: Verify accepted immutable proof image and host resources
         env:
-          PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}
+          PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE || 'ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e' }}
         run: |
           set -euo pipefail
           cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
@@ -265,7 +301,7 @@ jobs:
           fi
       - name: Run native Rust preservation-exceptional proof lane
         env:
-          PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE }}
+          PROOF_IMAGE: ${{ vars.CPP_CONTRACTS_PROOF_IMAGE || 'ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e' }}
         run: |
           set -euo pipefail
           cargo fetch --manifest-path rust/Cargo.toml --locked

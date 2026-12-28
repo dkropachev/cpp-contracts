@@ -8,7 +8,6 @@ description = "Native Rust frontend: rustc_driver orchestrator, #185 feature par
 [dependencies]
 base64 = "0.22"
 contracts-schema.workspace = true
-flate2.workspace = true
 hex.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["arbitrary_precision"] }
