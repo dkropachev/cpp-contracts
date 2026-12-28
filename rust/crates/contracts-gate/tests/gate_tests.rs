@@ -1,0 +1,558 @@
+use contracts_gate::{
+    evaluate_coverage_gate, render_ci_human, render_ci_json, render_ci_markdown, render_ci_sarif,
+    render_gate_json, render_gate_markdown, render_gate_sarif, render_gate_table, run_pr_ci,
+    seastar_declared_profiles, CoverageGateRequest, GateError, PrCiRequest, ProfileReportInput,
+    ProfileReportTarget,
+};
+use contracts_incremental::{
+    default_source_contract_check, run_incremental_pass, CheckReceipt, IncrementalPassConfig,
+    ProofScope, TargetCheckOutput, ToolchainIdentity, DEFAULT_PROGRESS_PREMISES,
+};
+use contracts_schema::{
+    atomic_write_json, canonical_json_sha256, sha256_bytes, AnnotationStatus, ProgressRecord,
+    ProofStatus, SchemaError,
+};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+#[cfg(unix)]
+use std::os::unix::fs::symlink;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+
+const TID_A: &str = "clang:1111111111111111111111111111111111111111111111111111111111111111";
+const TID_B: &str = "clang:2222222222222222222222222222222222222222222222222222222222222222";
+
+fn write_boundary_toml(root: &Path, path: &str, include_second_source: bool) {
+    let extra_src = if include_second_source {
+        r#"
+[[entries.sources]]
+path = "include/demo/consumer.hh"
+scope = "symbol-scoped"
+generated = false
+"#
+    } else {
+        ""
+    };
+    let toml = format!(
+        r#"
+schema_version = 1
+kind = "boundary-registry"
+repository = "demo"
+
+[scope]
+policy_statement = "Synthetic gate boundary policy"
+
+[[categories]]
+id = "impossibility"
+title = "Impossibility"
+description = "Impossible unconditional guarantees"
+
+[[categories]]
+id = "ffi"
+title = "FFI"
+description = "External FFI boundaries"
+
+[[categories]]
+id = "syscall_and_kernel"
+title = "Syscall"
+description = "Kernel and syscall boundaries"
+
+[[categories]]
+id = "compiler_and_toolchain"
+title = "Compiler"
+description = "Compiler and toolchain boundaries"
+
+[[categories]]
+id = "callback_and_policy"
+title = "Callback"
+description = "Caller callback boundaries"
+
+[[entries]]
+id = "ffi/demo-sys"
+category = "ffi"
+title = "Demo syscall boundary"
+boundary_kind = "external-trusted-component"
+target_patterns = ["demo::sys_*"]
+rationale = "External syscall"
+strongest_achievable_guarantee = "conditional"
+allowed_verdicts = ["conditional", "unsupported"]
+forbidden_verdicts = ["proved"]
+{extra_src}
+[[entries.sources]]
+path = "include/demo/core.hh"
+scope = "symbol-scoped"
+generated = false
+
+[[entries.required_assumptions]]
+id = "ffi_demo_syscall"
+category = "external_ffi_abi"
+description = "Kernel syscall contract holds"
+discharge_path = "Audit kernel ABI"
+
+[entries.progress_policy]
+discharged_by_safety = false
+requires_separate_progress_premises = true
+note = "Safety never discharges progress"
+"#
+    );
+    let full = root.join(path);
+    fs::create_dir_all(full.parent().unwrap()).unwrap();
+    fs::write(full, toml).unwrap();
+}
+
+fn write_synthetic_repo(root: &Path, pending_second: bool) {
+    fs::create_dir_all(root.join("include/demo")).unwrap();
+    write_boundary_toml(root, "contracts/boundaries.toml", true);
+
+    fs::write(
+        root.join("include/demo/core.hh"),
+        "#pragma once\nnamespace demo { inline int add1(int x) { return x + 1; } }\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("include/demo/core.hh.contracts.hpp"),
+        format!(
+            "#pragma once\n\n//@ target demo::add1\n//@ status ready\n//@ bind {{\"id\":\"{TID_A}\",\"canonical_signature\":\"int (int)\",\"owner\":{{\"file\":\"include/demo/core.hh\",\"line\":2,\"column\":1,\"offset\":0}},\"qualifiers\":{{\"const\":false,\"static\":false,\"exception_specification\":0,\"ref\":\"none\"}},\"template_context\":[],\"template_parameters\":[],\"profiles\":{{}}}}\n//@ pure\n//@ requires x >= 0\n//@ ensures result == x + 1\n//@ throws false\n//@ modifies nothing\nint add1(int x);\n"
+        ),
+    )
+    .unwrap();
+
+    fs::write(
+        root.join("include/demo/consumer.hh"),
+        "#pragma once\n#include \"demo/core.hh\"\nnamespace demo { inline int add2(int x) { return add1(x) + 1; } }\n",
+    )
+    .unwrap();
+    let status_b = if pending_second { "pending" } else { "ready" };
+    fs::write(
+        root.join("include/demo/consumer.hh.contracts.hpp"),
+        format!(
+            "#pragma once\n\n//@ target demo::add2\n//@ status {status_b}\n//@ bind {{\"id\":\"{TID_B}\",\"canonical_signature\":\"int (int)\",\"owner\":{{\"file\":\"include/demo/consumer.hh\",\"line\":3,\"column\":1,\"offset\":0}},\"qualifiers\":{{\"const\":false,\"static\":false,\"exception_specification\":0,\"ref\":\"none\"}},\"template_context\":[],\"template_parameters\":[],\"profiles\":{{}}}}\n//@ pure\n//@ requires x >= 0\n//@ ensures result == x + 2\n//@ throws false\n//@ modifies nothing\nint add2(int x);\n"
+        ),
+    )
+    .unwrap();
+}
+
+fn make_full_6_profile_reports(rev: &str) -> Vec<ProfileReportInput> {
+    let mut out = Vec::new();
+    for (pid, pcfg) in seastar_declared_profiles() {
+        let cfg_val = json!({
+            "profile_id": pid,
+            "std": pcfg.std,
+            "mode": pcfg.mode,
+            "target_triple": pcfg.target_triple,
+        });
+        let fp = canonical_json_sha256(&cfg_val).unwrap();
+        out.push(ProfileReportInput {
+            id: pid,
+            status: "checked".to_string(),
+            std: pcfg.std,
+            mode: pcfg.mode,
+            configuration: Some(cfg_val),
+            configuration_fingerprint: Some(fp),
+            source_revision: Some(rev.to_string()),
+            source_dirty: false,
+            unobserved_source_files: vec![],
+            functions: vec![
+                ProfileReportTarget {
+                    target_id: TID_A.to_string(),
+                    qualified_name: "demo::add1".to_string(),
+                    source_file: "include/demo/core.hh".to_string(),
+                    annotation_status: AnnotationStatus::Ready,
+                    proof_status: ProofStatus::Conditional,
+                    assumptions: vec!["ffi_demo_syscall".to_string()],
+                    progress: Some(ProgressRecord {
+                        outcome: ProofStatus::Unproved,
+                        discharged_by_safety: false,
+                        premises: vec!["scheduler:fair".to_string()],
+                    }),
+                },
+                ProfileReportTarget {
+                    target_id: TID_B.to_string(),
+                    qualified_name: "demo::add2".to_string(),
+                    source_file: "include/demo/consumer.hh".to_string(),
+                    annotation_status: AnnotationStatus::Ready,
+                    proof_status: ProofStatus::Conditional,
+                    assumptions: vec!["ffi_demo_syscall".to_string()],
+                    progress: Some(ProgressRecord {
+                        outcome: ProofStatus::Unproved,
+                        discharged_by_safety: false,
+                        premises: vec!["scheduler:fair".to_string()],
+                    }),
+                },
+            ],
+        });
+    }
+    out
+}
+
+fn full_passing_checker(
+    closure: &contracts_incremental::TargetDependencyClosure,
+    key_inputs: &contracts_incremental::CacheKeyInputs,
+) -> Result<TargetCheckOutput, contracts_incremental::IncrementalError> {
+    let mut out = default_source_contract_check(closure, key_inputs)?;
+    let vsha = sha256_bytes(format!("v:{}", closure.target_id).as_bytes());
+    let tsha = sha256_bytes(format!("t:{}", closure.target_id).as_bytes());
+    let mut retained = BTreeMap::new();
+    retained.insert("checked-artifacts/checked".to_string(), vsha.clone());
+    retained.insert("checked-artifacts/checked.verdict".to_string(), vsha);
+    retained.insert("checked-artifacts/checked.theorem".to_string(), tsha);
+    out.checks.insert(
+        "ir_to_rattle_mir".to_string(),
+        CheckReceipt {
+            status: "checked".to_string(),
+            log_sha256: None,
+            selected_verdict: Some("conditional".to_string()),
+            retained_artifacts: Some(retained),
+        },
+    );
+    out.checks.insert(
+        "backend_action_graph".to_string(),
+        CheckReceipt {
+            status: "checked".to_string(),
+            log_sha256: None,
+            selected_verdict: Some("conditional".to_string()),
+            retained_artifacts: None,
+        },
+    );
+    out.outcome = ProofStatus::Conditional;
+    Ok(out)
+}
+
+#[test]
+fn live_seastar_repo_scan_and_boundary_integrity_when_present() {
+    let seastar_root = PathBuf::from("/home/dkropachev/.local/state/cpp-contracts-split-P45hOPUE/gate");
+    if !seastar_root
+        .join("include/seastar/core/gate.hh.contracts.hpp")
+        .is_file()
+    {
+        return;
+    }
+
+    let mut req = CoverageGateRequest::for_repo(seastar_root.clone());
+    req.declared_profiles = seastar_declared_profiles();
+    req.boundary_registry_path = Some(seastar_root.join("contracts/boundaries/impossible-and-trusted.json"));
+    req.validate_boundary_paths = true;
+
+    let report = evaluate_coverage_gate(&req).expect("live Seastar gate evaluation should succeed");
+
+    // Exact live Seastar counts: 323 sidecars, 9,069 ready / 0 pending -> 53,736 6-profile entries, 0 duplicates!
+    assert_eq!(report.annotation_readiness.sidecar_files, 323);
+    assert_eq!(report.annotation_readiness.ready, 9_069);
+    assert_eq!(report.annotation_readiness.pending, 0);
+    assert_eq!(report.annotation_readiness.proved, 0);
+    assert_eq!(report.annotation_readiness.proof_status, ProofStatus::Unproved);
+    assert_eq!(
+        report.annotation_readiness.expanded_profile_target_entries,
+        53_736
+    );
+    assert_eq!(report.annotation_readiness.duplicate_entries, 0);
+
+    // Live 27-entry #219 boundary registry validated!
+    assert_eq!(report.boundary_audit.entry_count, 27);
+    assert!(
+        report.boundary_audit.passed,
+        "boundary violations: {:?}",
+        report.boundary_audit.violations
+    );
+
+    // Without proof reports, gate MUST fail closed (exit 1, not whole_project_complete, not unconditional_proved).
+    assert_eq!(report.exit_code, 1);
+    assert!(!report.whole_project_complete);
+    assert!(!report.unconditional_proved);
+    assert!(!report.progress.discharged_by_safety);
+    assert_eq!(report.unexamined_profiles.len(), 6);
+}
+
+#[test]
+fn full_six_profile_pass_and_all_adversarial_negative_controls() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    write_synthetic_repo(&repo, false);
+    let rev = "a".repeat(40);
+
+    // Build matching clean and warm-incremental replay bundles for all 6 profiles!
+    let mut bundle_profiles = BTreeMap::new();
+    for (pid, pcfg) in seastar_declared_profiles() {
+        bundle_profiles.insert(
+            pid.clone(),
+            json!({
+                "profile_id": pid,
+                "std": pcfg.std,
+                "mode": pcfg.mode,
+                "target_triple": pcfg.target_triple,
+            }),
+        );
+    }
+    let clean_dir = tmp.path().join("clean-bundle");
+    let inc_dir = tmp.path().join("inc-bundle");
+    let cache_dir = tmp.path().join("cache");
+    let pass_cfg = IncrementalPassConfig {
+        repo_root: repo.clone(),
+        cache_dir: cache_dir.clone(),
+        bundle_out_dir: clean_dir.clone(),
+        selected_sources: vec![
+            "include/demo/core.hh".to_string(),
+            "include/demo/consumer.hh".to_string(),
+        ],
+        include_dirs: vec!["include".to_string()],
+        profiles: bundle_profiles,
+        boundary_registry_relpath: "contracts/boundaries.toml".to_string(),
+        validate_boundary_paths: true,
+        strategy: "async".to_string(),
+        proof_scope: ProofScope::Full,
+        toolchain: ToolchainIdentity {
+            image: "ghcr.io/dkropachev/cpp-contracts-toolchain:pinned".to_string(),
+            lock_file: "contracts/toolchain.lock".to_string(),
+            lock_sha256: sha256_bytes(b"lock"),
+            antt_kernel: "both".to_string(),
+            allow_axioms: false,
+            allow_holes: false,
+            toolkit_digest: sha256_bytes(b"toolkit"),
+        },
+        source_revision: Some(rev.clone()),
+        source_dirty: false,
+        progress_premises: DEFAULT_PROGRESS_PREMISES
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect(),
+        incomplete_closure_targets: BTreeSet::new(),
+    };
+    run_incremental_pass(&pass_cfg, full_passing_checker).unwrap();
+    let mut warm_cfg = pass_cfg.clone();
+    warm_cfg.bundle_out_dir = inc_dir.clone();
+    run_incremental_pass(&warm_cfg, |_, _| panic!("must hit cache")).unwrap();
+
+    // 1. Positive control: full 6-profile pass -> exit 0, conditional, unconditional_proved=false!
+    let mut req = CoverageGateRequest::for_repo(repo.clone());
+    req.declared_profiles = seastar_declared_profiles();
+    req.profile_reports = Some(make_full_6_profile_reports(&rev));
+    req.clean_reference_bundle = Some(clean_dir.clone());
+    req.incremental_bundle = Some(inc_dir.clone());
+    let pass_rep = evaluate_coverage_gate(&req).unwrap();
+    assert_eq!(pass_rep.exit_code, 0, "blockers: {:?}", pass_rep.blockers);
+    assert_eq!(pass_rep.status, "passed");
+    assert_eq!(pass_rep.overall_verdict, ProofStatus::Conditional);
+    assert!(!pass_rep.unconditional_proved);
+    assert!(pass_rep.whole_project_complete);
+    assert!(!pass_rep.progress.discharged_by_safety);
+    assert!(pass_rep.equivalence.as_ref().unwrap().equivalent);
+
+    // Verify all 4 renderers produce valid output including SARIF v2.1.0!
+    assert!(render_gate_table(&pass_rep).contains("passed"));
+    assert!(render_gate_markdown(&pass_rep).contains("# Complete-Coverage CI Gate Report"));
+    let json_val: Value = serde_json::from_str(&render_gate_json(&pass_rep).unwrap()).unwrap();
+    assert_eq!(json_val["whole_project_complete"], true);
+    let sarif: Value = serde_json::from_str(&render_gate_sarif(&pass_rep).unwrap()).unwrap();
+    assert_eq!(sarif["version"], "2.1.0");
+    assert_eq!(sarif["runs"][0]["tool"]["driver"]["name"], "contracts-gate");
+
+    // Negative 1: Single pending target -> exit 1 (`pending-annotations`)
+    let repo_pending = tmp.path().join("repo-pending");
+    fs::create_dir_all(&repo_pending).unwrap();
+    write_synthetic_repo(&repo_pending, true);
+    let mut req_pend = CoverageGateRequest::for_repo(repo_pending);
+    req_pend.declared_profiles = seastar_declared_profiles();
+    req_pend.profile_reports = Some(make_full_6_profile_reports(&rev));
+    let rep_pend = evaluate_coverage_gate(&req_pend).unwrap();
+    assert_eq!(rep_pend.exit_code, 1);
+    assert!(!rep_pend.whole_project_complete);
+    assert!(rep_pend.blockers.iter().any(|b| b.code == "pending-annotations"));
+
+    // Negative 2: Omitted live sidecar target from profile_reports -> exit 1 (`unchecked-covered-target`)
+    let mut reports_missing = make_full_6_profile_reports(&rev);
+    reports_missing[0].functions.pop();
+    let mut req_omit = req.clone();
+    req_omit.profile_reports = Some(reports_missing);
+    req_omit.clean_reference_bundle = None;
+    req_omit.incremental_bundle = None;
+    let rep_omit = evaluate_coverage_gate(&req_omit).unwrap();
+    assert_eq!(rep_omit.exit_code, 1);
+    assert!(rep_omit
+        .blockers
+        .iter()
+        .any(|b| b.code == "unchecked-covered-target"));
+
+    // Negative 3: Omitted profile / partial profiles (even with require_all_profiles=false) -> NEVER exit 0 or complete!
+    let mut partial_reports = make_full_6_profile_reports(&rev);
+    partial_reports.pop();
+    let mut req_partial = req.clone();
+    req_partial.require_all_profiles = false;
+    req_partial.profile_reports = Some(partial_reports);
+    req_partial.clean_reference_bundle = None;
+    req_partial.incremental_bundle = None;
+    let rep_partial = evaluate_coverage_gate(&req_partial).unwrap();
+    assert_eq!(rep_partial.exit_code, 1);
+    assert!(!rep_partial.whole_project_complete);
+    assert_eq!(rep_partial.unexamined_profiles.len(), 1);
+
+    // Negative 4: Unobserved source files -> exit 1 (`unobserved-source-files`)
+    let mut unobs_reports = make_full_6_profile_reports(&rev);
+    unobs_reports[0]
+        .unobserved_source_files
+        .push("include/demo/unseen.hh".to_string());
+    let mut req_unobs = req.clone();
+    req_unobs.profile_reports = Some(unobs_reports);
+    req_unobs.clean_reference_bundle = None;
+    req_unobs.incremental_bundle = None;
+    let rep_unobs = evaluate_coverage_gate(&req_unobs).unwrap();
+    assert_eq!(rep_unobs.exit_code, 1);
+    assert!(rep_unobs
+        .blockers
+        .iter()
+        .any(|b| b.code == "unobserved-source-files"));
+
+    // Negative 5: Cross-profile self-certification (duplicate configuration_fingerprint) -> Exit 2 (`GateError::Integrity`)
+    let mut dup_cfg_reports = make_full_6_profile_reports(&rev);
+    let cloned_fp = dup_cfg_reports[0].configuration_fingerprint.clone();
+    dup_cfg_reports[1].configuration = None;
+    dup_cfg_reports[1].configuration_fingerprint = cloned_fp;
+    let mut req_dup = req.clone();
+    req_dup.profile_reports = Some(dup_cfg_reports);
+    req_dup.clean_reference_bundle = None;
+    req_dup.incremental_bundle = None;
+    assert!(matches!(
+        evaluate_coverage_gate(&req_dup),
+        Err(GateError::Integrity(_))
+    ));
+
+    // Negative 6: Conflicting source_revision across profiles -> Exit 2 (`GateError::Integrity`)
+    let mut conflict_rev = make_full_6_profile_reports(&rev);
+    conflict_rev[2].source_revision = Some("b".repeat(40));
+    let mut req_rev = req.clone();
+    req_rev.profile_reports = Some(conflict_rev);
+    req_rev.clean_reference_bundle = None;
+    req_rev.incremental_bundle = None;
+    assert!(matches!(
+        evaluate_coverage_gate(&req_rev),
+        Err(GateError::Integrity(_))
+    ));
+
+    // Negative 7: Hollowed #219 boundary entry vs canonical baseline -> exit 1 (`boundary-regression`)
+    let hollowed_path = tmp.path().join("hollowed.toml");
+    write_boundary_toml(tmp.path(), "hollowed.toml", false); // dropped include/demo/consumer.hh!
+    let mut req_hollow = req.clone();
+    req_hollow.canonical_boundary_registry_path = Some(repo.join("contracts/boundaries.toml"));
+    req_hollow.boundary_registry_path = Some(hollowed_path);
+    let rep_hollow = evaluate_coverage_gate(&req_hollow).unwrap();
+    assert_eq!(rep_hollow.exit_code, 1);
+    assert!(rep_hollow
+        .blockers
+        .iter()
+        .any(|b| b.code == "boundary-regression"));
+
+    // Negative 8: Unconditional `proved` promotion -> exit 1
+    let mut req_proved = req.clone();
+    req_proved.claimed_verdict = Some(ProofStatus::Proved);
+    let rep_proved = evaluate_coverage_gate(&req_proved).unwrap();
+    assert_eq!(rep_proved.exit_code, 1);
+    assert!(rep_proved
+        .blockers
+        .iter()
+        .any(|b| b.code == "unconditional-proved-forbidden"));
+
+    // Negative 9: progress.discharged_by_safety = true -> exit 1
+    let mut bad_prog_reports = make_full_6_profile_reports(&rev);
+    bad_prog_reports[0].functions[0].progress = Some(ProgressRecord {
+        outcome: ProofStatus::Unproved,
+        discharged_by_safety: true,
+        premises: vec!["scheduler:fair".to_string()],
+    });
+    let mut req_prog = req.clone();
+    req_prog.profile_reports = Some(bad_prog_reports);
+    let rep_prog = evaluate_coverage_gate(&req_prog).unwrap();
+    assert_eq!(rep_prog.exit_code, 1);
+    assert!(rep_prog
+        .blockers
+        .iter()
+        .any(|b| b.code == "progress-discharged-by-safety"));
+
+    // Negative 10: Clean-vs-incremental replay bundle disagreement -> exit 1!
+    let (_, _, mut diverged_manifest) =
+        contracts_incremental::load_replay_bundle(&inc_dir).unwrap();
+    diverged_manifest.targets[0].outcome = ProofStatus::Unproved;
+    diverged_manifest.seal().unwrap();
+    let diverged_path = tmp.path().join("diverged-inc.json");
+    atomic_write_json(&diverged_path, &diverged_manifest).unwrap();
+    let mut req_div = req.clone();
+    req_div.incremental_bundle = Some(diverged_path);
+    let rep_div = evaluate_coverage_gate(&req_div).unwrap();
+    assert_eq!(rep_div.exit_code, 1);
+    assert!(rep_div
+        .blockers
+        .iter()
+        .any(|b| b.code == "clean-incremental-disagreement"));
+
+    // Negative 11: Tampered replay bundle -> Exit 2 (`Err(GateError::Incremental(_))`)
+    let tampered_path = tmp.path().join("tampered-inc.json");
+    let mut tampered = diverged_manifest.clone();
+    tampered.bundle_sha256 = "0".repeat(64);
+    atomic_write_json(&tampered_path, &tampered).unwrap();
+    let mut req_tamper = req.clone();
+    req_tamper.incremental_bundle = Some(tampered_path);
+    assert!(matches!(
+        evaluate_coverage_gate(&req_tamper),
+        Err(GateError::Incremental(_))
+    ));
+
+    // Negative 12: Symlinked repo_root -> Exit 2
+    #[cfg(unix)]
+    {
+        let sym_repo = tmp.path().join("sym-repo");
+        symlink(&repo, &sym_repo).unwrap();
+        let req_sym = CoverageGateRequest::for_repo(sym_repo);
+        assert!(matches!(
+            evaluate_coverage_gate(&req_sym),
+            Err(GateError::Integrity(_) | GateError::Schema(SchemaError::SymlinkRejected { .. }))
+        ));
+    }
+}
+
+#[test]
+fn pr_ci_widens_transitively_diffs_boundaries_and_emits_sarif() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    write_synthetic_repo(&repo, false);
+
+    // 1. Editing core.hh transitively widens to consumer.hh and passes cleanly!
+    let mut req = PrCiRequest::for_repo(repo.clone());
+    req.changed_files_override = Some(vec!["include/demo/core.hh".to_string()]);
+    req.budget_check = true;
+    let rep = run_pr_ci(&req).unwrap();
+    assert_eq!(rep.exit_code, 0, "findings: {:?}", rep.findings);
+    assert_eq!(
+        rep.widened_sources,
+        vec![
+            "include/demo/consumer.hh".to_string(),
+            "include/demo/core.hh".to_string()
+        ]
+    );
+    assert!(rep.budget_evaluation.as_ref().unwrap().passed);
+    assert!(!rep.progress.discharged_by_safety);
+
+    // Renderers including SARIF v2.1.0
+    assert!(render_ci_human(&rep).contains("PASSED"));
+    assert!(render_ci_markdown(&rep).contains("# Contracts PR CI Verification Report"));
+    let _: Value = serde_json::from_str(&render_ci_json(&rep).unwrap()).unwrap();
+    let sarif: Value = serde_json::from_str(&render_ci_sarif(&rep).unwrap()).unwrap();
+    assert_eq!(sarif["version"], "2.1.0");
+    assert_eq!(sarif["runs"][0]["tool"]["driver"]["name"], "contracts-ci");
+
+    // 2. Hollowed boundary registry in HEAD vs base fails closed!
+    let base_reg = tmp.path().join("base-boundaries.toml");
+    fs::copy(repo.join("contracts/boundaries.toml"), &base_reg).unwrap();
+    write_boundary_toml(&repo, "contracts/boundaries.toml", false); // dropped source!
+
+    let mut req_bad_diff = PrCiRequest::for_repo(repo.clone());
+    req_bad_diff.changed_files_override = Some(vec!["include/demo/core.hh".to_string()]);
+    req_bad_diff.base_boundary_registry_path = Some(base_reg);
+    let rep_bad = run_pr_ci(&req_bad_diff).unwrap();
+    assert_eq!(rep_bad.exit_code, 1);
+    assert!(!rep_bad.boundary_diff.as_ref().unwrap().passed());
+    assert!(rep_bad
+        .findings
+        .iter()
+        .any(|f| f.rule_id.starts_with("boundary-diff/")));
+}

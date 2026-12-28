@@ -104,16 +104,16 @@ pub enum Commands {
     /// Run adversarial contract mutation checks (Wave 4, #295)
     Mutate(MutateArgs),
 
-    /// Export or inspect two-phase replay verification bundles (Wave 5, #296)
+    /// Export or inspect self-contained two-phase replay verification bundles
     Bundle(BundleArgs),
 
-    /// Replay a sealed verification bundle fail-closed (Wave 5, #296)
+    /// Replay a sealed verification bundle fail-closed (Phase 1 integrity check)
     Replay(ReplayArgs),
 
-    /// Run PR incremental verification CI lane (Wave 5, #296)
+    /// Run bounded PR incremental verification CI lane
     Ci(CiArgs),
 
-    /// Run whole-library complete-coverage gate and budget checks (Wave 5, #296)
+    /// Run whole-library complete-coverage gate and budget checks
     Gate(GateArgs),
 
     /// Run M2 executable assurance pipelines (IR, x86-64, concurrency, pilots) (Wave 6, #297)
@@ -329,42 +329,126 @@ pub struct BundleArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum BundleCommand {
-    /// Export a sealed two-phase replay bundle
+    /// Export a sealed two-phase replay bundle from a sealed run directory
     Export {
+        /// Path to a sealed contract run directory containing run.json
         #[arg(long)]
         run: PathBuf,
+
+        /// Output directory for the exported replay bundle
         #[arg(long)]
-        bundle: PathBuf,
+        out: PathBuf,
+
+        /// Output format override (human, json)
+        #[arg(long, value_enum)]
+        format: Option<OutputFormat>,
     },
-    /// Inspect an exported replay bundle
+
+    /// Inspect an exported replay bundle directory or bundle.json file
     Inspect {
-        #[arg(long)]
+        /// Path to replay bundle directory or bundle.json
         bundle: PathBuf,
+
+        /// Output format override (human, json)
+        #[arg(long, value_enum)]
+        format: Option<OutputFormat>,
     },
 }
 
 #[derive(Debug, Args)]
 pub struct ReplayArgs {
-    #[arg(long)]
+    /// Path to replay bundle directory or bundle.json
     pub bundle: PathBuf,
+
+    /// Verify every pinned source, sidecar, transitive #include header, and registry against a live directory
+    #[arg(long)]
+    pub verify_against_source: Option<PathBuf>,
+
+    /// Enforce strict replay mode (non-empty targets, clean tree)
+    #[arg(long)]
+    pub strict: bool,
+
+    /// Output format override (human, json)
+    #[arg(long, value_enum)]
+    pub format: Option<OutputFormat>,
 }
 
 #[derive(Debug, Args)]
 pub struct CiArgs {
-    #[arg(long)]
-    pub profile: Option<String>,
+    /// Base git ref for diff-based incremental widening
     #[arg(long)]
     pub base: Option<String>,
+
+    /// Optional head git ref (defaults to working tree against --base)
     #[arg(long)]
     pub head: Option<String>,
+
+    /// Profile ID to evaluate incrementally (defaults to contracts.toml profiles or c++23-dev)
+    #[arg(long)]
+    pub profile: Option<String>,
+
+    /// Write SARIF v2.1.0 report atomically to this path
+    #[arg(long)]
+    pub sarif: Option<PathBuf>,
+
+    /// Enforce incremental telemetry budget thresholds
+    #[arg(long)]
+    pub budget_check: bool,
+
+    /// Enable strict sidecar hygiene checks
+    #[arg(long)]
+    pub strict_hygiene: bool,
+
+    /// Fail if any widened sidecar target has `//@ status pending`
+    #[arg(long)]
+    pub fail_on_pending: bool,
+
+    /// Skip on-disk source path existence verification on boundary registry
+    #[arg(long)]
+    pub no_path_check: bool,
+
+    /// Output format override (human, markdown, json, sarif)
+    #[arg(long, value_enum)]
+    pub format: Option<OutputFormat>,
 }
 
 #[derive(Debug, Args)]
 pub struct GateArgs {
+    /// Require all declared profiles (default: true; partial profiles can NEVER pass exit 0)
     #[arg(long)]
     pub all_profiles: bool,
+
+    /// Clean reference replay bundle directory/file for Phase 2 equivalence check
+    #[arg(long)]
+    pub clean_reference: Option<PathBuf>,
+
+    /// Incremental replay bundle directory/file for Phase 1 & Phase 2 checks
+    #[arg(long)]
+    pub incremental: Option<PathBuf>,
+
+    /// Path to JSON profile reports file for multi-profile coverage reconciliation
+    #[arg(long)]
+    pub profile_reports: Option<PathBuf>,
+
+    /// Explicit path to boundary registry (.toml or .json)
+    #[arg(long)]
+    pub boundary_registry: Option<PathBuf>,
+
+    /// Optional explicit boundary audit report JSON file
+    #[arg(long)]
+    pub boundary_report: Option<PathBuf>,
+
+    /// Skip on-disk source path existence verification on boundary registry
+    #[arg(long)]
+    pub no_path_check: bool,
+
+    /// Enforce budget checks when incremental telemetry is present
     #[arg(long)]
     pub budget_check: bool,
+
+    /// Output format override (human, table, markdown, json, sarif)
+    #[arg(long, value_enum)]
+    pub format: Option<OutputFormat>,
 }
 
 #[derive(Debug, Args)]

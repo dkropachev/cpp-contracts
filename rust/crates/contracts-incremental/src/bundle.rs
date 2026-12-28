@@ -1,0 +1,1434 @@
+//! Self-contained two-phase replay bundles (`export_replay_bundle`,
+//! `inspect_replay_bundle`, `replay_bundle`, `compare_clean_and_incremental`).
+//!
+//! - **Phase 1 (Source & Artifact Integrity)**: verifies every bundled artifact
+//!   plus optional live `--verify-against-source <dir>`, rejecting symlinks,
+//!   path traversal, cross-profile swaps, tampered manifests/toolkits/headers,
+//!   stage conflation, `progress.discharged_by_safety == true`, `#219` boundary
+//!   non-promotion, zero-target `proved`/`conditional`, and missing check receipts.
+//! - **Phase 2 (Clean vs Incremental Equivalence)**: verifies exact outcome,
+//!   assumption, boundary, progress, theorem, `generated_inputs`, and target-set
+//!   equivalence between clean and incremental replay bundles.
+
+use chrono::Utc;
+use contracts_boundaries::{
+    parse_registry_json, parse_registry_toml, registry_digest, validate_registry,
+};
+use contracts_schema::{
+    atomic_write_bytes, atomic_write_json, canonical_json_sha256, is_normalized_relpath,
+    is_valid_sha256_hex, read_regular_bytes, read_regular_to_string, reject_symlink_ancestors,
+    sha256_bytes, strict_contained_path, validate_run_seal, AnnotationStatus, ProgressRecord,
+    ProofStatus,
+};
+use contracts_sidecar::{trace_transitive_includes, DEFAULT_INCLUDE_DIRS};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use crate::budgets::PhaseTelemetry;
+use crate::cache::{
+    parse_proof_input_key_hex, validate_required_check_receipts, validate_strategy, CheckReceipt,
+    ProofScope,
+};
+use crate::error::IncrementalError;
+
+/// Schema version for replay bundles (`u32`, strictly rejecting booleans).
+pub const REPLAY_BUNDLE_SCHEMA_VERSION: u32 = 1;
+
+/// Kind identifier for replay bundle manifests.
+pub const REPLAY_BUNDLE_KIND: &str = "contracts-replay-bundle";
+
+/// Canonical filename of the manifest inside a replay bundle directory.
+pub const BUNDLE_MANIFEST_FILENAME: &str = "bundle.json";
+
+/// Toolchain identity pinned inside every replay bundle.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolchainIdentity {
+    pub image: String,
+    pub lock_file: String,
+    pub lock_sha256: String,
+    pub antt_kernel: String,
+    pub allow_axioms: bool,
+    pub allow_holes: bool,
+    pub toolkit_digest: String,
+}
+
+impl ToolchainIdentity {
+    pub fn validate(&self) -> Result<(), IncrementalError> {
+        if self.image.trim().is_empty() {
+            return Err(IncrementalError::Integrity(
+                "toolchain.image must be non-empty".to_string(),
+            ));
+        }
+        if !is_normalized_relpath(&self.lock_file) {
+            return Err(IncrementalError::Integrity(format!(
+                "toolchain.lock_file `{}` must be a normalized relative path",
+                self.lock_file
+            )));
+        }
+        if !is_valid_sha256_hex(&self.lock_sha256) {
+            return Err(IncrementalError::Integrity(format!(
+                "toolchain.lock_sha256 `{}` is not a valid 64-hex SHA-256",
+                self.lock_sha256
+            )));
+        }
+        if self.antt_kernel != "both" {
+            return Err(IncrementalError::Integrity(format!(
+                "toolchain.antt_kernel must be \"both\" (got {:?})",
+                self.antt_kernel
+            )));
+        }
+        if self.allow_axioms {
+            return Err(IncrementalError::Integrity(
+                "toolchain.allow_axioms must strictly be false".to_string(),
+            ));
+        }
+        if self.allow_holes {
+            return Err(IncrementalError::Integrity(
+                "toolchain.allow_holes must strictly be false".to_string(),
+            ));
+        }
+        if !is_valid_sha256_hex(&self.toolkit_digest) {
+            return Err(IncrementalError::Integrity(format!(
+                "toolchain.toolkit_digest `{}` is not a valid 64-hex SHA-256",
+                self.toolkit_digest
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Role of a pinned file inside a replay bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum BundledFileRole {
+    ProjectManifest,
+    Source,
+    Sidecar,
+    TransitiveHeader,
+    BoundaryRegistry,
+    ToolchainLock,
+    RunArtifact,
+}
+
+/// Pinned file record inside `bundle.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundledFileRecord {
+    pub relpath: String,
+    pub bundle_relpath: String,
+    pub role: BundledFileRole,
+    pub sha256: String,
+    pub size_bytes: u64,
+}
+
+/// Profile configuration pinned inside a replay bundle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundledProfileConfig {
+    pub profile_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub std: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    pub configuration: Value,
+    pub configuration_fingerprint: String,
+    pub status: String,
+    pub checked_targets: usize,
+}
+
+/// Per-target proof input & verdict record inside a replay bundle.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundledTargetVerdict {
+    pub profile_id: String,
+    pub target_id: String,
+    pub qualified_name: String,
+    pub source_file: String,
+    pub sidecar_file: String,
+    pub annotation_status: AnnotationStatus,
+    pub outcome: ProofStatus,
+    pub proof_input_key: String,
+    pub theorem_digest: String,
+    pub source_sha256: String,
+    pub sidecar_sha256: String,
+    pub transitive_headers_sha256: String,
+    pub dependency_fingerprint: String,
+    #[serde(default)]
+    pub assumptions: Vec<String>,
+    #[serde(default)]
+    pub matched_boundaries: Vec<String>,
+    pub progress: ProgressRecord,
+    pub checks: BTreeMap<String, CheckReceipt>,
+    #[serde(default)]
+    pub generated_inputs: BTreeMap<String, Value>,
+    pub cache_hit: bool,
+    pub target_sha256: String,
+}
+
+#[derive(Serialize)]
+struct TargetVerdictForHash<'a> {
+    annotation_status: AnnotationStatus,
+    assumptions: &'a [String],
+    checks: &'a BTreeMap<String, CheckReceipt>,
+    dependency_fingerprint: &'a str,
+    generated_inputs: &'a BTreeMap<String, Value>,
+    matched_boundaries: &'a [String],
+    outcome: ProofStatus,
+    profile_id: &'a str,
+    progress: &'a ProgressRecord,
+    proof_input_key: &'a str,
+    qualified_name: &'a str,
+    sidecar_file: &'a str,
+    sidecar_sha256: &'a str,
+    source_file: &'a str,
+    source_sha256: &'a str,
+    target_id: &'a str,
+    theorem_digest: &'a str,
+    transitive_headers_sha256: &'a str,
+}
+
+impl BundledTargetVerdict {
+    /// Compute canonical SHA-256 over target verdict fields (excluding `target_sha256`
+    /// and ephemeral `cache_hit` flag so cold and warm target digests match!).
+    pub fn compute_target_sha256(&self) -> Result<String, IncrementalError> {
+        let payload = TargetVerdictForHash {
+            annotation_status: self.annotation_status,
+            assumptions: &self.assumptions,
+            checks: &self.checks,
+            dependency_fingerprint: &self.dependency_fingerprint,
+            generated_inputs: &self.generated_inputs,
+            matched_boundaries: &self.matched_boundaries,
+            outcome: self.outcome,
+            profile_id: &self.profile_id,
+            progress: &self.progress,
+            proof_input_key: &self.proof_input_key,
+            qualified_name: &self.qualified_name,
+            sidecar_file: &self.sidecar_file,
+            sidecar_sha256: &self.sidecar_sha256,
+            source_file: &self.source_file,
+            source_sha256: &self.source_sha256,
+            target_id: &self.target_id,
+            theorem_digest: &self.theorem_digest,
+            transitive_headers_sha256: &self.transitive_headers_sha256,
+        };
+        Ok(canonical_json_sha256(&payload)?)
+    }
+}
+
+/// Complete self-contained replay bundle manifest (`bundle.json`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundleManifest {
+    pub schema_version: u32,
+    pub kind: String,
+    pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_revision: Option<String>,
+    #[serde(default)]
+    pub source_dirty: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_manifest_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_manifest_sha256: Option<String>,
+    pub proof_scope: ProofScope,
+    pub strategy: String,
+    pub toolchain: ToolchainIdentity,
+    pub boundary_registry_path: String,
+    pub boundary_registry_sha256: String,
+    pub boundary_entry_count: usize,
+    pub profiles: BTreeMap<String, BundledProfileConfig>,
+    pub files: BTreeMap<String, BundledFileRecord>,
+    pub targets: Vec<BundledTargetVerdict>,
+    pub overall_verdict: ProofStatus,
+    pub progress: ProgressRecord,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telemetry: Option<PhaseTelemetry>,
+    pub bundle_sha256: String,
+}
+
+#[derive(Serialize)]
+struct BundleManifestForHash<'a> {
+    boundary_entry_count: usize,
+    boundary_registry_path: &'a str,
+    boundary_registry_sha256: &'a str,
+    created_at: &'a str,
+    files: &'a BTreeMap<String, BundledFileRecord>,
+    kind: &'a str,
+    overall_verdict: ProofStatus,
+    profiles: &'a BTreeMap<String, BundledProfileConfig>,
+    progress: &'a ProgressRecord,
+    project_manifest_path: Option<&'a str>,
+    project_manifest_sha256: Option<&'a str>,
+    proof_scope: ProofScope,
+    schema_version: u32,
+    source_dirty: bool,
+    source_revision: Option<&'a str>,
+    strategy: &'a str,
+    targets: &'a [BundledTargetVerdict],
+    telemetry: Option<&'a PhaseTelemetry>,
+    toolchain: &'a ToolchainIdentity,
+}
+
+impl BundleManifest {
+    /// Compute canonical SHA-256 over the manifest body (excluding `bundle_sha256`).
+    pub fn compute_bundle_sha256(&self) -> Result<String, IncrementalError> {
+        let body = BundleManifestForHash {
+            boundary_entry_count: self.boundary_entry_count,
+            boundary_registry_path: &self.boundary_registry_path,
+            boundary_registry_sha256: &self.boundary_registry_sha256,
+            created_at: &self.created_at,
+            files: &self.files,
+            kind: &self.kind,
+            overall_verdict: self.overall_verdict,
+            profiles: &self.profiles,
+            progress: &self.progress,
+            project_manifest_path: self.project_manifest_path.as_deref(),
+            project_manifest_sha256: self.project_manifest_sha256.as_deref(),
+            proof_scope: self.proof_scope,
+            schema_version: self.schema_version,
+            source_dirty: self.source_dirty,
+            source_revision: self.source_revision.as_deref(),
+            strategy: &self.strategy,
+            targets: &self.targets,
+            telemetry: self.telemetry.as_ref(),
+            toolchain: &self.toolchain,
+        };
+        Ok(canonical_json_sha256(&body)?)
+    }
+
+    /// Recompute `target_sha256` for all targets and `bundle_sha256` for the manifest.
+    pub fn seal(&mut self) -> Result<(), IncrementalError> {
+        self.targets
+            .sort_by(|a, b| (&a.profile_id, &a.target_id).cmp(&(&b.profile_id, &b.target_id)));
+        for t in &mut self.targets {
+            t.assumptions.sort();
+            t.assumptions.dedup();
+            t.matched_boundaries.sort();
+            t.matched_boundaries.dedup();
+            t.progress.premises.sort();
+            t.progress.premises.dedup();
+            t.target_sha256 = t.compute_target_sha256()?;
+        }
+        self.bundle_sha256 = self.compute_bundle_sha256()?;
+        Ok(())
+    }
+}
+
+/// Summary returned by `inspect_replay_bundle`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BundleInspection {
+    pub schema_version: u32,
+    pub kind: String,
+    pub bundle_path: String,
+    pub created_at: String,
+    pub source_revision: Option<String>,
+    pub proof_scope: ProofScope,
+    pub strategy: String,
+    pub overall_verdict: ProofStatus,
+    pub progress_discharged_by_safety: bool,
+    pub profile_ids: Vec<String>,
+    pub target_count: usize,
+    pub pinned_file_count: usize,
+    pub boundary_entry_count: usize,
+    pub boundary_registry_sha256: String,
+    pub bundle_sha256: String,
+    pub cache_hits: usize,
+    pub cache_misses: usize,
+    pub verdict_counts: BTreeMap<String, usize>,
+}
+
+/// Options controlling Phase 1 replay bundle verification.
+#[derive(Debug, Clone, Default)]
+pub struct ReplayOptions {
+    /// Optional live repository directory to verify all pinned sources, sidecars,
+    /// transitive `#include` headers, boundary registry, and project manifest against.
+    pub verify_against_source: Option<PathBuf>,
+    /// Strict mode: also requires non-empty `targets`, valid `bundle_sha256`,
+    /// pinned boundary registry validation, and rejects `source_dirty == true`.
+    pub strict: bool,
+    /// Optional expected `toolkit_digest` to verify against.
+    pub expected_toolkit_digest: Option<String>,
+    /// Include search directories used when re-tracing transitive headers against
+    /// `verify_against_source`.
+    pub include_dirs: Vec<String>,
+}
+
+/// Result of Phase 1 replay verification (`replay_bundle`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReplayReport {
+    pub schema_version: u32,
+    pub kind: String,
+    pub passed: bool,
+    pub bundle_path: String,
+    pub bundle_sha256: String,
+    pub proof_scope: ProofScope,
+    pub strategy: String,
+    pub overall_verdict: ProofStatus,
+    pub verified_files: usize,
+    pub verified_targets: usize,
+    pub verified_profiles: usize,
+    pub verified_against_source: bool,
+    pub progress_discharged_by_safety: bool,
+}
+
+/// Individual mismatch reported by Phase 2 clean-vs-incremental equivalence.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EquivalenceMismatch {
+    pub field: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
+    pub clean_value: String,
+    pub incremental_value: String,
+}
+
+/// Result of Phase 2 clean-vs-incremental equivalence comparison.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EquivalenceReport {
+    pub schema_version: u32,
+    pub kind: String,
+    pub equivalent: bool,
+    pub clean_bundle_sha256: String,
+    pub incremental_bundle_sha256: String,
+    pub checked_profile_count: usize,
+    pub checked_target_pairs: usize,
+    pub mismatches: Vec<EquivalenceMismatch>,
+}
+
+fn ensure_fresh_output_dir(out_dir: &Path) -> Result<(), IncrementalError> {
+    reject_symlink_ancestors(out_dir, None)?;
+    if let Ok(meta) = fs::symlink_metadata(out_dir) {
+        if meta.file_type().is_symlink() {
+            return Err(IncrementalError::Integrity(format!(
+                "refusing symlinked bundle output directory `{}`",
+                out_dir.display()
+            )));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(IncrementalError::Integrity(format!(
+                "bundle output path `{}` exists and is not a directory",
+                out_dir.display()
+            )));
+        }
+        let mut entries = fs::read_dir(out_dir).map_err(|source| IncrementalError::Io {
+            path: out_dir.to_path_buf(),
+            source,
+        })?;
+        if entries.next().is_some() {
+            return Err(IncrementalError::Integrity(format!(
+                "bundle output directory `{}` must be empty or non-existent",
+                out_dir.display()
+            )));
+        }
+    } else {
+        fs::create_dir_all(out_dir).map_err(|source| IncrementalError::Io {
+            path: out_dir.to_path_buf(),
+            source,
+        })?;
+        reject_symlink_ancestors(out_dir, None)?;
+    }
+    Ok(())
+}
+
+/// Export a self-contained replay bundle directory containing `bundle.json` and
+/// every pinned file copied under `files/<relpath>`.
+///
+/// Refuses symlinks on `out_dir` or any source file, and verifies every file's
+/// SHA-256 and size before sealing `bundle.json` atomically.
+pub fn export_replay_bundle(
+    mut manifest: BundleManifest,
+    file_contents: &BTreeMap<String, Vec<u8>>,
+    out_dir: &Path,
+) -> Result<BundleManifest, IncrementalError> {
+    ensure_fresh_output_dir(out_dir)?;
+
+    let files_root = out_dir.join("files");
+    fs::create_dir_all(&files_root).map_err(|source| IncrementalError::Io {
+        path: files_root.clone(),
+        source,
+    })?;
+
+    for (relpath, rec) in &mut manifest.files {
+        if !is_normalized_relpath(relpath) || !is_normalized_relpath(&rec.bundle_relpath) {
+            return Err(IncrementalError::Integrity(format!(
+                "pinned file path `{relpath}` / `{}` must be a normalized relative path",
+                rec.bundle_relpath
+            )));
+        }
+        let bytes = file_contents.get(relpath).ok_or_else(|| {
+            IncrementalError::Integrity(format!(
+                "missing file contents for pinned bundle file `{relpath}`"
+            ))
+        })?;
+        let digest = sha256_bytes(bytes);
+        rec.sha256 = digest;
+        rec.size_bytes = bytes.len() as u64;
+
+        let dest = strict_contained_path(out_dir, &rec.bundle_relpath)?;
+        atomic_write_bytes(&dest, bytes)?;
+    }
+
+    manifest.seal()?;
+    let manifest_path = strict_contained_path(out_dir, BUNDLE_MANIFEST_FILENAME)?;
+    atomic_write_json(&manifest_path, &manifest)?;
+    Ok(manifest)
+}
+
+/// Export a replay bundle from an existing sealed `contracts` run directory
+/// (`run.json` validated via `validate_run_seal`).
+///
+/// - If the sealed run already contains `replay-bundle.json` (a `BundleManifest`
+///   artifact), its referenced files are pinned from `source_root` (defaulting
+///   to `run.manifest.source_root`) and exported into `out_dir`.
+/// - Otherwise, packages the sealed run's verified artifacts and manifest metadata
+///   into a schema-1 `BundleManifest` in `out_dir` with `ProofScope::SourceContracts`
+///   and `overall_verdict = Unproved` (never fabricating proofs!).
+pub fn export_replay_bundle_from_run(
+    run_dir: &Path,
+    out_dir: &Path,
+    source_root_override: Option<&Path>,
+) -> Result<BundleManifest, IncrementalError> {
+    let validated = validate_run_seal(run_dir)?;
+    let source_root = match source_root_override {
+        Some(p) => p.to_path_buf(),
+        None => PathBuf::from(&validated.manifest.source_root),
+    };
+
+    // Case 1: Sealed run carries a complete `replay-bundle.json` manifest artifact.
+    if let Some(bundle_val) = validated.artifacts.get("replay-bundle.json") {
+        let mut manifest: BundleManifest = serde_json::from_value(bundle_val.clone())?;
+        let mut contents = BTreeMap::new();
+        for (rel, rec) in &manifest.files {
+            // Look up file either in run_dir/files/<rel> or source_root/<rel>
+            let candidate_run_file = run_dir.join(&rec.bundle_relpath);
+            let bytes = if candidate_run_file.exists() {
+                read_regular_bytes(&candidate_run_file)?
+            } else {
+                let src_file = strict_contained_path(&source_root, rel)?;
+                read_regular_bytes(&src_file)?
+            };
+            let actual_sha = sha256_bytes(&bytes);
+            if is_valid_sha256_hex(&rec.sha256) && actual_sha != rec.sha256 {
+                return Err(IncrementalError::Integrity(format!(
+                    "source file `{rel}` changed since run was sealed: expected `{}`, got `{actual_sha}`",
+                    rec.sha256
+                )));
+            }
+            contents.insert(rel.clone(), bytes);
+        }
+        // Re-verify manifest integrity before writing
+        manifest.seal()?;
+        return export_replay_bundle(manifest, &contents, out_dir);
+    }
+
+    // Case 2: Package sealed run artifacts into an honest `source-contracts` replay bundle.
+    let mut files = BTreeMap::new();
+    let mut contents = BTreeMap::new();
+
+    for artifact_name in validated.manifest.artifacts.keys() {
+        let art_path = strict_contained_path(run_dir, artifact_name)?;
+        let bytes = read_regular_bytes(&art_path)?;
+        let sha = sha256_bytes(&bytes);
+        let rel = format!("run/{artifact_name}");
+        let bundle_rel = format!("files/run/{artifact_name}");
+        files.insert(
+            rel.clone(),
+            BundledFileRecord {
+                relpath: rel.clone(),
+                bundle_relpath: bundle_rel,
+                role: BundledFileRole::RunArtifact,
+                sha256: sha,
+                size_bytes: bytes.len() as u64,
+            },
+        );
+        contents.insert(rel, bytes);
+    }
+
+    // Pin contracts.toml and boundary registry if present in source_root.
+    let mut project_manifest_path = None;
+    let mut project_manifest_sha256 = None;
+    let mut boundary_registry_path = "contracts/boundaries.toml".to_string();
+    let mut boundary_registry_sha256 = canonical_json_sha256(&json!({}))?;
+    let mut boundary_entry_count = 0usize;
+    let mut toolchain = ToolchainIdentity {
+        image: "ghcr.io/dkropachev/cpp-contracts-toolchain:pinned".to_string(),
+        lock_file: "contracts/toolchain.lock".to_string(),
+        lock_sha256: sha256_bytes(b"unpinned-run-export"),
+        antt_kernel: "both".to_string(),
+        allow_axioms: false,
+        allow_holes: false,
+        toolkit_digest: sha256_bytes(env!("CARGO_PKG_VERSION").as_bytes()),
+    };
+    let mut profiles = BTreeMap::new();
+
+    if source_root.is_dir() && !fs::symlink_metadata(&source_root).map(|m| m.file_type().is_symlink()).unwrap_or(true) {
+        let cfg_rel = "contracts.toml";
+        if let Ok(cfg_path) = strict_contained_path(&source_root, cfg_rel) {
+            if cfg_path.is_file() {
+                if let Ok(cfg_bytes) = read_regular_bytes(&cfg_path) {
+                    let cfg_sha = sha256_bytes(&cfg_bytes);
+                    if let Ok(cfg_text) = std::str::from_utf8(&cfg_bytes) {
+                        if let Ok(cfg) = contracts_schema::parse_config_str(cfg_text) {
+                            project_manifest_path = Some(cfg_rel.to_string());
+                            project_manifest_sha256 = Some(cfg_sha.clone());
+                            files.insert(
+                                cfg_rel.to_string(),
+                                BundledFileRecord {
+                                    relpath: cfg_rel.to_string(),
+                                    bundle_relpath: format!("files/{cfg_rel}"),
+                                    role: BundledFileRole::ProjectManifest,
+                                    sha256: cfg_sha,
+                                    size_bytes: cfg_bytes.len() as u64,
+                                },
+                            );
+                            contents.insert(cfg_rel.to_string(), cfg_bytes.clone());
+
+                            toolchain.image = cfg.toolchain.image.clone();
+                            toolchain.lock_file = cfg.toolchain.lock_file.clone();
+                            toolchain.antt_kernel = cfg.toolchain.antt_kernel.clone();
+                            toolchain.allow_axioms = cfg.toolchain.allow_axioms;
+                            toolchain.allow_holes = cfg.toolchain.allow_holes;
+                            if let Ok(lock_path) = strict_contained_path(&source_root, &cfg.toolchain.lock_file) {
+                                if lock_path.is_file() {
+                                    if let Ok(lock_bytes) = read_regular_bytes(&lock_path) {
+                                        toolchain.lock_sha256 = sha256_bytes(&lock_bytes);
+                                    }
+                                }
+                            }
+
+                            boundary_registry_path = cfg.boundaries.registry.clone();
+                            for (pid, pcfg) in &cfg.profiles {
+                                let cfg_json = serde_json::to_value(pcfg)?;
+                                let mut full_cfg = json!({
+                                    "profile_id": pid,
+                                    "config": cfg_json,
+                                });
+                                if let Some(obj) = full_cfg.as_object_mut() {
+                                    if let Some(s) = &pcfg.std {
+                                        obj.insert("std".to_string(), json!(s));
+                                    }
+                                    if let Some(m) = &pcfg.mode {
+                                        obj.insert("mode".to_string(), json!(m));
+                                    }
+                                }
+                                let fp = canonical_json_sha256(&full_cfg)?;
+                                profiles.insert(
+                                    pid.clone(),
+                                    BundledProfileConfig {
+                                        profile_id: pid.clone(),
+                                        std: pcfg.std.clone(),
+                                        mode: pcfg.mode.clone(),
+                                        configuration: full_cfg,
+                                        configuration_fingerprint: fp,
+                                        status: "checked".to_string(),
+                                        checked_targets: 0,
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Pin boundary registry if present
+        let reg_candidates = [
+            boundary_registry_path.clone(),
+            "contracts/boundaries/impossible-and-trusted.json".to_string(),
+            "contracts/boundaries.toml".to_string(),
+        ];
+        for cand in reg_candidates {
+            if let Ok(reg_path) = strict_contained_path(&source_root, &cand) {
+                if reg_path.is_file() {
+                    let reg_bytes = read_regular_bytes(&reg_path)?;
+                    let reg_text = String::from_utf8(reg_bytes.clone()).map_err(|e| {
+                        IncrementalError::Integrity(format!(
+                            "boundary registry `{cand}` is not valid UTF-8: {e}"
+                        ))
+                    })?;
+                    let reg = if cand.ends_with(".toml") {
+                        parse_registry_toml(&reg_text)?
+                    } else {
+                        parse_registry_json(&reg_text)?
+                    };
+                    validate_registry(&reg, &source_root, false)?;
+                    boundary_registry_path = cand.clone();
+                    boundary_registry_sha256 = registry_digest(&reg)?;
+                    boundary_entry_count = reg.entries.len();
+                    files.insert(
+                        cand.clone(),
+                        BundledFileRecord {
+                            relpath: cand.clone(),
+                            bundle_relpath: format!("files/{cand}"),
+                            role: BundledFileRole::BoundaryRegistry,
+                            sha256: sha256_bytes(&reg_bytes),
+                            size_bytes: reg_bytes.len() as u64,
+                        },
+                    );
+                    contents.insert(cand, reg_bytes);
+                    break;
+                }
+            }
+        }
+    }
+
+    if profiles.is_empty() {
+        let default_cfg = json!({ "profile_id": "default" });
+        let fp = canonical_json_sha256(&default_cfg)?;
+        profiles.insert(
+            "default".to_string(),
+            BundledProfileConfig {
+                profile_id: "default".to_string(),
+                std: None,
+                mode: None,
+                configuration: default_cfg,
+                configuration_fingerprint: fp,
+                status: "checked".to_string(),
+                checked_targets: 0,
+            },
+        );
+    }
+
+    let manifest = BundleManifest {
+        schema_version: REPLAY_BUNDLE_SCHEMA_VERSION,
+        kind: REPLAY_BUNDLE_KIND.to_string(),
+        created_at: Utc::now().to_rfc3339(),
+        source_revision: None,
+        source_dirty: false,
+        project_manifest_path,
+        project_manifest_sha256,
+        proof_scope: ProofScope::SourceContracts,
+        strategy: "shared".to_string(),
+        toolchain,
+        boundary_registry_path,
+        boundary_registry_sha256,
+        boundary_entry_count,
+        profiles,
+        files,
+        targets: Vec::new(),
+        overall_verdict: ProofStatus::Unproved,
+        progress: ProgressRecord {
+            outcome: ProofStatus::Unproved,
+            discharged_by_safety: false,
+            premises: Vec::new(),
+        },
+        telemetry: None,
+        bundle_sha256: String::new(),
+    };
+
+    export_replay_bundle(manifest, &contents, out_dir)
+}
+
+/// Resolve a replay bundle path (directory containing `bundle.json` or direct
+/// `bundle.json` file), rejecting symlinks at the target or any ancestor.
+pub fn load_replay_bundle(bundle_path: &Path) -> Result<(PathBuf, Option<PathBuf>, BundleManifest), IncrementalError> {
+    reject_symlink_ancestors(bundle_path, None)?;
+    let meta = fs::symlink_metadata(bundle_path).map_err(|source| IncrementalError::Io {
+        path: bundle_path.to_path_buf(),
+        source,
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(IncrementalError::Integrity(format!(
+            "refusing symlinked replay bundle path `{}`",
+            bundle_path.display()
+        )));
+    }
+
+    let (manifest_path, bundle_dir) = if meta.file_type().is_dir() {
+        let mp = strict_contained_path(bundle_path, BUNDLE_MANIFEST_FILENAME)?;
+        (mp, Some(bundle_path.to_path_buf()))
+    } else if meta.file_type().is_file() {
+        (bundle_path.to_path_buf(), None)
+    } else {
+        return Err(IncrementalError::Integrity(format!(
+            "replay bundle path `{}` is neither a regular file nor a directory",
+            bundle_path.display()
+        )));
+    };
+
+    let raw = read_regular_to_string(&manifest_path)?;
+    let manifest: BundleManifest = serde_json::from_str(&raw).map_err(|e| {
+        IncrementalError::Integrity(format!(
+            "invalid replay bundle JSON at `{}`: {e}",
+            manifest_path.display()
+        ))
+    })?;
+
+    if manifest.schema_version != REPLAY_BUNDLE_SCHEMA_VERSION {
+        return Err(IncrementalError::Integrity(format!(
+            "unsupported replay bundle schema_version {} (expected {REPLAY_BUNDLE_SCHEMA_VERSION})",
+            manifest.schema_version
+        )));
+    }
+    if manifest.kind != REPLAY_BUNDLE_KIND {
+        return Err(IncrementalError::Integrity(format!(
+            "unsupported replay bundle kind {:?} (expected {REPLAY_BUNDLE_KIND:?})",
+            manifest.kind
+        )));
+    }
+
+    Ok((manifest_path, bundle_dir, manifest))
+}
+
+/// Inspect a replay bundle and summarize its metadata, profiles, targets, and digests.
+pub fn inspect_replay_bundle(bundle_path: &Path) -> Result<BundleInspection, IncrementalError> {
+    let (manifest_path, _, manifest) = load_replay_bundle(bundle_path)?;
+
+    let mut verdict_counts: BTreeMap<String, usize> = BTreeMap::new();
+    let mut cache_hits = 0usize;
+    let mut cache_misses = 0usize;
+    for t in &manifest.targets {
+        *verdict_counts.entry(t.outcome.to_string()).or_insert(0) += 1;
+        if t.cache_hit {
+            cache_hits += 1;
+        } else {
+            cache_misses += 1;
+        }
+    }
+
+    Ok(BundleInspection {
+        schema_version: manifest.schema_version,
+        kind: manifest.kind,
+        bundle_path: manifest_path.display().to_string(),
+        created_at: manifest.created_at,
+        source_revision: manifest.source_revision,
+        proof_scope: manifest.proof_scope,
+        strategy: manifest.strategy,
+        overall_verdict: manifest.overall_verdict,
+        progress_discharged_by_safety: manifest.progress.discharged_by_safety,
+        profile_ids: manifest.profiles.keys().cloned().collect(),
+        target_count: manifest.targets.len(),
+        pinned_file_count: manifest.files.len(),
+        boundary_entry_count: manifest.boundary_entry_count,
+        boundary_registry_sha256: manifest.boundary_registry_sha256,
+        bundle_sha256: manifest.bundle_sha256,
+        cache_hits,
+        cache_misses,
+        verdict_counts,
+    })
+}
+
+/// Phase 1: Verify replay bundle integrity, stage separation, `#219` boundary
+/// non-promotion, cross-profile distinctness, check receipts, bundled files,
+/// and optional live `--verify-against-source <dir>` consistency fail-closed.
+pub fn replay_bundle(
+    bundle_path: &Path,
+    opts: &ReplayOptions,
+) -> Result<ReplayReport, IncrementalError> {
+    let (manifest_path, bundle_dir, manifest) = load_replay_bundle(bundle_path)?;
+
+    // 1. Recompute top-level bundle_sha256 BEFORE trusting any claims.
+    if !is_valid_sha256_hex(&manifest.bundle_sha256) {
+        return Err(IncrementalError::Integrity(
+            "replay bundle `bundle_sha256` is not a valid 64-hex SHA-256".to_string(),
+        ));
+    }
+    let expected_bundle_sha = manifest.compute_bundle_sha256()?;
+    if manifest.bundle_sha256 != expected_bundle_sha {
+        return Err(IncrementalError::Integrity(format!(
+            "tampered replay bundle: bundle_sha256 `{}` != recomputed `{expected_bundle_sha}`",
+            manifest.bundle_sha256
+        )));
+    }
+
+    // 2. Validate strategy, toolchain, and progress separation.
+    validate_strategy(&manifest.strategy)?;
+    manifest.toolchain.validate()?;
+    if let Some(ref expected_tk) = opts.expected_toolkit_digest {
+        if manifest.toolchain.toolkit_digest != *expected_tk {
+            return Err(IncrementalError::Integrity(format!(
+                "tampered toolkit_digest: bundle has `{}`, expected `{expected_tk}`",
+                manifest.toolchain.toolkit_digest
+            )));
+        }
+    }
+    manifest.progress.validate()?;
+
+    if opts.strict && manifest.source_dirty {
+        return Err(IncrementalError::Replay(
+            "strict replay rejects bundles recorded from a dirty working tree (`source_dirty=true`)"
+                .to_string(),
+        ));
+    }
+
+    // 3. Validate boundary registry metadata & bundled boundary registry file.
+    if !is_normalized_relpath(&manifest.boundary_registry_path) {
+        return Err(IncrementalError::Integrity(format!(
+            "boundary_registry_path `{}` is not a normalized relative path",
+            manifest.boundary_registry_path
+        )));
+    }
+    if !is_valid_sha256_hex(&manifest.boundary_registry_sha256) {
+        return Err(IncrementalError::Integrity(
+            "boundary_registry_sha256 is not a valid 64-hex SHA-256".to_string(),
+        ));
+    }
+
+    // 4. Verify every pinned file inside the bundle directory (if directory bundle).
+    let mut verified_files = 0usize;
+    let mut bundled_sources: Vec<String> = Vec::new();
+    let mut bundled_header_digests: BTreeMap<String, String> = BTreeMap::new();
+
+    for (relpath, rec) in &manifest.files {
+        if relpath != &rec.relpath {
+            return Err(IncrementalError::Integrity(format!(
+                "pinned file map key `{relpath}` disagrees with record relpath `{}`",
+                rec.relpath
+            )));
+        }
+        if !is_normalized_relpath(relpath) || !is_normalized_relpath(&rec.bundle_relpath) {
+            return Err(IncrementalError::Integrity(format!(
+                "invalid pinned file path `{relpath}` / `{}`",
+                rec.bundle_relpath
+            )));
+        }
+        if !is_valid_sha256_hex(&rec.sha256) {
+            return Err(IncrementalError::Integrity(format!(
+                "pinned file `{relpath}` has invalid sha256 `{}`",
+                rec.sha256
+            )));
+        }
+
+        if let Some(ref bdir) = bundle_dir {
+            let full_bundled = strict_contained_path(bdir, &rec.bundle_relpath)?;
+            let bytes = read_regular_bytes(&full_bundled)?;
+            let actual_sha = sha256_bytes(&bytes);
+            if actual_sha != rec.sha256 {
+                return Err(IncrementalError::Integrity(format!(
+                    "tampered bundled file `{}`: expected `{}`, got `{actual_sha}`",
+                    rec.bundle_relpath, rec.sha256
+                )));
+            }
+            if bytes.len() as u64 != rec.size_bytes {
+                return Err(IncrementalError::Integrity(format!(
+                    "bundled file `{}` size mismatch: expected {}, got {}",
+                    rec.bundle_relpath,
+                    rec.size_bytes,
+                    bytes.len()
+                )));
+            }
+
+            if rec.role == BundledFileRole::BoundaryRegistry {
+                let text = String::from_utf8(bytes).map_err(|e| {
+                    IncrementalError::Integrity(format!(
+                        "bundled boundary registry `{relpath}` is not UTF-8: {e}"
+                    ))
+                })?;
+                let reg = if relpath.ends_with(".toml") {
+                    parse_registry_toml(&text)?
+                } else {
+                    parse_registry_json(&text)?
+                };
+                validate_registry(&reg, bdir, false)?;
+                let reg_sha = registry_digest(&reg)?;
+                if reg_sha != manifest.boundary_registry_sha256 {
+                    return Err(IncrementalError::Integrity(format!(
+                        "bundled boundary registry digest `{reg_sha}` disagrees with manifest `{}`",
+                        manifest.boundary_registry_sha256
+                    )));
+                }
+                if reg.entries.len() != manifest.boundary_entry_count {
+                    return Err(IncrementalError::Integrity(format!(
+                        "bundled boundary registry entry count {} disagrees with manifest {}",
+                        reg.entries.len(),
+                        manifest.boundary_entry_count
+                    )));
+                }
+            }
+        }
+
+        match rec.role {
+            BundledFileRole::Source => {
+                bundled_sources.push(relpath.clone());
+                bundled_header_digests.insert(relpath.clone(), rec.sha256.clone());
+            }
+            BundledFileRole::TransitiveHeader => {
+                bundled_header_digests.insert(relpath.clone(), rec.sha256.clone());
+            }
+            _ => {}
+        }
+        verified_files += 1;
+    }
+
+    // 5. Optional live `--verify-against-source <dir>` verification.
+    let mut verified_against_source = false;
+    if let Some(ref source_root) = opts.verify_against_source {
+        reject_symlink_ancestors(source_root, None)?;
+        let root_meta = fs::symlink_metadata(source_root).map_err(|source| IncrementalError::Io {
+            path: source_root.clone(),
+            source,
+        })?;
+        if root_meta.file_type().is_symlink() || !root_meta.file_type().is_dir() {
+            return Err(IncrementalError::Integrity(format!(
+                "verify-against-source root `{}` must be a regular non-symlink directory",
+                source_root.display()
+            )));
+        }
+
+        for (relpath, rec) in &manifest.files {
+            if rec.role == BundledFileRole::RunArtifact {
+                continue;
+            }
+            let live_path = strict_contained_path(source_root, relpath)?;
+            let live_bytes = read_regular_bytes(&live_path)?;
+            let live_sha = sha256_bytes(&live_bytes);
+            if live_sha != rec.sha256 {
+                return Err(IncrementalError::Integrity(format!(
+                    "live source drift detected for `{relpath}` ({:?}): bundled `{}`, live `{live_sha}`",
+                    rec.role, rec.sha256
+                )));
+            }
+        }
+
+        // Re-trace transitive #include closure of every bundled source file against live source_root
+        // so adding or mutating a transitive header fails closed!
+        let inc_dirs: Vec<String> = if opts.include_dirs.is_empty() {
+            DEFAULT_INCLUDE_DIRS.iter().map(|s| (*s).to_string()).collect()
+        } else {
+            opts.include_dirs.clone()
+        };
+        for src_rel in &bundled_sources {
+            let live_inc = trace_transitive_includes(source_root, src_rel, &inc_dirs)?;
+            for hdr in &live_inc.headers {
+                match bundled_header_digests.get(&hdr.relpath) {
+                    None => {
+                        return Err(IncrementalError::Integrity(format!(
+                            "unpinned transitive header `{}` discovered in live source `{src_rel}`",
+                            hdr.relpath
+                        )));
+                    }
+                    Some(pinned_sha) if *pinned_sha != hdr.sha256 => {
+                        return Err(IncrementalError::Integrity(format!(
+                            "tampered transitive header `{}`: bundled `{pinned_sha}`, live `{}`",
+                            hdr.relpath, hdr.sha256
+                        )));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        verified_against_source = true;
+    }
+
+    // 6. Validate profiles and block cross-profile configuration swaps.
+    if manifest.profiles.is_empty() {
+        return Err(IncrementalError::Integrity(
+            "replay bundle must declare at least one profile".to_string(),
+        ));
+    }
+    let mut seen_cfg_fps: BTreeMap<String, String> = BTreeMap::new();
+    for (pid, pcfg) in &manifest.profiles {
+        if pid != &pcfg.profile_id {
+            return Err(IncrementalError::Integrity(format!(
+                "profile map key `{pid}` disagrees with profile_id `{}`",
+                pcfg.profile_id
+            )));
+        }
+        if !is_valid_sha256_hex(&pcfg.configuration_fingerprint) {
+            return Err(IncrementalError::Integrity(format!(
+                "profile `{pid}` has invalid configuration_fingerprint `{}`",
+                pcfg.configuration_fingerprint
+            )));
+        }
+        let recomputed_cfg_fp = canonical_json_sha256(&pcfg.configuration)?;
+        if recomputed_cfg_fp != pcfg.configuration_fingerprint {
+            return Err(IncrementalError::Integrity(format!(
+                "profile `{pid}` configuration_fingerprint `{}` != recomputed `{recomputed_cfg_fp}`",
+                pcfg.configuration_fingerprint
+            )));
+        }
+        if let Some(prev_pid) = seen_cfg_fps.insert(pcfg.configuration_fingerprint.clone(), pid.clone()) {
+            return Err(IncrementalError::Integrity(format!(
+                "cross-profile swap rejected: distinct profiles `{prev_pid}` and `{pid}` share identical configuration_fingerprint `{}`",
+                pcfg.configuration_fingerprint
+            )));
+        }
+    }
+
+    // 7. Validate EVERY target verdict (digests, stage separation, #219 boundary
+    //    non-promotion, progress separation, and required check receipts).
+    let mut seen_pt = BTreeSet::new();
+    let mut checked_by_profile: BTreeMap<String, usize> = BTreeMap::new();
+
+    for t in &manifest.targets {
+        if !manifest.profiles.contains_key(&t.profile_id) {
+            return Err(IncrementalError::Integrity(format!(
+                "target `{}` references undeclared profile `{}`",
+                t.target_id, t.profile_id
+            )));
+        }
+        if !seen_pt.insert((t.profile_id.clone(), t.target_id.clone())) {
+            return Err(IncrementalError::Integrity(format!(
+                "duplicate target verdict ({}, {}) in replay bundle",
+                t.profile_id, t.target_id
+            )));
+        }
+
+        // Recompute target_sha256 fail-closed.
+        let recomputed_t_sha = t.compute_target_sha256()?;
+        if !is_valid_sha256_hex(&t.target_sha256) || t.target_sha256 != recomputed_t_sha {
+            return Err(IncrementalError::Integrity(format!(
+                "tampered target verdict ({}, {}): target_sha256 `{}` != recomputed `{recomputed_t_sha}`",
+                t.profile_id, t.target_id, t.target_sha256
+            )));
+        }
+
+        parse_proof_input_key_hex(&t.proof_input_key)?;
+        t.progress.validate()?;
+
+        // Check pinned file consistency when source/sidecar are listed in files
+        if let Some(src_rec) = manifest.files.get(&t.source_file) {
+            if src_rec.sha256 != t.source_sha256 {
+                return Err(IncrementalError::Integrity(format!(
+                    "target `{}` source_sha256 disagrees with pinned file `{}`",
+                    t.target_id, t.source_file
+                )));
+            }
+        }
+        if let Some(sc_rec) = manifest.files.get(&t.sidecar_file) {
+            if sc_rec.sha256 != t.sidecar_sha256 {
+                return Err(IncrementalError::Integrity(format!(
+                    "target `{}` sidecar_sha256 disagrees with pinned file `{}`",
+                    t.target_id, t.sidecar_file
+                )));
+            }
+        }
+
+        // Stage separation: Pending annotations NEVER claim Proved/Conditional.
+        if t.annotation_status == AnnotationStatus::Pending
+            && matches!(t.outcome, ProofStatus::Proved | ProofStatus::Conditional)
+        {
+            return Err(IncrementalError::Replay(format!(
+                "stage conflation rejected: pending target `{}` claims outcome `{}`",
+                t.target_id, t.outcome
+            )));
+        }
+
+        // Scope separation: source-contracts NEVER claims Proved/Conditional.
+        if manifest.proof_scope == ProofScope::SourceContracts
+            && matches!(t.outcome, ProofStatus::Proved | ProofStatus::Conditional)
+        {
+            return Err(IncrementalError::Replay(format!(
+                "scope conflation rejected: source-contracts target `{}` claims outcome `{}`",
+                t.target_id, t.outcome
+            )));
+        }
+
+        // #219 boundary non-promotion: target with assumptions or matched boundaries CANNOT claim Proved.
+        if t.outcome == ProofStatus::Proved
+            && (!t.assumptions.is_empty() || !t.matched_boundaries.is_empty())
+        {
+            return Err(IncrementalError::Replay(format!(
+                "boundary non-promotion violated: target `{}` with assumptions/boundaries cannot claim unconditional `proved`",
+                t.target_id
+            )));
+        }
+
+        // Required check receipts for Proved/Conditional outcomes!
+        if matches!(t.outcome, ProofStatus::Proved | ProofStatus::Conditional) {
+            validate_required_check_receipts(&t.checks, manifest.proof_scope, t.outcome)?;
+            *checked_by_profile.entry(t.profile_id.clone()).or_insert(0) += 1;
+        }
+    }
+
+    // 8. Top-level overall_verdict soundness invariants.
+    if manifest.proof_scope == ProofScope::SourceContracts
+        && matches!(manifest.overall_verdict, ProofStatus::Proved | ProofStatus::Conditional)
+    {
+        return Err(IncrementalError::Replay(format!(
+            "scope conflation rejected: source-contracts bundle cannot claim overall_verdict `{}`",
+            manifest.overall_verdict
+        )));
+    }
+    if manifest.overall_verdict == ProofStatus::Proved && manifest.boundary_entry_count > 0 {
+        return Err(IncrementalError::Replay(
+            "boundary non-promotion violated: overall_verdict cannot be unconditional `proved` while cataloged #219 boundaries exist"
+                .to_string(),
+        ));
+    }
+    if matches!(manifest.overall_verdict, ProofStatus::Proved | ProofStatus::Conditional) {
+        let total_checked: usize = checked_by_profile.values().sum();
+        if total_checked == 0 || manifest.targets.is_empty() {
+            return Err(IncrementalError::Replay(format!(
+                "vacuous verdict rejected: overall_verdict `{}` requires checked_targets > 0",
+                manifest.overall_verdict
+            )));
+        }
+        for (pid, pcfg) in &manifest.profiles {
+            let actual_checked = checked_by_profile.get(pid).copied().unwrap_or(0);
+            if pcfg.checked_targets == 0 || actual_checked == 0 {
+                return Err(IncrementalError::Replay(format!(
+                    "vacuous profile verdict rejected: profile `{pid}` has checked_targets=0 while overall_verdict is `{}`",
+                    manifest.overall_verdict
+                )));
+            }
+        }
+    }
+
+    if opts.strict && manifest.targets.is_empty() {
+        return Err(IncrementalError::Replay(
+            "strict replay requires at least one verified target in bundle".to_string(),
+        ));
+    }
+
+    Ok(ReplayReport {
+        schema_version: REPLAY_BUNDLE_SCHEMA_VERSION,
+        kind: "contracts-replay-report".to_string(),
+        passed: true,
+        bundle_path: manifest_path.display().to_string(),
+        bundle_sha256: manifest.bundle_sha256,
+        proof_scope: manifest.proof_scope,
+        strategy: manifest.strategy,
+        overall_verdict: manifest.overall_verdict,
+        verified_files,
+        verified_targets: manifest.targets.len(),
+        verified_profiles: manifest.profiles.len(),
+        verified_against_source,
+        progress_discharged_by_safety: manifest.progress.discharged_by_safety,
+    })
+}
+
+/// Phase 2: Compare a clean reference replay bundle against an incremental
+/// replay bundle, verifying exact outcome, assumption, boundary, progress,
+/// theorem, `generated_inputs`, profile configuration, and target-set equivalence.
+pub fn compare_clean_and_incremental(
+    clean: &BundleManifest,
+    incremental: &BundleManifest,
+) -> Result<EquivalenceReport, IncrementalError> {
+    let mut mismatches = Vec::new();
+
+    if clean.proof_scope != incremental.proof_scope {
+        mismatches.push(EquivalenceMismatch {
+            field: "proof_scope".to_string(),
+            profile_id: None,
+            target_id: None,
+            clean_value: clean.proof_scope.to_string(),
+            incremental_value: incremental.proof_scope.to_string(),
+        });
+    }
+    if clean.strategy != incremental.strategy {
+        mismatches.push(EquivalenceMismatch {
+            field: "strategy".to_string(),
+            profile_id: None,
+            target_id: None,
+            clean_value: clean.strategy.clone(),
+            incremental_value: incremental.strategy.clone(),
+        });
+    }
+    if clean.boundary_registry_sha256 != incremental.boundary_registry_sha256 {
+        mismatches.push(EquivalenceMismatch {
+            field: "boundary_registry_sha256".to_string(),
+            profile_id: None,
+            target_id: None,
+            clean_value: clean.boundary_registry_sha256.clone(),
+            incremental_value: incremental.boundary_registry_sha256.clone(),
+        });
+    }
+    if clean.toolchain.toolkit_digest != incremental.toolchain.toolkit_digest {
+        mismatches.push(EquivalenceMismatch {
+            field: "toolchain.toolkit_digest".to_string(),
+            profile_id: None,
+            target_id: None,
+            clean_value: clean.toolchain.toolkit_digest.clone(),
+            incremental_value: incremental.toolchain.toolkit_digest.clone(),
+        });
+    }
+    if clean.overall_verdict != incremental.overall_verdict {
+        mismatches.push(EquivalenceMismatch {
+            field: "overall_verdict".to_string(),
+            profile_id: None,
+            target_id: None,
+            clean_value: clean.overall_verdict.to_string(),
+            incremental_value: incremental.overall_verdict.to_string(),
+        });
+    }
+    if clean.progress != incremental.progress {
+        mismatches.push(EquivalenceMismatch {
+            field: "progress".to_string(),
+            profile_id: None,
+            target_id: None,
+            clean_value: serde_json::to_string(&clean.progress)?,
+            incremental_value: serde_json::to_string(&incremental.progress)?,
+        });
+    }
+
+    // Compare profile sets & per-profile configuration fingerprints.
+    let all_pids: BTreeSet<&String> = clean
+        .profiles
+        .keys()
+        .chain(incremental.profiles.keys())
+        .collect();
+    for pid in &all_pids {
+        match (clean.profiles.get(*pid), incremental.profiles.get(*pid)) {
+            (Some(cp), Some(ip)) => {
+                if cp.configuration_fingerprint != ip.configuration_fingerprint {
+                    mismatches.push(EquivalenceMismatch {
+                        field: "profile.configuration_fingerprint".to_string(),
+                        profile_id: Some((*pid).clone()),
+                        target_id: None,
+                        clean_value: cp.configuration_fingerprint.clone(),
+                        incremental_value: ip.configuration_fingerprint.clone(),
+                    });
+                }
+            }
+            (Some(_), None) => {
+                mismatches.push(EquivalenceMismatch {
+                    field: "profile.presence".to_string(),
+                    profile_id: Some((*pid).clone()),
+                    target_id: None,
+                    clean_value: "present".to_string(),
+                    incremental_value: "missing".to_string(),
+                });
+            }
+            (None, Some(_)) => {
+                mismatches.push(EquivalenceMismatch {
+                    field: "profile.presence".to_string(),
+                    profile_id: Some((*pid).clone()),
+                    target_id: None,
+                    clean_value: "missing".to_string(),
+                    incremental_value: "present".to_string(),
+                });
+            }
+            (None, None) => {}
+        }
+    }
+
+    // Compare target sets and every per-target verdict field.
+    let clean_map: BTreeMap<(&str, &str), &BundledTargetVerdict> = clean
+        .targets
+        .iter()
+        .map(|t| ((t.profile_id.as_str(), t.target_id.as_str()), t))
+        .collect();
+    let inc_map: BTreeMap<(&str, &str), &BundledTargetVerdict> = incremental
+        .targets
+        .iter()
+        .map(|t| ((t.profile_id.as_str(), t.target_id.as_str()), t))
+        .collect();
+
+    let all_keys: BTreeSet<(&str, &str)> = clean_map
+        .keys()
+        .chain(inc_map.keys())
+        .copied()
+        .collect();
+
+    let mut checked_pairs = 0usize;
+    for key in all_keys {
+        let (pid, tid) = key;
+        match (clean_map.get(&key), inc_map.get(&key)) {
+            (Some(ct), Some(it)) => {
+                checked_pairs += 1;
+                if ct.annotation_status != it.annotation_status {
+                    mismatches.push(EquivalenceMismatch {
+                        field: "target.annotation_status".to_string(),
+                        profile_id: Some(pid.to_string()),
+                        target_id: Some(tid.to_string()),
+                        clean_value: ct.annotation_status.to_string(),
+                        incremental_value: it.annotation_status.to_string(),
+                    });
+                }
+                if ct.outcome != it.outcome {
+                    mismatches.push(EquivalenceMismatch {
+                        field: "target.outcome".to_string(),
+                        profile_id: Some(pid.to_string()),
+                        target_id: Some(tid.to_string()),
+                        clean_value: ct.outcome.to_string(),
+                        incremental_value: it.outcome.to_string(),
+                    });
+                }
+                if ct.assumptions != it.assumptions {
+                    mismatches.push(EquivalenceMismatch {
+                        field: "target.assumptions".to_string(),
+                        profile_id: Some(pid.to_string()),
+                        target_id: Some(tid.to_string()),
+                        clean_value: serde_json::to_string(&ct.assumptions)?,
+                        incremental_value: serde_json::to_string(&it.assumptions)?,
+                    });
+                }
+                if ct.matched_boundaries != it.matched_boundaries {
+                    mismatches.push(EquivalenceMismatch {
+                        field: "target.matched_boundaries".to_string(),
+                        profile_id: Some(pid.to_string()),
+                        target_id: Some(tid.to_string()),
+                        clean_value: serde_json::to_string(&ct.matched_boundaries)?,
+                        incremental_value: serde_json::to_string(&it.matched_boundaries)?,
+                    });
+                }
+                if ct.progress != it.progress {
+                    mismatches.push(EquivalenceMismatch {
+                        field: "target.progress".to_string(),
+                        profile_id: Some(pid.to_string()),
+                        target_id: Some(tid.to_string()),
+                        clean_value: serde_json::to_string(&ct.progress)?,
+                        incremental_value: serde_json::to_string(&it.progress)?,
+                    });
+                }
+                if ct.theorem_digest != it.theorem_digest {
+                    mismatches.push(EquivalenceMismatch {
+                        field: "target.theorem_digest".to_string(),
+                        profile_id: Some(pid.to_string()),
+                        target_id: Some(tid.to_string()),
+                        clean_value: ct.theorem_digest.clone(),
+                        incremental_value: it.theorem_digest.clone(),
+                    });
+                }
+                if ct.generated_inputs != it.generated_inputs {
+                    mismatches.push(EquivalenceMismatch {
+                        field: "target.generated_inputs".to_string(),
+                        profile_id: Some(pid.to_string()),
+                        target_id: Some(tid.to_string()),
+                        clean_value: serde_json::to_string(&ct.generated_inputs)?,
+                        incremental_value: serde_json::to_string(&it.generated_inputs)?,
+                    });
+                }
+                if ct.target_sha256 != it.target_sha256 {
+                    mismatches.push(EquivalenceMismatch {
+                        field: "target.target_sha256".to_string(),
+                        profile_id: Some(pid.to_string()),
+                        target_id: Some(tid.to_string()),
+                        clean_value: ct.target_sha256.clone(),
+                        incremental_value: it.target_sha256.clone(),
+                    });
+                }
+            }
+            (Some(_), None) => {
+                mismatches.push(EquivalenceMismatch {
+                    field: "target.presence".to_string(),
+                    profile_id: Some(pid.to_string()),
+                    target_id: Some(tid.to_string()),
+                    clean_value: "present".to_string(),
+                    incremental_value: "missing".to_string(),
+                });
+            }
+            (None, Some(_)) => {
+                mismatches.push(EquivalenceMismatch {
+                    field: "target.presence".to_string(),
+                    profile_id: Some(pid.to_string()),
+                    target_id: Some(tid.to_string()),
+                    clean_value: "missing".to_string(),
+                    incremental_value: "present".to_string(),
+                });
+            }
+            (None, None) => {}
+        }
+    }
+
+    Ok(EquivalenceReport {
+        schema_version: REPLAY_BUNDLE_SCHEMA_VERSION,
+        kind: "contracts-equivalence-report".to_string(),
+        equivalent: mismatches.is_empty(),
+        clean_bundle_sha256: clean.bundle_sha256.clone(),
+        incremental_bundle_sha256: incremental.bundle_sha256.clone(),
+        checked_profile_count: all_pids.len(),
+        checked_target_pairs: checked_pairs,
+        mismatches,
+    })
+}

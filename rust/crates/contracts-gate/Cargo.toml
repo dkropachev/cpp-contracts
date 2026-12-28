@@ -1,0 +1,20 @@
+[package]
+name = "contracts-gate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Complete-coverage CI gate, PR incremental CI runner, and consolidated table/Markdown/JSON/SARIF renderers (#296)"
+
+[dependencies]
+chrono = { workspace = true }
+contracts-boundaries = { workspace = true }
+contracts-incremental = { workspace = true }
+contracts-schema = { workspace = true }
+contracts-sidecar = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tempfile = { workspace = true }
+thiserror = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }

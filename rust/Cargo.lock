@@ -198,12 +198,47 @@ dependencies = [
  "chrono",
  "clap",
  "contracts-boundaries",
+ "contracts-gate",
+ "contracts-incremental",
  "contracts-schema",
  "contracts-sidecar",
  "serde",
  "serde_json",
  "tempfile",
  "toml",
+]
+
+[[package]]
+name = "contracts-gate"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "contracts-boundaries",
+ "contracts-incremental",
+ "contracts-schema",
+ "contracts-sidecar",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "contracts-incremental"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "contracts-boundaries",
+ "contracts-schema",
+ "contracts-sidecar",
+ "hex",
+ "libc",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

@@ -802,3 +802,260 @@ fn wave2_cli_backlog_lint_and_scaffold_end_to_end() {
     let (b_orphan, _, b_orphan_err) = run_args(&["contracts", "--root", root_s, "backlog"]);
     assert_eq!(b_orphan, ExitCode::ToolOrIntegrityError, "err={b_orphan_err}");
 }
+
+#[test]
+fn wave5_cli_bundle_replay_ci_and_gate_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    let repo_s = repo.to_str().unwrap();
+
+    // 1. Initialize C++ repo with contracts.toml and boundaries.toml
+    let (ic, _, ie) = run_args(&[
+        "contracts",
+        "--root",
+        repo_s,
+        "init",
+        "--lang",
+        "cpp",
+        "--name",
+        "wave5_demo",
+    ]);
+    assert_eq!(ic, ExitCode::Pass, "init err={ie}");
+
+    // Create a clean header + sidecar
+    fs::create_dir_all(repo.join("include/demo")).unwrap();
+    fs::write(
+        repo.join("include/demo/math.hh"),
+        "#pragma once\nnamespace demo { inline int dbl(int x) { return x * 2; } }\n",
+    )
+    .unwrap();
+    let tid = "clang:1111111111111111111111111111111111111111111111111111111111111111";
+    fs::write(
+        repo.join("include/demo/math.hh.contracts.hpp"),
+        format!(
+            "#pragma once\n\n//@ target demo::dbl\n//@ status ready\n//@ bind {{\"id\":\"{tid}\",\"canonical_signature\":\"int (int)\",\"owner\":{{\"file\":\"include/demo/math.hh\",\"line\":2,\"column\":1,\"offset\":0}},\"qualifiers\":{{\"const\":false,\"static\":false,\"exception_specification\":0,\"ref\":\"none\"}},\"template_context\":[],\"template_parameters\":[],\"profiles\":{{}}}}\n//@ pure\n//@ requires x >= 0\n//@ ensures result == x * 2\n//@ throws false\n//@ modifies nothing\nint dbl(int x);\n"
+        ),
+    )
+    .unwrap();
+
+    // 2. `contracts bundle export`, `bundle inspect`, and `replay`
+    let mut run_mgr = RunManager::create_fresh(&repo, "verify").unwrap();
+    run_mgr
+        .add_artifact("summary.json", &json!({"targets": []}))
+        .unwrap();
+    run_mgr.finish(ExitCode::Pass).unwrap();
+
+    let bundle_dir = tmp.path().join("exported-bundle");
+    let (ec, eout, eerr) = run_args(&[
+        "contracts",
+        "--root",
+        repo_s,
+        "bundle",
+        "export",
+        "--run",
+        run_mgr.directory().to_str().unwrap(),
+        "--out",
+        bundle_dir.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(ec, ExitCode::Pass, "export err={eerr}");
+    let exported: Value = serde_json::from_str(&eout).unwrap();
+    assert_eq!(exported["schema_version"], 1);
+    assert_eq!(exported["overall_verdict"], "unproved");
+    assert_eq!(exported["progress"]["discharged_by_safety"], false);
+
+    let (insc, insout, inserr) = run_args(&[
+        "contracts",
+        "bundle",
+        "inspect",
+        bundle_dir.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(insc, ExitCode::Pass, "inspect err={inserr}");
+    let inspected: Value = serde_json::from_str(&insout).unwrap();
+    assert_eq!(inspected["bundle_sha256"], exported["bundle_sha256"]);
+
+    let (repc, repout, reperr) = run_args(&[
+        "contracts",
+        "replay",
+        bundle_dir.to_str().unwrap(),
+        "--verify-against-source",
+        repo_s,
+        "--format",
+        "json",
+    ]);
+    assert_eq!(repc, ExitCode::Pass, "replay err={reperr}");
+    let replayed: Value = serde_json::from_str(&repout).unwrap();
+    assert_eq!(replayed["passed"], true);
+    assert_eq!(replayed["verified_against_source"], true);
+
+    // 3. `contracts ci --base <ref> --sarif <path> --budget-check` against a real git repo!
+    let git_ok = |args: &[&str]| {
+        let st = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Test")
+            .env("GIT_AUTHOR_EMAIL", "test@example.com")
+            .env("GIT_COMMITTER_NAME", "Test")
+            .env("GIT_COMMITTER_EMAIL", "test@example.com")
+            .output()
+            .expect("git command");
+        assert!(
+            st.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&st.stderr)
+        );
+    };
+    git_ok(&["init", "-q"]);
+    git_ok(&["add", "contracts.toml", "contracts/boundaries.toml", "include/demo/math.hh", "include/demo/math.hh.contracts.hpp"]);
+    git_ok(&["commit", "-q", "-m", "initial"]);
+
+    // Edit math.hh in working tree so `git diff HEAD` sees it
+    fs::write(
+        repo.join("include/demo/math.hh"),
+        "#pragma once\n// edited\nnamespace demo { inline int dbl(int x) { return x * 2; } }\n",
+    )
+    .unwrap();
+
+    let sarif_out = tmp.path().join("ci.sarif");
+    let (cic, ciout, cierr) = run_args(&[
+        "contracts",
+        "--root",
+        repo_s,
+        "ci",
+        "--base",
+        "HEAD",
+        "--sarif",
+        sarif_out.to_str().unwrap(),
+        "--budget-check",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(cic, ExitCode::Pass, "ci out={ciout}\nerr={cierr}");
+    let ci_json: Value = serde_json::from_str(&ciout).unwrap();
+    assert_eq!(ci_json["status"], "passed");
+    assert_eq!(ci_json["widened_sources"], json!(["include/demo/math.hh"]));
+    assert!(sarif_out.is_file());
+    let ci_sarif: Value = serde_json::from_str(&fs::read_to_string(&sarif_out).unwrap()).unwrap();
+    assert_eq!(ci_sarif["version"], "2.1.0");
+
+    // Replay against modified repo must now fail closed with exit 2 (live source drift on contracts.toml or files)
+    fs::write(repo.join("contracts.toml"), fs::read_to_string(repo.join("contracts.toml")).unwrap() + "\n# drift\n").unwrap();
+    let (repc_drift, _, rep_drift_err) = run_args(&[
+        "contracts",
+        "replay",
+        bundle_dir.to_str().unwrap(),
+        "--verify-against-source",
+        repo_s,
+    ]);
+    assert_eq!(repc_drift, ExitCode::ToolOrIntegrityError, "err={rep_drift_err}");
+
+    // 4. `contracts gate` without profile reports fails closed (exit 1) and emits valid SARIF v2.1.0!
+    let (gc_fail, gout_fail, gerr_fail) = run_args(&[
+        "contracts",
+        "--root",
+        repo_s,
+        "gate",
+        "--all-profiles",
+        "--format",
+        "sarif",
+    ]);
+    assert_eq!(gc_fail, ExitCode::GateFailed, "err={gerr_fail}");
+    let g_sarif: Value = serde_json::from_str(&gout_fail).unwrap();
+    assert_eq!(g_sarif["version"], "2.1.0");
+    assert_eq!(g_sarif["runs"][0]["properties"]["whole_project_complete"], false);
+
+    // 5. `contracts gate` WITH complete valid profile_reports passes (exit 0, conditional, unconditional_proved=false)!
+    // Add a second profile in contracts.toml so we verify multi-profile reconciliation + revision conflict!
+    fs::write(
+        repo.join("contracts.toml"),
+        format!(
+            "{}\n[profiles.cpp23-release]\nstd = \"c++23\"\nmode = \"release\"\n",
+            fs::read_to_string(repo.join("contracts.toml")).unwrap()
+        ),
+    )
+    .unwrap();
+    let rev = "c".repeat(40);
+    let cfg_dev = json!({"profile_id": "cpp23-dev", "std": "c++23", "mode": "dev"});
+    let cfg_rel = json!({"profile_id": "cpp23-release", "std": "c++23", "mode": "release"});
+    let pr_path = tmp.path().join("profile-reports.json");
+    let make_prof = |id: &str, std_s: &str, mode_s: &str, cfg: Value| {
+        json!({
+            "id": id,
+            "status": "checked",
+            "std": std_s,
+            "mode": mode_s,
+            "configuration": cfg,
+            "source_revision": rev,
+            "unobserved_source_files": [],
+            "functions": [{
+                "target_id": tid,
+                "qualified_name": "demo::dbl",
+                "source_file": "include/demo/math.hh",
+                "annotation_status": "ready",
+                "proof_status": "conditional",
+                "assumptions": ["env:os:contract"],
+                "progress": {
+                    "outcome": "unproved",
+                    "discharged_by_safety": false,
+                    "premises": ["scheduler:fair"]
+                }
+            }]
+        })
+    };
+    atomic_write_json(
+        &pr_path,
+        &json!({
+            "schema_version": 1,
+            "source_revision": rev,
+            "profiles": [
+                make_prof("cpp23-dev", "c++23", "dev", cfg_dev),
+                make_prof("cpp23-release", "c++23", "release", cfg_rel),
+            ]
+        }),
+    )
+    .unwrap();
+
+    let (gc_ok, gout_ok, gerr_ok) = run_args(&[
+        "contracts",
+        "--root",
+        repo_s,
+        "gate",
+        "--all-profiles",
+        "--profile-reports",
+        pr_path.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert_eq!(gc_ok, ExitCode::Pass, "out={gout_ok}\nerr={gerr_ok}");
+    let g_ok: Value = serde_json::from_str(&gout_ok).unwrap();
+    assert_eq!(g_ok["status"], "passed");
+    assert_eq!(g_ok["overall_verdict"], "conditional");
+    assert_eq!(g_ok["unconditional_proved"], false);
+    assert_eq!(g_ok["whole_project_complete"], true);
+    assert_eq!(g_ok["progress"]["discharged_by_safety"], false);
+
+    // 6. Conflicting source_revision in profile_reports -> exit 2 (ToolOrIntegrityError)!
+    let pr_conflict = tmp.path().join("profile-reports-conflict.json");
+    let mut bad_json: Value = serde_json::from_str(&fs::read_to_string(&pr_path).unwrap()).unwrap();
+    bad_json["profiles"][1]["source_revision"] = json!("d".repeat(40));
+    atomic_write_json(&pr_conflict, &bad_json).unwrap();
+    let (gc_err, _, gerr_conflict) = run_args(&[
+        "contracts",
+        "--root",
+        repo_s,
+        "gate",
+        "--all-profiles",
+        "--profile-reports",
+        pr_conflict.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        gc_err,
+        ExitCode::ToolOrIntegrityError,
+        "err={gerr_conflict}"
+    );
+}

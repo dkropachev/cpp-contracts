@@ -2,9 +2,11 @@
 //! and the `cargo-contracts` Cargo subcommand (zero Python dependency).
 
 pub mod boundaries_cmd;
+pub mod bundle_cmd;
 pub mod cli;
 pub mod container;
 pub mod doctor_cmd;
+pub mod gate_cmd;
 pub mod init;
 pub mod report_cmd;
 pub mod sidecar_cmd;
@@ -120,15 +122,17 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
         Commands::Backlog(args) => sidecar_cmd::run_backlog(cli, args, out, err),
         Commands::Lint(args) => sidecar_cmd::run_lint(cli, args, out, err),
 
-        // Wave 3–6 planned command stubs
+        // Wave 5 live incremental replay, PR CI, and complete-coverage gate (#296)
+        Commands::Bundle(args) => bundle_cmd::run_bundle(cli, args, out, err),
+        Commands::Replay(args) => bundle_cmd::run_replay(cli, args, out, err),
+        Commands::Ci(args) => gate_cmd::run_ci(cli, args, out, err),
+        Commands::Gate(args) => gate_cmd::run_gate(cli, args, out, err),
+
+        // Wave 3, 4, 6 planned command stubs
         Commands::Inventory(_) => stub_command("inventory", 3, 294, err),
         Commands::Check(_) => stub_command("check", 3, 294, err),
         Commands::Verify(_) => stub_command("verify", 4, 295, err),
         Commands::Mutate(_) => stub_command("mutate", 4, 295, err),
-        Commands::Bundle(_) => stub_command("bundle", 5, 296, err),
-        Commands::Replay(_) => stub_command("replay", 5, 296, err),
-        Commands::Ci(_) => stub_command("ci", 5, 296, err),
-        Commands::Gate(_) => stub_command("gate", 5, 296, err),
         Commands::Exec(_) => stub_command("exec", 6, 297, err),
     }
 }
