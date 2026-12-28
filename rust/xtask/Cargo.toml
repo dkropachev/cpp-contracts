@@ -1,0 +1,22 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Native Rust CI, toolchain, resource preflight, and downstream telemetry automation"
+
+[dependencies]
+chrono.workspace = true
+clap.workspace = true
+contracts-schema.workspace = true
+hex.workspace = true
+libc.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

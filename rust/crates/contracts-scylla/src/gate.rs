@@ -83,7 +83,7 @@ pub fn validate(driver: &Path, job: &str, receipt: &Value, identity: &Value) -> 
         "runtime" => runtime::validate_runtime(s),
         "loaded" => {
             if s["revision"] != identity["driver"]
-                || !s["files"].as_object().is_some_and(|m| !m.is_empty())
+                || s["files"].as_object().is_none_or(|m| m.is_empty())
             {
                 return Err("missing current loaded entry records".into());
             }

@@ -31,9 +31,14 @@ jobs:
           MANIFEST_DIGEST: ${{ inputs.manifest_digest }}
           REVIEWED_REVISION: ${{ inputs.revision }}
         run: |
-          timeout --kill-after=90s 1800s python3 scripts/check_toolchain_image.py \
-            --manifest-digest "$MANIFEST_DIGEST" --revision "$REVIEWED_REVISION" \
-            --output-directory build/consumer
+          timeout --kill-after=90s 1800s cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
+            toolchain check \
+            --manifest-digest "$MANIFEST_DIGEST" \
+            --revision "$REVIEWED_REVISION" \
+            --strict-accepted \
+            --probe-container \
+            --check-workflows .github/workflows \
+            --output build/consumer/consumer.json
       - name: Retain consumer result
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

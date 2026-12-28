@@ -15,6 +15,7 @@ members = [
     "crates/contracts-scylla",
     "cargo-contracts",
     "contracts-macros",
+    "xtask",
 ]
 exclude = [
     "driver",

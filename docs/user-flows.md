@@ -1,199 +1,246 @@
-# Native Rust `contracts` CLI User Flows
+# End-to-End User Flows (Native Rust `contracts`, `cargo contracts`, and `xtask`)
 
-The `contracts` binary and `cargo contracts` share the Rust CLI for C++ and Rust verification. The [Scylla driver jobs](rust-scylla.md) use native job selection and receipt validation. Their proof-generation stages still use the pinned verifier’s Python engines.
+All verification, boundary auditing, incremental replay, complete-coverage gating, M2 executable assurance, and CI/toolchain workflows execute natively in Rust with zero Python dependency.
 
-## Exit Codes
+For full flag references and manifest schemas, see [CLI Reference](cli.md) and [`contracts.toml` & `boundaries.toml` Reference](contracts-toml.md).
 
-| Code | Meaning |
+---
+
+## Quick Reference: Exit Codes & Integrity Guarantees
+
+| Exit Code | Meaning |
 | --- | --- |
-| `0` | Pass — validation, audit, diff, or verification succeeded cleanly |
-| `1` | Gate failed — policy violation, boundary regression, or verification failure |
-| `2` | Tool or integrity error — invalid config, symlink rejection, missing/tampered `terminal_seal`, or unimplemented future-wave command |
-| `130` | Interrupted (`SIGINT`) |
+| `0` | Pass — check, validation, proof suite, or release gate succeeded cleanly. |
+| `1` | Gate failed — policy/hygiene violation, boundary regression, resource threshold unmet, budget breach, or non-proved/violated proof verdict. |
+| `2` | Tool or integrity error — invalid config, symlink/path-traversal rejection, forbidden `--allow-axioms`/`--allow-holes`, tampered `terminal_seal`, or missing toolchain binary. |
+| `130` | Interrupted (`SIGINT`). |
 
-## Global Flags
+- **Annotation readiness (`ready`/`pending`) != Proof verdict (`proved`/`conditional`/`violated`/`unproved`/`unsupported`/`tool-error`)**.
+- **Safety != Progress** (`progress.discharged_by_safety` is strictly `false`).
+- **Dual-kernel axiom-free checking** (`antt` + `antt-core`, `allow_axioms = false`, `allow_holes = false`).
 
-- `--config <PATH>` — Explicit `contracts.toml` path (otherwise discovered upward from `--root`/CWD, refusing symlinks).
-- `--root <DIR>` — Repository root directory (defaults to CWD).
-- `--output <DIR>` — Output directory override.
-- `--format human|table|json|markdown|sarif` — Output format (default: `human`).
-- `--container auto|always|never` — Toolchain container delegation mode (default: `auto`).
-- `-v` / `--verbose`, `-q` / `--quiet` — Diagnostic verbosity controls.
+---
 
-## Container Delegation (`--container auto|always|never`)
+## Flow 1: Day-0 Bootstrap
 
-- **`auto` (default)**: Pure-Rust host commands (`init`, `boundaries`, `report`, `doctor`, `backlog`, `lint`, `scaffold`, `bundle`, `replay`, `ci`, `gate`) run natively without containers. Toolchain-dependent commands run natively when already inside a container or when host `clang++`/`antt`/`antt-core` match, and otherwise delegate safely via `podman`/`docker` (`--rm --network none`, `--userns=keep-id` on Podman, never mounting `/`).
-- **`always`**: Delegates to the pinned `[toolchain].image` (unless already inside a container); fails closed if no runtime/image is available.
-- **`never`**: Always executes natively on the host without invoking `podman` or `docker`.
-
-## User Flows
-
-### 1. Day-0 Rollout (Wave 1 + Waves 2–3)
-
-Initialize a C++ or Rust repository with declarative `contracts.toml`, `contracts/boundaries.toml`, and `.github/workflows/contracts.yml`:
+Initialize a new C++ or Rust repository with declarative `contracts.toml`, `contracts/boundaries.toml`, and CI workflow, then verify host/container diagnostics and the accepted toolchain lockfile:
 
 ```bash
-# C++ repository (CMake)
+# 1. Scaffold manifests (C++ / CMake)
 contracts init --lang cpp --build cmake --name my_cpp_lib
 
-# Rust repository (Cargo)
+#    Or for a Rust / Cargo repository:
 cargo contracts init --lang rust --build cargo --name my_rust_crate
+
+# 2. Verify contracts.toml, host tools, and hardened container delegation plan
+contracts doctor --check-container
+contracts --format json doctor --check-container
+
+# 3. Validate the boundary registry schema and on-disk regular non-symlink paths
+contracts boundaries validate
+
+# 4. Verify the locked toolchain manifest, immutable @sha256 image, and workflow policies
+cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
+  toolchain check \
+  --image ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e \
+  --strict-accepted \
+  --check-workflows .github/workflows \
+  --output build/ci/toolchain-check.json
 ```
 
 `contracts init` refuses to overwrite existing files unless `--force` is passed, and always refuses symlinks.
 
-### 2. Diagnostics (`contracts doctor`)
+---
 
-Inspect `contracts.toml`, probe host tools (`clang++`, `clang-query`, `rustc`, `cargo`, `antt`, `antt-core`, `podman`, `docker`), and inspect the resolved container execution plan:
+## Flow 2: Day-to-Day Author Loop
 
-```bash
-contracts doctor
-contracts doctor --check-container
-contracts --format json doctor --check-container
-```
-
-### 3. Trust & Impossibility Boundaries (`#211`–`#219`)
-
-Validate `contracts/boundaries.toml` (or Seastar's legacy `impossible-and-trusted.json`), audit verification reports, diff base/head registries for weakening/hollowing regressions, or convert legacy JSON into TOML:
+Iterate rapidly on C++ sidecar contracts (`*.contracts.hpp`) or Rust `#[contract(...)]` annotations, checking readiness, hygiene, fast frontend checks, dual-kernel verification, and adversarial mutation controls:
 
 ```bash
-# Validate boundary registry schema, invariants, and on-disk regular non-symlink paths
-contracts boundaries validate
-contracts boundaries validate --registry contracts/boundaries/impossible-and-trusted.json
+# 1. Extract profile inventory (unselected profiles remain explicitly `unexamined`)
+contracts inventory --profile c++23-dev \
+  --compilation-database build/dev/compile_commands.json \
+  --output build/contracts/inventory-dev
 
-# Audit a verification report JSON against the boundary registry (human/json/markdown/sarif)
-contracts boundaries audit --report build/contracts/report.json --format sarif
+# 2. Non-destructively scaffold missing sidecar stubs (preserves existing ready blocks byte-exact)
+contracts scaffold --from-inventory build/contracts/inventory-dev/inventory.json
 
-# Fail-closed diff rejecting dropped entries, hollowed sources/patterns/assumptions,
-# loosened allowed/forbidden verdicts, or weakened progress_policy
-contracts boundaries diff --base base/boundaries.toml --head head/boundaries.toml
-
-# Convert legacy JSON boundary registry into canonical boundaries.toml
-contracts boundaries convert \
-  --input contracts/boundaries/impossible-and-trusted.json \
-  --output contracts/boundaries.toml
-```
-
-Verification integrity enforced by `contracts boundaries`:
-- Annotation readiness (`ready`/`pending`) is strictly disjoint from proof verdicts (`proved`, `conditional`, `violated`, `unproved`, `unsupported`, `tool-error`, `unexamined`).
-- Cataloged non-provable boundaries can NEVER claim unconditional `proved`.
-- Safety proofs NEVER discharge progress (`progress.discharged_by_safety` MUST be `false`).
-- Unknown/weakening flags (`enforced = false`, `weakened = true`, `active = false`, `required = false`, `waived = true`) fail closed immediately.
-
-### 4. Sealed Run Reporting (`contracts report`)
-
-Render a cryptographically sealed run directory (`build/contracts/runs/<timestamp>-<shortid>/`) in `table`, `markdown`, `json`, or `sarif` (v2.1.0):
-
-```bash
-contracts report --run build/contracts/runs/20261228T080000Z-a1b2c3d4 --format table
-contracts report --run build/contracts/runs/20261228T080000Z-a1b2c3d4 --format markdown
-contracts report --run build/contracts/runs/20261228T080000Z-a1b2c3d4 --format json
-contracts report --run build/contracts/runs/20261228T080000Z-a1b2c3d4 --format sarif
-```
-
-`contracts report` verifies `run.json`'s `terminal_seal` and every artifact's SHA-256 digest fail-closed: unsealed (`running`), `interrupted`, `tool-error`, symlinked, or tampered runs exit with code `2`.
-
-### 5. Native C++ Sidecar Backlog, Hygiene Linting & Scaffolding (Wave 2, `#293`)
-
-All C++ sidecar operations run natively in Rust (`contracts-sidecar`, parallelized with `rayon`) without Python or containers:
-
-```bash
-# Annotation readiness backlog (strictly separated from proof status: proved=0, proof_status=unproved)
+# 3. Inspect annotation readiness backlog (strictly separate from proof status)
 contracts backlog --by-subsystem
-contracts backlog --pending --fail-on-pending --format json
+contracts backlog --pending --format table
 
-# Full sidecar parser, soundness, anti-boilerplate, and boundary hygiene linter
-contracts lint
-contracts lint include/seastar/core/gate.hh.contracts.hpp --strict-hygiene --fail-on-pending --format sarif
+# 4. Lint sidecar syntax, bindings, anti-boilerplate rules, and boundary hygiene
+contracts lint --strict-hygiene --format human
 
-# Non-destructive scaffolding from a schema-1 inventory JSON (preserves existing ready blocks byte-exact)
-contracts scaffold --from-inventory build/contracts/inventory.json --check
-contracts scaffold --from-inventory build/contracts/inventory.json
+# 5. Fast developer frontend check on changed files since origin/main
+contracts check --changed-since origin/main --strict-hygiene --format human
+
+# 6. Run dual-kernel AnTT verification (antt + antt-core, zero axioms/holes)
+contracts verify --suite all --profile c++23-dev --json
+
+# 7. Run adversarial mutation negative controls proving broken contracts fail closed
+contracts mutate --suite all --json
 ```
 
-Fail-closed guarantees enforced by `contracts-sidecar`:
-- Rejects `//@ status proved` or any unknown annotation status (only `ready` and `pending` are valid).
-- Rejects orphan `//@ status` / `//@ bind` outside `//@ target` blocks (including on `//@ type` blocks), missing/malformed `//@ bind` JSON, non-normalized or mismatched `owner.file`, non-positive `owner.line`, and overlapping duplicate target IDs (while supporting `#229` disjoint profile-scoped blocks).
-- Rejects symlinked directories, symlinked sidecars, symlinked adjacent sources, and orphan sidecars lacking an adjacent regular source file (exit `2`).
-- Never modifies upstream `.hh`/`.cc` files during scaffolding.
+If host `clang++`/`antt`/`antt-core` are absent, `--container auto` (default) delegates toolchain-dependent steps to the pinned `[toolchain].image` with `--rm --network none`.
 
-### 6. Native C++ & Rust Frontend Inventory & Fast Developer Check (Wave 3, `#294`)
+---
 
-#### Multi-Profile Inventory (`contracts inventory`)
+## Flow 3: Bounded PR CI
 
-Extract durable, cryptographically sealed C++ (`libclang.so` parallel `rayon` extraction) or Rust (`cpp-contracts-rustc-driver` + `#185` Cargo feature partitioning) inventories:
+Every pull request runs fast incremental diff widening, hygiene/boundary regression checks, incremental cache/budget enforcement, and native Rust workspace CI checks:
 
 ```bash
-# C++ multi-profile durable inventory (writes sealed run.json, compressed per-TU chunks,
-# inventory.json, and scaffold-compatible initial-backlog.json)
-contracts inventory --all-profiles --durable --jobs 4 --format json
+# 1. Bounded PR incremental verification lane with SARIF v2.1.0 + budget enforcement
+contracts ci \
+  --base origin/main \
+  --sarif build/contracts/pr.sarif \
+  --budget-check \
+  --strict-hygiene \
+  --format markdown
 
-# Single-profile inventory (explicitly reports unselected profiles as `unexamined`
-# and any unincluded in-scope headers under `unobserved_source_files`)
-contracts inventory --profile c++23-dev --compilation-database build/dev/compile_commands.json
+# 2. Fail-closed boundary diff rejecting dropped entries, hollowed assumptions, or loosened verdicts
+contracts boundaries diff \
+  --base build/base/boundaries.toml \
+  --head contracts/boundaries.toml
 
-# Rust crate inventory (enumerates #185 feature space/partition and optionally invokes pinned rustc_driver)
-cargo contracts inventory --profile dev --format json
+# 3. Host resource preflight (CPU affinity, cgroup v2 memory, kernel, and storage free space)
+cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
+  proof-resources host --output build/ci/host-preflight.json
+
+# 4. Native Rust source CI lane (clippy -D warnings, workspace tests, boundary & matrix checks)
+cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
+  ci source --output build/ci/source
+
+# 5. Native Rust sharded container proof lane (e.g. cli-positive, closed-calls, cli-violation,
+#    source-freshness, codegen, tool-freshness, or bounded)
+cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
+  ci proof \
+  --proof-selection bounded \
+  --image ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e \
+  --require-real-tools \
+  --output build/ci/proof
 ```
 
-Verification integrity enforced by `contracts inventory`:
-- Unselected profiles remain explicitly `unexamined`; unincluded in-scope source/header files are explicitly reported in `unobserved_source_files`.
-- Clang error/fatal diagnostics fail closed (`status=unsupported`) and expose zero partial functions.
-- Multi-profile durable stores (`CombinedDurableInventory`) verify SHA-256 on every gzip-compressed TU chunk and support `#229` disjoint profile-scoped variants.
-- Sealed `AnnotationSession` (`bootstrap`, `check`, `seal`, `validate_session_receipt`) requires `0` diagnostics, `0` unobserved files, and `0` unexamined profiles, rejecting any mid-run source/sidecar/inventory mutation.
-- Extraction and feature partitioning NEVER forge proof verdicts (`proof_status=unproved`).
+---
 
-#### Developer Fast Path (`contracts check`)
+## Flow 4: Whole-Project Release Gate
 
-Run fast frontend verification combining `contracts-sidecar` parsing + hygiene linting, transitive `#include` closure, `contracts-boundaries` validation, and (when a compilation database + `libclang.so` are available) live `libclang` parse checks:
+Before cutting a release or certifying a branch, run durable multi-profile inventory, export and replay self-contained two-phase bundles, audit the boundary registry, and pass the complete-coverage gate:
 
 ```bash
-# Check changed files since origin/main with strict hygiene & SARIF output
-contracts check --changed-since origin/main --strict-hygiene --fail-on-pending --format sarif
+# 1. Durable multi-profile inventory across ALL declared profiles (gzipped SHA-256 TU chunks)
+contracts inventory --all-profiles --durable --jobs 4 \
+  --output build/contracts/release-inventory --format json
 
-# Check explicit paths with human compiler-style diagnostics
-contracts check include/seastar/core/gate.hh --strict-hygiene --format human
-```
+# 2. Export and inspect a self-contained two-phase replay bundle from a sealed run
+contracts bundle export \
+  --run build/contracts/runs/<run-id> \
+  --out build/contracts/release-bundle --format json
+contracts bundle inspect build/contracts/release-bundle --format json
 
-### 7. Two-Phase Replay Bundles, Bounded PR CI & Complete-Coverage Gate (Wave 5, `#296`)
+# 3. Phase 1 fail-closed replay against the live source tree
+contracts replay build/contracts/release-bundle \
+  --verify-against-source . --strict --format json
 
-Incremental proof caching, self-contained two-phase replay bundles, bounded PR CI, and the whole-library complete-coverage gate run natively in Rust (`contracts-incremental` + `contracts-gate`):
+# 4. Audit verification report against contracts/boundaries.toml
+contracts boundaries audit \
+  --report build/contracts/runs/<run-id>/report.json \
+  --format sarif
 
-```bash
-# Export and inspect a self-contained two-phase replay bundle from a sealed run
-contracts bundle export --run build/contracts/runs/<run-id> --out build/contracts/bundle --format json
-contracts bundle inspect build/contracts/bundle --format json
-
-# Phase 1 replay verification (verifies bundle SHA-256, pinned files, stage separation,
-# #219 boundary non-promotion, progress.discharged_by_safety=false, and optional live source tree)
-contracts replay build/contracts/bundle --verify-against-source . --strict --format json
-
-# Bounded PR CI lane: git diff -> transitive #include widening -> sidecar hygiene ->
-# #219 boundary diff -> incremental cache & telemetry budget check + SARIF v2.1.0 output
-contracts ci --base origin/main --sarif build/contracts/ci.sarif --budget-check --format markdown
-
-# Complete-coverage CI gate across all declared profiles with clean-vs-incremental Phase 2 equivalence
+# 5. Whole-library complete-coverage gate + clean-vs-incremental Phase 2 equivalence
 contracts gate \
   --all-profiles \
   --profile-reports build/contracts/profile-reports.json \
   --clean-reference build/contracts/clean-bundle \
   --incremental build/contracts/incremental-bundle \
+  --budget-check \
   --format table
+
+# 6. Render cryptographically sealed run artifacts in Markdown or SARIF v2.1.0
+contracts report --run build/contracts/runs/<run-id> --format markdown
+contracts report --run build/contracts/runs/<run-id> --format sarif
 ```
 
-Fail-closed guarantees enforced by `contracts-incremental` and `contracts-gate`:
-- **Incremental cache (`CacheStore`)**: content-addressed by `(profile_id, target_id, strategy, source_sha256, sidecar_sha256, transitive_headers_sha256, dependency_fingerprint, boundary_registry_sha256, toolchain_digest)`; recomputes `record_sha256` on every lookup and fails closed on tampered entries, cross-profile swaps, stale digests, or symlinks, while restoring `generated_inputs` identically on warm hits.
-- **Conservative widening**: folds every transitively included selected header's `(source_sha256, sidecar_sha256)` AND every repo-contained non-selected transitive `#include` header's `(relpath, sha256)` into `dependency_fingerprint`, computes dependencies per active `#229` profile, enforces cross-file `(target_id, profile)` disjointness, and widens intra-header class method edits to callers, combinators (e.g. `with_gate`), lambdas, nested classes, and derived classes.
-- **Complete-coverage gate**: requires `pending == 0`, `unobserved_source_files == []`, `unexamined_profiles == []`, zero omitted live sidecar targets (`unchecked-covered-target`), distinct slot-consistent per-profile `configuration_fingerprint`s (exit `2` on self-certification collisions), consistent `source_revision` across profiles (exit `2` on conflicts), `#219` boundary non-promotion and anti-hollowing, `progress.discharged_by_safety == false`, and clean-vs-incremental Phase 2 equivalence.
+`contracts gate` refuses exit `0` unless `pending == 0`, `unobserved_source_files == []`, `unexamined_profiles == []`, zero omitted sidecar targets remain, per-profile configuration fingerprints are distinct, `source_revision` agrees across all profiles, `#219` boundaries are never promoted to `proved`, `progress.discharged_by_safety == false`, and clean/incremental bundles are Phase 2 equivalent.
 
-### 8. Planned Commands Across Epic `#291` Wave 6
+---
 
-Planned commands for Wave 6 are wired into `contracts --help` and exit `2` with their target wave/issue until their wave lands:
+## Flow 5: Executable Pilot & 10-Axis Invalidation
 
-| Command | Wave | Tracking Issue |
-| --- | --- | --- |
-| `exec` (`ir`, `x86`, `conc`, `pilot`, `verify`, `matrix`) | Wave 6 | `dkropachev/cpp-contracts#297` |
+Verify compilation preservation from source contracts through LLVM IR, x86-64 ELF64 machine code, TSO concurrency/coroutine lowering, declarative 4-stage pilots, and 5-stage executable coverage matrices:
+
+```bash
+# 1. Individual M2 executable assurance stages (dual-kernel AnTT replay)
+contracts exec ir   --lang cpp --profile dev     --function scalar_convert_add --json
+contracts exec x86  --lang cpp --profile release --function scalar_convert_add --json
+contracts exec conc --lang cpp --profile release --json
+
+# 2. Run a declarative 4-stage axiom-clean pilot declared in [exec.pilots.<name>]
+contracts exec pilot --name semaphore --profile c++23-dev --json \
+  --output build/contracts/pilot-semaphore
+
+# 3. Verify the sealed PilotEvidenceReceipt against live on-disk inputs across all 10 axes
+contracts exec verify \
+  --receipt build/contracts/pilot-semaphore/pilot-receipt.json \
+  --expected-profile c++23-dev --json
+
+# 4. Evaluate the 5-stage executable coverage matrix and replay ExecutableMatrix.antt
+contracts exec matrix --repo seastar --json
+contracts exec matrix --repo seastar --eval-only --json
+```
+
+`contracts exec verify` fails closed if **any of the 10 invalidation axes** drift from the sealed receipt:
+1. Target header/source SHA-256
+2. Adjacent sidecar SHA-256
+3. Executable harness SHA-256
+4. Pilot AnTT model files SHA-256
+5. Declared build profile ID / optimization flags
+6. Compiler binary identity & version
+7. Emitted LLVM IR & `DataLayout` digest
+8. Compiled x86-64 ELF64 `.o` object digest
+9. Dual-kernel `antt` / `antt-core` replay digests
+10. Receipt canonical SHA-256 `terminal_seal`
+
+---
+
+## Flow 6: Rust Driver Flow (`cargo contracts` & `contracts scylla`)
+
+Verify Rust crates and the Scylla Rust driver using stable Cargo builds (zero nightly requirement for ordinary builds/tests) alongside pinned `rustc_driver` MIR extraction, M2 executable assurance, Scylla driver suites, and downstream telemetry:
+
+```bash
+# 1. Ordinary stable Cargo build/test (proc-macro crate has zero proof-tool dependencies)
+cargo +stable test --manifest-path examples/downstream-rust/Cargo.toml
+
+# 2. Rust crate inventory & Cargo feature-space partitioning (#185)
+cargo contracts inventory --profile rust-dev \
+  --driver rust/driver/target/debug/cpp-contracts-rustc-driver \
+  --format json
+
+# 3. Dual-kernel verification and 5-stage executable coverage matrix for Rust driver
+cargo contracts verify --suite all --manifest-path examples/downstream-rust/Cargo.toml --json
+cargo contracts exec matrix --repo rust-driver --json
+
+# 4. Scylla Rust driver native suites (inventory, backlog, ledger, job execution, and gate)
+contracts --root /path/to/scylla-rust-driver scylla collect build/inventory \
+  --rustc-wrapper rust/driver/target/debug/cpp-contracts-rustc-driver
+contracts --root /path/to/scylla-rust-driver scylla backlog build/inventory
+contracts --root /path/to/scylla-rust-driver scylla ledger source build/inventory
+contracts --root /path/to/scylla-rust-driver scylla run source --verifier . --run-id local-001
+contracts --root /path/to/scylla-rust-driver scylla gate source --verifier . --run-id local-001
+
+# 5. Measure cold/warm downstream wall time, Linux wait4 peak RSS, and cache reuse
+cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
+  measure-downstream \
+  --repo examples/downstream-rust \
+  --lang rust \
+  --iterations 2 \
+  --output build/ci/downstream-rust-telemetry.json
+```
+
+---
 
 ## Related Documents
 
-- [`contracts.toml` Configuration Reference](contracts-toml.md)
+- [Native Rust CLI Reference](cli.md)
+- [`contracts.toml` & `boundaries.toml` Manifest Reference](contracts-toml.md)
