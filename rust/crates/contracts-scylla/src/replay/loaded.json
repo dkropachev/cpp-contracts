@@ -1,0 +1,17 @@
+{
+  "premises": [
+    "Pinned rustc name resolution, standard matches! expansion, typed enum projection, layout and MIR serialization.",
+    "Faithful rustc and linker inventories, observed function address and process readback.",
+    "Correct scalar lowering, ELF parser, restricted instruction decoder, arithmetic, AnTT elaborator and kernels.",
+    "Linux x86-64. Entry at the observed immutable RX mapping with no interference or signals.",
+    "RDI points to a valid shared u16 enum outside the private red zone. AL carries the bool result.",
+    "Valid return address, private stack and red zone, ordinary instruction and memory service."
+  ],
+  "runtime_obligations": {
+    "entry": "Loader, startup objects, libc entry, Rust lang_start, TLS, unwind and process termination.",
+    "providers": "All static and dynamic providers, versions, interposition, relocations and ABI refinements.",
+    "allocation": "Rust global allocator shim, libc allocation and deallocation including exhaustion.",
+    "runtime": "Tokio task dispatch, timers, wake delivery, cancellation and OS I/O progress.",
+    "request": "Reachability, control flow and composition of the request with every linked dependency."
+  }
+}

@@ -7,6 +7,7 @@ members = [
     "crates/contracts-frontend-rust",
     "crates/contracts-frontend-cpp",
     "crates/contracts-cli",
+    "crates/contracts-scylla",
     "cargo-contracts",
     "contracts-macros",
 ]
@@ -39,3 +40,4 @@ contracts-sidecar = { path = "crates/contracts-sidecar" }
 contracts-frontend-rust = { path = "crates/contracts-frontend-rust" }
 contracts-frontend-cpp = { path = "crates/contracts-frontend-cpp" }
 contracts-cli = { path = "crates/contracts-cli" }
+contracts-scylla = { path = "crates/contracts-scylla" }
