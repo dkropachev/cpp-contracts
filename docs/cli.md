@@ -321,7 +321,11 @@ contracts --root /path/to/seastar seastar verify-assets [--stage-dir <DIR>] [--j
 #### Whole-library reports
 
 `seastar verify --output <DIR>` runs the domain controls separately and
-includes the six gate method reports. Unproved full-scope targets remain
+includes the six gate method reports. The second pass repeats unchanged
+inputs against the populated cache. The gate applies the configured
+`min_warm_cache_hit_rate` and records the result under `budget.summary.warm_cache_hit_rate`.
+Measuring reuse after an edit requires a separate run.
+Unproved full-scope targets remain
 outside the proof cache. `seastar matrix --output <DIR>` reports the 12
 pilot builds and their missing preservation proofs. Both commands return
 exit 1 when coverage is incomplete. Schema 2 separates the matrix evaluation

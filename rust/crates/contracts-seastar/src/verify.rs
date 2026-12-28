@@ -525,7 +525,7 @@ pub fn run_seastar_full_verification(
     gate_req.allow_dirty = opts.allow_dirty;
     gate_req.clean_reference_bundle = Some(clean_bundle_dir.clone());
     gate_req.incremental_bundle = Some(incremental_bundle_dir.clone());
-    gate_req.budget_check = true;
+    gate_req.warm_replay = true;
     if let Some(ref b) = cfg.budgets {
         gate_req.budget_thresholds = Some(BudgetThresholds::from_config(b)?);
     }
