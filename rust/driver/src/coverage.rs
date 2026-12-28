@@ -207,21 +207,7 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
         }
     }
     let span = tcx.def_span(def);
-    let origin = span
-        .macro_backtrace()
-        .map(|expansion| {
-            Json::obj(vec![
-                ("kind", Json::Str(format!("{:?}", expansion.kind))),
-                ("call", span_to_json(tcx, expansion.call_site)),
-                (
-                    "macro",
-                    expansion
-                        .macro_def_id
-                        .map_or(Json::Null, |d| Json::Str(id(tcx, d))),
-                ),
-            ])
-        })
-        .collect();
+    let origin = origins::expansion(tcx, span);
     let visibility = tcx.effective_visibilities(()).public_at_level(local);
     let loans = if function {
         loans::observe(tcx, local).unwrap_or(Json::Null)
@@ -274,6 +260,15 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
         None
     };
     let mut fields = vec![];
+    if !origin.is_empty() || matches!(kind, DefKind::Macro(_)) {
+        fields.push(("owner", origins::owner(tcx, local)));
+        if function && matches!(kind, DefKind::AssocFn) {
+            fields.push((
+                "generated",
+                origins::method(tcx, local).unwrap_or(Json::Null),
+            ));
+        }
+    }
     if matches!(kind, DefKind::Fn | DefKind::AssocFn) {
         let sig = tcx.fn_sig(def).instantiate_identity().skip_norm_wip();
         let docs = tcx
@@ -402,7 +397,31 @@ fn instances(tcx: TyCtxt<'_>) -> Json {
 pub(super) fn collect(tcx: TyCtxt<'_>) -> Json {
     let mut definitions = Vec::new();
     let mut exports = Vec::new();
+    let mut declarations = BTreeMap::new();
     for local in tcx.iter_local_def_id() {
+        // Ask each defining crate independently. A downstream DefPath may
+        // use a preferred reexport and differ from this canonical path.
+        if matches!(
+            tcx.def_kind(local),
+            DefKind::Struct
+                | DefKind::Enum
+                | DefKind::Trait
+                | DefKind::TyAlias
+                | DefKind::Mod
+                | DefKind::Union
+        ) && tcx.effective_visibilities(()).is_exported(local)
+        {
+            let def = local.to_def_id();
+            declarations.insert(
+                id(tcx, def),
+                Json::obj(vec![
+                    ("name", Json::Str(name(tcx, def))),
+                    ("kind", Json::Str(format!("{:?}", tcx.def_kind(def)))),
+                    ("source", span_to_json(tcx, tcx.def_span(def))),
+                    ("owner", origins::owner(tcx, local)),
+                ]),
+            );
+        }
         if tcx.def_kind(local) == DefKind::Mod
             && (local.is_top_level_module() || tcx.effective_visibilities(()).is_exported(local))
         {
@@ -415,6 +434,24 @@ pub(super) fn collect(tcx: TyCtxt<'_>) -> Json {
                         ("module", Json::Str(name(tcx, local.to_def_id()))),
                         ("alias", Json::Str(child.ident.name.to_string())),
                         ("target", Json::Str(id(tcx, def))),
+                        ("provider_hash", origins::crate_hash(tcx, def)),
+                        (
+                            "namespace",
+                            Json::Str(format!("{:?}", child.res.ns().unwrap())),
+                        ),
+                        (
+                            "chain",
+                            Json::Arr(
+                                child
+                                    .reexport_chain
+                                    .iter()
+                                    .map(|step| {
+                                        step.id()
+                                            .map_or(Json::Null, |item| Json::Str(id(tcx, item)))
+                                    })
+                                    .collect(),
+                            ),
+                        ),
                         ("name", Json::Str(name(tcx, def))),
                         ("kind", Json::Str(format!("{:?}", tcx.def_kind(def)))),
                     ]));
@@ -451,6 +488,7 @@ pub(super) fn collect(tcx: TyCtxt<'_>) -> Json {
         ("unsafe_impls", boundaries::unsafe_impls(tcx)),
         ("definitions", Json::Arr(definitions)),
         ("reexports", Json::Arr(exports)),
+        ("declarations", Json::Obj(declarations)),
         ("instances", instances(tcx)),
         ("dispatch", dispatch),
     ])
