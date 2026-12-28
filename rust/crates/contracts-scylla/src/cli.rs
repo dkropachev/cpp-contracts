@@ -236,7 +236,10 @@ pub fn execute(root: &Path, cli: &Args, out: &mut impl Write) -> Result<bool> {
         Action::Space => crate::domain::space(&driver)?,
         Action::Requests => features::requests(&driver, &input()?)?,
         Action::Ownership => ownership::registration(&input()?)?,
-        Action::Materialize => json!(ownership::materialize(&input()?, assets::REGISTRATION_ANTT)?),
+        Action::Materialize => json!(ownership::materialize(
+            &input()?,
+            assets::REGISTRATION_ANTT
+        )?),
         Action::Omissions => {
             selection::validate_omissions("send_request", &input()?, &replay::JUSTICE)?;
             json!(true)

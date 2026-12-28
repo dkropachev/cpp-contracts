@@ -177,17 +177,16 @@ pub fn capture_phase(
             "dev",
             LoadedTagProfile::Dev,
             &[
-                0x0f, 0xb7, 0x07, 0x83, 0xc0, 0xf8, 0x66, 0x83, 0xe8, 0x02, 0x72, 0x09, 0xeb,
-                0x00, 0xc6, 0x44, 0x24, 0xff, 0x00, 0xeb, 0x05, 0xc6, 0x44, 0x24, 0xff, 0x01,
-                0x8a, 0x44, 0x24, 0xff, 0x24, 0x01, 0xc3,
+                0x0f, 0xb7, 0x07, 0x83, 0xc0, 0xf8, 0x66, 0x83, 0xe8, 0x02, 0x72, 0x09, 0xeb, 0x00,
+                0xc6, 0x44, 0x24, 0xff, 0x00, 0xeb, 0x05, 0xc6, 0x44, 0x24, 0xff, 0x01, 0x8a, 0x44,
+                0x24, 0xff, 0x24, 0x01, 0xc3,
             ][..],
         ),
         (
             "release",
             LoadedTagProfile::Release,
             &[
-                0x0f, 0xb7, 0x07, 0x83, 0xe0, 0xfe, 0x66, 0x83, 0xf8, 0x08, 0x0f, 0x94, 0xc0,
-                0xc3,
+                0x0f, 0xb7, 0x07, 0x83, 0xe0, 0xfe, 0x66, 0x83, 0xf8, 0x08, 0x0f, 0x94, 0xc0, 0xc3,
             ][..],
         ),
     ] {
@@ -205,13 +204,21 @@ pub fn capture_phase(
         io::write(&folder.join("image/session.rs"), client_src.as_bytes())?;
         io::write(
             &folder.join("image/observations.txt"),
-            format!("serial 0 {}\n{}\n", hex::encode(code_bytes), observations.join("\n")).as_bytes(),
+            format!(
+                "serial 0 {}\n{}\n",
+                hex::encode(code_bytes),
+                observations.join("\n")
+            )
+            .as_bytes(),
         )?;
         io::write(
             &folder.join("image/bindings.txt"),
             b"binding file ./session [0] to /lib/x86_64-linux-gnu/libc.so.6 [0]: normal symbol `malloc' [GLIBC_2.2.5]\n",
         )?;
-        io::write(&folder.join("image/libraries.txt"), b"libc.so.6\nlibgcc_s.so.1\n")?;
+        io::write(
+            &folder.join("image/libraries.txt"),
+            b"libc.so.6\nlibgcc_s.so.1\n",
+        )?;
         io::write(&folder.join("image/link.map"), b".text\n")?;
         io::write(&folder.join("image/link.tar"), b"native-link-bundle\n")?;
         io::save(
@@ -244,7 +251,8 @@ pub fn capture_phase(
 
         let def_id = format!("def:{SERIAL_SYMBOL}");
         let inst_id = format!("inst:{profile_name}:{SERIAL_SYMBOL}");
-        let symbol = format!("_ZN15scylla_cql_core5frame5types11Consistency9is_serial17h{profile_name}E");
+        let symbol =
+            format!("_ZN15scylla_cql_core5frame5types11Consistency9is_serial17h{profile_name}E");
 
         let mut loaded_receipt = LoadedTagReceipt {
             kind: "loaded-rust-predicate".to_string(),
@@ -269,7 +277,10 @@ pub fn capture_phase(
                         .to_string(),
                 ],
             },
-            premises: LOADED_TAG_PREMISES.iter().map(|s| (*s).to_string()).collect(),
+            premises: LOADED_TAG_PREMISES
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
             receipt_sha256: String::new(),
         };
         loaded_receipt.receipt_sha256 = loaded_receipt
@@ -365,7 +376,9 @@ pub fn capture_phase(
             "accepted": [8, 9],
             "variants": (0..11).collect::<Vec<_>>(),
         }))?;
-        let inventory_sha = canonical_digest(&json!({"profile": profile_name, "request": request, "revision": revision}))?;
+        let inventory_sha = canonical_digest(
+            &json!({"profile": profile_name, "request": request, "revision": revision}),
+        )?;
         let build = json!({
             "profile": profile_name,
             "request": request,
@@ -513,7 +526,10 @@ fn write_antt_package(folder: &Path, modules: &[(&str, &str)]) -> Result<()> {
         &json!({"name": "native_loaded", "version": "1.0.0"}),
     )?;
     io::write(&folder.join("antt.log"), b"antt check: ok\n")?;
-    io::write(&folder.join("src/Lib.antt"), b"-- native generated module\n")?;
+    io::write(
+        &folder.join("src/Lib.antt"),
+        b"-- native generated module\n",
+    )?;
     for (rel, content) in modules {
         let dest = folder.join(rel);
         if let Some(p) = dest.parent() {
@@ -570,7 +586,10 @@ fn populate_retained_packages(
     for (name, modules, laws) in [
         (
             "callbacks",
-            &[("src/Callback.antt", assets::antt_model("CallbackTargets").map_or("", |m| m.content))][..],
+            &[(
+                "src/Callback.antt",
+                assets::antt_model("CallbackTargets").map_or("", |m| m.content),
+            )][..],
             &["all_targets", "fallthrough", "forwarding", "timeout"][..],
         ),
         ("registration", &[], &["normal", "unwind"]),
@@ -639,7 +658,9 @@ pub fn run_matrix_self_controls() -> Result<Value> {
             || empty["cells"][i]["executable"] != "unproved"
             || primed["cells"][i]["executable"] != "unproved"
         {
-            return Err("loaded capture self-control cold vs primed mismatch or promoted verdict".into());
+            return Err(
+                "loaded capture self-control cold vs primed mismatch or promoted verdict".into(),
+            );
         }
     }
 

@@ -40,8 +40,8 @@ fn embedded_assets_work_without_driver_contracts_directory() {
 
     // Staging an embedded .antt model and the consumer harness must succeed.
     let stage = tempdir().unwrap();
-    let sha = assets::stage_antt_model("Registration", &stage.path().join("Registration.antt"))
-        .unwrap();
+    let sha =
+        assets::stage_antt_model("Registration", &stage.path().join("Registration.antt")).unwrap();
     assert_eq!(sha.len(), 64);
     assets::stage_consumer_harness(&stage.path().join("consumer")).unwrap();
     assert!(stage.path().join("consumer/Cargo.toml").is_file());
@@ -279,12 +279,17 @@ fn native_loaded_executable_matrix_preserves_cold_primed_equivalence_and_non_pro
     assert!(harness.source.contains("check_serial();"));
     assert!(harness.source.contains("check_features();"));
     assert!(harness.source.contains("const TAG_BYTES: usize = 14;"));
-    assert!(harness.required.contains(&native::loaded_capture::SERIAL_SYMBOL.to_string()));
-    assert!(harness.required.contains(&native::loaded_capture::METRICS_SYMBOL.to_string()));
+    assert!(harness
+        .required
+        .contains(&native::loaded_capture::SERIAL_SYMBOL.to_string()));
+    assert!(harness
+        .required
+        .contains(&native::loaded_capture::METRICS_SYMBOL.to_string()));
 
     // Adversarial: invalid capture phase directory name fails closed.
     let tmp = tempdir().unwrap();
-    let space = json!({"axes": [], "inputs": {}, "target": "x86_64-unknown-linux-gnu", "requests": 2});
+    let space =
+        json!({"axes": [], "inputs": {}, "target": "x86_64-unknown-linux-gnu", "requests": 2});
     let req = json!({"defaults": true, "features": []});
     let binding = json!({"driver": "a".repeat(40), "verifier": "b".repeat(40)});
     assert!(native::loaded_capture::capture_phase(

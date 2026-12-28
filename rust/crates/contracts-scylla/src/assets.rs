@@ -224,7 +224,8 @@ pub fn public_errors() -> Result<Value> {
 
 /// Stage a constructively audited embedded `.antt` model to `dest`, returning its SHA-256.
 pub fn stage_antt_model(name: &str, dest: &Path) -> Result<String> {
-    let model = antt_model(name).ok_or_else(|| format!("unknown embedded Scylla model `{name}`"))?;
+    let model =
+        antt_model(name).ok_or_else(|| format!("unknown embedded Scylla model `{name}`"))?;
     require_constructive_source(model.relative_path, model.content)
         .map_err(|e| format!("constructive audit failed for {}: {e}", model.relative_path))?;
     if let Some(parent) = dest.parent() {
@@ -349,10 +350,7 @@ pub fn verify_embedded_assets() -> Result<Value> {
     let manifest = assets_manifest()?;
     let _ = public_errors()?;
     let decls = crate::public::embedded_declarations()?;
-    if decls["selectors"]
-        .as_object()
-        .is_none_or(|m| m.is_empty())
-    {
+    if decls["selectors"].as_object().is_none_or(|m| m.is_empty()) {
         return Err("embedded public_selectors.tsv produced empty selector set".into());
     }
     Ok(manifest)

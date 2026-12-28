@@ -85,7 +85,10 @@ pub fn test_public_api() -> Result<Value> {
             "constant\tscylla_cql::frame::flag\tBOGUS\t-",
             "unknown frame flag",
         ),
-        ("Session\tS\tshutdown\t-", "missing or unexpected return type"),
+        (
+            "Session\tS\tshutdown\t-",
+            "missing or unexpected return type",
+        ),
         ("constructor\tS\tnew", "malformed public selector"),
     ] {
         let err = public::declarations_from_str(bad)
@@ -151,7 +154,12 @@ pub fn test_trust() -> Result<Value> {
         .lasso
         .as_ref()
         .ok_or("omitting `delivery` produced no counterexample lasso")?;
-    if lasso.cycle.is_empty() || lasso.cycle.iter().any(|t| t.from != s_wait || t.to != s_wait) {
+    if lasso.cycle.is_empty()
+        || lasso
+            .cycle
+            .iter()
+            .any(|t| t.from != s_wait || t.to != s_wait)
+    {
         return Err("omitting `delivery` did not produce an issued.waiting stall cycle".into());
     }
 
@@ -204,7 +212,10 @@ pub fn test_scalar_preservation() -> Result<Value> {
     };
     let s_ok = check_structured_value(&valid_struct);
     if !s_ok.passed {
-        return Err(format!("valid structured check failed: {:?}", s_ok.violations));
+        return Err(format!(
+            "valid structured check failed: {:?}",
+            s_ok.violations
+        ));
     }
 
     // Adversarial: overlapping field offset must be rejected.
@@ -360,7 +371,9 @@ pub fn test_linkage() -> Result<Value> {
     let assessment = assess_composition_boundaries(&abi, &boundaries, &[], true)
         .map_err(|e| format!("composition boundary assessment failed: {e}"))?;
     if !assessment.active_unsupported_categories.is_empty() {
-        return Err("closed composition boundaries reported unexpected unsupported categories".into());
+        return Err(
+            "closed composition boundaries reported unexpected unsupported categories".into(),
+        );
     }
 
     // 2. Loaded enum tag predicate decoder: Consistency::is_serial (tags 8 and 9)

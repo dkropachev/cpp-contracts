@@ -1471,10 +1471,48 @@ extern "C" int gate_helper_check(int x) {
     )
     .unwrap();
 
-    // Empty boundary registry (so ONLY `runtime_boundary_hooks` triggers conditional capping!)
+    // Valid boundary registry alongside `runtime_boundary_hooks`
     atomic_write_text(
         &repo_root.join("boundaries.toml"),
-        "schema_version = 1\nentries = []\n",
+        r#"schema_version = 1
+kind = "boundary-registry"
+repository = "seastar-gate-pilot"
+
+[scope]
+policy_statement = "Catalogs explicit trust and impossibility boundaries. Entries never permit unconditional proved verdicts, and safety never discharges progress."
+
+[[categories]]
+id = "compiler_and_toolchain"
+title = "Optimizing compiler and toolchain"
+description = "Unverified compiler lowering and optimization pipelines."
+
+[[entries]]
+id = "compiler/ordinary-clang-seastar-executable"
+category = "compiler_and_toolchain"
+title = "Ordinary optimizing Clang C++23 pipeline"
+boundary_kind = "unverified-toolchain"
+target_patterns = ["ordinary_clang_seastar_executable"]
+rationale = "Clang C++23 backend beyond checked IR/x86 edges remains an explicit #219 boundary."
+strongest_achievable_guarantee = "Conditional under explicit compiler translation and runtime assumptions."
+allowed_verdicts = ["conditional", "unsupported"]
+forbidden_verdicts = ["proved"]
+
+[[entries.sources]]
+path = "include/gate_pilot.hh"
+generated = false
+scope = "symbol-scoped"
+
+[[entries.required_assumptions]]
+id = "compiler_translation_soundness"
+category = "compiler_translation"
+description = "Clang 22 backend preserves unchecked linking and CRT startup invariants."
+discharge_path = "Run M2 executable assurance pipeline (contracts exec)."
+
+[entries.progress_policy]
+discharged_by_safety = false
+requires_separate_progress_premises = true
+note = "Safety proofs never discharge gate drain progress."
+"#,
     )
     .unwrap();
 
@@ -1496,7 +1534,7 @@ allow_holes = false
 [boundaries]
 registry = "boundaries.toml"
 
-[profiles.c++23-release]
+[profiles."c++23-release"]
 std = "c++23"
 mode = "release"
 

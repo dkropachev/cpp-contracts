@@ -222,8 +222,13 @@ pub(super) fn check_stage(root: &Path, stage: &str, binding: &Value) -> Result<(
     {
         return Err("different request caller or progress diagnostics".into());
     }
-    let certificate =
-        certificate::check(root, &spec, &proof, &inputs["toolchain_lock"], &frontend_digest)?;
+    let certificate = certificate::check(
+        root,
+        &spec,
+        &proof,
+        &inputs["toolchain_lock"],
+        &frontend_digest,
+    )?;
     // Replay nodes hash their payload, including an already hashed certificate.
     let certificate = canonical_digest(&Value::String(certificate))?;
     if nodes["progress/send_request/obligations"]

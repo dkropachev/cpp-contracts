@@ -123,9 +123,12 @@ pub(super) fn frontend(wrapper: &Path, driver_hash: &str) -> Result<String> {
         })
         .map(Path::to_path_buf)
         .unwrap_or_else(crate::native::default_verifier_root);
-    let verifier = verifier
-        .canonicalize()
-        .map_err(|e| format!("cannot canonicalize verifier root {}: {e}", verifier.display()))?;
+    let verifier = verifier.canonicalize().map_err(|e| {
+        format!(
+            "cannot canonicalize verifier root {}: {e}",
+            verifier.display()
+        )
+    })?;
     let identity = contracts_frontend_rust::native_frontend_identity(&verifier, Some(wrapper))
         .map_err(|e| format!("cannot bind native Rust frontend: {e}"))?;
     if identity.files.get("driver/binary").map(String::as_str) != Some(driver_hash) {

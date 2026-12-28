@@ -85,7 +85,7 @@ pub fn rattle_checksum(payload: &[u8]) -> [u8; 8] {
     padded.resize(payload.len() + pad_len, 0u8);
 
     let mut lanes = [MULTIPLIER; 4];
-    for chunk in padded.chunks_exact(32) {
+    for chunk in padded.as_chunks::<32>().0 {
         for (i, lane) in lanes.iter_mut().enumerate() {
             let word = u64::from_le_bytes(chunk[i * 8..(i + 1) * 8].try_into().expect("8 bytes"));
             *lane = mix(*lane, word);
