@@ -14,6 +14,7 @@ pub mod features;
 pub mod gate;
 pub mod inventory;
 pub mod io;
+pub mod matrix;
 pub mod native;
 pub mod ownership;
 pub mod plan;

@@ -103,6 +103,11 @@ enum Action {
     },
     /// Run #185 Cargo feature-space partitioning and checked EquivalenceJustification across all canonical feature representatives.
     Features,
+    /// Run real compiled Rust M2 executable verification matrix across dev and release (#346).
+    Matrix {
+        #[arg(long)]
+        work_dir: PathBuf,
+    },
     #[command(hide = true)]
     Projects { scope: Scope },
     #[command(hide = true)]
@@ -268,6 +273,10 @@ pub fn execute(root: &Path, cli: &Args, out: &mut impl Write) -> Result<bool> {
         }
         Action::Features => {
             let report = crate::feature_audit::run_feature_audit(&driver)?;
+            serde_json::to_value(&report).map_err(|e| e.to_string())?
+        }
+        Action::Matrix { work_dir } => {
+            let report = crate::matrix::run_scylla_executable_matrix(&driver, &work_dir)?;
             serde_json::to_value(&report).map_err(|e| e.to_string())?
         }
         Action::Projects { scope } => selection::required_projects(scope.full()),
