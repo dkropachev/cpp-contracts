@@ -15,6 +15,7 @@ import shutil
 from ..shared.schema import canonical_digest
 from .features import _normalize_package_id, _normalize_path, check_artifacts, library_command, resolve_units
 from .inventory import _definition
+from .rlib import workspace_archive_digest
 from .extract import (
     PINNED_NIGHTLY, RustExtractionError, RustToolError, _cargo_metadata, _compiler_inputs,
     _file_sha256, _git_state, _scalar_units, _verify_driver_toolchain_match, ensure_driver_built,
@@ -111,6 +112,49 @@ def _capture(raw, root, target, info):
     }
 
 
+def _external_providers(records, artifacts, info, digests):
+    """Resolve actual imports, including transitive crates invisible in --extern."""
+    def digest(path):
+        if path not in digests:
+            digests[path] = _file_sha256(path)
+        return digests[path]
+
+    providers = {}
+    for key, record in records.items():
+        paths = [Path(p) for p in record.pop("paths")]
+        source = dict(package_id=None, features=None)
+        archives = {}
+        candidates = {artifacts[p] for p in paths if p in artifacts}
+        if len(candidates) == 1:
+            event, manifest, outputs = candidates.pop()
+            artifact = json.loads(event)
+            if artifact["crate"] != record["crate"]:
+                raise RustExtractionError("mismatched provider artifact")
+            source = dict(package_id=artifact["package_id"], features=artifact["features"],
+                          profile=artifact["profile"])
+            # Rustc can consume just the metadata. Bind the archive in the
+            # same Cargo event as well, never a library with a similar name.
+            paths.extend(outputs)
+            if artifact["selected"]:
+                for archive in outputs:
+                    if archive.suffix == ".rlib":
+                        archives[archive] = workspace_archive_digest(archive.read_bytes())
+                if archives:
+                    source["workspace_archives"] = sorted(p.name for p in archives)
+            if source["package_id"].startswith("registry+"):
+                root = manifest.parent
+                sources = [manifest, *(root / "src").rglob("*.rs")]
+                if (root / "build.rs").is_file():
+                    sources.append(root / "build.rs")
+                source["rust_sources"] = canonical_digest(
+                    {str(p.relative_to(root)): digest(p) for p in sources})
+        elif paths and all(p.is_relative_to(info["sysroot"]) for p in paths):
+            source = dict(package_id="sysroot:" + info["raw_version"], features=None)
+        providers[key] = dict(**record, **source, files={
+            p.name: archives[p] if p in archives else digest(p) for p in set(paths)})
+    return providers
+
+
 def _build(root, manifest, targets, profile, features, defaults, env, info, frontend, work, incremental,
            unit_graph, prime_incremental, scalar_roots):
     target = work / "target"
@@ -142,6 +186,7 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, fron
     # Cargo's artifact stream is independent of the wrapper. A cache hit,
     # absent receipt, duplicate build or different package must be visible.
     artifacts = []
+    imports, digests = {}, {}
     libraries = defaultdict(list)
     expected = {t["manifest"]: crate for crate, t in targets.items()}
     selected = defaultdict(list)
@@ -157,6 +202,10 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, fron
             "crate": event["target"]["name"], "kind": kind,
             "features": sorted(event["features"]), "profile": event["profile"],
         })
+        if set(kind) & {"lib", "rlib", "proc-macro", "dylib"}:
+            outputs = tuple(Path(p) for p in event["filenames"])
+            for path in outputs:
+                imports[path] = json.dumps(artifacts[-1]), Path(event["manifest_path"]), outputs
         # An --extern argument can point at .rmeta. For calls with a
         # checked buffer adapter also pin the code in the same Cargo event.
         for filename in event["filenames"]:
@@ -173,6 +222,7 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, fron
     unsafe_impls = []
     invocations, definitions, instances, exports, declarations = {}, {}, {}, [], {}
     dispatch = {}
+    providers = {}
     for path in sorted(work.glob("*.json")):
         raw = json.loads(path.read_text())
         crate = raw["crate_name"]
@@ -184,6 +234,7 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, fron
         invocations[unit] = _capture(raw, root, target, info)
         _classify(raw, invocations[unit], targets[crate]["package"], profile, info, frontend, scalar_roots)
         graph = raw["coverage"]
+        providers[unit] = _external_providers(graph["providers"], imports, info, digests)
         if "CPP_CONTRACTS_RUST_DISPATCH" in env:
             if graph["dispatch"] is None:
                 raise RustExtractionError(f"missing dispatch evidence for {unit}")
@@ -226,7 +277,7 @@ def _build(root, manifest, targets, profile, features, defaults, env, info, fron
                     str(manifest.relative_to(root)) if x == str(manifest) else x for x in command],
         "invocations": invocations, "artifacts": sorted(artifacts, key=canonical_digest),
         "unsafe_impls": sorted(unsafe_impls, key=canonical_digest),
-        "definitions": definitions, "instances": instances,
+        "definitions": definitions, "instances": instances, "providers": providers,
         "reexports": sorted(exports, key=canonical_digest), "declarations": declarations,
     }
     if resolution is not None:

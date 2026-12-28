@@ -314,3 +314,55 @@ context cannot identify a macro used only inside a function expression.
 
 Run `python3 -m unittest tests.test_rust_origins` with the proof tools for
 compiled provider substitutions, alias retargeting and proof controls.
+
+## External function calls
+
+Use `external_index(profile)` from `rust_frontend.external` to recover
+each compiler use behind an external boundary. The group records the
+profile, consumer unit, target definition, provider, artifact digest,
+substitution, instantiated signature and rustc type identity where
+available. The provider table is indexed by unit and stable crate ID.
+It resolves the actual paths seen by rustc to Cargo events, including
+transitive imports. For registry crates the Rust source digest covers
+Cargo.toml, build.rs if present and Rust files under src. It does not
+certify arbitrary build scripts or generated inputs. Sysroot providers
+carry the rustc version and imported file digests. A missing mapping
+cannot authorize a provider rule.
+
+For selected workspace libraries, `workspace_archives` identifies the
+provider digests that account for rustc's temporary object names. Rustc
+can pick a new seven-character suffix on every incremental build. Compare
+the entire archive after replacing only that suffix in a GNU long name
+and the matching length-prefixed name in `lib.rmeta-link`. Keep codegen
+unit names, member order, symbol index, object bytes and all other bytes.
+External archives keep their literal SHA-256. The loaded client also
+retains the literal linker inputs in `link.tar`.
+
+A nonnegative position indexes `boundaries.calls`. A literal callee
+accounts for the call and the corresponding function item. A negative
+position `p` indexes `boundaries.references[-1-p]`, an independent use
+of a function value. A null position denotes an emitted copy. Closures
+without ordinary function signatures, address taking and target dispatch
+still need their own proofs.
+
+`verify_external` checks a selected set of normal, direct Rust calls.
+For each provider declare the permitted compiler targets and type IDs,
+scope, signature, substitution, input and result types, effects, errors,
+panic, unwind and progress. The supported domain is valid inputs,
+no writes to the prior frame, no failure or unwind and finite work.
+Supply an independently expected symbolic result and list every
+transitive premise, including the provider itself. The checker expands
+the typed call tree and rejects a missing dependency or a cycle.
+
+Both kernels check the resulting continuation equations. A premise
+identifies the provider run with a normal return of the declared result
+after finite work. The theorem gives the observed successor, result
+slot, preserved frame, work and expected payload for arbitrary local
+values. Operation tags stand for trusted primitive semantics. A proof
+leaves validity of the live arguments, provider implementation, other
+calls and binary correspondence open. Compare against an independent
+clean compiler capture before reusing evidence.
+
+Run `python3 -m unittest tests.test_rust_external` to exercise a
+same-name replacement, separate address taking, transitive omissions,
+changed effects and an altered kernel equation.
