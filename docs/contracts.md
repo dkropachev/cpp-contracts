@@ -192,8 +192,9 @@ struct record_generated_identity;
 `model name(symbol, ...) -> bool|integer = expression` defines a typed pure
 specification expression. Parameters refer to typed symbols in the enclosing
 type/function scope. Definitions can call previously declared models;
-they cannot call arbitrary source methods. Type models are visible in member
-contracts. `antt name(symbol, ...) -> bool|integer` declares a named AnTT
+they cannot call arbitrary source methods. Non-static member contracts can use
+models from the defining-type block for their own record and profile.
+`antt name(symbol, ...) -> bool|integer` declares a named AnTT
 predicate and an unproved proof obligation; it supplies no trusted axiom.
 
 A source member is callable from specifications only when its own canonical

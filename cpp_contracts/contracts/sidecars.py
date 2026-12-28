@@ -301,7 +301,7 @@ def lint(report, *, library=None):
             for methods in record["methods"].values():
                 for method in methods:
                     method["pure"] = (profile_id, method["target_id"]) in pure
-    seen_types = set()
+    models_by_type = {}
     for identifier, _, _, annotations, block, location in parsed:
         if identifier != "type":
             continue
@@ -309,9 +309,9 @@ def lint(report, *, library=None):
             checked = check_type(annotations, block, location, metadata)
             for item in checked:
                 key = (item["profile_id"], item["type_id"])
-                if key in seen_types:
+                if key in models_by_type:
                     raise ContractError("duplicate canonical type contract")
-                seen_types.add(key)
+                models_by_type[key] = item["models"]
                 type_contracts.append(item)
         except (ContractError, ExpressionError, KeyError, TypeError, ValueError, OSError) as exception:
             position = getattr(exception, "source", None) or location
@@ -323,7 +323,7 @@ def lint(report, *, library=None):
                     type_models = {}
                     self_ = metadata[profile_id]["functions"][identifier]["self"]
                     if self_:
-                        type_models = next((t["models"] for t in type_contracts if t["profile_id"] == profile_id and t["type_id"] == self_.get("id")), {})
+                        type_models = models_by_type.get((profile_id, self_.get("id")), type_models)
                     contracts.append(check_function(identifier, annotations, location, variant, metadata[profile_id], profile_id, type_models))
         except (ContractError, ExpressionError, KeyError, TypeError, ValueError, OSError) as exception:
             position = getattr(exception, "source", None) or location

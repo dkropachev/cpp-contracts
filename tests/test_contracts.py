@@ -931,6 +931,33 @@ void trigger_diagnostics(int level) noexcept { dump_memory_diagnostics(level); }
         passed = lint(report)
         self.assertEqual(passed["status"], "passed", passed["diagnostics"])
 
+    def test_member_models_use_first_type_block_for_each_profile(self):
+        report = self.combined_inventory()
+        scaffold(report)
+        path = self.root / "gate.hh.contracts.hpp"
+        lines = path.read_text().splitlines()
+        index = next(i for i, line in enumerate(lines) if line.startswith("//@ type ")
+                     and json.loads(line.removeprefix("//@ type "))["cpp"] == "seastar::GateHolder")
+        holder = json.loads(lines[index].removeprefix("//@ type "))
+        declaration = lines[index + 1]
+
+        def scoped(profile, model):
+            return ["//@ type " + json.dumps({**holder, "profiles": [profile]}),
+                    f"//@ model {model}(self) -> bool = true", declaration]
+
+        # Leave release without a type block. The duplicate must not replace debug's model.
+        lines[index:index + 2] = (scoped("c++23-debug", "debug_model") + scoped("c++23-dev", "dev_model")
+                                  + scoped("c++23-debug", "replacement"))
+        path.write_text("\n".join(lines) + "\n")
+        result = lint(report)
+        self.assertEqual([(d["code"], d["message"]) for d in result["diagnostics"]],
+                         [("invalid-predicate", "duplicate canonical type contract")])
+        self.assertEqual([(t["profile_id"], list(t["models"])) for t in result["types"] if t["type_id"] == holder["id"]],
+                         [("c++23-debug", ["debug_model"]), ("c++23-dev", ["dev_model"])])
+        getter = self._entry_by_name(report, "c++23-dev", "seastar::GateHolder::get_count")
+        self.assertEqual({c["profile_id"]: list(c["models"]) for c in result["contracts"] if c["target_id"] == getter["id"]},
+                         {"c++23-dev": ["dev_model"], "c++23-debug": ["debug_model"], "c++23-release": []})
+
     def test_profile_scoped_type_blocks_positive_and_negative_controls(self):
         report = self.combined_inventory()
         scaffold(report)
