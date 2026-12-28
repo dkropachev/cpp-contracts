@@ -19,6 +19,7 @@ clap.workspace = true
 contracts-antt.workspace = true
 contracts-boundaries.workspace = true
 contracts-schema.workspace = true
+contracts-sidecar.workspace = true
 contracts-verify.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -8,6 +8,7 @@ pub mod doctor_cmd;
 pub mod init;
 pub mod mutate_cmd;
 pub mod report_cmd;
+pub mod sidecar_cmd;
 pub mod verify_cmd;
 
 use clap::Parser;
@@ -116,10 +117,12 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
         }
         Commands::Doctor(args) => doctor_cmd::run(cli, args, out, err),
 
-        // Wave 2–6 planned command stubs
-        Commands::Scaffold(_) => stub_command("scaffold", 2, 293, err),
-        Commands::Backlog(_) => stub_command("backlog", 2, 293, err),
-        Commands::Lint(_) => stub_command("lint", 2, 293, err),
+        // Wave 2 live sidecar commands (#293)
+        Commands::Scaffold(args) => sidecar_cmd::run_scaffold(cli, args, out, err),
+        Commands::Backlog(args) => sidecar_cmd::run_backlog(cli, args, out, err),
+        Commands::Lint(args) => sidecar_cmd::run_lint(cli, args, out, err),
+
+        // Wave 3–6 planned command stubs
         Commands::Inventory(_) => stub_command("inventory", 3, 294, err),
         Commands::Check(_) => stub_command("check", 3, 294, err),
         Commands::Verify(args) => verify_cmd::run(cli, args, out, err),

@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/contracts-schema",
     "crates/contracts-boundaries",
+    "crates/contracts-sidecar",
     "crates/contracts-antt",
     "crates/contracts-verify",
     "crates/contracts-cli",
@@ -23,6 +24,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
 libc = "0.2"
+rayon = "1"
 regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -32,6 +34,7 @@ thiserror = "2"
 toml = "1"
 contracts-schema = { path = "crates/contracts-schema" }
 contracts-boundaries = { path = "crates/contracts-boundaries" }
+contracts-sidecar = { path = "crates/contracts-sidecar" }
 contracts-antt = { path = "crates/contracts-antt" }
 contracts-verify = { path = "crates/contracts-verify" }
 contracts-cli = { path = "crates/contracts-cli" }

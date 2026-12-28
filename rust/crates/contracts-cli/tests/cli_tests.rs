@@ -905,3 +905,192 @@ exit 0
     ]);
     assert_eq!(soc, ExitCode::ToolOrIntegrityError, "err={soerr}");
 }
+
+#[test]
+fn wave2_cli_backlog_lint_and_scaffold_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let root_s = root.to_str().unwrap();
+
+    fs::create_dir_all(root.join("include/demo")).unwrap();
+    let header = root.join("include/demo/calc.hh");
+    fs::write(&header, "namespace demo { int inc(int x); void bad_fn(int x); }\n").unwrap();
+
+    let inv_path = root.join("inventory.json");
+    let inv = json!({
+        "schema_version": 1,
+        "kind": "source-inventory",
+        "toolchain": { "lock_fingerprint": "a".repeat(64) },
+        "scope": { "exclude_prefixes": [] },
+        "profiles": [{
+            "id": "c++23-dev",
+            "status": "inventoried",
+            "input_fingerprint": "b".repeat(64),
+            "functions": [
+                {
+                    "id": "clang:1111111111111111111111111111111111111111111111111111111111111111",
+                    "qualified_name": "demo::inc",
+                    "canonical_signature": "int (int) noexcept",
+                    "kind": "FunctionDecl",
+                    "result_type": "int",
+                    "contexts": [],
+                    "parameters": [{ "name": "x", "type": "int", "canonical_type": "int" }],
+                    "qualifiers": { "const": false, "static": false, "exception_specification": 4, "ref": "none" },
+                    "template_context": [],
+                    "template_parameters": [],
+                    "owner": { "file": "include/demo/calc.hh", "line": 1, "column": 18, "offset": 17 },
+                    "ownership": "definition",
+                    "source_fingerprint": "c".repeat(64),
+                    "dependency_fingerprint": "d".repeat(64)
+                }
+            ]
+        }]
+    });
+    fs::write(&inv_path, serde_json::to_string_pretty(&inv).unwrap()).unwrap();
+
+    // 1. `contracts scaffold --from-inventory ... --check` detects drift (exit 1)
+    let (sc_chk1, sc_out1, sc_err1) = run_args(&[
+        "contracts",
+        "--root",
+        root_s,
+        "scaffold",
+        "--from-inventory",
+        inv_path.to_str().unwrap(),
+        "--check",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(sc_chk1, ExitCode::GateFailed, "out={sc_out1}\nerr={sc_err1}");
+    let sc_j1: Value = serde_json::from_str(&sc_out1).unwrap();
+    assert_eq!(sc_j1["out_of_date"], true);
+
+    // 2. `contracts scaffold --from-inventory ...` applies cleanly (exit 0)
+    let (sc_apply, sc_aout, sc_aerr) = run_args(&[
+        "contracts",
+        "--root",
+        root_s,
+        "scaffold",
+        "--from-inventory",
+        inv_path.to_str().unwrap(),
+    ]);
+    assert_eq!(sc_apply, ExitCode::Pass, "out={sc_aout}\nerr={sc_aerr}");
+    assert!(root.join("include/demo/calc.hh.contracts.hpp").is_file());
+
+    // 3. Re-running `--check` now passes (exit 0)
+    let (sc_chk2, sc_out2, sc_err2) = run_args(&[
+        "contracts",
+        "--root",
+        root_s,
+        "scaffold",
+        "--from-inventory",
+        inv_path.to_str().unwrap(),
+        "--check",
+    ]);
+    assert_eq!(sc_chk2, ExitCode::Pass, "out={sc_out2}\nerr={sc_err2}");
+
+    // 4. `contracts backlog` reports ready=0, pending=1, proved=0, proof_status=unproved
+    let (bk_code, bk_out, bk_err) = run_args(&[
+        "contracts",
+        "--root",
+        root_s,
+        "backlog",
+        "--by-subsystem",
+        "--pending",
+        "--format",
+        "json",
+    ]);
+    assert_eq!(bk_code, ExitCode::Pass, "err={bk_err}");
+    let bk_j: Value = serde_json::from_str(&bk_out).unwrap();
+    assert_eq!(bk_j["ready"], 0);
+    assert_eq!(bk_j["pending"], 1);
+    assert_eq!(bk_j["proved"], 0);
+    assert_eq!(bk_j["proof_status"], "unproved");
+
+    // `--fail-on-pending` exits 1 while pending > 0
+    let (bk_fail, _, _) = run_args(&[
+        "contracts",
+        "--root",
+        root_s,
+        "backlog",
+        "--fail-on-pending",
+    ]);
+    assert_eq!(bk_fail, ExitCode::GateFailed);
+
+    // 5. `contracts lint --fail-on-pending` fails with exit 1 on pending target
+    let (l_pend, _, _) = run_args(&[
+        "contracts",
+        "--root",
+        root_s,
+        "lint",
+        "--fail-on-pending",
+    ]);
+    assert_eq!(l_pend, ExitCode::GateFailed);
+
+    // 6. Edit sidecar to inject a boilerplate + noexcept-throws violation and verify all 4 lint formats!
+    let sc_path = root.join("include/demo/calc.hh.contracts.hpp");
+    let orig = fs::read_to_string(&sc_path).unwrap();
+    let broken = orig.replace(
+        "//@ status pending\n",
+        "//@ status ready\n//@ antt state_well_formed(x) -> bool\n//@ requires true\n//@ ensures state_well_formed(x)\n//@ throws true\n//@ modifies nothing\n",
+    );
+    fs::write(&sc_path, &broken).unwrap();
+
+    for fmt in ["human", "json", "markdown", "sarif"] {
+        let (l_code, l_out, l_err) = run_args(&[
+            "contracts",
+            "--root",
+            root_s,
+            "lint",
+            "--format",
+            fmt,
+        ]);
+        assert_eq!(l_code, ExitCode::GateFailed, "fmt={fmt}\nout={l_out}\nerr={l_err}");
+        if fmt == "sarif" {
+            let sarif: Value = serde_json::from_str(&l_out).unwrap();
+            assert_eq!(sarif["version"], "2.1.0");
+            let results = sarif["runs"][0]["results"].as_array().unwrap();
+            assert!(
+                results.iter().any(|r| r["ruleId"] == "hygiene/boilerplate-predicate"),
+                "sarif={l_out}"
+            );
+            assert!(
+                results.iter().any(|r| r["ruleId"] == "hygiene/dtor-noexcept-throws"),
+                "sarif={l_out}"
+            );
+        } else if fmt == "json" {
+            let j: Value = serde_json::from_str(&l_out).unwrap();
+            assert_eq!(j["status"], "failed");
+            assert_eq!(j["proof_status"], "unproved");
+        } else {
+            assert!(l_out.contains("hygiene/boilerplate-predicate"), "fmt={fmt}\nout={l_out}");
+        }
+    }
+
+    // 7. Fix contract cleanly -> `contracts lint --strict-hygiene --fail-on-pending` passes (exit 0)!
+    let clean = orig.replace(
+        "//@ status pending\n",
+        "//@ status ready\n//@ pure\n//@ requires x < 2147483647\n//@ ensures result == x + 1\n//@ throws false\n//@ modifies nothing\n",
+    );
+    fs::write(&sc_path, &clean).unwrap();
+    let (l_ok, l_ok_out, l_ok_err) = run_args(&[
+        "contracts",
+        "--root",
+        root_s,
+        "lint",
+        "--strict-hygiene",
+        "--fail-on-pending",
+    ]);
+    assert_eq!(l_ok, ExitCode::Pass, "out={l_ok_out}\nerr={l_ok_err}");
+    assert!(l_ok_out.contains("Lint PASSED"));
+
+    // 8. Orphan sidecar causes exit 2 (integrity error) in both backlog and lint!
+    fs::write(
+        root.join("include/demo/orphan.hh.contracts.hpp"),
+        "// orphan\n#pragma once\nnamespace cpp_contract_sidecars {\n}\n",
+    )
+    .unwrap();
+    let (l_orphan, _, l_orphan_err) = run_args(&["contracts", "--root", root_s, "lint"]);
+    assert_eq!(l_orphan, ExitCode::ToolOrIntegrityError, "err={l_orphan_err}");
+    let (b_orphan, _, b_orphan_err) = run_args(&["contracts", "--root", root_s, "backlog"]);
+    assert_eq!(b_orphan, ExitCode::ToolOrIntegrityError, "err={b_orphan_err}");
+}
