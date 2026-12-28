@@ -1,0 +1,25 @@
+-- Values are opaque, typed observations. A tag identifies a constructor or
+-- an assumed primitive operation. The shared frame excludes the result slot.
+from Prim.Native.Nat use ℕ
+
+pub data Value : Type 0 where
+  word : ℕ → Value
+  empty : Value
+  pair : Value → Value → Value
+  build : ℕ → Value → Value
+
+pub data Run : Type 0 where
+  returns : ℕ → ℕ → Value → Run
+  fails unwinds panics waits : Run
+
+pub data Step : Type 0 where
+  advanced : ℕ → ℕ → ℕ → ℕ → Value → Step
+  error cleanup abort pending : Step
+
+-- Normal target, destination, pre-existing state, finite work, payload.
+abbrev pub resume : ℕ → ℕ → Run → Step
+resume pc dst (returns state work value) = advanced pc dst state work value
+resume _ _ fails = error
+resume _ _ unwinds = cleanup
+resume _ _ panics = abort
+resume _ _ waits = pending

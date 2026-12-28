@@ -1,0 +1,19 @@
+[package]
+name = "contracts-antt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Fail-closed dual-kernel AnTT runner, constructive seplogic subset isolator, .oantt inspector, and SHA-256 pinned .antt library packager"
+
+[dependencies]
+contracts-schema.workspace = true
+hex.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

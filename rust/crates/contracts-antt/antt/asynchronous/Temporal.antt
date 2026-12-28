@@ -1,0 +1,45 @@
+-- A trace has an observation at every natural time. No uniform waiting
+-- bound is imposed. Each eventuality contains a finite witness of its own.
+from Prim.Native.Nat use ℕ, zero, suc
+from std.Bool use true, false
+from std.Path use ◌≡◌
+
+pub data Eventually (P : ℕ → Type 0) : ℕ → Type 0 where
+  now : {t : ℕ} → P t → Eventually P t
+  later : {t : ℕ} → Eventually P (suc t) → Eventually P t
+
+abbrev pub Leads : (ℕ → Type 0) → (ℕ → Type 0) → Type 0
+Leads P Q = (t : ℕ) → P t → Eventually Q t
+
+pub chain : {P Q : ℕ → Type 0} → Leads P Q → (t : ℕ) → Eventually P t → Eventually Q t
+chain step t (now p) = step t p
+chain step t (later p) = later (chain step (suc t) p)
+
+pub compose : {P Q R : ℕ → Type 0} → Leads P Q → Leads Q R → Leads P R
+compose first second t p = chain second t (first t p)
+
+-- Stronger than checking a fixed number of stalled ticks.
+pub absent : {P : ℕ → Type 0} → ((t : ℕ) → P t → false ≡ true) →
+  (t : ℕ) → Eventually P t → false ≡ true
+absent blocked t (now p) = blocked t p
+absent blocked t (later p) = absent blocked (suc t) p
+
+-- One rank decrease may take arbitrarily many scheduler steps. Zero
+-- denotes terminal work. The same argument applies to every finite rank.
+pub descend : (work : ℕ → ℕ → Type 0) →
+  ((n : ℕ) → Leads (work (suc n)) (work n)) →
+  (n : ℕ) → Leads (work n) (work zero)
+descend work decrease zero t state = now state
+descend work decrease (suc n) t state = compose (decrease n) (descend work decrease n) t state
+
+pub data Choice (P Q : ℕ → Type 0) (t : ℕ) : Type 0 where
+  first : P t → Choice P Q t
+  second : Q t → Choice P Q t
+
+pub cases : {P Q R : ℕ → Type 0} → Leads P R → Leads Q R → Leads (Choice P Q) R
+cases left right t (first p) = left t p
+cases left right t (second q) = right t q
+
+pub propagate : {P Q : ℕ → Type 0} → Leads P Q →
+  ((t : ℕ) → Q t → false ≡ true) → (t : ℕ) → P t → false ≡ true
+propagate step blocked t p = absent blocked t (step t p)
