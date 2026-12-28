@@ -88,6 +88,19 @@ enum Action {
     Paging,
     /// Run real dual-kernel AnTT verification across all 39 embedded Scylla .antt models.
     AnttSuite,
+    /// Run live rustc_driver 2-profile workspace coverage, 100% obligation classification, and Rust domain AnTT verification.
+    Coverage {
+        #[arg(long)]
+        verifier: PathBuf,
+        #[arg(long)]
+        driver_bin: Option<PathBuf>,
+        #[arg(long)]
+        coverage_json: Option<PathBuf>,
+        #[arg(long)]
+        skip_antt_domains: bool,
+        #[arg(long)]
+        allow_dirty: bool,
+    },
     #[command(hide = true)]
     Projects { scope: Scope },
     #[command(hide = true)]
@@ -232,6 +245,23 @@ pub fn execute(root: &Path, cli: &Args, out: &mut impl Write) -> Result<bool> {
         }
         Action::AnttSuite => {
             let report = crate::antt_suite::run_all_scylla_antt_models()?;
+            serde_json::to_value(&report).map_err(|e| e.to_string())?
+        }
+        Action::Coverage {
+            verifier,
+            driver_bin,
+            coverage_json,
+            skip_antt_domains,
+            allow_dirty,
+        } => {
+            let opts = crate::workspace_audit::WorkspaceAuditOptions {
+                driver_binary: driver_bin.as_deref().map(absolute).transpose()?,
+                coverage_json: coverage_json.as_deref().map(absolute).transpose()?,
+                run_antt_domains: !skip_antt_domains,
+                allow_dirty,
+            };
+            let report =
+                crate::workspace_audit::run_workspace_audit(&driver, &absolute(&verifier)?, &opts)?;
             serde_json::to_value(&report).map_err(|e| e.to_string())?
         }
         Action::Projects { scope } => selection::required_projects(scope.full()),

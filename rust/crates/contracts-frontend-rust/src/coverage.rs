@@ -1652,8 +1652,28 @@ fn run_single_coverage_profile(
                         full.display()
                     )));
                 }
+                let hash_path = if fs::symlink_metadata(&full)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    let canonical = fs::canonicalize(&full).map_err(|source| {
+                        RustFrontendError::Io {
+                            path: full.clone(),
+                            source,
+                        }
+                    })?;
+                    if !canonical.starts_with(root) {
+                        return Err(RustFrontendError::Coverage(format!(
+                            "rustc source symlink `{}` escapes workspace root",
+                            full.display()
+                        )));
+                    }
+                    canonical
+                } else {
+                    full.clone()
+                };
                 let norm = normalize_path(&full.to_string_lossy(), &prefixes);
-                inputs.insert(norm, sha256_file(&full)?);
+                inputs.insert(norm, sha256_file(&hash_path)?);
             }
         }
 
