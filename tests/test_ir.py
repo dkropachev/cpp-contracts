@@ -224,6 +224,49 @@ class IRTests(unittest.TestCase):
         selected = profile or self.report["profiles"][0]
         return execute(self.report, selected["id"], self.functions(selected)[name]["id"], list(arguments), **options)
 
+    def test_operator_and_evaluation_checks_are_specific_to_the_operation(self):
+        for name, op, field, invalid, message in (
+            ("conditional", "unary", "operator", "*", "invalid IR operator"),
+            ("plus_one", "binary", "operator", [], "invalid IR operator"),
+            ("branch_loop", "assign", "operator", "+", "invalid IR operator"),
+            ("plus_one", "binary", "evaluation", "pure-arguments", "invalid evaluation order"),
+            ("branch_loop", "assign", "evaluation", "pure-operands", "invalid evaluation order"),
+            ("internal_call", "call", "evaluation", "right-before-left", "invalid evaluation order"),
+        ):
+            with self.subTest(op=op, field=field):
+                function = copy.deepcopy(self.functions()[name])
+                profile = {**self.report["profiles"][0], "functions": [function]}
+                node = next(node for node in walk_nodes(function["body"]) if node["op"] == op)
+                node[field] = invalid
+                with self.assertRaisesRegex(IRError, message):
+                    validate({**self.report, "profiles": [profile]})
+
+    def test_extension_child_keeps_scalar_checks_in_order_on_revalidation(self):
+        function = copy.deepcopy(self.functions()["plus_one"])
+        profile = {**self.report["profiles"][0], "functions": [function]}
+        report = {**self.report, "profiles": [profile]}
+        binary = function["body"]["statements"][0]["value"]
+        function["body"] = {"id": "wrapper", "op": "wrapper", "child": binary,
+                            "source": binary["source"], "type": {"kind": "void"}}
+        fields = {**NODE_FIELDS, "wrapper": {"child"}}
+        validate(report, node_fields=fields)
+        with self.assertRaisesRegex(IRError, "invalid fields for IR node wrapper"):
+            validate(report)
+
+        binary.update(operator="=", evaluation="pure-arguments")
+        binary["right"]["id"] = binary["left"]["id"]
+        with self.assertRaisesRegex(IRError, "invalid IR operator"):
+            validate(report, node_fields=fields)
+        binary["operator"] = "+"
+        with self.assertRaisesRegex(IRError, "invalid evaluation order"):
+            validate(report, node_fields=fields)
+        binary["evaluation"] = "pure-operands"
+        with self.assertRaisesRegex(IRError, "invalid or duplicate node identity"):
+            validate(report, node_fields=fields)
+        binary["right"] = binary["left"]["place"]
+        with self.assertRaisesRegex(IRError, "invalid operation for IR expression"):
+            validate(report, node_fields=fields)
+
     def test_source_revision_profiles_and_inventory_identities(self):
         self.assertEqual(self.report["source_revision"], self.revision)
         self.assertFalse(self.report["source_dirty"])
@@ -330,49 +373,6 @@ class IRTests(unittest.TestCase):
             variables[1]["id"] = variables[0]["id"]
             with self.assertRaisesRegex(IRError, "duplicate variable declaration"):
                 validate(damaged)
-
-    def test_operator_and_evaluation_checks_are_specific_to_the_operation(self):
-        for name, op, field, invalid, message in (
-            ("conditional", "unary", "operator", "*", "invalid IR operator"),
-            ("plus_one", "binary", "operator", [], "invalid IR operator"),
-            ("branch_loop", "assign", "operator", "+", "invalid IR operator"),
-            ("plus_one", "binary", "evaluation", "pure-arguments", "invalid evaluation order"),
-            ("branch_loop", "assign", "evaluation", "pure-operands", "invalid evaluation order"),
-            ("internal_call", "call", "evaluation", "right-before-left", "invalid evaluation order"),
-        ):
-            with self.subTest(op=op, field=field):
-                function = copy.deepcopy(self.functions()[name])
-                profile = {**self.report["profiles"][0], "functions": [function]}
-                node = next(node for node in walk_nodes(function["body"]) if node["op"] == op)
-                node[field] = invalid
-                with self.assertRaisesRegex(IRError, message):
-                    validate({**self.report, "profiles": [profile]})
-
-    def test_extension_child_keeps_scalar_checks_in_order_on_revalidation(self):
-        function = copy.deepcopy(self.functions()["plus_one"])
-        profile = {**self.report["profiles"][0], "functions": [function]}
-        report = {**self.report, "profiles": [profile]}
-        binary = function["body"]["statements"][0]["value"]
-        function["body"] = {"id": "wrapper", "op": "wrapper", "child": binary,
-                            "source": binary["source"], "type": {"kind": "void"}}
-        fields = {**NODE_FIELDS, "wrapper": {"child"}}
-        validate(report, node_fields=fields)
-        with self.assertRaisesRegex(IRError, "invalid fields for IR node wrapper"):
-            validate(report)
-
-        binary.update(operator="=", evaluation="pure-arguments")
-        binary["right"]["id"] = binary["left"]["id"]
-        with self.assertRaisesRegex(IRError, "invalid IR operator"):
-            validate(report, node_fields=fields)
-        binary["operator"] = "+"
-        with self.assertRaisesRegex(IRError, "invalid evaluation order"):
-            validate(report, node_fields=fields)
-        binary["evaluation"] = "pure-operands"
-        with self.assertRaisesRegex(IRError, "invalid or duplicate node identity"):
-            validate(report, node_fields=fields)
-        binary["right"] = binary["left"]["place"]
-        with self.assertRaisesRegex(IRError, "invalid operation for IR expression"):
-            validate(report, node_fields=fields)
 
     def test_explicit_machine_domains_and_overflow_guards(self):
         functions = self.functions()
