@@ -130,9 +130,18 @@ class Machine:
         if operator in {"==", "!=", "<", "<=", ">", ">="}:
             for value in (left, right):
                 self.pointer_value(value, node)
-            return int({"==": lambda: left == right, "!=": lambda: left != right,
-                        "<": lambda: left < right, "<=": lambda: left <= right,
-                        ">": lambda: left > right, ">=": lambda: left >= right}[operator]())
+            if operator == "==":
+                return int(left == right)
+            if operator == "!=":
+                return int(left != right)
+            if operator == "<":
+                return int(left < right)
+            if operator == "<=":
+                return int(left <= right)
+            if operator == ">":
+                return int(left > right)
+            if operator == ">=":
+                return int(left >= right)
         if operator in {"/", "%"}:
             if right == 0:
                 self.undefined(node, "division by zero")
@@ -144,9 +153,20 @@ class Machine:
             if right < 0 or right >= type_["bits"]:
                 self.undefined(node, "shift count outside promoted left width")
             value = left << right if operator == "<<" else left >> right
+        elif operator == "+":
+            value = left + right
+        elif operator == "-":
+            value = left - right
+        elif operator == "*":
+            value = left * right
+        elif operator == "&":
+            value = left & right
+        elif operator == "|":
+            value = left | right
+        elif operator == "^":
+            value = left ^ right
         else:
-            value = {"+": lambda: left + right, "-": lambda: left - right, "*": lambda: left * right,
-                     "&": lambda: left & right, "|": lambda: left | right, "^": lambda: left ^ right}[operator]()
+            raise KeyError(operator)
         return self.integral(value, type_, node, overflow=operator in {"+", "-", "*"})
 
     def place(self, node):
@@ -185,12 +205,19 @@ class Machine:
             return self.integral(value, node["type"], node)
         if op == "unary":
             value = self.expression(node["operand"])
-            if node["operator"] == "!":
+            operator = node["operator"]
+            if operator == "!":
                 return int(not self.truth(value, node))
-            if node["operator"] == "+" and node["type"]["kind"] == "pointer":
-                return self.pointer_value(value, node)
-            result = {"+": lambda: value, "-": lambda: -value, "~": lambda: ~value}[node["operator"]]()
-            return self.integral(result, node["type"], node, overflow=node["operator"] == "-")
+            if operator == "+":
+                if node["type"]["kind"] == "pointer":
+                    return self.pointer_value(value, node)
+            elif operator == "-":
+                value = -value
+            elif operator == "~":
+                value = ~value
+            else:
+                raise KeyError(operator)
+            return self.integral(value, node["type"], node, overflow=operator == "-")
         if op == "binary":
             left = self.expression(node["left"])
             operator = node["operator"]

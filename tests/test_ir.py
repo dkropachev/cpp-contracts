@@ -331,6 +331,51 @@ class IRTests(unittest.TestCase):
             with self.assertRaisesRegex(IRError, "duplicate variable declaration"):
                 validate(damaged)
 
+    def test_comparisons_return_integer_truth_values(self):
+        comparisons = {"eq": ("==", [0, 1, 0]), "ne": ("!=", [1, 0, 1]),
+                       "lt": ("<", [1, 0, 0]), "le": ("<=", [1, 1, 0]),
+                       "gt": (">", [0, 0, 1]), "ge": (">=", [0, 1, 1])}
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepare(root)
+            (root / "src/cases.cc").write_text("".join(
+                f"bool {name}(int x, int y) {{ return x {operator} y; }}\n"
+                for name, (operator, _) in comparisons.items()))
+            report = extract(root, selected_profiles=["c++23-dev"])
+            functions = self.functions(report["profiles"][0])
+            for name, (operator, expected) in comparisons.items():
+                for x, value in zip((-1, 0, 1), expected):
+                    with self.subTest(operator=operator, x=x):
+                        trace = execute(report, "c++23-dev", functions[name]["id"], [x, 0])
+                        self.assertEqual(trace["outcome"], {"kind": "normal", "value": value})
+                        self.assertIs(type(trace["outcome"]["value"]), int)
+
+    def test_compound_updates_and_numeric_unary_operators(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            prepare(root)
+            (root / "src/cases.cc").write_text("""
+unsigned update(unsigned x, unsigned y) {
+    x += y;
+    x -= y;
+    x *= y;
+    x &= ~y;
+    x |= +y;
+    x ^= y;
+    return -x;
+}
+int negate(int x) { return -x; }
+""")
+            report = extract(root, selected_profiles=["c++23-dev"])
+            functions = self.functions(report["profiles"][0])
+            trace = execute(report, "c++23-dev", functions["update"]["id"], [6, 3])
+            self.assertEqual([event["value"] for event in trace["trace"] if event["event"] == "store"],
+                             [9, 6, 18, 16, 19, 16])
+            self.assertEqual(trace["outcome"], {"kind": "normal", "value": 2**32 - 16})
+            overflow = execute(report, "c++23-dev", functions["negate"]["id"], [-2**31])["outcome"]
+            self.assertEqual(overflow["kind"], "undefined")
+            self.assertEqual(overflow["reason"], "signed arithmetic overflow")
+
     def test_explicit_machine_domains_and_overflow_guards(self):
         functions = self.functions()
         signed = next(node for node in walk_nodes(functions["plus_one"]["body"]) if node["op"] == "binary")
