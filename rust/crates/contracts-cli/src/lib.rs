@@ -113,6 +113,23 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
             report_cmd::run(cli, args, fmt, out, err)
         }
         Commands::Doctor(args) => doctor_cmd::run(cli, args, out, err),
+        #[cfg(target_os = "linux")]
+        Commands::Scylla(args) => {
+            if cli.config.is_some() || cli.output.is_some() || cli.container == container::ContainerMode::Always {
+                let _ = writeln!(err, "Scylla jobs use contracts.toml and build/ under --root. Start proof jobs inside the pinned image.");
+                return ExitCode::ToolOrIntegrityError;
+            }
+            let result = resolve_root(cli)
+                .and_then(|root| contracts_scylla::cli::execute(&root, args, out));
+            match result {
+                Ok(true) => ExitCode::Pass,
+                Ok(false) => ExitCode::GateFailed,
+                Err(message) => {
+                    let _ = writeln!(err, "{message}");
+                    ExitCode::ToolOrIntegrityError
+                }
+            }
+        }
 
         // Wave 2–6 planned command stubs
         Commands::Scaffold(_) => stub_command("scaffold", 2, 293, err),

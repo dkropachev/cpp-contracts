@@ -83,6 +83,10 @@ pub enum Commands {
     /// Diagnose contracts.toml, host toolchain versions, and container delegation
     Doctor(DoctorArgs),
 
+    /// Run or gate the Scylla Rust driver contract suites.
+    #[cfg(target_os = "linux")]
+    Scylla(contracts_scylla::cli::Args),
+
     /// Extract durable multi-profile C++/Rust function inventory (Wave 3, #294)
     Inventory(InventoryArgs),
 

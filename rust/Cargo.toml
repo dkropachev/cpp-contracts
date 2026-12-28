@@ -4,6 +4,7 @@ members = [
     "crates/contracts-schema",
     "crates/contracts-boundaries",
     "crates/contracts-cli",
+    "crates/contracts-scylla",
     "cargo-contracts",
     "contracts-macros",
 ]
@@ -31,3 +32,4 @@ toml = "1"
 contracts-schema = { path = "crates/contracts-schema" }
 contracts-boundaries = { path = "crates/contracts-boundaries" }
 contracts-cli = { path = "crates/contracts-cli" }
+contracts-scylla = { path = "crates/contracts-scylla" }

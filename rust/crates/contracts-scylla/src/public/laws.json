@@ -1,0 +1,2349 @@
+{
+  "state": {
+    "admission": "Admit while open and release once on exit or transfer ownership to a child. Closure is monotone.",
+    "attempts": "Reserve before dispatch. Match reply to generation or orphan it pending retirement.",
+    "wire": "Only exchanges required by the selected operation, its retries, speculation, setup and negotiated follow-up.",
+    "connections": "Acquire usable handles from live pools or establish, replace and close connections during lifecycle changes.",
+    "workers": "Start owned work with a cancellation path. On teardown signal stop before awaiting exit.",
+    "observers": "Emit matching events, warnings and statistics. Preserve request and attempt correlation.",
+    "metadata": "Publish only coherent snapshots. Readers holding an earlier snapshot can continue to use it.",
+    "keyspace": "Only an admitted switch or initial selection stores a name. Store before validation. Failure or drop after the store does not undo it. Server acceptance is per connection.",
+    "cache": "Insert only successful preparations for matching keys. Eviction never revokes a borrowed handle.",
+    "pager": "Advance only after delivered rows or an exhausted page. Preserve continuation order.",
+    "settings": "Change only the indicated settings and their implied options.",
+    "statements": "Keep the old ordered prefix and append the indicated statement.",
+    "profile": "Replace a shared profile as one snapshot.",
+    "policy": "Advance only the affected policy's local state.",
+    "callbacks": "Permit effects of the declared hooks and supplied trait implementations within their own frames.",
+    "formatter": "Append rendered output to the supplied sink.",
+    "receiver": "Replace the receiver by the value specified in the result clause.",
+    "hasher": "Extend only the supplied hash state with the indicated input.",
+    "cursor": "Advance the source cursor through the consumed prefix only.",
+    "buffer": "Update the output at its writer position or a specifically designated field.",
+    "authentication": "Advance only the selected authentication or TLS exchange.",
+    "compiler": "Emit the generated tokens or diagnostics.",
+    "wake": "Notify a registered waiter about a published state change.",
+    "transport": "Read framed bytes in stream order.",
+    "timer": "Arm and release a timer for the indicated deadline.",
+    "clock": "Sample the clock.",
+    "rng": "Draw from the selected generator.",
+    "dns": "Resolve the supplied contact names."
+  },
+  "progress": {
+    "local": "Normal execution, available memory, finite inputs for exhaustive traversal and terminating destructors.",
+    "callbacks": "Invoked implementations honor their trait contracts, return and do not introduce a wait cycle.",
+    "scheduling": "A live caller polls initially and after delivered wakes. Polls yield or return. Enabled tasks and locks receive service.",
+    "transport": "Required bytes or detected failure arrive. Pending writes and flushes progress or fail.",
+    "attempts": "Finite plan, retry and speculation work. Reservation, allocation and queueing finish or fail. Each required attempt resolves or is cancelled.",
+    "timeout": "On timed paths a representable deadline, serviced timer and cooperative polling can replace peer resolution within the timed region only.",
+    "cache": "The publication mutex and shard locks receive service. Hash and map operations finish.",
+    "pager": "Consumers and page producers receive service. Exhaustion requires a finite continuation chain.",
+    "drain": "All previously admitted operations finish or drop.",
+    "workers": "Signalled workers run and their cleanup finishes.",
+    "dns": "Name service returns addresses or an error.",
+    "clock": "Clock samples are available and any wait for time or timer service makes progress.",
+    "rng": "The random source and rejection sampling eventually supply an admissible choice."
+  },
+  "laws": [
+    {
+      "families": "Session",
+      "methods": "query_unpaged execute_unpaged execute_bound_unpaged",
+      "law": {
+        "result": "Use the text for query, the prepared ID for execute and prebound bytes for execute_bound. Preserve value order and effective options. On a completed response return one unpaged QueryResult with the winning response metadata. Reject unexpected continuation. If the selected retry policy returns IgnoreWriteError, return a synthesized Void result with that attempt's coordinator, no tracing ID, no warnings and no continuation. This success does not establish that the server applied the write. On a SET_KEYSPACE response, record the returned name before validation and propagate the switch case-sensitively. The local change survives switch failure or cancellation.",
+        "writes": "admission attempts wire observers metadata rng keyspace",
+        "failure": "Report admission or input failure before dispatch, otherwise preserve the selected failing stage and its cause. An exhausted attempt budget preserves the last failure. The outer duration and the inner runner timeout each apply until their own scope ends. A lost response leaves the server effect unknown."
+      }
+    },
+    {
+      "families": "CachingSession",
+      "methods": "query_unpaged execute_unpaged execute_bound_unpaged",
+      "law": {
+        "result": "Use the text for query, the prepared ID for execute and prebound bytes for execute_bound. Preserve value order and effective options. Resolve exact text in the active keyspace generation, preparing on miss. Cache insertions or eviction may outlive this call. On a completed response return one unpaged QueryResult with the winning response metadata. Reject unexpected continuation. If the selected retry policy returns IgnoreWriteError, return a synthesized Void result with that attempt's coordinator, no tracing ID, no warnings and no continuation. This success does not establish that the server applied the write. On a SET_KEYSPACE response, record the returned name before validation and propagate the switch case-sensitively. The local change survives switch failure or cancellation.",
+        "writes": "admission attempts wire observers metadata rng cache keyspace",
+        "failure": "Report admission or input failure before dispatch, otherwise preserve the selected failing stage and its cause. An exhausted attempt budget preserves the last failure. The outer duration and the inner runner timeout each apply until their own scope ends. A lost response leaves the server effect unknown."
+      }
+    },
+    {
+      "families": "Session",
+      "methods": "query_single_page execute_single_page execute_bound_single_page",
+      "law": {
+        "result": "Use the text for query, the prepared ID for execute and prebound bytes for execute_bound. Preserve value order and effective options. Start or resume exactly at the supplied state. Return the page and the peer's continuation or Finished. If the selected retry policy returns IgnoreWriteError, return a synthesized Void result with that attempt's coordinator, no tracing ID, no warnings and no continuation. This success does not establish that the server applied the write. On a SET_KEYSPACE response, record the returned name before validation and propagate the switch case-sensitively. The local change survives switch failure or cancellation.",
+        "writes": "admission attempts wire observers metadata rng keyspace",
+        "requires": "A resumed state belongs to the same statement and values.",
+        "failure": "Report admission or input failure before dispatch, otherwise preserve the selected failing stage and its cause. An exhausted attempt budget preserves the last failure. The outer duration and the inner runner timeout each apply until their own scope ends. A lost response leaves the server effect unknown."
+      }
+    },
+    {
+      "families": "CachingSession",
+      "methods": "query_single_page execute_single_page execute_bound_single_page",
+      "law": {
+        "result": "Use the text for query, the prepared ID for execute and prebound bytes for execute_bound. Preserve value order and effective options. Resolve exact text in the active keyspace generation, preparing on miss. Cache insertions or eviction may outlive this call. Start or resume exactly at the supplied state. Return the page and the peer's continuation or Finished. If the selected retry policy returns IgnoreWriteError, return a synthesized Void result with that attempt's coordinator, no tracing ID, no warnings and no continuation. This success does not establish that the server applied the write. On a SET_KEYSPACE response, record the returned name before validation and propagate the switch case-sensitively. The local change survives switch failure or cancellation.",
+        "writes": "admission attempts wire observers metadata rng cache keyspace",
+        "requires": "A resumed state belongs to the same statement and values.",
+        "failure": "Report admission or input failure before dispatch, otherwise preserve the selected failing stage and its cause. An exhausted attempt budget preserves the last failure. The outer duration and the inner runner timeout each apply until their own scope ends. A lost response leaves the server effect unknown."
+      }
+    },
+    {
+      "families": "Session",
+      "methods": "query_iter execute_iter execute_bound_iter",
+      "law": {
+        "result": "Use the text for query, the prepared ID for execute and prebound bytes for execute_bound. Preserve value order and effective options. Fetch the first page on the caller task. Only if it has a continuation, spawn a page-fetch worker and transfer its abort handle to the returned pager. Deliver the chain in order. Subsequent page errors belong to the stream. IgnoreWriteError on the first page yields an empty pager with the coordinator and no trace ID. On a later page it stops fetching. Only the first page can switch keyspace and then yields an empty pager. On a SET_KEYSPACE response, record the returned name before validation and propagate the switch case-sensitively. The local change survives switch failure or cancellation.",
+        "writes": "admission attempts wire observers metadata rng pager workers wake keyspace",
+        "failure": "Report admission or input failure before dispatch, otherwise preserve the selected failing stage and its cause. An exhausted attempt budget preserves the last failure. The outer duration and the inner runner timeout each apply until their own scope ends. A lost response leaves the server effect unknown."
+      }
+    },
+    {
+      "families": "CachingSession",
+      "methods": "query_iter execute_iter execute_bound_iter",
+      "law": {
+        "result": "Use the text for query, the prepared ID for execute and prebound bytes for execute_bound. Preserve value order and effective options. Resolve exact text in the active keyspace generation, preparing on miss. Cache insertions or eviction may outlive this call. Fetch the first page on the caller task. Only if it has a continuation, spawn a page-fetch worker and transfer its abort handle to the returned pager. Deliver the chain in order. Subsequent page errors belong to the stream. IgnoreWriteError on the first page yields an empty pager with the coordinator and no trace ID. On a later page it stops fetching. Only the first page can switch keyspace and then yields an empty pager. On a SET_KEYSPACE response, record the returned name before validation and propagate the switch case-sensitively. The local change survives switch failure or cancellation.",
+        "writes": "admission attempts wire observers metadata rng cache pager workers wake keyspace",
+        "failure": "Report admission or input failure before dispatch, otherwise preserve the selected failing stage and its cause. An exhausted attempt budget preserves the last failure. The outer duration and the inner runner timeout each apply until their own scope ends. A lost response leaves the server effect unknown."
+      }
+    },
+    {
+      "families": "Session",
+      "methods": "batch",
+      "law": {
+        "result": "Pair each statement with its own row, preserving index, batch kind and options. Return the batch result, including any conditional rows. Reject more than 65535 statements. If the selected retry policy returns IgnoreWriteError, return a synthesized Void result with that attempt's coordinator, no tracing ID, no warnings and no continuation. This success does not establish that the server applied the write. On a SET_KEYSPACE response, record the returned name before validation and propagate the switch case-sensitively. The local change survives switch failure or cancellation.",
+        "writes": "admission attempts wire observers metadata rng keyspace",
+        "failure": "Report admission or input failure before dispatch, otherwise preserve the selected failing stage and its cause. An exhausted attempt budget preserves the last failure. The outer duration and the inner runner timeout each apply until their own scope ends. A lost response leaves the server effect unknown."
+      }
+    },
+    {
+      "families": "CachingSession",
+      "methods": "batch",
+      "law": {
+        "result": "Pair each statement with its own row, preserving index, batch kind and options. Resolve exact text in the active keyspace generation, preparing on miss. Cache insertions or eviction may outlive this call. Return the batch result, including any conditional rows. Reject more than 65535 statements. If the selected retry policy returns IgnoreWriteError, return a synthesized Void result with that attempt's coordinator, no tracing ID, no warnings and no continuation. This success does not establish that the server applied the write. On a SET_KEYSPACE response, record the returned name before validation and propagate the switch case-sensitively. The local change survives switch failure or cancellation.",
+        "writes": "admission attempts wire observers metadata rng cache keyspace",
+        "failure": "Report admission or input failure before dispatch, otherwise preserve the selected failing stage and its cause. An exhausted attempt budget preserves the last failure. The outer duration and the inner runner timeout each apply until their own scope ends. A lost response leaves the server effect unknown."
+      }
+    },
+    {
+      "families": "Session",
+      "methods": "prepare_batch",
+      "law": {
+        "result": "Return the batch with text statements prepared in their original positions, retaining existing prepared entries and batch settings.",
+        "writes": "admission attempts wire observers metadata rng",
+        "failure": "Report a failed preparation or elapsed outer duration. Successful prior preparations can remain installed."
+      }
+    },
+    {
+      "families": "CachingSession",
+      "methods": "prepare_batch",
+      "law": {
+        "result": "Return the batch with text statements prepared in their original positions, retaining existing prepared entries and batch settings. Resolve exact text in the active keyspace generation, preparing on miss. Cache insertions or eviction may outlive this call.",
+        "writes": "admission attempts wire observers metadata rng cache",
+        "failure": "Report a failed preparation or elapsed outer duration. Successful prior preparations can remain installed."
+      }
+    },
+    {
+      "families": "Session GenericSessionBuilder",
+      "methods": "connect build",
+      "law": {
+        "result": "Establish a session with the selected settings, contact points, initial metadata and pools. After validating configuration, sample a v4 session UUID. Apply configured connection deadlines and any initial keyspace before returning. Empty seeds yield EmptyKnownNodesList.",
+        "writes": "dns connections workers metadata observers wire callbacks authentication keyspace timer rng wake",
+        "requires": "Run on a Tokio runtime.",
+        "failure": "Report configuration, resolution, initial cluster or requested keyspace failure. Stop partially started workers."
+      }
+    },
+    {
+      "families": "Session",
+      "methods": "prepare",
+      "law": {
+        "result": "Return statement ID and parameter and result metadata for this text and keyspace. Require agreeing successful IDs, marker layouts and partition key positions.",
+        "writes": "admission attempts wire observers metadata rng",
+        "failure": "Reject shutdown, unavailable pool, no successful preparation, elapsed outer duration or mismatched IDs or bind layouts."
+      }
+    },
+    {
+      "families": "Session",
+      "methods": "use_keyspace",
+      "law": {
+        "result": "After admission record the requested name, then validate and select the identifier under the case flag. Return unit after the accepted USE.",
+        "writes": "admission attempts wire observers metadata rng keyspace",
+        "failure": "Closed admission preserves the stored name. Reject invalid identifiers locally after storing the new name. A failed switch or elapsed outer duration can leave a mix of connection keyspaces."
+      }
+    },
+    {
+      "families": "Session",
+      "methods": "refresh_metadata",
+      "law": {
+        "result": "Request an explicit metadata refresh and await its outcome. Successful publication replaces a coherent snapshot.",
+        "writes": "admission attempts wire observers metadata rng workers",
+        "failure": "Report shutdown, transport or metadata failure. Retained snapshots remain valid."
+      }
+    },
+    {
+      "families": "Session",
+      "methods": "check_schema_agreement",
+      "law": {
+        "result": "Return Some(common version) for agreeing observed participants or None on disagreement.",
+        "writes": "admission attempts wire observers metadata rng"
+      }
+    },
+    {
+      "families": "Session",
+      "methods": "await_schema_agreement",
+      "law": {
+        "result": "Repeat the agreement check until a common version is observed or the configured wait fails.",
+        "writes": "admission attempts wire observers metadata rng timer"
+      }
+    },
+    {
+      "families": "Session",
+      "methods": "get_tracing_info",
+      "law": {
+        "result": "Read the session and event records for the supplied tracing ID using the tracing retry budget. Report exhausted empty results. On a SET_KEYSPACE response, record the returned name before validation and propagate the switch case-sensitively. The local change survives switch failure or cancellation.",
+        "writes": "admission attempts wire observers metadata rng timer keyspace"
+      }
+    },
+    {
+      "families": "Session",
+      "methods": "shutdown",
+      "law": {
+        "result": "Close admission on first poll. Wait for in-flight work, stop tracked session workers and close pools before returning unit. Repeated close remains safe.",
+        "writes": "admission workers connections"
+      }
+    },
+    {
+      "families": "Session",
+      "methods": "shutdown_forced",
+      "law": {
+        "result": "Close admission and stop tracked session workers and pools without waiting for all admitted operations to finish. They may observe connection failure.",
+        "writes": "admission workers connections"
+      }
+    },
+    {
+      "families": "Session",
+      "methods": "shutdown_timeout",
+      "law": {
+        "result": "Return true on graceful completion. On timer expiry force shutdown and return false after teardown. Expiry does not bound return time.",
+        "writes": "admission workers connections timer"
+      }
+    },
+    {
+      "families": "Session",
+      "methods": "is_shutdown",
+      "law": {
+        "result": "True exactly when admission is closed, even if work is still draining."
+      }
+    },
+    {
+      "families": "Session",
+      "methods": "get_keyspace",
+      "law": {
+        "result": "Return the last locally stored keyspace name even if invalid or the switch failed. Return None before any store."
+      }
+    },
+    {
+      "families": "Session",
+      "methods": "get_cluster_state",
+      "law": {
+        "result": "Return a shared snapshot unaffected by later snapshot replacement."
+      }
+    },
+    {
+      "families": "Session",
+      "methods": "get_metrics",
+      "law": {
+        "result": "Return a handle to this session's live counters."
+      }
+    },
+    {
+      "families": "Session",
+      "methods": "session_id",
+      "law": {
+        "result": "Return the same UUID throughout this session's lifetime."
+      }
+    },
+    {
+      "families": "Session",
+      "methods": "get_default_execution_profile_handle",
+      "law": {
+        "result": "Borrow the session's default profile indirection, preserving shared remaps."
+      }
+    },
+    {
+      "families": "CachingSession",
+      "methods": "add_prepared_statement",
+      "law": {
+        "result": "Look up the exact text in the session keyspace generation. Configure a hit with this query’s options and page size. Concurrent misses may prepare independently. Serialize publication, removing one victim only if full and inserting a new key.",
+        "writes": "admission attempts wire observers metadata rng cache"
+      }
+    },
+    {
+      "families": "CachingSession",
+      "methods": "from with_hasher",
+      "law": {
+        "result": "Wrap the selected session with a fresh bounded prepared cache using the selected key hasher.",
+        "requires": "Positive capacity."
+      }
+    },
+    {
+      "families": "CachingSession",
+      "methods": "get_session get_max_capacity",
+      "law": {
+        "result": "Return the wrapped session or configured cache capacity respectively."
+      }
+    },
+    {
+      "families": "CachingSessionBuilder",
+      "methods": "build",
+      "law": {
+        "result": "Wrap the supplied session using the accumulated cache settings.",
+        "requires": "Positive capacity."
+      }
+    },
+    {
+      "families": "SessionConfig GenericSessionBuilder",
+      "methods": "add_known_node add_known_nodes add_known_node_addr add_known_nodes_addr known_node known_nodes known_node_addr known_nodes_addr",
+      "law": {
+        "result": "Append supplied host names or socket addresses in input order. Defer hostname resolution to connection.",
+        "writes": "settings"
+      }
+    },
+    {
+      "families": "GenericSessionBuilder",
+      "methods": "address_translator authenticator_provider auto_await_schema_agreement cluster_metadata_refresh_interval compression connection_timeout custom_identity default_execution_profile_handle disallow_shard_aware_port driver_config_reporting fetch_full_schema_metadata fetch_schema_metadata host_filter hostname_resolution_timeout keepalive_interval keepalive_timeout keyspaces_to_fetch local_ip_address metadata_request_clientside_timeout metadata_request_serverside_timeout periodic_metadata_fetch_mode pool_size prefer_datacenter prefer_datacenter_and_rack prefer_no_datacenter refresh_metadata_on_auto_schema_agreement schema_agreement_interval schema_agreement_timeout shard_aware_local_port_range tcp_keepalive_interval tcp_linger tcp_nodelay tcp_recv_buffer_size tcp_reuse_address tcp_send_buffer_size tcp_zero_linger timestamp_generator tls_context tracing_info_fetch_attempts tracing_info_fetch_consistency tracing_info_fetch_interval use_keyspace user write_coalescing write_coalescing_delay",
+      "law": {
+        "result": "Return the builder with the named option applied. Location choices replace one another. user installs plaintext authentication. Defer network activity to build.",
+        "writes": "settings"
+      }
+    },
+    {
+      "families": "DefaultPolicyBuilder",
+      "methods": "enable_shuffling_replicas inherit_location_preference latency_awareness permit_dc_failover prefer_datacenter prefer_datacenter_and_rack prefer_no_datacenter token_aware",
+      "law": {
+        "result": "Return the builder with the indicated routing option. A location choice supersedes the previous preference.",
+        "writes": "settings"
+      }
+    },
+    {
+      "families": "LatencyAwarenessBuilder",
+      "methods": "exclusion_threshold minimum_measurements retry_period scale update_rate",
+      "law": {
+        "result": "Set the indicated exclusion, sampling or time parameter for latency tracking and retain the others.",
+        "writes": "settings"
+      }
+    },
+    {
+      "families": "CachingSessionBuilder",
+      "methods": "max_capacity",
+      "law": {
+        "result": "Set the prepared cache capacity in entries.",
+        "writes": "settings",
+        "requires": "Capacity must be positive. Zero panics."
+      }
+    },
+    {
+      "families": "CachingSessionBuilder",
+      "methods": "hasher use_cached_result_metadata",
+      "law": {
+        "result": "Return the cache builder with the selected hasher, capacity or metadata reuse flag.",
+        "writes": "settings"
+      }
+    },
+    {
+      "families": "ExecutionProfileBuilder",
+      "methods": "consistency load_balancing_policy request_timeout retry_policy serial_consistency speculative_execution_policy",
+      "law": {
+        "result": "Replace the profile default for the named execution option. Retain explicit disabling via None.",
+        "writes": "settings"
+      }
+    },
+    {
+      "families": "ExecutionProfileBuilder",
+      "methods": "build",
+      "law": {
+        "result": "Materialize an immutable profile with supplied overrides and defaults for unset options."
+      }
+    },
+    {
+      "families": "DefaultPolicyBuilder",
+      "methods": "build",
+      "law": {
+        "result": "Build a routing policy with the selected locality and replica order. A fixed shuffle can sample its seed here. Enabling latency awareness starts a periodic updater owned by the policy.",
+        "writes": "workers timer rng"
+      }
+    },
+    {
+      "families": "DefaultPolicy ExecutionProfile",
+      "methods": "builder",
+      "law": {
+        "result": "Return the corresponding builder with default settings."
+      }
+    },
+    {
+      "families": "ExecutionProfile ExecutionProfileHandle",
+      "methods": "to_builder pointee_to_builder",
+      "law": {
+        "result": "Seed an independent builder from the current profile snapshot."
+      }
+    },
+    {
+      "families": "ExecutionProfile",
+      "methods": "into_handle into_handle_with_label",
+      "law": {
+        "result": "Create an indirection initially pointing to this profile, with the supplied label if present."
+      }
+    },
+    {
+      "families": "ExecutionProfileHandle",
+      "methods": "map_to_another_profile",
+      "law": {
+        "result": "Atomically replace the profile for all clones. Existing snapshots keep their old values.",
+        "writes": "profile"
+      }
+    },
+    {
+      "families": "ExecutionProfileHandle",
+      "methods": "to_profile",
+      "law": {
+        "result": "Load a coherent snapshot of the currently mapped profile."
+      }
+    },
+    {
+      "families": "SessionConfig SelfIdentity ExecutionProfileBuilder DefaultPolicyBuilder LatencyAwarenessBuilder",
+      "methods": "new",
+      "law": {
+        "result": "Start with the type's default settings and no supplied endpoints or user overrides."
+      }
+    },
+    {
+      "families": "GenericSessionBuilder",
+      "methods": "execution_limits",
+      "law": {
+        "result": "Replace all three session ceilings. Each None disables that ceiling. Preserve all other settings.",
+        "writes": "settings"
+      }
+    },
+    {
+      "families": "GenericSessionBuilder",
+      "methods": "new",
+      "law": {
+        "result": "Start with default settings and no endpoints. Client routing mode retains the supplied client routes configuration."
+      }
+    },
+    {
+      "families": "CachingSessionBuilder",
+      "methods": "new new_shared",
+      "law": {
+        "result": "Start a cache builder owning or sharing the supplied session according to its type."
+      }
+    },
+    {
+      "families": "SelfIdentity",
+      "methods": "set_application_name set_application_version set_client_id set_custom_driver_name set_custom_driver_version with_application_name with_application_version with_client_id with_custom_driver_name with_custom_driver_version",
+      "law": {
+        "result": "Replace the named identity field. The with variant returns the updated identity.",
+        "writes": "settings"
+      }
+    },
+    {
+      "families": "Statement",
+      "methods": "new",
+      "law": {
+        "result": "Own the supplied CQL text unchanged with default options and default page size."
+      }
+    },
+    {
+      "families": "Batch",
+      "methods": "new new_with_statements",
+      "law": {
+        "result": "Set the given batch mode. Start empty or retain the supplied statement sequence in order."
+      }
+    },
+    {
+      "families": "Batch",
+      "methods": "append_statement",
+      "law": {
+        "result": "Add exactly one converted statement at the end.",
+        "writes": "statements"
+      }
+    },
+    {
+      "families": "Batch Statement PreparedStatement BoundStatement",
+      "methods": "set_consistency set_execution_profile_handle set_history_listener set_is_idempotent set_load_balancing_policy set_request_timeout set_retry_policy set_serial_consistency set_timestamp set_tracing set_use_cached_result_metadata",
+      "law": {
+        "result": "Set the named override on this statement. Explicit serial None suppresses the profile setting. No execution occurs.",
+        "writes": "settings"
+      }
+    },
+    {
+      "families": "Batch Statement PreparedStatement BoundStatement",
+      "methods": "set_page_size with_page_size",
+      "law": {
+        "result": "Use the supplied row count as page size. Return the modified statement for with_page_size.",
+        "writes": "settings",
+        "requires": "Positive signed page size. Nonpositive sizes panic."
+      }
+    },
+    {
+      "families": "Batch Statement PreparedStatement BoundStatement",
+      "methods": "unset_consistency unset_serial_consistency remove_history_listener",
+      "law": {
+        "result": "Remove just this override or listener. Unset consistency again permits profile fallback.",
+        "writes": "settings"
+      }
+    },
+    {
+      "families": "Batch Statement PreparedStatement BoundStatement SelfIdentity ExecutionProfile",
+      "methods": "get_application_name get_application_version get_client_id get_custom_driver_name get_custom_driver_version get_consistency get_execution_profile_handle get_is_idempotent get_load_balancing_policy get_page_size get_request_timeout get_retry_policy get_serial_consistency get_speculative_execution_policy get_timestamp get_tracing get_type get_use_cached_result_metadata",
+      "law": {
+        "result": "Read the named setting without mutation. Statement getters observe local settings, flattening optional serial consistency. Profile getters expose resolved defaults."
+      }
+    },
+    {
+      "families": "PreparedStatement",
+      "methods": "get_current_result_set_col_specs get_id get_keyspace_name get_partitioner_name get_prepare_tracing_ids get_result_set_col_specs get_statement get_table_name get_table_spec get_variable_col_specs get_variable_pk_indexes is_confirmed_lwt is_token_aware",
+      "law": {
+        "result": "Project the indicated field or predicate of this preparation. Current column specs guard a live snapshot. Preserve marker and partition-key index order."
+      }
+    },
+    {
+      "families": "ColumnSpecsGuard",
+      "methods": "get",
+      "law": {
+        "result": "Borrow the column specifications pinned by the guard."
+      }
+    },
+    {
+      "families": "PreparedStatement",
+      "methods": "bind",
+      "law": {
+        "result": "Serialize markers against the prepared parameter types and capture the prepared statement and encoded row together.",
+        "writes": "callbacks"
+      }
+    },
+    {
+      "families": "BoundStatement",
+      "methods": "prepared",
+      "law": {
+        "result": "Borrow the preparation captured when binding this row."
+      }
+    },
+    {
+      "families": "PreparedStatement",
+      "methods": "compute_partition_key",
+      "law": {
+        "result": "Gather bound values by marker index, then emit present values in partition-key sequence order. A single value is unframed. Each composite value has a big-endian u16 length and zero terminator.",
+        "writes": "callbacks"
+      }
+    },
+    {
+      "families": "PreparedStatement BoundStatement ClusterState",
+      "methods": "calculate_token compute_token",
+      "law": {
+        "result": "Hash the encoded partition key with the selected partitioner. Preserve absent routing information where the type permits None.",
+        "writes": "callbacks"
+      }
+    },
+    {
+      "families": "QueryPager TypedRowStream",
+      "methods": "column_specs request_coordinators tracing_ids",
+      "law": {
+        "result": "Expose current column metadata, or the requested coordinator or tracing sequence for pages observed so far, in page order."
+      }
+    },
+    {
+      "families": "QueryPager",
+      "methods": "type_check",
+      "law": {
+        "result": "Check the requested row type against the current page only.",
+        "writes": "callbacks"
+      }
+    },
+    {
+      "families": "QueryPager",
+      "methods": "rows_stream",
+      "law": {
+        "result": "Transfer the pager into a typed stream after checking row compatibility. Transfer the page receiver and any worker handle with it.",
+        "writes": "pager workers callbacks"
+      }
+    },
+    {
+      "families": "Stream",
+      "methods": "poll_next",
+      "law": {
+        "result": "Yield Pending with a wake path, the next row or page/decoding error, or None on exhaustion. Empty intermediate pages do not end a live chain.",
+        "writes": "pager workers wake callbacks",
+        "requires": "Poll a live pinned stream with a valid task context."
+      }
+    },
+    {
+      "families": "PagingState",
+      "methods": "start",
+      "law": {
+        "result": "Represent the first page by absence of a token."
+      }
+    },
+    {
+      "families": "PagingState PagingStateResponse",
+      "methods": "new_from_raw_bytes",
+      "law": {
+        "result": "Retain the supplied opaque bytes, including an empty token."
+      }
+    },
+    {
+      "families": "PagingState",
+      "methods": "as_bytes_slice",
+      "law": {
+        "result": "Return the current raw token, absent for start."
+      }
+    },
+    {
+      "families": "PagingStateResponse",
+      "methods": "finished into_paging_control_flow",
+      "law": {
+        "result": "Finished corresponds to Break. Otherwise Continue carries precisely the next token."
+      }
+    },
+    {
+      "families": "Coordinator",
+      "methods": "connection_address node shard",
+      "law": {
+        "result": "Return the requested coordinate of the attempt that produced the result."
+      }
+    },
+    {
+      "families": "QueryResult QueryRowsResult",
+      "methods": "request_coordinator tracing_id warnings",
+      "law": {
+        "result": "Read the coordinator, optional trace ID or warnings in response order without consuming row bytes."
+      }
+    },
+    {
+      "families": "QueryResult",
+      "methods": "is_rows result_not_rows",
+      "law": {
+        "result": "is_rows holds exactly for a rows body. result_not_rows succeeds exactly for its complement."
+      }
+    },
+    {
+      "families": "QueryResult",
+      "methods": "into_rows_result",
+      "law": {
+        "result": "Keep the coordinator, warnings and trace when decoding rows metadata. Reject non-row results or malformed metadata."
+      }
+    },
+    {
+      "families": "QueryRowsResult",
+      "methods": "column_specs rows_bytes_size rows_num",
+      "law": {
+        "result": "Project metadata, encoded row payload size or declared row count, without consuming any rows."
+      }
+    },
+    {
+      "families": "QueryRowsResult",
+      "methods": "rows",
+      "law": {
+        "result": "Type-check once and return an iterator from the first row. Later row failures remain item errors.",
+        "writes": "callbacks"
+      }
+    },
+    {
+      "families": "QueryRowsResult",
+      "methods": "first_row maybe_first_row",
+      "law": {
+        "result": "Decode only the first row. Empty yields RowsEmpty or None respectively. Propagate type or decoding failure.",
+        "writes": "callbacks"
+      }
+    },
+    {
+      "families": "QueryRowsResult",
+      "methods": "single_row",
+      "law": {
+        "result": "Require exactly one declared row and decode it, preserving count, type or decoding failure.",
+        "writes": "callbacks"
+      }
+    },
+    {
+      "families": "ColumnSpecs",
+      "methods": "new as_slice iter len",
+      "law": {
+        "result": "Preserve the ordered specification slice, with length equal to its column count."
+      }
+    },
+    {
+      "families": "ColumnSpecs",
+      "methods": "get_by_index get_by_name",
+      "law": {
+        "result": "Return the zero-based entry or first name match with index. Missing entries yield None."
+      }
+    },
+    {
+      "families": "ClusterState",
+      "methods": "cluster_name get_keyspace get_node_by_host_id get_nodes_info keyspaces_iter replica_locator",
+      "law": {
+        "result": "Read only this topology snapshot. Key and host lookups use exact identities. Include zero-token nodes in the node collection."
+      }
+    },
+    {
+      "families": "ClusterState",
+      "methods": "get_endpoints",
+      "law": {
+        "result": "Serialize the partition key against this table, compute its token and perform try_get_token_endpoints. Propagate encoding and lookup failures.",
+        "writes": "callbacks"
+      }
+    },
+    {
+      "families": "ClusterState",
+      "methods": "get_token_endpoints try_get_token_endpoints",
+      "law": {
+        "result": "Enumerate replicas with their shards under this keyspace strategy and any tablet overrides. A missing keyspace returns an empty list for get_token_endpoints and UnknownTable for try_get_token_endpoints."
+      }
+    },
+    {
+      "families": "ReplicaLocator",
+      "methods": "replicas_for_token",
+      "law": {
+        "result": "Compute node/shard placement for this key or token, table and replication strategy under this snapshot, honoring tablet information where available."
+      }
+    },
+    {
+      "families": "ReplicaLocator",
+      "methods": "datacenter_names ring unique_nodes_in_datacenter_ring unique_nodes_in_global_ring",
+      "law": {
+        "result": "Project the requested ring or datacenters. A unique-node traversal emits each included node once."
+      }
+    },
+    {
+      "families": "ReplicaSet",
+      "methods": "choose_filtered",
+      "law": {
+        "result": "Choose an eligible replica satisfying the predicate, or None when none match.",
+        "writes": "rng callbacks"
+      }
+    },
+    {
+      "families": "ReplicaSet",
+      "methods": "into_replicas_ordered",
+      "law": {
+        "result": "Consume this replica view and enumerate its members in placement order."
+      }
+    },
+    {
+      "families": "TokenRing ReplicaSet",
+      "methods": "is_empty len",
+      "law": {
+        "result": "Return cardinality or the predicate that it is zero."
+      }
+    },
+    {
+      "families": "TokenRing",
+      "methods": "iter",
+      "law": {
+        "result": "Enumerate ring entries in ascending token order."
+      }
+    },
+    {
+      "families": "TokenRing",
+      "methods": "ring_range ring_range_full get_elem_for_token",
+      "law": {
+        "result": "Start at the first equal token or the next greater one, wrapping at end. Traverse once with or without tokens, or return just the first member if any."
+      }
+    },
+    {
+      "families": "Token",
+      "methods": "new",
+      "law": {
+        "result": "Normalize i64::MIN to i64::MAX. Preserve every other signed token."
+      }
+    },
+    {
+      "families": "Token",
+      "methods": "value",
+      "law": {
+        "result": "Project the stored signed token, including the short CDC sentinel."
+      }
+    },
+    {
+      "families": "Partitioner",
+      "methods": "build_hasher",
+      "law": {
+        "result": "Initialize the chosen partitioner's empty byte stream."
+      }
+    },
+    {
+      "families": "Partitioner",
+      "methods": "hash_one",
+      "law": {
+        "result": "Return the token from one write followed by finish with this partitioner."
+      }
+    },
+    {
+      "families": "PartitionerHasher",
+      "methods": "write",
+      "law": {
+        "result": "Append the entire byte chunk to the logical partition key.",
+        "writes": "hasher"
+      }
+    },
+    {
+      "families": "PartitionerHasher",
+      "methods": "finish",
+      "law": {
+        "result": "Hash the concatenated bytes in write order using the selected partitioner, independent of chunk boundaries."
+      }
+    },
+    {
+      "families": "ShardAwarePortRange",
+      "methods": "new",
+      "law": {
+        "result": "Return the requested inclusive interval exactly when 1024 <= start <= end, otherwise InvalidShardAwarePortRange."
+      }
+    },
+    {
+      "families": "Sharder",
+      "methods": "new",
+      "law": {
+        "result": "Keep the positive shard count and number of ignored high bits."
+      }
+    },
+    {
+      "families": "Sharder",
+      "methods": "shard_of",
+      "law": {
+        "result": "Bias the signed token by 2^63, shift left by msb_ignore modulo 2^64, multiply by the shard count and take the upper 64 bits.",
+        "requires": "msb_ignore < 64."
+      }
+    },
+    {
+      "families": "Sharder",
+      "methods": "shard_of_source_port",
+      "law": {
+        "result": "Return source_port modulo the positive shard count."
+      }
+    },
+    {
+      "families": "Sharder",
+      "methods": "draw_source_port_for_shard iter_source_ports_for_shard",
+      "law": {
+        "result": "Select one eligible port or rotate through all eligible ports once. Eligible ports lie in [49152,65535] with the supplied shard remainder.",
+        "writes": "rng",
+        "requires": "Shard below shard count. A single draw needs a nonempty eligible set."
+      }
+    },
+    {
+      "families": "Node",
+      "methods": "is_connected is_enabled is_scylladb sharder",
+      "law": {
+        "result": "Inspect this node's current pool availability, filter eligibility, Scylla identification or sharding information as selected."
+      }
+    },
+    {
+      "families": "UntranslatedPeer NodeAddr HostEventContext NodeLocationPreference",
+      "methods": "addr datacenter host_id ip port rack untranslated_address",
+      "law": {
+        "result": "Project the selected address or location field of this specific peer, preserving absence."
+      }
+    },
+    {
+      "families": "ClientRoutesConfig",
+      "methods": "new",
+      "law": {
+        "result": "Retain the supplied routes. Reject an empty connection ID collection."
+      }
+    },
+    {
+      "families": "ClientRoutesProxy",
+      "methods": "new_with_connection_id with_overridden_hostname",
+      "law": {
+        "result": "Associate the proxy with its connection ID or replace the hostname while preserving the ID."
+      }
+    },
+    {
+      "families": "AddressTranslator",
+      "methods": "translate_address",
+      "law": {
+        "result": "Return the mapping for this untranslated peer or an explicit translation error.",
+        "writes": "callbacks"
+      }
+    },
+    {
+      "families": "AllowListHostFilter",
+      "methods": "new",
+      "law": {
+        "result": "Resolve every supplied address and retain the union of successful results. Propagate resolution failure.",
+        "writes": "dns"
+      }
+    },
+    {
+      "families": "DcHostFilter",
+      "methods": "new",
+      "law": {
+        "result": "Select the supplied datacenter for exact matching."
+      }
+    },
+    {
+      "families": "HostFilter",
+      "methods": "accept",
+      "law": {
+        "result": "AcceptAll admits every peer. Dc requires equal present datacenter. AllowList checks translatable addresses and accepts untranslatable peers. Extensions apply their declared predicate.",
+        "writes": "callbacks"
+      }
+    },
+    {
+      "families": "HostFilter LoadBalancingPolicy RetryPolicy SpeculativeExecutionPolicy",
+      "methods": "as_any",
+      "law": {
+        "result": "Return None or a type-erased reference to this very instance."
+      }
+    },
+    {
+      "families": "RetryPolicy SpeculativeExecutionPolicy LoadBalancingPolicy",
+      "methods": "reported_name name",
+      "law": {
+        "result": "Expose the policy's diagnostic name, preserving absence for unreported policies."
+      }
+    },
+    {
+      "families": "HostListener",
+      "methods": "on_event",
+      "law": {
+        "result": "Deliver the indicated host transition and its context to the listener.",
+        "writes": "callbacks"
+      }
+    },
+    {
+      "families": "RoutingInfo",
+      "methods": "should_route_as_lwt",
+      "law": {
+        "result": "True for confirmed LWT or Serial or LocalSerial consistency. False otherwise."
+      }
+    },
+    {
+      "families": "Plan",
+      "methods": "new",
+      "law": {
+        "result": "Start an unconsumed plan for the selected policy, routing input and cluster snapshot."
+      }
+    },
+    {
+      "families": "SingleTargetLoadBalancingPolicy",
+      "methods": "new",
+      "law": {
+        "result": "Restrict routing to the supplied target."
+      }
+    },
+    {
+      "families": "LoadBalancingPolicy",
+      "methods": "pick fallback",
+      "law": {
+        "result": "Select an eligible initial target or request fallback. The fallback iterator respects policy filters, locality, replica ordering and any explicit failover setting.",
+        "writes": "callbacks rng policy"
+      }
+    },
+    {
+      "families": "AttemptTarget",
+      "methods": "coordinator",
+      "law": {
+        "result": "For a node attempt identify its node, shard and connection address. Single-connection attempts use unit."
+      }
+    },
+    {
+      "families": "NodeAttemptTarget",
+      "methods": "get_connection",
+      "law": {
+        "result": "Select an available pooled connection for the requested shard or report the pool error. Selection can draw a random candidate.",
+        "writes": "connections rng"
+      }
+    },
+    {
+      "families": "SingleConnectionTarget",
+      "methods": "get_connection",
+      "law": {
+        "result": "Return a shared handle to the specified connection.",
+        "writes": "connections"
+      }
+    },
+    {
+      "families": "LoadBalancingPolicy AttemptTarget",
+      "methods": "on_request_failure on_request_success on_attempt_failure on_attempt_success",
+      "law": {
+        "result": "Notify the selected policy about this outcome and latency. Update only policy observations.",
+        "writes": "callbacks policy clock"
+      }
+    },
+    {
+      "families": "FetchOnCandidate",
+      "methods": "fetch",
+      "law": {
+        "result": "Fetch metadata using the candidate control connection, preserving fetch failure. A multi-page fetch can start a tracked page worker.",
+        "writes": "connections wire metadata workers rng timer wake callbacks"
+      }
+    },
+    {
+      "families": "DefaultRetryPolicy DefaultRetrySession DowngradingConsistencyRetryPolicy DowngradingConsistencyRetrySession FallthroughRetryPolicy",
+      "methods": "new",
+      "law": {
+        "result": "Create the named policy or its fresh session with no retry allowance spent."
+      }
+    },
+    {
+      "families": "RetryPolicy",
+      "methods": "new_session",
+      "law": {
+        "result": "Return a distinct per-request retry state for this policy with every allowance initially available.",
+        "writes": "callbacks"
+      }
+    },
+    {
+      "families": "RetrySession",
+      "methods": "reset",
+      "law": {
+        "result": "Restore all used retry allowances to the initial state.",
+        "writes": "policy"
+      }
+    },
+    {
+      "families": "RetrySession",
+      "methods": "decide_should_retry",
+      "law": {
+        "result": "Select stop, retry same, retry next or ignore according to the supplied failure, consistency, idempotence and remaining allowances. Fallthrough always stops. Only a policy explicitly permitting a downgrade or ignored write may select it.",
+        "writes": "policy callbacks"
+      }
+    },
+    {
+      "families": "SpeculativeExecutionPolicy",
+      "methods": "max_retry_count retry_interval",
+      "law": {
+        "result": "Return the extra-attempt budget or launch delay under this policy's configuration and metrics.",
+        "writes": "callbacks"
+      }
+    },
+    {
+      "families": "SimpleTimestampGenerator MonotonicTimestampGenerator",
+      "methods": "new",
+      "law": {
+        "result": "Start the selected timestamp generator with no prior issued timestamp."
+      }
+    },
+    {
+      "families": "MonotonicTimestampGenerator",
+      "methods": "with_warning_times without_warnings",
+      "law": {
+        "result": "Set the drift warning schedule or suppress those warnings without changing the generation rule.",
+        "writes": "settings"
+      }
+    },
+    {
+      "families": "TimestampGenerator",
+      "methods": "next_timestamp",
+      "law": {
+        "result": "Report wall-clock microseconds for Simple. Monotonic must linearize strictly increasing results even on clock regression.",
+        "writes": "clock policy observers",
+        "requires": "Timestamps, including any successor, fit i64."
+      }
+    },
+    {
+      "families": "HistoryCollector",
+      "methods": "new",
+      "law": {
+        "result": "Start an empty ordered event log."
+      }
+    },
+    {
+      "families": "HistoryCollector",
+      "methods": "clone_collected clone_structured_history",
+      "law": {
+        "result": "Snapshot recorded events without consuming them, grouping by request and attempt for structured history."
+      }
+    },
+    {
+      "families": "HistoryCollector",
+      "methods": "take_collected take_structured_history",
+      "law": {
+        "result": "Return and drain the recorded prefix once, grouping by request and attempt for structured history.",
+        "writes": "observers"
+      }
+    },
+    {
+      "families": "HistoryListener",
+      "methods": "log_attempt_error log_attempt_start log_attempt_success log_new_speculative_fiber log_request_error log_request_start log_request_success",
+      "law": {
+        "result": "Record this event against its parent IDs. Starts supply correlation IDs used by later success or error events.",
+        "writes": "callbacks observers clock"
+      }
+    },
+    {
+      "families": "TracingInfo",
+      "methods": "nodes",
+      "law": {
+        "result": "Enumerate node addresses represented by the trace events."
+      }
+    },
+    {
+      "families": "Metrics",
+      "methods": "get_connection_timeouts get_errors_automatically_paged_num get_errors_iter_num get_errors_manually_paged_num get_errors_num get_errors_unpaged_num get_fifteen_minute_rate get_five_minute_rate get_latency_avg_ms get_latency_percentile_ms get_mean_rate get_one_minute_rate get_queries_iter_num get_queries_num get_request_timeouts get_requests_automatically_paged_num get_requests_manually_paged_num get_requests_unpaged_num get_retries_num get_snapshot get_total_connections",
+      "law": {
+        "result": "Observe the selected counter, time window, snapshot or latency statistic in the named units. Do not reset accumulated values. Multiple reads need not be atomic together."
+      }
+    },
+    {
+      "families": "PlainTextAuthenticator",
+      "methods": "new",
+      "law": {
+        "result": "Retain the supplied username and password for authentication only."
+      }
+    },
+    {
+      "families": "AuthenticatorProvider",
+      "methods": "start_authentication_session",
+      "law": {
+        "result": "Select an authentication exchange for the server authenticator name. Return its initial token and continuation or reject.",
+        "writes": "callbacks authentication"
+      }
+    },
+    {
+      "families": "AuthenticatorSession",
+      "methods": "evaluate_challenge success",
+      "law": {
+        "result": "Advance this exchange using the supplied challenge or success token. Emit the next response if required or report authentication failure.",
+        "writes": "callbacks authentication"
+      }
+    },
+    {
+      "families": "OpenSsl010Config",
+      "methods": "new from_dangerous_builder",
+      "law": {
+        "result": "Retain the selected TLS configuration. The supplied builder remains responsible for its provider settings.",
+        "writes": "authentication"
+      }
+    },
+    {
+      "families": "OpenSsl010Config",
+      "methods": "set_use_tls_tickets",
+      "law": {
+        "result": "Change the ticket reuse preference for subsequent connections.",
+        "writes": "settings"
+      }
+    },
+    {
+      "families": "OpenSsl010Config",
+      "methods": "use_tls_tickets",
+      "law": {
+        "result": "Read the configured ticket reuse preference."
+      }
+    },
+    {
+      "families": "types",
+      "methods": "read_byte read_short read_int read_long read_int_length read_short_length read_uuid read_consistency read_inet",
+      "law": {
+        "result": "Consume one network-order field of the indicated width. Check length conversion, consistency tag and address family before accepting them.",
+        "writes": "cursor"
+      }
+    },
+    {
+      "families": "types",
+      "methods": "read_bytes read_short_bytes read_string read_long_string read_bytes_map read_string_list read_string_map read_string_multimap",
+      "law": {
+        "result": "Read the CQL count or length, then exactly its payload or entries, validating UTF-8 for strings. Leave trailing fields untouched on success.",
+        "writes": "cursor"
+      }
+    },
+    {
+      "families": "types",
+      "methods": "read_bytes_opt",
+      "law": {
+        "result": "Consume a signed 32-bit length. Any negative length yields None, otherwise return exactly that many bytes.",
+        "writes": "cursor"
+      }
+    },
+    {
+      "families": "types",
+      "methods": "read_value",
+      "law": {
+        "result": "Consume the signed 32-bit length. -1 is Null, -2 is Unset, smaller values are invalid. Return the exact declared payload for nonnegative lengths.",
+        "writes": "cursor"
+      }
+    },
+    {
+      "families": "types",
+      "methods": "write_bytes write_bytes_map write_bytes_opt write_consistency write_inet write_int write_long write_long_string write_serial_consistency write_short write_short_bytes write_string write_string_list write_string_map write_string_multimap write_uuid",
+      "law": {
+        "result": "Append one CQL field in network order. Use u16 counts for collections, short bytes and strings, i32 lengths for bytes and long strings, -1 for absent bytes. Preserve list order and all map associations.",
+        "writes": "buffer",
+        "requires": "Destination has room. Counts must fit their field for infallible writes.",
+        "failure": "Checked length overflow rejects the field. A written prefix can remain."
+      }
+    },
+    {
+      "families": "frame",
+      "methods": "compress_append",
+      "law": {
+        "result": "Append the payload compressed with the negotiated algorithm and its protocol length convention. Reject input or encoded output above 256 MiB.",
+        "writes": "buffer"
+      }
+    },
+    {
+      "families": "frame",
+      "methods": "decompress",
+      "law": {
+        "result": "Recover exactly the advertised output for the selected codec, at most 256 MiB, or report an error without returning a partial success."
+      }
+    },
+    {
+      "families": "frame",
+      "methods": "parse_response_body_extensions",
+      "law": {
+        "result": "Process negotiated compression, tracing ID, warnings and custom payload according to flags. Return the remaining response body."
+      }
+    },
+    {
+      "families": "frame",
+      "methods": "read_response_frame",
+      "law": {
+        "result": "Consume one complete server frame. Validate direction, version, opcode and the 256 MiB limit. Return parameters, opcode and exactly the declared body with its stream ID. Discard the connection on error.",
+        "writes": "transport"
+      }
+    },
+    {
+      "families": "SerializedRequest",
+      "methods": "make",
+      "law": {
+        "result": "Construct one request frame for this opcode, tracing flag and selected compression. Length describes the encoded body. Enforce a 256 MiB wire body limit and a separate local 256 MiB plain body limit, including when compression would fit.",
+        "writes": "callbacks"
+      }
+    },
+    {
+      "families": "SerializedRequest",
+      "methods": "get_data",
+      "law": {
+        "result": "Borrow the entire encoded request unchanged."
+      }
+    },
+    {
+      "families": "SerializedRequest",
+      "methods": "set_stream",
+      "law": {
+        "result": "Replace only bytes 2 and 3 with the supplied big-endian stream ID.",
+        "writes": "buffer"
+      }
+    },
+    {
+      "families": "SerializableRequest QueryParameters SchemaChangeEvent test_utils",
+      "methods": "serialize to_bytes",
+      "law": {
+        "result": "Encode the selected request, parameter block, event or test metadata in CQL field order. Presence bits match the optional fields. to_bytes owns the result.",
+        "writes": "buffer callbacks"
+      }
+    },
+    {
+      "families": "SerializableRequest",
+      "methods": "serialized_size_hint",
+      "law": {
+        "result": "Provide a valid lower bound and an optional valid upper bound. Only the lower bound governs initial reservation and early size rejection."
+      }
+    },
+    {
+      "families": "BatchRoutingHint",
+      "methods": "with_routing_statement without_routing_statement",
+      "law": {
+        "result": "Set or omit the designated statement index and retain the supplied tablet version information."
+      }
+    },
+    {
+      "families": "BatchRoutingHint",
+      "methods": "get_routing_statement_index get_tablet_version_block",
+      "law": {
+        "result": "Project the requested routing hint component, preserving absence."
+      }
+    },
+    {
+      "families": "Request",
+      "methods": "get_consistency get_serial_consistency",
+      "law": {
+        "result": "Read the request's encoded regular or serial consistency if present."
+      }
+    },
+    {
+      "families": "DeserializableRequest Request QueryParameters Response Result Authenticate AuthChallenge AuthSuccess Error Supported SchemaChangeEvent StatusChangeEvent TopologyChangeEvent ClientRoutesChangeEvent Event",
+      "methods": "deserialize",
+      "law": {
+        "result": "Parse the encoded fields for this message kind in protocol order. Dispatch by opcode or nested discriminant, retain metadata and reject unsupported tags or truncated fields.",
+        "writes": "cursor",
+        "failure": "Reject at the first failed field with the corresponding parse error. Already consumed prefixes may remain consumed."
+      }
+    },
+    {
+      "families": "Response NonErrorResponse CqlResponseParseError",
+      "methods": "to_response_kind",
+      "law": {
+        "result": "Return the discriminant of the corresponding response kind."
+      }
+    },
+    {
+      "families": "Response",
+      "methods": "into_non_error_response",
+      "law": {
+        "result": "Return the same non-error variant and payload, or the peer's error with its reason."
+      }
+    },
+    {
+      "families": "ProtocolFeatures",
+      "methods": "parse_from_supported",
+      "law": {
+        "result": "Derive negotiated capabilities and metadata masks solely from advertised options."
+      }
+    },
+    {
+      "families": "ProtocolFeatures",
+      "methods": "add_startup_options",
+      "law": {
+        "result": "Insert startup entries for negotiated extensions into the supplied options.",
+        "writes": "settings"
+      }
+    },
+    {
+      "families": "ProtocolFeatures",
+      "methods": "prepared_flags_contain_lwt_mark",
+      "law": {
+        "result": "Check the negotiated LWT mask against the prepared metadata flags."
+      }
+    },
+    {
+      "families": "Compression WriteType",
+      "methods": "as_str",
+      "law": {
+        "result": "Return the protocol spelling of this variant."
+      }
+    },
+    {
+      "families": "DbError",
+      "methods": "code",
+      "law": {
+        "result": "Return the CQL error number for this variant, preserving an unknown numeric code."
+      }
+    },
+    {
+      "families": "DbError",
+      "methods": "can_speculative_retry",
+      "law": {
+        "result": "True exactly for Unavailable, Overloaded, IsBootstrapping, ReadTimeout, WriteTimeout, ReadFailure, WriteFailure, Unprepared, ServerError and RateLimitReached."
+      }
+    },
+    {
+      "families": "Consistency",
+      "methods": "is_serial",
+      "law": {
+        "result": "True exactly for Serial and LocalSerial."
+      }
+    },
+    {
+      "families": "RawValue",
+      "methods": "as_value",
+      "law": {
+        "result": "Return the borrowed payload for Value and None for Null and Unset."
+      }
+    },
+    {
+      "families": "RowSerializationContext",
+      "methods": "columns empty from_prepared from_specs",
+      "law": {
+        "result": "Observe or establish the ordered marker specifications from the indicated source, with zero entries for empty."
+      }
+    },
+    {
+      "families": "SerializeValue",
+      "methods": "serialize",
+      "law": {
+        "result": "Write exactly one cell compatible with the requested type. Keep null, unset and empty distinct and return a completion witness only on success.",
+        "writes": "buffer callbacks",
+        "failure": "Report type mismatch, nested serialization failure or size overflow. Discard an unfinished cell."
+      }
+    },
+    {
+      "families": "SerializeRow ByName InOrder SerializeRowInOrder",
+      "methods": "serialize serialize_in_order",
+      "law": {
+        "result": "Encode one cell per requested marker in metadata order. Match by name or position as selected, preserving duplicate marker occurrences.",
+        "writes": "buffer callbacks",
+        "failure": "Reject missing, excess or incompatible fields. A written prefix may remain."
+      }
+    },
+    {
+      "families": "SerializeRow SerializedValues",
+      "methods": "is_empty",
+      "law": {
+        "result": "True exactly when this row supplies no values."
+      }
+    },
+    {
+      "families": "SerializeRowByName",
+      "methods": "partial",
+      "law": {
+        "result": "Start named field matching with no field marked used."
+      }
+    },
+    {
+      "families": "PartialSerializeRowByName",
+      "methods": "serialize_field",
+      "law": {
+        "result": "Match the requested column by name, record its use and serialize its cell.",
+        "writes": "cursor buffer callbacks"
+      }
+    },
+    {
+      "families": "PartialSerializeRowByName",
+      "methods": "check_missing",
+      "law": {
+        "result": "Check that all required fields participated in the named mapping."
+      }
+    },
+    {
+      "families": "NextColumnSerializer row",
+      "methods": "serialize serialize_column finish",
+      "law": {
+        "result": "Match each requested field to the next compatible column. Serialize a cell on a match. On finish check for missing or extra columns.",
+        "writes": "cursor buffer callbacks"
+      }
+    },
+    {
+      "families": "BatchValues RawBatchValues",
+      "methods": "batch_values_iter",
+      "law": {
+        "result": "Return a fresh cursor over the supplied rows in batch order."
+      }
+    },
+    {
+      "families": "BatchValuesFromIterator RawBatchValuesAdapter",
+      "methods": "new",
+      "law": {
+        "result": "Wrap the supplied value source without reordering its rows."
+      }
+    },
+    {
+      "families": "BatchValuesIterator RawBatchValuesIterator",
+      "methods": "count",
+      "law": {
+        "result": "Consume the remaining sequence and return its row count.",
+        "writes": "cursor callbacks",
+        "requires": "Finite input."
+      }
+    },
+    {
+      "families": "BatchValuesIterator RawBatchValuesIterator",
+      "methods": "is_empty_next skip_next",
+      "law": {
+        "result": "Consume one row, returning its emptiness or unit respectively. Return None on exhaustion.",
+        "writes": "cursor callbacks"
+      }
+    },
+    {
+      "families": "BatchValuesIterator RawBatchValuesIterator",
+      "methods": "serialize_next",
+      "law": {
+        "result": "Consume and encode one row or return its serialization error. Return None only on exhaustion.",
+        "writes": "cursor callbacks buffer"
+      }
+    },
+    {
+      "families": "SerializedValues",
+      "methods": "new",
+      "law": {
+        "result": "Start with no elements and zero payload bytes."
+      }
+    },
+    {
+      "families": "SerializedValues",
+      "methods": "from_closure from_serializable",
+      "law": {
+        "result": "Capture exactly the serialized cells and count from the supplied callback. Reject count overflow.",
+        "writes": "callbacks"
+      }
+    },
+    {
+      "families": "SerializedValues",
+      "methods": "new_from_frame",
+      "law": {
+        "result": "Consume a u16 count and exactly that many length-prefixed cells. Retain cell bytes without the count.",
+        "writes": "cursor"
+      }
+    },
+    {
+      "families": "SerializedValues",
+      "methods": "add_value",
+      "law": {
+        "result": "Append one encoded cell and increment count by one.",
+        "writes": "buffer callbacks",
+        "failure": "Reject a 65536th value or failed serialization, restoring both count and payload length."
+      }
+    },
+    {
+      "families": "SerializedValues",
+      "methods": "write_to_request",
+      "law": {
+        "result": "Append the u16 count followed by the unchanged encoded cells.",
+        "writes": "buffer",
+        "requires": "Output has room."
+      }
+    },
+    {
+      "families": "SerializedValues",
+      "methods": "element_count buffer_size iter",
+      "law": {
+        "result": "Expose cell count, encoded payload length or a cursor over all cells in insertion order."
+      }
+    },
+    {
+      "families": "RowWriter CellWriter",
+      "methods": "new new_without_size",
+      "law": {
+        "result": "Borrow the output at its current end. Start a zero-count row or one cell with the selected length mode."
+      }
+    },
+    {
+      "families": "RowWriter",
+      "methods": "value_count",
+      "law": {
+        "result": "Return the number of cell writers issued including cells appended from another row."
+      }
+    },
+    {
+      "families": "RowWriter",
+      "methods": "append_serialize_row make_cell_writer",
+      "law": {
+        "result": "Append the row and its count or increment count by one and return the next cell writer.",
+        "writes": "buffer"
+      }
+    },
+    {
+      "families": "CellWriter",
+      "methods": "set_null set_unset",
+      "law": {
+        "result": "Consume this writer by appending the signed big-endian i32 -1 for null or -2 for unset.",
+        "writes": "buffer"
+      }
+    },
+    {
+      "families": "CellWriter",
+      "methods": "set_value",
+      "law": {
+        "result": "Reject lengths above i32::MAX. Write the selected prefix followed by exactly the supplied bytes.",
+        "writes": "buffer"
+      }
+    },
+    {
+      "families": "CellWriter",
+      "methods": "into_value_builder",
+      "law": {
+        "result": "Start a single incremental value, reserving space for its length where required.",
+        "writes": "buffer"
+      }
+    },
+    {
+      "families": "CellValueBuilder",
+      "methods": "make_sub_writer make_sub_writer_with_vint_size make_sub_writer_without_size",
+      "law": {
+        "result": "Lend the next cell writer with i32, unsigned vint or omitted length respectively."
+      }
+    },
+    {
+      "families": "CellValueBuilder",
+      "methods": "append_bytes",
+      "law": {
+        "result": "Append bytes in order to the current value.",
+        "writes": "buffer"
+      }
+    },
+    {
+      "families": "CellValueBuilder",
+      "methods": "finish",
+      "law": {
+        "result": "Finalize the selected size prefix for the accumulated payload, rejecting overflow before returning a completion witness.",
+        "writes": "buffer"
+      }
+    },
+    {
+      "families": "DeserializeValue DeserializeRow ColumnIterator frame_slice",
+      "methods": "type_check",
+      "law": {
+        "result": "Accept a compatible source type or ordered set of columns for the target Rust type and mapping attributes. A raw FrameSlice accepts any type.",
+        "writes": "callbacks"
+      }
+    },
+    {
+      "families": "DeserializeValue DeserializeRow frame_slice value",
+      "methods": "deserialize deser_cql_value",
+      "law": {
+        "result": "Decode exactly the represented cell or row under its metadata. Preserve nullability, field order and frame lifetimes. Lazy containers can defer element errors.",
+        "writes": "cursor callbacks",
+        "requires": "For typed decoding, type_check succeeded on these same specifications.",
+        "failure": "Reject malformed values or incompatible nulls and propagate nested errors with field context."
+      }
+    },
+    {
+      "families": "FrameSlice",
+      "methods": "new new_empty new_borrowed",
+      "law": {
+        "result": "Start over all supplied bytes or the empty slice. Borrowed slices use an empty original frame."
+      }
+    },
+    {
+      "families": "FrameSlice",
+      "methods": "as_original_frame_bytes as_slice as_slice_mut is_empty to_bytes",
+      "law": {
+        "result": "Expose the original frame, remaining slice, mutable cursor or its emptiness as requested. to_bytes owns exactly the remaining content, copying when necessary."
+      }
+    },
+    {
+      "families": "FrameSlice",
+      "methods": "read_exact_bytes read_n_bytes read_cql_bytes",
+      "law": {
+        "result": "Consume exactly the requested length or one signed-length CQL byte field. A negative CQL length yields None. read_n_bytes yields None on empty input.",
+        "writes": "cursor",
+        "failure": "Reject insufficient input without advancing."
+      }
+    },
+    {
+      "families": "FrameSlice",
+      "methods": "split_at chunks_exact",
+      "law": {
+        "result": "Split at mid preserving both parts or enumerate complete fixed-width chunks without the tail.",
+        "requires": "mid <= remaining length and chunk size > 0 where applicable."
+      }
+    },
+    {
+      "families": "RawRowIterator RawRowLendingIterator TypedRowIterator ColumnIterator",
+      "methods": "new",
+      "law": {
+        "result": "Start before the first declared row or column with the supplied bytes and metadata. Check target compatibility when constructing a typed iterator.",
+        "writes": "callbacks"
+      }
+    },
+    {
+      "families": "RawRowIterator RawRowLendingIterator TypedRowIterator ColumnIterator UdtIterator",
+      "methods": "metadata rows_remaining specs columns_remaining fields",
+      "law": {
+        "result": "Expose the bound metadata or number of items remaining at this cursor."
+      }
+    },
+    {
+      "families": "VectorIterator",
+      "methods": "into_vec",
+      "law": {
+        "result": "Decode all remaining elements in order, returning the first element error.",
+        "writes": "cursor callbacks"
+      }
+    },
+    {
+      "families": "DeserializedMetadataAndRawRows",
+      "methods": "metadata metadata_and_rows_bytes_size raw_rows rows_bytes_size rows_count rows_iter mock_empty",
+      "law": {
+        "result": "Preserve the metadata and raw row suffix. Expose their requested lengths, declared row count or fresh cursor. The empty fixture has zero rows."
+      }
+    },
+    {
+      "families": "ColumnSpec TableSpec ResultMetadata",
+      "methods": "borrowed owned into_owned to_owned",
+      "law": {
+        "result": "Keep table identities, column names, types, ordering and metadata ID unchanged while selecting borrowed or independent storage."
+      }
+    },
+    {
+      "families": "ColumnSpec TableSpec ResultMetadata",
+      "methods": "name table_spec typ ks_name table_name col_count col_specs id",
+      "law": {
+        "result": "Read the named component of this specification or metadata, preserving column order and optional IDs."
+      }
+    },
+    {
+      "families": "ColumnType NativeType",
+      "methods": "type_size_for_vector",
+      "law": {
+        "result": "Return 1 for Boolean, 4 for Float or Int, 8 for BigInt, Timestamp or Double and 16 for UUID or Timeuuid. Multiply a known inner width by vector dimension recursively. Otherwise None."
+      }
+    },
+    {
+      "families": "ColumnType",
+      "methods": "supports_special_empty_value",
+      "law": {
+        "result": "Return false for Counter, Duration, collections and user-defined types, true for all others."
+      }
+    },
+    {
+      "families": "ParserState",
+      "methods": "new",
+      "law": {
+        "result": "Start parsing at the beginning of the supplied text."
+      }
+    },
+    {
+      "families": "ParserState",
+      "methods": "accept take_while skip_white parse_while parse_u16",
+      "law": {
+        "result": "Consume only the accepted literal, maximal predicate or whitespace prefix, or a fitting decimal u16 respectively. Return the residual suffix.",
+        "writes": "cursor callbacks"
+      }
+    },
+    {
+      "families": "ParserState ParseError",
+      "methods": "calculate_position get_remaining is_at_eof get_cause error",
+      "law": {
+        "result": "Use the original input and residual suffix to locate the cursor, detect exhaustion or retain the parse cause and position."
+      }
+    },
+    {
+      "families": "test_utils",
+      "methods": "new_for_test",
+      "law": {
+        "result": "Build test result metadata from the supplied column list."
+      }
+    },
+    {
+      "families": "ColumnType",
+      "methods": "into_owned",
+      "law": {
+        "result": "Own all nested names and types, preserving UDT, vector, collection and tuple structure."
+      }
+    },
+    {
+      "families": "MaybeUnset",
+      "methods": "from_option",
+      "law": {
+        "result": "Map Some(v) to Set(v) and None to Unset, distinct from CQL null."
+      }
+    },
+    {
+      "families": "CqlValue",
+      "methods": "as_ascii as_bigint as_blob as_boolean as_counter as_cql_date as_cql_duration as_cql_time as_cql_timestamp as_double as_float as_inet as_int as_list as_map as_set as_smallint as_text as_timeuuid as_tinyint as_udt as_uuid as_vector into_blob into_cql_decimal into_cql_varint into_pair_vec into_string into_udt_pair_vec into_vec",
+      "law": {
+        "result": "Return Some(payload) for the selected variant, otherwise None. into_vec accepts List, Set and Vector, into_string accepts Ascii and Text, into_pair_vec accepts Map and into_udt_pair_vec preserves UDT names. into methods consume the value."
+      }
+    },
+    {
+      "families": "CqlDecimal CqlDecimalBorrowed",
+      "methods": "as_signed_be_bytes_slice_and_exponent from_signed_be_bytes_and_exponent from_signed_be_bytes_slice_and_exponent into_signed_be_bytes_and_exponent",
+      "law": {
+        "result": "Preserve the signed big-endian unscaled bytes and decimal exponent exactly. Borrow, copy or transfer ownership as indicated by the signature."
+      }
+    },
+    {
+      "families": "CqlVarint CqlVarintBorrowed",
+      "methods": "as_signed_bytes_be_slice from_signed_bytes_be from_signed_bytes_be_slice into_signed_bytes_be",
+      "law": {
+        "result": "Preserve the two's-complement big-endian byte sequence including redundant sign extension."
+      }
+    },
+    {
+      "families": "CqlTimeuuid",
+      "methods": "as_bytes as_fields as_u128 as_u64_pair from_bytes from_bytes_le from_fields from_fields_le from_slice from_slice_le from_u128 from_u128_le from_u64_pair nil",
+      "law": {
+        "result": "Use the corresponding uuid::Uuid representation. nil is all zeros. Respect field versus integer endianness and reject slices whose length differs from 16."
+      }
+    },
+    {
+      "families": "CqlTimestamp",
+      "methods": "now",
+      "law": {
+        "result": "Sample system time in milliseconds relative to the Unix epoch.",
+        "writes": "clock"
+      }
+    },
+    {
+      "families": "CqlTimestamp",
+      "methods": "checked_duration_since",
+      "law": {
+        "result": "Return None if earlier is later, otherwise Some of the exact nonnegative millisecond difference."
+      }
+    },
+    {
+      "families": "Add Sub",
+      "methods": "add sub",
+      "law": {
+        "result": "Return the timestamp plus or minus the duration truncated to milliseconds.",
+        "requires": "The signed millisecond result fits i64. Otherwise the operation panics."
+      }
+    },
+    {
+      "families": "AddAssign SubAssign",
+      "methods": "add_assign sub_assign",
+      "law": {
+        "result": "Add or subtract the duration truncated to milliseconds. Assignment stores exactly that result.",
+        "writes": "receiver",
+        "requires": "The signed millisecond result fits i64. Otherwise the operation panics."
+      }
+    },
+    {
+      "families": "CustomTranslationError ColumnSpecParseError SerializationError DeserializationError TypeCheckError TryFromPrimitiveError",
+      "methods": "new",
+      "law": {
+        "result": "Retain the supplied failure and any provided type, index or value information in the selected error wrapper."
+      }
+    },
+    {
+      "families": "BrokenConnectionError CustomTranslationError DeserializationError SerializationError TypeCheckError",
+      "methods": "downcast_ref",
+      "law": {
+        "result": "Return a borrow only when the underlying concrete error type matches the requested type."
+      }
+    },
+    {
+      "families": "DeserializationError SerializationError TypeCheckError",
+      "methods": "try_downcast_mut",
+      "law": {
+        "result": "Return an exclusive borrow only if the inner error has the requested type and its backing storage grants unique access."
+      }
+    },
+    {
+      "families": "ConnectionError",
+      "methods": "is_address_unavailable_for_use",
+      "law": {
+        "result": "Classify address binding failures eligible for another local port."
+      }
+    },
+    {
+      "families": "ConnectionSetupRequestError",
+      "methods": "get_error",
+      "law": {
+        "result": "Borrow the underlying setup request failure."
+      }
+    },
+    {
+      "families": "RequestError PartitionKeyError",
+      "methods": "into_execution_error",
+      "law": {
+        "result": "Map the failure into its public execution category, retaining the underlying cause or selected timeout."
+      }
+    },
+    {
+      "families": "row value",
+      "methods": "mk_deser_err mk_ser_err mk_typck_err deser_error_replace_rust_name",
+      "law": {
+        "result": "Wrap the supplied codec failure with its Rust type context, or replace that name while keeping the underlying failure."
+      }
+    },
+    {
+      "families": "Error",
+      "methods": "source",
+      "law": {
+        "result": "Borrow the underlying cause for a chained failure, otherwise None."
+      }
+    },
+    {
+      "families": "Clone",
+      "methods": "clone",
+      "law": {
+        "result": "Return an equivalent snapshot or shared handle according to the receiver's ownership. Retain shared storage for the lifetime of both owners.",
+        "writes": "callbacks"
+      }
+    },
+    {
+      "families": "Default",
+      "methods": "default",
+      "law": {
+        "result": "Use field defaults for derived records. Built-in policies and builders start with their documented default settings and fresh local state."
+      }
+    },
+    {
+      "families": "Debug Display",
+      "methods": "fmt",
+      "law": {
+        "result": "Render this value into the supplied formatter using its flags. Report a sink failure without rolling back a written prefix.",
+        "writes": "formatter callbacks"
+      }
+    },
+    {
+      "families": "Hash",
+      "methods": "hash",
+      "law": {
+        "result": "Feed the hasher an equality-consistent encoding. Equal keys must have identical hash contributions.",
+        "writes": "hasher callbacks"
+      }
+    },
+    {
+      "families": "PartialEq Ord PartialOrd",
+      "methods": "eq cmp partial_cmp",
+      "law": {
+        "result": "Compare these operands under the receiver's value relation. Equal ordering agrees with equality. None denotes incomparability. Total comparisons are transitive and reverse with operand order.",
+        "writes": "callbacks"
+      }
+    },
+    {
+      "families": "Eq",
+      "methods": "assert_fields_are_eq",
+      "law": {
+        "result": "Require field Eq obligations at compile time. Return unit without modifying the value."
+      }
+    },
+    {
+      "families": "From statement session value batch client_routes tls openssl",
+      "methods": "from",
+      "law": {
+        "result": "Convert to the named destination type. Preserve represented input at destination precision. Error injections retain the underlying cause or its public classification."
+      }
+    },
+    {
+      "families": "TryFrom TryInto fetching",
+      "methods": "try_from try_into",
+      "law": {
+        "result": "Convert if the input lies in the destination domain. Reject unrepresentable times, invalid discriminants or incompatible types with the associated error."
+      }
+    },
+    {
+      "families": "FromStr sharding",
+      "methods": "from_str",
+      "law": {
+        "result": "Parse the receiver's token, UUID or protocol spelling, rejecting malformed input."
+      }
+    },
+    {
+      "families": "AsRef",
+      "methods": "as_ref",
+      "law": {
+        "result": "Borrow the corresponding representation of this same value."
+      }
+    },
+    {
+      "families": "IntoIterator",
+      "methods": "into_iter",
+      "law": {
+        "result": "Transfer the sequence to a cursor at its first remaining element."
+      }
+    },
+    {
+      "families": "Iterator RawRowLendingIterator",
+      "methods": "next nth",
+      "law": {
+        "result": "Consume one item or skip n then consume one. Preserve source order and item errors. Return None on exhaustion.",
+        "writes": "cursor callbacks"
+      }
+    },
+    {
+      "families": "Iterator RawRowLendingIterator",
+      "methods": "size_hint",
+      "law": {
+        "result": "Bound the remaining count between the lower and any present upper estimate."
+      }
+    },
+    {
+      "families": "Extend",
+      "methods": "extend",
+      "law": {
+        "result": "Incorporate all supplied route entries in iterator order under the route key policy.",
+        "writes": "receiver callbacks"
+      }
+    },
+    {
+      "families": "scylla_macros",
+      "methods": "deserialize_row_derive deserialize_value_derive serialize_row_derive serialize_value_derive",
+      "law": {
+        "result": "Generate the requested row or value trait implementation with the declared generics, lifetimes, field renames, omissions and ordering policy. Invalid derives emit compiler diagnostics.",
+        "writes": "compiler"
+      }
+    },
+    {
+      "families": "_",
+      "methods": "serialize deserialize",
+      "law": {
+        "result": "Dispatch the enabled Serde derive over the declared fields and variants using the caller's serializer or deserializer. Propagate its format error.",
+        "writes": "callbacks buffer cursor"
+      }
+    },
+    {
+      "families": "DefaultRetrySession",
+      "methods": "decide_should_retry",
+      "law": {
+        "result": "Serial and LocalSerial always stop. For nonserial consistency, retry the next target after stream ID exhaustion or bootstrapping. For broken connection, overload, ServerError or TruncateError do so only when idempotent. These cases do not spend the allowances below. Stop on all unlisted failures. Unavailable retries next. ReadTimeout retries same when received >= required and no data was present. WriteTimeout retries same only for idempotent BatchLog. Each of those three cases spends its own single allowance, then stops on recurrence until reset. Never change consistency.",
+        "writes": "policy"
+      }
+    },
+    {
+      "families": "DowngradingConsistencyRetrySession",
+      "methods": "decide_should_retry",
+      "law": {
+        "result": "For Serial and LocalSerial retry next on Unavailable and stop otherwise, preserving the allowance. For nonserial consistency, retry the next target after stream ID exhaustion or bootstrapping. For broken connection, overload, ServerError or TruncateError do so only when idempotent. These cases do not spend the allowances below. Stop on all unlisted failures. With the shared allowance spent, stop. Otherwise spend it on Unavailable and reduce by alive count, on ReadTimeout with received < required and reduce by received count, or with sufficient responses and no data retry same. Spend it on any idempotent WriteTimeout. Ignore Simple or Batch with received > 0, reduce UnloggedBatch by received, retry BatchLog on the same target and stop otherwise. Reduction retries the same target at Three for count >= 3, Two for 2, One for 1 or remaining EachQuorum cases, and stops otherwise. Other retries preserve consistency.",
+        "writes": "policy"
+      }
+    },
+    {
+      "families": "FallthroughRetrySession",
+      "methods": "decide_should_retry",
+      "law": {
+        "result": "Always return DontRetry without spending any allowance."
+      }
+    },
+    {
+      "families": "DefaultPolicy",
+      "methods": "pick fallback",
+      "law": {
+        "result": "Prefer an eligible known leader for global keyspaces except at ONE and LOCAL_ONE, then eligible replicas in the preferred rack and datacenter. With a preferred datacenter, use remote nodes only with failover enabled. Keep LWT replica ordering deterministic before latency penalties. Defer expensive selection to fallback. Try connected replicas, then connected nodes and finally enabled nodes. Defer slow targets when latency awareness applies.",
+        "writes": "policy rng clock observers"
+      }
+    },
+    {
+      "families": "SingleTargetLoadBalancingPolicy",
+      "methods": "pick",
+      "law": {
+        "result": "Keep the specified shard. Return the supplied node directly, look up by host ID or choose the first matching socket address. Return None and allow a rate-limited warning on a miss.",
+        "writes": "observers clock"
+      }
+    },
+    {
+      "families": "SingleTargetLoadBalancingPolicy",
+      "methods": "fallback",
+      "law": {
+        "result": "Return an empty plan."
+      }
+    },
+    {
+      "families": "SimpleSpeculativeExecutionPolicy PercentileSpeculativeExecutionPolicy",
+      "methods": "max_retry_count",
+      "law": {
+        "result": "Return the configured maximum number of additional attempts."
+      }
+    },
+    {
+      "families": "SimpleSpeculativeExecutionPolicy",
+      "methods": "retry_interval",
+      "law": {
+        "result": "Return the exact configured delay."
+      }
+    },
+    {
+      "families": "PercentileSpeculativeExecutionPolicy",
+      "methods": "retry_interval",
+      "law": {
+        "result": "Use the configured percentile of observed latency in milliseconds. On missing data or histogram error warn and use 100 ms.",
+        "writes": "observers"
+      }
+    },
+    {
+      "families": "SimpleTimestampGenerator",
+      "methods": "next_timestamp",
+      "law": {
+        "result": "Return wall time in microseconds since the Unix epoch.",
+        "writes": "clock",
+        "requires": "Time is at or after the Unix epoch and fits i64 microseconds."
+      }
+    },
+    {
+      "families": "MonotonicTimestampGenerator",
+      "methods": "next_timestamp",
+      "law": {
+        "result": "Atomically issue max(current wall time in microseconds, last issued + 1). Before the Unix epoch use last issued + 1. Apply the configured warning schedule to excessive drift.",
+        "writes": "clock policy observers",
+        "requires": "The next timestamp fits i64."
+      }
+    },
+    {
+      "families": "AcceptAllHostFilter",
+      "methods": "accept",
+      "law": {
+        "result": "Always return true."
+      }
+    },
+    {
+      "families": "DcHostFilter",
+      "methods": "accept",
+      "law": {
+        "result": "Return true exactly for a present datacenter matching the configured string."
+      }
+    },
+    {
+      "families": "AllowListHostFilter",
+      "methods": "accept",
+      "law": {
+        "result": "Accept untranslatable addresses and exactly the translatable addresses in the resolved set."
+      }
+    },
+    {
+      "families": "AddressMap",
+      "methods": "translate_address",
+      "law": {
+        "result": "Return the socket address associated with the untranslated address.",
+        "failure": "Return NoRuleForAddress on a miss."
+      }
+    },
+    {
+      "families": "AddressStrings",
+      "methods": "translate_address",
+      "law": {
+        "result": "Scan in iteration order, skipping malformed source addresses. Parse the destination of the first matching source.",
+        "failure": "Return InvalidAddressInRule for a malformed selected destination and NoRuleForAddress for a miss."
+      }
+    },
+    {
+      "families": "CDCPartitionerHasher",
+      "methods": "write",
+      "law": {
+        "result": "Retain up to the first eight bytes across writes. Ignore all later bytes.",
+        "writes": "hasher"
+      }
+    },
+    {
+      "families": "CDCPartitionerHasher",
+      "methods": "finish",
+      "law": {
+        "result": "Interpret the first eight bytes as signed big endian. For fewer bytes return the minimum token."
+      }
+    },
+    {
+      "families": "Murmur3PartitionerHasher",
+      "methods": "write",
+      "law": {
+        "result": "Extend the Cassandra Murmur3 input in byte order, retaining an incomplete 16-byte tail.",
+        "writes": "hasher"
+      }
+    },
+    {
+      "families": "Murmur3PartitionerHasher",
+      "methods": "finish",
+      "law": {
+        "result": "Return the first signed lane of the Cassandra Murmur3 x64 128-bit hash, zero seed, with sign-extended tail bytes."
+      }
+    },
+    {
+      "families": "PartitionerHasherAny",
+      "methods": "write",
+      "law": {
+        "result": "Extend the active CDC or Murmur3 state without changing the tag.",
+        "writes": "hasher"
+      }
+    },
+    {
+      "families": "PartitionerHasherAny",
+      "methods": "finish",
+      "law": {
+        "result": "Return exactly the active CDC or Murmur3 hasher's token."
+      }
+    },
+    {
+      "families": "CqlTimeuuid",
+      "methods": "eq cmp partial_cmp",
+      "law": {
+        "result": "Compare the 60-bit timestamp first, then bytes 8 through 15 lexicographically as signed bytes. Ignore the version nibble. Equality means both keys match."
+      }
+    },
+    {
+      "families": "Node",
+      "methods": "eq",
+      "law": {
+        "result": "Return true exactly when both nodes have the same host UUID."
+      }
+    },
+    {
+      "families": "CqlVarint CqlVarintBorrowed",
+      "methods": "eq",
+      "law": {
+        "result": "Compare signed values ignoring redundant leading sign bytes. Empty is distinct from zero."
+      }
+    },
+    {
+      "families": "CqlTimeuuid Node CqlVarint CqlVarintBorrowed",
+      "methods": "hash",
+      "law": {
+        "result": "Hash only the equality key, respectively timestamp and signed low bytes, host UUID, or normalized integer bytes.",
+        "writes": "hasher callbacks"
+      }
+    },
+    {
+      "families": "PreparedStatement",
+      "methods": "clone",
+      "law": {
+        "result": "Share the preparation and metadata, copy configuration, page size and partitioner, and clear prepare tracing IDs on the clone."
+      }
+    },
+    {
+      "families": "Batch",
+      "methods": "default",
+      "law": {
+        "result": "Start a logged batch with zero statements and no overrides."
+      }
+    },
+    {
+      "families": "PoolSize",
+      "methods": "default",
+      "law": {
+        "result": "Request exactly one connection per shard."
+      }
+    },
+    {
+      "families": "FrameParams",
+      "methods": "default",
+      "law": {
+        "result": "Use protocol version 4 with zero flags and stream ID zero."
+      }
+    },
+    {
+      "families": "QueryParameters",
+      "methods": "default",
+      "law": {
+        "result": "Use LocalQuorum with no serial consistency, timestamp, page size or paging token. Request metadata and send zero values."
+      }
+    },
+    {
+      "families": "Consistency",
+      "methods": "default",
+      "law": {
+        "result": "Use LocalQuorum."
+      }
+    },
+    {
+      "families": "PageSize",
+      "methods": "default",
+      "law": {
+        "result": "Use 5000 rows."
+      }
+    },
+    {
+      "families": "PartitionerName",
+      "methods": "default",
+      "law": {
+        "result": "Select Murmur3."
+      }
+    },
+    {
+      "families": "PagingState",
+      "methods": "default",
+      "law": {
+        "result": "Start before the first page with no paging token."
+      }
+    },
+    {
+      "families": "ShardAwarePortRange",
+      "methods": "default",
+      "law": {
+        "result": "Use the inclusive range 49152 through 65535."
+      }
+    },
+    {
+      "families": "SerializedValues",
+      "methods": "default",
+      "law": {
+        "result": "Return zero cells and zero encoded bytes."
+      }
+    },
+    {
+      "families": "MaybeUnset",
+      "methods": "default",
+      "law": {
+        "result": "Return Unset for every payload type."
+      }
+    },
+    {
+      "families": "DefaultPolicy DefaultPolicyBuilder",
+      "methods": "default",
+      "law": {
+        "result": "Enable token awareness and replica shuffling. Inherit locality. Disable datacenter failover and latency filtering."
+      }
+    },
+    {
+      "families": "InFlightRequests",
+      "methods": "default",
+      "law": {
+        "result": "Open admission with zero active requests."
+      }
+    },
+    {
+      "families": "SharedPlan",
+      "methods": "next",
+      "law": {
+        "result": "Advance the underlying iterator while holding the shared lock. Each yielded entry is consumed by one caller.",
+        "writes": "cursor callbacks",
+        "requires": "The plan mutex is not poisoned."
+      }
+    },
+    {
+      "families": "Plan",
+      "methods": "next",
+      "law": {
+        "result": "Use pick once then fallback, including when pick deferred. Supply a random shard if unknown. On the first target's host skip later unknown shards and repeats of the first resolved shard. Keep distinct explicit shards. Return None on exhaustion.",
+        "writes": "cursor callbacks rng observers"
+      }
+    },
+    {
+      "families": "ByteIterator",
+      "methods": "next",
+      "law": {
+        "result": "Yield the next field slice, preserving CQL null for length-prefixed fields. Return None on exhaustion.",
+        "writes": "cursor",
+        "failure": "The item carries the low-level length or truncation error."
+      }
+    },
+    {
+      "families": "RowIterator",
+      "methods": "next nth",
+      "law": {
+        "result": "Consume in metadata order and yield the requested remaining row, column, collection item or key/value pair. None denotes exhaustion.",
+        "writes": "cursor callbacks",
+        "failure": "Report the failing cell, nested type or malformed row as an item error."
+      }
+    },
+    {
+      "families": "UdtIterator",
+      "methods": "next",
+      "law": {
+        "result": "Consume one field specification. Pair it with None for missing, Some(None) for null or Some(Some(bytes)) for a value. End when no fields remain.",
+        "writes": "cursor",
+        "failure": "Retain the field specification alongside the item decode error."
+      }
+    },
+    {
+      "families": "SerializedValuesIterator",
+      "methods": "next",
+      "law": {
+        "result": "Read the next encoded cell as Null, Unset or Value, preserving payload bytes. None denotes exhaustion.",
+        "writes": "cursor"
+      }
+    },
+    {
+      "families": "client::session::Session",
+      "methods": "drop",
+      "law": {
+        "result": "Close admission and signal tracked session work to stop without waiting for connection closure. Pager-owned tasks retain their own abort handles.",
+        "writes": "admission workers"
+      }
+    },
+    {
+      "families": "client::pager::slot_channel::SlotSender",
+      "methods": "drop",
+      "law": {
+        "result": "Publish sender loss and wake a registered receiving task after unlocking.",
+        "writes": "pager wake"
+      }
+    },
+    {
+      "families": "cluster::metadata::merge_channel::Sender",
+      "methods": "drop",
+      "law": {
+        "result": "Publish sender loss before notifying the receiver.",
+        "writes": "metadata wake"
+      }
+    },
+    {
+      "families": "cluster::metadata::merge_channel::Receiver",
+      "methods": "drop",
+      "law": {
+        "result": "Publish receiver loss to the sender.",
+        "writes": "metadata"
+      }
+    },
+    {
+      "families": "network::connection::RouterGuard",
+      "methods": "drop",
+      "law": {
+        "result": "Publish connection failure to unresolved slots, retaining the first published outcome.",
+        "writes": "connections wake"
+      }
+    },
+    {
+      "families": "network::connection_pool::PoolRefiller",
+      "methods": "drop",
+      "law": {
+        "result": "Close the published pool, notify waiters and remove retained connections from metrics.",
+        "writes": "connections wake observers"
+      }
+    },
+    {
+      "families": "observability::driver_tracing::RequestSpan",
+      "methods": "drop",
+      "law": {
+        "result": "Record the final speculative execution count on this span.",
+        "writes": "observers"
+      }
+    }
+  ]
+}

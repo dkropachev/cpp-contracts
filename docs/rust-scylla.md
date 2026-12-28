@@ -1,0 +1,76 @@
+# Scylla Rust driver jobs
+
+The experiment on [the driver fork](https://github.com/dkropachev/scylla-rust-driver/tree/experiments/cpp-contracts) pins this repository in `contracts/verifier.rev`. Both `contracts scylla` and `cargo contracts scylla` call the same Rust library on Linux. Use the checkout at that pin to build the CLI and the separate nightly compiler helper.
+
+```bash
+cargo +stable build --manifest-path rust/Cargo.toml --locked --release -p contracts-cli
+cargo +nightly-2026-08-20 build --manifest-path rust/driver/Cargo.toml --locked
+cargo +stable test --manifest-path rust/Cargo.toml --locked -p contracts-scylla
+```
+
+## Running a job
+
+Use a clean driver checkout with its experiment lock applied. The fork's
+`contracts/CI.md` describes preparation, image and Cargo mounts, the
+three-node runtime setup, and how to collect a full attempt. The proof
+image sees the pinned verifier at `/workspace` and the driver at
+`/driver`. Only the driver's ignored `build/` directory needs to be
+writable in either checkout.
+
+```bash
+runner=/workspace/rust/target/release/contracts
+"$runner" --root /driver boundaries validate
+"$runner" --root /driver scylla run source --verifier /workspace --run-id example-1
+"$runner" --root /driver scylla gate source --verifier /workspace --run-id example-1
+```
+
+Each worker starts with a fresh build directory. A source gate needs only
+the source receipt. A full gate needs the full, matrix, loaded, benchmark
+and runtime receipts from the same driver revision, verifier revision,
+lockfiles, image declaration, boundary registry and attempt. Copy these
+five JSON files to one driver's `build/receipts/`. Run the gate from a
+checkout of that same revision with the same lock. The gate needs no
+network, Python, proof binaries or cluster. It trusts artifact delivery
+from the workflow. Receipt checks alone cannot re-execute the proofs.
+
+The gate writes `build/coverage.json` and `build/coverage.md`. A passing
+selection still reports the whole driver as unproved. Add
+`--require-whole` to return exit code 1 while blockers remain. Failed
+workers retain the stage log, partial timing data and any available
+failed scalar cases. Use a fresh attempt after a failure.
+
+## What runs where
+
+The Rust workspace owns the job plan, process deadlines and resource
+measurements, source and full evidence reconstruction, default and
+all-feature operation ledgers, public law selection, task registration
+ownership, replay checks, Cargo request selection, benchmark phases,
+runtime controls and final gate. The manifest declares two base profiles.
+The matrix probes distinguish additional feature requests. Grouping two
+requests into one class gives neither request proof credit.
+
+The Python modules in `cpp_contracts/scylla` still construct selected
+proof inputs and call the existing compiler, temporal, incremental,
+executable and dual-kernel verification engines. The runner sets
+`SCYLLA_DRIVER` and `CONTRACTS_SCYLLA` for those modules. AnTT files,
+compiler inputs, selectors, Rust fixtures and experiment locks stay in
+the driver. [Issue #309](https://github.com/dkropachev/cpp-contracts/issues/309)
+tracks the remaining adapters through the native engine migration.
+
+## Checking retained packages
+
+Keep the entire worker checkout, including the uncompressed proof
+packages. The following comparison independently reconstructs the
+selection from the source worker's files. It leaves both the inputs and
+the original receipt unchanged.
+
+```bash
+SCYLLA_JOB=source SCYLLA_JOB_ROOT=/driver cargo +stable test --release --locked \
+  --manifest-path rust/Cargo.toml -p contracts-scylla --test jobs -- --ignored
+```
+
+Use `SCYLLA_JOB=full` with a full worker checkout. For a matrix checkout,
+set `SCYLLA_REPLAY_BUILD=/driver/build` and run the ignored
+`features_retained` and `replay_retained` tests. These controls exercise
+missing kernel logs, changed compiler inputs and incomplete selections on
+private copies.

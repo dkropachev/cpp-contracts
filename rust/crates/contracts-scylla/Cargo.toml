@@ -1,0 +1,21 @@
+[package]
+name = "contracts-scylla"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Scylla Rust driver proof selections, controls and coverage gate"
+
+[dependencies]
+base64 = "0.22"
+clap.workspace = true
+contracts-schema.workspace = true
+contracts-boundaries.workspace = true
+hex.workspace = true
+libc.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
+sha2.workspace = true
+tempfile.workspace = true
+toml.workspace = true
