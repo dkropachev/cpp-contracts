@@ -1,0 +1,250 @@
+//! Return-bit correspondence for the u64 specialization only. The reviewed
+//! instruction patterns are part of the trusted translation to arithmetic.
+use crate::{run_seastar_pilot, verify_seastar_pilot_receipt, SeastarError, SeastarPilotKind};
+use contracts_antt::{AnTTProjectInput, AnTTRunner, DualKernelVerdict};
+use contracts_exec::target_x86_64::parse_elf64_object;
+use contracts_schema::{canonical_json_sha256, read_regular_to_string, sha256_bytes};
+use serde_json::{json, Value};
+use std::path::Path;
+
+type Result<T> = std::result::Result<T, SeastarError>;
+
+// Match complete definitions. Dev keeps the out-of-line template, while
+// release inlines it in the two wrappers. The dev stack slots hold v and a.
+const DEV_PREFIX: &str = "  %3 = alloca i64, align 8
+  %4 = alloca i64, align 8
+  store i64 %0, ptr %3, align 8
+  store i64 %1, ptr %4, align 8
+  %5 = load i64, ptr %3, align 8
+  %6 = load i64, ptr %4, align 8
+";
+const DEV_UP: &str = "  %7 = add i64 %5, %6
+  %8 = sub i64 %7, 1
+  %9 = load i64, ptr %4, align 8
+  %10 = sub i64 %9, 1
+  %11 = xor i64 %10, -1
+  %12 = and i64 %8, %11
+  ret i64 %12";
+const DEV_DOWN: &str = "  %7 = sub i64 %6, 1
+  %8 = xor i64 %7, -1
+  %9 = and i64 %5, %8
+  ret i64 %9";
+const RELEASE_UP: &str = "  %3 = add i64 %0, -1
+  %4 = add i64 %3, %1
+  %5 = sub i64 0, %1
+  %6 = and i64 %4, %5
+  ret i64 %6";
+const RELEASE_DOWN: &str = "  %3 = sub i64 0, %1
+  %4 = and i64 %0, %3
+  ret i64 %4";
+
+struct Pattern {
+    symbol: &'static str,
+    definition: String,
+    code: Vec<u8>,
+}
+
+fn patterns(release: bool) -> [Pattern; 2] {
+    [true, false].map(|up| pattern(release, up))
+}
+
+fn pattern(release: bool, up: bool) -> Pattern {
+    let (symbol, definition, code) = if release {
+        let (symbol, body, code): (_, _, &[u8]) = if up {
+            // LEA v+a, DEC, NEG a, AND, RET
+            (
+                "pilot_align_up_u64",
+                RELEASE_UP,
+                &[
+                    0x48, 0x8d, 0x04, 0x37, 0x48, 0xff, 0xc8, 0x48, 0xf7, 0xde, 0x48, 0x21, 0xf0,
+                    0xc3,
+                ],
+            )
+        } else {
+            // MOV a, NEG, AND v, RET
+            (
+                "pilot_align_down_u64",
+                RELEASE_DOWN,
+                &[0x48, 0x89, 0xf0, 0x48, 0xf7, 0xd8, 0x48, 0x21, 0xf8, 0xc3],
+            )
+        };
+        (symbol, format!("define dso_local noundef i64 @{symbol}(i64 noundef %0, i64 noundef %1) local_unnamed_addr #0 {{\n{body}\n}}"), code.to_vec())
+    } else {
+        let (symbol, body) = if up {
+            ("_ZN7seastar8align_upImEET_S1_S1_", DEV_UP)
+        } else {
+            ("_ZN7seastar10align_downImEET_S1_S1_", DEV_DOWN)
+        };
+        // Save rbp, spill arguments, load v. For up, add a and subtract 1.
+        let mut code = vec![
+            0x55, 0x48, 0x89, 0xe5, 0x48, 0x89, 0x7d, 0xf8, 0x48, 0x89, 0x75, 0xf0, 0x48, 0x8b,
+            0x45, 0xf8,
+        ];
+        if up {
+            code.extend([0x48, 0x03, 0x45, 0xf0, 0x48, 0x83, 0xe8, 0x01]);
+        }
+        // Load a, SUB 1, XOR -1, AND, restore rbp, RET.
+        code.extend([
+            0x48, 0x8b, 0x4d, 0xf0, 0x48, 0x83, 0xe9, 0x01, 0x48, 0x83, 0xf1, 0xff, 0x48, 0x21,
+            0xc8, 0x5d, 0xc3,
+        ]);
+        (symbol, format!("define linkonce_odr dso_local noundef i64 @{symbol}(i64 noundef %0, i64 noundef %1) #0 comdat {{\n{DEV_PREFIX}{body}\n}}"), code)
+    };
+    Pattern {
+        symbol,
+        definition,
+        code,
+    }
+}
+
+impl Pattern {
+    fn check(&self, ir: &str, code: &[u8]) -> Result<()> {
+        if !ir.split("\n\n").any(|part| {
+            part.lines()
+                .skip_while(|line| line.starts_with(';'))
+                .eq(self.definition.lines())
+        }) || code != self.code
+        {
+            return Err(SeastarError::Pilot(format!(
+                "unrecognized LLVM or x86-64 alignment body for {}",
+                self.symbol
+            )));
+        }
+        Ok(())
+    }
+}
+
+pub fn verify(root: &Path, profile: &str, output: &Path) -> Result<Value> {
+    let runner = AnTTRunner::discover()?;
+    let run = run_seastar_pilot(
+        root,
+        SeastarPilotKind::Align,
+        profile,
+        output,
+        &runner,
+        None,
+        vec![],
+        true,
+    )?;
+    let receipt = &run.receipt;
+    if receipt.stage1_source.header_sha256
+        != "c65279e149c76593fd6ace34f195e98477402c67728253cb6f0be302ccc57333"
+        || receipt.stage1_source.harness_sha256
+            != "9f8324f64b857ffd0045e72ca84913290da7e73e1d3595179c8d7a3c4afd75d6"
+        || receipt.toolchain.compiler.binary_sha256 != crate::CLANG_SHA256
+    {
+        return Err(SeastarError::Pilot(
+            "unreviewed alignment source or toolchain".into(),
+        ));
+    }
+    let ir = read_regular_to_string(Path::new(&receipt.stage2_llvm_ir.llvm_ir_path))?;
+    let obj = parse_elf64_object(Path::new(&receipt.stage3_x86_64.object_path))?;
+    if obj.object_sha256 != receipt.stage3_x86_64.object_sha256
+        || sha256_bytes(ir.as_bytes()) != receipt.stage2_llvm_ir.llvm_ir_sha256
+    {
+        return Err(SeastarError::Pilot("alignment build changed".into()));
+    }
+    let release = profile.ends_with("-release");
+    let mut symbols = Vec::new();
+    for shape in patterns(release) {
+        let sym = obj.get_function(shape.symbol)?;
+        if !sym.relocations.is_empty() {
+            return Err(SeastarError::Pilot(
+                "unexpected alignment relocation".into(),
+            ));
+        }
+        shape.check(&ir, &sym.raw_bytes)?;
+        symbols.push(
+            json!({"symbol":shape.symbol,"instructions":shape.definition,"bytes":shape.code}),
+        );
+    }
+    let evidence = json!({"profile":profile, "pilot_receipt_sha256":receipt.receipt_sha256, "functions":symbols,
+        "assumptions":["Reviewed translation of the two complete instruction sequences to unsigned arithmetic",
+        "System V x86-64 register arguments, valid private stack and red zone, normal return",
+        "Bitwise complement of a 64-bit word x is UINT64_MAX minus x"]});
+    let binding = canonical_json_sha256(&evidence)?;
+    let mut project = AnTTProjectInput::new("align_values");
+    project.add_file(
+        "src/Lib.antt",
+        format!(
+            "-- Reviewed instructions {binding}\n{}",
+            include_str!("values.antt")
+        ),
+    );
+    let names: &[&str] = if release {
+        &["up_ir", "up_object", "down_ir", "down_object"]
+    } else {
+        &["up_mask", "down_ir"]
+    };
+    for name in names {
+        project.show_theorem(format!("align_values.{name}"));
+    }
+    let proof = runner.verify_project(&project)?;
+    proof.verify_integrity()?;
+    if proof.verdict != DualKernelVerdict::Passed
+        || proof.dual_kernel.shown_theorems != project.shown_theorems
+        || proof.tools.antt_sha256 != crate::ANTT_SHA256
+        || proof.tools.antt_core_sha256 != crate::ANTT_CORE_SHA256
+    {
+        return Err(SeastarError::Pilot(
+            "alignment proof or toolchain mismatch".into(),
+        ));
+    }
+    let replay = verify_seastar_pilot_receipt(receipt, root, &run.workspace_dir, &run.pilot_config);
+    if !replay.valid {
+        return Err(SeastarError::Pilot(format!(
+            "alignment replay failed: {:?}",
+            replay.diagnostics
+        )));
+    }
+    Ok(
+        json!({"schema_version":1,"kind":"seastar-align-u64-return-bits","return_bits":"conditional",
+        "executable_outcome":"unproved","whole_project_complete":false,"evidence":evidence,"pilot_receipt":receipt,"antt_receipt":proof}),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn changes_to_either_representation_are_rejected() {
+        for shape in patterns(true).into_iter().chain(patterns(false)) {
+            shape.check(&shape.definition, &shape.code).unwrap();
+            assert!(shape
+                .check(&shape.definition.replace("and i64", "or i64"), &shape.code)
+                .is_err());
+            let mut bytes = shape.code.clone();
+            let i = bytes.iter().rposition(|b| *b == 0x21).unwrap();
+            bytes[i] = 0x09;
+            assert!(shape.check(&shape.definition, &bytes).is_err());
+        }
+    }
+    #[test]
+    fn alignment_pilot_matrix() {
+        if std::env::var_os("ANTT_REQUIRE_REAL_TOOLS").is_none() {
+            return;
+        }
+        let root = std::path::PathBuf::from(std::env::var_os("SEASTAR_ROOT").unwrap());
+        let dir = tempfile::tempdir().unwrap();
+        let work = std::env::var_os("SEASTAR_PROOF_OUTPUT")
+            .map(|p| Path::new(&p).join("alignment"))
+            .unwrap_or_else(|| dir.path().to_owned());
+        for profile in crate::PILOT_PROFILES {
+            let report = verify(&root, profile, &work).unwrap();
+            let count = if profile.ends_with("-release") { 4 } else { 2 };
+            assert_eq!(
+                report["antt_receipt"]["dual_kernel"]["axioms_none_count"],
+                count
+            );
+            assert_eq!(report["return_bits"], "conditional");
+            assert_eq!(report["executable_outcome"], "unproved");
+            if let Some(out) = std::env::var_os("SEASTAR_PROOF_OUTPUT") {
+                contracts_schema::atomic_write_json(
+                    &Path::new(&out).join(format!("align-{profile}.json")),
+                    &report,
+                )
+                .unwrap();
+            }
+        }
+    }
+}

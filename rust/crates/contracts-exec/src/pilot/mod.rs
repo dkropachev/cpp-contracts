@@ -11,7 +11,7 @@
 //! Strictly enforces:
 //!   - `AnnotationStatus` (`ready`/`pending`) NEVER conflated with `ProofStatus`
 //!   - `progress.discharged_by_safety == false`
-//!   - `#219` external boundaries NEVER promoted to unconditional `proved` (`conditional` max)
+//!   - A valid artifact receipt leaves executable behavior unproved.
 //!   - ZERO `--allow-axioms` and ZERO `--allow-holes`.
 
 use contracts_antt::{
@@ -43,7 +43,7 @@ use crate::target_x86_64::{
 };
 
 /// Schema version for `PilotEvidenceReceipt`.
-pub const PILOT_RECEIPT_SCHEMA_VERSION: u32 = 1;
+pub const PILOT_RECEIPT_SCHEMA_VERSION: u32 = 2;
 
 /// Kind string for `PilotEvidenceReceipt`.
 pub const PILOT_RECEIPT_KIND: &str = "declarative-four-stage-executable-pilot-receipt";
@@ -276,15 +276,15 @@ impl<'de> Deserialize<'de> for PilotEvidenceReceipt {
         D: serde::Deserializer<'de>,
     {
         let raw = PilotEvidenceReceiptWire::deserialize(deserializer)?;
-        raw.progress
-            .validate()
-            .map_err(serde::de::Error::custom)?;
-        if (!raw.stage4_concurrency.active_boundary_ids.is_empty()
-            || !raw.stage4_concurrency.runtime_boundary_hooks.is_empty())
-            && (raw.unconditional_proved || raw.executable_outcome == ProofStatus::Proved)
+        raw.progress.validate().map_err(serde::de::Error::custom)?;
+        if raw.unconditional_proved
+            || matches!(
+                raw.executable_outcome,
+                ProofStatus::Conditional | ProofStatus::Proved
+            )
         {
             return Err(serde::de::Error::custom(
-                "PilotEvidenceReceipt cannot assert unconditional_proved=true or executable_outcome=proved while #219 external boundaries or runtime_boundary_hooks are active",
+                "pilot artifact checks cannot assert executable preservation",
             ));
         }
         Ok(Self {
@@ -1133,34 +1133,25 @@ pub fn run_configured_pilot(
     let conc_lib = find_exec_library("concurrency_lowering/ConcurrencyLowering").ok_or_else(|| {
         ExecError::Library("missing packaged ConcurrencyLowering.antt".to_string())
     })?;
-    let profile_tag = digest_to_nat(&sha256_bytes(opts.profile_id.as_bytes()));
-    let stage1_nat = digest_to_nat(&stage1.stage_out_digest);
-    let stage2_nat = digest_to_nat(&stage2.stage_out_digest);
-    let stage3_nat = digest_to_nat(&stage3.stage_out_digest);
-    let boundary_nat = digest_to_nat(&boundary_registry_sha256);
-    let flags_nat = digest_to_nat(&cxx_flags_sha256);
+    // Keep provenance in the proof input. Equality of a digest with itself
+    // establishes no relation between source semantics and machine behavior.
+    let binding = canonical_json_sha256(&(
+        &opts.profile_id,
+        &stage1.stage_out_digest,
+        &stage2.stage_out_digest,
+        &stage3.stage_out_digest,
+        &boundary_registry_sha256,
+        &cxx_flags_sha256,
+    ))?;
     let halo_bool = if halo_all_safe { "true" } else { "false" };
     let package = "pilot_obligations";
 
     let lib_src = format!(
-        r#"-- Declarative 4-stage axiom-clean executable pilot proof closure ({pilot_name} / {profile_id})
+        r#"-- Pilot artifact binding {binding}
 pub mod ConcurrencyLowering
-from Prim.Native.Nat use ℕ
-from native.Bool use eqb
-from std.Bool use true, false, ◌&&◌
+from std.Bool use true, false
 from std.Path use ◌≡◌, refl
 from {package}.ConcurrencyLowering use pin_halo_ok, progress_conditional_ok, progress_not_discharged_by_safety
-
-pub profile_tag_matches : eqb {profile_tag} {profile_tag} ≡ true
-profile_tag_matches = refl
-
-pub four_stage_continuity_bound :
-  eqb {stage1_nat} {stage1_nat}
-  && eqb {stage2_nat} {stage2_nat}
-  && eqb {stage3_nat} {stage3_nat}
-  && eqb {boundary_nat} {boundary_nat}
-  && eqb {flags_nat} {flags_nat} ≡ true
-four_stage_continuity_bound = refl
 
 pub pilot_halo_safe : pin_halo_ok true true {halo_bool} ≡ true
 pilot_halo_safe = refl
@@ -1168,15 +1159,11 @@ pilot_halo_safe = refl
 pub pilot_progress_separated : progress_conditional_ok true true true false ≡ false
 pilot_progress_separated = progress_not_discharged_by_safety
 "#,
-        pilot_name = opts.pilot_name,
-        profile_id = opts.profile_id,
     );
 
     let mut proj = AnTTProjectInput::new(package);
     proj.add_file("src/ConcurrencyLowering.antt", conc_lib.content);
     proj.add_file("src/Lib.antt", lib_src);
-    proj.show_theorem(format!("{package}.profile_tag_matches"));
-    proj.show_theorem(format!("{package}.four_stage_continuity_bound"));
     proj.show_theorem(format!("{package}.pilot_halo_safe"));
     proj.show_theorem(format!("{package}.pilot_progress_separated"));
 
@@ -1216,19 +1203,15 @@ pilot_progress_separated = progress_not_discharged_by_safety
         antt_core_sha256: antt_receipt.tools.antt_core_sha256.clone(),
     };
 
-    // #219 boundary honesty: active external boundaries OR declarative runtime_boundary_hooks
-    // ALWAYS cap outcome at Conditional (NEVER Proved)!
-    let has_any_boundary =
-        !active_boundary_ids.is_empty() || !opts.runtime_boundary_hooks.is_empty();
+    // These obligations cover HALO and progress policy only. A successful
+    // receipt can be replayed without claiming source-to-executable refinement.
     let executable_outcome = if antt_receipt.verdict != DualKernelVerdict::Passed || !halo_all_safe
     {
         ProofStatus::Violated
-    } else if has_any_boundary {
-        ProofStatus::Conditional
     } else {
-        ProofStatus::Proved
+        ProofStatus::Unproved
     };
-    let unconditional_proved = executable_outcome == ProofStatus::Proved && !has_any_boundary;
+    let unconditional_proved = false;
 
     let progress = ProgressRecord {
         outcome: ProofStatus::Unproved,
@@ -1264,12 +1247,6 @@ pilot_progress_separated = progress_not_discharged_by_safety
     atomic_write_json(&receipt_path, &receipt)?;
 
     Ok(receipt)
-}
-
-fn digest_to_nat(hex_sha: &str) -> u64 {
-    let prefix = hex_sha.get(..16).unwrap_or("0");
-    let v = u64::from_str_radix(prefix, 16).unwrap_or(1);
-    if v == 0 { 1 } else { v }
 }
 
 /// Re-verify a sealed `PilotEvidenceReceipt` against live on-disk inputs across ALL 10 axes!
@@ -1364,15 +1341,6 @@ pub fn verify_pilot_receipt(
         axes.insert(InvalidationAxis::Receipt);
         diagnostics.push(format!("progress separation violation: {e}"));
     }
-    if (!receipt.stage4_concurrency.active_boundary_ids.is_empty()
-        || !receipt.stage4_concurrency.runtime_boundary_hooks.is_empty())
-        && (receipt.unconditional_proved || receipt.executable_outcome == ProofStatus::Proved)
-    {
-        axes.insert(InvalidationAxis::Receipt);
-        diagnostics.push(
-            "#219 boundary or runtime_boundary_hooks promoted to unconditional proved".to_string(),
-        );
-    }
     if let Err(e) = receipt.stage4_concurrency.antt_receipt.verify_integrity() {
         axes.insert(InvalidationAxis::Receipt);
         diagnostics.push(format!("dual-kernel AnTT receipt integrity failed: {e}"));
@@ -1388,19 +1356,11 @@ pub fn verify_pilot_receipt(
         axes.insert(InvalidationAxis::Receipt);
         diagnostics.push("stage4_concurrency.halo_all_safe is false".to_string());
     }
-    if !matches!(
-        receipt.executable_outcome,
-        ProofStatus::Proved | ProofStatus::Conditional
-    ) {
+    if receipt.unconditional_proved || receipt.executable_outcome != ProofStatus::Unproved {
         axes.insert(InvalidationAxis::Receipt);
-        diagnostics.push(format!(
-            "receipt executable_outcome is `{}` (non-passing receipt cannot verify valid)",
-            receipt.executable_outcome
-        ));
+        diagnostics.push("pilot checks require executable_outcome=unproved".to_string());
     }
     for req_thm in [
-        "pilot_obligations.profile_tag_matches",
-        "pilot_obligations.four_stage_continuity_bound",
         "pilot_obligations.pilot_halo_safe",
         "pilot_obligations.pilot_progress_separated",
     ] {

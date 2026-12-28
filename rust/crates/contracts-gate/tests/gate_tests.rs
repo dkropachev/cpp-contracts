@@ -221,13 +221,12 @@ fn full_passing_checker(
 
 #[test]
 fn live_seastar_repo_scan_and_boundary_integrity_when_present() {
-    let seastar_root = PathBuf::from("/home/dkropachev/.local/state/cpp-contracts-split-P45hOPUE/gate");
-    if !seastar_root
-        .join("include/seastar/core/gate.hh.contracts.hpp")
-        .is_file()
-    {
+    let Some(seastar_root) = std::env::var_os("SEASTAR_ROOT").map(PathBuf::from) else {
         return;
-    }
+    };
+    assert!(seastar_root
+        .join("include/seastar/core/gate.hh.contracts.hpp")
+        .is_file());
 
     let mut req = CoverageGateRequest::for_repo(seastar_root.clone());
     req.declared_profiles = seastar_declared_profiles();
@@ -268,6 +267,14 @@ fn live_seastar_repo_scan_and_boundary_integrity_when_present() {
     assert!(!report.unconditional_proved);
     assert!(!report.progress.discharged_by_safety);
     assert_eq!(report.unexamined_profiles.len(), 6);
+
+    req.profile_reports = Some(Vec::new());
+    req.declared_profiles.remove("c++26-release");
+    let partial = evaluate_coverage_gate(&req).unwrap();
+    assert!(!partial.whole_project_complete);
+    for code in ["missing-seastar-profile", "missing-replay-pair"] {
+        assert!(partial.blockers.iter().any(|b| b.code == code), "{code}");
+    }
 }
 
 #[test]
@@ -325,7 +332,7 @@ fn full_six_profile_pass_and_all_adversarial_negative_controls() {
             .collect(),
         incomplete_closure_targets: BTreeSet::new(),
     };
-    run_incremental_pass(&pass_cfg, full_passing_checker).unwrap();
+    let clean = run_incremental_pass(&pass_cfg, full_passing_checker).unwrap();
     let mut warm_cfg = pass_cfg.clone();
     warm_cfg.bundle_out_dir = inc_dir.clone();
     run_incremental_pass(&warm_cfg, |_, _| panic!("must hit cache")).unwrap();
@@ -333,7 +340,20 @@ fn full_six_profile_pass_and_all_adversarial_negative_controls() {
     // 1. Positive control: full 6-profile pass -> exit 0, conditional, unconditional_proved=false!
     let mut req = CoverageGateRequest::for_repo(repo.clone());
     req.declared_profiles = seastar_declared_profiles();
-    req.profile_reports = Some(make_full_6_profile_reports(&rev));
+    let mut reports = make_full_6_profile_reports(&rev);
+    for report in &mut reports {
+        for row in &mut report.functions {
+            let replayed = clean
+                .manifest
+                .targets
+                .iter()
+                .find(|t| t.target_id == row.target_id && t.profile_id == report.id)
+                .unwrap();
+            row.assumptions = replayed.assumptions.clone();
+            row.progress = Some(replayed.progress.clone());
+        }
+    }
+    req.profile_reports = Some(reports);
     req.clean_reference_bundle = Some(clean_dir.clone());
     req.incremental_bundle = Some(inc_dir.clone());
     let pass_rep = evaluate_coverage_gate(&req).unwrap();
@@ -344,6 +364,45 @@ fn full_six_profile_pass_and_all_adversarial_negative_controls() {
     assert!(pass_rep.whole_project_complete);
     assert!(!pass_rep.progress.discharged_by_safety);
     assert!(pass_rep.equivalence.as_ref().unwrap().equivalent);
+
+    let mut promoted = req.clone();
+    promoted.profile_reports.as_mut().unwrap()[0].functions[0].proof_status = ProofStatus::Proved;
+    let mismatch = evaluate_coverage_gate(&promoted).unwrap();
+    assert!(!mismatch.whole_project_complete);
+    assert!(mismatch
+        .blockers
+        .iter()
+        .any(|b| b.code == "profile-replay-mismatch"));
+
+    let mut substituted = req.clone();
+    substituted.require_seastar_registry = true;
+    assert!(matches!(
+        evaluate_coverage_gate(&substituted),
+        Err(GateError::Integrity(_))
+    ));
+
+    let mut repeated = req.clone();
+    repeated.incremental_bundle = Some(clean_dir.clone());
+    assert!(matches!(
+        evaluate_coverage_gate(&repeated),
+        Err(GateError::Integrity(_))
+    ));
+
+    let mut cached = req.clone();
+    cached.clean_reference_bundle = Some(inc_dir.clone());
+    assert!(matches!(
+        evaluate_coverage_gate(&cached),
+        Err(GateError::Integrity(_))
+    ));
+
+    let header = repo.join("include/demo/core.hh");
+    let source = fs::read_to_string(&header).unwrap();
+    fs::write(&header, format!("{source}\n// changed after replay\n")).unwrap();
+    assert!(matches!(
+        evaluate_coverage_gate(&req),
+        Err(GateError::Incremental(_))
+    ));
+    fs::write(&header, source).unwrap();
 
     // Verify all 4 renderers produce valid output including SARIF v2.1.0!
     assert!(render_gate_table(&pass_rep).contains("passed"));

@@ -258,6 +258,7 @@ pub struct CoverageGateRequest {
     pub incremental_bundle: Option<PathBuf>,
     pub require_all_profiles: bool,
     pub require_canonical_boundaries: bool,
+    pub require_seastar_registry: bool,
     pub validate_boundary_paths: bool,
     pub allow_dirty: bool,
     pub claimed_verdict: Option<ProofStatus>,
@@ -286,6 +287,7 @@ impl CoverageGateRequest {
             incremental_bundle: None,
             require_all_profiles: true,
             require_canonical_boundaries: true,
+            require_seastar_registry: false,
             validate_boundary_paths: true,
             allow_dirty: false,
             claimed_verdict: None,
@@ -614,6 +616,78 @@ struct LiveTargetInfo {
 
 type LiveTargetsByProfile = BTreeMap<String, BTreeMap<String, LiveTargetInfo>>;
 
+// A canonical domain regression has no production body. Keep its kernel
+// result out of the Seastar coverage numerator even when a caller supplies
+// a fresh target ID, model digest, profile and pair of agreeing bundles.
+fn domain_fixture_digests() -> Result<HashSet<String>, GateError> {
+    use contracts_incremental::contracts_verify::{
+        canonical_domain_target, emit_antt_project, VerificationDomain,
+    };
+    VerificationDomain::ALL
+        .iter()
+        .map(|&domain| {
+            let project = emit_antt_project(&canonical_domain_target(domain))
+                .map_err(|e| GateError::Integrity(e.to_string()))?;
+            let source = project.files.get("src/Lib.antt").ok_or_else(|| {
+                GateError::Integrity(format!("missing {domain:?} fixture source"))
+            })?;
+            Ok(contracts_schema::sha256_bytes(source.as_bytes()))
+        })
+        .collect()
+}
+
+fn seastar_proof_input_error(
+    inputs: &BTreeMap<String, Value>,
+    fixtures: &HashSet<String>,
+) -> Option<&'static str> {
+    let digest = |key: &str| {
+        inputs
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|s| is_valid_sha256_hex(s))
+    };
+    match digest("antt_lib_sha256") {
+        Some(lib) if fixtures.contains(lib) => Some("domain-fixture-as-proof"),
+        Some(_) if digest("antt_receipt_sha256").is_some() => None,
+        _ => Some("missing-antt-proof-input"),
+    }
+}
+
+fn check_seastar_proof_inputs<'a>(
+    bundle: &'a BundleManifest,
+    accepted: &mut HashSet<(&'a str, &'a str)>,
+) -> Result<Vec<GateBlocker>, GateError> {
+    let fixtures = domain_fixture_digests()?;
+    let mut failures = BTreeMap::<(&str, &str), (usize, &str)>::new();
+    for target in &bundle.targets {
+        if !matches!(
+            target.outcome,
+            ProofStatus::Conditional | ProofStatus::Proved
+        ) {
+            continue;
+        }
+        let Some(code) = seastar_proof_input_error(&target.generated_inputs, &fixtures) else {
+            accepted.insert((&target.profile_id, &target.target_id));
+            continue;
+        };
+        let entry = failures
+            .entry((&target.profile_id, code))
+            .or_insert((0, &target.target_id));
+        entry.0 += 1;
+    }
+    Ok(failures
+        .into_iter()
+        .map(|((profile, code), (count, first))| {
+            GateBlocker::policy(
+                code,
+                format!("{count} target(s) in `{profile}` lack production proof inputs, first target `{first}`"),
+            )
+            .with_profile(profile)
+            .with_target(first)
+        })
+        .collect())
+}
+
 /// Expand live parsed sidecars across `declared_profiles`, strictly respecting
 /// `#229` per-profile disjoint scopes and failing closed on ANY duplicate
 /// `(profile_id, target_id)` entry.
@@ -743,8 +817,15 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
         }
     }
 
-    // Enforce canonical 27 Seastar boundaries if evaluating a Seastar registry.
-    if req.require_canonical_boundaries && registry.kind == SEASTAR_REGISTRY_KIND {
+    // An alternate registry must not turn a Seastar gate into a generic gate.
+    if req.require_seastar_registry && registry.kind != SEASTAR_REGISTRY_KIND {
+        return Err(GateError::Integrity(
+            "the Seastar project requires its canonical boundary registry".into(),
+        ));
+    }
+    if registry.kind == SEASTAR_REGISTRY_KIND
+        && (req.require_seastar_registry || req.require_canonical_boundaries)
+    {
         for v in check_canonical_seastar_boundaries(&registry) {
             blockers.push(
                 GateBlocker::policy(v.code.clone(), v.message.clone())
@@ -789,7 +870,7 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     record_revision(req.top_level_source_revision.as_deref(), "request")?;
 
     let replay_opts = ReplayOptions {
-        verify_against_source: None,
+        verify_against_source: Some(req.repo_root.clone()),
         strict: true,
         expected_toolkit_digest: None,
         include_dirs: req.source_roots.clone(),
@@ -798,6 +879,11 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     if let Some(ref clean_path) = req.clean_reference_bundle {
         replay_bundle(clean_path, &replay_opts)?;
         let (_, _, manifest) = load_replay_bundle(clean_path)?;
+        if manifest.targets.iter().any(|t| t.cache_hit) {
+            return Err(GateError::Integrity(
+                "clean reference contains cached proof results".to_string(),
+            ));
+        }
         if manifest.proof_scope != ProofScope::Full {
             return Err(GateError::Integrity(format!(
                 "clean_reference_bundle must have proof_scope `full` for coverage gating (got `{}`)",
@@ -896,6 +982,11 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
     // 5. Phase 2 clean-vs-incremental equivalence verification.
     let mut equivalence: Option<EquivalenceReport> = None;
     if let (Some(ref clean), Some(ref inc)) = (&clean_manifest, &inc_manifest) {
+        if clean.bundle_sha256 == inc.bundle_sha256 {
+            return Err(GateError::Integrity(
+                "clean and incremental evidence must come from separate runs".into(),
+            ));
+        }
         let eq = compare_clean_and_incremental(clean, inc)?;
         if !eq.equivalent {
             for m in &eq.mismatches {
@@ -916,6 +1007,41 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
             }
         }
         equivalence = Some(eq);
+    }
+
+    let mut accepted_seastar_inputs = HashSet::new();
+    // A Seastar summary alone is not evidence of a clean and incremental run.
+    // Preserve the no-input inventory diagnostics for the bounded PR lane.
+    if registry.kind == SEASTAR_REGISTRY_KIND {
+        if let Some(bundle) = inc_manifest.as_ref().or(clean_manifest.as_ref()) {
+            blockers.extend(check_seastar_proof_inputs(
+                bundle,
+                &mut accepted_seastar_inputs,
+            )?);
+        }
+        for (id, expected) in seastar_declared_profiles() {
+            if !declared_map.get(&id).is_some_and(|p| {
+                p.std == expected.std
+                    && p.mode == expected.mode
+                    && p.target_triple == expected.target_triple
+            }) {
+                blockers.push(
+                    GateBlocker::incomplete(
+                        "missing-seastar-profile",
+                        format!("required Seastar profile `{id}` missing or redefined"),
+                    )
+                    .with_profile(id),
+                );
+            }
+        }
+        if equivalence.is_none()
+            && (req.profile_reports.is_some() || clean_manifest.is_some() || inc_manifest.is_some())
+        {
+            blockers.push(GateBlocker::incomplete(
+                "missing-replay-pair",
+                "Seastar requires both clean and incremental full proof bundles",
+            ));
+        }
     }
 
     // 6. Assemble per-profile reports from explicit `profile_reports` and/or replay bundles.
@@ -973,6 +1099,40 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                             pr.id
                         )));
                     }
+                }
+            }
+            // A caller-supplied summary cannot overwrite a replayed outcome,
+            // omit its assumptions or add a claim absent from the bundle.
+            if let Some(bundle) = inc_manifest.as_ref() {
+                let rows: BTreeMap<_, _> = bundle
+                    .targets
+                    .iter()
+                    .filter(|t| t.profile_id == pr.id)
+                    .map(|t| (t.target_id.as_str(), t))
+                    .collect();
+                if bundle
+                    .profiles
+                    .get(&pr.id)
+                    .is_none_or(|p| p.status != pr.status)
+                    || rows.len() != pr.functions.len()
+                    || pr.functions.iter().any(|f| {
+                        !rows.get(f.target_id.as_str()).is_some_and(|t| {
+                            t.qualified_name == f.qualified_name
+                                && t.source_file == f.source_file
+                                && t.annotation_status == f.annotation_status
+                                && t.outcome == f.proof_status
+                                && t.assumptions == f.assumptions
+                                && f.progress.as_ref() == Some(&t.progress)
+                        })
+                    })
+                {
+                    blockers.push(
+                        GateBlocker::policy(
+                            "profile-replay-mismatch",
+                            format!("profile `{}` does not match its replayed targets", pr.id),
+                        )
+                        .with_profile(pr.id.clone()),
+                    );
                 }
             }
             let mut normalized = pr.clone();
@@ -1249,10 +1409,23 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
                             .with_target(tid.clone()),
                         );
                     }
-                    *verdict_counts.entry(rep.proof_status.to_string()).or_insert(0) += 1;
-                    all_verdicts.insert(rep.proof_status);
+                    let rejected = registry.kind == SEASTAR_REGISTRY_KIND
+                        && matches!(
+                            rep.proof_status,
+                            ProofStatus::Conditional | ProofStatus::Proved
+                        )
+                        && !accepted_seastar_inputs.contains(&(pid.as_str(), tid.as_str()));
+                    let outcome = if rejected {
+                        ProofStatus::Unproved
+                    } else {
+                        rep.proof_status
+                    };
+                    *verdict_counts.entry(outcome.to_string()).or_insert(0) += 1;
+                    all_verdicts.insert(outcome);
 
-                    match rep.proof_status {
+                    match outcome {
+                        // The input validation above reports these failures by profile.
+                        ProofStatus::Unproved if rejected => {}
                         ProofStatus::Proved | ProofStatus::Conditional => {
                             checked_count += 1;
                         }
@@ -1574,6 +1747,40 @@ fn normalize_boundary_report_path_aliases(report: &mut Value) {
                     *val = Value::String(stripped);
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod proof_input_tests {
+    use super::*;
+    use contracts_incremental::contracts_verify::{
+        canonical_domain_target, emit_antt_project, VerificationDomain,
+    };
+
+    #[test]
+    fn relabeling_a_domain_example_does_not_change_the_kernel_input() {
+        let fixtures = domain_fixture_digests().unwrap();
+        assert_eq!(
+            seastar_proof_input_error(&BTreeMap::new(), &fixtures),
+            Some("missing-antt-proof-input")
+        );
+        for &domain in VerificationDomain::ALL {
+            let mut target = canonical_domain_target(domain);
+            target.qualified_name = "seastar::gate::try_enter".into();
+            target.source_file = "include/seastar/core/gate.hh".into();
+            target.id = format!("clang:{}", "b".repeat(64));
+            let project = emit_antt_project(&target).unwrap();
+            let digest = contracts_schema::sha256_bytes(project.files["src/Lib.antt"].as_bytes());
+            let inputs = BTreeMap::from([
+                ("antt_lib_sha256".into(), json!(digest)),
+                ("antt_receipt_sha256".into(), json!("b".repeat(64))),
+            ]);
+            assert_eq!(
+                seastar_proof_input_error(&inputs, &fixtures),
+                Some("domain-fixture-as-proof"),
+                "{domain:?}"
+            );
         }
     }
 }

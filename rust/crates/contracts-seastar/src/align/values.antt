@@ -1,0 +1,60 @@
+from Prim.Native.Nat use ℕ, zero, suc, ◌<◌, ◌+◌, ◌%◌, ◌-◌
+from native.Nat use mod-eq_of_lt, mod_self, mod-add-mod, add-mod_right
+from std.Bool use Bool, ◌&&◌, and_comm
+from std.Path use ◌≡◌, ap, ◌∙◌, sym
+
+abbrev W : ℕ
+W = 18446744073709551616
+
+abbrev maxWord : ℕ
+maxWord = 18446744073709551615
+
+-- DEC, SUB 1 and ADD -1 have this unsigned result.
+abbrev dec : ℕ → ℕ
+dec n = (n + maxWord) % W
+
+-- C++ ~(a-1), also the unoptimized XOR with all ones.
+abbrev mask : ℕ → ℕ
+mask a = maxWord - dec a
+
+-- Optimized SUB 0,a and NEG.
+abbrev neg : ℕ → ℕ
+neg a = (W - a) % W
+
+pub mask_neg : (a : ℕ) → a < W → mask a ≡ neg a
+mask_neg zero lt = sym (mod_self W)
+mask_neg (suc n) lt =
+    let step : suc n + maxWord ≡ n + W = omega in
+    let prev : dec (suc n) ≡ n = ap (λ k. k % W) step ∙ add-mod_right n W ∙ mod-eq_of_lt omega in
+    ap (λ k. maxWord - k) prev ∙ omega ∙ sym (mod-eq_of_lt omega)
+
+-- Optimized LLVM reorders the two additions. The C++ expression and
+-- the LEA/DEC pair both truncate v+a before subtracting one.
+pub reorder : (v a : ℕ) → dec ((v + a) % W) ≡ (dec v + a) % W
+reorder v a =
+    let step : v + a + maxWord ≡ v + maxWord + a = omega in
+    mod-add-mod (v + a) W maxWord ∙ ap (λ k. k % W) step ∙ sym (mod-add-mod (v + maxWord) W a)
+
+-- Quantification over every bit projection covers every output bit of AND.
+pub up_ir : (bit : ℕ → Bool) (v a : ℕ) → a < W →
+    (bit (dec ((v + a) % W)) && bit (mask a)) ≡ (bit ((dec v + a) % W) && bit (neg a))
+up_ir bit v a lt = ap (λ k. bit k && bit (mask a)) (reorder v a)
+    ∙ ap (λ k. bit ((dec v + a) % W) && bit k) (mask_neg a lt)
+
+pub up_object : (bit : ℕ → Bool) (v a : ℕ) →
+    (bit ((dec v + a) % W) && bit (neg a)) ≡ (bit (dec ((v + a) % W)) && bit (neg a))
+up_object bit v a = ap (λ k. bit k && bit (neg a)) (sym (reorder v a))
+
+pub down_ir : (bit : ℕ → Bool) (v a : ℕ) → a < W →
+    (bit v && bit (mask a)) ≡ (bit v && bit (neg a))
+down_ir bit v a lt = ap (λ k. bit v && bit k) (mask_neg a lt)
+
+pub down_object : (bit : ℕ → Bool) (v a : ℕ) →
+    (bit v && bit (neg a)) ≡ (bit (neg a) && bit v)
+down_object bit v a = and_comm (bit v) (bit (neg a))
+
+-- In the dev pilot, both IR and object keep the source operand order
+-- and complement. Compare them with the same normalized return bits.
+pub up_mask : (bit : ℕ → Bool) (v a : ℕ) → a < W →
+    (bit (dec ((v + a) % W)) && bit (mask a)) ≡ (bit (dec ((v + a) % W)) && bit (neg a))
+up_mask bit v a lt = up_ir bit v a lt ∙ up_object bit v a

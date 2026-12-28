@@ -39,12 +39,21 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check out the reviewed Seastar source and sidecars
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: dkropachev/seastar
+          ref: cf526c151ff71c1bd3d4cdc623c03359ca00ce62
+          path: build/seastar
+          persist-credentials: false
       - name: Check host resources before building workspace
         run: |
           set -euo pipefail
           cargo run --manifest-path rust/Cargo.toml -p xtask --locked -- \
             proof-resources host --min-disk-gib 10 --output build/ci/source/host-preflight.json
       - name: Run native Rust workspace build, clippy, and unit tests
+        env:
+          SEASTAR_ROOT: ${{ github.workspace }}/build/seastar
         run: |
           set -euo pipefail
           cargo clippy --manifest-path rust/Cargo.toml --workspace --all-targets --locked -- -D warnings
@@ -81,11 +90,13 @@ jobs:
             -e CARGO_NET_OFFLINE=true \
             -e "PATH=$CONTAINER_PATH" \
             -e CPP_CONTRACTS_IN_CONTAINER=1 \
+            -e SEASTAR_ROOT=/workspace/build/seastar \
+            -e SEASTAR_PROOF_OUTPUT=/workspace/build/ci/source/seastar \
             -e LIBCLANG_LIBRARY=/usr/local/lib64/libclang.so \
             -e ANTT_REQUIRE_REAL_TOOLS=1 \
             "$PROOF_IMAGE" \
             cargo test --manifest-path rust/Cargo.toml --locked \
-              -p contracts-frontend-cpp -p contracts-antt -p contracts-verify -p contracts-exec
+              -p contracts-frontend-cpp -p contracts-antt -p contracts-verify -p contracts-exec -p contracts-seastar
           timeout --kill-after=60s 900s docker run --rm \
             --network none \
             --user "$(id -u):$(id -g)" \

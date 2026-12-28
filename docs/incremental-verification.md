@@ -54,13 +54,16 @@ previous `index.json` snapshot:
 Evidence is stored outside ordinary build artifact directories (separate from
 Cargo `target/`, C++ `build/`, and run output directories):
 
-- Layout: `<evidence-store>/v1/<proof_input_key_hex>.json`.
+- Layout: `<evidence-store>/v2/<proof_input_key_hex>.json`.
 - Writes are atomic (`tempfile` + `fsync` + `os.replace`) and happen ONLY after
   final input freshness re-extraction and tool/verifier identity re-checks pass.
 - Scope separation is fail-closed:
   - `proof_scope="full"` stores and reuses ONLY passing outcomes (`proved` or
     `conditional`) with both checked `source_contract` and checked
-    `ir_to_rattle_mir` receipts.
+    `ir_to_rattle_mir` and `backend_action_graph` receipts. The source verifier
+    records `source_model_outcome` separately. By itself a successful model
+    check leaves the full result unproved. Cache schema 2 invalidates earlier
+    entries that could derive both backend receipts from a model verdict.
   - `proof_scope="source-contracts"` stores ONLY checked `source_contract`
     receipts with `outcome="unproved"`, can NEVER satisfy a `full` lookup, and
     never produces a `proved` report verdict.

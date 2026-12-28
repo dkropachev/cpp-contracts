@@ -768,11 +768,17 @@ int add(int x);\n"
     .unwrap();
     assert_eq!(clean.cache_hits, 0);
     assert_eq!(clean.cache_misses, 2);
-    assert_eq!(warm.cache_hits, 2);
-    assert_eq!(warm.cache_misses, 0);
+    assert_eq!(warm.cache_hits, 0);
+    assert_eq!(warm.cache_misses, 2);
     assert!(eq.equivalent, "discrepancies: {:?}", eq.discrepancies);
-    assert_eq!(clean.manifest.overall_verdict, ProofStatus::Conditional);
-    assert_eq!(clean.manifest.targets[0].outcome, ProofStatus::Proved);
+    assert_eq!(clean.manifest.overall_verdict, ProofStatus::Unproved);
+    // Neither source-model result constitutes an executable proof.
+    for row in &clean.manifest.targets {
+        assert_eq!(row.outcome, ProofStatus::Unproved);
+        assert_eq!(row.generated_inputs["source_model_outcome"], "proved");
+        assert!(!row.checks.contains_key("ir_to_rattle_mir"));
+        assert!(!row.checks.contains_key("backend_action_graph"));
+    }
     assert!(clean.manifest.targets[0]
         .generated_inputs
         .contains_key("antt_receipt_sha256"));
@@ -813,19 +819,19 @@ int add(int x);\n"
     .unwrap();
     assert_eq!(d_clean.cache_hits, 0);
     assert_eq!(d_clean.cache_misses, 4);
-    assert_eq!(d_clean.manifest.overall_verdict, ProofStatus::Conditional);
+    assert_eq!(d_clean.manifest.overall_verdict, ProofStatus::Unproved);
     assert!(d_clean
         .manifest
         .targets
         .iter()
-        .all(|t| t.outcome == ProofStatus::Proved));
+        .all(|t| t.outcome == ProofStatus::Unproved));
 
     let mut d_warm_cfg = direct_cfg;
     d_warm_cfg.bundle_out_dir = tmp.path().join("direct-warm");
     let d_warm =
         verify_targets_with_contracts_verify(&d_warm_cfg, &engine, &[cpp_t, rust_t], 4).unwrap();
-    assert_eq!(d_warm.cache_hits, 4);
-    assert_eq!(d_warm.cache_misses, 0);
+    assert_eq!(d_warm.cache_hits, 0);
+    assert_eq!(d_warm.cache_misses, 4);
 
     let d_eq = verify_incremental_equivalence(&d_clean.manifest, &d_warm.manifest).unwrap();
     assert!(d_eq.equivalent, "discrepancies: {:?}", d_eq.discrepancies);
