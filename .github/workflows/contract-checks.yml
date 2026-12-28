@@ -95,8 +95,14 @@ jobs:
             -e LIBCLANG_LIBRARY=/usr/local/lib64/libclang.so \
             -e ANTT_REQUIRE_REAL_TOOLS=1 \
             "$PROOF_IMAGE" \
-            cargo test --manifest-path rust/Cargo.toml --locked \
-              -p contracts-frontend-cpp -p contracts-antt -p contracts-verify -p contracts-exec -p contracts-seastar
+            bash -ec '
+              cargo test --manifest-path rust/Cargo.toml --locked \
+                -p contracts-frontend-cpp -p contracts-antt -p contracts-verify -p contracts-exec
+              # Use the same installed binaries as the Seastar fork. The image also
+              # includes a different build of antt earlier on PATH.
+              ANTT_BIN=/usr/local/bin/antt ANTT_CORE_BIN=/usr/local/bin/antt-core \
+                cargo test --manifest-path rust/Cargo.toml --locked -p contracts-seastar
+            '
           timeout --kill-after=60s 900s docker run --rm \
             --network none \
             --user "$(id -u):$(id -g)" \

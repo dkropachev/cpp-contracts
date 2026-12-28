@@ -337,6 +337,7 @@ The following additional check runs in the accepted toolchain image.
 
 ```bash
 set -eu
+export ANTT_BIN=/usr/local/bin/antt ANTT_CORE_BIN=/usr/local/bin/antt-core
 for profile in c++{23,26}-{dev,debug,release}; do
   contracts --root /source --container never seastar align-values \
     --profile "$profile" --output "/out/$profile" --json > "/out/align-$profile.json"
@@ -359,6 +360,7 @@ Run inside the accepted toolchain image with the Seastar checkout at `/source` a
 
 ```bash
 set -eu
+export ANTT_BIN=/usr/local/bin/antt ANTT_CORE_BIN=/usr/local/bin/antt-core
 for profile in c++{23,26}-{dev,debug,release}; do
   contracts --root /source --container never seastar gate-methods \
     --profile "$profile" --json > "/out/$profile.json"
