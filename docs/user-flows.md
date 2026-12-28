@@ -1,6 +1,6 @@
 # Native Rust `contracts` CLI User Flows
 
-The `contracts` binary (and `cargo contracts`, linked directly to `contracts-cli` with zero Python dependency) provides a single uniform CLI for both C++ and Rust contract verification.
+The `contracts` binary and `cargo contracts` share the Rust CLI for C++ and Rust verification. The [Scylla driver jobs](rust-scylla.md) use native job selection and receipt validation. Their proof-generation stages still use the pinned verifier’s Python engines.
 
 ## Exit Codes
 
