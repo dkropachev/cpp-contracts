@@ -6,6 +6,7 @@ The transport parser reads native diagnostic records, never C++ source syntax.
 
 from collections import defaultdict
 from contextlib import ExitStack
+from functools import cache
 import hashlib
 import json
 import math
@@ -915,6 +916,10 @@ class RoleFacts:
         Diagnostic-only output retains full raw receipts without process IDs.
         """
         descriptions, queries = {}, defaultdict(list)
+        # Even without candidates, enforce the visit bound and validate both
+        # start points. CXFile handles can be reused only within this scan.
+        validate_only = not self.intermediate_owners
+        file_name = cache(clang.file_name) if validate_only else None
         pending, visited = [clang.getTranslationUnitCursor(tu.handle)], 0
         while pending:
             cursor = pending.pop()
@@ -926,8 +931,9 @@ class RoleFacts:
                 pending.extend(clang.children(cursor))
             if kind not in {"FunctionDecl", "FunctionTemplate"}:
                 continue
-            begin = self._location(clang, clang.getRangeStart(clang.getCursorExtent(cursor)))
-            if (kind, begin) in self.owners or not self.intermediate_owners.get((kind, begin)):
+            start = clang.getRangeStart(clang.getCursorExtent(cursor))
+            begin = self._location(clang, start, file_name=file_name)
+            if validate_only or (kind, begin) in self.owners or not self.intermediate_owners.get((kind, begin)):
                 continue
             try:
                 description = self._macro_description(clang, cursor)
@@ -982,8 +988,8 @@ class RoleFacts:
     def _endpoints(stack):
         return (stack[0], stack[-1]) if stack else ((None, 0, 0), (None, 0, 0))
 
-    def _location(self, clang, location):
-        points = [clang.location(location, spelling=spelling) for spelling in (False, True)]
+    def _location(self, clang, location, *, file_name=None):
+        points = [clang.location(location, spelling=spelling, file_name=file_name) for spelling in (False, True)]
         return tuple(self._point(point["file"], point["line"], point["column"]) for point in points)
 
     def expression_points(self, clang, cursor):

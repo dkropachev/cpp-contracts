@@ -45,6 +45,34 @@ class NativeMacroOwnerTests(unittest.TestCase):
         self.assertEqual(report["profiles"][0]["status"], "inventoried", report["profiles"][0].get("reason"))
         return report
 
+    def test_empty_intermediate_index_resolves_each_file_once_per_scan(self):
+        self.header.write_text('namespace api { void first(); template<class T> T second(T); }\n')
+        self.source.write_text('#include "api.hh"\nextern "C" { void third(); }\n')
+        clang, source = Clang(), SourceContext(self.root, (".",))
+        with clang.parse(self.source, ["-std=c++23", "-I" + str(self.header.parent)]) as tu:
+            facts = native_roles.capture(clang, tu, source)
+            self.assertFalse(facts.intermediate_owners)
+            self.assertTrue(facts.owners)
+            self.assertNotIn("macro_owner_evidence", tu.native_role_receipt)
+            before = facts.normalized()
+            for _ in range(2):
+                with patch.object(clang, "file_name", wraps=clang.file_name) as file_name:
+                    evidence = facts.bind_macro_owners(clang, tu, timeout=20, max_bytes=1 << 20)
+                self.assertEqual(file_name.call_count, 2)
+                self.assertEqual(evidence, [])
+                self.assertEqual(facts.macro_query_plan, native_roles._macro_query_plan([]))
+                self.assertEqual(facts.normalized(), before)
+
+    def test_empty_intermediate_index_still_checks_spelling_in_frozen_buffer(self):
+        self.source.write_text("#define DECL(X) X void foo();\nDECL(extern)\n")
+        clang, source = Clang(), SourceContext(self.root, (".",))
+        # The expansion starts in column 1, but the spelling starts in column 6.
+        facts = native_roles.RoleFacts({"owners": [], "roots": [], "parts": []}, source,
+                                       buffers={str(self.source): b"\nDECL"})
+        with clang.parse(self.source, ["-std=c++23"]) as tu:
+            with self.assertRaisesRegex(native_roles.NativeRoleError, "outside the frozen parsed buffers"):
+                facts.bind_macro_owners(clang, tu, timeout=20, max_bytes=1 << 20)
+
     def test_nested_generated_declarations_batch_and_fresh_full_report_equality(self):
         self.header.write_text(PREFIX + 'namespace first { WRAP(item) }\nnamespace second { WRAP(item) }\n')
         transactions = []

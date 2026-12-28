@@ -338,6 +338,11 @@ Repeated or constraint-different same-signature matches remain unsupported.
 Unknown contexts, incomplete transport, root overlap and missing constraint
 coverage retain their existing failures.
 
+When no owner stack has an intermediate frame, the scan still enforces its
+200,000-cursor limit and checks function expansion and spelling starts against
+the frozen buffers. It resolves each Clang file handle once per scan, skips
+owner lookups and produces an empty plan without a supplemental query.
+
 The fallback prepares metadata before publishing each TU receipt, deduplicates
 selectors and prepares the complete deterministic query census before the first
 supplement. Version 2 packs exact typed selectors into bounded native
