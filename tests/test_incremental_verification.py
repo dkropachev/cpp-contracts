@@ -247,6 +247,47 @@ class IncrementalSelectionAndReuseTests(unittest.TestCase):
         self.tool_id = {"repository_revision": "r1", "binaries": {"antt": "h1", "rattle": "h2"}}
         self.verifier_id = {"fingerprint": hex64("verifier-v1")}
 
+    def test_selection_hashes_each_leaf_once_and_preserves_key_order(self):
+        bundle, leaf, unrelated, caller, top = _make_multi_unit_bundle("cpp")
+        profile = bundle["profiles"][0]
+        profile["units"] = [top, unrelated, caller, leaf]
+        options = {
+            "tool_identity": self.tool_id,
+            "verifier_identity": self.verifier_id,
+            "proof_scope": "source-contracts",
+            "progress_premises": {leaf["target_id"]: ["eventually ready"]},
+        }
+        with patch("cpp_contracts.incremental.keys.canonical_digest", wraps=canonical_digest) as digest:
+            selection = select_affected_contracts(bundle, None, **options)
+        keys = selection["profiles"][profile["id"]]["proof_input_keys"]
+        self.assertEqual(list(keys), [u["target_id"] for u in (leaf, caller, top, unrelated)])
+        hashed_targets = [
+            call.args[0]["target_id"] for call in digest.call_args_list
+            if "dependency_evidence" in call.args[0]
+        ]
+        for unit in (leaf, unrelated):
+            tid = unit["target_id"]
+            self.assertEqual(hashed_targets.count(tid), 1)
+            expected = compute_proof_input_key(bundle, profile, unit, dependency_evidence=[], **options)
+            self.assertEqual(keys[tid], {**expected, "base_key": expected["key"]})
+
+    def test_selection_binds_duplicate_cycle_edges_to_the_callers_base_key(self):
+        bundle, leaf, _, caller, _ = _make_multi_unit_bundle("rust")
+        profile = bundle["profiles"][0]
+        profile["units"] = [caller, leaf]
+        edge = {
+            "target_id": caller["target_id"], "qualified_name": caller["qualified_name"],
+            "kind": "internal", "status": "extracted",
+        }
+        caller["dependencies"] = [edge, edge.copy()]
+        options = {"tool_identity": self.tool_id, "verifier_identity": self.verifier_id}
+        selection = select_affected_contracts(bundle, None, **options)
+        keys = selection["profiles"][profile["id"]]["proof_input_keys"]
+        base = compute_proof_input_key(bundle, profile, caller, **options)
+        evidence = {**edge, "mode": "full-dependency", "dependency_key": base["key"], "cycle_back_edge": True}
+        full = compute_proof_input_key(bundle, profile, caller, dependency_evidence=[evidence, evidence], **options)
+        self.assertEqual(keys[caller["target_id"]], {**full, "base_key": base["key"]})
+
     def test_callee_body_change_conservatively_selects_transitive_callers_and_skips_unrelated(self):
         bundle, u_min, u_add, u_caller, u_top = _make_multi_unit_bundle("rust")
         pid = bundle["profiles"][0]["id"]

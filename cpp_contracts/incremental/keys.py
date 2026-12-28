@@ -797,8 +797,10 @@ def select_affected_contracts(
         units_by_id = {u["target_id"]: u for u in profile["units"]}
         compositions = checked_compositions or {}
         base_keys = {}
+        leaf_keys = {}
         for unit in profile["units"]:
-            base_keys[unit["target_id"]] = compute_proof_input_key(
+            tid = unit["target_id"]
+            info = compute_proof_input_key(
                 current_bundle,
                 profile,
                 unit,
@@ -808,13 +810,23 @@ def select_affected_contracts(
                 strategy=resolved_strategy,
                 strategy_identity=strategy_identity,
                 progress_premises={"__global__": global_premises, **per_target_premises},
-            )["key"]
+            )
+            # Leaves have empty evidence in both passes. Publish their complete
+            # records only when visited to preserve dependency traversal order.
+            if units_by_id[tid].get("dependencies", []) == []:
+                info["base_key"] = info["key"]
+                leaf_keys[tid] = info
+            else:
+                base_keys[tid] = info["key"]
 
         proof_input_keys = {}
         visiting = set()
 
         def _compute_full_key(tid):
             if tid in proof_input_keys:
+                return proof_input_keys[tid]
+            if tid in leaf_keys:
+                proof_input_keys[tid] = leaf_keys.pop(tid)
                 return proof_input_keys[tid]
             unit = units_by_id[tid]
             visiting.add(tid)

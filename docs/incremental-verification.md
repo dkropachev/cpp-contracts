@@ -25,6 +25,11 @@ Any change to source, contract, build profile/features, semantic models,
 compiler identity, checker identity, or transitive callee evidence changes the
 key.
 
+Selection computes each unit's base key with empty dependency evidence.
+For a unit without dependencies, this is also its full key, so selection
+computes it once per profile per run. Callers still bind evidence for each
+dependency, using the ancestor's base key for cycle back-edges.
+
 ## Conservative Affected-Contract Selection
 
 `select_affected_contracts` compares the current extracted bundle against the
