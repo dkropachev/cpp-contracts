@@ -20,6 +20,8 @@ pub mod harnesses;
 pub mod library;
 pub mod matrix;
 pub mod pilot;
+mod subsystems;
+pub use subsystems::{CoverageBySubsystem, SubsystemCoverage};
 pub mod suite;
 pub mod verify;
 

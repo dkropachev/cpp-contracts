@@ -336,9 +336,25 @@ executable verdict unproved. Without an independent incremental
 matrix, `clean_equals_incremental` is false and the incremental digest is
 empty. The generic `exec matrix` command without a spec uses sample inputs.
 
+#### Source coverage by subsystem
+
+Source report schema 4 groups the full verdicts in `subsystem_coverage`
+by profile and then by subsystem. Both replay bundles must match the
+original scan on profile, target ID, source path, sidecar path and digest,
+qualified name and readiness. The verifier rejects extra, repeated or
+missing rows even if both bundles have the same omission.
+
+```bash
+jq '.subsystem_coverage["c++23-dev"].core' seastar-full-verification-report.json
+```
+
+Only `verdict_counts` partitions the target total. The counts of targets
+with boundaries, gate method checks and deleted call checks can overlap
+that partition. A narrow check leaves a full-scope obligation unproved.
+
 #### Deleted exception overload
 
-Source report schema 3 includes `deleted_overload_checks`. In each profile
+The source report includes `deleted_overload_checks`. In each profile
 the pinned compiler must accept `return_exception_ptr(p)` and diagnose the
 call to `return_exception(p)` as deleted at the reviewed declaration for
 `std::exception_ptr p`. A changed binding or an unrelated diagnostic fails
