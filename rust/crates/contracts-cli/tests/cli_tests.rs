@@ -598,20 +598,312 @@ fn cargo_contracts_subcommand_and_wave_stubs() {
     assert!(help.contains("boundaries"));
     assert!(help.contains("doctor"));
 
-    // Invoked directly as `cargo-contracts verify` -> Wave 4 stub exits 2 with issue #295
+    // Invoked directly as `cargo-contracts ci` -> Wave 5 stub exits 2 with issue #296
     let mut out2 = Vec::new();
     let mut err2 = Vec::new();
-    let code2 = run_cargo_subcommand_with_io(["cargo-contracts", "verify"], &mut out2, &mut err2);
+    let code2 = run_cargo_subcommand_with_io(["cargo-contracts", "ci"], &mut out2, &mut err2);
     assert_eq!(code2, ExitCode::ToolOrIntegrityError);
     let stderr2 = String::from_utf8(err2).unwrap();
-    assert!(stderr2.contains("Wave 4"));
-    assert!(stderr2.contains("#295"));
+    assert!(stderr2.contains("Wave 5"));
+    assert!(stderr2.contains("#296"));
 
     // Check another Wave stub (`exec matrix` -> Wave 6 #297)
     let (code3, _, err3) = run_args(&["contracts", "exec", "matrix"]);
     assert_eq!(code3, ExitCode::ToolOrIntegrityError);
     assert!(err3.contains("Wave 6"));
     assert!(err3.contains("#297"));
+}
+
+#[cfg(unix)]
+#[test]
+fn cli_verify_and_mutate_end_to_end_with_mock_antt_and_sealed_output() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    let root_str = root.to_str().unwrap();
+
+    // Create mock `antt` and `antt-core` scripts that reject mutated obligations and emit valid `.oantt`.
+    let mock_antt = root.join("mock-antt");
+    let mock_core = root.join("mock-antt-core");
+    let mock_antt_root = root.join("antt-root");
+    fs::create_dir_all(mock_antt_root.join("lib/native")).unwrap();
+
+    let antt_script = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "antt 0.0.0 (cli-mock)"
+  exit 0
+fi
+if grep -qE '\) 31\) ≡ true|\(guard \(literal 0\)|eqb \(final_mem 4\) 8' src/Lib.antt 2>/dev/null; then
+  echo "src/Lib.antt: 0 declaration(s) admitted, 1 rejected, 0 with holes"
+  exit 1
+fi
+printf -- '--@ antt-checked 98\n--@ module obligations\n--@ axioms []\n--@ holes []\n--@ digest xxh64:1234\n--@ body 8\nATB2DATA' > "$ANTT_CACHE_DIR/obligations.oantt"
+echo "src/Lib.antt: 1 declaration(s) admitted, 0 rejected, 0 with holes"
+exit 0
+"#;
+    let core_script = r#"#!/bin/sh
+THM=""
+PREV=""
+for arg in "$@"; do
+  if [ "$PREV" = "--show" ]; then
+    THM="$arg"
+  fi
+  PREV="$arg"
+done
+echo "kernel: new"
+echo "kernel: proved"
+echo "checked: 10 items"
+if [ -n "$THM" ]; then
+  echo "\"$THM\" : Type 0"
+  echo "-- it rests on 1 other items; axioms: none"
+fi
+echo "passed"
+exit 0
+"#;
+    fs::write(&mock_antt, antt_script).unwrap();
+    fs::write(&mock_core, core_script).unwrap();
+    fs::set_permissions(&mock_antt, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&mock_core, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let antt_str = mock_antt.to_str().unwrap();
+    let core_str = mock_core.to_str().unwrap();
+    let antt_root_str = mock_antt_root.to_str().unwrap();
+    let sealed_run_dir = root.join("build/contracts/runs/verify-smoke");
+    let sealed_run_str = sealed_run_dir.to_str().unwrap();
+
+    // 1. `contracts verify --suite scalar --json --output <sealed-run-dir> --container never`
+    let (vcode, vout, verr) = run_args(&[
+        "contracts",
+        "--root",
+        root_str,
+        "--container",
+        "never",
+        "--output",
+        sealed_run_str,
+        "verify",
+        "--suite",
+        "scalar",
+        "--json",
+        "--antt-bin",
+        antt_str,
+        "--antt-core-bin",
+        core_str,
+        "--antt-root",
+        antt_root_str,
+    ]);
+    assert_eq!(vcode, ExitCode::Pass, "out={vout}\nerr={verr}");
+    let vjson: Value = serde_json::from_str(&vout).unwrap();
+    assert_eq!(vjson["overall_status"], "proved");
+    assert_eq!(vjson["target_count"], 1);
+    assert_eq!(vjson["verdicts"][0]["progress"]["discharged_by_safety"], false);
+
+    // Verify `contracts report --run <sealed-run-dir>` validates the sealed run cleanly!
+    let (rcode, rout, rerr) = run_args(&[
+        "contracts",
+        "report",
+        "--run",
+        sealed_run_str,
+        "--format",
+        "json",
+    ]);
+    assert_eq!(rcode, ExitCode::Pass, "out={rout}\nerr={rerr}");
+    let rjson: Value = serde_json::from_str(&rout).unwrap();
+    assert_eq!(rjson["seal_verified"], true);
+
+    // 2. `contracts mutate --suite all --json --output <json-file> --container never`
+    let mut_out_file = root.join("mutation-result.json");
+    let mut_out_str = mut_out_file.to_str().unwrap();
+    let (mcode, mout, merr) = run_args(&[
+        "contracts",
+        "--root",
+        root_str,
+        "--container",
+        "never",
+        "--output",
+        mut_out_str,
+        "mutate",
+        "--suite",
+        "all",
+        "--seed",
+        "7",
+        "--json",
+        "--antt-bin",
+        antt_str,
+        "--antt-core-bin",
+        core_str,
+        "--antt-root",
+        antt_root_str,
+    ]);
+    assert_eq!(mcode, ExitCode::Pass, "out={mout}\nerr={merr}");
+    let mjson: Value = serde_json::from_str(&mout).unwrap();
+    assert_eq!(mjson["passed"], true);
+    assert_eq!(mjson["total_count"], 12);
+    assert_eq!(mjson["killed_count"], 12);
+    assert_eq!(mjson["survived_count"], 0);
+    assert!(mut_out_file.is_file());
+
+    // 3. Unknown `--suite bogus` on `contracts mutate` exits 2 (ToolOrIntegrityError).
+    let (bad_mcode, _, bad_merr) = run_args(&[
+        "contracts",
+        "--root",
+        root_str,
+        "--container",
+        "never",
+        "mutate",
+        "--suite",
+        "bogus",
+        "--antt-bin",
+        antt_str,
+        "--antt-core-bin",
+        core_str,
+        "--antt-root",
+        antt_root_str,
+    ]);
+    assert_eq!(bad_mcode, ExitCode::ToolOrIntegrityError, "err={bad_merr}");
+
+    // 4. Empty `--spec` JSON or non-matching `--target` fails closed with exit code 2.
+    let empty_spec = root.join("empty-spec.json");
+    fs::write(&empty_spec, "[]\n").unwrap();
+    let (ec, _, eerr) = run_args(&[
+        "contracts",
+        "--root",
+        root_str,
+        "--container",
+        "never",
+        "verify",
+        "--spec",
+        empty_spec.to_str().unwrap(),
+        "--antt-bin",
+        antt_str,
+        "--antt-core-bin",
+        core_str,
+        "--antt-root",
+        antt_root_str,
+    ]);
+    assert_eq!(ec, ExitCode::ToolOrIntegrityError, "err={eerr}");
+    assert!(eerr.contains("zero targets"), "err={eerr}");
+
+    // 5. Symlinked config-declared boundary registry fails closed (never silently skipped!).
+    let sym_repo = TempDir::new().unwrap();
+    let sym_root_str = sym_repo.path().to_str().unwrap();
+    let (ic, _, ie) = run_args(&[
+        "contracts",
+        "--root",
+        sym_root_str,
+        "init",
+        "--lang",
+        "cpp",
+        "--name",
+        "sym_boundary_test",
+    ]);
+    assert_eq!(ic, ExitCode::Pass, "err={ie}");
+    let real_b = sym_repo.path().join("real-boundaries.toml");
+    fs::rename(sym_repo.path().join("contracts/boundaries.toml"), &real_b).unwrap();
+    symlink(&real_b, sym_repo.path().join("contracts/boundaries.toml")).unwrap();
+    let (sbc, _, sberr) = run_args(&[
+        "contracts",
+        "--root",
+        sym_root_str,
+        "--container",
+        "never",
+        "verify",
+        "--suite",
+        "scalar",
+        "--antt-bin",
+        antt_str,
+        "--antt-core-bin",
+        core_str,
+        "--antt-root",
+        antt_root_str,
+    ]);
+    assert_eq!(sbc, ExitCode::ToolOrIntegrityError, "err={sberr}");
+    assert!(
+        sberr.to_ascii_lowercase().contains("symlink"),
+        "expected symlink rejection, got: {sberr}"
+    );
+
+    // 6. Container delegation path mapping: workspace paths translate to `/workspace/...` & forward `--quiet`;
+    //    outside-workspace paths fail closed!
+    let ws_spec = root.join("specs/custom.json");
+    fs::create_dir_all(ws_spec.parent().unwrap()).unwrap();
+    fs::write(&ws_spec, "[]").unwrap();
+    let mapped = contracts_cli::verify_cmd::map_path_to_container(&ws_spec, root, "--spec").unwrap();
+    assert_eq!(mapped, "/workspace/specs/custom.json");
+
+    let outside = TempDir::new().unwrap();
+    let outside_spec = outside.path().join("escape.json");
+    fs::write(&outside_spec, "[]").unwrap();
+    assert!(contracts_cli::verify_cmd::map_path_to_container(&outside_spec, root, "--spec").is_err());
+
+    // Direct test of `build_delegated_verify_args` and `build_delegated_mutate_args`.
+    use clap::Parser;
+    let parsed_verify = contracts_cli::cli::Cli::try_parse_from([
+        "contracts",
+        "--quiet",
+        "--output",
+        "build/out.json",
+        "verify",
+        "--suite",
+        "scalar",
+        "--spec",
+        "specs/custom.json",
+    ])
+    .unwrap();
+    if let contracts_cli::cli::Commands::Verify(ref vargs) = parsed_verify.command {
+        let delegated =
+            contracts_cli::verify_cmd::build_delegated_verify_args(&parsed_verify, vargs, root)
+                .unwrap();
+        assert!(delegated.contains(&"--quiet".to_string()));
+        assert!(delegated.contains(&"/workspace/build/out.json".to_string()));
+        assert!(delegated.contains(&"/workspace/specs/custom.json".to_string()));
+    } else {
+        panic!("expected Verify command");
+    }
+
+    let parsed_mutate = contracts_cli::cli::Cli::try_parse_from([
+        "contracts",
+        "--quiet",
+        "--output",
+        "build/mut.json",
+        "mutate",
+        "--suite",
+        "invariants",
+    ])
+    .unwrap();
+    if let contracts_cli::cli::Commands::Mutate(ref margs) = parsed_mutate.command {
+        let delegated =
+            contracts_cli::mutate_cmd::build_delegated_mutate_args(&parsed_mutate, margs, root)
+                .unwrap();
+        assert!(delegated.contains(&"--quiet".to_string()));
+        assert!(delegated.contains(&"/workspace/build/mut.json".to_string()));
+        assert!(delegated.contains(&"invariants".to_string()));
+    } else {
+        panic!("expected Mutate command");
+    }
+
+    // Symlinked `--output` rejected fail-closed!
+    let sym_out = root.join("sym-out.json");
+    symlink(&mut_out_file, &sym_out).unwrap();
+    let (soc, _, soerr) = run_args(&[
+        "contracts",
+        "--root",
+        root_str,
+        "--container",
+        "never",
+        "--output",
+        sym_out.to_str().unwrap(),
+        "verify",
+        "--suite",
+        "scalar",
+        "--antt-bin",
+        antt_str,
+        "--antt-core-bin",
+        core_str,
+        "--antt-root",
+        antt_root_str,
+    ]);
+    assert_eq!(soc, ExitCode::ToolOrIntegrityError, "err={soerr}");
 }
 
 #[test]

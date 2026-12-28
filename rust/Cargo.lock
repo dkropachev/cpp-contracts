@@ -191,6 +191,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
+name = "contracts-antt"
+version = "0.1.0"
+dependencies = [
+ "contracts-schema",
+ "hex",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "contracts-boundaries"
 version = "0.1.0"
 dependencies = [
@@ -209,12 +223,14 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "clap",
+ "contracts-antt",
  "contracts-boundaries",
  "contracts-frontend-cpp",
  "contracts-frontend-rust",
  "contracts-schema",
  "contracts-scylla",
  "contracts-sidecar",
+ "contracts-verify",
  "serde",
  "serde_json",
  "tempfile",
@@ -296,6 +312,20 @@ dependencies = [
  "hex",
  "rayon",
  "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
+name = "contracts-verify"
+version = "0.1.0"
+dependencies = [
+ "contracts-antt",
+ "contracts-boundaries",
+ "contracts-schema",
  "serde",
  "serde_json",
  "sha2",

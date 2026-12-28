@@ -1,0 +1,44 @@
+-- The ownership list records initialized owners, newest first. Each pair
+-- carries the initialized byte count and the unique allocation site.
+from Prim.Native.Nat use ℕ
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, true, false, cond, not, ◌&&◌
+from exits.Scalar use Expr, eval, truth
+from exits.Collections use Links, nil, link, alive
+from exits.Boundary use publish, success
+
+abbrev room : Links → ℕ → ℕ → Bool
+room nil n cap = false
+room (link k m xs) n cap = cond (eqb n m) (ltb k cap) (room xs n cap)
+
+abbrev written : Links → ℕ → Links
+written nil n = nil
+written (link k m xs) n =
+  cond (eqb n m) (link (publish k (success 1)) m xs) (link k m (written xs n))
+
+pub data Program : Type 0 where
+  decide : Expr → Program → Program → Program
+  acquire : ℕ → ℕ → Program → Program
+  store release : ℕ → Expr → Program → Program
+  finish : ℕ → Expr → Program
+  abort invalid : Program
+
+-- Only process abort dispenses with cleanup. A compiler panic in the
+-- unwind configuration must follow its actual cleanup path to resume.
+-- A store outside the reserved prefix may reallocate or abort. Leave its
+-- outcome arbitrary. Both proofs and refutations must hold for every
+-- value of unknown, so neither can rely on the missing growth semantics.
+abbrev pub accepts : Bool → Program → Links → (ℕ → ℕ) → (ℕ → ℕ → Bool) → Bool
+accepts unknown (decide test left right) s env post =
+  cond (truth (eval test env)) (accepts unknown left s env post) (accepts unknown right s env post)
+accepts unknown (acquire n k next) s env post =
+  not (alive s n) && accepts unknown next (link k n s) env post
+accepts unknown (store n cap next) s env post =
+  cond (room s n (eval cap env)) (accepts unknown next (written s n) env post) unknown
+accepts unknown (release n cap next) nil env post = false
+accepts unknown (release n cap next) (link k m xs) env post =
+  eqb n m && leb k (eval cap env) && accepts unknown next xs env post
+accepts unknown (finish tag value) nil env post = post tag (eval value env)
+accepts unknown (finish tag value) (link k n xs) env post = false
+accepts unknown abort s env post = post 3 0
+accepts unknown invalid s env post = false

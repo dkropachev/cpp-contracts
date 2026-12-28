@@ -1,0 +1,35 @@
+-- Opaque identities map to exact compiler definitions with substitutions.
+-- An input includes the receiver and the closure's captured environment.
+-- A state records all observable effects, including on non-normal exits.
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, true
+from std.Path use ◌≡◌, subst
+
+pub data Effect : Type 0 where
+  normal : ℕ → ℕ → Effect
+  unwind abort stall : ℕ → Effect
+
+pub data Targets : Type 0 where
+  outside : Targets
+  also : ℕ → Targets → Targets
+
+-- No closed-world assumption at the end of a list of known overrides.
+pub data Admits (provider : ℕ → Bool) (target : ℕ) : Targets → Type 0 where
+  extension : provider target ≡ true → Admits provider target outside
+  head : {t : ℕ} → {rest : Targets} → t ≡ target → Admits provider target (also t rest)
+  tail : {t : ℕ} → {rest : Targets} → Admits provider target rest → Admits provider target (also t rest)
+
+abbrev pub All : (ℕ → Bool) → (ℕ → ℕ → Effect) → (ℕ → Effect → Bool) → Targets → Type 0
+All provider run law outside =
+  (t : ℕ) → provider t ≡ true → (input : ℕ) → law input (run t input) ≡ true
+All provider run law (also t rest) =
+  ((input : ℕ) → law input (run t input) ≡ true) × All provider run law rest
+
+pub transfer : (provider : ℕ → Bool) → (run : ℕ → ℕ → Effect) → (law : ℕ → Effect → Bool) →
+  (target : ℕ) → {ts : Targets} → Admits provider target ts → All provider run law ts →
+  (input : ℕ) → law input (run target input) ≡ true
+transfer provider run law target (extension allowed) proofs input = proofs target allowed input
+transfer provider run law target (head same) proofs input =
+  subst (λ t. law input (run t input) ≡ true) same (proofs.0 input)
+transfer provider run law target (tail more) proofs input =
+  transfer provider run law target more proofs.1 input

@@ -1,0 +1,231 @@
+{
+  "kind": "contracts-antt-library-manifest",
+  "libraries": [
+    {
+      "byte_len": 5409,
+      "domain": "asynchronous",
+      "id": "asynchronous/FrameLifetime",
+      "is_template": false,
+      "module_name": "FrameLifetime",
+      "relative_path": "asynchronous/FrameLifetime.antt",
+      "sha256": "c3ae1863b6d62ea62a75b4fdd558d17fee5a12356ffd71a0a07adca07579b4e7"
+    },
+    {
+      "byte_len": 8407,
+      "domain": "asynchronous",
+      "id": "asynchronous/FrameRules",
+      "is_template": false,
+      "module_name": "FrameRules",
+      "relative_path": "asynchronous/FrameRules.antt",
+      "sha256": "6db65219941e03bf25db19467ec66e7f9283647fa2b46a0d1f53d8ffb7fe837c"
+    },
+    {
+      "byte_len": 4680,
+      "domain": "asynchronous",
+      "id": "asynchronous/StateRules",
+      "is_template": false,
+      "module_name": "StateRules",
+      "relative_path": "asynchronous/StateRules.antt",
+      "sha256": "30fb98a634f3acb95e379473ceff61f2d6b53b51e257d42df6be85fb2ed0a311"
+    },
+    {
+      "byte_len": 2075,
+      "domain": "asynchronous",
+      "id": "asynchronous/Temporal",
+      "is_template": false,
+      "module_name": "Temporal",
+      "relative_path": "asynchronous/Temporal.antt",
+      "sha256": "25c308589203979c31154d78c2401aaec7057f42217a3d6f76e147c65c66046d"
+    },
+    {
+      "byte_len": 5363,
+      "domain": "lifetime",
+      "id": "lifetime/Lifetime",
+      "is_template": false,
+      "module_name": "Lifetime",
+      "relative_path": "lifetime/Lifetime.antt",
+      "sha256": "6760d206ba654d5e84e178c46e0bfb20a3073afb88fd95217dc68f9e7b47b42c"
+    },
+    {
+      "byte_len": 3722,
+      "domain": "lifetime",
+      "id": "lifetime/Loops",
+      "is_template": false,
+      "module_name": "Loops",
+      "relative_path": "lifetime/Loops.antt",
+      "sha256": "7913b4d40154970895090822354906558500370c86835350253ac71e1065c73f"
+    },
+    {
+      "byte_len": 951,
+      "domain": "lifetime",
+      "id": "lifetime/ProofLemmas",
+      "is_template": false,
+      "module_name": "ProofLemmas",
+      "relative_path": "lifetime/ProofLemmas.antt",
+      "sha256": "e802938db05b4fe79380a51e837ef5de9edd4088a912e4c3869b6c488bc8f0af"
+    },
+    {
+      "byte_len": 2882,
+      "domain": "preservation",
+      "id": "preservation/AstLoops",
+      "is_template": false,
+      "module_name": "AstLoops",
+      "relative_path": "preservation/AstLoops.antt",
+      "sha256": "7586a1d098cfe5f7e2b984a75cb7b93bb55f41648c2e9e30cc444226a7beb338"
+    },
+    {
+      "byte_len": 2736,
+      "domain": "preservation",
+      "id": "preservation/AstScalar",
+      "is_template": false,
+      "module_name": "AstScalar",
+      "relative_path": "preservation/AstScalar.antt",
+      "sha256": "30ad4dadd504e74cdef525e110124bfab969ac35edb205fea4faee0cb18cdd26"
+    },
+    {
+      "byte_len": 6155,
+      "domain": "preservation",
+      "id": "preservation/AstState",
+      "is_template": false,
+      "module_name": "AstState",
+      "relative_path": "preservation/AstState.antt",
+      "sha256": "a966f0b69add1323670b81b18494c188a02e9502ad7d8640b51b13d2f23bf304"
+    },
+    {
+      "byte_len": 3915,
+      "domain": "verification",
+      "id": "verification/Boundary",
+      "is_template": false,
+      "module_name": "Boundary",
+      "relative_path": "verification/Boundary.antt",
+      "sha256": "23d648e3e8faac90d23a6c0882027aa528dbb43ca637a7830fe8e5a1a1004011"
+    },
+    {
+      "byte_len": 1924,
+      "domain": "verification",
+      "id": "verification/Callback",
+      "is_template": false,
+      "module_name": "Callback",
+      "relative_path": "verification/Callback.antt",
+      "sha256": "534e5c765845baf275bc2e57f32208b2ae79ad83cc16f75139382a4c3a78df44"
+    },
+    {
+      "byte_len": 1653,
+      "domain": "verification",
+      "id": "verification/Cleanup",
+      "is_template": false,
+      "module_name": "Cleanup",
+      "relative_path": "verification/Cleanup.antt",
+      "sha256": "a23e114ef651c657855afbd4e061ebb208d7476ab409477d6b83b4f51d243db8"
+    },
+    {
+      "byte_len": 6849,
+      "domain": "verification",
+      "id": "verification/Collections",
+      "is_template": false,
+      "module_name": "Collections",
+      "relative_path": "verification/Collections.antt",
+      "sha256": "8dca79c470c80f45ef9d15e2450f3182e236575080b046b871838c1dae2c4662"
+    },
+    {
+      "byte_len": 4664,
+      "domain": "verification",
+      "id": "verification/Events",
+      "is_template": false,
+      "module_name": "Events",
+      "relative_path": "verification/Events.antt",
+      "sha256": "b41b24da2843c4c1483428e6b55939e56d2a06e06acd856705e015002c8f1ab5"
+    },
+    {
+      "byte_len": 2235,
+      "domain": "verification",
+      "id": "verification/Exits",
+      "is_template": false,
+      "module_name": "Exits",
+      "relative_path": "verification/Exits.antt",
+      "sha256": "918cd5e3b676693b3296493185336dd4d4cb5f2c8313d69ce6ead0910ec6e086"
+    },
+    {
+      "byte_len": 861,
+      "domain": "verification",
+      "id": "verification/External",
+      "is_template": false,
+      "module_name": "External",
+      "relative_path": "verification/External.antt",
+      "sha256": "5e5059b7d39a74ba638df5e13abbf1e86cb9a5a02aadfbd90635c0125ff6f284"
+    },
+    {
+      "byte_len": 5949,
+      "domain": "verification",
+      "id": "verification/Interference",
+      "is_template": true,
+      "module_name": "Interference",
+      "relative_path": "verification/Interference.antt",
+      "sha256": "55bdb110ad87c84407565b050b676365b5838ae24eed0b46d98a459c3411f80e"
+    },
+    {
+      "byte_len": 3314,
+      "domain": "verification",
+      "id": "verification/Loans",
+      "is_template": false,
+      "module_name": "Loans",
+      "relative_path": "verification/Loans.antt",
+      "sha256": "e72e311d70cacd237a2dc1deaf120e6cd7817bc45bffc3547ac56487986f6bc7"
+    },
+    {
+      "byte_len": 3026,
+      "domain": "verification",
+      "id": "verification/Memory",
+      "is_template": false,
+      "module_name": "Memory",
+      "relative_path": "verification/Memory.antt",
+      "sha256": "af7f0ee73f19e34ab0f822284e024bb57e6fb0c0f25d032bc828ed825f0210e4"
+    },
+    {
+      "byte_len": 6508,
+      "domain": "verification",
+      "id": "verification/Preservation",
+      "is_template": false,
+      "module_name": "Preservation",
+      "relative_path": "verification/Preservation.antt",
+      "sha256": "6a7b9ed50d8f9b6fde921b60502aa88567238cd7108e8817ee846c38b4e45259"
+    },
+    {
+      "byte_len": 6853,
+      "domain": "verification",
+      "id": "verification/Scalar",
+      "is_template": false,
+      "module_name": "Scalar",
+      "relative_path": "verification/Scalar.antt",
+      "sha256": "a479f5348b920b1f0fb096755042b0abe337bea48bb5a95bd41439207a7e9d54"
+    },
+    {
+      "byte_len": 1887,
+      "domain": "verification",
+      "id": "verification/Specialization",
+      "is_template": false,
+      "module_name": "Specialization",
+      "relative_path": "verification/Specialization.antt",
+      "sha256": "23d9b0b86a396fc6a71872098b53d7e21b412ac3ea1c66e51e294b9d2e2b9705"
+    },
+    {
+      "byte_len": 944,
+      "domain": "verification",
+      "id": "verification/Structured",
+      "is_template": false,
+      "module_name": "Structured",
+      "relative_path": "verification/Structured.antt",
+      "sha256": "5808bd7d88584dd6f7f919ef3a34b9cca28373138a796b64212683bb778128f0"
+    },
+    {
+      "byte_len": 2273,
+      "domain": "verification",
+      "id": "verification/Transfer",
+      "is_template": false,
+      "module_name": "Transfer",
+      "relative_path": "verification/Transfer.antt",
+      "sha256": "3cddda0895e64108dedb20cacee25b0a7fc0012781fb1dff109f2ece92f34bc6"
+    }
+  ],
+  "schema_version": 1
+}

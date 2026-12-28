@@ -6,6 +6,8 @@ members = [
     "crates/contracts-sidecar",
     "crates/contracts-frontend-rust",
     "crates/contracts-frontend-cpp",
+    "crates/contracts-antt",
+    "crates/contracts-verify",
     "crates/contracts-cli",
     "crates/contracts-scylla",
     "cargo-contracts",
@@ -39,5 +41,7 @@ contracts-boundaries = { path = "crates/contracts-boundaries" }
 contracts-sidecar = { path = "crates/contracts-sidecar" }
 contracts-frontend-rust = { path = "crates/contracts-frontend-rust" }
 contracts-frontend-cpp = { path = "crates/contracts-frontend-cpp" }
+contracts-antt = { path = "crates/contracts-antt" }
+contracts-verify = { path = "crates/contracts-verify" }
 contracts-cli = { path = "crates/contracts-cli" }
 contracts-scylla = { path = "crates/contracts-scylla" }

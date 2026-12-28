@@ -1,0 +1,50 @@
+-- Restricted Clang AST model v1. Independent of Scalar.Expr/Code.
+-- Model adequacy for ISO C++ and Clang AST correctness remain explicit trust.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌*◌, ◌%◌
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, cond, not, ◌&&◌, ◌||◌
+
+pub data Value : Type 0 where
+  constant : ℕ → Value
+  argument : ℕ → Value
+  unsigned_cast : ℕ → Value → Value
+  boolean_cast : Value → Value
+  sum difference product : ℕ → Value → Value → Value
+  equals before at_most : Value → Value → Value
+  logical_not : Value → Value
+  logical_and logical_or : Value → Value → Value
+  choice : Value → Value → Value → Value
+
+abbrev pub boolean : ℕ → Bool
+boolean n = not (eqb n 0)
+
+abbrev pub numeric : Bool → ℕ
+numeric b = cond b 1 0
+
+abbrev pub value : Value → (ℕ → ℕ) → ℕ
+value (constant n) state = n
+value (argument index) state = state index
+value (unsigned_cast modulus operand) state = value operand state % modulus
+value (boolean_cast operand) state = numeric (boolean (value operand state))
+value (sum modulus left right) state = (value left state + value right state) % modulus
+value (difference modulus left right) state = (value left state + modulus - value right state) % modulus
+value (product modulus left right) state = (value left state * value right state) % modulus
+value (equals left right) state = numeric (eqb (value left state) (value right state))
+value (before left right) state = numeric (ltb (value left state) (value right state))
+value (at_most left right) state = numeric (leb (value left state) (value right state))
+value (logical_not operand) state = numeric (not (boolean (value operand state)))
+value (logical_and left right) state = numeric (boolean (value left state) && boolean (value right state))
+value (logical_or left right) state = numeric (boolean (value left state) || boolean (value right state))
+value (choice condition consequent alternative) state = cond (boolean (value condition state)) (value consequent state) (value alternative state)
+
+pub data Statement : Type 0 where
+  compound : Statement → Statement
+  return_value : Value → Statement
+  if_else : Value → Statement → Statement → Statement
+
+-- This model admits only pure, total terminal control. No cleanup is hidden:
+-- there are no local objects, escaping addresses, heap effects or exceptions.
+abbrev pub execute : Statement → (ℕ → ℕ) → ℕ
+execute (compound body) state = execute body state
+execute (return_value operand) state = value operand state
+execute (if_else condition consequent alternative) state = cond (boolean (value condition state)) (execute consequent state) (execute alternative state)
