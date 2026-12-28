@@ -306,6 +306,7 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
     }
     fields.extend([
         ("id", Json::Str(id(tcx, def))),
+        ("parameters", specialization::parameters(tcx, def)),
         ("name", Json::Str(name(tcx, def))),
         ("kind", Json::Str(format!("{kind:?}"))),
         ("stage", Json::Str(stage.into())),
@@ -361,6 +362,7 @@ fn instances(tcx: TyCtxt<'_>) -> Json {
         items.extend(unit.items().keys().copied());
     }
     let mut rows = BTreeMap::new();
+    let crates = env::var("CPP_CONTRACTS_RUST_TARGET_CRATE").unwrap_or_default();
     for item in items {
         let mut used = BTreeSet::new();
         let (kind, args) = match item {
@@ -387,6 +389,7 @@ fn instances(tcx: TyCtxt<'_>) -> Json {
             ("name", Json::Str(name(tcx, def))),
             ("args", Json::Str(args)),
             ("kind", Json::Str(kind.into())),
+            ("specialization", specialization::capture(tcx, item, &crates)),
             ("uses", Json::Arr(used.into_iter().map(Json::Str).collect())),
         ]);
         assert!(rows

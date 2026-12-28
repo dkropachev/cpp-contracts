@@ -169,3 +169,60 @@ Serialization behavior and other row types require separate checks.
 Dispatch capture on all four driver crates also completed, with 87 open
 virtual sites in dev and 90 in release. Those counts include the separate
 host dependency build of the macro crate in release and give no proof credit.
+
+## Checking emitted copies and call shims
+
+The ordinary [workspace inventory](rust-coverage.md) also captures all
+workspace item copies and compiler-generated adapters, independently of
+selected scalar laws. Check a profile with the same proof tools and lock
+used above.
+
+```python
+from cpp_contracts.rust_frontend.coverage import validate_coverage
+from cpp_contracts.verification.specialization import verify_specializations
+
+validate_coverage(inventory, replay=clean_rebuild)
+for profile in inventory["profiles"]:
+    report = verify_specializations(
+        profile, "environment/toolchain.lock.json",
+        "build/copies-" + profile["id"], tools,
+    )
+```
+
+Each certificate includes a `spec.json` with the ordered argument and result
+type fingerprints, predicates and incoming edges. The Rust adapter checks
+type equality directly before exporting fingerprints. It uses rustc's
+instantiability query for concrete inherited and method bounds. The
+declaration and an importing unit share the stable clause fingerprint even
+when rustc prints different paths. Generated receivers, spread tuples,
+resume inputs and coroutine results are checked against the compiler's
+instance ABI. Code generation erases regions. Lifetime validity and any
+semantic interpretation of a trait bound remain premises.
+
+`specialize` transfers a law quantified over admitted substitutions to any
+such substitution with an equal signature vector. The caller still needs
+the parametric law and the Rust validity of the inputs. The lemma cannot
+establish the implementation law itself. The plan retains generic roots
+without emitted copies and never infers an exclusion from their absence.
+
+The shim checker compares the concrete target selected from the adapter
+with the call in its instantiated MIR. It checks argument moves, tuple
+fields, the receiver borrow or dereference, return slot, all statements,
+all exits and the exact cleanup edges. Each argument equation quantifies
+the target, argument values and target behavior. All copies of one layout
+therefore use the same equation after checking the individual targets.
+Cleanup equations cover normal returns, unwind and abort. Dropping the
+receiver during unwind terminates if the drop itself unwinds. Unknown
+pointers, unsupported adapters and target bodies remain separate obligations.
+A target absent from the emitting unit has no emitted link in that unit.
+
+Both kernels check the same certificate. Its identity includes the entire
+compiler profile and dependency graph, so changing a callee invalidates
+the certificate for its callers as well. To compare an earlier plan, pass
+its decoded JSON as `expected=` when checking a fresh profile. This requires
+trusted compiler inputs and independent clean replay. These results do not
+establish functional equivalence of arbitrary MIR or machine code.
+
+Run `python3 -m unittest tests.test_rust_specialization` for two distinct row
+types, a changed trait bound, a replaced specialization, a swapped adapter
+target and rejected argument and double-unwind equations.
