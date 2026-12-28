@@ -42,6 +42,16 @@ impl DiffReport {
 pub fn diff_registries(base: &BoundaryRegistry, head: &BoundaryRegistry) -> DiffReport {
     let mut regressions: Vec<PolicyViolation> = Vec::new();
 
+    if base.kind != head.kind {
+        regressions.push(PolicyViolation::new(
+            "changed_registry_kind",
+            format!(
+                "registry kind changed from `{}` to `{}`",
+                base.kind, head.kind
+            ),
+        ));
+    }
+
     let head_cats: BTreeSet<&str> = head.categories.iter().map(|c| c.id.as_str()).collect();
     for cat in &base.categories {
         if !head_cats.contains(cat.id.as_str()) {
@@ -114,6 +124,18 @@ pub fn diff_registries(base: &BoundaryRegistry, head: &BoundaryRegistry) -> Diff
                     );
                 }
                 Some(head_src) => {
+                    if !base_src.generated && head_src.generated {
+                        regressions.push(
+                            PolicyViolation::new(
+                                "weakened_source_generated_flag",
+                                format!(
+                                    "source `{}` changed from generated=false to generated=true",
+                                    base_src.path
+                                ),
+                            )
+                            .with_boundary(*id),
+                        );
+                    }
                     if base_src.scope == "whole-file" && head_src.scope != "whole-file" {
                         regressions.push(
                             PolicyViolation::new(

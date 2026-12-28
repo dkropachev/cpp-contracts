@@ -15,34 +15,24 @@ use crate::canonical::to_pretty_canonical_json_string;
 use crate::error::SchemaError;
 
 /// Return `true` iff `rel` is a normalized repository-relative POSIX path
-/// with no NUL bytes, backslashes, leading/trailing slashes, or `.`/`..` segments.
+/// with no surrounding whitespace, NUL bytes, backslashes, Windows drive
+/// prefixes, leading/trailing slashes, empty segments, or `.`/`..` segments.
 pub fn is_normalized_relpath(rel: &str) -> bool {
-    if rel.trim().is_empty()
+    if rel.is_empty()
+        || rel.trim() != rel
         || rel.contains('\0')
         || rel.contains('\\')
         || rel.starts_with('/')
         || rel.ends_with('/')
-        || rel.contains("//")
     {
         return false;
     }
-    let path = Path::new(rel);
-    if path.is_absolute() {
+    let bytes = rel.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
         return false;
     }
-    let mut has_component = false;
-    for comp in path.components() {
-        match comp {
-            Component::Normal(seg) => {
-                if seg.is_empty() {
-                    return false;
-                }
-                has_component = true;
-            }
-            _ => return false,
-        }
-    }
-    has_component
+    rel.split('/')
+        .all(|seg| !seg.is_empty() && seg != "." && seg != "..")
 }
 
 fn check_no_nul(path: &Path) -> Result<(), SchemaError> {
@@ -162,11 +152,11 @@ pub fn open_regular_no_symlink(path: &Path) -> Result<File, SchemaError> {
     opts.read(true);
     #[cfg(unix)]
     {
-        opts.custom_flags(libc_o_nofollow());
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
     let file = opts.open(path).map_err(|source| {
         #[cfg(unix)]
-        if source.raw_os_error() == Some(ELOOP_ERRNO) {
+        if source.raw_os_error() == Some(libc::ELOOP) {
             return SchemaError::SymlinkRejected {
                 path: path.to_path_buf(),
             };
@@ -187,25 +177,6 @@ pub fn open_regular_no_symlink(path: &Path) -> Result<File, SchemaError> {
         });
     }
     Ok(file)
-}
-
-#[cfg(unix)]
-const ELOOP_ERRNO: i32 = 40; // Linux/POSIX ELOOP; fallback check below uses std::io::ErrorKind or symlink_metadata
-
-#[cfg(unix)]
-const fn libc_o_nofollow() -> i32 {
-    #[cfg(target_os = "linux")]
-    {
-        0x20000
-    }
-    #[cfg(target_os = "macos")]
-    {
-        0x0100
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        0
-    }
 }
 
 /// Read an entire regular non-symlink file into memory as bytes.

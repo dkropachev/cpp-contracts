@@ -15,9 +15,9 @@ pub use canonical::{
     to_pretty_canonical_json_string,
 };
 pub use config::{
-    discover_config, load_config, parse_config_str, BoundariesConfig, BudgetsConfig,
-    ContractsConfig, ExecConfig, ExecPilotConfig, ProfileConfig, ProjectConfig, ProjectLanguage,
-    ToolchainConfig, CONFIG_FILENAME, CONFIG_SCHEMA_VERSION,
+    discover_config, is_safe_container_image, load_config, parse_config_str, BoundariesConfig,
+    BudgetsConfig, ContractsConfig, ExecConfig, ExecPilotConfig, ProfileConfig, ProjectConfig,
+    ProjectLanguage, ToolchainConfig, CONFIG_FILENAME, CONFIG_SCHEMA_VERSION,
 };
 pub use error::SchemaError;
 pub use exit_code::ExitCode;

@@ -1,7 +1,7 @@
 //! Safe, testable toolchain container delegation engine (`--container auto|always|never`).
 
 use clap::ValueEnum;
-use contracts_schema::reject_symlink_ancestors;
+use contracts_schema::{is_safe_container_image, reject_symlink_ancestors};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -94,11 +94,24 @@ pub fn detect_in_container() -> bool {
     Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists()
 }
 
+fn validate_bind_host_path(path: &Path, label: &str) -> Result<(), String> {
+    let s = path.to_string_lossy();
+    if s.contains(':') || s.contains('\0') || s.chars().any(char::is_control) {
+        return Err(format!(
+            "{label} `{}` contains characters forbidden in container bind-mount specs (`:`, NUL, or control chars)",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 /// Construct a hardened, deterministic `podman`/`docker` argument vector.
 ///
 /// Safety invariants enforced fail-closed:
+/// - Validates `image` via `is_safe_container_image` (rejects leading `-`, whitespace, control chars).
 /// - Never mounts filesystem root `/`.
-/// - Rejects symlinked `repo_root` or external `config_path`.
+/// - Rejects symlinked `repo_root` or external `config_path`, and verifies `config_path` is a regular file.
+/// - Rejects `:` / NUL / control characters in host bind-mount paths.
 /// - Runs with `--rm` and `--network none` (zero implicit network access).
 /// - Uses `--userns=keep-id` for Podman so host file ownership is preserved.
 /// - Passes `--container never` inside the container to prevent recursive delegation.
@@ -109,8 +122,10 @@ pub fn build_container_argv(
     config_path: Option<&Path>,
     subcommand_args: &[String],
 ) -> Result<Vec<String>, String> {
-    if image.trim().is_empty() {
-        return Err("toolchain container image must be non-empty".to_string());
+    if !is_safe_container_image(image) {
+        return Err(format!(
+            "toolchain container image {image:?} is invalid (must be non-empty, must not start with `-`, and must not contain whitespace or control chars)"
+        ));
     }
     if repo_root == Path::new("/") {
         return Err("refusing to mount filesystem root `/` into container".to_string());
@@ -130,6 +145,7 @@ pub fn build_container_argv(
     if canonical_root == Path::new("/") {
         return Err("refusing to mount resolved filesystem root `/` into container".to_string());
     }
+    validate_bind_host_path(&canonical_root, "repo_root")?;
 
     let mut argv: Vec<String> = vec![
         runtime.binary().to_string(),
@@ -152,11 +168,20 @@ pub fn build_container_argv(
     if let Some(cfg) = config_path {
         reject_symlink_ancestors(cfg, None)
             .map_err(|e| format!("invalid config path for container mount: {e}"))?;
+        let cfg_meta = fs::symlink_metadata(cfg)
+            .map_err(|e| format!("config path `{}` is not accessible: {e}", cfg.display()))?;
+        if cfg_meta.file_type().is_symlink() || !cfg_meta.file_type().is_file() {
+            return Err(format!(
+                "config path `{}` must be an existing regular non-symlink file",
+                cfg.display()
+            ));
+        }
         let canonical_cfg = fs::canonicalize(cfg)
             .map_err(|e| format!("failed to resolve config path `{}`: {e}", cfg.display()))?;
         if let Ok(rel) = canonical_cfg.strip_prefix(&canonical_root) {
             container_config_flag = Some(format!("/workspace/{}", rel.display()));
         } else {
+            validate_bind_host_path(&canonical_cfg, "config_path")?;
             argv.push("-v".to_string());
             argv.push(format!(
                 "{}:/etc/contracts/contracts.toml:ro",

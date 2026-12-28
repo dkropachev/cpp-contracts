@@ -233,14 +233,29 @@ fn adversarial_weakening_flags_and_promotions_fail_closed() {
         .iter()
         .any(|v| v.code == "annotation_status_in_allowed_verdicts"));
 
-    // Traversal path in source fails closed
-    let traversal = NATIVE_BOUNDARIES_TOML.replace("path = \"src/tls.cc\"", "path = \"../tls.cc\"");
-    let reg = parse_registry_toml(&traversal).unwrap();
+    // Traversal path and non-normalized interior `.` path in source fail closed
+    for bad_src in ["../tls.cc", "src/./tls.cc", "C:tls.cc"] {
+        let mutated =
+            NATIVE_BOUNDARIES_TOML.replace("path = \"src/tls.cc\"", &format!("path = \"{bad_src}\""));
+        let reg = parse_registry_toml(&mutated).unwrap();
+        let err = validate_registry(&reg, Path::new("."), false).unwrap_err();
+        assert!(
+            err.violations()
+                .iter()
+                .any(|v| v.code == "invalid_source_path"),
+            "expected invalid_source_path for {bad_src:?}"
+        );
+    }
+
+    // Unknown custom registry kind fails closed
+    let bad_kind =
+        NATIVE_BOUNDARIES_TOML.replace("kind = \"boundary-registry\"", "kind = \"custom-weak\"");
+    let reg = parse_registry_toml(&bad_kind).unwrap();
     let err = validate_registry(&reg, Path::new("."), false).unwrap_err();
     assert!(err
         .violations()
         .iter()
-        .any(|v| v.code == "invalid_source_path"));
+        .any(|v| v.code == "invalid_registry_kind"));
 }
 
 #[test]
@@ -379,6 +394,28 @@ fn diff_registries_detects_all_regressions_and_allows_tightening() {
         .regressions
         .iter()
         .any(|r| r.code == "weakened_progress_policy"));
+
+    // Registry kind downgrade fails (e.g. seastar-boundary-registry -> boundary-registry)
+    let mut kind_changed = base.clone();
+    kind_changed.kind = "seastar-boundary-registry".into();
+    let diff = diff_registries(&kind_changed, &base);
+    assert!(!diff.passed());
+    assert!(diff
+        .regressions
+        .iter()
+        .any(|r| r.code == "changed_registry_kind"));
+
+    // Changing a real source from generated=false to generated=true fails
+    let mut gen_weakened = base.clone();
+    gen_weakened.entries[0].sources[0].generated = true;
+    gen_weakened.entries[0].sources[0].generator = Some("fake".into());
+    gen_weakened.entries[0].sources[0].generator_source = Some("src/tls.cc".into());
+    let diff = diff_registries(&base, &gen_weakened);
+    assert!(!diff.passed());
+    assert!(diff
+        .regressions
+        .iter()
+        .any(|r| r.code == "weakened_source_generated_flag"));
 }
 
 #[test]

@@ -25,7 +25,13 @@ fn resolve_registry_path(
     }
     let cfg_path = match &cli.config {
         Some(p) => Some(p.clone()),
-        None => discover_config(root).ok(),
+        None => match discover_config(root) {
+            Ok(found) => Some(found),
+            Err(contracts_schema::SchemaError::ConfigNotFound { .. }) => None,
+            Err(e) => {
+                return Err(format!("failed to discover contracts.toml: {e}"));
+            }
+        },
     };
     if let Some(cfg_path) = cfg_path {
         let cfg = load_config(&cfg_path)

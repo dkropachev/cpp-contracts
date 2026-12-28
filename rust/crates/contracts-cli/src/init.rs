@@ -210,6 +210,35 @@ jobs:
     )
 }
 
+fn validate_project_name(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.trim() != name || name.len() > 128 {
+        return Err(format!(
+            "invalid project name {name:?}: must be 1..=128 characters with no leading/trailing whitespace"
+        ));
+    }
+    if name
+        .chars()
+        .any(|c| c == '"' || c == '\'' || c == '\\' || c == '\0' || c.is_control())
+    {
+        return Err(format!(
+            "invalid project name {name:?}: quotes, backslashes, and control characters/newlines are forbidden"
+        ));
+    }
+    let valid_chars = name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    let starts_ok = name
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !valid_chars || !starts_ok {
+        return Err(format!(
+            "invalid project name {name:?}: must start with an ASCII letter, digit, or `_` and contain only ASCII letters, digits, `-`, `_`, or `.`"
+        ));
+    }
+    Ok(())
+}
+
 fn check_target_writable(path: &Path, force: bool) -> Result<(), String> {
     reject_symlink_ancestors(path, None)
         .map_err(|e| format!("refusing symlinked path `{}`: {e}", path.display()))?;
@@ -251,16 +280,21 @@ pub fn run<W1: Write, W2: Write>(
         InitLang::Rust => InitBuild::Cargo,
     });
 
-    let project_name = args
-        .name
-        .clone()
-        .or_else(|| {
-            root.file_name()
-                .and_then(|s| s.to_str())
-                .map(ToString::to_string)
-        })
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| "project".to_string());
+    let project_name = match &args.name {
+        Some(explicit) => {
+            if let Err(msg) = validate_project_name(explicit) {
+                let _ = writeln!(err, "contracts init: {msg}");
+                return ExitCode::ToolOrIntegrityError;
+            }
+            explicit.clone()
+        }
+        None => root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(|s| s.trim_start_matches(['.', '-']).to_string())
+            .filter(|s| validate_project_name(s).is_ok())
+            .unwrap_or_else(|| "project".to_string()),
+    };
 
     let contracts_toml_path = root.join("contracts.toml");
     let boundaries_toml_path = root.join("contracts/boundaries.toml");

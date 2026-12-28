@@ -153,6 +153,34 @@ fn init_cpp_and_rust_generate_valid_configs_and_refuse_overwrite_and_symlinks() 
         assert_eq!(sc, ExitCode::ToolOrIntegrityError);
         assert!(serr.contains("symlink"), "stderr={serr}");
     }
+
+    // 4. Invalid project_name (quotes, backslashes, newlines, unsafe chars) fails closed
+    let tmp_bad_name = TempDir::new().unwrap();
+    for bad_name in [
+        "bad\"name",
+        "bad\\name",
+        "bad\nname",
+        "bad name",
+        "-leading-dash",
+        "",
+    ] {
+        let name_flag = format!("--name={bad_name}");
+        let (bc, _, berr) = run_args(&[
+            "contracts",
+            "--root",
+            tmp_bad_name.path().to_str().unwrap(),
+            "init",
+            "--lang",
+            "cpp",
+            &name_flag,
+        ]);
+        assert_eq!(
+            bc,
+            ExitCode::ToolOrIntegrityError,
+            "expected error for bad project_name={bad_name:?}"
+        );
+        assert!(berr.contains("invalid project name"), "stderr={berr}");
+    }
 }
 
 #[test]
@@ -479,6 +507,80 @@ fn doctor_and_container_delegation_resolution() {
         plan_container_execution(ContainerMode::Always, true, &env_no_rt, &[]),
         ContainerPlan::Unavailable { .. }
     ));
+
+    // Reject option-injected container image (e.g. `--privileged`)
+    assert!(build_container_argv(
+        ContainerRuntime::Podman,
+        "--privileged",
+        root,
+        Some(&cfg_path),
+        &[],
+    )
+    .is_err());
+
+    // Reject `:` in host bind-mount path
+    let colon_dir = tmp.path().join("dir:with:colon");
+    fs::create_dir_all(&colon_dir).unwrap();
+    assert!(build_container_argv(
+        ContainerRuntime::Podman,
+        "example/img:latest",
+        &colon_dir,
+        None,
+        &[],
+    )
+    .is_err());
+
+    // Reject directory passed as config_path
+    assert!(build_container_argv(
+        ContainerRuntime::Podman,
+        "example/img:latest",
+        root,
+        Some(root),
+        &[],
+    )
+    .is_err());
+}
+
+#[test]
+fn boundaries_validate_fails_closed_on_symlinked_discovered_config_and_doctor_handles_dot_root() {
+    #[cfg(unix)]
+    {
+        let tmp = TempDir::new().unwrap();
+        let real_cfg = tmp.path().join("real.toml");
+        fs::write(&real_cfg, "schema_version = 1\n").unwrap();
+        symlink(&real_cfg, tmp.path().join("contracts.toml")).unwrap();
+
+        let (code, _, stderr) = run_args(&[
+            "contracts",
+            "--root",
+            tmp.path().to_str().unwrap(),
+            "boundaries",
+            "validate",
+        ]);
+        assert_eq!(code, ExitCode::ToolOrIntegrityError, "stderr={stderr}");
+        assert!(
+            stderr.contains("symlink") || stderr.contains("Symlink"),
+            "stderr={stderr}"
+        );
+    }
+
+    // Invoke real `contracts` binary with `--root . doctor` from a clean directory without contracts.toml
+    let tmp_clean = TempDir::new().unwrap();
+    let bin = env!("CARGO_BIN_EXE_contracts");
+    let out = std::process::Command::new(bin)
+        .current_dir(tmp_clean.path())
+        .args(["--root", ".", "--container", "never", "--format", "json", "doctor"])
+        .output()
+        .expect("run contracts --root . doctor");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["config_valid"], true);
 }
 
 #[test]

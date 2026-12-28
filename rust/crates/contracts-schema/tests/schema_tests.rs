@@ -1,14 +1,15 @@
 use contracts_schema::{
-    atomic_write_json, atomic_write_text, canonical_json_sha256, discover_config,
-    is_valid_sha256_hex, load_config, open_regular_no_symlink, parse_config_str,
-    reject_symlink_ancestors, sha256_bytes, sha256_file, strict_contained_path,
-    to_canonical_json_string, validate_run_seal, AnnotationStatus, ExitCode, ProgressRecord,
-    ProofStatus, RunManager, SchemaError,
+    atomic_write_json, atomic_write_text, canonical_json_sha256, compute_terminal_seal,
+    discover_config, is_normalized_relpath, is_valid_sha256_hex, load_config, load_run_manifest,
+    open_regular_no_symlink, parse_config_str, reject_symlink_ancestors, sha256_bytes, sha256_file,
+    strict_contained_path, to_canonical_json_string, validate_run_seal, AnnotationStatus, ExitCode,
+    ProgressRecord, ProofStatus, RunManager, SchemaError,
 };
 use serde_json::json;
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::symlink;
+use std::path::Path;
 use tempfile::TempDir;
 
 const VALID_TOML: &str = r#"
@@ -185,6 +186,27 @@ fn contracts_toml_rejects_axioms_holes_single_kernel_unknown_fields_and_bad_budg
         parse_config_str(&zero_mem),
         Err(SchemaError::ConfigValidation(_))
     ));
+
+    // Reject option-injection / whitespace / control chars in toolchain.image
+    for bad_img in [
+        "--privileged",
+        "-v",
+        "ghcr.io/foo bar:latest",
+        r"ghcr.io/foo\nbar",
+        r"ghcr.io/foo\u0007bar",
+    ] {
+        let bad_cfg = VALID_TOML.replace(
+            "ghcr.io/dkropachev/cpp-contracts-toolchain@sha256:837b23221169fbffd84c8c29adf4ec374090e17b3dd61e51107cfe8e29ff8c9e",
+            bad_img,
+        );
+        assert!(
+            matches!(
+                parse_config_str(&bad_cfg),
+                Err(SchemaError::ConfigValidation(_))
+            ),
+            "expected ConfigValidation error for toolchain.image={bad_img:?}"
+        );
+    }
 }
 
 #[test]
@@ -202,16 +224,28 @@ fn fs_safe_rejects_traversal_nul_backslashes_and_symlinks() {
         root.join("sub/file.txt")
     );
 
-    // Path traversal, absolute path, backslash, NUL
+    // Path traversal, interior `.`, double slash, Windows drive, whitespace, absolute, backslash, NUL
+    assert!(is_normalized_relpath("sub/file.txt"));
     for bad in [
         "../escape.txt",
         "sub/../../escape.txt",
+        "src/./tls.cc",
+        "./tls.cc",
+        "src//tls.cc",
+        "C:foo",
+        "D:src/file.cc",
+        " sub/file.txt",
+        "sub/file.txt ",
         "/etc/passwd",
         "sub\\file.txt",
         "sub/fi\0le.txt",
         "sub/",
         "",
     ] {
+        assert!(
+            !is_normalized_relpath(bad),
+            "expected is_normalized_relpath({bad:?}) == false"
+        );
         assert!(
             matches!(
                 strict_contained_path(root, bad),
@@ -369,4 +403,88 @@ fn run_seal_lifecycle_and_tamper_detection() {
             Err(SchemaError::SymlinkRejected { .. })
         ));
     }
+
+    // Tampered diagnostic field on a completed run fails closed (both via diagnostic check and seal)
+    let mut run3 = RunManager::create_fresh(root, "check").unwrap();
+    let dir3 = run3.directory().to_path_buf();
+    run3.add_artifact("ok.json", &json!({"status": "passed"}))
+        .unwrap();
+    run3.finish(ExitCode::Pass).unwrap();
+    let mut m3 = load_run_manifest(&dir3).unwrap();
+    m3.diagnostic = Some("injected".to_string());
+    // Even if an attacker recomputes terminal_seal with diagnostic set, completed runs reject diagnostic
+    m3.terminal_seal = Some(compute_terminal_seal(&m3).unwrap());
+    atomic_write_json(&dir3.join("run.json"), &m3).unwrap();
+    assert!(matches!(
+        validate_run_seal(&dir3),
+        Err(SchemaError::RunSealMismatch(_))
+    ));
+
+    // Path-traversal artifact key ("../outside.json") in manifest fails closed even with recomputed seal
+    let mut run4 = RunManager::create_fresh(root, "check").unwrap();
+    let dir4 = run4.directory().to_path_buf();
+    let outside = dir4.parent().unwrap().join("outside.json");
+    atomic_write_json(&outside, &json!({"evil": true})).unwrap();
+    run4.add_artifact("ok.json", &json!({"status": "passed"}))
+        .unwrap();
+    run4.finish(ExitCode::Pass).unwrap();
+    let mut m4 = load_run_manifest(&dir4).unwrap();
+    m4.artifacts
+        .insert("../outside.json".to_string(), sha256_file(&outside).unwrap());
+    m4.terminal_seal = Some(compute_terminal_seal(&m4).unwrap());
+    atomic_write_json(&dir4.join("run.json"), &m4).unwrap();
+    assert!(matches!(
+        validate_run_seal(&dir4),
+        Err(SchemaError::RunSealMismatch(_))
+    ));
+}
+
+#[test]
+fn relative_paths_work_for_discover_config_and_run_manager() {
+    struct CwdGuard(std::path::PathBuf);
+    impl Drop for CwdGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.0);
+        }
+    }
+
+    let orig_cwd = std::env::current_dir().unwrap();
+    let _guard = CwdGuard(orig_cwd);
+
+    // 1. discover_config(Path::new(".")) walks to / and returns ConfigNotFound when absent
+    let tmp_empty = TempDir::new().unwrap();
+    std::env::set_current_dir(tmp_empty.path()).unwrap();
+    assert!(matches!(
+        discover_config(Path::new(".")),
+        Err(SchemaError::ConfigNotFound { .. })
+    ));
+
+    // 2. discover_config on relative "." and relative subdir finds contracts.toml
+    let tmp = TempDir::new().unwrap();
+    let cfg_path = tmp.path().join("contracts.toml");
+    atomic_write_text(&cfg_path, VALID_TOML).unwrap();
+    fs::create_dir_all(tmp.path().join("sub/deep")).unwrap();
+    std::env::set_current_dir(tmp.path().join("sub/deep")).unwrap();
+    let found_dot = discover_config(Path::new(".")).unwrap();
+    assert_eq!(found_dot, fs::canonicalize(&cfg_path).unwrap());
+
+    // 3. RunManager::create_fresh and create_at handle relative source_root without double-joining
+    std::env::set_current_dir(tmp.path()).unwrap();
+    let mut rel_run = RunManager::create_fresh(Path::new("sub"), "doctor").unwrap();
+    assert!(rel_run
+        .directory()
+        .starts_with(fs::canonicalize(tmp.path().join("sub/build/contracts/runs")).unwrap()));
+    rel_run
+        .add_artifact("out.json", &json!({"ok": true}))
+        .unwrap();
+    rel_run.finish(ExitCode::Pass).unwrap();
+    assert!(validate_run_seal(rel_run.directory()).is_ok());
+
+    let rel_explicit =
+        RunManager::create_at(Path::new("sub/build/explicit-run"), Path::new("sub"), "verify")
+            .unwrap();
+    assert_eq!(
+        rel_explicit.directory(),
+        fs::canonicalize(tmp.path().join("sub/build/explicit-run")).unwrap()
+    );
 }

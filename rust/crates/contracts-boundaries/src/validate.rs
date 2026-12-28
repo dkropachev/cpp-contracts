@@ -15,8 +15,8 @@ use crate::error::{BoundaryError, PolicyViolation};
 use crate::model::{
     BoundaryEntry, BoundaryRegistry, ALLOWED_BOUNDARY_VERDICTS, ALL_VERDICTS,
     ANNOTATION_READINESS_STATUSES, ASSUMPTION_CATEGORIES, BOUNDARY_KINDS, NATIVE_CATEGORIES,
-    REGISTRY_SCHEMA_VERSION, REQUIRED_SEASTAR_ISSUES, SEASTAR_CANONICAL_CATEGORIES,
-    SEASTAR_REGISTRY_KIND, SOURCE_SCOPES,
+    NATIVE_REGISTRY_KIND, REGISTRY_SCHEMA_VERSION, REQUIRED_SEASTAR_ISSUES,
+    SEASTAR_CANONICAL_CATEGORIES, SEASTAR_REGISTRY_KIND, SOURCE_SCOPES,
 };
 
 fn entry_id_re() -> &'static Regex {
@@ -166,10 +166,13 @@ pub fn validate_registry(
         ));
     }
 
-    if registry.kind.trim().is_empty() {
+    if registry.kind != NATIVE_REGISTRY_KIND && registry.kind != SEASTAR_REGISTRY_KIND {
         violations.push(PolicyViolation::new(
             "invalid_registry_kind",
-            "kind must be a non-empty string",
+            format!(
+                "kind {:?} must be either {:?} or {:?}",
+                registry.kind, NATIVE_REGISTRY_KIND, SEASTAR_REGISTRY_KIND
+            ),
         ));
     }
     if registry.repository.trim().is_empty() {

@@ -13,7 +13,8 @@ use crate::canonical::{canonical_json_sha256, is_valid_sha256_hex};
 use crate::error::SchemaError;
 use crate::exit_code::ExitCode;
 use crate::fs_safe::{
-    atomic_write_json, read_regular_to_string, reject_symlink_ancestors, sha256_bytes, sha256_file,
+    atomic_write_json, read_regular_bytes, read_regular_to_string, reject_symlink_ancestors,
+    sha256_bytes, sha256_file,
 };
 
 /// Schema version for `run.json`.
@@ -73,6 +74,7 @@ pub struct RunManifest {
 struct TerminalSealPayload<'a> {
     artifacts: &'a BTreeMap<String, String>,
     command: &'a str,
+    diagnostic: Option<&'a str>,
     exit_code: Option<i32>,
     finished: Option<&'a str>,
     source_root: &'a str,
@@ -81,11 +83,12 @@ struct TerminalSealPayload<'a> {
 }
 
 /// Compute the deterministic SHA-256 `terminal_seal` binding command, source root,
-/// timestamps, state, exit code, and every artifact SHA-256 digest.
+/// timestamps, state, diagnostic, exit code, and every artifact SHA-256 digest.
 pub fn compute_terminal_seal(manifest: &RunManifest) -> Result<String, SchemaError> {
     let payload = TerminalSealPayload {
         artifacts: &manifest.artifacts,
         command: &manifest.command,
+        diagnostic: manifest.diagnostic.as_deref(),
         exit_code: manifest.exit_code,
         finished: manifest.finished.as_deref(),
         source_root: &manifest.source_root,
@@ -147,6 +150,22 @@ impl RunManager {
         source_root: &Path,
         command: impl Into<String>,
     ) -> Result<Self, SchemaError> {
+        reject_symlink_ancestors(source_root, None)?;
+        let root_meta = fs::symlink_metadata(source_root).map_err(|source| SchemaError::Io {
+            path: source_root.to_path_buf(),
+            source,
+        })?;
+        if !root_meta.file_type().is_dir() {
+            return Err(SchemaError::InvalidRun(format!(
+                "source root `{}` is not a directory",
+                source_root.display()
+            )));
+        }
+        let canonical_root = fs::canonicalize(source_root).map_err(|source| SchemaError::Io {
+            path: source_root.to_path_buf(),
+            source,
+        })?;
+
         let now = Utc::now();
         let ts = now.format("%Y%m%dT%H%M%SZ").to_string();
         let seq = RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
@@ -158,12 +177,12 @@ impl RunManager {
             seq
         );
         let short_id = &sha256_bytes(seed.as_bytes())[..8];
-        let run_dir = source_root
+        let run_dir = canonical_root
             .join("build")
             .join("contracts")
             .join("runs")
             .join(format!("{ts}-{short_id}"));
-        Self::create_at(&run_dir, source_root, command)
+        Self::create_at(&run_dir, &canonical_root, command)
     }
 
     /// Create a fresh run directory at an explicit path strictly beneath `<source_root>/build/`.
@@ -204,12 +223,15 @@ impl RunManager {
         })?;
         let canonical_build = canonical_root.join("build");
 
-        // Ensure run_dir is strictly beneath <source_root>/build.
+        // Resolve run_dir cleanly without double-joining when both source_root and run_dir are relative.
         let normalized_run_dir = if run_dir.is_absolute() {
             run_dir.to_path_buf()
+        } else if let Ok(stripped) = run_dir.strip_prefix(source_root) {
+            canonical_root.join(stripped)
         } else {
             canonical_root.join(run_dir)
         };
+        reject_symlink_ancestors(&normalized_run_dir, None)?;
         if normalized_run_dir == canonical_build
             || !normalized_run_dir.starts_with(&canonical_build)
         {
@@ -425,6 +447,12 @@ pub fn validate_run_seal(run_dir: &Path) -> Result<ValidatedRun, SchemaError> {
         }
     }
 
+    if manifest.diagnostic.is_some() {
+        return Err(SchemaError::RunSealMismatch(
+            "completed run must not carry a `diagnostic` error field".to_string(),
+        ));
+    }
+
     if manifest
         .finished
         .as_deref()
@@ -471,14 +499,15 @@ pub fn validate_run_seal(run_dir: &Path) -> Result<ValidatedRun, SchemaError> {
             )));
         }
         let artifact_path = run_dir.join(name);
-        let actual_digest = sha256_file(&artifact_path)?;
+        // Single read: hash and parse from the exact same bytes (no double-open TOCTOU).
+        let bytes = read_regular_bytes(&artifact_path)?;
+        let actual_digest = sha256_bytes(&bytes);
         if actual_digest != *expected_digest {
             return Err(SchemaError::RunSealMismatch(format!(
                 "artifact `{name}` digest mismatch: expected `{expected_digest}`, got `{actual_digest}`"
             )));
         }
-        let content = read_regular_to_string(&artifact_path)?;
-        let parsed: Value = serde_json::from_str(&content)?;
+        let parsed: Value = serde_json::from_slice(&bytes)?;
         if !parsed.is_object() {
             return Err(SchemaError::RunSealMismatch(format!(
                 "artifact `{name}` must be a JSON object"
