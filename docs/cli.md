@@ -329,6 +329,21 @@ from a successful preservation theorem. Without an independent incremental
 matrix, `clean_equals_incremental` is false and the incremental digest is
 empty. The generic `exec matrix` command without a spec uses sample inputs.
 
+#### Deleted exception overload
+
+Source report schema 3 includes `deleted_overload_checks`. In each profile
+the pinned compiler must accept `return_exception_ptr(p)` and diagnose the
+call to `return_exception(p)` as deleted at the reviewed declaration for
+`std::exception_ptr p`. A changed binding or an unrelated diagnostic fails
+the check. Both replay bundles record the check digest against that target.
+
+This overload has no executable body. Its false precondition would make
+any postcondition vacuous. The check establishes the call restriction only.
+It leaves all target rows in the inventory, gives no executable credit and
+makes no progress claim. Even callable functions can require progress
+premises. For example, a callback that never returns can prevent a gate
+from draining.
+
 #### Alignment return values
 
 The generic pilot receipt (schema 2) checks artifact integrity, HALO and

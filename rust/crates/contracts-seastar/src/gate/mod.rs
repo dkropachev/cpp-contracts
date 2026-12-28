@@ -95,7 +95,7 @@ fn contracts(root: &Path, profile: &str) -> Result<Vec<Value>> {
 
 // Replay the language, target, macros and mode flags from the six Seastar
 // CMake checkheaders commands. This is an isolated include-only translation.
-fn flags(profile: &str) -> Result<Vec<String>> {
+pub(crate) fn flags(profile: &str) -> Result<Vec<String>> {
     if !SEASTAR_DECLARED_PROFILES.contains(&profile) {
         return Err(fail("unknown Seastar profile"));
     }

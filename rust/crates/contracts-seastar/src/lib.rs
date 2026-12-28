@@ -13,6 +13,7 @@ const ANTT_CORE_SHA256: &str = "6db1113308bc074a14faa4c76b09117190e138f28c86223f
 pub mod align;
 pub mod cli;
 pub mod coverage;
+mod deleted;
 pub mod error;
 pub mod gate;
 pub mod harnesses;
