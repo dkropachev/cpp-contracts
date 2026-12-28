@@ -36,6 +36,9 @@ pub struct SeastarMatrixPilotSummary {
     pub receipt_sha256: String,
     pub ten_axis_reverify_valid: bool,
     pub dual_kernel_passed: bool,
+    /// Only the two reviewed u64 functions, with their own assumptions and kernel receipt.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub align_return_bits: Option<serde_json::Value>,
 }
 
 /// Complete sealed result of running Seastar's 6-profile 5-stage M2 executable coverage matrix.
@@ -249,6 +252,10 @@ pub fn run_seastar_executable_matrix(
                     reverify.diagnostics
                 )));
             }
+            let align_return_bits = match kind {
+                SeastarPilotKind::Align => Some(crate::align::verify_replayed_run(&run, runner)?),
+                SeastarPilotKind::Gate => None,
+            };
             for bid in &run.receipt.stage4_concurrency.runtime_boundary_hooks {
                 referenced_boundaries.insert(bid.clone());
             }
@@ -260,6 +267,7 @@ pub fn run_seastar_executable_matrix(
                 .is_some_and(|e| e.is_pie);
             pilot_summaries.push(SeastarMatrixPilotSummary {
                 pilot: kind,
+                align_return_bits,
                 profile_id: prof.to_string(),
                 root_id: pilot_root_id(kind).to_string(),
                 executable_outcome: run.receipt.executable_outcome,
@@ -338,7 +346,7 @@ pub fn run_seastar_executable_matrix(
     }
 
     let mut result = SeastarExecutableMatrixResult {
-        schema_version: 2,
+        schema_version: 3,
         kind: "seastar-executable-matrix-report".to_string(),
         overall_verdict: matrix_report.overall_verdict,
         unconditional_proved: false,

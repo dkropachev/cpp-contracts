@@ -126,7 +126,29 @@ pub fn verify(root: &Path, profile: &str, output: &Path) -> Result<Value> {
         vec![],
         true,
     )?;
+    let replay =
+        verify_seastar_pilot_receipt(&run.receipt, root, &run.workspace_dir, &run.pilot_config);
+    if !replay.valid {
+        return Err(SeastarError::Pilot(format!(
+            "alignment replay failed: {:?}",
+            replay.diagnostics
+        )));
+    }
+    verify_replayed_run(&run, &runner)
+}
+
+/// Both callers replay the receipt against the workspace before checking its object.
+pub(crate) fn verify_replayed_run(
+    run: &crate::SeastarPilotRunResult,
+    runner: &AnTTRunner,
+) -> Result<Value> {
     let receipt = &run.receipt;
+    let profile = &receipt.profile_id;
+    if run.pilot != SeastarPilotKind::Align || !crate::PILOT_PROFILES.contains(&profile.as_str()) {
+        return Err(SeastarError::Pilot(
+            "expected a supported alignment pilot".into(),
+        ));
+    }
     if receipt.stage1_source.header_sha256
         != "c65279e149c76593fd6ace34f195e98477402c67728253cb6f0be302ccc57333"
         || receipt.stage1_source.harness_sha256
@@ -183,19 +205,16 @@ pub fn verify(root: &Path, profile: &str, output: &Path) -> Result<Value> {
     proof.verify_integrity()?;
     if proof.verdict != DualKernelVerdict::Passed
         || proof.dual_kernel.shown_theorems != project.shown_theorems
+        || proof.dual_kernel.axioms_none_count != names.len()
+        || !proof.dual_kernel.terminal_passed
+        || proof.allow_axioms_used
+        || proof.allow_holes_used
         || proof.tools.antt_sha256 != crate::ANTT_SHA256
         || proof.tools.antt_core_sha256 != crate::ANTT_CORE_SHA256
     {
         return Err(SeastarError::Pilot(
             "alignment proof or toolchain mismatch".into(),
         ));
-    }
-    let replay = verify_seastar_pilot_receipt(receipt, root, &run.workspace_dir, &run.pilot_config);
-    if !replay.valid {
-        return Err(SeastarError::Pilot(format!(
-            "alignment replay failed: {:?}",
-            replay.diagnostics
-        )));
     }
     Ok(
         json!({"schema_version":1,"kind":"seastar-align-u64-return-bits","return_bits":"conditional",
@@ -229,8 +248,32 @@ mod tests {
         let work = std::env::var_os("SEASTAR_PROOF_OUTPUT")
             .map(|p| Path::new(&p).join("alignment"))
             .unwrap_or_else(|| dir.path().to_owned());
-        for profile in crate::PILOT_PROFILES {
-            let report = verify(&root, profile, &work).unwrap();
+        let runner = AnTTRunner::discover().unwrap();
+        let matrix =
+            crate::run_seastar_executable_matrix(&root, &work, &runner, None, Vec::new(), true)
+                .unwrap();
+        assert_eq!(
+            matrix.overall_verdict,
+            contracts_exec::matrix::MatrixVerdict::Incomplete
+        );
+        assert_eq!(matrix.pilot_runs.len(), crate::PILOT_PROFILES.len() * 2);
+        for cell in &matrix.pilot_runs {
+            assert_eq!(
+                cell.executable_outcome,
+                contracts_schema::ProofStatus::Unproved
+            );
+            if cell.pilot == SeastarPilotKind::Gate {
+                assert!(cell.align_return_bits.is_none());
+                continue;
+            }
+            let profile = &cell.profile_id;
+            let report = cell.align_return_bits.as_ref().unwrap();
+            assert_eq!(report["evidence"]["profile"], profile.as_str());
+            assert_eq!(
+                report["evidence"]["pilot_receipt_sha256"],
+                cell.receipt_sha256
+            );
+            assert_eq!(report["evidence"]["functions"].as_array().unwrap().len(), 2);
             let count = if profile.ends_with("-release") { 4 } else { 2 };
             assert_eq!(
                 report["antt_receipt"]["dual_kernel"]["axioms_none_count"],
@@ -241,7 +284,7 @@ mod tests {
             if let Some(out) = std::env::var_os("SEASTAR_PROOF_OUTPUT") {
                 contracts_schema::atomic_write_json(
                     &Path::new(&out).join(format!("align-{profile}.json")),
-                    &report,
+                    report,
                 )
                 .unwrap();
             }
