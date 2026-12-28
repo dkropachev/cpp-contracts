@@ -2,10 +2,12 @@
 //! and the `cargo-contracts` Cargo subcommand (zero Python dependency).
 
 pub mod boundaries_cmd;
+pub mod check_cmd;
 pub mod cli;
 pub mod container;
 pub mod doctor_cmd;
 pub mod init;
+pub mod inventory_cmd;
 pub mod report_cmd;
 pub mod sidecar_cmd;
 
@@ -137,9 +139,11 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
         Commands::Backlog(args) => sidecar_cmd::run_backlog(cli, args, out, err),
         Commands::Lint(args) => sidecar_cmd::run_lint(cli, args, out, err),
 
-        // Wave 3–6 planned command stubs
-        Commands::Inventory(_) => stub_command("inventory", 3, 294, err),
-        Commands::Check(_) => stub_command("check", 3, 294, err),
+        // Wave 3 live frontend commands (#294)
+        Commands::Inventory(args) => inventory_cmd::run(cli, args, out, err),
+        Commands::Check(args) => check_cmd::run(cli, args, out, err),
+
+        // Wave 4–6 planned command stubs
         Commands::Verify(_) => stub_command("verify", 4, 295, err),
         Commands::Mutate(_) => stub_command("mutate", 4, 295, err),
         Commands::Bundle(_) => stub_command("bundle", 5, 296, err),
