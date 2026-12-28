@@ -1,0 +1,446 @@
+{
+  "cfg": [
+    [
+      "debug_assertions",
+      null
+    ],
+    [
+      "fmt_debug",
+      "full"
+    ],
+    [
+      "overflow_checks",
+      null
+    ],
+    [
+      "panic",
+      "unwind"
+    ],
+    [
+      "relocation_model",
+      "pic"
+    ],
+    [
+      "target_abi",
+      ""
+    ],
+    [
+      "target_arch",
+      "x86_64"
+    ],
+    [
+      "target_endian",
+      "little"
+    ],
+    [
+      "target_env",
+      "gnu"
+    ],
+    [
+      "target_family",
+      "unix"
+    ],
+    [
+      "target_feature",
+      "fxsr"
+    ],
+    [
+      "target_feature",
+      "sse"
+    ],
+    [
+      "target_feature",
+      "sse2"
+    ],
+    [
+      "target_feature",
+      "x87"
+    ],
+    [
+      "target_has_atomic",
+      null
+    ],
+    [
+      "target_has_atomic",
+      "16"
+    ],
+    [
+      "target_has_atomic",
+      "32"
+    ],
+    [
+      "target_has_atomic",
+      "64"
+    ],
+    [
+      "target_has_atomic",
+      "8"
+    ],
+    [
+      "target_has_atomic",
+      "ptr"
+    ],
+    [
+      "target_has_atomic_load_store",
+      null
+    ],
+    [
+      "target_has_atomic_load_store",
+      "16"
+    ],
+    [
+      "target_has_atomic_load_store",
+      "32"
+    ],
+    [
+      "target_has_atomic_load_store",
+      "64"
+    ],
+    [
+      "target_has_atomic_load_store",
+      "8"
+    ],
+    [
+      "target_has_atomic_load_store",
+      "ptr"
+    ],
+    [
+      "target_has_atomic_primitive_alignment",
+      "16"
+    ],
+    [
+      "target_has_atomic_primitive_alignment",
+      "32"
+    ],
+    [
+      "target_has_atomic_primitive_alignment",
+      "64"
+    ],
+    [
+      "target_has_atomic_primitive_alignment",
+      "8"
+    ],
+    [
+      "target_has_atomic_primitive_alignment",
+      "ptr"
+    ],
+    [
+      "target_has_reliable_f128",
+      null
+    ],
+    [
+      "target_has_reliable_f16",
+      null
+    ],
+    [
+      "target_has_reliable_f16_math",
+      null
+    ],
+    [
+      "target_has_threads",
+      null
+    ],
+    [
+      "target_object_format",
+      "elf"
+    ],
+    [
+      "target_os",
+      "linux"
+    ],
+    [
+      "target_pointer_width",
+      "64"
+    ],
+    [
+      "target_thread_local",
+      null
+    ],
+    [
+      "target_vendor",
+      "unknown"
+    ],
+    [
+      "ub_checks",
+      null
+    ],
+    [
+      "unix",
+      null
+    ]
+  ],
+  "crate_name": "receipt_demo",
+  "debug_assertions": true,
+  "driver_version": "0.1.0",
+  "events": null,
+  "features": [],
+  "functions": [
+    {
+      "atomic_event": null,
+      "body": {
+        "cleanup": {
+          "order": "reverse-completed-declarations",
+          "transition": "end-scalar-lifetime"
+        },
+        "id": "m0",
+        "op": "scope",
+        "source": {
+          "begin": {
+            "column": 1,
+            "file": "src/lib.rs",
+            "line": 2,
+            "offset": 165
+          },
+          "end": {
+            "column": 37,
+            "file": "src/lib.rs",
+            "line": 2,
+            "offset": 201
+          }
+        },
+        "statements": [
+          {
+            "id": "m1",
+            "op": "return",
+            "source": {
+              "begin": {
+                "column": 37,
+                "file": "src/lib.rs",
+                "line": 2,
+                "offset": 201
+              },
+              "end": {
+                "column": 37,
+                "file": "src/lib.rs",
+                "line": 2,
+                "offset": 201
+              }
+            },
+            "type": {
+              "bits": 32,
+              "kind": "integer",
+              "signed": false,
+              "source_type": "u32"
+            },
+            "value": {
+              "id": "m2",
+              "op": "parameter",
+              "parameter": "p0",
+              "requires": [
+                "object-alive",
+                "initialized"
+              ],
+              "source": {
+                "begin": {
+                  "column": 34,
+                  "file": "src/lib.rs",
+                  "line": 2,
+                  "offset": 198
+                },
+                "end": {
+                  "column": 35,
+                  "file": "src/lib.rs",
+                  "line": 2,
+                  "offset": 199
+                }
+              },
+              "type": {
+                "bits": 32,
+                "kind": "integer",
+                "signed": false,
+                "source_type": "u32"
+              }
+            }
+          }
+        ],
+        "type": {
+          "bits": 32,
+          "kind": "integer",
+          "signed": false,
+          "source_type": "u32"
+        }
+      },
+      "cleanups": [],
+      "constructor": null,
+      "contract_docs": [
+        "cpp-contracts:v1:eyJlbnN1cmVzIjpbIihyZXN1bHQgPT0geCkiXSwibWFjcm9fdmVyc2lvbiI6IjAuMS4wIiwibW9kaWZpZXMiOltdLCJyZXF1aXJlcyI6W10sInNjaGVtYV92ZXJzaW9uIjoxfQ=="
+      ],
+      "coroutines": [],
+      "crate_name": "receipt_demo",
+      "cursor_split": null,
+      "def_hash": "994b351a5569830-1eb030284c147a84",
+      "def_path": "identity",
+      "dependencies": [],
+      "effects": null,
+      "exits": null,
+      "extraction_status": "extracted",
+      "guarded_take": null,
+      "induction": null,
+      "is_async": false,
+      "is_generic": false,
+      "is_unsafe": false,
+      "mutable_parameters": [],
+      "parameters": [
+        {
+          "id": "p0",
+          "name": "x",
+          "source": {
+            "begin": {
+              "column": 17,
+              "file": "src/lib.rs",
+              "line": 2,
+              "offset": 181
+            },
+            "end": {
+              "column": 18,
+              "file": "src/lib.rs",
+              "line": 2,
+              "offset": 182
+            }
+          },
+          "type": {
+            "bits": 32,
+            "kind": "integer",
+            "signed": false,
+            "source_type": "u32"
+          }
+        }
+      ],
+      "preservation": null,
+      "projections": [],
+      "qualified_name": "receipt_demo::identity",
+      "reader_paths": null,
+      "result_type": {
+        "bits": 32,
+        "kind": "integer",
+        "signed": false,
+        "source_type": "u32"
+      },
+      "result_variants": null,
+      "source": {
+        "begin": {
+          "column": 1,
+          "file": "src/lib.rs",
+          "line": 2,
+          "offset": 165
+        },
+        "end": {
+          "column": 37,
+          "file": "src/lib.rs",
+          "line": 2,
+          "offset": 201
+        }
+      },
+      "source_text": "pub fn identity(x: u32) -> u32 { x }",
+      "synchronization": null,
+      "unrolled_backedges": 0,
+      "unsupported_reason": null
+    },
+    {
+      "atomic_event": null,
+      "body": null,
+      "cleanups": [],
+      "constructor": null,
+      "contract_docs": [],
+      "coroutines": [],
+      "crate_name": "receipt_demo",
+      "cursor_split": null,
+      "def_hash": "994b351a5569830-db91c0b5d42e91b2",
+      "def_path": "generic",
+      "dependencies": [],
+      "effects": null,
+      "exits": null,
+      "extraction_status": "unsupported",
+      "guarded_take": null,
+      "induction": null,
+      "is_async": false,
+      "is_generic": true,
+      "is_unsafe": false,
+      "mutable_parameters": [],
+      "parameters": [
+        {
+          "id": "p0",
+          "name": "x",
+          "source": {
+            "begin": {
+              "column": 19,
+              "file": "src/lib.rs",
+              "line": 3,
+              "offset": 220
+            },
+            "end": {
+              "column": 20,
+              "file": "src/lib.rs",
+              "line": 3,
+              "offset": 221
+            }
+          },
+          "type": {
+            "kind": "opaque",
+            "source_type": "T"
+          }
+        }
+      ],
+      "preservation": null,
+      "projections": [],
+      "qualified_name": "receipt_demo::generic",
+      "reader_paths": null,
+      "result_type": {
+        "kind": "opaque",
+        "source_type": "T"
+      },
+      "result_variants": null,
+      "source": {
+        "begin": {
+          "column": 1,
+          "file": "src/lib.rs",
+          "line": 3,
+          "offset": 202
+        },
+        "end": {
+          "column": 35,
+          "file": "src/lib.rs",
+          "line": 3,
+          "offset": 236
+        }
+      },
+      "source_text": "pub fn generic<T>(x: T) -> T { x }",
+      "synchronization": null,
+      "unrolled_backedges": 0,
+      "unsupported_reason": "generic functions are outside the monomorphic scalar fragment"
+    }
+  ],
+  "kind": "rust-mir-extraction",
+  "mir_stage": "mir_drops_elaborated_and_const_checked",
+  "nonce": "receipt-test",
+  "opt_level": "No",
+  "overflow_checks": true,
+  "panic": "unwind",
+  "pointer_width": 64,
+  "rustc_args": [
+    "--crate-name",
+    "receipt_demo",
+    "--crate-type",
+    "lib",
+    "--edition=2021",
+    "--emit=metadata",
+    "src/lib.rs"
+  ],
+  "schema_version": 1,
+  "source_files": [
+    "/sysroot/lib/rustlib/src/rust/library/core/src/clone.rs",
+    "/sysroot/lib/rustlib/src/rust/library/core/src/marker.rs",
+    "/sysroot/lib/rustlib/src/rust/library/core/src/prelude/mod.rs",
+    "/sysroot/lib/rustlib/src/rust/library/core/src/prelude/v1.rs",
+    "/sysroot/lib/rustlib/src/rust/library/std/src/../../core/src/attribute_docs.rs",
+    "/sysroot/lib/rustlib/src/rust/library/std/src/../../core/src/keyword_docs.rs",
+    "/sysroot/lib/rustlib/src/rust/library/std/src/../../core/src/primitive_docs.rs",
+    "/sysroot/lib/rustlib/src/rust/library/std/src/lib.rs",
+    "/sysroot/lib/rustlib/src/rust/library/std/src/macros.rs",
+    "/sysroot/lib/rustlib/src/rust/library/std/src/prelude/mod.rs",
+    "/sysroot/lib/rustlib/src/rust/library/std/src/prelude/v1.rs",
+    "/sysroot/lib/rustlib/src/rust/library/std/src/thread/local.rs",
+    "src/lib.rs"
+  ],
+  "target_triple": "x86_64-unknown-linux-gnu"
+}

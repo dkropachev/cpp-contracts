@@ -10,8 +10,8 @@ pub mod shared_ir;
 
 pub use driver::{
     build_driver_plan, execute_driver_plan, generate_random_nonce, parse_driver_output,
-    DriverConfig, DriverInvocationPlan, PinnedDriver, RawDriverExtraction, RawRustFunction,
-    RustExtractionReport,
+    ContractMetadata, DriverConfig, DriverInvocationPlan, PinnedDriver, RawDriverExtraction,
+    RawRustFunction, RustDefinition, RustExtractionReport, Translation,
 };
 pub use error::RustFrontendError;
 pub use features::{

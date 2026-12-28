@@ -280,6 +280,7 @@ dependencies = [
 name = "contracts-frontend-rust"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "contracts-schema",
  "flate2",
  "hex",

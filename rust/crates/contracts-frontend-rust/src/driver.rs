@@ -8,23 +8,23 @@
 //!   (always `ProofStatus::Unproved` on extraction) and `progress.discharged_by_safety == false`.
 
 use contracts_schema::{
-    canonical_json_sha256, is_valid_sha256_hex, open_regular_no_symlink, read_regular_to_string,
-    reject_symlink_ancestors, sha256_bytes, sha256_file, AnnotationStatus, ProgressRecord,
-    ProofStatus, SchemaError,
+    is_valid_sha256_hex, open_regular_no_symlink, read_regular_to_string, reject_symlink_ancestors,
+    sha256_file, SchemaError,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::error::RustFrontendError;
-use crate::shared_ir::{
-    SharedContract, SharedExpr, SharedLanguage, SharedParameter, SharedType,
-    SharedVerificationUnit, SourceLocation, SourceSpan, SHARED_IR_SCHEMA_VERSION,
-    SHARED_IR_SEMANTICS,
+mod clauses;
+mod lowering;
+mod receipt;
+pub use receipt::{
+    parse_driver_output, ContractMetadata, RawDriverExtraction, RawRustFunction, RustDefinition,
+    RustExtractionReport, Translation,
 };
 
 /// Resolved and SHA-256 pinned `cpp-contracts-rustc-driver` executable.
@@ -106,6 +106,13 @@ pub fn generate_random_nonce() -> Result<String, RustFrontendError> {
     Ok(hex::encode(bytes))
 }
 
+fn valid_package(name: &str) -> bool {
+    is_safe_cargo_identifier(name)
+        && name
+            .chars()
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
+}
+
 fn is_safe_cargo_identifier(s: &str) -> bool {
     !s.is_empty()
         && s.trim() == s
@@ -122,17 +129,20 @@ pub fn build_driver_plan(
     output_path: PathBuf,
     nonce: impl Into<String>,
 ) -> Result<DriverInvocationPlan, RustFrontendError> {
-    if config.packages.is_empty() {
+    let [package] = config.packages.as_slice() else {
         return Err(RustFrontendError::Driver(
-            "DriverConfig.packages must contain at least one package".to_string(),
+            "ordinary driver extraction requires exactly one Cargo package per output file".into(),
+        ));
+    };
+    if config.coverage_mode {
+        return Err(RustFrontendError::Driver(
+            "workspace coverage emits a directory of separate coverage records".into(),
         ));
     }
-    for pkg in &config.packages {
-        if !is_safe_cargo_identifier(pkg) {
-            return Err(RustFrontendError::Driver(format!(
-                "invalid Cargo package name {pkg:?} (must be non-empty, must not start with `-`, and must contain no whitespace or control chars)"
-            )));
-        }
+    if !valid_package(package) {
+        return Err(RustFrontendError::Driver(format!(
+            "invalid Cargo package name {package:?}"
+        )));
     }
     if !is_safe_cargo_identifier(&config.profile) {
         return Err(RustFrontendError::Driver(format!(
@@ -192,10 +202,7 @@ pub fn build_driver_plan(
         config.profile.clone(),
         "--message-format=json-render-diagnostics".to_string(),
     ]);
-    for pkg in &config.packages {
-        args.push("-p".to_string());
-        args.push(pkg.clone());
-    }
+    args.extend(["-p".to_string(), package.clone()]);
     if config.no_default_features {
         args.push("--no-default-features".to_string());
     }
@@ -213,20 +220,15 @@ pub fn build_driver_plan(
         "CPP_CONTRACTS_RUST_EXTRACT_OUT".to_string(),
         output_path.to_string_lossy().to_string(),
     );
-    env.insert("CPP_CONTRACTS_RUST_EXTRACT_NONCE".to_string(), nonce.clone());
+    env.insert(
+        "CPP_CONTRACTS_RUST_EXTRACT_NONCE".to_string(),
+        nonce.clone(),
+    );
     env.insert(
         "CPP_CONTRACTS_RUST_TARGET_CRATE".to_string(),
-        config
-            .packages
-            .iter()
-            .map(|p| p.replace('-', "_"))
-            .collect::<Vec<_>>()
-            .join(","),
+        package.replace('-', "_"),
     );
     env.insert("CARGO_INCREMENTAL".to_string(), "0".to_string());
-    if config.coverage_mode {
-        env.insert("CPP_CONTRACTS_RUST_COVERAGE".to_string(), "1".to_string());
-    }
 
     Ok(DriverInvocationPlan {
         program: "cargo".to_string(),
@@ -238,216 +240,45 @@ pub fn build_driver_plan(
     })
 }
 
-/// Raw function record emitted by `cpp-contracts-rustc-driver`.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RawRustFunction {
-    pub def_path: String,
-    pub file: String,
-    pub line: u32,
-    #[serde(default)]
-    pub column: u32,
-    #[serde(default)]
-    pub offset: u32,
-    #[serde(default)]
-    pub end_line: Option<u32>,
-    #[serde(default)]
-    pub end_column: Option<u32>,
-    #[serde(default)]
-    pub end_offset: Option<u32>,
-    pub source_sha256: String,
-    #[serde(default)]
-    pub parameters: Vec<SharedParameter>,
-    pub return_type: SharedType,
-    #[serde(default)]
-    pub body: Option<SharedExpr>,
-    #[serde(default)]
-    pub annotation_status: Option<AnnotationStatus>,
-    #[serde(default)]
-    pub requires: Vec<String>,
-    #[serde(default)]
-    pub ensures: Vec<String>,
-    #[serde(default)]
-    pub modifies: Vec<String>,
-    #[serde(default)]
-    pub invariants: Vec<String>,
-    #[serde(default)]
-    pub assumptions: Vec<String>,
-    #[serde(default)]
-    pub progress: Option<ProgressRecord>,
-    #[serde(default)]
-    pub mir_metadata: BTreeMap<String, Value>,
-}
-
-/// Raw JSON extraction envelope emitted by `cpp-contracts-rustc-driver`.
-#[derive(Debug, Clone, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RawDriverExtraction {
-    pub driver_version: String,
-    pub crate_name: String,
-    pub mir_stage: String,
-    pub nonce: String,
-    #[serde(default)]
-    pub rustc_args: Vec<String>,
-    #[serde(default)]
-    pub functions: Vec<RawRustFunction>,
-    #[serde(default)]
-    pub events: Value,
-}
-
-/// Validated native Rust extraction report.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct RustExtractionReport {
-    pub schema_version: u32,
-    pub kind: String,
-    pub driver_version: String,
-    pub crate_name: String,
-    pub mir_stage: String,
-    pub profile: String,
-    pub proof_status: ProofStatus,
-    pub units: Vec<SharedVerificationUnit>,
-    pub fingerprint: String,
-}
-
-#[derive(Serialize)]
-struct ReportFingerprintPayload<'a> {
-    schema_version: u32,
-    kind: &'a str,
-    driver_version: &'a str,
-    crate_name: &'a str,
-    mir_stage: &'a str,
-    profile: &'a str,
-    proof_status: ProofStatus,
-    units: &'a [SharedVerificationUnit],
-}
-
-/// Parse and validate raw `cpp-contracts-rustc-driver` JSON output into a sealed
-/// `RustExtractionReport` of `SharedVerificationUnit` records.
-///
-/// Fails closed on:
-/// - Unknown JSON fields (`#[serde(deny_unknown_fields)]`).
-/// - Nonce mismatch (warm Cargo cache hit skipping `RUSTC_WRAPPER`).
-/// - Invalid `AnnotationStatus` (e.g., `"proved"` rejected by serde!).
-/// - `progress.discharged_by_safety == true` or empty conditional progress premises.
-/// - Invalid types, expressions, paths, or digests.
-pub fn parse_driver_output(
-    raw_json: &str,
-    expected_nonce: &str,
-    profile: &str,
-) -> Result<RustExtractionReport, RustFrontendError> {
-    let raw: RawDriverExtraction = serde_json::from_str(raw_json)?;
-    if raw.nonce != expected_nonce {
-        return Err(RustFrontendError::Driver(format!(
-            "extraction nonce mismatch (expected {expected_nonce:?}, got {:?}); warm Cargo cache may have skipped RUSTC_WRAPPER",
-            raw.nonce
-        )));
-    }
-    if raw.crate_name.trim().is_empty() || raw.mir_stage.trim().is_empty() {
+// The execution plan crosses a serialization boundary. Check both Cargo's
+// selection and the compiler wrapper's independent environment before running.
+fn selected_crate(plan: &DriverInvocationPlan, profile: &str) -> Result<String, RustFrontendError> {
+    let argument = |flag: &str| {
+        let mut values = plan
+            .args
+            .windows(2)
+            .filter(|p| p[0] == flag)
+            .map(|p| p[1].as_str());
+        let first = values.next()?;
+        values.next().is_none().then_some(first)
+    };
+    let package = argument("-p")
+        .ok_or_else(|| RustFrontendError::Driver("expected one package in driver plan".into()))?;
+    let target = package.replace('-', "_");
+    let env = |key: &str| plan.env.get(key).map(String::as_str);
+    if !valid_package(package)
+        || !is_safe_cargo_identifier(profile)
+        || argument("--profile") != Some(profile)
+        || plan.args.iter().any(|arg| {
+            matches!(
+                arg.as_str(),
+                "--release" | "-r" | "--workspace" | "--all" | "--package"
+            ) || arg.starts_with("--package=")
+                || arg.starts_with("--profile=")
+                || (arg.starts_with("-p") && arg != "-p")
+        })
+        || env("CPP_CONTRACTS_RUST_TARGET_CRATE") != Some(target.as_str())
+        || env("CPP_CONTRACTS_RUST_COVERAGE").is_some()
+        || env("CPP_CONTRACTS_RUST_EXTRACT_NONCE") != Some(plan.nonce.as_str())
+        || env("CPP_CONTRACTS_RUST_EXTRACT_OUT") != plan.output_path.to_str()
+        || env("RUSTC_WRAPPER") != plan.driver.path.to_str()
+    {
         return Err(RustFrontendError::Driver(
-            "driver output missing crate_name or mir_stage".to_string(),
+            "driver plan disagrees with the ordinary crate, profile, output or wrapper selection"
+                .into(),
         ));
     }
-
-    let mut units = Vec::with_capacity(raw.functions.len());
-    let mut seen_def_paths = BTreeSet::new();
-    let mut seen_ids = BTreeSet::new();
-    for func in raw.functions {
-        if !seen_def_paths.insert(func.def_path.clone()) {
-            return Err(RustFrontendError::Driver(format!(
-                "duplicate extracted Rust function def_path `{}` in driver output",
-                func.def_path
-            )));
-        }
-        // Validate progress explicitly before building SharedContract.
-        if let Some(ref progress) = func.progress {
-            progress.validate().map_err(|e| {
-                RustFrontendError::SharedIr(format!(
-                    "function `{}` progress record invalid: {e}",
-                    func.def_path
-                ))
-            })?;
-        }
-
-        let canonical_id_seed = format!("{}::{}::{}", raw.crate_name, func.def_path, profile);
-        let id = format!("rustc:{}", sha256_bytes(canonical_id_seed.as_bytes()));
-        if !seen_ids.insert(id.clone()) {
-            return Err(RustFrontendError::Driver(format!(
-                "duplicate extracted Rust unit id `{id}` in driver output"
-            )));
-        }
-
-        let begin = SourceLocation {
-            file: func.file.clone(),
-            line: func.line,
-            column: func.column,
-            offset: func.offset,
-        };
-        let end = SourceLocation {
-            file: func.file,
-            line: func.end_line.unwrap_or(func.line),
-            column: func.end_column.unwrap_or(func.column),
-            offset: func.end_offset.unwrap_or(func.offset),
-        };
-
-        // Extraction NEVER claims proofs: proof_status is always Unproved.
-        let contract = SharedContract {
-            annotation_status: func.annotation_status.unwrap_or(AnnotationStatus::Pending),
-            proof_status: ProofStatus::Unproved,
-            requires: func.requires,
-            ensures: func.ensures,
-            modifies: func.modifies,
-            invariants: func.invariants,
-            progress: func.progress,
-            assumptions: func.assumptions,
-        };
-
-        let unit = SharedVerificationUnit {
-            schema_version: SHARED_IR_SCHEMA_VERSION,
-            semantics: SHARED_IR_SEMANTICS.to_string(),
-            language: SharedLanguage::Rust,
-            id,
-            qualified_name: func.def_path,
-            profile: profile.to_string(),
-            source: SourceSpan { begin, end },
-            source_sha256: func.source_sha256,
-            parameters: func.parameters,
-            return_type: func.return_type,
-            body: func.body,
-            contract,
-            lifetime_extensions: func.mir_metadata,
-            fingerprint: String::new(),
-        }
-        .seal()?;
-        units.push(unit);
-    }
-
-    units.sort_by(|a, b| a.id.cmp(&b.id));
-
-    let kind = "rust-driver-extraction".to_string();
-    let proof_status = ProofStatus::Unproved;
-    let fingerprint = canonical_json_sha256(&ReportFingerprintPayload {
-        schema_version: SHARED_IR_SCHEMA_VERSION,
-        kind: &kind,
-        driver_version: &raw.driver_version,
-        crate_name: &raw.crate_name,
-        mir_stage: &raw.mir_stage,
-        profile,
-        proof_status,
-        units: &units,
-    })?;
-
-    Ok(RustExtractionReport {
-        schema_version: SHARED_IR_SCHEMA_VERSION,
-        kind,
-        driver_version: raw.driver_version,
-        crate_name: raw.crate_name,
-        mir_stage: raw.mir_stage,
-        profile: profile.to_string(),
-        proof_status,
-        units,
-        fingerprint,
-    })
+    Ok(target)
 }
 
 /// Execute a `DriverInvocationPlan`, read the emitted extraction JSON safely via `fs_safe`,
@@ -456,6 +287,7 @@ pub fn execute_driver_plan(
     plan: &DriverInvocationPlan,
     profile: &str,
 ) -> Result<RustExtractionReport, RustFrontendError> {
+    let target = selected_crate(plan, profile)?;
     // Re-verify pinned driver right before execution to prevent TOCTOU swap.
     let _ = PinnedDriver::locate_and_pin(&plan.driver.path, Some(&plan.driver.sha256))?;
     reject_symlink_ancestors(&plan.output_path, None)?;
@@ -480,7 +312,8 @@ pub fn execute_driver_plan(
     }
 
     let mut cmd = Command::new(&plan.program);
-    cmd.args(&plan.args);
+    cmd.env_remove("CPP_CONTRACTS_RUST_COVERAGE")
+        .args(&plan.args);
     for (k, v) in &plan.env {
         cmd.env(k, v);
     }
@@ -502,5 +335,12 @@ pub fn execute_driver_plan(
         )));
     }
     let raw_json = read_regular_to_string(&plan.output_path)?;
-    parse_driver_output(&raw_json, &plan.nonce, profile)
+    let report = parse_driver_output(&raw_json, &plan.nonce, profile)?;
+    if report.extraction.crate_name != target {
+        return Err(RustFrontendError::Driver(format!(
+            "driver returned {} instead of {target}",
+            report.extraction.crate_name
+        )));
+    }
+    Ok(report)
 }

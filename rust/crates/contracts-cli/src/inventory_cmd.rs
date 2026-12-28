@@ -6,14 +6,13 @@
 //! `run.json` + inventory/backlog JSON (+ compressed durable store when `--durable`),
 //! and explicitly reports `unobserved_source_files` and `unexamined_profiles`.
 
+mod rust;
+
 use contracts_frontend_cpp::{
     load_compile_commands, merge_cross_profile_variants, CombinedDurableInventory, LibClang,
     ProfileInventory, ProfileSpec, ScopeFilter,
 };
-use contracts_frontend_rust::{
-    build_driver_plan, execute_driver_plan, generate_random_nonce, partition_feature_space,
-    DriverConfig, FeatureSpace, PinnedDriver,
-};
+use contracts_frontend_rust::{partition_feature_space, FeatureSpace, PinnedDriver};
 use contracts_schema::{
     canonical_json_sha256, discover_config, load_config, reject_symlink_ancestors,
     to_pretty_canonical_json_string, AnnotationStatus, ContractsConfig, ExitCode, ProjectLanguage,
@@ -579,10 +578,30 @@ fn run_rust_inventory<W1: Write, W2: Write>(
     }
 
     let manifest_path = repo_root.join("Cargo.toml");
-    let packages: Vec<String> = Vec::new();
+    let selection = if driver_path.is_some() {
+        let roots = cfg
+            .map(|c| c.project.source_roots.as_slice())
+            .unwrap_or_default();
+        match rust::select(repo_root, roots) {
+            Ok(selection) => Some(selection),
+            Err(e) => {
+                let _ = writeln!(
+                    err,
+                    "contracts inventory: failed to select Rust packages: {e}"
+                );
+                return ExitCode::ToolOrIntegrityError;
+            }
+        }
+    } else {
+        None
+    };
+    let packages = selection
+        .as_ref()
+        .map(|s| s.packages.as_slice())
+        .unwrap_or_default();
     let space = match FeatureSpace::from_cargo_manifest(
         &manifest_path,
-        &packages,
+        packages,
         &[],
         "x86_64-unknown-linux-gnu",
     ) {
@@ -667,7 +686,7 @@ fn run_rust_inventory<W1: Write, W2: Write>(
     let mut profile_artifacts = Vec::with_capacity(declared_profiles.len());
     let mut unexamined_profiles = Vec::new();
 
-    for (pid, (cargo_profile, features)) in &declared_profiles {
+    for (profile_index, (pid, (cargo_profile, features))) in declared_profiles.iter().enumerate() {
         if !selected_ids.contains(pid) {
             unexamined_profiles.push(pid.clone());
             profile_summaries.push(ProfileSummary {
@@ -685,44 +704,21 @@ fn run_rust_inventory<W1: Write, W2: Write>(
                 "features": features,
                 "status": "unexamined",
                 "reason": "not selected",
-                "driver_extraction": Value::Null,
+                "driver_extractions": Value::Null,
             }));
             continue;
         }
 
-        let mut units_count = 0usize;
-        let driver_extraction: Option<Value> = if let Some(ref pinned) = pinned_driver {
-            let nonce = match generate_random_nonce() {
-                Ok(n) => n,
-                Err(e) => {
-                    let _ = writeln!(err, "contracts inventory: failed to generate nonce: {e}");
-                    return ExitCode::ToolOrIntegrityError;
-                }
-            };
-            let target_dir = run_mgr.directory().join(format!("driver-target-{pid}"));
-            let extract_out = run_mgr.directory().join(format!("driver-raw-{pid}.json"));
-            let dcfg = DriverConfig {
-                manifest_path: manifest_path.clone(),
-                packages: space.packages.clone(),
-                profile: cargo_profile.clone(),
-                features: features.clone(),
-                no_default_features: false,
-                toolchain: None,
-                target_dir,
-                coverage_mode: false,
-            };
-            let plan = match build_driver_plan(&dcfg, pinned.clone(), extract_out, nonce) {
-                Ok(p) => p,
-                Err(e) => {
-                    let _ = writeln!(err, "contracts inventory: {e}");
-                    return ExitCode::ToolOrIntegrityError;
-                }
-            };
-            match execute_driver_plan(&plan, cargo_profile) {
-                Ok(report) => {
-                    units_count = report.units.len();
-                    serde_json::to_value(&report).ok()
-                }
+        let (units_count, driver_extractions) = match (&selection, &pinned_driver) {
+            (Some(members), Some(pinned)) => match members.extract(
+                &mut run_mgr,
+                &manifest_path,
+                pinned,
+                profile_index,
+                cargo_profile,
+                features,
+            ) {
+                Ok(result) => result,
                 Err(e) => {
                     let _ = writeln!(
                         err,
@@ -730,11 +726,13 @@ fn run_rust_inventory<W1: Write, W2: Write>(
                     );
                     return ExitCode::ToolOrIntegrityError;
                 }
-            }
-        } else {
-            None
+            },
+            _ => (0, Value::Null),
         };
-
+        let unobserved = selection
+            .as_ref()
+            .map(|s| s.unobserved.clone())
+            .unwrap_or_default();
         total_extracted_units += units_count;
         profile_summaries.push(ProfileSummary {
             id: pid.clone(),
@@ -743,7 +741,7 @@ fn run_rust_inventory<W1: Write, W2: Write>(
             functions: units_count,
             records: 0,
             error_diagnostics: 0,
-            unobserved_source_files: Vec::new(),
+            unobserved_source_files: unobserved.clone(),
         });
         profile_artifacts.push(json!({
             "id": pid,
@@ -751,7 +749,8 @@ fn run_rust_inventory<W1: Write, W2: Write>(
             "features": features,
             "status": "inventoried",
             "reason": Value::Null,
-            "driver_extraction": driver_extraction,
+            "driver_extractions": driver_extractions,
+            "unobserved_source_files":unobserved,
         }));
     }
 
@@ -787,7 +786,7 @@ fn run_rust_inventory<W1: Write, W2: Write>(
         total_records: 0,
         profiles: profile_summaries,
         unexamined_profiles,
-        unobserved_source_files: Vec::new(),
+        unobserved_source_files: selection.map(|s| s.unobserved).unwrap_or_default(),
     };
     render_inventory_summary(&summary, fmt, out, err);
     ExitCode::Pass
