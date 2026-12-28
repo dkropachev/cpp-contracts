@@ -223,6 +223,11 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
         })
         .collect();
     let visibility = tcx.effective_visibilities(()).public_at_level(local);
+    let loans = if function {
+        loans::observe(tcx, local).unwrap_or(Json::Null)
+    } else {
+        Json::Null
+    };
     let lowering_error;
     let scalar = if function
         && !tcx
@@ -304,6 +309,7 @@ fn definition(tcx: TyCtxt<'_>, local: LocalDefId) -> Json {
         ("name", Json::Str(name(tcx, def))),
         ("kind", Json::Str(format!("{kind:?}"))),
         ("stage", Json::Str(stage.into())),
+        ("loans", loans),
         (
             "visibility",
             visibility.map_or(Json::Null, |v| Json::Str(format!("{v:?}"))),

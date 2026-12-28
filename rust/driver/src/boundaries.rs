@@ -45,6 +45,10 @@ pub(super) fn unsafe_impls(tcx: TyCtxt<'_>) -> Json {
                 ("id", Json::Str(id(tcx, local.to_def_id()))),
                 ("source", span_to_json(tcx, item.span)),
                 ("trait", Json::Str(id(tcx, def))),
+                (
+                    "self_adt",
+                    loans::nominal(tcx, tcx.type_of(local).instantiate_identity().skip_norm_wip()),
+                ),
                 ("name", Json::Str(tcx.def_path_str(def))),
                 ("crate", Json::Str(tcx.crate_name(def.krate).to_string())),
                 (

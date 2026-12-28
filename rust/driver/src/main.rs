@@ -17,6 +17,7 @@ mod preservation;
 mod lowering;
 mod events;
 mod ownership;
+mod loans;
 
 extern crate rustc_ast;
 extern crate rustc_abi;
