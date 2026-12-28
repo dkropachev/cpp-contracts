@@ -63,6 +63,9 @@ pub fn validate(driver: &Path, job: &str, receipt: &Value, identity: &Value) -> 
     if receipt["selection_sha256"] != digest(s)? {
         return Err("changed selection receipt".into());
     }
+    if matches!(job, "source" | "full" | "matrix" | "loaded") {
+        features::check_inputs(driver, &s["space"])?;
+    }
     match job {
         "source" | "full" => {
             if s["decoder_requests"] != features::requests(driver, &s["space"])? {

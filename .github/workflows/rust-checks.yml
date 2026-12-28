@@ -209,6 +209,10 @@ jobs:
           python3 -m unittest tests.test_rust_collections -v
       - name: Build pinned rustc_driver helper
         run: cargo +nightly-2026-08-20 build --manifest-path rust/driver/Cargo.toml
+      - name: Check native Scylla inventory and repeatability with the pinned compiler
+        env:
+          SCYLLA_RUSTC_DRIVER: ${{ github.workspace }}/rust/driver/target/debug/cpp-contracts-rustc-driver
+        run: cargo +stable test --locked --manifest-path rust/Cargo.toml -p contracts-scylla --test inventory -- --ignored --exact collect_with_native_wrapper
       - name: Run Rust MIR extraction test in clean interpreter (no Clang or C++ inventory import)
         run: python3 -m unittest tests/test_rust_extractor.py tests/test_rust_coverage.py tests/test_rust_dispatch.py tests/test_rust_structured.py tests/test_rust_origins.py tests/test_rust_external.py tests/test_rust_cleanup.py tests/test_rust_loans.py tests/test_rust_specialization.py tests/test_rust_integers.py tests/test_rust_data.py tests/test_rust_atomics.py tests/test_rust_suspension.py tests/test_rust_refinement.py tests/test_rust_synchronization.py tests/test_rust_effects.py tests/test_rust_ownership.py tests/test_rust_cursor.py tests/test_rust_composition.py tests/test_rust_suites.py -v
       - name: Check the borrowed buffer and C ABI mock

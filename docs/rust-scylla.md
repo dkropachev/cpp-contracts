@@ -57,6 +57,29 @@ compiler inputs, selectors, Rust fixtures and experiment locks stay in
 the driver. [Issue #309](https://github.com/dkropachev/cpp-contracts/issues/309)
 tracks the remaining adapters through the native engine migration.
 
+## Standalone inventory
+
+From the driver root, run the following command with the experiment lock
+in place and `VERIFIER` set to the pinned checkout. Use a fresh output
+directory for each collection.
+
+```bash
+mkdir -p build
+"$VERIFIER/rust/target/release/contracts" scylla collect build/inventory \
+  --rustc-wrapper "$VERIFIER/rust/driver/target/debug/cpp-contracts-rustc-driver"
+```
+
+The collector stores the raw compiler invocation, source receipts, call
+dependencies and coroutine dispatch mappings. Cargo builds in a fresh
+directory at a stable path for each checkout because dependency metadata
+can contain that path. Concurrent collections need separate checkouts.
+Every invocation has its own nonce. Compare the profile fingerprints and
+units across runs. The raw extraction digest includes the nonce.
+
+A successful collection identifies dev targets. It leaves scalar
+translation and contract type checking unexamined. Use the source or full
+job to check proof obligations and the release profile.
+
 ## Checking retained packages
 
 Keep the entire worker checkout, including the uncompressed proof

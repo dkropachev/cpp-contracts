@@ -247,6 +247,11 @@ pub fn binding(driver: &Path, verifier: &Path, attempt: &str) -> Result<Value> {
     }
     id["boundaries"] =
         json!(contracts_boundaries::registry_digest(&boundaries).map_err(|e| e.to_string())?);
+    if let Some(image) = env::var_os("CPP_CONTRACTS_PROOF_IMAGE") {
+        if image != std::ffi::OsStr::new(&manifest.toolchain.image) {
+            return Err("the selected image differs from contracts.toml".into());
+        }
+    }
     id["proof_image"] = json!(manifest.toolchain.image);
     id["proof_lock"] = json!(io::sha256(&verifier.join(manifest.toolchain.lock_file))?);
     if id["verifier"] != io::revision(verifier)? {
@@ -296,7 +301,13 @@ pub fn run(driver: &Path, verifier: &Path, job: &str, attempt: &str) -> Result<(
         }
         result["passed"] = json!(true);
         result["seconds"] = json!(start.elapsed().as_secs_f64());
-        gate::validate(driver, job, &result, &id)
+        gate::validate(driver, job, &result, &id)?;
+        let elapsed = start.elapsed();
+        if elapsed.as_secs_f64() > specification.seconds as f64 {
+            return Err("combined job budget exhausted during receipt validation".into());
+        }
+        result["seconds"] = json!(elapsed.as_secs_f64());
+        Ok(())
     })();
     if let Err(e) = &outcome {
         result["passed"] = json!(false);

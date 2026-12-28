@@ -1,5 +1,9 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
-use contracts_scylla::inventory::{backlog, collect, ledger};
+use contracts_scylla::{
+    canonical_digest,
+    inventory::{backlog, collect, ledger},
+    io::sha256,
+};
 use serde_json::{json, Value};
 use std::{fs, path::PathBuf, process::Command};
 
@@ -47,7 +51,10 @@ fn collect_with_native_wrapper() {
         .unwrap();
         fs::write(
             source.join("lib.rs"),
-            format!("#[doc=\"cpp-contracts:v1:{metadata}\"] pub fn identity(n:u8)->u8 {{n}}\n"),
+            format!(concat!(
+                "#[doc=\"cpp-contracts:v1:{}\"] pub fn identity(n:u8)->u8 {{n}}\n",
+                "pub async fn wait(value:String) {{ std::future::pending::<()>().await;drop(value); }}\n"
+            ),metadata),
         )
         .unwrap();
     }
@@ -59,6 +66,8 @@ fn collect_with_native_wrapper() {
         .success());
     let out = root.join("build");
     let result = collect(root, &out, &wrapper).unwrap();
+    let repeat = root.join("replay");
+    assert_eq!(collect(root, &repeat, &wrapper).unwrap(), result);
     assert_eq!(result, backlog(&out).unwrap());
     assert_eq!(result["gaps"].as_array().unwrap().len(), 31);
     for package in PACKAGES {
@@ -68,7 +77,62 @@ fn collect_with_native_wrapper() {
         );
         assert_eq!(result["packages"][package]["counts"]["ready"], 1);
         assert_eq!(result["packages"][package]["counts"]["unexamined"], 1);
-        assert!(out.join(package).join("extraction.json").is_file());
+        let dir = out.join(package);
+        let data: Value =
+            serde_json::from_slice(&fs::read(dir.join("inventory.json")).unwrap()).unwrap();
+        let repeated: Value =
+            serde_json::from_slice(&fs::read(repeat.join(package).join("inventory.json")).unwrap())
+                .unwrap();
+        // The compiler nonce varies. Fingerprints of the selected units must not.
+        assert_ne!(
+            data["invocation"]["receipt_sha256"],
+            repeated["invocation"]["receipt_sha256"]
+        );
+        assert_eq!(data["profiles"], repeated["profiles"]);
+        let invocation = &data["invocation"];
+        assert_eq!(
+            invocation["receipt_sha256"],
+            sha256(&dir.join("extraction.json")).unwrap()
+        );
+        assert_eq!(invocation["scalar_translations"], "unexamined");
+        let profile = &data["profiles"][0];
+        let toolchain = &data["toolchain"];
+        assert_eq!(
+            profile["input_fingerprint"],
+            canonical_digest(&json!({
+                "config":profile["configuration"], "sources":toolchain["source_digests"],
+                "dependencies":toolchain["dependency_digests"],
+            }))
+            .unwrap()
+        );
+        let file = format!("{package}/src/lib.rs");
+        assert_eq!(
+            toolchain["source_digests"][&file],
+            sha256(&root.join(&file)).unwrap()
+        );
+        let units = profile["definitions"].as_array().unwrap();
+        assert_eq!(invocation["definition_count"], units.len());
+        let unit = units
+            .iter()
+            .find(|u| u["source_receipt"]["def_path"] == "wait")
+            .unwrap();
+        let receipt = &unit["source_receipt"];
+        assert_eq!(unit["receipt_sha256"], canonical_digest(receipt).unwrap());
+        assert_eq!(
+            unit["freshness"]["profile_input_fingerprint"],
+            profile["input_fingerprint"]
+        );
+        assert_eq!(
+            unit["freshness"]["frontend_fingerprint"],
+            data["frontend"]["implementation_fingerprint"]
+        );
+        assert_eq!(
+            receipt["rustc_args_sha256"],
+            profile["configuration"]["rustc_args_sha256"]
+        );
+        let dispatch = &receipt["coroutines"][0]["dispatch"];
+        assert_eq!(dispatch["status"], "linked", "{dispatch}");
+        assert_eq!(dispatch["states"][0]["variant"], 3);
     }
 }
 

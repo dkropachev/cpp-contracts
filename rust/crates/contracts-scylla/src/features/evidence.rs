@@ -26,7 +26,7 @@ pub fn laws() -> Value {
     })
 }
 
-fn check_inputs(driver: &Path, space: &Value) -> Result<()> {
+pub(crate) fn check_inputs(driver: &Path, space: &Value) -> Result<()> {
     let mut inputs = BTreeMap::new();
     for name in ["Cargo.toml", "Cargo.lock"]
         .map(String::from)

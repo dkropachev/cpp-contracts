@@ -11,6 +11,7 @@ use std::path::Path;
 
 mod evidence;
 mod projection;
+pub(crate) use evidence::check_inputs;
 pub use evidence::{laws, summarize};
 
 pub const PACKAGES: [&str; 4] = ["scylla", "scylla-cql", "scylla-cql-core", "scylla-macros"];
