@@ -183,7 +183,7 @@ contracts gate \
 | --- | --- | --- |
 | Every pull request (required bounded lane) | Single default profile (`c++23-dev`) via `contracts ci --base origin/main --profile c++23-dev --budget-check --strict-hygiene` | Single default package/profile (`rust-dev`), warm `target-contracts` + `cargo contracts ci --base origin/main --profile rust-dev --budget-check` |
 | Nightly schedule (`cron`) and release tags (`workflow_dispatch`) | Multi-profile matrix (`c++23-dev`, `c++23-debug`, `c++23-release`, `c++26-dev`, `c++26-debug`, `c++26-release`) + `contracts gate --all-profiles` | Full target set under `--profile rust-release` and `cargo contracts gate --all-profiles` |
-| Shared semantics / proof backend / toolchain upgrade | Full bounded C++ shards (`contract-checks.yml`) AND bounded Rust proof (`rust-checks.yml`) | Both lanes required before merge |
+| Shared semantics / proof backend / toolchain upgrade | Full host checks, nightly Miri/driver checks, and container proof suite (`contract-checks.yml`) | All three jobs required before merge |
 
 Before expanding the required PR proof lane to additional profiles, packages, or
 full Rattle/Bazel MIR targets:
@@ -199,16 +199,21 @@ full Rattle/Bazel MIR targets:
    and `[budgets]` limits (`max_cold_elapsed_ms`, `max_warm_elapsed_ms`,
    `max_peak_memory_kib`) in `contracts.toml`.
 
-## Repository CI Lane Separation
+## Repository CI Structure
 
-Within `dkropachev/cpp-contracts`:
+Within `dkropachev/cpp-contracts`, [`.github/workflows/contract-checks.yml`](../.github/workflows/contract-checks.yml)
+runs three parallel jobs with Cargo/target caching and PR concurrency cancellation:
 
-- [`.github/workflows/rust-checks.yml`](../.github/workflows/rust-checks.yml)
-  runs Rust stable macro/example tests, pinned nightly MIR extraction tests,
-  native `xtask` Rust CI checks, and bounded Rust proof verification without Clang.
-- [`.github/workflows/contract-checks.yml`](../.github/workflows/contract-checks.yml)
-  runs C++ source regressions and bounded C++ proof shards without the Rust
-  driver, skipping pure-Rust-only changes via `paths-ignore`.
-- Shared changes (`rust/**`, `docs/cli.md`, `docs/contracts-toml.md`,
-  `docs/user-flows.md`, `environment/toolchain.lock.json`) trigger **both**
-  workflows so both frontends stay verified together.
+- `host-checks`: workflow/toolchain policy verification, formatting (`contracts-scylla`),
+  workspace Clippy (`-D warnings`), workspace unit/integration tests (including
+  `contracts-macros` and lifetime regressions), `cargo-contracts` smoke checks,
+  `contracts-cli exec matrix --eval-only`, and `examples/downstream-rust`.
+- `nightly-driver-and-miri`: pinned `nightly-2026-08-20` with `rustc-dev` and Miri
+  across the concurrency/collections/boundaries/exits fixtures, pinned
+  `cpp-contracts-rustc-driver` build, live `contracts-frontend-rust` +
+  `contracts-scylla` tests, and native Scylla inventory repeatability.
+- `container-proof-suite`: pulls the pinned accepted toolchain image once (in
+  parallel with building `cpp-contracts-rustc-driver`), then runs all
+  container-backed dual-kernel proof tests and `contracts-cli` verification,
+  mutation, IR/x86/concurrency, and executable matrix suites in a single
+  hardened network-isolated container invocation.
