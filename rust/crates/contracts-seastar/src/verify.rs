@@ -73,6 +73,7 @@ pub struct SeastarFullVerificationReport {
     pub lint_error_count: usize,
     pub core_suite_report: SuiteRunReport,
     pub domain_controls: Vec<VerifiedDomainReceiptSummary>,
+    pub deleted_overload_checks: BTreeMap<String, Value>,
     pub gate_method_reports: BTreeMap<String, Value>,
     pub clean_bundle_dir: PathBuf,
     pub incremental_bundle_dir: PathBuf,
@@ -436,16 +437,36 @@ pub fn run_seastar_full_verification(
         incomplete_closure_targets: BTreeSet::new(),
     };
 
-    // Bind only the five reviewed blocks in each profile. A domain example
-    // describes no Seastar body, regardless of its name or subsystem.
+    // Bind the reviewed gate methods and the deleted declaration separately.
+    let root = seastar_root
+        .canonicalize()
+        .map_err(|e| SeastarError::FullVerify(e.to_string()))?;
+    let mut deleted_overload_checks = BTreeMap::new();
     let mut gate_method_reports = BTreeMap::new();
     for &profile in SEASTAR_DECLARED_PROFILES {
         let report = crate::gate::verify_gate_methods(seastar_root, profile)?;
+        let check = crate::deleted::verify(&root, profile)?;
+        deleted_overload_checks.insert(profile.to_owned(), check);
         gate_method_reports.insert(profile.to_owned(), report);
     }
     let check_target = |closure: &contracts_incremental::TargetDependencyClosure,
                         _: &contracts_incremental::CacheKeyInputs| {
         let mut generated_inputs = BTreeMap::new();
+        if closure.target_id == crate::deleted::ID {
+            let check = &deleted_overload_checks[&closure.profile_id];
+            if check["header_sha256"] != closure.source_sha256
+                || check["sidecar_sha256"] != closure.sidecar_sha256
+                || check["contract_sha256"] != closure.block_sha256
+            {
+                return Err(contracts_incremental::IncrementalError::Integrity(
+                    "deleted overload binding changed".into(),
+                ));
+            }
+            generated_inputs.insert(
+                "deleted_call_sha256".into(),
+                canonical_json_sha256(check)?.into(),
+            );
+        }
         let report = &gate_method_reports[&closure.profile_id];
         let evidence = &report["evidence"];
         if evidence["anchors"]["header"] == closure.source_relpath
@@ -538,7 +559,7 @@ pub fn run_seastar_full_verification(
     let whole_project_complete = gate_report.whole_project_complete;
 
     let mut report = SeastarFullVerificationReport {
-        schema_version: 2,
+        schema_version: 3,
         kind: "seastar-full-verification-report".to_string(),
         source_revision,
         source_dirty,
@@ -548,6 +569,7 @@ pub fn run_seastar_full_verification(
         core_suite_report,
         domain_controls: verified_domains,
         gate_method_reports,
+        deleted_overload_checks,
         clean_bundle_dir,
         incremental_bundle_dir,
         clean_cache_misses,
