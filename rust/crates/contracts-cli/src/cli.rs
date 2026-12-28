@@ -197,7 +197,19 @@ pub enum BoundariesCommand {
 pub struct ReportArgs {
     /// Path to a sealed contract run directory containing run.json
     #[arg(long)]
-    pub run: PathBuf,
+    pub run: Option<PathBuf>,
+
+    /// Require the run or combined reports to be in completed state
+    #[arg(long)]
+    pub require_completed: bool,
+
+    /// Require the run or combined reports to have succeeded (implies --require-completed)
+    #[arg(long)]
+    pub require_success: bool,
+
+    /// Combine and validate one or more schema-1 report JSON files fail-closed
+    #[arg(long, num_args = 1..)]
+    pub combine: Vec<PathBuf>,
 
     /// Output format override (human, table, markdown, json, sarif)
     #[arg(long, value_enum)]
@@ -339,6 +351,14 @@ pub struct CheckArgs {
     /// Explicit path to libclang.so for live parse checks
     #[arg(long)]
     pub libclang: Option<PathBuf>,
+
+    /// Pin and verify zero-regression coverage against an immutable Git baseline (`<40-hex-git-sha>:<repo-rel-path>`)
+    #[arg(long, value_name = "GIT_SHA:PATH")]
+    pub trusted_baseline: Option<String>,
+
+    /// Optional sealed AnnotationSession directory to verify against live source and sidecar files
+    #[arg(long)]
+    pub session_dir: Option<PathBuf>,
 
     /// Output format override (human, json, markdown, sarif)
     #[arg(long, value_enum)]

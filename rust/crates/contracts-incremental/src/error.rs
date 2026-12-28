@@ -3,6 +3,7 @@
 use contracts_boundaries::BoundaryError;
 use contracts_schema::SchemaError;
 use contracts_sidecar::SidecarError;
+use contracts_verify::VerifyError;
 use std::path::PathBuf;
 use thiserror::Error;
 
@@ -17,6 +18,9 @@ pub enum IncrementalError {
 
     #[error(transparent)]
     Boundary(#[from] BoundaryError),
+
+    #[error(transparent)]
+    Verify(#[from] VerifyError),
 
     #[error("integrity error: {0}")]
     Integrity(String),
