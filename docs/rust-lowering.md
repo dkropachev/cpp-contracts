@@ -93,3 +93,7 @@ They mutate fresh target observations while preserving source contracts.
 A lost live drop, wrong assertion, skipped unwind cleanup, changed tuple
 offset or wrong inlined constant fails an AnTT obligation. A loop, stage
 mismatch, absent unit or unsupported pass override blocks generation.
+
+For supported standalone and inline transfers, request the next
+[LLVM IR correspondence check](rust-llvm.md) in the same build with
+`codegen=True, llvm=True`.

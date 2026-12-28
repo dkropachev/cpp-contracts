@@ -8,6 +8,12 @@ from .extract import extract_rust_shared_input
 STAGE = "mir_drops_elaborated_and_const_checked"
 BOX = "std::boxed::Box<u8>"
 BOX_PAIR = f"({BOX}, {BOX})"
+BUFFER = "&mut (&mut [u8], usize)"
+SLICE = "&[u8]"
+FAT = (SLICE, "&mut [u8]", "*const [u8]")
+# Second halves of scalar result and argument slots. The supported
+# two-argument signatures cannot store a pair in any of them.
+CAPACITY, BYTE, INDEX = 2, 4, 6
 NEW = ("alloc", "std::boxed::Box::<T>::new")
 UNWRAP = ("core", "std::option::Option::<T>::unwrap")
 ARITHMETIC = {"Add": "add", "Sub": "subtract", "Mul": "multiply"}
@@ -58,18 +64,34 @@ class _Tree:
         self.unit = units[name]
         self.input = self.unit["source_receipt"]["preservation"]
         self.borrow = None
+        self.buffer = self.slice = None
         self.entry = []
         self.library = set()
 
     def parameters(self, args):
         for local, ty in args:
-            if ty.startswith("&mut "):
+            if ty in (BUFFER, SLICE):
+                if self.leaf or self.entry:
+                    raise ValueError("expected one leading byte slice or buffer")
+                if ty == BUFFER:
+                    self.buffer = local
+                    self.entry.extend([CAPACITY, 0, BYTE])
+                else:
+                    self.slice = local
+                    self.entry.extend([CAPACITY, BYTE])
+            elif ty.startswith("&mut "):
                 if self.borrow is not None or self.leaf:
                     raise ValueError("expected at most one exclusive scalar input and no borrowed leaf inputs")
                 self.borrow = local
                 self.entry.append(0)
             else:
                 self.entry.append(_slot(local))
+
+    def initialize(self, body):
+        if self.buffer is not None or self.slice is not None:
+            index = 0 if self.buffer is not None else self.entry[-1]
+            return ("assign", INDEX, ("parameter", index), body)
+        return body
 
     def invoke(self, node, arg, dest, next_):
         name = "::".join(_provider(node))
@@ -94,6 +116,13 @@ class _Tree:
 class _Source(_Tree):
     """Source control is lexical. Only top-level bindings may own boxes."""
 
+    def field(self, x, i):
+        return (self.buffer is not None and x.get("field") == i
+                and x["base"]["deref"]["local"] == self.buffer)
+
+    def data(self, x):
+        return (self.slice is not None and x.get("local") == self.slice) or self.field(x, 0)
+
     def pure(self, x):
         ty = x["type"]
         scalar = word(ty, self.width)
@@ -104,6 +133,10 @@ class _Source(_Tree):
             return literal(value)
         if "local" in x:
             return _read(x["local"])
+        if self.field(x, 1):
+            return ("parameter", 0)
+        if "length" in x and self.data(x["length"]):
+            return ("parameter", CAPACITY)
         if "deref" in x and self.borrow is not None and x["deref"]["local"] == self.borrow:
             return ("parameter", 0)
         if "temporary" in x:
@@ -125,6 +158,10 @@ class _Source(_Tree):
                 return ("sourceExit", 0, value)
             return ("write", value, next_) if dest == 0 else ("assign", dest, value, next_)
 
+        if "slice" in x and self.data(x["slice"]):
+            index = self.pure(x["index"])
+            return ("choose", ("less", index, ("parameter", CAPACITY)),
+                    ("fetch", index, 1, save(("parameter", 1))), self.panic())
         if x.get("binary") in ("+", "-", "*"):
             op = {"+": "add", "-": "subtract", "*": "multiply"}[x["binary"]]
             ty = x["type"]
@@ -207,6 +244,13 @@ class _Source(_Tree):
                     following = self.value(x, slot, following)
             elif "assign" in stmt and self.borrow is not None and stmt["assign"]["deref"]["local"] == self.borrow:
                 following = self.value(stmt["value"], 0, following)
+            elif "assign" in stmt and self.field(stmt["assign"], 1):
+                following = self.value(stmt["value"], 0, following)
+            elif ("assign" in stmt and self.buffer is not None
+                  and self.field(stmt["assign"]["slice"], 0)):
+                index = self.pure(stmt["assign"]["index"])
+                following = ("choose", ("less", index, ("parameter", CAPACITY)),
+                             ("deposit", index, self.pure(stmt["value"]), following), self.panic())
             else:
                 raise ValueError("unsupported source statement")
         if pending is not None or following is None:
@@ -216,13 +260,24 @@ class _Source(_Tree):
     def program(self):
         source = self.input["source"]
         self.parameters((p["binding"]["local"], p["type"]) for p in source["parameters"])
-        return self.block(source["body"], outer=True)
+        return self.initialize(self.block(source["body"], outer=True))
 
 
 class _Mir(_Tree):
     """Expand the acyclic CFG without resolving any condition or substituting values."""
 
     stage = "mir"
+
+    def slice_place(self, p, live):
+        local, = p
+        return (local in live and self.types[local] in FAT and
+                (local == self.slice or ("data", local) in live))
+
+    def indexed(self, place, live):
+        local, deref, index = place
+        if deref != "*" or not self.slice_place([local], live) or self.types[local] == "*const [u8]":
+            raise ValueError("unknown byte provenance")
+        return self.operand({"copy": [index["index"]]}, live)
 
     def owner(self, place):
         local, *path = place
@@ -247,6 +302,8 @@ class _Mir(_Tree):
             raise ValueError("uninitialized MIR read")
         if local == self.borrow and projection == ["*"]:
             return ("parameter", 0)
+        if local == self.buffer and projection == ["*", 1]:
+            return ("parameter", 0)
         if projection == ["Some", 0] and (local, "Some") in live:
             return _read(local)
         if projection in ([0], [1]) and self.types[local].endswith(", bool)"):
@@ -259,6 +316,7 @@ class _Mir(_Tree):
     def statement(self, stmt, live):
         if "clear" in stmt:
             live.discard(stmt["clear"])
+            live.discard(("data", stmt["clear"]))
             live.discard((stmt["clear"], "Some"))
             ty = self.types[stmt["clear"]]
             if ty in (BOX, BOX_PAIR):
@@ -266,6 +324,30 @@ class _Mir(_Tree):
             return None
         dest, *path = stmt["dest"]
         x = stmt["value"]
+        if self.buffer is not None or self.slice is not None:
+            if not path and self.types[dest] in FAT:
+                if self.types[dest] == "&mut [u8]":
+                    if self.buffer is None or x != {"copy": [self.buffer, "*", 0]}:
+                        raise ValueError("unexpected mutable data pointer")
+                else:
+                    kind = "ref" if self.types[dest] == SLICE else "metadata"
+                    local, deref = x[kind]
+                    if deref != "*" or not self.slice_place([local], live):
+                        raise ValueError("unknown slice reborrow")
+                live.update([dest, ("data", dest)])
+                return None
+            if not path and isinstance(x, dict) and x.get("operation") == "PtrMetadata":
+                arg, = x["args"]
+                if not self.slice_place(arg.get("copy", arg.get("move")), live):
+                    raise ValueError("unknown slice metadata")
+                live.add(dest)
+                return ("assign", _slot(dest), ("parameter", CAPACITY))
+            if path and self.types[dest] == "&mut [u8]":
+                return ("deposit", self.indexed(stmt["dest"], live), self.operand(x, live))
+            elif not path and isinstance(x, dict) and len(x.get("copy", [])) == 3 and isinstance(x["copy"][-1], dict):
+                index = self.indexed(x["copy"], live)
+                live.add(dest)
+                return ("fetch", index, _slot(dest))
         if x == "unit":
             if path or self.types[dest] != "()":
                 raise ValueError("unexpected unit assignment")
@@ -306,7 +388,8 @@ class _Mir(_Tree):
         else:
             value = self.operand(x, live)
         if path:
-            if dest != self.borrow or path != ["*"] or pair:
+            if pair or not ((dest == self.borrow and path == ["*"]) or
+                            (dest == self.buffer and path == ["*", 1])):
                 raise ValueError("unsupported MIR write")
             return ("write", value)
         live.add(dest)
@@ -374,6 +457,12 @@ class _Mir(_Tree):
                 self.observe(block)
             if not block["internal"] and _provider(block) == ("core", "std::intrinsics::cold_path") and not args:
                 node = follow(block["normal"])
+            elif not block["internal"] and _provider(block) == ("core", "core::slice::<impl [T]>::len"):
+                data, = args
+                if not self.slice_place(data["move"], live):
+                    raise ValueError("slice length of unrelated storage")
+                live.add(dest)
+                node = ("assign", slot, ("parameter", CAPACITY), follow(block["normal"]))
             elif (not block["internal"] and _provider(block) == ("core", "std::option::unwrap_failed")
                   and not args and block["normal"] is None):
                 node = panic()
@@ -423,7 +512,7 @@ class _Mir(_Tree):
         self.budget = 4096
         args = range(1, graph["arguments"] + 1)
         self.parameters((i, self.types[i]) for i in args)
-        return self.walk(0, (), args)
+        return self.initialize(self.walk(0, (), args))
 
 
 def _validate(unit, config, witness):
@@ -441,16 +530,26 @@ def _validate(unit, config, witness):
     if unit["result_type"] != word(graph["types"][0], width):
         raise ValueError("expected a scalar result")
     names = [a["binding"]["name"] for a in args]
+    types = [a["type"] for a in args]
+    memory = None
+    if types and types[0] in (SLICE, BUFFER):
+        if width != 64 or types not in ([SLICE, "usize"], [BUFFER, "u8"]):
+            raise ValueError("unsupported byte slice signature")
+        memory = "buffer" if types[0] == BUFFER else "slice"
+        fields = ("cap", "len", "byte") if memory == "buffer" else ("len", "byte")
+        names = [*(names[0] + "." + field for field in fields), names[1]]
+        types = ["usize"] * (len(fields)-1) + ["u8", types[1]]
     if len(set(names)) != len(names) or "result" in names or names != [p["name"] for p in unit["parameters"]]:
         raise ValueError("ambiguous scalar parameter binding")
     limits, writes = [], []
-    for arg, p in zip(args, unit["parameters"]):
-        ty = arg["type"]
-        if ty.startswith("&mut "):
+    for i, (ty, p) in enumerate(zip(types, unit["parameters"], strict=True)):
+        if ty.startswith("&mut ") or (memory == "buffer" and i < 3):
             writes.append({"op": "exclusive-input", "name": p["name"]})
         if p["type"] != word(ty.removeprefix("&mut "), width):
             raise ValueError("unexpected scalar parameter type")
         limits.append(1 << p["type"]["bits"])
+    if memory:
+        limits[0] = 1 << 63  # Rust slice allocation size cannot exceed isize::MAX.
     contract = unit["contract"]
     if (contract["status"] != "ready" or contract["models"]
             or contract["modifies"] != (writes or [{"op": "empty-footprint"}])):
@@ -460,11 +559,12 @@ def _validate(unit, config, witness):
     if (type(witness) is not list or len(witness) != len(limits)
             or any(type(n) is not int or not 0 <= n < limit for n, limit in zip(witness, limits))):
         raise ValueError("witness must contain one bit pattern per input")
-    return dict(witness=witness, limits=limits, names=names, writes=writes)
+    return dict(witness=witness, limits=limits, names=names, writes=writes, memory=memory)
 
 
 def derive_preservation(manifest_path, *, package, roots, witnesses=None, profile="dev",
-                        panic="unwind", target_dir=None, features=(), no_default_features=False, codegen=False):
+                        panic="unwind", target_dir=None, features=(), no_default_features=False, codegen=False,
+                        llvm=False):
     """Select contracted monomorphic roots, including every local leaf."""
     if not isinstance(roots, (list, tuple)) or not roots or any(type(x) is not str or not x for x in roots):
         raise ValueError("expected qualified preservation roots")
@@ -474,7 +574,7 @@ def derive_preservation(manifest_path, *, package, roots, witnesses=None, profil
         raise ValueError("unexpected witness or duplicate preservation root")
     bundle = extract_rust_shared_input(
         manifest_path, package=package, profile=profile, target_dir=target_dir, panic=panic,
-        features=features, no_default_features=no_default_features, preservation_roots=roots, codegen=codegen,
+        features=features, no_default_features=no_default_features, preservation_roots=roots, codegen=codegen, llvm=llvm,
     )
     selected, = bundle["profiles"]
     config = {**selected["configuration"], "unwinds": panic == "unwind"}
@@ -502,4 +602,7 @@ def derive_preservation(manifest_path, *, package, roots, witnesses=None, profil
     if codegen:
         from .lowering import add_codegen
         add_codegen(spec, units)
+    if llvm:
+        from .llvm import add_llvm
+        add_llvm(spec)
     return spec

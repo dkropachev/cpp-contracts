@@ -15,6 +15,10 @@ fn layout<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Json> {
         TyKind::Tuple(fields) => (0..fields.len())
             .map(|i| Json::Uint(data.fields.offset(i).bytes().into()))
             .collect(),
+        TyKind::Ref(_, t, _) | TyKind::RawPtr(t, _) if matches!(t.kind(), TyKind::Slice(_)) => (0
+            ..2)
+            .map(|i| Json::Uint(data.fields.offset(i).bytes().into()))
+            .collect(),
         _ => Vec::new(),
     };
     Some(Json::obj(vec![
@@ -132,6 +136,78 @@ pub(super) fn capture<'tcx>(
             .map(|unit| unit.name().to_string())
             .collect();
         owners.sort();
+        if tcx
+            .sess
+            .opts
+            .output_types
+            .contains_key(&rustc_session::config::OutputType::LlvmAssembly)
+        {
+            use rustc_session::config::OutputType;
+            let outputs = tcx.output_filenames(());
+            let paths = units
+                .iter()
+                .map(|unit| {
+                    let path = if units.len() == 1 {
+                        outputs
+                            .path(OutputType::LlvmAssembly)
+                            .as_path()
+                            .to_path_buf()
+                    } else {
+                        outputs.temp_path_for_cgu(OutputType::LlvmAssembly, unit.name().as_str())
+                    };
+                    Json::Str(path.to_string_lossy().into_owned())
+                })
+                .collect();
+            pair.insert("llvm_paths".into(), Json::Arr(paths));
+            use rustc_session::config::Lto;
+            let lto = match tcx.sess.lto() {
+                Lto::No => "off",
+                Lto::ThinLocal => "thin-local",
+                _ => "unsupported",
+            };
+            pair.insert("lto".into(), Json::Str(lto.into()));
+            pair.insert(
+                "symbol".into(),
+                Json::Str(tcx.symbol_name(instance).name.to_string()),
+            );
+            pair.insert(
+                "abi".into(),
+                Json::Str(format!(
+                    "{:?}",
+                    tcx.fn_sig(id).instantiate_identity().skip_binder().abi()
+                )),
+            );
+            pair.insert(
+                "partitions".into(),
+                Json::Arr(
+                    units
+                        .iter()
+                        .map(|u| Json::Str(u.name().to_string()))
+                        .collect(),
+                ),
+            );
+            let param = body
+                .args_iter()
+                .next()
+                .map(|local| body.local_decls[local].ty);
+            if let Some(TyKind::Ref(_, referent, _)) = param.map(|t| t.kind()) {
+                if let TyKind::Tuple(fields) = referent.kind() {
+                    pair.insert(
+                        "referent".into(),
+                        layout(tcx, *referent).unwrap_or(Json::Null),
+                    );
+                    pair.insert(
+                        "fields".into(),
+                        Json::Arr(
+                            fields
+                                .iter()
+                                .map(|t| layout(tcx, t).unwrap_or(Json::Null))
+                                .collect(),
+                        ),
+                    );
+                }
+            }
+        }
         if owners.is_empty() {
             let (inventory, sites) = inline_sites(tcx, instance);
             pair.insert("inventory".into(), inventory);
@@ -309,6 +385,27 @@ fn site<'tcx>(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, root: mir::SourceScope) -> O
                     flow = continuation(tcx, body, place.as_local()?);
                     fields.push(("kind", Json::Str("switch".into())));
                     fields.push(("discr", effects::exit_operand(tcx, body, discr, true)?));
+                    // Some LLVM optimizations fuse the helper with a
+                    // predecessor's narrowing / constant bypass. Bind that
+                    // comparison and both physical MIR edges as well.
+                    if let [pred] = &body.basic_blocks.predecessors()[bb][..] {
+                        let before = &body.basic_blocks[*pred];
+                        if let TerminatorKind::SwitchInt { discr, targets } =
+                            &before.terminator().kind
+                        {
+                            if let Some(test) = before.statements.last().and_then(assignment) {
+                                fields.push((
+                                    "incoming",
+                                    Json::obj(vec![
+                                        ("test", test),
+                                        ("discr", effects::exit_operand(tcx, body, discr, true)?),
+                                        ("zero", num(targets.target_for_value(0).index())),
+                                        ("one", num(targets.target_for_value(1).index())),
+                                    ]),
+                                ));
+                            }
+                        }
+                    }
                     fields.push((
                         "cases",
                         Json::Arr(
@@ -387,6 +484,7 @@ fn inline_sites<'tcx>(tcx: TyCtxt<'tcx>, selected: ty::Instance<'tcx>) -> (Json,
                 sites.push(Json::obj(vec![
                     ("unit", Json::Str(unit.name().to_string())),
                     ("owner", Json::Str(owner.to_string())),
+                    ("symbol", Json::Str(tcx.symbol_name(owner).name.to_string())),
                     ("owner_hash", Json::Str(tcx.def_path_hash(id).0.to_string())),
                     (
                         "def_hash",

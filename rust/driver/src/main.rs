@@ -1563,6 +1563,19 @@ fn extract_function<'tcx>(tcx: TyCtxt<'tcx>, local_def_id: LocalDefId) -> Option
         if !is_generic && !name.is_empty() {
             let mut observations = None;
             let shape = match ty.kind() {
+                _ if preserve && idx == 0 && ty.to_string() == "&mut (&mut [u8], usize)" => {
+                    Some(Projection { shared: false, record: true, variants: vec![], fields: vec![
+                        (format!("{name}.cap"), tcx.types.usize),
+                        (format!("{name}.len"), tcx.types.usize),
+                        (format!("{name}.byte"), tcx.types.u8),
+                    ]})
+                }
+                _ if preserve && idx == 0 && ty.to_string() == "&[u8]" => {
+                    Some(Projection { shared: true, record: true, variants: vec![], fields: vec![
+                        (format!("{name}.len"), tcx.types.usize),
+                        (format!("{name}.byte"), tcx.types.u8),
+                    ]})
+                }
                 TyKind::Ref(_, inner, mode) if !mode.is_mut() && matches!(inner.kind(),
                     TyKind::Slice(element) if *element == tcx.types.u8) => {
                     let offsets = slice_offsets(tcx, &body);
@@ -1825,6 +1838,15 @@ struct ExtractCallbacks {
 
 impl Callbacks for ExtractCallbacks {
     fn config(&mut self, config: &mut interface::Config) {
+        // Asking for --emit llvm-ir on the command line can force one CGU
+        // and disable ThinLTO. Add the observation after option parsing.
+        if env::var_os("CPP_CONTRACTS_RUST_LLVM").is_some() && !self.coverage {
+            use rustc_session::config::{OutputType, OutputTypes};
+            let mut outputs = config.opts.output_types.iter()
+                .map(|(k, v)| (*k, v.clone())).collect::<Vec<_>>();
+            outputs.push((OutputType::LlvmAssembly, None));
+            config.opts.output_types = OutputTypes::new(&outputs);
+        }
         if self.coverage {
             coverage::install(config);
         } else {
