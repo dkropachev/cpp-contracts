@@ -117,6 +117,22 @@ class LifetimeTests(unittest.TestCase):
                         self.assertEqual(sum(line.startswith("destructor-begin ") for line in native.stderr.splitlines()), count)
                         self.assertEqual(sum(line.startswith("destructor-end ") for line in native.stderr.splitlines()), count)
 
+    def test_destroy_ends_only_live_fields_in_reverse_declaration_order(self):
+        for name in ("normal", "exceptional", "nested_destructor_exception"):
+            with self.subTest(name=name):
+                trace = self.trace(name, [19])
+                self.assertEqual(trace["outcome"], {"kind": "normal", "value": 1})
+                heap = trace["heap"]
+                owner = next(obj for obj in heap.values() if "resource" in obj.get("fields", {}))
+                fields = owner["fields"]
+                ended = [event["object"] for event in trace["trace"]
+                         if event["event"] == "end-lifetime" and heap[event["object"]]["storage"] == "record-field"]
+                self.assertEqual(ended, [fields[key]["object"] for key in ("state", "cleanups", "resource")])
+                self.assertEqual(owner["record_state"], "dead")
+                for field in ended:
+                    self.assertFalse(heap[field]["alive"])
+                    self.assertFalse(heap[field]["storage_alive"])
+
     def test_allocation_failure_and_constructor_unwinding(self):
         for name in ("normal", "transfer", "nested", "exceptional"):
             trace = self.trace(name, [19], allocation_failure_at=1)

@@ -236,7 +236,7 @@ class LifetimeMachine(Machine):
             finally:
                 # Record member destructor calls occur in the source-derived
                 # destructor-body wrapper; these are lifetime-end transitions.
-                for field in reversed(list(record["fields"].values())):
+                for field in reversed(record["fields"].values()):
                     if self.heap[field.object]["alive"]:
                         self.end(field, node)
                 record["record_state"] = "dead"

@@ -46,6 +46,9 @@ source-resolved constructor calls. On constructor failure, completed child
 subobjects are destroyed in reverse order; the incomplete parent destructor does
 not run. Parent destructor bodies run before reverse child cleanup, including
 when the parent body throws. A second exception during cleanup terminates.
+After child cleanup, the reference executor ends the remaining live direct
+fields in reverse declaration order. It keeps the field mapping intact for
+storage release and the final heap trace.
 Persistent completion and separate lifetime flags expose repeated destruction.
 
 Bases, unresolved nontrivial implicit special members, virtual dispatch,
