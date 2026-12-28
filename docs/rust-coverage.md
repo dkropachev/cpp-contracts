@@ -169,3 +169,47 @@ Run `python3 -m unittest tests.test_rust_coverage` for the generated impl,
 same-named methods, optional helper, external library, async and dispatch
 cases. The tests also remove a reachable edge, omit a compiler invocation,
 alter a selection and inject a false whole-driver verdict.
+
+## Structured transfers
+
+The `structured` field of a definition comes from the same rustc session as
+the dependency edges. A null value leaves the operation outside this
+fragment. In particular, a unit constructor can be visible as a declaration
+without a callable MIR body. The inventory alone gives no proof credit.
+
+`cpp_contracts.verification.structured.verify_structured` consumes one
+compiler profile and a map from qualified definition names to transfer
+laws. It selects every callable tuple constructor, including private ones.
+It also requires exactly one definition per named law. The fragment covers
+the following operations.
+
+* For a constructor, rustc checks the normalized argument and result types
+  against the declared fields, local types and concrete ADT substitution.
+  The checker compares the declared variant with the aggregate in the
+  single returning block of `mir_for_ctfe`. The theorem evaluates the
+  actual list of move operands on arbitrary opaque argument values.
+* An integer law checks the compiler's trivial constant bits. A field law
+  checks an integer operand of a returning constant aggregate. A discriminant
+  law checks a fieldless constant's variant and logical tag. These laws trust
+  the compiler's evaluation of inputs. Dependencies of a constant retain
+  their own obligations.
+* A projection, unwrap or error separation law starts from a single
+  discriminant switch. The checker follows each declared tag through moves,
+  copies, shared field borrows and aggregates to a typed return. It rejects
+  inactive downcasts, stale locals, omitted blocks, loops, calls, drops and
+  exceptional exits. An unused default must be an empty unreachable block.
+  The proof evaluates the switch and checked field transfers for every tag.
+
+The checker writes `spec.json`, an AnTT project, a report and independent
+new and proved kernel logs. Each `structured.transfer_*` theorem binds the
+profile, compiler invocation digest, definition identity, law and transfer.
+The certificate contains every selected theorem. Python checks the typed
+translation. The kernels check the resulting equations over abstract value
+identities. Source attribution requires an authentic compiler profile and
+independent clean compiler replay by the caller. The results assume valid
+Rust inputs and live borrows. They do not establish borrow validity, emitted
+instance correspondence or whole-program verification.
+
+Run `python3 -m unittest tests.test_rust_structured` with the pinned
+compiler and proof tools. The tests include changed constant operands,
+an error returned as success and a false move equation.

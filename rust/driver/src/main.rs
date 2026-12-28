@@ -3,6 +3,7 @@
 mod boundaries;
 mod atomic;
 mod coverage;
+mod structured;
 mod dispatch;
 mod cursor;
 mod counted;
