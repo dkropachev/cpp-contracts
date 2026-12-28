@@ -7,6 +7,7 @@ pub mod check_cmd;
 pub mod cli;
 pub mod container;
 pub mod doctor_cmd;
+pub mod exec_cmd;
 pub mod gate_cmd;
 pub mod init;
 pub mod inventory_cmd;
@@ -98,19 +99,6 @@ pub(crate) fn resolve_root(cli: &Cli) -> Result<PathBuf, String> {
     }
 }
 
-fn stub_command<W: Write>(
-    name: &str,
-    wave: u8,
-    issue: u32,
-    err: &mut W,
-) -> ExitCode {
-    let _ = writeln!(
-        err,
-        "contracts {name}: implemented in Wave {wave} (dkropachev/cpp-contracts#{issue})"
-    );
-    ExitCode::ToolOrIntegrityError
-}
-
 fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> ExitCode {
     match &cli.command {
         Commands::Init(args) => init::run(cli, args, out, err),
@@ -150,14 +138,13 @@ fn dispatch<W1: Write, W2: Write>(cli: &Cli, out: &mut W1, err: &mut W2) -> Exit
         // Wave 4 live verification & mutation commands (#295)
         Commands::Verify(args) => verify_cmd::run(cli, args, out, err),
         Commands::Mutate(args) => mutate_cmd::run(cli, args, out, err),
-
         // Wave 5 live incremental replay, PR CI, and complete-coverage gate (#296)
         Commands::Bundle(args) => bundle_cmd::run_bundle(cli, args, out, err),
         Commands::Replay(args) => bundle_cmd::run_replay(cli, args, out, err),
         Commands::Ci(args) => gate_cmd::run_ci(cli, args, out, err),
         Commands::Gate(args) => gate_cmd::run_gate(cli, args, out, err),
 
-        // Wave 6 planned command stub
-        Commands::Exec(_) => stub_command("exec", 6, 297, err),
+        // Wave 6 live native Rust M2 executable assurance engine (#297)
+        Commands::Exec(args) => exec_cmd::run(cli, args, out, err),
     }
 }

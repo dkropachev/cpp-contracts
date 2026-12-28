@@ -83,11 +83,36 @@ fn cargo_contracts_binary_runs_without_python_on_path() {
     assert_eq!(ci_help.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&ci_help.stdout).contains("--budget-check"));
 
-    let exec_stub = Command::new(bin)
+    let exec_help = Command::new(bin)
         .env("PATH", "")
-        .args(["contracts", "exec", "matrix"])
+        .args(["contracts", "exec", "--help"])
         .output()
-        .expect("launch cargo-contracts exec matrix");
-    assert_eq!(exec_stub.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&exec_stub.stderr).contains("Wave 6"));
+        .expect("launch cargo-contracts exec --help");
+    assert_eq!(exec_help.status.code(), Some(0));
+    let exec_help_out = String::from_utf8_lossy(&exec_help.stdout);
+    for sub in ["ir", "x86", "conc", "pilot", "verify", "matrix"] {
+        assert!(exec_help_out.contains(sub), "exec --help missing `{sub}`");
+    }
+
+    let exec_matrix = Command::new(bin)
+        .env("PATH", "")
+        .args([
+            "contracts",
+            "--container",
+            "never",
+            "exec",
+            "matrix",
+            "--repo",
+            "seastar",
+            "--eval-only",
+        ])
+        .output()
+        .expect("launch cargo-contracts exec matrix --eval-only");
+    assert_eq!(
+        exec_matrix.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&exec_matrix.stderr)
+    );
+    assert!(String::from_utf8_lossy(&exec_matrix.stdout).contains("CompleteConditional"));
 }

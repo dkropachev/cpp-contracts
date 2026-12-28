@@ -1,0 +1,174 @@
+-- Restricted raw-CPU bridge for the literal-backed scalar instructions.
+-- The run decomposition follows pinned assembler_theory/Lemmas/Chip.antt
+-- (Copyright 2026 Anthropic PBC, Apache-2.0), without its all-instruction
+-- feature premise: the literal HasInst roots provide baseline CanRun directly.
+from RattleGenerated.Prelude use ThisTarget
+mod Cpu {𝓁} ⦃this_target : ThisTarget⦄ where
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from Rattle.artifact_elf.specs.Raw {𝓁} use literal_image, move_has_inst, ret_has_inst
+from Rattle.assembler.specs.Encoding use InRange
+from Rattle.assembler.specs.Instructions use Instruction, MovAbs, Rax, Register, Rsp, Ret
+from Rattle.assembler.specs.Machine use CanExecute, Flags, MayGive, access_of, destination, execute, load
+from Rattle.assembler_theory.specs.Lemmas.Conditions use Agrees
+from Rattle.assembler_theory.specs.Lemmas.Executes use Gives, IsSound, Permits, gives, seen
+from Rattle.assembler_theory.specs.Translation use to_inst
+from Rattle.x64.specs.Exec use exec
+use Rattle.x64.specs.State
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x86_processor.specs.Instruction use Host, MayRun, Registers, Step
+from Rattle.x86_processor.specs.Lemmas.Attempt use permissions
+from Rattle.x86_processor.specs.Lemmas.Execute use HasInst, executes
+use Rattle.x86_processor.specs.Lemmas.Rows
+from RattleFunction.Processor use Cpu as CpuState, Image, plain
+from std.Bool use Bool
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+from Rattle.artifact_elf.specs.Abi {𝓁} use signature, returned
+from Rattle.x64_refinement.specs.Convention use HasReturned
+from RattleFunction.Agreement use Encodes
+from RattleFunction.Processor use Setting
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use u8
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Provenance, int
+from RattleMemory.Memory use Memory
+
+
+pub record End (host : Host) (c : State.Core) (flags : Flags) (i : Instruction)
+    (next : ℕ) (cpu : CpuState Registers) : Type 0 where
+  pub result : ℕ
+  pub may_give : MayGive i (seen c flags) result
+  pub state : State.State
+  pub shown : Rows.Shows host view state.core state.pc cpu
+  pub pc : state.pc ≡ destination i next (seen c flags)
+  pub core : seen state.core (execute i next result (seen c flags)).flags
+      ≡ execute i next result (seen c flags)
+  pub flags_agree : Agrees state.core.flags (execute i next result (seen c flags)).flags
+
+run : (host : Host) (image : Image) (readable writable : ℕ → Bool)
+    (pc next : ℕ) (i : Instruction) (c : State.Core) (flags : Flags) (cpu : CpuState Registers)
+    → HasInst host image pc (to_inst i) next
+    → InRange i
+    → Rows.Shows host view c pc cpu
+    → IsSound c flags
+    → CanExecute i next (seen c flags)
+    → Permits (record c { perm = permissions image (plain readable writable) })
+        (access_of i (seen c flags))
+    → MayRun host image (plain readable writable) cpu
+      × ((after : CpuState Registers) → Step host image (plain readable writable) cpu after
+          → End host c flags i next after)
+run host image readable writable pc next i c flags cpu code fits shown sound can permitted =
+    by_result _ refl (gives given flags next
+      (record { words = sound.words; bytes = sound.bytes; flags = sound.flags })
+      i fits can permitted)
+  where
+    given : State.Core
+    given = record c { perm = permissions image (plain readable writable) }
+
+    by_result : (found : Option State.State)
+        → exec (to_inst i) next given ≡ found
+        → Gives given flags next i found
+        → MayRun host image (plain readable writable) cpu
+          × ((after : CpuState Registers) → Step host image (plain readable writable) cpu after
+              → End host c flags i next after)
+    by_result none _ impossible = absurd impossible
+    by_result (some state) ran (result, may_give, has_pc, has_core, agrees) =
+        let (may_run, steps) = executes (plain readable writable) code shown tt ran in
+        (may_run, λ after step. record {
+          result = result;
+          may_give = may_give;
+          state = state;
+          shown = steps after step;
+          pc = has_pc;
+          core = has_core;
+          flags_agree = agrees;
+        })
+
+pub move_runs : (host : Host) (other : Image) (readable writable : ℕ → Bool)
+    (c : State.Core) (flags : Flags) (cpu : CpuState Registers)
+    → Rows.Shows host view c @PC@ cpu
+    → IsSound c flags
+    → MayRun host (literal_image other) (plain readable writable) cpu
+      × ((after : CpuState Registers)
+          → Step host (literal_image other) (plain readable writable) cpu after
+          → End host c flags (MovAbs Rax @RESULT@) @NEXT@ after)
+move_runs host other readable writable c flags cpu shown sound =
+    run host (literal_image other) readable writable @PC@ @NEXT@ (MovAbs Rax @RESULT@)
+      c flags cpu (move_has_inst host other) omega shown sound tt tt
+
+pub ret_runs : (host : Host) (other : Image) (readable writable : ℕ → Bool)
+    (c : State.Core) (flags : Flags) (cpu : CpuState Registers)
+    → Rows.Shows host view c @NEXT@ cpu
+    → IsSound c flags
+    → CanExecute Ret @END@ (seen c flags)
+    → Permits (record c { perm = permissions (literal_image other) (plain readable writable) })
+        (access_of Ret (seen c flags))
+    → MayRun host (literal_image other) (plain readable writable) cpu
+      × ((after : CpuState Registers)
+          → Step host (literal_image other) (plain readable writable) cpu after
+          → End host c flags Ret @END@ after)
+ret_runs host other readable writable c flags cpu shown sound can permitted =
+    run host (literal_image other) readable writable @NEXT@ @END@ Ret
+      c flags cpu (ret_has_inst host other) tt shown sound can permitted
+
+-- The returned raw CPU state satisfies the real ABI predicate. Stack access
+-- and canonical return address remain caller obligations, not new axioms.
+
+pub execute_return : (host : Host) (other : Image) (readable writable : ℕ → Bool)
+    (c : State.Core) (flags : Flags) (cpu : CpuState Registers)
+    (setting : Setting) (target : setting.program.declarations.target ≡ x86_64)
+    (Describes : Provenance → Type 0) (memory : Memory)
+    → Rows.Shows host view c @PC@ cpu
+    → IsSound c flags
+    → CanExecute Ret @END@ (seen c flags)
+    → Permits (record c { perm = permissions (literal_image other) (plain readable writable) })
+        (access_of Ret (seen c flags))
+    → MayRun host (literal_image other) (plain readable writable) cpu
+      × ((middle : CpuState Registers)
+          → Step host (literal_image other) (plain readable writable) cpu middle
+          → MayRun host (literal_image other) (plain readable writable) middle
+            × ((after : CpuState Registers)
+                → Step host (literal_image other) (plain readable writable) middle after
+                → (final : State.State)
+                  × Rows.Shows host view final.core final.pc after
+                  × (final.pc ≡ load 8 ((seen c flags).register Rsp) (seen c flags).bytes)
+                  × HasReturned setting signature (seen c flags) (Encodes Describes memory)
+                      (int u8 (pos @RESULT@))
+                      (load 8 ((seen c flags).register Rsp) (seen c flags).bytes)
+                      (seen final.core flags)))
+execute_return host other readable writable c flags cpu setting target Describes memory
+    shown sound can permitted =
+    let first = move_runs host other readable writable c flags cpu shown sound in
+    (first.0, λ middle step.
+      let moved = first.1 middle step in
+      let second = ret_runs host other readable writable moved.state.core flags middle
+          (subst (λ pc. Rows.Shows host view moved.state.core pc middle) moved.pc moved.shown)
+          (moved_sound middle moved)
+          (subst (CanExecute Ret @END@) (sym moved.core) can)
+          (rw (ap (λ s. s.register Rsp) moved.core) permitted) in
+      (second.0, λ after step.
+        let done = second.1 after step in
+        let same = done.core ∙ ap (execute Ret @END@ done.result) moved.core in
+        (done.state, done.shown,
+          done.pc ∙ ap (destination Ret @END@) moved.core,
+          subst (λ s. HasReturned setting signature (seen c flags) (Encodes Describes memory)
+              (int u8 (pos @RESULT@))
+              (load 8 ((seen c flags).register Rsp) (seen c flags).bytes) s)
+            (sym same) (returned setting target Describes memory (seen c flags)))))
+  where
+    moved_words : (r : Register)
+        → (execute (MovAbs Rax @RESULT@) @NEXT@ 0 (seen c flags)).register r < 2 ^ 64
+    moved_words Rax = omega
+    moved_words r = sound.words r
+
+    moved_sound : (middle : CpuState Registers)
+        → (moved : End host c flags (MovAbs Rax @RESULT@) @NEXT@ middle)
+        → IsSound moved.state.core flags
+    moved_sound middle moved = record {
+      words = λ r. subst (λ word. word < 2 ^ 64)
+          (sym (ap (λ s. s.register r) moved.core)) (moved_words r);
+      bytes = λ address. subst (λ b. b < 256)
+          (sym (ap (λ s. s.bytes address) moved.core)) (sound.bytes address);
+      flags = moved.flags_agree;
+    }

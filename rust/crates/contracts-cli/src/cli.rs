@@ -576,34 +576,166 @@ pub struct ExecArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum ExecCommand {
-    /// LLVM IR lowering correspondence
+    /// LLVM IR extraction, DataLayout/symbolic correspondence, and LlvmCorrespondence.antt replay (#201)
     Ir {
+        /// Optional named pilot from contracts.toml
         #[arg(long)]
         pilot: Option<String>,
+        /// Target language (`cpp` or `rust`)
+        #[arg(long, value_enum, default_value_t = InitLang::Cpp)]
+        lang: InitLang,
+        /// Build profile (`dev`, `release`, `o3`)
+        #[arg(long, default_value = "dev")]
+        profile: String,
+        /// Optional source file path (defaults to built-in validation fixture)
+        #[arg(long)]
+        source: Option<PathBuf>,
+        /// Target function name to verify
+        #[arg(long, default_value = "scalar_convert_add")]
+        function: String,
+        /// Emit canonical JSON output
+        #[arg(long)]
+        json: bool,
+        /// Explicit compiler binary override (`clang++` or `rustc`)
+        #[arg(long)]
+        compiler_bin: Option<PathBuf>,
+        /// Explicit path to `antt` binary
+        #[arg(long)]
+        antt_bin: Option<PathBuf>,
+        /// Explicit path to `antt-core` binary
+        #[arg(long)]
+        antt_core_bin: Option<PathBuf>,
+        /// Explicit path to AnTT standard library root
+        #[arg(long)]
+        antt_root: Option<PathBuf>,
     },
-    /// x86-64 target lowering correspondence
+    /// x86-64 ELF64 ET_REL decoding, ABI symbolic refinement, and TargetX86_64.antt replay (#203)
     X86 {
+        /// Optional named pilot from contracts.toml
         #[arg(long)]
         pilot: Option<String>,
+        /// Target language (`cpp` or `rust`)
+        #[arg(long, value_enum, default_value_t = InitLang::Cpp)]
+        lang: InitLang,
+        /// Build profile (`dev`, `release`, `o3`)
+        #[arg(long, default_value = "release")]
+        profile: String,
+        /// Optional pre-compiled ELF64 `.o` object path (else compiles built-in fixture)
+        #[arg(long)]
+        object: Option<PathBuf>,
+        /// Target function name to verify
+        #[arg(long, default_value = "scalar_convert_add")]
+        function: String,
+        /// Emit canonical JSON output
+        #[arg(long)]
+        json: bool,
+        /// Explicit compiler binary override
+        #[arg(long)]
+        compiler_bin: Option<PathBuf>,
+        /// Explicit path to `antt` binary
+        #[arg(long)]
+        antt_bin: Option<PathBuf>,
+        /// Explicit path to `antt-core` binary
+        #[arg(long)]
+        antt_core_bin: Option<PathBuf>,
+        /// Explicit path to AnTT standard library root
+        #[arg(long)]
+        antt_root: Option<PathBuf>,
     },
-    /// Concurrency lowering correspondence
+    /// Concurrency TSO memory-ordering, coroutine/RAII drop, HALO escape, and ConcurrencyLowering.antt replay (#205)
     Conc {
+        /// Optional named pilot from contracts.toml
         #[arg(long)]
         pilot: Option<String>,
+        /// Target language (`cpp` or `rust`)
+        #[arg(long, value_enum, default_value_t = InitLang::Cpp)]
+        lang: InitLang,
+        /// Build profile (`dev`, `release`)
+        #[arg(long, default_value = "release")]
+        profile: String,
+        /// Emit canonical JSON output
+        #[arg(long)]
+        json: bool,
+        /// Explicit compiler binary override
+        #[arg(long)]
+        compiler_bin: Option<PathBuf>,
+        /// Explicit path to `antt` binary
+        #[arg(long)]
+        antt_bin: Option<PathBuf>,
+        /// Explicit path to `antt-core` binary
+        #[arg(long)]
+        antt_core_bin: Option<PathBuf>,
+        /// Explicit path to AnTT standard library root
+        #[arg(long)]
+        antt_root: Option<PathBuf>,
     },
-    /// Run a named executable assurance pilot
+    /// Run a declarative 4-stage axiom-clean executable pilot from [exec.pilots.<name>] (#18, #209)
     Pilot {
+        /// Pilot name declared in `[exec.pilots.<name>]`
         #[arg(long)]
         name: String,
-    },
-    /// Verify executable assurance models in both AnTT kernels
-    Verify {
-        #[arg(long)]
-        pilot: Option<String>,
-    },
-    /// Produce full M2 executable assurance matrix
-    Matrix {
+        /// Declared profile ID to run (defaults to first profile declared on the pilot)
         #[arg(long)]
         profile: Option<String>,
+        /// Emit canonical JSON output
+        #[arg(long)]
+        json: bool,
+        /// Explicit clang++ binary override
+        #[arg(long)]
+        clang_bin: Option<PathBuf>,
+        /// Explicit path to `antt` binary
+        #[arg(long)]
+        antt_bin: Option<PathBuf>,
+        /// Explicit path to `antt-core` binary
+        #[arg(long)]
+        antt_core_bin: Option<PathBuf>,
+        /// Explicit path to AnTT standard library root
+        #[arg(long)]
+        antt_root: Option<PathBuf>,
+    },
+    /// Verify a sealed pilot receipt against live on-disk inputs across all 10 invalidation axes
+    Verify {
+        /// Path to a sealed `PilotEvidenceReceipt` JSON file
+        #[arg(long)]
+        receipt: PathBuf,
+        /// Optional pilot name override
+        #[arg(long)]
+        pilot: Option<String>,
+        /// Optional expected profile ID (fails Axis 4 if mismatched)
+        #[arg(long)]
+        expected_profile: Option<String>,
+        /// Emit canonical JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Evaluate a 5-stage executable coverage matrix and replay ExecutableMatrix.antt (#210)
+    Matrix {
+        /// Optional path to clean `ExecutableMatrixSpec` JSON (defaults to canonical fixture)
+        #[arg(long)]
+        spec: Option<PathBuf>,
+        /// Optional path to incremental `ExecutableMatrixSpec` JSON for clean-vs-incremental equivalence
+        #[arg(long)]
+        incremental_spec: Option<PathBuf>,
+        /// Repository kind (`seastar` or `rust-driver`) when using built-in fixture
+        #[arg(long, default_value = "seastar")]
+        repo: String,
+        /// Optional profile filter
+        #[arg(long)]
+        profile: Option<String>,
+        /// Skip dual-kernel AnTT replay (evaluate schema & coverage matrix only)
+        #[arg(long)]
+        eval_only: bool,
+        /// Emit canonical JSON output
+        #[arg(long)]
+        json: bool,
+        /// Explicit path to `antt` binary
+        #[arg(long)]
+        antt_bin: Option<PathBuf>,
+        /// Explicit path to `antt-core` binary
+        #[arg(long)]
+        antt_core_bin: Option<PathBuf>,
+        /// Explicit path to AnTT standard library root
+        #[arg(long)]
+        antt_root: Option<PathBuf>,
     },
 }

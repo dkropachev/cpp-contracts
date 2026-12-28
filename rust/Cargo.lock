@@ -225,6 +225,7 @@ dependencies = [
  "clap",
  "contracts-antt",
  "contracts-boundaries",
+ "contracts-exec",
  "contracts-frontend-cpp",
  "contracts-frontend-rust",
  "contracts-gate",
@@ -237,6 +238,23 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml",
+]
+
+[[package]]
+name = "contracts-exec"
+version = "0.1.0"
+dependencies = [
+ "contracts-antt",
+ "contracts-boundaries",
+ "contracts-schema",
+ "contracts-verify",
+ "hex",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "thiserror",
 ]
 
 [[package]]

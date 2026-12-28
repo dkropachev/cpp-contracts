@@ -598,21 +598,33 @@ fn cargo_contracts_subcommand_and_wave_stubs() {
     assert!(help.contains("boundaries"));
     assert!(help.contains("doctor"));
 
-    // Invoked directly as `cargo-contracts exec matrix` -> Wave 6 stub exits 2 with issue #297
+    // Invoked directly as `cargo-contracts exec matrix --eval-only` -> live Wave 6 command (#297)
     let mut out2 = Vec::new();
     let mut err2 = Vec::new();
-    let code2 =
-        run_cargo_subcommand_with_io(["cargo-contracts", "exec", "matrix"], &mut out2, &mut err2);
-    assert_eq!(code2, ExitCode::ToolOrIntegrityError);
-    let stderr2 = String::from_utf8(err2).unwrap();
-    assert!(stderr2.contains("Wave 6"));
-    assert!(stderr2.contains("#297"));
+    let code2 = run_cargo_subcommand_with_io(
+        [
+            "cargo-contracts",
+            "--container",
+            "never",
+            "exec",
+            "matrix",
+            "--repo",
+            "seastar",
+            "--eval-only",
+        ],
+        &mut out2,
+        &mut err2,
+    );
+    assert_eq!(code2, ExitCode::Pass, "err={}", String::from_utf8_lossy(&err2));
+    let stdout2 = String::from_utf8(out2).unwrap();
+    assert!(stdout2.contains("CompleteConditional"));
 
-    // Check `contracts exec matrix` directly as well -> Wave 6 #297
-    let (code3, _, err3) = run_args(&["contracts", "exec", "matrix"]);
-    assert_eq!(code3, ExitCode::ToolOrIntegrityError);
-    assert!(err3.contains("Wave 6"));
-    assert!(err3.contains("#297"));
+    // Check `contracts exec --help` directly as well -> lists all 6 Wave 6 subcommands
+    let (code3, out3, err3) = run_args(&["contracts", "exec", "--help"]);
+    assert_eq!(code3, ExitCode::Pass, "err={err3}");
+    for sub in ["ir", "x86", "conc", "pilot", "verify", "matrix"] {
+        assert!(out3.contains(sub), "exec help missing `{sub}`:\n{out3}");
+    }
 }
 
 #[cfg(unix)]
@@ -1405,5 +1417,238 @@ fn wave5_cli_bundle_replay_ci_and_gate_end_to_end() {
             sym_repo_dir.to_str().unwrap(),
         ]);
         assert_eq!(rc_sym, ExitCode::ToolOrIntegrityError, "err={rerr_sym}");
+    }
+}
+
+#[test]
+fn cli_exec_subcommands_matrix_and_verify_fail_closed() {
+    // 1. `contracts exec --help` lists all 6 Wave 6 subcommands
+    let (code, stdout, _) = run_args(&["contracts", "exec", "--help"]);
+    assert_eq!(code, ExitCode::Pass);
+    for sub in ["ir", "x86", "conc", "pilot", "verify", "matrix"] {
+        assert!(stdout.contains(sub), "exec help missing `{sub}`:\n{stdout}");
+    }
+
+    // 2. `contracts exec matrix --eval-only --json` succeeds with CompleteConditional
+    let tmp = TempDir::new().unwrap();
+    let out_json = tmp.path().join("matrix.json");
+    let (mcode, mout, merr) = run_args(&[
+        "contracts",
+        "--container",
+        "never",
+        "--output",
+        out_json.to_str().unwrap(),
+        "exec",
+        "matrix",
+        "--repo",
+        "seastar",
+        "--eval-only",
+        "--json",
+    ]);
+    assert_eq!(mcode, ExitCode::Pass, "err={merr}");
+    let parsed: Value = serde_json::from_str(&mout).expect("valid matrix JSON");
+    assert_eq!(parsed["overall_verdict"], "complete-conditional");
+    assert_eq!(parsed["progress"]["discharged_by_safety"], false);
+    assert!(out_json.is_file());
+
+    // 3. `contracts exec matrix --eval-only --format markdown` renders markdown
+    let (mdcode, mdout, mderr) = run_args(&[
+        "contracts",
+        "--container",
+        "never",
+        "--format",
+        "markdown",
+        "exec",
+        "matrix",
+        "--repo",
+        "rust-driver",
+        "--eval-only",
+    ]);
+    assert_eq!(mdcode, ExitCode::Pass, "err={mderr}");
+    assert!(mdout.contains("# Executable Coverage Matrix"));
+
+    // 4. Negative control: promoted #219 boundary in matrix spec exits 1 (GateFailed)
+    let mut bad_spec = contracts_exec::matrix::build_canonical_matrix_fixture(
+        contracts_exec::matrix::MatrixRepoKind::Seastar,
+        true,
+    );
+    bad_spec.cells[0].claimed_outcome = contracts_schema::ProofStatus::Proved;
+    let bad_path = tmp.path().join("bad-matrix.json");
+    atomic_write_json(&bad_path, &bad_spec).unwrap();
+    let (bcode, bout, _) = run_args(&[
+        "contracts",
+        "--container",
+        "never",
+        "exec",
+        "matrix",
+        "--spec",
+        bad_path.to_str().unwrap(),
+        "--eval-only",
+        "--json",
+    ]);
+    assert_eq!(bcode, ExitCode::GateFailed);
+    let bp: Value = serde_json::from_str(&bout).unwrap();
+    assert_eq!(bp["overall_verdict"], "violated");
+
+    // 5. Negative control: `contracts exec verify` rejects malformed/forged receipt with exit 2
+    let forged = tmp.path().join("forged-receipt.json");
+    fs::write(&forged, r#"{"progress":{"discharged_by_safety":true}}"#).unwrap();
+    let cfg_dir = tmp.path().join("cfg-repo");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    let (ic, _, ie) = run_args(&[
+        "contracts",
+        "--root",
+        cfg_dir.to_str().unwrap(),
+        "init",
+        "--lang",
+        "cpp",
+        "--name",
+        "demo",
+    ]);
+    assert_eq!(ic, ExitCode::Pass, "err={ie}");
+    let (vcode, _, verr) = run_args(&[
+        "contracts",
+        "--root",
+        cfg_dir.to_str().unwrap(),
+        "--container",
+        "never",
+        "exec",
+        "verify",
+        "--receipt",
+        forged.to_str().unwrap(),
+    ]);
+    assert_eq!(vcode, ExitCode::ToolOrIntegrityError, "err={verr}");
+}
+
+#[test]
+fn review1_finding7_exec_container_delegation_forwards_all_flags_and_fails_closed() {
+    use clap::Parser;
+
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(root.join("build")).unwrap();
+    fs::write(root.join("src/sample.cpp"), "int f() { return 0; }\n").unwrap();
+    fs::write(root.join("build/sample.o"), b"obj").unwrap();
+    fs::write(root.join("build/clean.json"), "{}").unwrap();
+    fs::write(root.join("build/inc.json"), "{}").unwrap();
+    fs::write(root.join("build/receipt.json"), "{}").unwrap();
+
+    // 1. `exec ir` forwards --quiet, --output, --source, --pilot
+    let parsed_ir = contracts_cli::cli::Cli::try_parse_from([
+        "contracts",
+        "--quiet",
+        "--output",
+        "build/ir-out.json",
+        "exec",
+        "ir",
+        "--pilot",
+        "gate",
+        "--source",
+        "src/sample.cpp",
+        "--function",
+        "slice_lookup",
+    ])
+    .unwrap();
+    if let contracts_cli::cli::Commands::Exec(ref eargs) = parsed_ir.command {
+        let argv =
+            contracts_cli::exec_cmd::build_delegated_exec_args(&parsed_ir, eargs, root).unwrap();
+        assert!(argv.contains(&"--quiet".to_string()));
+        assert!(argv.contains(&"/workspace/build/ir-out.json".to_string()));
+        assert!(argv.contains(&"/workspace/src/sample.cpp".to_string()));
+        assert!(argv.contains(&"--pilot".to_string()));
+        assert!(argv.contains(&"gate".to_string()));
+    } else {
+        panic!("expected Exec");
+    }
+
+    // 2. `exec x86` forwards --object & --output
+    let parsed_x86 = contracts_cli::cli::Cli::try_parse_from([
+        "contracts",
+        "--output",
+        "build/x86-out.json",
+        "exec",
+        "x86",
+        "--object",
+        "build/sample.o",
+        "--function",
+        "buf_append",
+    ])
+    .unwrap();
+    if let contracts_cli::cli::Commands::Exec(ref eargs) = parsed_x86.command {
+        let argv =
+            contracts_cli::exec_cmd::build_delegated_exec_args(&parsed_x86, eargs, root).unwrap();
+        assert!(argv.contains(&"/workspace/build/sample.o".to_string()));
+        assert!(argv.contains(&"/workspace/build/x86-out.json".to_string()));
+    } else {
+        panic!("expected Exec");
+    }
+
+    // 3. `exec matrix` forwards --spec, --incremental-spec, --eval-only
+    let parsed_mat = contracts_cli::cli::Cli::try_parse_from([
+        "contracts",
+        "exec",
+        "matrix",
+        "--spec",
+        "build/clean.json",
+        "--incremental-spec",
+        "build/inc.json",
+        "--eval-only",
+    ])
+    .unwrap();
+    if let contracts_cli::cli::Commands::Exec(ref eargs) = parsed_mat.command {
+        let argv =
+            contracts_cli::exec_cmd::build_delegated_exec_args(&parsed_mat, eargs, root).unwrap();
+        assert!(argv.contains(&"/workspace/build/clean.json".to_string()));
+        assert!(argv.contains(&"/workspace/build/inc.json".to_string()));
+        assert!(argv.contains(&"--eval-only".to_string()));
+    } else {
+        panic!("expected Exec");
+    }
+
+    // 4. `exec verify` forwards --receipt, --pilot, --expected-profile
+    let parsed_ver = contracts_cli::cli::Cli::try_parse_from([
+        "contracts",
+        "exec",
+        "verify",
+        "--receipt",
+        "build/receipt.json",
+        "--pilot",
+        "gate",
+        "--expected-profile",
+        "c++23-o3",
+    ])
+    .unwrap();
+    if let contracts_cli::cli::Commands::Exec(ref eargs) = parsed_ver.command {
+        let argv =
+            contracts_cli::exec_cmd::build_delegated_exec_args(&parsed_ver, eargs, root).unwrap();
+        assert!(argv.contains(&"/workspace/build/receipt.json".to_string()));
+        assert!(argv.contains(&"gate".to_string()));
+        assert!(argv.contains(&"c++23-o3".to_string()));
+    } else {
+        panic!("expected Exec");
+    }
+
+    // 5. Out-of-root --source / --object / --spec MUST FAIL CLOSED (NEVER silently dropped!)
+    let outside = TempDir::new().unwrap();
+    let outside_src = outside.path().join("outside.cpp");
+    fs::write(&outside_src, "int f() { return 0; }\n").unwrap();
+    let parsed_bad = contracts_cli::cli::Cli::try_parse_from([
+        "contracts",
+        "exec",
+        "ir",
+        "--source",
+        outside_src.to_str().unwrap(),
+    ])
+    .unwrap();
+    if let contracts_cli::cli::Commands::Exec(ref eargs) = parsed_bad.command {
+        let err = contracts_cli::exec_cmd::build_delegated_exec_args(&parsed_bad, eargs, root)
+            .unwrap_err();
+        assert!(
+            err.contains("outside repository root"),
+            "expected fail-closed outside-root error, got: {err}"
+        );
+    } else {
+        panic!("expected Exec");
     }
 }
