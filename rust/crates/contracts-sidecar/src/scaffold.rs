@@ -121,6 +121,23 @@ pub fn type_alias_name(cpp: &str) -> String {
     format!("type_{}", &hex[..16])
 }
 
+/// Sanitize an arbitrary UTF-8 ID suffix into a safe ASCII `[A-Za-z0-9_]` identifier
+/// fragment of at most `max_chars` characters, falling back to a SHA-256 hex prefix
+/// if no valid characters remain (preventing UTF-8 panics and C++ stub injection).
+fn sanitize_cpp_id_suffix(raw: &str, max_chars: usize) -> String {
+    let sanitized: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take(max_chars)
+        .collect();
+    if sanitized.is_empty() {
+        let hex = sha256_bytes(raw.as_bytes());
+        hex[..max_chars.min(hex.len())].to_string()
+    } else {
+        sanitized
+    }
+}
+
 fn is_valid_cpp_ident(s: &str) -> bool {
     !s.is_empty()
         && s.chars().enumerate().all(|(i, c)| {
@@ -359,7 +376,7 @@ fn generate_stub(entry: &Value) -> Result<(String, BTreeMap<String, String>), Si
             message: "function entry missing `id`".to_string(),
         })?;
     let suffix_id = id.rsplit(':').next().unwrap_or(id);
-    let short_id = &suffix_id[..suffix_id.len().min(20)];
+    let short_id = sanitize_cpp_id_suffix(suffix_id, 20);
     let fn_name = format!("contract_{short_id}");
     let exc_suffix = if UNCONDITIONAL_NOEXCEPT_SPECS.contains(&exc_spec) {
         " noexcept"
@@ -654,7 +671,7 @@ fn collect_inventory_variants(
         for variant in by_rec.values() {
             let sidecar_rel = format!("{}.contracts.hpp", variant.file);
             let group = planned.entry(sidecar_rel).or_default();
-            let short_id = &variant.id[..variant.id.len().min(20)];
+            let short_id = sanitize_cpp_id_suffix(&variant.id, 20);
             let mut payload = Map::new();
             payload.insert("cpp".to_string(), Value::String(variant.cpp.clone()));
             payload.insert("id".to_string(), Value::String(variant.id.clone()));
@@ -839,8 +856,17 @@ fn merge_existing_sidecar(
             alias_chunk.push_str(alias);
             alias_chunk.push_str(";\n");
         }
-        if let Some(pos) = updated.find("namespace cpp_contract_sidecars {\n") {
-            let insert_at = pos + "namespace cpp_contract_sidecars {\n".len();
+        if let Some(pos) = updated.find("namespace cpp_contract_sidecars {") {
+            let mut insert_at = pos + "namespace cpp_contract_sidecars {".len();
+            let bytes = updated.as_bytes();
+            if insert_at < bytes.len() && bytes[insert_at] == b'\r' {
+                insert_at += 1;
+            }
+            if insert_at < bytes.len() && bytes[insert_at] == b'\n' {
+                insert_at += 1;
+            } else {
+                alias_chunk.insert(0, '\n');
+            }
             updated.insert_str(insert_at, &alias_chunk);
         } else {
             updated.insert_str(0, &alias_chunk);
@@ -855,7 +881,7 @@ fn merge_existing_sidecar(
     if !additions.is_empty() {
         let insert_body = format!("\n{}\n", additions.join("\n\n"));
         if let Some(close_idx) = updated.rfind('}') {
-            let prefix = updated[..close_idx].trim_end_matches('\n');
+            let prefix = updated[..close_idx].trim_end_matches(['\r', '\n']);
             let suffix = &updated[close_idx..];
             updated = format!("{prefix}\n{insert_body}{suffix}");
             if !updated.ends_with('\n') {
@@ -925,6 +951,12 @@ pub fn scaffold_from_inventory_value(
                 return Err(SidecarError::Integrity {
                     path: orig_rel.to_string(),
                     message: "refusing symlinked adjacent source file during scaffolding".to_string(),
+                });
+            }
+            if !om.file_type().is_file() {
+                return Err(SidecarError::Integrity {
+                    path: orig_rel.to_string(),
+                    message: "adjacent source path exists but is not a regular file".to_string(),
                 });
             }
         }

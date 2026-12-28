@@ -142,6 +142,25 @@ pub fn parse_include_directives(text: &str) -> Vec<IncludeDirective> {
             }
         }
 
+        // C++14 numeric digit separator (e.g. `1'000`, `0xFF'FF`, `0b10'10`),
+        // excluding `u8'a'` UTF-8 character literals.
+        if ch == b'\'' {
+            let is_u8_char_prefix = i >= 2
+                && bytes[i - 2] == b'u'
+                && bytes[i - 1] == b'8'
+                && (i == 2 || !(bytes[i - 3].is_ascii_alphanumeric() || bytes[i - 3] == b'_'));
+            if !is_u8_char_prefix
+                && i > 0
+                && i + 1 < n
+                && bytes[i - 1].is_ascii_hexdigit()
+                && bytes[i + 1].is_ascii_hexdigit()
+            {
+                at_line_start = false;
+                i += 1;
+                continue;
+            }
+        }
+
         // String or char literal
         if ch == b'"' || ch == b'\'' {
             let quote = ch;
@@ -150,6 +169,7 @@ pub fn parse_include_directives(text: &str) -> Vec<IncludeDirective> {
             while i < n {
                 if bytes[i] == b'\n' {
                     line += 1;
+                    at_line_start = true;
                     i += 1;
                     break;
                 }
@@ -347,9 +367,22 @@ fn resolve_include_target(
                 } else {
                     format!("{cleaned}/{target}")
                 };
-                if let Some(norm) = normalize_posix_relpath(&candidate_raw) {
-                    if candidate_exists_or_symlink(repo_root, &norm) {
-                        return Ok(Some(norm));
+                match normalize_posix_relpath(&candidate_raw) {
+                    Some(norm) => {
+                        if candidate_exists_or_symlink(repo_root, &norm) {
+                            return Ok(Some(norm));
+                        }
+                    }
+                    None => {
+                        if target.contains("..") {
+                            return Err(SidecarError::Integrity {
+                                path: current_relpath.to_string(),
+                                message: format!(
+                                    "#include \"{target}\" at line {} escapes repository root via include_dir `{inc_dir}`",
+                                    directive.line
+                                ),
+                            });
+                        }
                     }
                 }
             }

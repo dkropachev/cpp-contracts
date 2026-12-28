@@ -275,24 +275,29 @@ fn walk_dir_fail_closed(
             message: format!("failed to stat entry: {e}"),
         })?;
         if child_meta.file_type().is_symlink() {
-            // Check whether it is a symlinked directory or a symlinked sidecar file.
-            // To remain fail-closed like `collect_seastar_sidecar_inventory`, reject
-            // symlinked directories (including broken symlinks to dirs) and symlinked sidecars!
+            // Fail closed on symlinked sidecars, symlinked directories, and broken/looping symlinks!
             if name.ends_with(".contracts.hpp") {
                 return Err(SidecarError::Integrity {
                     path: child_rel,
                     message: "refusing symlinked sidecar file".to_string(),
                 });
             }
-            // If a symlink points to a directory (or is a symlinked subdir), refuse it!
-            let is_dir_target = fs::metadata(&child_path)
-                .map(|m| m.is_dir())
-                .unwrap_or(false);
-            if is_dir_target {
-                return Err(SidecarError::Integrity {
-                    path: child_rel,
-                    message: "refusing symlinked directory".to_string(),
-                });
+            match fs::metadata(&child_path) {
+                Ok(target_meta) if target_meta.is_dir() => {
+                    return Err(SidecarError::Integrity {
+                        path: child_rel,
+                        message: "refusing symlinked directory".to_string(),
+                    });
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    return Err(SidecarError::Integrity {
+                        path: child_rel,
+                        message: format!(
+                            "refusing broken or unresolvable symlink under source root: {e}"
+                        ),
+                    });
+                }
             }
             continue;
         }

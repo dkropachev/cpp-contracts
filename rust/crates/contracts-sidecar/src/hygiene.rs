@@ -28,7 +28,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use crate::error::SidecarError;
-use crate::parser::{ClauseKind, SidecarFile, TargetBlock, TypeBlock};
+use crate::parser::{find_param_list_parens, ClauseKind, SidecarFile, TargetBlock, TypeBlock};
 
 /// Diagnostic severity level (aligned with SARIF v2.1.0 `level`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -370,12 +370,99 @@ fn extract_bare_calls(expr: &str) -> Vec<(String, usize)> {
 }
 
 fn extract_signature_params(sig: &str) -> &str {
-    if let (Some(open), Some(close)) = (sig.find('('), sig.rfind(')')) {
-        if open < close {
-            return &sig[open + 1..close];
+    match find_param_list_parens(sig) {
+        Some((open, close)) if open < close => &sig[open + 1..close],
+        _ => "",
+    }
+}
+
+/// Repeatedly strip whitespace and a single outer pair of matching balanced parentheses.
+fn strip_outer_balanced_parens(mut expr: &str) -> &str {
+    loop {
+        expr = expr.trim();
+        let bytes = expr.as_bytes();
+        if bytes.len() >= 2 && bytes[0] == b'(' && bytes[bytes.len() - 1] == b')' {
+            let mut depth = 0usize;
+            let mut wraps_entire = true;
+            for (idx, &b) in bytes.iter().enumerate() {
+                match b {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 && idx + 1 < bytes.len() {
+                            wraps_entire = false;
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if wraps_entire && depth == 0 {
+                expr = &expr[1..bytes.len() - 1];
+                continue;
+            }
+        }
+        return expr;
+    }
+}
+
+/// Split a comma-separated `//@ modifies` clause at top-level commas (outside `(...)` and `[...]`).
+fn split_modifies_targets(expr: &str) -> Vec<&str> {
+    let mut targets = Vec::new();
+    let bytes = expr.as_bytes();
+    let mut start = 0usize;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    for (idx, &b) in bytes.iter().enumerate() {
+        match b {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b',' if paren == 0 && bracket == 0 => {
+                let piece = expr[start..idx].trim();
+                if !piece.is_empty() {
+                    targets.push(piece);
+                }
+                start = idx + 1;
+            }
+            _ => {}
         }
     }
-    ""
+    let tail = expr[start..].trim();
+    if !tail.is_empty() {
+        targets.push(tail);
+    }
+    targets
+}
+
+/// Return `true` iff any target inside a `//@ modifies` clause mutates `self`
+/// (e.g. `self`, `self._x`, `self->x`, `other, self`, `*self`, `(*self).x`).
+fn modifies_clause_targets_self(expr: &str) -> bool {
+    for raw_target in split_modifies_targets(expr) {
+        let mut s = raw_target;
+        loop {
+            let trimmed = strip_outer_balanced_parens(s);
+            let stripped = trimmed
+                .trim_start_matches(|c: char| c == '*' || c == '&' || c.is_whitespace());
+            if stripped == s {
+                s = stripped;
+                break;
+            }
+            s = stripped;
+        }
+        if s == "self"
+            || s.starts_with("self.")
+            || s.starts_with("self->")
+            || s.starts_with("self[")
+            || s.starts_with("(*self).")
+            || s.starts_with("(*self)->")
+            || s.starts_with("(*self)[")
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn signature_has_callable_param(sig: &str) -> bool {
@@ -675,12 +762,14 @@ pub fn lint_sidecar(
             }
         }
 
-        // 3. `ensures true` on non-CTAD ready targets.
+        // 3. `ensures true` on non-CTAD ready targets (including duplicate `ensures true` and `ensures (true)`).
         let is_ctad = tgt.selector.contains("<deduction guide");
         if tgt.status == AnnotationStatus::Ready
             && !is_ctad
-            && ensures.len() == 1
-            && ensures[0].text.trim() == "true"
+            && !ensures.is_empty()
+            && ensures
+                .iter()
+                .all(|e| strip_outer_balanced_parens(&e.text) == "true")
         {
             diags.push(LintDiagnostic {
                 severity: LintSeverity::Error,
@@ -696,7 +785,12 @@ pub fn lint_sidecar(
             });
         }
 
-        let (is_ctor, is_dtor, owner_prefix) = classify_ctor_dtor(&tgt.qualified_name);
+        let (raw_is_ctor, is_dtor, owner_prefix) = classify_ctor_dtor(&tgt.qualified_name);
+        // Guard against namespace-named free functions (`namespace foo { int foo(int); }`)
+        // or static methods sharing the enclosing type's name.
+        let is_ctor = raw_is_ctor
+            && !tgt.bind.qualifiers.is_static
+            && (tgt.stub.return_type == "void" || tgt.stub.return_type.is_empty());
 
         // 4. Constructor //@ requires MUST NOT reference uninitialized `self`.
         if is_ctor {
@@ -789,17 +883,17 @@ pub fn lint_sidecar(
             }
         }
 
-        // 7. `const` member stubs MUST NOT declare `//@ modifies self` (or `self.*`).
+        // 7. `const` member stubs MUST NOT declare `//@ modifies self` (or `self.*`, `*self`, `other, self`).
         let stub_self_is_const = tgt
             .stub
             .params
             .first()
             .map(|p| p.name == "self" && p.is_const)
             .unwrap_or(false);
-        if tgt.bind.qualifiers.is_const || stub_self_is_const {
+        if tgt.bind.qualifiers.is_const || tgt.stub.is_const_member || stub_self_is_const {
             for m in &modifies {
                 let mt = m.text.trim();
-                if mt == "self" || mt.starts_with("self.") || mt.starts_with("self->") {
+                if modifies_clause_targets_self(mt) {
                     diags.push(LintDiagnostic {
                         severity: LintSeverity::Error,
                         rule_id: "hygiene/const-modifies-self".to_string(),
@@ -821,7 +915,8 @@ pub fn lint_sidecar(
             modifies.len() == 1 && modifies[0].text.trim() == "nothing";
         if modifies_is_nothing {
             let param_section = extract_signature_params(&tgt.bind.canonical_signature);
-            let has_ptr_ref_in_sig = param_section.contains("*&");
+            let has_ptr_ref_in_sig =
+                param_section.contains("*&") || param_section.contains("* &");
             let has_ptr_ref_in_stub = tgt.stub.params.iter().any(|p| {
                 let resolved = alias_map
                     .get(p.raw_type.as_str())
@@ -844,7 +939,10 @@ pub fn lint_sidecar(
                 });
             }
 
-            if is_ctor {
+            // Skip unreachable/deleted move constructors (`//@ requires false`)!
+            let is_unreachable_deleted = requires.len() == 1
+                && strip_outer_balanced_parens(&requires[0].text) == "false";
+            if is_ctor && !is_unreachable_deleted {
                 let has_rvalue_in_sig = param_section.contains("&&");
                 let has_rvalue_in_stub = tgt.stub.params.iter().any(|p| {
                     if p.name == "self" {

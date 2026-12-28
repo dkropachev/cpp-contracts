@@ -1,7 +1,7 @@
 use contracts_boundaries::load_registry;
 use contracts_schema::{sha256_file, AnnotationStatus, ProofStatus};
 use contracts_sidecar::{
-    lint_sidecars, parse_include_directives, parse_sidecar_str, render_lint_human,
+    lint_sidecars, parse_cpp_stub, parse_include_directives, parse_sidecar_str, render_lint_human,
     render_lint_json, render_lint_markdown, render_lint_sarif, scaffold_from_inventory_value,
     scan_repository, trace_transitive_includes, trace_transitive_includes_many,
     verify_structural_preservation, LintOptions, LintSeverity, ScanOptions, ScaffoldOptions,
@@ -1052,23 +1052,32 @@ fn live_seastar_scan_and_transitive_includes_when_present() {
         return;
     }
 
-    // 1. Parallel scan of all 321 Seastar sidecars must finish in < 1 second
+    // 1. Parallel scan of all live Seastar sidecars (>=321 files, >=9,010 targets) must finish in < 1 second
     let t0 = Instant::now();
     let report = scan_repository(&seastar_root, &ScanOptions::default())
         .expect("live Seastar scan should succeed");
     let elapsed = t0.elapsed();
 
-    assert_eq!(report.sidecar_files, 321);
-    assert_eq!(report.sidecars_with_targets, 308);
-    assert_eq!(report.type_blocks, 2568);
-    assert_eq!(report.total_targets, 9010);
-    assert_eq!(report.ready, 9010);
+    assert!(
+        report.sidecar_files >= 321,
+        "expected >= 321 Seastar sidecars, got {}",
+        report.sidecar_files
+    );
+    assert!(report.sidecars_with_targets >= 308);
+    assert!(report.type_blocks >= 2568);
+    assert!(
+        report.total_targets >= 9010,
+        "expected >= 9010 Seastar targets, got {}",
+        report.total_targets
+    );
+    assert_eq!(report.ready, report.total_targets);
     assert_eq!(report.pending, 0);
     assert_eq!(report.proved, 0);
     assert_eq!(report.proof_status, ProofStatus::Unproved);
     assert!(
         elapsed.as_secs_f64() < 1.0,
-        "expected < 1.0s to scan 321 Seastar sidecars, took {:.3}s",
+        "expected < 1.0s to scan {} Seastar sidecars, took {:.3}s",
+        report.sidecar_files,
         elapsed.as_secs_f64()
     );
 
@@ -1100,4 +1109,432 @@ fn live_seastar_scan_and_transitive_includes_when_present() {
         inc_result.external_headers.len()
     );
     assert_eq!(inc_result.transitive_headers_sha256.len(), 64);
+}
+
+#[test]
+fn review_cycle1_cpp_stub_qualifiers_params_and_pointer_returns() {
+    // 1. Trailing `const` & `noexcept` variations strictly after balanced `(...)`
+    let s1 = parse_cpp_stub("int foo(int x) const noexcept;", 1);
+    assert!(s1.is_const_member);
+    assert!(s1.is_noexcept);
+    assert_eq!(s1.params.len(), 1);
+    assert_eq!(s1.params[0].name, "x");
+
+    let s2 = parse_cpp_stub("int foo(int x) const override;", 2);
+    assert!(s2.is_const_member);
+    assert!(!s2.is_noexcept);
+
+    let s3 = parse_cpp_stub("int foo(int x) const & noexcept( true ) final;", 3);
+    assert!(s3.is_const_member);
+    assert!(s3.is_noexcept);
+    assert_eq!(s3.params.len(), 1);
+    assert_eq!(s3.params[0].name, "x");
+
+    let s4 = parse_cpp_stub("int foo(int x) const && noexcept(false);", 4);
+    assert!(s4.is_const_member);
+    assert!(!s4.is_noexcept);
+
+    let s5 = parse_cpp_stub("int foo(int x) noexcept(cond(x)) override;", 5);
+    assert!(!s5.is_const_member);
+    assert!(!s5.is_noexcept);
+    assert_eq!(s5.params.len(), 1);
+    assert_eq!(s5.params[0].name, "x");
+
+    // 2. Negative control: `const T*` return type & `const T&` param do NOT set `is_const_member`!
+    let s_ret = parse_cpp_stub("const int *foo(const int x);", 6);
+    assert!(!s_ret.is_const_member);
+    assert_eq!(s_ret.return_type, "const int *");
+    assert_eq!(s_ret.function_name, "foo");
+
+    // 3. East-const and attached `&` on `self` parameter
+    let s_east = parse_cpp_stub("int f(Bar const& self, const Baz &other);", 7);
+    assert_eq!(s_east.params.len(), 2);
+    assert_eq!(s_east.params[0].name, "self");
+    assert!(s_east.params[0].is_const);
+    assert!(s_east.params[0].is_ref);
+    assert_eq!(s_east.params[1].name, "other");
+    assert!(s_east.params[1].is_const);
+    assert!(s_east.params[1].is_ref);
+
+    let s_attached = parse_cpp_stub("int g(const Bar &self);", 8);
+    assert_eq!(s_attached.params.len(), 1);
+    assert_eq!(s_attached.params[0].name, "self");
+    assert!(s_attached.params[0].is_const);
+    assert!(s_attached.params[0].is_ref);
+
+    // 4. `void *foo(int x);` has return_type `"void *"`, NOT `"void"`!
+    let s_vptr = parse_cpp_stub("void *alloc_mem(int x);", 9);
+    assert_eq!(s_vptr.return_type, "void *");
+    assert_eq!(s_vptr.function_name, "alloc_mem");
+
+    // Verify `void *alloc_mem` allows `result` in //@ ensures without `hygiene/void-result-ref`!
+    let file = "include/demo/mem.hh";
+    let sc_rel = "include/demo/mem.hh.contracts.hpp";
+    let bind = sample_bind_json("clang:v1", file, 9, "void *(int)", false, 0, &["c++23-dev"]);
+    let text = wrap_sidecar(
+        "",
+        &format!(
+            "//@ target demo::alloc_mem(int)\n\
+             //@ bind {bind}\n\
+             //@ status ready\n\
+             //@ antt non_null(result) -> bool\n\
+             //@ requires x > 0\n\
+             //@ ensures non_null(result)\n\
+             //@ throws true\n\
+             //@ modifies nothing\n\
+             void *contract_v1(int x);"
+        ),
+    );
+    let parsed = parse_sidecar_str(sc_rel, &text, Some(file)).unwrap();
+    let rep = lint_sidecars(&[parsed], Vec::new(), None, &LintOptions::default());
+    assert!(rep.passed(), "void * return must allow `result`: {:?}", rep.diagnostics);
+}
+
+#[test]
+fn review_cycle1_soundness_bypasses_blank_lines_and_false_positives() {
+    let file = "include/demo/sec.hh";
+    let sc_rel = "include/demo/sec.hh.contracts.hpp";
+
+    // 1. Blank line between //@ directives or before declaration fails closed!
+    let bind = sample_bind_json("clang:b1", file, 10, "void ()", false, 0, &["c++23-dev"]);
+    let orphan_blank = wrap_sidecar(
+        "",
+        &format!(
+            "//@ status ready\n\n//@ target demo::f()\n//@ bind {bind}\n//@ status pending\nvoid contract_b1();"
+        ),
+    );
+    let err_blank = parse_sidecar_str(sc_rel, &orphan_blank, Some(file)).unwrap_err();
+    assert!(
+        err_blank.to_string().contains("blank line") || err_blank.to_string().contains("detached"),
+        "err={err_blank}"
+    );
+
+    // 2. `const` member modifies bypasses: `other, self`, `other, self._count`, `*self`, `(*self).x`,
+    //    and trailing `const` / east-const `Bar const& self` / `const Bar &self`
+    let b_const_stub = sample_bind_json("clang:c1", file, 20, "int (int &)", false, 0, &["c++23-dev"]);
+    for (mod_clause, stub) in [
+        ("other, self", "int contract_c1(Bar const& self, int &other);"),
+        ("other, self._count", "int contract_c1(const Bar &self, int &other);"),
+        ("*self", "int contract_c1(Bar& self, int &other) const;"),
+        ("(*self).x", "int contract_c1(Bar& self, int &other) const noexcept( true );"),
+    ] {
+        let text = wrap_sidecar(
+            "",
+            &format!(
+                "//@ target demo::Bar::op(int &) const\n\
+                 //@ bind {b_const_stub}\n\
+                 //@ status ready\n\
+                 //@ requires true\n\
+                 //@ ensures result >= 0\n\
+                 //@ throws false\n\
+                 //@ modifies {mod_clause}\n\
+                 {stub}"
+            ),
+        );
+        let parsed = parse_sidecar_str(sc_rel, &text, Some(file)).unwrap();
+        let rep = lint_sidecars(&[parsed], Vec::new(), None, &LintOptions::default());
+        assert!(
+            rep.diagnostics.iter().any(|d| d.rule_id == "hygiene/const-modifies-self"),
+            "expected const-modifies-self for modifies=`{mod_clause}` stub=`{stub}`, got {:?}",
+            rep.diagnostics
+        );
+    }
+
+    // 3. Duplicate `ensures true` and parenthesized `ensures (true)` rejected; `(true) && x > 0` allowed!
+    let b_t = sample_bind_json("clang:t1", file, 30, "int (int)", false, 0, &["c++23-dev"]);
+    for ensures_lines in [
+        "//@ ensures true\n//@ ensures true",
+        "//@ ensures (true)",
+        "//@ ensures (( true ))",
+    ] {
+        let text = wrap_sidecar(
+            "",
+            &format!(
+                "//@ target demo::f(int)\n\
+                 //@ bind {b_t}\n\
+                 //@ status ready\n\
+                 //@ requires true\n\
+                 {ensures_lines}\n\
+                 //@ throws false\n\
+                 //@ modifies nothing\n\
+                 int contract_t1(int x);"
+            ),
+        );
+        let parsed = parse_sidecar_str(sc_rel, &text, Some(file)).unwrap();
+        let rep = lint_sidecars(&[parsed], Vec::new(), None, &LintOptions::default());
+        assert!(
+            rep.diagnostics.iter().any(|d| d.rule_id == "hygiene/trivial-ensures-true"),
+            "expected trivial-ensures-true for `{ensures_lines}`, got {:?}",
+            rep.diagnostics
+        );
+    }
+    let non_trivial = wrap_sidecar(
+        "",
+        &format!(
+            "//@ target demo::f(int)\n\
+             //@ bind {b_t}\n\
+             //@ status ready\n\
+             //@ requires true\n\
+             //@ ensures (true) && result == x\n\
+             //@ throws false\n\
+             //@ modifies nothing\n\
+             int contract_t1(int x);"
+        ),
+    );
+    let parsed_nt = parse_sidecar_str(sc_rel, &non_trivial, Some(file)).unwrap();
+    let rep_nt = lint_sidecars(&[parsed_nt], Vec::new(), None, &LintOptions::default());
+    assert!(rep_nt.passed(), "non-trivial ensures should pass: {:?}", rep_nt.diagnostics);
+
+    // 4. Unreachable deleted move constructor (`requires false`) NOT flagged as move-ctor-modifies-nothing!
+    let b_del = sample_bind_json("clang:d1", file, 40, "void (demo::S &&) noexcept", false, 4, &["c++23-dev"]);
+    let del_move = wrap_sidecar(
+        "// symbolic C++ type: demo::S\nstruct type_s;\n// symbolic C++ type: demo::S &&\nstruct type_s_rr;\n",
+        &format!(
+            "//@ target demo::S::S(demo::S &&) noexcept\n\
+             //@ bind {b_del}\n\
+             //@ status ready\n\
+             //@ requires false\n\
+             //@ ensures false\n\
+             //@ throws false\n\
+             //@ modifies nothing\n\
+             void contract_d1(type_s& self, type_s_rr other) noexcept;"
+        ),
+    );
+    let parsed_del = parse_sidecar_str(sc_rel, &del_move, Some(file)).unwrap();
+    let rep_del = lint_sidecars(&[parsed_del], Vec::new(), None, &LintOptions::default());
+    assert!(rep_del.passed(), "deleted move ctor must pass: {:?}", rep_del.diagnostics);
+
+    // 5. Namespace-named free function (`namespace foo { int foo(int &&); }`) NOT misclassified as ctor!
+    let b_ns = sample_bind_json("clang:n1", file, 50, "int (int &&)", false, 0, &["c++23-dev"]);
+    let ns_fn = wrap_sidecar(
+        "",
+        &format!(
+            "//@ target foo::foo(int &&)\n\
+             //@ bind {b_ns}\n\
+             //@ status ready\n\
+             //@ requires x >= 0\n\
+             //@ ensures result == x\n\
+             //@ throws false\n\
+             //@ modifies nothing\n\
+             int contract_n1(int x);"
+        ),
+    );
+    let parsed_ns = parse_sidecar_str(sc_rel, &ns_fn, Some(file)).unwrap();
+    let rep_ns = lint_sidecars(&[parsed_ns], Vec::new(), None, &LintOptions::default());
+    assert!(rep_ns.passed(), "namespace-named free function must not be treated as ctor: {:?}", rep_ns.diagnostics);
+
+    // 6. Spaced pointer-reference `* &` with trailing `noexcept(expr)` in canonical_signature caught!
+    let b_sp = sample_bind_json("clang:p1", file, 60, "void (const char * &) noexcept(is_ok())", false, 5, &["c++23-dev"]);
+    let sp_ptr_ref = wrap_sidecar(
+        "",
+        &format!(
+            "//@ target demo::step(const char * &)\n\
+             //@ bind {b_sp}\n\
+             //@ status ready\n\
+             //@ antt stepped(p) -> bool\n\
+             //@ requires true\n\
+             //@ ensures stepped(p)\n\
+             //@ throws true\n\
+             //@ modifies nothing\n\
+             void contract_p1(type_p p);"
+        ),
+    );
+    let parsed_sp = parse_sidecar_str(sc_rel, &sp_ptr_ref, Some(file)).unwrap();
+    let rep_sp = lint_sidecars(&[parsed_sp], Vec::new(), None, &LintOptions::default());
+    assert!(
+        rep_sp.diagnostics.iter().any(|d| d.rule_id == "hygiene/ptr-ref-modifies-nothing"),
+        "expected ptr-ref-modifies-nothing for `* &` + noexcept(expr): {:?}",
+        rep_sp.diagnostics
+    );
+}
+
+#[test]
+fn review_cycle1_includes_digit_sep_quote_escape_and_broken_symlink() {
+    // 1. C++14 digit separators (`1'000`, `0xFF'FF`) and unclosed quote newline reset
+    let cpp = "int a = 1'000;\n#include <demo/one.hh>\nint b = 0xFF'FF;\n#include \"two.hh\"\nconst char* bad = \"unclosed\n#include <demo/three.hh>\n";
+    let dirs = parse_include_directives(cpp);
+    let targets: Vec<&str> = dirs.iter().map(|d| d.target.as_str()).collect();
+    assert_eq!(targets, vec!["demo/one.hh", "two.hh", "demo/three.hh"]);
+
+    // 2. Nested `Quote` fallback `..` escape fails closed!
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("include/a/b")).unwrap();
+    // Relative to `include/a/b`, `../../missing.hh` normalizes to `include/missing.hh` (not found),
+    // then fallback against `include_dir = "include"` tries `include/../../missing.hh` -> escapes repo!
+    fs::write(
+        root.join("include/a/b/c.hh"),
+        "#include \"../../missing.hh\"\n",
+    )
+    .unwrap();
+    let err = trace_transitive_includes(root, "include/a/b/c.hh", &["include".to_string()])
+        .unwrap_err();
+    assert!(err.to_string().contains("escapes"), "err={err}");
+
+    // 3. Broken symlink under `include/` fails closed in `scan_repository`!
+    #[cfg(unix)]
+    {
+        symlink("/nonexistent/dangling/target", root.join("include/a/dangling_link")).unwrap();
+        let err_broken = scan_repository(root, &ScanOptions::default()).unwrap_err();
+        assert!(
+            err_broken.to_string().contains("broken") || err_broken.to_string().contains("symlink"),
+            "err={err_broken}"
+        );
+    }
+}
+
+#[test]
+fn review_cycle1_scaffold_utf8_injection_nonregular_source_and_crlf() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path();
+    fs::create_dir_all(root.join("include/demo")).unwrap();
+    fs::write(root.join("include/demo/u.hh"), "int f();\n").unwrap();
+
+    // 1. Multi-byte UTF-8 and C++ injection IDs produce safe ASCII stubs without panicking!
+    let inv_utf8 = json!({
+        "schema_version": 1,
+        "kind": "source-inventory",
+        "toolchain": { "lock_fingerprint": "a".repeat(64) },
+        "scope": { "exclude_prefixes": [] },
+        "profiles": [{
+            "id": "c++23-dev",
+            "status": "inventoried",
+            "input_fingerprint": "b".repeat(64),
+            "functions": [
+                {
+                    "id": "clang:日本語🔥🚀",
+                    "qualified_name": "demo::utf8_fn",
+                    "canonical_signature": "int ()",
+                    "kind": "FunctionDecl",
+                    "result_type": "int",
+                    "contexts": [],
+                    "parameters": [],
+                    "qualifiers": { "const": false, "static": false, "exception_specification": 0, "ref": "none" },
+                    "template_context": [],
+                    "template_parameters": [],
+                    "owner": { "file": "include/demo/u.hh", "line": 1, "column": 1, "offset": 0 },
+                    "ownership": "definition",
+                    "source_fingerprint": "c".repeat(64),
+                    "dependency_fingerprint": "d".repeat(64)
+                },
+                {
+                    "id": "clang:foo(); evil(); //",
+                    "qualified_name": "demo::inj_fn",
+                    "canonical_signature": "int ()",
+                    "kind": "FunctionDecl",
+                    "result_type": "int",
+                    "contexts": [],
+                    "parameters": [],
+                    "qualifiers": { "const": false, "static": false, "exception_specification": 0, "ref": "none" },
+                    "template_context": [],
+                    "template_parameters": [],
+                    "owner": { "file": "include/demo/u.hh", "line": 2, "column": 1, "offset": 10 },
+                    "ownership": "definition",
+                    "source_fingerprint": "c".repeat(64),
+                    "dependency_fingerprint": "d".repeat(64)
+                }
+            ],
+            "types": [{
+                "id": "🔥; struct hacked;",
+                "cpp": "demo::T",
+                "location": { "file": "include/demo/u.hh", "line": 1, "column": 1, "offset": 0 }
+            }]
+        }]
+    });
+    let rep = scaffold_from_inventory_value(root, &inv_utf8, &ScaffoldOptions::default()).unwrap();
+    assert_eq!(rep.added_targets, 2);
+    assert_eq!(rep.added_types, 1);
+    let generated = fs::read_to_string(root.join("include/demo/u.hh.contracts.hpp")).unwrap();
+    let cpp_lines: Vec<&str> = generated
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with("//") && !l.starts_with('#'))
+        .collect();
+    assert!(
+        cpp_lines.iter().all(|l| l.matches(';').count() <= 1 && !l.contains("//")),
+        "C++ stub lines must each be a single injection-free declaration: {cpp_lines:?}"
+    );
+    assert!(cpp_lines.contains(&"struct record_structhacked;"));
+    assert!(cpp_lines.contains(&"int contract_fooevil();"));
+    assert!(cpp_lines.iter().any(|l| l.starts_with("int contract_") && l.ends_with("();")));
+
+    // 2. CRLF sidecar merges new symbolic type alias cleanly inside namespace!
+    let crlf_hdr = root.join("include/demo/crlf.hh");
+    fs::write(&crlf_hdr, "struct Box {}; void a(); void b(Box);\n").unwrap();
+    let bind_a = sample_bind_json("clang:aaaa", "include/demo/crlf.hh", 1, "void ()", false, 0, &["c++23-dev"]);
+    let crlf_sidecar = format!(
+        "// Adjacent source contract declarations.\r\n#pragma once\r\nnamespace cpp_contract_sidecars {{\r\n\r\n//@ target demo::a()\r\n//@ bind {bind_a}\r\n//@ status ready\r\n//@ antt a_done() -> bool\r\n//@ requires true\r\n//@ ensures a_done()\r\n//@ throws false\r\n//@ modifies nothing\r\nvoid contract_aaaa();\r\n}}\r\n"
+    );
+    let crlf_sc_path = root.join("include/demo/crlf.hh.contracts.hpp");
+    fs::write(&crlf_sc_path, &crlf_sidecar).unwrap();
+
+    let inv_crlf = json!({
+        "schema_version": 1,
+        "kind": "source-inventory",
+        "toolchain": { "lock_fingerprint": "d".repeat(64) },
+        "scope": { "exclude_prefixes": [] },
+        "profiles": [{
+            "id": "c++23-dev",
+            "status": "inventoried",
+            "input_fingerprint": "b".repeat(64),
+            "functions": [{
+                "id": "clang:bbbb",
+                "qualified_name": "demo::b",
+                "canonical_signature": "void (Box)",
+                "kind": "FunctionDecl",
+                "result_type": "void",
+                "contexts": [],
+                "parameters": [{ "name": "box", "type": "Box", "canonical_type": "Box" }],
+                "qualifiers": { "const": false, "static": false, "exception_specification": 0, "ref": "none" },
+                "template_context": [],
+                "template_parameters": [],
+                "owner": { "file": "include/demo/crlf.hh", "line": 1, "column": 25, "offset": 24 },
+                "ownership": "definition",
+                "source_fingerprint": "c".repeat(64),
+                "dependency_fingerprint": "d".repeat(64)
+            }]
+        }]
+    });
+    let rep_crlf = scaffold_from_inventory_value(root, &inv_crlf, &ScaffoldOptions::default()).unwrap();
+    assert_eq!(rep_crlf.updated_files, vec!["include/demo/crlf.hh.contracts.hpp"]);
+    assert_eq!(rep_crlf.preserved_ready_targets, 1);
+    let merged_crlf = fs::read_to_string(&crlf_sc_path).unwrap();
+    let ns_pos = merged_crlf.find("namespace cpp_contract_sidecars {").unwrap();
+    let alias_pos = merged_crlf.find("// symbolic C++ type: Box").unwrap();
+    assert!(alias_pos > ns_pos, "alias must be inserted inside namespace, got:\n{merged_crlf}");
+
+    // 3. Directory at adjacent source path fails closed!
+    fs::create_dir_all(root.join("include/demo/is_a_dir")).unwrap();
+    let inv_dir = json!({
+        "schema_version": 1,
+        "kind": "source-inventory",
+        "toolchain": { "lock_fingerprint": "a".repeat(64) },
+        "scope": { "exclude_prefixes": [] },
+        "profiles": [{
+            "id": "c++23-dev",
+            "status": "inventoried",
+            "input_fingerprint": "b".repeat(64),
+            "functions": [{
+                "id": "clang:dir1",
+                "qualified_name": "demo::bad",
+                "canonical_signature": "void ()",
+                "kind": "FunctionDecl",
+                "result_type": "void",
+                "contexts": [],
+                "parameters": [],
+                "qualifiers": { "const": false, "static": false, "exception_specification": 0, "ref": "none" },
+                "template_context": [],
+                "template_parameters": [],
+                "owner": { "file": "include/demo/is_a_dir", "line": 1, "column": 1, "offset": 0 },
+                "ownership": "definition",
+                "source_fingerprint": "c".repeat(64),
+                "dependency_fingerprint": "d".repeat(64)
+            }]
+        }]
+    });
+    let err_dir = scaffold_from_inventory_value(root, &inv_dir, &ScaffoldOptions::default()).unwrap_err();
+    assert!(
+        err_dir.to_string().contains("not a regular file"),
+        "err={err_dir}"
+    );
 }

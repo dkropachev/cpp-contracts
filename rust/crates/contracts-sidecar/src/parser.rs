@@ -163,6 +163,7 @@ pub struct CppStub {
     pub return_type: String,
     pub function_name: String,
     pub params: Vec<StubParam>,
+    pub is_const_member: bool,
     pub is_noexcept: bool,
     pub line: usize,
 }
@@ -601,6 +602,142 @@ fn parse_model_syntax(raw: &str, file: &str, line: usize) -> Result<(), SidecarE
     }
 }
 
+/// Find the `(open_paren, close_paren)` byte offsets of a function parameter list,
+/// skipping `operator()` and nested `<...>` templates, and matching balanced parentheses.
+pub fn find_param_list_parens(input: &str) -> Option<(usize, usize)> {
+    let bytes = input.as_bytes();
+    let search_start = op_call_regex().find(input).map(|m| m.end()).unwrap_or(0);
+
+    let mut angle = 0usize;
+    let mut open_idx = None;
+    let mut i = search_start;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => angle += 1,
+            b'>' => angle = angle.saturating_sub(1),
+            b'(' if angle == 0 => {
+                open_idx = Some(i);
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+
+    let open = open_idx?;
+    let mut depth = 1usize;
+    let mut p = open + 1;
+    while p < bytes.len() && depth > 0 {
+        match bytes[p] {
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some((open, p));
+                }
+            }
+            _ => {}
+        }
+        p += 1;
+    }
+    None
+}
+
+/// Parse trailing function qualifiers strictly after the parameter list's closing `)`.
+/// Returns `(is_const_member, is_unconditional_noexcept)`.
+fn parse_trailing_qualifiers(tail: &str) -> (bool, bool) {
+    let bytes = tail.as_bytes();
+    let n = bytes.len();
+    let mut i = 0usize;
+    let mut is_const_member = false;
+    let mut is_noexcept = false;
+
+    while i < n {
+        let ch = bytes[i];
+        // Skip parenthesized expressions at top level (e.g. `requires(...)` or unexpected parens)
+        if ch == b'(' {
+            let mut depth = 1usize;
+            i += 1;
+            while i < n && depth > 0 {
+                match bytes[i] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    _ => {}
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if ch.is_ascii_alphabetic() || ch == b'_' {
+            let start = i;
+            while i < n && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            let tok = &tail[start..i];
+            if tok == "const" {
+                is_const_member = true;
+            } else if tok == "noexcept" {
+                let mut j = i;
+                while j < n && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < n && bytes[j] == b'(' {
+                    let arg_start = j + 1;
+                    let mut depth = 1usize;
+                    let mut p = arg_start;
+                    while p < n && depth > 0 {
+                        match bytes[p] {
+                            b'(' => depth += 1,
+                            b')' => depth -= 1,
+                            _ => {}
+                        }
+                        p += 1;
+                    }
+                    if depth == 0 {
+                        let inner = tail[arg_start..p - 1].trim();
+                        if inner == "true" {
+                            is_noexcept = true;
+                        }
+                        i = p;
+                        continue;
+                    }
+                } else {
+                    is_noexcept = true;
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+
+    (is_const_member, is_noexcept)
+}
+
+fn split_head_return_and_name(head: &str) -> (String, String) {
+    let trimmed = head.trim();
+    match trimmed.rfind(char::is_whitespace) {
+        Some(ws) => {
+            let mut ret = trimmed[..ws].trim().to_string();
+            let mut name = trimmed[ws..].trim();
+            // Move C-style attached `*`/`&` from function name onto return type
+            // (e.g. `void *foo` -> return_type="void *", function_name="foo").
+            let ptr_prefix_len = name
+                .bytes()
+                .take_while(|b| *b == b'*' || *b == b'&')
+                .count();
+            if ptr_prefix_len > 0 && ptr_prefix_len < name.len() {
+                if !ret.is_empty() && !ret.ends_with('*') && !ret.ends_with('&') {
+                    ret.push(' ');
+                }
+                ret.push_str(&name[..ptr_prefix_len]);
+                name = &name[ptr_prefix_len..];
+            }
+            (ret, name.to_string())
+        }
+        None => (String::new(), trimmed.to_string()),
+    }
+}
+
 /// Parse a C++ declaration stub such as
 /// `void contract_0938de3bb0289cbfe080(const type_0d947bc1096bd65c& self) noexcept;`
 /// or `struct record_10039ebaf1e7d11faa7e;`.
@@ -608,46 +745,36 @@ pub fn parse_cpp_stub(declaration: &str, line: usize) -> CppStub {
     let trimmed = declaration.trim();
     let without_semi = trimmed.strip_suffix(';').unwrap_or(trimmed).trim();
 
-    let is_noexcept = without_semi.ends_with("noexcept")
-        || without_semi.ends_with("noexcept(true)");
-
-    if let Some(open_paren) = without_semi.find('(') {
-        if let Some(close_paren) = without_semi.rfind(')') {
-            let head = without_semi[..open_paren].trim();
-            let params_str = without_semi[open_paren + 1..close_paren].trim();
-            let (return_type, function_name) = match head.rfind(char::is_whitespace) {
-                Some(ws) => (head[..ws].trim().to_string(), head[ws..].trim().to_string()),
-                None => (String::new(), head.to_string()),
-            };
-            let params = split_top_level_comma(params_str)
-                .into_iter()
-                .filter(|p| !p.is_empty())
-                .map(|p| parse_stub_param(&p))
-                .collect();
-            return CppStub {
-                declaration: trimmed.to_string(),
-                return_type,
-                function_name,
-                params,
-                is_noexcept,
-                line,
-            };
-        }
+    if let Some((open_paren, close_paren)) = find_param_list_parens(without_semi) {
+        let head = without_semi[..open_paren].trim();
+        let params_str = without_semi[open_paren + 1..close_paren].trim();
+        let tail = without_semi[close_paren + 1..].trim();
+        let (return_type, function_name) = split_head_return_and_name(head);
+        let (is_const_member, is_noexcept) = parse_trailing_qualifiers(tail);
+        let params = split_top_level_comma(params_str)
+            .into_iter()
+            .filter(|p| !p.is_empty())
+            .map(|p| parse_stub_param(&p))
+            .collect();
+        return CppStub {
+            declaration: trimmed.to_string(),
+            return_type,
+            function_name,
+            params,
+            is_const_member,
+            is_noexcept,
+            line,
+        };
     }
 
     // Non-function stub (e.g. `struct record_...;`)
-    let (return_type, function_name) = match without_semi.rfind(char::is_whitespace) {
-        Some(ws) => (
-            without_semi[..ws].trim().to_string(),
-            without_semi[ws..].trim().to_string(),
-        ),
-        None => (String::new(), without_semi.to_string()),
-    };
+    let (return_type, function_name) = split_head_return_and_name(without_semi);
     CppStub {
         declaration: trimmed.to_string(),
         return_type,
         function_name,
         params: Vec::new(),
+        is_const_member: false,
         is_noexcept: false,
         line,
     }
@@ -689,27 +816,91 @@ fn split_top_level_comma(input: &str) -> Vec<String> {
     parts
 }
 
+fn is_cpp_type_keyword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "const"
+            | "volatile"
+            | "unsigned"
+            | "signed"
+            | "long"
+            | "short"
+            | "int"
+            | "char"
+            | "void"
+            | "bool"
+            | "float"
+            | "double"
+            | "auto"
+            | "struct"
+            | "class"
+            | "enum"
+            | "union"
+    )
+}
+
+fn type_is_const_qualified(raw_type: &str) -> bool {
+    // Strip trailing reference qualifiers (`&`, `&&`) and whitespace, then check
+    // both west-const (`const Bar`) and east-const (`Bar const`).
+    let stripped = raw_type.trim_end().trim_end_matches('&').trim();
+    if stripped == "const"
+        || stripped.starts_with("const ")
+        || stripped.starts_with("const\t")
+        || stripped.ends_with(" const")
+        || stripped.ends_with("\tconst")
+    {
+        return true;
+    }
+    // Handle `Bar const` after `>` (e.g. `Foo<int>const`)
+    if let Some(prefix) = stripped.strip_suffix("const") {
+        if prefix.ends_with('>') || prefix.ends_with('*') {
+            return true;
+        }
+    }
+    false
+}
+
 fn parse_stub_param(param: &str) -> StubParam {
     let trimmed = param.trim();
-    match trimmed.rfind(char::is_whitespace) {
-        Some(ws) => {
-            let raw_type = trimmed[..ws].trim().to_string();
-            let name = trimmed[ws..].trim().to_string();
-            let is_const = raw_type.starts_with("const ");
-            let is_ref = raw_type.ends_with('&');
-            StubParam {
-                raw_type,
-                name,
-                is_const,
-                is_ref,
-            }
+    let bytes = trimmed.as_bytes();
+
+    // Scan trailing identifier characters to separate type (including attached `*`/`&`)
+    // from parameter name (e.g. `const Bar &self`, `Bar const& self`, `int x`).
+    let mut ident_start = bytes.len();
+    while ident_start > 0
+        && (bytes[ident_start - 1].is_ascii_alphanumeric() || bytes[ident_start - 1] == b'_')
+    {
+        ident_start -= 1;
+    }
+
+    let tail_ident = &trimmed[ident_start..];
+    let before_ident = trimmed[..ident_start].trim();
+
+    let has_valid_name = !before_ident.is_empty()
+        && !tail_ident.is_empty()
+        && (tail_ident.as_bytes()[0].is_ascii_alphabetic() || tail_ident.as_bytes()[0] == b'_')
+        && !is_cpp_type_keyword(tail_ident);
+
+    if has_valid_name {
+        let raw_type = before_ident.to_string();
+        let is_const = type_is_const_qualified(&raw_type);
+        let is_ref = raw_type.trim_end().ends_with('&');
+        StubParam {
+            raw_type,
+            name: tail_ident.to_string(),
+            is_const,
+            is_ref,
         }
-        None => StubParam {
-            raw_type: trimmed.to_string(),
+    } else {
+        let raw_type = trimmed.to_string();
+        let is_const = type_is_const_qualified(&raw_type);
+        let is_ref = raw_type.trim_end().ends_with('&');
+        StubParam {
+            raw_type,
             name: String::new(),
-            is_const: false,
-            is_ref: trimmed.ends_with('&'),
-        },
+            is_const,
+            is_ref,
+        }
     }
 }
 
@@ -823,7 +1014,18 @@ pub fn parse_sidecar_str(
             continue;
         }
 
-        if !cur_annotations.is_empty() && !line.trim().is_empty() {
+        if !cur_annotations.is_empty() {
+            if line.trim().is_empty() {
+                let first = &cur_annotations[0];
+                return Err(parse_err(
+                    relpath,
+                    first.line,
+                    format!(
+                        "detached annotation block separated by blank line before declaration (`//@ {}`)",
+                        first.text
+                    ),
+                ));
+            }
             let start_line = idx + 1;
             let mut decl = line.trim().to_string();
             cur_raw_lines.push(line.to_string());
@@ -1682,10 +1884,15 @@ pub fn verify_monotonic_preservation(
     check_subset("//@ bind directive", &b.bind_lines, &a.bind_lines)?;
     check_subset("C++ stub line", &b.non_comment_lines, &a.non_comment_lines)?;
 
-    // Also verify every pre-existing `ready` block appears byte-exact in `after`.
+    // Also verify every pre-existing `ready` block appears verbatim in `after`
+    // (normalizing CRLF so CRLF files whose lines were preserved untouched match `raw_text`).
     let parsed_before = parse_sidecar_str(relpath, before, None)?;
+    let after_normalized = after.replace("\r\n", "\n");
     for tgt in &parsed_before.target_blocks {
-        if tgt.status == AnnotationStatus::Ready && !after.contains(&tgt.raw_text) {
+        if tgt.status == AnnotationStatus::Ready
+            && !after.contains(&tgt.raw_text)
+            && !after_normalized.contains(&tgt.raw_text)
+        {
             return Err(SidecarError::Preservation {
                 message: format!(
                     "{relpath}: existing ready target `{}` was not preserved byte-exact",
