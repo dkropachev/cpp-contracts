@@ -761,12 +761,17 @@ def decode_function_bytes(
     if not raw_bytes:
         raise DecodeError("empty function machine code bytes", offset=0)
 
-    declared = set(declared_features) | {"x86-64"}
     cur = _ByteCursor(raw_bytes, 0)
     raw_insns: list[DecodedInstruction] = []
     while cur.remaining() > 0:
         raw_insns.append(_decode_one(cur))
 
+    return _bind_instructions(raw_bytes, raw_insns, relocations, declared_features)
+
+
+def _bind_instructions(raw_bytes, raw_insns, relocations, declared_features):
+    """Validate instruction boundaries, relocations and CPU requirements after decoding."""
+    declared = set(declared_features) | {"x86-64"}
     # Attach relocations to exact instruction spans [offset, next_offset)
     attached_ids: set[int] = set()
     insns: list[DecodedInstruction] = []
