@@ -81,6 +81,7 @@ impl BudgetThresholds {
         }
         if let Some(ms) = cfg.max_warm_elapsed_ms {
             out.max_warm_elapsed_ms = ms as f64;
+            out.max_incremental_elapsed_ms = ms as f64;
         }
         if let Some(kib) = cfg.max_peak_memory_kib {
             out.max_peak_memory_kib = kib;

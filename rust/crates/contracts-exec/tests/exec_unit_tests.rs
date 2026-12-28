@@ -1296,3 +1296,39 @@ entry:
     )
     .is_err());
 }
+
+#[test]
+fn llvm_parser_handles_multiline_landingpad_and_resume_and_x86_decodes_sse2_moves() {
+    // 1. Multi-line `landingpad` + `catch ptr null` + `resume` terminator from Clang `-fexceptions`
+    let ir = r#"
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+target triple = "x86_64-unknown-linux-gnu"
+
+define void @eh_test() personality ptr @__gxx_personality_v0 {
+entry:
+  invoke void @callee()
+          to label %ok unwind label %lpad
+ok:
+  ret void
+lpad:
+  %lp = landingpad { ptr, i32 }
+          cleanup
+          catch ptr null
+  resume { ptr, i32 } %lp
+}
+"#;
+    let m = parse_llvm_ir(ir).expect("valid EH LLVM IR");
+    let (_, viols) = extract_llvm_memory_events(&m, "eh_test").expect("mem event extraction");
+    assert!(viols.is_empty(), "expected 0 unmodeled EH violations, got {viols:?}");
+
+    // 2. Baseline SSE2 zeroing + 128-bit moves emitted by `clang++ -O2`:
+    //    `0F 57 C0` (xorps xmm0, xmm0), `0F 11 07` (movups [rdi], xmm0),
+    //    `0F 29 04 24` (movaps [rsp], xmm0), `C3` (ret)
+    let code: &[u8] = &[0x0F, 0x57, 0xC0, 0x0F, 0x11, 0x07, 0x0F, 0x29, 0x04, 0x24, 0xC3];
+    let feats = vec!["x86-64".to_string(), "sse2".to_string()];
+    let dec = decode_x86_64_function(code, &[], &feats, false).expect("decode SSE2");
+    assert!(dec.unadvertised_features.is_empty());
+    let mnems: Vec<&str> = dec.instructions.iter().map(|i| i.mnemonic.as_str()).collect();
+    assert_eq!(mnems, vec!["xorps", "movups", "movaps", "ret"]);
+    assert!(dec.required_features.contains(&"sse2".to_string()));
+}

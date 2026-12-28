@@ -198,6 +198,10 @@ pub enum InstOperands {
         ty: String,
         cleanup: bool,
     },
+    Resume {
+        ty: String,
+        value: String,
+    },
     Ret {
         ty: Option<String>,
         value: Option<String>,
@@ -1487,6 +1491,21 @@ fn parse_instruction(raw_inst: &str) -> LlvmInstruction {
         };
     }
 
+    // 19b. resume (C++ exception unwind rethrow terminator)
+    if opcode == "resume" {
+        let rest = body_no_meta.strip_prefix("resume").unwrap_or("").trim();
+        if let Ok((ty, value)) = split_type_and_value(rest) {
+            return LlvmInstruction {
+                opcode: "resume".to_string(),
+                dest: None,
+                flags: Vec::new(),
+                operands: InstOperands::Resume { ty, value },
+                metadata,
+                raw: line.to_string(),
+            };
+        }
+    }
+
     // 20. ret
     if opcode == "ret" {
         let rest = body_no_meta.strip_prefix("ret").unwrap_or("").trim();
@@ -1778,6 +1797,20 @@ pub fn parse_llvm_ir(text: &str) -> Result<LlvmModule, ExecError> {
                         stmt.push(' ');
                         stmt.push_str(cont);
                         if cont.contains("unwind label") {
+                            break;
+                        }
+                    }
+                } else if stmt.contains("landingpad ") {
+                    while i < lines.len() {
+                        let peek = strip_comment(lines[i]).trim();
+                        if peek == "cleanup"
+                            || peek.starts_with("catch ")
+                            || peek.starts_with("filter ")
+                        {
+                            i += 1;
+                            stmt.push(' ');
+                            stmt.push_str(peek);
+                        } else {
                             break;
                         }
                     }

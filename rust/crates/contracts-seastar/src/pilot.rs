@@ -41,11 +41,13 @@ pub const CLANG_COMPILER_BOUNDARY_ID: &str = "compiler/ordinary-clang-seastar-ex
 /// Explicit codegen representation label (never misrepresenting Clang as a proved Rattle backend).
 pub const CLANG_CODEGEN_REPRESENTATION: &str = "clang-cpp23-explicit-boundary";
 
-/// Default profiles supported by Seastar's `align` and `gate` executable pilots.
+/// All 6 declared profiles supported by Seastar's `align` and `gate` executable pilots.
 pub const PILOT_PROFILES: &[&str] = &[
     "c++23-dev",
+    "c++23-debug",
     "c++23-release",
     "c++26-dev",
+    "c++26-debug",
     "c++26-release",
 ];
 
@@ -102,6 +104,7 @@ pub struct SeastarPilotSpec {
     pub header_relpath: &'static str,
     pub sidecar_relpath: &'static str,
     pub harness_name: &'static str,
+    pub extra_harnesses: &'static [&'static str],
     pub profiles: &'static [&'static str],
     pub cxx_flags: &'static [&'static str],
     pub runtime_boundary_hooks: &'static [&'static str],
@@ -186,6 +189,7 @@ pub const ALIGN_PILOT_SPEC: SeastarPilotSpec = SeastarPilotSpec {
     header_relpath: "include/seastar/core/align.hh",
     sidecar_relpath: "include/seastar/core/align.hh.contracts.hpp",
     harness_name: "align-harness.cc",
+    extra_harnesses: &[],
     profiles: PILOT_PROFILES,
     cxx_flags: &["-fno-exceptions"],
     runtime_boundary_hooks: &[CLANG_COMPILER_BOUNDARY_ID],
@@ -200,6 +204,7 @@ pub const GATE_PILOT_SPEC: SeastarPilotSpec = SeastarPilotSpec {
     header_relpath: "include/seastar/core/gate.hh",
     sidecar_relpath: "include/seastar/core/gate.hh.contracts.hpp",
     harness_name: "gate-harness.cc",
+    extra_harnesses: &["gate-runtime-hooks.cc"],
     profiles: PILOT_PROFILES,
     cxx_flags: &["-fexceptions", "-DSEASTAR_SCHEDULING_GROUPS_COUNT=16"],
     runtime_boundary_hooks: &[
@@ -473,7 +478,11 @@ pub fn build_seastar_pilot_config(
         work_dir: work_dir.to_path_buf(),
         clang_bin,
         cxx_flags: spec.cxx_flags.iter().map(|s| (*s).to_string()).collect(),
-        extra_sources: Vec::new(),
+        extra_sources: spec
+            .extra_harnesses
+            .iter()
+            .map(|h| PathBuf::from(format!("harnesses/{h}")))
+            .collect(),
         include_dirs,
         runtime_boundary_hooks: spec
             .runtime_boundary_hooks
@@ -553,9 +562,12 @@ pub fn prepare_seastar_pilot_workspace(
         )?;
     }
 
-    // Stage embedded harness and all 28 constructively audited `.antt` models + `GateDrain.rt`.
+    // Stage embedded harness(es) and all 28 constructively audited `.antt` models + `GateDrain.rt`.
     let harnesses_dir = workspace_dir.join("harnesses");
     let _ = stage_harness(spec.harness_name, &harnesses_dir, seastar_root)?;
+    for extra in spec.extra_harnesses {
+        let _ = stage_harness(extra, &harnesses_dir, seastar_root)?;
+    }
     let models_dir = workspace_dir.join("antt");
     let _ = stage_seastar_models(&models_dir)?;
 

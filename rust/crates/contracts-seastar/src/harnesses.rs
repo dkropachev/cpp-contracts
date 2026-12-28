@@ -40,7 +40,7 @@ pub struct EmbeddedCppAsset {
     pub content: &'static str,
 }
 
-/// All 6 embedded Seastar C++ executable-pilot harnesses.
+/// All 7 embedded Seastar C++ executable-pilot harnesses (including explicit runtime boundary hooks).
 pub static SEASTAR_HARNESSES: &[EmbeddedCppAsset] = &[
     EmbeddedCppAsset {
         name: "align-harness.cc",
@@ -71,6 +71,12 @@ pub static SEASTAR_HARNESSES: &[EmbeddedCppAsset] = &[
         category: EmbeddedAssetCategory::Harness,
         pinned_sha256: "8fb8c46e38a385e9f873e32c77cb4696a5adbab5278912a5f49fa799aad5b00b",
         content: include_str!("../harnesses/gate-rollover.cc"),
+    },
+    EmbeddedCppAsset {
+        name: "gate-runtime-hooks.cc",
+        category: EmbeddedAssetCategory::Harness,
+        pinned_sha256: "2e241f5afb517b6e5c05d40fd7b0fcc49274b0965d746016f5f90e545ee8e9b8",
+        content: include_str!("../harnesses/gate-runtime-hooks.cc"),
     },
     EmbeddedCppAsset {
         name: "gate.cpp",

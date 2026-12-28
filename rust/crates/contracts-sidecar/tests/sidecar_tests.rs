@@ -1538,3 +1538,28 @@ fn review_cycle1_scaffold_utf8_injection_nonregular_source_and_crlf() {
         "err={err_dir}"
     );
 }
+
+#[test]
+fn qualified_name_preserves_anonymous_namespace_and_nested_lambdas() {
+    use contracts_sidecar::qualified_name_from_selector;
+    assert_eq!(
+        qualified_name_from_selector("(anonymous)::malloc(unsigned long) noexcept"),
+        "(anonymous)::malloc"
+    );
+    assert_eq!(
+        qualified_name_from_selector(
+            "(anonymous)::operator delete(void *, std::align_val_t, const std::nothrow_t &) noexcept"
+        ),
+        "(anonymous)::operator delete"
+    );
+    assert_eq!(
+        qualified_name_from_selector(
+            "seastar::foo(int)::(lambda at include/seastar/core/gate.hh:358:62)::operator()(int) const"
+        ),
+        "seastar::foo(int)::(lambda at include/seastar/core/gate.hh:358:62)::operator()"
+    );
+    assert_eq!(
+        qualified_name_from_selector("seastar::gate::try_enter() noexcept"),
+        "seastar::gate::try_enter"
+    );
+}

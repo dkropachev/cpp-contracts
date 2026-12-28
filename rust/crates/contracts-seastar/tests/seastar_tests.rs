@@ -45,7 +45,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-const LIVE_SEASTAR_ROOT: &str = "/extra/dkropachev/seastar-contracts-migration";
+const DEFAULT_LOCAL_SEASTAR_ROOT: &str = "/extra/dkropachev/seastar-contracts-migration";
 
 #[derive(Debug, Parser)]
 struct TestCliHarness {
@@ -54,29 +54,34 @@ struct TestCliHarness {
 }
 
 fn live_seastar_root() -> Option<PathBuf> {
-    if let Some(env_root) = std::env::var_os("SEASTAR_ROOT") {
-        let p = PathBuf::from(env_root);
+    if let Ok(env_root) = std::env::var("SEASTAR_ROOT") {
+        let p = PathBuf::from(&env_root);
         assert!(
             p.is_dir(),
-            "SEASTAR_ROOT is set but not a directory: `{}`",
-            p.display()
+            "SEASTAR_ROOT was explicitly set to `{env_root}` but directory does not exist"
         );
         return Some(p);
     }
-    let p = PathBuf::from(LIVE_SEASTAR_ROOT);
+    let p = PathBuf::from(DEFAULT_LOCAL_SEASTAR_ROOT);
     if p.is_dir() {
-        return Some(p);
+        Some(p)
+    } else if std::env::var("SEASTAR_REQUIRE_LIVE").ok().as_deref() == Some("1") {
+        panic!("SEASTAR_REQUIRE_LIVE=1 but live Seastar checkout missing at `{DEFAULT_LOCAL_SEASTAR_ROOT}`");
+    } else {
+        None
     }
-    if std::env::var("SEASTAR_REQUIRE_LIVE").as_deref() == Ok("1") {
-        panic!("SEASTAR_REQUIRE_LIVE=1 set, but live Seastar checkout not found at `{LIVE_SEASTAR_ROOT}`");
-    }
-    None
 }
 
-fn synthetic_include_seastar_root(base: &Path) -> PathBuf {
-    let root = base.join("seastar-include-root");
-    fs::create_dir_all(root.join("include/seastar/core")).unwrap();
-    root
+macro_rules! require_live_seastar {
+    () => {
+        match live_seastar_root() {
+            Some(p) => p,
+            None => {
+                eprintln!("skipping live Seastar integration test (no local checkout; set SEASTAR_ROOT to run)");
+                return;
+            }
+        }
+    };
 }
 
 // ============================================================================
@@ -138,27 +143,29 @@ fn constructive_auditor_rejects_injected_axiom_or_hole() {
 #[test]
 fn embedded_harnesses_and_fixtures_verify_and_stage_with_seastar_include() {
     let digests = verify_embedded_harnesses_and_fixtures().expect("all hashes verified");
-    assert_eq!(SEASTAR_HARNESSES.len(), 6);
+    assert_eq!(SEASTAR_HARNESSES.len(), 7);
     assert_eq!(SEASTAR_CORE_FIXTURES.len(), 8);
     assert_eq!(SEASTAR_FIXTURE_METADATA.len(), 2);
-    assert_eq!(digests.len(), 16);
+    assert_eq!(digests.len(), 17);
 
     assert!(find_harness("align-harness.cc").is_some());
     assert!(find_harness("gate-harness.cc").is_some());
+    assert!(find_harness("gate-runtime-hooks.cc").is_some());
     assert!(find_core_fixture("deferred.cc").is_some());
     assert!(find_core_fixture("deferred.cc.contracts.hpp").is_some());
 
     let tmp = TempDir::new().unwrap();
-    let seastar = synthetic_include_seastar_root(tmp.path());
+    let fake_seastar = tmp.path().join("seastar");
+    fs::create_dir_all(fake_seastar.join("include")).unwrap();
 
-    let staged_h = stage_all_harnesses(&tmp.path().join("harnesses"), &seastar).unwrap();
-    assert_eq!(staged_h.staged_files.len(), 6);
+    let staged_h = stage_all_harnesses(&tmp.path().join("harnesses"), &fake_seastar).unwrap();
+    assert_eq!(staged_h.staged_files.len(), 7);
     assert_eq!(
         staged_h.include_flag,
-        format!("-I{}", seastar.join("include").display())
+        format!("-I{}", fake_seastar.join("include").display())
     );
 
-    let staged_f = stage_core_suite_fixtures(&tmp.path().join("fixtures"), &seastar).unwrap();
+    let staged_f = stage_core_suite_fixtures(&tmp.path().join("fixtures"), &fake_seastar).unwrap();
     assert_eq!(staged_f.staged_files.len(), 10);
     assert!(staged_f.dest_dir.join("deferred.cc.contracts.hpp").is_file());
 }
@@ -166,15 +173,16 @@ fn embedded_harnesses_and_fixtures_verify_and_stage_with_seastar_include() {
 #[test]
 fn staging_harnesses_rejects_unknown_name_and_symlinked_include() {
     let tmp = TempDir::new().unwrap();
-    let seastar = synthetic_include_seastar_root(tmp.path());
+    let real_seastar = tmp.path().join("real-seastar");
+    fs::create_dir_all(real_seastar.join("include")).unwrap();
     assert!(
-        contracts_seastar::stage_harness("nonexistent.cc", &tmp.path().join("out"), &seastar)
+        contracts_seastar::stage_harness("nonexistent.cc", &tmp.path().join("out"), &real_seastar)
             .is_err()
     );
 
     let fake_root = tmp.path().join("fake-seastar");
     fs::create_dir_all(&fake_root).unwrap();
-    symlink(seastar.join("include"), fake_root.join("include")).unwrap();
+    symlink(real_seastar.join("include"), fake_root.join("include")).unwrap();
     assert!(stage_all_harnesses(&tmp.path().join("h"), &fake_root).is_err());
 }
 
@@ -185,7 +193,8 @@ fn staging_harnesses_rejects_unknown_name_and_symlinked_include() {
 #[test]
 fn pilot_configs_enforce_per_pilot_cxx_flags_and_runtime_boundary_hooks() {
     let tmp = TempDir::new().unwrap();
-    let seastar = synthetic_include_seastar_root(tmp.path());
+    let seastar = tmp.path().join("seastar");
+    fs::create_dir_all(seastar.join("include")).unwrap();
 
     let align_cfg = build_seastar_pilot_config(
         &seastar,
@@ -199,39 +208,46 @@ fn pilot_configs_enforce_per_pilot_cxx_flags_and_runtime_boundary_hooks() {
     .unwrap();
     assert_eq!(align_cfg.pilot_name, "align");
     assert_eq!(align_cfg.cxx_flags, vec!["-fno-exceptions"]);
+    assert!(align_cfg.extra_sources.is_empty());
     assert!(align_cfg
         .runtime_boundary_hooks
         .contains(&CLANG_COMPILER_BOUNDARY_ID.to_string()));
     assert_eq!(align_cfg.include_dirs, vec![seastar.join("include")]);
 
-    let gate_cfg = build_seastar_pilot_config(
-        &seastar,
-        SeastarPilotKind::Gate,
-        "c++26-release",
-        tmp.path(),
-        None,
-        Vec::new(),
-        true,
-    )
-    .unwrap();
-    assert_eq!(gate_cfg.pilot_name, "gate");
-    assert_eq!(
-        gate_cfg.cxx_flags,
-        vec!["-fexceptions", "-DSEASTAR_SCHEDULING_GROUPS_COUNT=16"]
-    );
-    assert!(gate_cfg.runtime_boundary_hooks.len() >= 4);
-    assert!(gate_cfg
-        .runtime_boundary_hooks
-        .contains(&CLANG_COMPILER_BOUNDARY_ID.to_string()));
-    assert!(gate_cfg
-        .runtime_boundary_hooks
-        .contains(&"ffi/glibc-libstdcxx-runtime".to_string()));
+    for prof in SEASTAR_DECLARED_PROFILES {
+        let gate_cfg = build_seastar_pilot_config(
+            &seastar,
+            SeastarPilotKind::Gate,
+            prof,
+            tmp.path(),
+            None,
+            Vec::new(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(gate_cfg.pilot_name, "gate");
+        assert_eq!(
+            gate_cfg.cxx_flags,
+            vec!["-fexceptions", "-DSEASTAR_SCHEDULING_GROUPS_COUNT=16"]
+        );
+        assert_eq!(
+            gate_cfg.extra_sources,
+            vec![PathBuf::from("harnesses/gate-runtime-hooks.cc")]
+        );
+        assert!(gate_cfg.runtime_boundary_hooks.len() >= 4);
+        assert!(gate_cfg
+            .runtime_boundary_hooks
+            .contains(&CLANG_COMPILER_BOUNDARY_ID.to_string()));
+        assert!(gate_cfg
+            .runtime_boundary_hooks
+            .contains(&"ffi/glibc-libstdcxx-runtime".to_string()));
+    }
 
     // Unlisted profile fails closed.
     assert!(build_seastar_pilot_config(
         &seastar,
         SeastarPilotKind::Gate,
-        "c++23-debug",
+        "c++20-dev",
         tmp.path(),
         None,
         Vec::new(),
@@ -242,9 +258,7 @@ fn pilot_configs_enforce_per_pilot_cxx_flags_and_runtime_boundary_hooks() {
 
 #[test]
 fn live_seastar_pilot_anchors_and_workspace_staging_for_align_and_gate() {
-    let Some(seastar) = live_seastar_root() else {
-        return;
-    };
+    let seastar = require_live_seastar!();
     let tmp = TempDir::new().unwrap();
 
     for (kind, expected_anchors) in [
@@ -408,6 +422,13 @@ fn build_synthetic_pilot_fixture(
     )
     .unwrap();
 
+    let mut extra_source_sha256s = BTreeMap::new();
+    for extra in spec.extra_harnesses {
+        let rel = format!("harnesses/{extra}");
+        let sha = sha256_file(&prepared.workspace_dir.join(&rel)).unwrap();
+        extra_source_sha256s.insert(rel, sha);
+    }
+
     let mut stage1 = PilotStage1Source {
         header_relpath: spec.header_relpath.to_string(),
         header_sha256: sha256_file(&mini_seastar.join(spec.header_relpath)).unwrap(),
@@ -420,7 +441,7 @@ fn build_synthetic_pilot_fixture(
                 .join(format!("harnesses/{}", spec.harness_name)),
         )
         .unwrap(),
-        extra_source_sha256s: BTreeMap::new(),
+        extra_source_sha256s,
         include_dirs: include_dirs_str,
         models_dir_relpath: "antt".to_string(),
         model_file_sha256s,
@@ -598,9 +619,7 @@ fn build_synthetic_pilot_fixture(
 
 #[test]
 fn pilot_10_axis_invalidation_and_219_non_promotion() {
-    let Some(seastar_src) = live_seastar_root() else {
-        return;
-    };
+    let seastar_src = require_live_seastar!();
     let (_tmp, mini_seastar, workspace, pilot_cfg, receipt) =
         build_synthetic_pilot_fixture(&seastar_src, SeastarPilotKind::Gate);
 
@@ -743,9 +762,7 @@ fn pilot_10_axis_invalidation_and_219_non_promotion() {
 
 #[test]
 fn live_seastar_core_suite_alignment_covers_all_7_areas_without_promoting_proofs() {
-    let Some(seastar) = live_seastar_root() else {
-        return;
-    };
+    let seastar = require_live_seastar!();
     let report = inspect_seastar_core_suite(&seastar).expect("core suite alignment passes");
 
     assert_eq!(report.status, ProofStatus::Unproved);
@@ -998,9 +1015,7 @@ fn declarative_7_area_suite_and_6_axis_invalidation() {
 
 #[test]
 fn live_seastar_coverage_policy_verifies_6_profiles_and_5_unlisted_headers() {
-    let Some(seastar) = live_seastar_root() else {
-        return;
-    };
+    let seastar = require_live_seastar!();
     let report = audit_seastar_coverage_policy(&seastar, None).expect("coverage policy passes");
 
     assert!(
@@ -1069,9 +1084,7 @@ fn six_profile_configuration_matrix_combines_cleanly() {
 
 #[test]
 fn cli_subcommands_parse_and_execute_against_live_seastar() {
-    let Some(seastar) = live_seastar_root() else {
-        return;
-    };
+    let seastar = require_live_seastar!();
 
     for argv in [
         vec!["seastar-test", "verify-assets", "--json"],
@@ -1095,9 +1108,7 @@ fn cli_subcommands_parse_and_execute_against_live_seastar() {
 
 #[test]
 fn live_seastar_thinned_overlay_invariants() {
-    let Some(seastar) = live_seastar_root() else {
-        return;
-    };
+    let seastar = require_live_seastar!();
 
     // 1. contracts.toml is valid, pins verifier.rev, has 6 profiles, zero axioms/holes.
     let cfg = load_config(&seastar.join("contracts.toml")).expect("valid contracts.toml");
@@ -1157,4 +1168,49 @@ fn live_seastar_thinned_overlay_invariants() {
         count
     }
     assert_eq!(count_py(&seastar.join("contracts")), 0);
+}
+
+#[test]
+fn seastar_domain_classification_and_new_cli_subcommands_parse() {
+    use contracts_seastar::classify_seastar_source_domain;
+    assert_eq!(
+        classify_seastar_source_domain("include/seastar/core/align.hh"),
+        VerificationDomain::Scalar
+    );
+    assert_eq!(
+        classify_seastar_source_domain("include/seastar/core/gate.hh"),
+        VerificationDomain::Interference
+    );
+    assert_eq!(
+        classify_seastar_source_domain("include/seastar/core/future.hh"),
+        VerificationDomain::AsyncFrameLifetime
+    );
+    assert_eq!(
+        classify_seastar_source_domain("include/seastar/http/httpd.hh"),
+        VerificationDomain::Boundary
+    );
+    assert_eq!(
+        classify_seastar_source_domain("include/seastar/json/json_elements.hh"),
+        VerificationDomain::Structured
+    );
+
+    // Verify new `verify` and `matrix` CLI subcommands parse cleanly.
+    assert!(TestCliHarness::try_parse_from([
+        "seastar-test",
+        "verify",
+        "--output",
+        "/tmp/out",
+        "--workers",
+        "4",
+        "--json"
+    ])
+    .is_ok());
+    assert!(TestCliHarness::try_parse_from([
+        "seastar-test",
+        "matrix",
+        "--output",
+        "/tmp/out",
+        "--json"
+    ])
+    .is_ok());
 }

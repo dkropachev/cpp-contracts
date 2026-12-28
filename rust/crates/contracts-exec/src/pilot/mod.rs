@@ -601,6 +601,7 @@ fn build_pilot_compiler_flags(
     repo_root: &Path,
     include_dirs: &[PathBuf],
     cxx_flags: &[String],
+    link_pie_executable: bool,
 ) -> Vec<String> {
     let mut flags = vec![
         format!("-std={std_str}"),
@@ -613,6 +614,12 @@ fn build_pilot_compiler_flags(
         .any(|f| f == "-fexceptions" || f == "-fcxx-exceptions");
     if !enables_exceptions {
         flags.push("-fno-exceptions".to_string());
+    }
+    let specifies_pic_mode = cxx_flags
+        .iter()
+        .any(|f| matches!(f.as_str(), "-fPIE" | "-fpie" | "-fPIC" | "-fpic" | "-fno-PIE" | "-fno-pie"));
+    if link_pie_executable && !specifies_pic_mode {
+        flags.push("-fPIE".to_string());
     }
     flags.push("-fcf-protection=none".to_string());
     flags.push(format!("-I{}", repo_root.display()));
@@ -799,6 +806,7 @@ pub fn run_configured_pilot(
         repo_root,
         &opts.include_dirs,
         &opts.cxx_flags,
+        opts.link_pie_executable,
     );
     let cxx_flags_sha256 =
         compute_cxx_flags_digest(&base_flags, &opts.cxx_flags, &include_dirs_str)?;
@@ -1078,14 +1086,26 @@ pub fn run_configured_pilot(
     let mut mem_ev_ir = 0usize;
     let mut mem_ev_x86 = 0usize;
 
+    let function_uses_coroutine_ir = |fn_ir: &crate::llvm_ir::LlvmFunction| -> bool {
+        fn_ir.all_instructions().any(|inst| match &inst.operands {
+            crate::llvm_ir::InstOperands::Call { callee, .. }
+            | crate::llvm_ir::InstOperands::Invoke { callee, .. } => {
+                callee.starts_with("llvm.coro.")
+            }
+            _ => false,
+        })
+    };
+
     for (ir_mod, obj_art) in std::iter::once((&llvm_module, &elf_obj))
         .chain(extra_llvm_modules.iter().zip(extra_elf_objs.iter()))
     {
         for (fname, fn_ir) in &ir_mod.functions {
-            let halo = analyze_halo_taint_escape(ir_mod, fn_ir, &defined_functions);
             halo_checked_functions.push(fname.clone());
-            if !halo.halo_safe {
-                halo_all_safe = false;
+            if function_uses_coroutine_ir(fn_ir) {
+                let halo = analyze_halo_taint_escape(ir_mod, fn_ir, &defined_functions);
+                if !halo.halo_safe {
+                    halo_all_safe = false;
+                }
             }
             let (evs, ir_viols) = extract_llvm_memory_events(ir_mod, fname).map_err(|e| {
                 ExecError::Pilot(format!(
@@ -1815,6 +1835,7 @@ pub fn verify_configured_pilot_receipt(
                 repo_root,
                 &expected_config.include_dirs,
                 &expected_config.cxx_flags,
+                expected_config.link_pie_executable,
             )
         });
     let mut report = verify_pilot_receipt(

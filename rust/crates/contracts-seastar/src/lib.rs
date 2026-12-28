@@ -11,8 +11,10 @@ pub mod coverage;
 pub mod error;
 pub mod harnesses;
 pub mod library;
+pub mod matrix;
 pub mod pilot;
 pub mod suite;
+pub mod verify;
 
 pub use coverage::{
     audit_seastar_coverage_policy, check_seastar_coverage_against_baseline,
@@ -35,6 +37,9 @@ pub use library::{
     EMBEDDED_SEASTAR_MANIFEST_JSON, EMBEDDED_SEASTAR_MODELS, SEASTAR_MANIFEST_KIND,
     SEASTAR_MANIFEST_SCHEMA_VERSION,
 };
+pub use matrix::{
+    run_seastar_executable_matrix, SeastarExecutableMatrixResult, SeastarMatrixPilotSummary,
+};
 pub use pilot::{
     assert_pilot_receipt_honesty, build_seastar_pilot_config, pilot_spec,
     prepare_seastar_pilot_workspace, run_seastar_pilot, verify_pilot_source_anchors,
@@ -49,4 +54,8 @@ pub use suite::{
     AreaSidecarSpec, CoreAnchorRecord, CoreAreaAlignmentRecord, CoreSidecarRecord,
     RetainedAnchorSpec, SeastarCoreAreaSpec, SeastarCoreSuiteAlignmentReport,
     CLEANUP_EXTERNAL_ASSUMPTIONS, CORE_ASYNC_AREAS, DEFER_HEADER_RELPATH, SEASTAR_CORE_AREAS,
+};
+pub use verify::{
+    classify_seastar_source_domain, run_seastar_full_verification, SeastarFullVerificationReport,
+    SeastarVerifyOptions, VerifiedDomainReceiptSummary, SEASTAR_VERIFIED_DOMAINS,
 };

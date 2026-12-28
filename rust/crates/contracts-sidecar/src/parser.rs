@@ -336,18 +336,69 @@ fn op_call_regex() -> &'static Regex {
     RE.get_or_init(|| Regex::new(r"\boperator\s*\(\s*\)").expect("valid operator() regex"))
 }
 
-/// Extract the qualified function name (everything before the parameter list `(...)`)
-/// from a `//@ target` selector, preserving `operator()` properly.
+/// Extract the qualified function name (everything before the final function parameter list `(...)`)
+/// from a `//@ target` selector, properly preserving `(anonymous)::`, `(lambda at ...)::`,
+/// enclosing function scopes `outer(int)::inner(...)`, and `operator()(...)`.
 pub fn qualified_name_from_selector(selector: &str) -> String {
     let stripped = selector.trim();
-    let search_start = op_call_regex()
-        .find(stripped)
-        .map(|m| m.end())
-        .unwrap_or(0);
-    match stripped[search_start..].find('(') {
-        Some(rel_idx) => stripped[..search_start + rel_idx].trim().to_string(),
-        None => stripped.to_string(),
+    if stripped.is_empty() {
+        return String::new();
     }
+    let bytes = stripped.as_bytes();
+    let mut i = 0usize;
+    let mut angle_depth = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'<' => {
+                // Skip template angle brackets except `operator<` / `operator<=` / `operator<<` / `operator<=>`
+                let prefix = stripped[..i].trim_end();
+                if !prefix.ends_with("operator") && !prefix.ends_with("operator<") {
+                    angle_depth += 1;
+                }
+                i += 1;
+            }
+            b'>' => {
+                angle_depth = angle_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'(' if angle_depth == 0 => {
+                // Find the matching closing `)` for this `(`.
+                let mut depth = 1usize;
+                let mut j = i + 1;
+                while j < bytes.len() && depth > 0 {
+                    match bytes[j] {
+                        b'(' => depth += 1,
+                        b')' => depth -= 1,
+                        _ => {}
+                    }
+                    j += 1;
+                }
+                if depth != 0 {
+                    break;
+                }
+                // Check whether this `(...)` is part of `operator()` followed by `(`
+                let before = stripped[..i].trim_end();
+                let is_op_call = before.ends_with("operator")
+                    && stripped[i + 1..j - 1].trim().is_empty()
+                    && stripped[j..].trim_start().starts_with('(');
+                // Check whether this `(...)` is part of a `::`-qualified scope prefix
+                // such as `(anonymous)::`, `(lambda at ...)::`, or `outer(int)::`.
+                let after = &stripped[j..];
+                if is_op_call || after.starts_with("::") {
+                    i = j;
+                    continue;
+                }
+                let qn = stripped[..i].trim();
+                return if qn.is_empty() {
+                    stripped.to_string()
+                } else {
+                    qn.to_string()
+                };
+            }
+            _ => i += 1,
+        }
+    }
+    stripped.to_string()
 }
 
 fn parse_err(file: &str, line: usize, message: impl Into<String>) -> SidecarError {

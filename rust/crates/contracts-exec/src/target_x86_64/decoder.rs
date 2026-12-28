@@ -31,6 +31,10 @@ pub const REGS_8_REX: [&str; 16] = [
     "r13b", "r14b", "r15b",
 ];
 pub const REGS_8_NOREX: [&str; 8] = ["al", "cl", "dl", "bl", "ah", "ch", "dh", "bh"];
+pub const REGS_XMM: [&str; 16] = [
+    "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", "xmm10",
+    "xmm11", "xmm12", "xmm13", "xmm14", "xmm15",
+];
 
 pub const COND_CODES: [&str; 16] = [
     "o", "no", "b", "ae", "e", "ne", "be", "a", "s", "ns", "p", "np", "l", "ge", "le", "g",
@@ -135,6 +139,12 @@ fn reg_op(idx: usize, bits: u8, has_rex: bool, offset: usize) -> Result<Operand,
             name: REGS_64[idx].to_string(),
             canonical: REGS_64[idx].to_string(),
             bits: 64,
+            high_byte: false,
+        }),
+        128 => Ok(Operand::Reg {
+            name: REGS_XMM[idx].to_string(),
+            canonical: REGS_XMM[idx].to_string(),
+            bits: 128,
             high_byte: false,
         }),
         32 => Ok(Operand::Reg {
@@ -564,6 +574,17 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
                 required_feature: None,
             });
         }
+        // `movdqu`: F3 0F 6F (xmm, xmm/m128), F3 0F 7F (xmm/m128, xmm)
+        if p_f3 && (op2 == 0x6F || op2 == 0x7F) {
+            let (reg, rm) = decode_modrm(cur, rex_r, rex_x, rex_b, has_rex, 128, 128, start)?;
+            let xmm = reg_op(reg, 128, has_rex, start)?;
+            let ops = if op2 == 0x6F {
+                vec![xmm, rm]
+            } else {
+                vec![rm, xmm]
+            };
+            return make("movdqu", ops, 128, None, "sse2", cur.pos);
+        }
         // Reject F2/F3 on ALL other 0x0F opcodes fail-closed!
         if p_f2 || p_f3 {
             return Err(ExecError::Decode {
@@ -673,6 +694,28 @@ fn decode_one(cur: &mut Cursor<'_>, allow_lock_and_fences: bool) -> Result<Decod
             let (reg, rm) = decode_modrm(cur, rex_r, rex_x, rex_b, has_rex, src_bits, src_bits, start)?;
             let dst = reg_op(reg, default_bits, has_rex, start)?;
             return make("movsx", vec![dst, rm], default_bits, None, "x86-64", cur.pos);
+        }
+        // Baseline SSE/SSE2 128-bit zeroing and moves emitted by `-O2` (gated on `sse2`):
+        // `movups`/`movupd` (0F 10/11), `movaps`/`movapd` (0F 28/29),
+        // `xorps`/`xorpd` (0F 57), `movdqa` (66 0F 6F/7F), `pxor` (66 0F EF).
+        let has_66 = p66 > 0;
+        if matches!(op2, 0x10 | 0x11 | 0x28 | 0x29 | 0x57)
+            || (has_66 && matches!(op2, 0x6F | 0x7F | 0xEF))
+        {
+            let (reg, rm) = decode_modrm(cur, rex_r, rex_x, rex_b, has_rex, 128, 128, start)?;
+            let xmm = reg_op(reg, 128, has_rex, start)?;
+            let (mnem, ops) = match op2 {
+                0x10 => (if has_66 { "movupd" } else { "movups" }, vec![xmm, rm]),
+                0x11 => (if has_66 { "movupd" } else { "movups" }, vec![rm, xmm]),
+                0x28 => (if has_66 { "movapd" } else { "movaps" }, vec![xmm, rm]),
+                0x29 => (if has_66 { "movapd" } else { "movaps" }, vec![rm, xmm]),
+                0x57 => (if has_66 { "xorpd" } else { "xorps" }, vec![xmm, rm]),
+                0x6F => ("movdqa", vec![xmm, rm]),
+                0x7F => ("movdqa", vec![rm, xmm]),
+                0xEF => ("pxor", vec![xmm, rm]),
+                _ => unreachable!(),
+            };
+            return make(mnem, ops, 128, None, "sse2", cur.pos);
         }
 
         return Err(ExecError::Decode {
