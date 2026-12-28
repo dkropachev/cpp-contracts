@@ -263,6 +263,8 @@ pub struct CoverageGateRequest {
     pub allow_dirty: bool,
     pub claimed_verdict: Option<ProofStatus>,
     pub budget_check: bool,
+    /// The second bundle came from a no-change rerun against the populated cache.
+    pub warm_replay: bool,
     pub budget_thresholds: Option<BudgetThresholds>,
     pub budget_evaluation: Option<BudgetEvaluation>,
 }
@@ -292,6 +294,7 @@ impl CoverageGateRequest {
             allow_dirty: false,
             claimed_verdict: None,
             budget_check: false,
+            warm_replay: false,
             budget_thresholds: None,
             budget_evaluation: None,
         }
@@ -1574,7 +1577,13 @@ pub fn evaluate_coverage_gate(req: &CoverageGateRequest) -> Result<CoverageGateR
 
     // 10. Budget evaluation (evaluated AFTER Phase 1 replay_bundle verification; fails closed if
     //     budget_check is requested without valid verified telemetry!).
-    let effective_budget = if let Some(ref explicit_budget) = req.budget_evaluation {
+    let effective_budget = if req.warm_replay {
+        Some(no_change_budget(
+            clean_manifest.as_ref().and_then(|m| m.telemetry.as_ref()),
+            inc_manifest.as_ref().and_then(|m| m.telemetry.as_ref()),
+            &req.budget_thresholds.clone().unwrap_or_default(),
+        )?)
+    } else if let Some(ref explicit_budget) = req.budget_evaluation {
         Some(explicit_budget.clone())
     } else if req.budget_check {
         let thresholds = req.budget_thresholds.clone().unwrap_or_default();
@@ -1751,6 +1760,19 @@ fn normalize_boundary_report_path_aliases(report: &mut Value) {
     }
 }
 
+fn no_change_budget(
+    cold: Option<&contracts_incremental::PhaseTelemetry>,
+    warm: Option<&contracts_incremental::PhaseTelemetry>,
+    thresholds: &BudgetThresholds,
+) -> Result<BudgetEvaluation, GateError> {
+    let (Some(cold), Some(warm)) = (cold, warm) else {
+        return Err(GateError::InvalidInput(
+            "no-change replay requires both clean and warm telemetry".into(),
+        ));
+    };
+    Ok(evaluate_budgets(cold, Some(warm), None, thresholds)?)
+}
+
 #[cfg(test)]
 mod proof_input_tests {
     use super::*;
@@ -1780,6 +1802,38 @@ mod proof_input_tests {
                 seastar_proof_input_error(&inputs, &fixtures),
                 Some("domain-fixture-as-proof"),
                 "{domain:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod warm_budget_tests {
+    use super::*;
+    use contracts_incremental::PhaseTelemetry;
+
+    #[test]
+    fn no_change_replay_enforces_warm_limit_and_requires_both_runs() {
+        let limits = BudgetThresholds {
+            min_warm_cache_hit_rate: 0.85,
+            ..BudgetThresholds::default()
+        };
+        let cold = PhaseTelemetry::from_measured(10.0, 512, 0, 100, false).unwrap();
+        assert!(no_change_budget(Some(&cold), None, &limits).is_err());
+        assert!(no_change_budget(None, Some(&cold), &limits).is_err());
+        for (hits, expected) in [(80, false), (85, true)] {
+            let warm = PhaseTelemetry::from_measured(1.0, 512, hits, 100 - hits, false).unwrap();
+            let report = no_change_budget(Some(&cold), Some(&warm), &limits).unwrap();
+            assert_eq!(report.passed, expected);
+            assert_eq!(
+                report.summary.warm_cache_hit_rate,
+                Some(hits as f64 / 100.0)
+            );
+            assert_eq!(report.summary.incremental_cache_hit_rate, None);
+            assert!(
+                evaluate_budgets(&cold, None, Some(&warm), &limits)
+                    .unwrap()
+                    .passed
             );
         }
     }
