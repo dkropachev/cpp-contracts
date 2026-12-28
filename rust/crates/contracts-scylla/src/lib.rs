@@ -9,6 +9,7 @@ pub mod assets;
 pub mod benchmark;
 pub mod cli;
 pub mod domain;
+pub mod feature_audit;
 pub mod features;
 pub mod gate;
 pub mod inventory;
