@@ -2,14 +2,20 @@
 //! - `compile_commands`: strict `compile_commands.json` loader, scope filter, header-probe detection, unobserved source file computation
 //! - `libclang`: dynamic `dlopen`/`dlsym` FFI loader against pinned `libclang.so` with parallel `rayon` extraction
 //! - `durable`: multi-profile gzip-compressed chunked durable inventory store (`CombinedDurableInventory`) with `#229` disjoint variant merging
-//! - `session`: sealed multi-profile `AnnotationSession` (`bootstrap`, `check`, `seal`, `validate_session_receipt`)
-//! - `cpp191`: native Rust `#191` C++ IR/lifetime extraction models (`templates`, `subobjects`, `intrusive`, `dispatch`, `unwinding`)
+//! - `session`: sealed multi-profile `AnnotationSession` (`bootstrap`, `check`, `seal`, `validate_session_receipt`) with held-open `O_NOFOLLOW` FD pinning
+//! - `coverage_policy`: immutable Git `trusted_baseline` policy, zero-regression coverage baseline checks, configuration matrix tracking, and declarative unlisted-header checks
+//! - `native_replay`: VFS-frozen `-ivfsoverlay` generator, volatile macro & flag guards, `.d` depfile parser, `clang-query` role/macro-owner transport, `#embed` raw-token guard, and `O_NOFOLLOW` FD pinning
+//! - `ir`: native C++ scalar IR v1 schema & validator, Clang AST JSON lowerer, reference `Machine` interpreter, builtin & instantiated destructor capture, and canonical IR digests
+//! - `cpp191`: native Rust `#191` C++ IR/lifetime extraction models + real IR body & typed contract adaptation into `SharedVerificationUnit`
 
 pub mod compile_commands;
+pub mod coverage_policy;
 pub mod cpp191;
 pub mod durable;
 pub mod error;
+pub mod ir;
 pub mod libclang;
+pub mod native_replay;
 pub mod session;
 
 pub use compile_commands::{
@@ -17,7 +23,21 @@ pub use compile_commands::{
     split_shell_command, CompileCommandEntry, CompileDatabase, ProfileSpec, RawCompileCommand,
     ScopeFilter, CPP_HEADER_EXTENSIONS, CPP_SOURCE_EXTENSIONS, DEFAULT_EXCLUDED_COMPONENTS,
 };
+pub use coverage_policy::{
+    build_coverage_snapshot, check_coverage_against_baseline, check_unlisted_headers,
+    combine_configuration_matrix, compute_baseline_fingerprint, is_valid_git_sha,
+    load_trusted_baseline, seal_annotation_baseline, validate_annotation_baseline,
+    validate_synchronization_ancestor, AnnotationBaseline, BaselineFunctionEntry,
+    CiBaselineEvidence, ConfigurationMatrixReport, ConfigurationReportRef, CoverageCheckReport,
+    CoverageCounts, CoverageDiagnostic, CoverageFunctionResult, CoverageProfileSummary,
+    CoverageScope, CoverageSnapshot, ForkSynchronizationRecord, FunctionCompletion, GitRefRecord,
+    LintedContractEntry, LintedTypeEntry, SynchronizationMethod, SynchronizationProvenance,
+    UnlistedHeaderReport, BASELINE_KIND, BASELINE_SCHEMA_VERSION, CI_BASELINE_KIND,
+    COVERAGE_LIMITS, COVERAGE_REPORT_KIND,
+};
 pub use cpp191::{
+    adapt_expr_type_to_shared, adapt_ir_body_to_shared, adapt_ir_expr_to_shared,
+    adapt_ir_type_to_shared, adapt_typed_contract_expr, build_shared_contract_from_clauses,
     build_virtual_dispatch_contract, extract_dispatch_table, extract_intrusive_model,
     extract_subobject_model, extract_template_receipts, extract_unwinding_model,
     map_cpp_type_to_shared, seal_template_receipt, to_shared_verification_unit,
@@ -37,12 +57,35 @@ pub use durable::{
     DURABLE_KIND, DURABLE_MANIFEST_FILENAME, DURABLE_SCHEMA_VERSION, MAX_DECOMPRESSED_BYTES,
 };
 pub use error::CppFrontendError;
+pub use ir::{
+    compute_function_ir_fingerprint, compute_report_ir_fingerprint, dump_clang_ast_json,
+    execute_ir_function, expand_ast_json_locations, extract_builtin_calls_from_ast_json,
+    extract_instantiated_destructors_from_ast_json, extract_scalar_ir_from_file,
+    ir_implementation_identity, lower_clang_ast_json, validate_builtin_call_descriptor,
+    validate_ir_function, validate_ir_report, validate_ir_type, validate_lifecycle_descriptor,
+    ExecOutcomeKind, ExecutionOutcome, ExpandedAstLocations, ExtractionStatus, HeapObject,
+    IrCatchHandler, IrCleanupPolicy, IrDomain, IrExceptionLifetime, IrExpr, IrFunction,
+    IrImplementationIdentity, IrPlace, IrProfile, IrReport, IrSourceLoc, IrSourceSpan, IrStmt,
+    IrType, IrVariable, LifecycleOwnerRecord, Machine, MachineValue, NativeBuiltinCallDescriptor,
+    NativeLifecycleDescriptor, ReferenceTrace, TraceEvent, IR_SCHEMA_VERSION, IR_SEMANTICS,
+};
 pub use libclang::{
     merge_extracted_function, ContextEntry, ExtractedBase, ExtractedDiagnostic, ExtractedField,
     ExtractedFunction, ExtractedRecord, FunctionParam, FunctionQualifiers, IncludedFile, LibClang,
     LibClangIdentity, MacroOwner, ProfileInventory, SourceLoc, TemplateArgInfo, TemplateParam,
     TuExtractionResult, COMPUTED_OR_UNEVALUATED_NOEXCEPT_EST, DEFAULT_LIBCLANG_CANDIDATES,
     UNCONDITIONAL_NOEXCEPT_EST,
+};
+pub use native_replay::{
+    associated_role_queries, build_macro_owner_query_plan, check_embed_raw_tokens,
+    check_volatile_macros, find_embed_candidates, invoke_clang_query, parse_clang_query_diagnostic,
+    parse_clang_query_sections, parse_make_depfile, parse_raw_token_hashes, run_bounded_command,
+    run_embed_raw_token_guard, validate_clang_query_commands, validate_replay_arguments,
+    EmbedCandidate, EmbedGuardReceipt, EmbedGuardRecord, FileIdentity, FrozenVfsOverlay,
+    MacroOwnerQueryGroup, MacroOwnerQueryPlan, MacroOwnerQueryTransaction, NativeQueryReceipt,
+    PinnedFile, PinnedFileSet, QueryDiagPoint, QuerySections, VfsFileEntry, VfsOverlayReceipt,
+    CLANG_QUERY_TRANSPORT_FLAGS, MAX_MACRO_OWNERS, MAX_QUERY_COMMANDS, MAX_QUERY_COMMAND_CHARS,
+    MAX_QUERY_TRANSACTION_CHARS, NATIVE_AST_DEP_TARGET, VOLATILE_PREPROCESSING_MACROS,
 };
 pub use session::{
     validate_session_receipt, AnnotationSession, CaptureReceiptBinding, SessionCheckResult,

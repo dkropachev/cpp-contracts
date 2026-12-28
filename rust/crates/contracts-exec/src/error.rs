@@ -68,6 +68,18 @@ pub enum ExecError {
     #[error("executable coverage matrix error: {0}")]
     Matrix(String),
 
+    #[error("Rust M2 LLVM/machine verification error: {0}")]
+    RustM2(String),
+
+    #[error("Rust archive/linkage/ABI boundary error: {0}")]
+    Linkage(String),
+
+    #[error("Rust event machine/memory/path verification error: {0}")]
+    Events(String),
+
+    #[error("codegen certificate validation error: {0}")]
+    Certificate(String),
+
     #[error("receipt integrity/tampering error: {0}")]
     ReceiptIntegrity(String),
 }

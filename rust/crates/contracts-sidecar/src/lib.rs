@@ -2,13 +2,20 @@
 //! parallel backlog scanner, and transitive `#include` closure engine (`#293`).
 
 pub mod error;
+pub mod expressions;
 pub mod hygiene;
 pub mod includes;
 pub mod parser;
 pub mod scaffold;
 pub mod scanner;
+pub mod source;
 
 pub use error::SidecarError;
+pub use expressions::{
+    parse_contract_expression, BinaryOp, ContractPhase, ExprContext, ExprDomainMode, ExprLocation,
+    ExprObligation, ExprType, OwnershipOp, PureModelSig, RecordMethodSig, RecordSchema, TypedExpr,
+    TypedExprKind, UnaryOp, ValueCategory, DEFAULT_MAX_EXPR_DEPTH,
+};
 pub use hygiene::{
     lint_sidecar, lint_sidecars, render_lint_human, render_lint_json, render_lint_markdown,
     render_lint_sarif, LintDiagnostic, LintOptions, LintReport, LintSeverity,
@@ -34,4 +41,9 @@ pub use scanner::{
     scan_and_parse, scan_repository, subsystem_for_relpath, BacklogReport, FileBacklog,
     ParsedSidecarOutcome, PendingTarget, ScanOptions, SubsystemBacklog, DEFAULT_EXCLUDE_PREFIXES,
     DEFAULT_SOURCE_ROOTS,
+};
+pub use source::{
+    canonical_record_identity, extract_parameter_names, strip_top_level_cv,
+    CanonicalRecordIdentity, SourceFunctionTypeInfo, SourceTypeInfo, RECORD_DECL_KINDS,
+    RESERVED_SPEC_SYMBOLS,
 };

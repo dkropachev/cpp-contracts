@@ -77,6 +77,8 @@ fn synthetic_function(
         dependency_fingerprint: sha256_bytes(b"dep"),
         template_args: Vec::new(),
         primary_template_usr: None,
+        constraints: Vec::new(),
+        references: Vec::new(),
     }
 }
 
@@ -621,8 +623,15 @@ fn cpp191_models_positive_and_negative_controls_and_shared_ir_integration() {
         dispatch: Some(dispatch_table),
         unwinding: Some(uw),
     };
-    let unit = to_shared_verification_unit(&fn_noexcept, "c++23-release", &src_sha, Some(&bundle))
-        .unwrap();
+    let unit = to_shared_verification_unit(
+        &fn_noexcept,
+        "c++23-release",
+        &src_sha,
+        None,
+        None,
+        Some(&bundle),
+    )
+    .unwrap();
     unit.validate().expect("integrated C++ SharedVerificationUnit must validate");
     assert!(unit.lifetime_extensions.contains_key("cpp191"));
     assert_eq!(unit.contract.annotation_status, AnnotationStatus::Pending);

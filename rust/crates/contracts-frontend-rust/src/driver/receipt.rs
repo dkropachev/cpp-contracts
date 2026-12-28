@@ -34,7 +34,7 @@ pub struct RawDriverExtraction {
     pub events: Value,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Parameter {
     pub id: String,
@@ -44,7 +44,7 @@ pub struct Parameter {
     pub source: SourceSpan,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Dependency {
     pub callee_path: String,
@@ -94,7 +94,7 @@ pub struct RawRustFunction {
     pub is_generic: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ContractMetadata {
     pub schema_version: u32,

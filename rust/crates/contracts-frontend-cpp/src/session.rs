@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 
 use crate::durable::CombinedDurableInventory;
 use crate::error::CppFrontendError;
+use crate::native_replay::PinnedFileSet;
 
 /// Schema version for `SessionReceipt`.
 pub const SESSION_SCHEMA_VERSION: u32 = 1;
@@ -112,9 +113,10 @@ struct ReceiptSealPayload<'a> {
     initial_backlog_sha256: &'a Option<String>,
 }
 
-/// Active multi-profile `AnnotationSession` holding cryptographic snapshots of
-/// every inventory chunk, observed source file, and tracked sidecar.
-#[derive(Debug, Clone)]
+/// Active multi-profile `AnnotationSession` holding cryptographic snapshots and
+/// held-open `O_NOFOLLOW` (`st_nlink == 1`) file descriptors for every observed
+/// source file and tracked sidecar.
+#[derive(Debug)]
 pub struct AnnotationSession {
     inventory: CombinedDurableInventory,
     source_root: PathBuf,
@@ -122,6 +124,7 @@ pub struct AnnotationSession {
     capture_receipts: Vec<CaptureReceiptBinding>,
     source_file_digests: BTreeMap<String, String>,
     sidecar_file_digests: BTreeMap<String, String>,
+    pinned_files: PinnedFileSet,
 }
 
 impl AnnotationSession {
@@ -164,6 +167,7 @@ impl AnnotationSession {
         let mut total_unexamined = manifest.unexamined_profiles.len();
         let mut capture_receipts = Vec::new();
         let mut source_file_digests = BTreeMap::new();
+        let mut pinned_files = PinnedFileSet::new();
 
         for prof in &manifest.profiles {
             if prof.status == "unexamined" {
@@ -217,7 +221,18 @@ impl AnnotationSession {
                         continue;
                     }
                     let full = strict_contained_path(source_root, &dep.path)?;
-                    let disk_sha = sha256_file(&full)?;
+                    let abs_full = if full.is_absolute() {
+                        full
+                    } else {
+                        std::env::current_dir()
+                            .map_err(|source| CppFrontendError::Io {
+                                path: full.clone(),
+                                source,
+                            })?
+                            .join(&full)
+                    };
+                    let pinned = pinned_files.pin(format!("src:{}", dep.path), &abs_full)?;
+                    let disk_sha = pinned.sha256().to_string();
                     if disk_sha != dep.sha256 {
                         return Err(CppFrontendError::Session(format!(
                             "source file `{}` on disk differs from captured TU buffer (captured {}, disk {})",
@@ -244,12 +259,22 @@ impl AnnotationSession {
             )));
         }
 
-        // Snapshot every tracked sidecar file.
+        // Snapshot and FD-pin every tracked sidecar file (`O_NOFOLLOW`, `st_nlink == 1`).
         let mut sidecar_file_digests = BTreeMap::new();
         for rel in tracked_sidecars {
             let full = strict_contained_path(source_root, rel)?;
-            let digest = sha256_file(&full)?;
-            sidecar_file_digests.insert(rel.clone(), digest);
+            let abs_full = if full.is_absolute() {
+                full
+            } else {
+                std::env::current_dir()
+                    .map_err(|source| CppFrontendError::Io {
+                        path: full.clone(),
+                        source,
+                    })?
+                    .join(&full)
+            };
+            let pinned = pinned_files.pin(format!("sidecar:{rel}"), &abs_full)?;
+            sidecar_file_digests.insert(rel.clone(), pinned.sha256().to_string());
         }
 
         let session = Self {
@@ -259,6 +284,7 @@ impl AnnotationSession {
             capture_receipts,
             source_file_digests,
             sidecar_file_digests,
+            pinned_files,
         };
 
         // Write initial `active` (unsealed) receipt so interrupted sessions fail closed.
@@ -269,9 +295,20 @@ impl AnnotationSession {
         Ok(session)
     }
 
-    /// Re-verify every bound source file, sidecar file, and durable inventory chunk
-    /// on disk, rejecting any mid-run mutation fail-closed.
+    /// Number of held-open `O_NOFOLLOW` pinned file descriptors owned by this session.
+    pub fn pinned_file_count(&self) -> usize {
+        self.pinned_files.len()
+    }
+
+    /// Re-verify every held-open pinned FD (`O_NOFOLLOW`, `st_nlink == 1`),
+    /// bound source file, sidecar file, and durable inventory chunk on disk,
+    /// rejecting any mid-run mutation or replacement fail-closed.
     pub fn check(&self) -> Result<SessionCheckResult, CppFrontendError> {
+        // 0. Verify every held-open FD inode/link-count/directory-entry binding first.
+        self.pinned_files.verify_all().map_err(|e| {
+            CppFrontendError::Session(format!("pinned FD integrity check failed: {e}"))
+        })?;
+
         // 1. Re-open and verify durable inventory manifest & chunks.
         let current_inv = CombinedDurableInventory::open(self.inventory.dir())?;
         if current_inv.manifest().manifest_sha256 != self.inventory.manifest().manifest_sha256 {

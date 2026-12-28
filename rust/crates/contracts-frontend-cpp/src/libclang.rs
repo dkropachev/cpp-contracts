@@ -34,6 +34,8 @@ pub const COMPUTED_OR_UNEVALUATED_NOEXCEPT_EST: &[i32] = &[5, 6, 7, 8];
 pub const DEFAULT_LIBCLANG_CANDIDATES: &[&str] = &[
     "/usr/local/lib64/libclang.so",
     "/usr/local/lib/libclang.so",
+    "/usr/lib/llvm-22/lib/libclang.so",
+    "/usr/lib/llvm-21/lib/libclang.so",
     "/usr/lib/x86_64-linux-gnu/libclang.so",
     "/usr/lib64/libclang.so",
     "libclang.so",
@@ -173,6 +175,12 @@ pub struct ContextEntry {
     pub kind: String,
     pub name: String,
     pub usr: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anonymous_anchor: Option<SourceLoc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spelling_anchor: Option<SourceLoc>,
 }
 
 /// Macro expansion overlapping a declaration.
@@ -229,6 +237,10 @@ pub struct ExtractedFunction {
     pub template_args: Vec<TemplateArgInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub primary_template_usr: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub constraints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub references: Vec<String>,
 }
 
 /// Extracted class/struct/union field layout info.
@@ -355,6 +367,8 @@ struct ClangVtable {
     clang_getCursorUSR: unsafe extern "C" fn(CXCursor) -> CXString,
     clang_getCanonicalCursor: unsafe extern "C" fn(CXCursor) -> CXCursor,
     clang_getCursorSemanticParent: unsafe extern "C" fn(CXCursor) -> CXCursor,
+    clang_getCursorReferenced: unsafe extern "C" fn(CXCursor) -> CXCursor,
+    clang_getCursorLinkage: unsafe extern "C" fn(CXCursor) -> c_uint,
     clang_getSpecializedCursorTemplate: unsafe extern "C" fn(CXCursor) -> CXCursor,
     clang_isCursorDefinition: unsafe extern "C" fn(CXCursor) -> c_uint,
     clang_CXXMethod_isDefaulted: unsafe extern "C" fn(CXCursor) -> c_uint,
@@ -544,6 +558,8 @@ impl LibClang {
                 clang_getCursorUSR: load_sym(handle, "clang_getCursorUSR")?,
                 clang_getCanonicalCursor: load_sym(handle, "clang_getCanonicalCursor")?,
                 clang_getCursorSemanticParent: load_sym(handle, "clang_getCursorSemanticParent")?,
+                clang_getCursorReferenced: load_sym(handle, "clang_getCursorReferenced")?,
+                clang_getCursorLinkage: load_sym(handle, "clang_getCursorLinkage")?,
                 clang_getSpecializedCursorTemplate: load_sym(
                     handle,
                     "clang_getSpecializedCursorTemplate",
@@ -824,6 +840,7 @@ impl LibClang {
         // 4. Walk AST cleanly, extracting in-scope functions, lambdas, and records.
         let mut functions_map: BTreeMap<String, ExtractedFunction> = BTreeMap::new();
         let mut records_map: BTreeMap<String, ExtractedRecord> = BTreeMap::new();
+        let mut canonical_identities: BTreeMap<String, CXCursor> = BTreeMap::new();
         let mut visited_functions: HashSet<CXCursor> = HashSet::new();
         let mut visited_records: HashSet<CXCursor> = HashSet::new();
         let mut visited_lambdas: HashSet<CXCursor> = HashSet::new();
@@ -846,6 +863,7 @@ impl LibClang {
                 &mut visited_functions,
                 &mut visited_records,
                 &mut visited_lambdas,
+                &mut canonical_identities,
                 &mut functions_map,
                 &mut records_map,
                 false,
@@ -1231,7 +1249,7 @@ impl LibClang {
             .collect())
     }
 
-    fn semantic_contexts(&self, cursor: CXCursor) -> Vec<ContextEntry> {
+    fn semantic_contexts(&self, cursor: CXCursor, scope: &ScopeFilter) -> Vec<ContextEntry> {
         let mut contexts = Vec::new();
         let mut parent = unsafe { (self.vt.clang_getCursorSemanticParent)(cursor) };
         while parent.kind != 0 {
@@ -1242,9 +1260,36 @@ impl LibClang {
             ) {
                 break;
             }
-            let name = self.cursor_spelling(parent);
-            let usr = self.cursor_usr(parent);
-            contexts.push(ContextEntry { kind, name, usr });
+            let raw_name = self.cursor_spelling(parent);
+            let name = normalize_anonymous_locations(&raw_name, scope);
+            let usr = normalize_anonymous_locations(&self.cursor_usr(parent), scope);
+            let constraints = if is_template_kind(&kind) {
+                let canon_parent = unsafe { (self.vt.clang_getCanonicalCursor)(parent) };
+                self.extract_constraint_tokens(canon_parent)
+            } else {
+                Vec::new()
+            };
+            let is_anon = raw_name.is_empty()
+                || raw_name.contains("(lambda at ")
+                || raw_name.contains("(unnamed ")
+                || raw_name.contains("(anonymous ");
+            let (anonymous_anchor, spelling_anchor) = if is_anon {
+                let ploc = unsafe { (self.vt.clang_getCursorLocation)(parent) };
+                let exp = self.location_info(ploc, false, scope);
+                let sp = self.location_info(ploc, true, scope);
+                let sp_diff = if sp != exp { sp } else { None };
+                (exp, sp_diff)
+            } else {
+                (None, None)
+            };
+            contexts.push(ContextEntry {
+                kind,
+                name,
+                usr,
+                constraints,
+                anonymous_anchor,
+                spelling_anchor,
+            });
             let next = unsafe { (self.vt.clang_getCursorSemanticParent)(parent) };
             if next == parent {
                 break;
@@ -1253,6 +1298,170 @@ impl LibClang {
         }
         contexts.reverse();
         contexts
+    }
+
+    fn extract_constraint_tokens(&self, cursor: CXCursor) -> Vec<String> {
+        let printed = self.cursor_pretty_printed(cursor);
+        let mut param_map: BTreeMap<String, String> = BTreeMap::new();
+        let mut idx = 0usize;
+        for child in self.cursor_children(cursor) {
+            let ck = self.cursor_kind_spelling(child);
+            if matches!(
+                ck.as_str(),
+                "TemplateTypeParameter"
+                    | "NonTypeTemplateParameter"
+                    | "TemplateTemplateParameter"
+                    | "ParmDecl"
+            ) {
+                let pname = self.cursor_spelling(child);
+                if !pname.is_empty() {
+                    param_map.insert(pname, format!("$B{idx}"));
+                }
+                idx += 1;
+            }
+        }
+        let mut out = Vec::new();
+        let tokens = tokenize_cpp_printed(&printed);
+        let mut i = 0usize;
+        while i < tokens.len() {
+            if tokens[i] == "requires" {
+                let start = i;
+                i += 1;
+                if i < tokens.len() && tokens[i] == "(" {
+                    let mut depth = 1usize;
+                    i += 1;
+                    while i < tokens.len() && depth > 0 {
+                        if tokens[i] == "(" {
+                            depth += 1;
+                        } else if tokens[i] == ")" {
+                            depth -= 1;
+                        }
+                        i += 1;
+                    }
+                    if i < tokens.len() && tokens[i] == "{" {
+                        let mut bdepth = 1usize;
+                        i += 1;
+                        while i < tokens.len() && bdepth > 0 {
+                            if tokens[i] == "{" {
+                                bdepth += 1;
+                            } else if tokens[i] == "}" {
+                                bdepth -= 1;
+                            }
+                            i += 1;
+                        }
+                    }
+                } else if i < tokens.len() && tokens[i] == "{" {
+                    let mut bdepth = 1usize;
+                    i += 1;
+                    while i < tokens.len() && bdepth > 0 {
+                        if tokens[i] == "{" {
+                            bdepth += 1;
+                        } else if tokens[i] == "}" {
+                            bdepth -= 1;
+                        }
+                        i += 1;
+                    }
+                } else {
+                    while i < tokens.len()
+                        && !matches!(tokens[i].as_str(), "{" | ";" | "noexcept" | "->")
+                    {
+                        i += 1;
+                    }
+                }
+                let normalized: Vec<String> = tokens[start..i]
+                    .iter()
+                    .enumerate()
+                    .map(|(pos, t)| {
+                        let prev = if pos > 0 {
+                            Some(tokens[start + pos - 1].as_str())
+                        } else {
+                            None
+                        };
+                        if matches!(prev, Some("." | "->" | "::")) {
+                            t.clone()
+                        } else {
+                            param_map.get(t).cloned().unwrap_or_else(|| t.clone())
+                        }
+                    })
+                    .collect();
+                out.push(normalized.join(" "));
+                continue;
+            }
+            i += 1;
+        }
+        for child in self.cursor_children(cursor) {
+            let ck = self.cursor_kind_spelling(child);
+            if matches!(
+                ck.as_str(),
+                "TemplateTypeParameter"
+                    | "NonTypeTemplateParameter"
+                    | "TemplateTemplateParameter"
+                    | "ParmDecl"
+            ) {
+                let mut concepts = Vec::new();
+                let mut stack = self.cursor_children(child);
+                while let Some(node) = stack.pop() {
+                    let referenced = unsafe { (self.vt.clang_getCursorReferenced)(node) };
+                    if referenced.kind != 0
+                        && self.cursor_kind_spelling(referenced) == "ConceptDecl"
+                    {
+                        let canon_c = unsafe { (self.vt.clang_getCanonicalCursor)(referenced) };
+                        let usr = self.cursor_usr(canon_c);
+                        if !usr.is_empty() && !concepts.contains(&usr) {
+                            concepts.push(usr);
+                        }
+                    }
+                    stack.extend(self.cursor_children(node));
+                }
+                if !concepts.is_empty() {
+                    concepts.sort();
+                    out.push(format!("concept:{}", concepts.join(",")));
+                }
+            }
+        }
+        out
+    }
+
+    fn extract_body_references(&self, cursor: CXCursor) -> Vec<String> {
+        let mut refs = BTreeSet::new();
+        let mut stack: Vec<CXCursor> = self
+            .cursor_children(cursor)
+            .into_iter()
+            .filter(|c| {
+                matches!(
+                    self.cursor_kind_spelling(*c).as_str(),
+                    "CompoundStmt" | "CXXTryStmt"
+                )
+            })
+            .collect();
+        let mut visited = 0usize;
+        while let Some(node) = stack.pop() {
+            visited += 1;
+            if visited > 50_000 {
+                break;
+            }
+            let ck = self.cursor_kind_spelling(node);
+            if matches!(ck.as_str(), "CallExpr" | "DeclRefExpr" | "MemberRefExpr") {
+                let target = unsafe { (self.vt.clang_getCursorReferenced)(node) };
+                if target.kind != 0 && is_function_kind(&self.cursor_kind_spelling(target)) {
+                    let canon = unsafe { (self.vt.clang_getCanonicalCursor)(target) };
+                    let usr = self.cursor_usr(canon);
+                    if !usr.is_empty() {
+                        refs.insert(usr);
+                    }
+                }
+            }
+            for child in self.cursor_children(node) {
+                let k = self.cursor_kind_spelling(child);
+                if !matches!(
+                    k.as_str(),
+                    "macro definition" | "macro expansion" | "inclusion directive"
+                ) {
+                    stack.push(child);
+                }
+            }
+        }
+        refs.into_iter().collect()
     }
 
     fn extract_template_args(&self, cursor: CXCursor) -> Vec<TemplateArgInfo> {
@@ -1310,6 +1519,7 @@ impl LibClang {
         visited_functions: &mut HashSet<CXCursor>,
         visited_records: &mut HashSet<CXCursor>,
         visited_lambdas: &mut HashSet<CXCursor>,
+        canonical_identities: &mut BTreeMap<String, CXCursor>,
         functions_map: &mut BTreeMap<String, ExtractedFunction>,
         records_map: &mut BTreeMap<String, ExtractedRecord>,
         is_lambda: bool,
@@ -1327,7 +1537,7 @@ impl LibClang {
 
         if is_function_kind(&kind) {
             if visited_functions.insert(cursor) && in_scope {
-                if let Some(func) = self.extract_function(
+                if let Some((func, canon_cursor)) = self.extract_function(
                     cursor,
                     &kind,
                     is_lambda,
@@ -1337,6 +1547,16 @@ impl LibClang {
                     dep_hashes,
                     dep_fingerprint,
                 )? {
+                    if let Some(&prev) = canonical_identities.get(&func.id) {
+                        if prev != canon_cursor {
+                            return Err(CppFrontendError::Extraction(format!(
+                                "distinct canonical Clang declarations share an inventory identity: {}",
+                                func.usr
+                            )));
+                        }
+                    } else {
+                        canonical_identities.insert(func.id.clone(), canon_cursor);
+                    }
                     merge_extracted_function(functions_map, &func)?;
                 }
             }
@@ -1362,6 +1582,7 @@ impl LibClang {
                         visited_functions,
                         visited_records,
                         visited_lambdas,
+                        canonical_identities,
                         functions_map,
                         records_map,
                         true,
@@ -1388,6 +1609,7 @@ impl LibClang {
                 visited_functions,
                 visited_records,
                 visited_lambdas,
+                canonical_identities,
                 functions_map,
                 records_map,
                 false,
@@ -1407,9 +1629,9 @@ impl LibClang {
         macros_by_file: &BTreeMap<String, Vec<MacroOwner>>,
         dep_hashes: &BTreeMap<String, String>,
         dep_fingerprint: &str,
-    ) -> Result<Option<ExtractedFunction>, CppFrontendError> {
+    ) -> Result<Option<(ExtractedFunction, CXCursor)>, CppFrontendError> {
         let canonical = unsafe { (self.vt.clang_getCanonicalCursor)(cursor) };
-        let usr = self.cursor_usr(canonical);
+        let usr = normalize_anonymous_locations(&self.cursor_usr(canonical), scope);
         if usr.is_empty() {
             return Ok(None);
         }
@@ -1422,7 +1644,7 @@ impl LibClang {
             .location_info(loc, true, scope)
             .unwrap_or_else(|| owner.clone());
 
-        let contexts = self.semantic_contexts(cursor);
+        let contexts = self.semantic_contexts(canonical, scope);
         let template_context: Vec<ContextEntry> = contexts
             .iter()
             .filter(|c| is_template_kind(&c.kind))
@@ -1430,7 +1652,7 @@ impl LibClang {
             .collect();
 
         let name = self.cursor_spelling(cursor);
-        let display_name = self.cursor_display_name(cursor);
+        let display_name = normalize_anonymous_locations(&self.cursor_display_name(cursor), scope);
         let mut qparts: Vec<String> = contexts
             .iter()
             .map(|c| {
@@ -1442,17 +1664,19 @@ impl LibClang {
             })
             .collect();
         qparts.push(name);
-        let qualified_name = qparts.join("::");
+        let qualified_name = normalize_anonymous_locations(&qparts.join("::"), scope);
 
         let cx_type = unsafe { (self.vt.clang_getCursorType)(cursor) };
         let canon_type = unsafe { (self.vt.clang_getCanonicalType)(cx_type) };
-        let signature = self.type_spelling(cx_type);
-        let canonical_signature = self.type_spelling(canon_type);
+        let signature = normalize_anonymous_locations(&self.type_spelling(cx_type), scope);
+        let canonical_signature =
+            normalize_anonymous_locations(&self.type_spelling(canon_type), scope);
 
         let res_ty = unsafe { (self.vt.clang_getCursorResultType)(cursor) };
         let canon_res_ty = unsafe { (self.vt.clang_getCanonicalType)(res_ty) };
-        let result_type = self.type_spelling(res_ty);
-        let canonical_result_type = self.type_spelling(canon_res_ty);
+        let result_type = normalize_anonymous_locations(&self.type_spelling(res_ty), scope);
+        let canonical_result_type =
+            normalize_anonymous_locations(&self.type_spelling(canon_res_ty), scope);
 
         let mut parameters = Vec::new();
         let mut template_parameters = Vec::new();
@@ -1463,8 +1687,11 @@ impl LibClang {
                 let pcanon = unsafe { (self.vt.clang_getCanonicalType)(pty) };
                 parameters.push(FunctionParam {
                     name: self.cursor_spelling(child),
-                    cpp_type: self.type_spelling(pty),
-                    canonical_type: self.type_spelling(pcanon),
+                    cpp_type: normalize_anonymous_locations(&self.type_spelling(pty), scope),
+                    canonical_type: normalize_anonymous_locations(
+                        &self.type_spelling(pcanon),
+                        scope,
+                    ),
                 });
             } else if matches!(
                 ck.as_str(),
@@ -1528,7 +1755,36 @@ impl LibClang {
             raw_kind.to_string()
         };
 
-        let id_hash = canonical_json_sha256(&(&usr, &kind, &canonical_signature, &template_context))?;
+        let constraints = self.extract_constraint_tokens(canonical);
+        let template_constraints: Vec<&[String]> = contexts
+            .iter()
+            .filter(|c| !c.constraints.is_empty())
+            .map(|c| c.constraints.as_slice())
+            .collect();
+        let anonymous_contexts: Vec<(&Option<SourceLoc>, &Option<SourceLoc>)> = contexts
+            .iter()
+            .filter(|c| c.anonymous_anchor.is_some())
+            .map(|c| (&c.anonymous_anchor, &c.spelling_anchor))
+            .collect();
+        let linkage = unsafe { (self.vt.clang_getCursorLinkage)(canonical) };
+        let internal_source = if linkage == 1 || linkage == 2 {
+            let canon_loc = unsafe { (self.vt.clang_getCursorLocation)(canonical) };
+            self.location_info(canon_loc, false, scope)
+                .map(|l| l.file)
+                .or_else(|| Some(owner.file.clone()))
+        } else {
+            None
+        };
+
+        let id_hash = canonical_json_sha256(&(
+            &usr,
+            &kind,
+            &canonical_signature,
+            &constraints,
+            &template_constraints,
+            &anonymous_contexts,
+            &internal_source,
+        ))?;
         let id = format!("clang:{id_hash}");
 
         let macro_owners: Vec<MacroOwner> = macros_by_file
@@ -1557,39 +1813,50 @@ impl LibClang {
             None
         };
 
-        Ok(Some(ExtractedFunction {
-            id,
-            usr,
-            kind,
-            qualified_name,
-            display_name,
-            signature,
-            canonical_signature,
-            result_type,
-            canonical_result_type,
-            parameters,
-            template_parameters,
-            template_context,
-            qualifiers: FunctionQualifiers {
-                is_const,
-                is_static,
-                is_virtual,
-                is_pure_virtual,
-                ref_qualifier,
-                exception_specification,
+        let references = if is_def {
+            self.extract_body_references(cursor)
+        } else {
+            Vec::new()
+        };
+
+        Ok(Some((
+            ExtractedFunction {
+                id,
+                usr,
+                kind,
+                qualified_name,
+                display_name,
+                signature,
+                canonical_signature,
+                result_type,
+                canonical_result_type,
+                parameters,
+                template_parameters,
+                template_context,
+                qualifiers: FunctionQualifiers {
+                    is_const,
+                    is_static,
+                    is_virtual,
+                    is_pure_virtual,
+                    ref_qualifier,
+                    exception_specification,
+                },
+                access,
+                classification,
+                owner,
+                spelling_location,
+                ownership,
+                macro_owners,
+                translation_units: vec![context_id.to_string()],
+                source_fingerprint,
+                dependency_fingerprint: dep_fingerprint.to_string(),
+                template_args,
+                primary_template_usr,
+                constraints,
+                references,
             },
-            access,
-            classification,
-            owner,
-            spelling_location,
-            ownership,
-            macro_owners,
-            translation_units: vec![context_id.to_string()],
-            source_fingerprint,
-            dependency_fingerprint: dep_fingerprint.to_string(),
-            template_args,
-            primary_template_usr,
-        }))
+            canonical,
+        )))
     }
 
     fn extract_record(
@@ -1608,7 +1875,7 @@ impl LibClang {
             return Ok(None);
         };
 
-        let contexts = self.semantic_contexts(cursor);
+        let contexts = self.semantic_contexts(cursor, scope);
         let name = self.cursor_spelling(cursor);
         let mut qparts: Vec<String> = contexts
             .iter()
@@ -1750,6 +2017,103 @@ fn is_record_kind(kind: &str) -> bool {
     )
 }
 
+/// Normalize Clang's `(lambda at /abs/repo/path:line:col)` and `(unnamed ... at ...)`
+/// decorations to repository-relative POSIX paths.
+fn normalize_anonymous_locations(raw: &str, scope: &ScopeFilter) -> String {
+    const PREFIXES: &[&str] = &[
+        "(lambda at ",
+        "(unnamed struct at ",
+        "(unnamed class at ",
+        "(unnamed union at ",
+        "(anonymous struct at ",
+        "(anonymous class at ",
+        "(anonymous union at ",
+    ];
+    let mut out = raw.to_string();
+    for prefix in PREFIXES {
+        let mut search_from = 0usize;
+        while let Some(rel_idx) = out[search_from..].find(prefix) {
+            let start = search_from + rel_idx;
+            let path_start = start + prefix.len();
+            let Some(rel_end) = out[path_start..].find(')') else {
+                break;
+            };
+            let end = path_start + rel_end;
+            let inner = &out[path_start..end];
+            // Parse `<filename>:<line>:<col>` from right.
+            let mut rsplit = inner.rsplitn(3, ':');
+            if let (Some(col), Some(line), Some(file_str)) =
+                (rsplit.next(), rsplit.next(), rsplit.next())
+            {
+                if !file_str.is_empty()
+                    && line.bytes().all(|b| b.is_ascii_digit())
+                    && col.bytes().all(|b| b.is_ascii_digit())
+                {
+                    if let Some(rel_posix) = scope.relative_posix(Path::new(file_str)) {
+                        let replacement = format!("{prefix}{rel_posix}:{line}:{col})");
+                        out.replace_range(start..=end, &replacement);
+                        search_from = start + replacement.len();
+                        continue;
+                    }
+                }
+            }
+            search_from = end + 1;
+        }
+    }
+    out
+}
+
+/// Tokenize Clang's pretty-printed C++ declaration text for constraint normalization.
+fn tokenize_cpp_printed(printed: &str) -> Vec<String> {
+    let bytes = printed.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut tokens = Vec::new();
+    while i < len {
+        while i < len && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let b = bytes[i];
+        if b == b'"' || b == b'\'' {
+            let start = i;
+            let q = b;
+            i += 1;
+            while i < len && bytes[i] != q {
+                if bytes[i] == b'\\' && i + 1 < len {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if i < len {
+                i += 1;
+            }
+            tokens.push(printed[start..i].to_string());
+        } else if b.is_ascii_alphanumeric() || b == b'_' {
+            let start = i;
+            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                i += 1;
+            }
+            tokens.push(printed[start..i].to_string());
+        } else if i + 2 < len && &bytes[i..i + 3] == b"..." {
+            tokens.push("...".to_string());
+            i += 3;
+        } else if i + 1 < len
+            && matches!(&bytes[i..i + 2], b"::" | b"->" | b"==" | b"!=" | b"<=" | b">=" | b"&&" | b"||")
+        {
+            tokens.push(printed[i..i + 2].to_string());
+            i += 2;
+        } else {
+            tokens.push((b as char).to_string());
+            i += 1;
+        }
+    }
+    tokens
+}
+
 /// Merge a newly observed `ExtractedFunction` into a profile's function table,
 /// preferring definition ownership and rejecting conflicting canonical identities.
 pub fn merge_extracted_function(
@@ -1778,6 +2142,15 @@ pub fn merge_extracted_function(
             }
         }
         existing.macro_owners.sort();
+        for r in &incoming.references {
+            if !existing.references.contains(r) {
+                existing.references.push(r.clone());
+            }
+        }
+        existing.references.sort();
+        if existing.constraints.is_empty() && !incoming.constraints.is_empty() {
+            existing.constraints = incoming.constraints.clone();
+        }
         if existing.ownership != "definition" && incoming.ownership == "definition" {
             existing.owner = incoming.owner.clone();
             existing.spelling_location = incoming.spelling_location.clone();

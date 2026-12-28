@@ -230,11 +230,26 @@ fn ordinary_extraction_binds_cargo_selection_to_one_receipt() {
         ..cfg.clone()
     })
     .is_err());
-    assert!(build(&DriverConfig {
-        coverage_mode: true,
-        ..cfg.clone()
-    })
-    .is_err());
+    // Coverage plans cannot be executed through ordinary single-receipt execute_driver_plan.
+    let cov_dir = temp.path().join("cov-out");
+    let cov_plan = build_driver_plan(
+        &DriverConfig {
+            coverage_mode: true,
+            ..cfg.clone()
+        },
+        pinned.clone(),
+        cov_dir,
+        NONCE,
+    )
+    .unwrap();
+    assert_eq!(
+        cov_plan
+            .env
+            .get("CPP_CONTRACTS_RUST_COVERAGE")
+            .map(String::as_str),
+        Some("1")
+    );
+    assert!(execute_driver_plan(&cov_plan, "dev").is_err());
     let mut plan = build(&cfg).unwrap();
     // Substitute a fixed compiler response so its nonce matches but its crate does not.
     plan.program = "sh".into();

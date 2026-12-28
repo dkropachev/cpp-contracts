@@ -1,24 +1,57 @@
 //! Native Rust frontend (`contracts-frontend-rust`):
-//! - `driver`: pinned `cpp-contracts-rustc-driver` orchestrator & strict MIR/contract parser
-//! - `features`: `#185` Cargo feature combination enumerator, axis partitioner, and `EquivalenceJustification`
+//! - `driver`: pinned `cpp-contracts-rustc-driver` orchestrator, sysroot verification, directory coverage receipts, native identity & strict MIR/contract parser
+//! - `contracts_expr`: full Rust contract expression parser & compiler-type checker (`fits`, casts, arithmetic/bitwise/shift, `old`, `result`, struct/tuple/field projections)
+//! - `coverage`: locked dev+release workspace coverage inventory, `DependencyGraph` (MIR defs + mono instances + `.rlib` linkage), `internal_call_sites`, scalar inventory projection & `validate_coverage`
+//! - `composition`: pure local helper call expansion (`expand_local_calls`) with cycle/depth limits & `cursor_split` lowering
+//! - `features`: `#185` Cargo feature combination enumerator, live `--unit-graph` probing (`probe_features`, `resolve_units`), `check_artifacts`, axis partitioner, and `EquivalenceJustification`
 //! - `shared_ir`: unified cross-language verification IR schema v1 (`SharedVerificationUnit`)
 
+pub mod composition;
+pub mod contracts_expr;
+pub mod coverage;
 pub mod driver;
 pub mod error;
 pub mod features;
 pub mod shared_ir;
 
+pub use composition::{
+    expand_local_calls, expand_single_caller, lower_cursor_raw_function, lower_cursor_split,
+    CompositionConfig, CompositionDependency, CompositionUnit, CursorBranchSpec, CursorSplitSpec,
+    ExpandedCallRecord, LoweredCursorSplit, DEFAULT_EXPANSION_NODE_BUDGET,
+    DEFAULT_MAX_INLINE_DEPTH,
+};
+pub use contracts_expr::{
+    decode_contract_metadata, parse_rust_contract_expr, typecheck_rust_contract, ContractBinaryOp,
+    ContractCastKind, ContractDomain, ContractExpr, ContractPhase, ContractType, ContractTypeEnv,
+    ContractUnaryOp, DecodedContractMetadata, IntLiteralValue, TypedRustContract,
+};
+pub use coverage::{
+    internal_call_sites, inventory_workspace_coverage, parse_rlib_members,
+    project_scalar_inventory, summarize_profile, validate_coverage, workspace_archive_digest,
+    BodySupport, CoverageDefinition, CoverageExpansion, CoverageInstance, CoverageInvocation,
+    CoveragePackageTarget, CoverageReexport, CoverageUseEdge, DependencyGraph, InternalCallSite,
+    ProfileCoverage, ProfileCoverageSummary, RlibArchiveIndex, ScalarInventory,
+    ScalarInventoryCounts, ScalarInventoryRow, UnitCoverageCounts, WorkspaceCoverageConfig,
+    WorkspaceCoverageReport, COVERAGE_KIND, COVERAGE_SCHEMA_VERSION,
+};
 pub use driver::{
-    build_driver_plan, execute_driver_plan, generate_random_nonce, parse_driver_output,
-    ContractMetadata, DriverConfig, DriverInvocationPlan, PinnedDriver, RawDriverExtraction,
-    RawRustFunction, RustDefinition, RustExtractionReport, Translation,
+    build_driver_plan, ensure_driver_built, execute_coverage_plan, execute_driver_plan,
+    generate_random_nonce, native_frontend_identity, parse_driver_output, read_coverage_directory,
+    verify_driver_toolchain_match, verify_toolchain, ContractMetadata, CoveragePlanExecution,
+    CoverageReceiptFile, Dependency, DriverConfig, DriverInvocationPlan, FrontendIdentity,
+    Parameter, PinnedDriver, RawDriverExtraction, RawRustFunction, RustDefinition,
+    RustExtractionReport, ToolchainInfo, Translation, PINNED_NIGHTLY, RUST_FRONTEND_VERSION,
 };
 pub use error::RustFrontendError;
 pub use features::{
-    build_equivalence_justification, enumerate_requests, partition_feature_space,
-    validate_equivalence_justification, EquivalenceClass, EquivalenceJustification,
-    FeatureMemberEvidence, FeaturePartition, FeatureRequest, FeatureSpace, PackageFeatureSpec,
-    PartitionBucket, EQUIVALENCE_KIND, EQUIVALENCE_SCHEMA_VERSION,
+    build_equivalence_justification, check_artifacts, enumerate_feature_aliases,
+    enumerate_requests, library_command, normalize_package_id, normalize_path,
+    partition_feature_space, probe_features, project_unit_graph, resolve_units,
+    validate_equivalence_justification, validate_unit_graph_indices, CargoArtifactRecord,
+    CargoUnit, CargoUnitDependency, CargoUnitGraph, CargoUnitProfile, CargoUnitTarget,
+    EquivalenceClass, EquivalenceJustification, FeatureMemberEvidence, FeaturePartition,
+    FeatureRequest, FeatureSpace, PackageFeatureSpec, PartitionBucket, EQUIVALENCE_KIND,
+    EQUIVALENCE_SCHEMA_VERSION,
 };
 pub use shared_ir::{
     ArithmeticDomain, ExprDomain, OutcomeKind, OverflowMode, SharedContract, SharedExpr,

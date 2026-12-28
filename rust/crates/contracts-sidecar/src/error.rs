@@ -32,6 +32,15 @@ pub enum SidecarError {
 
     #[error("scaffold error for `{path}`: {message}")]
     Scaffold { path: String, message: String },
+
+    #[error("expression error{}: {message}", column.map(|c| format!(" at column {c}")).unwrap_or_default())]
+    Expression {
+        message: String,
+        column: Option<usize>,
+    },
+
+    #[error("source type error: {message}")]
+    Source { message: String },
 }
 
 impl SidecarError {

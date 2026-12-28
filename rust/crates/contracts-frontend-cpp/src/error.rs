@@ -2,11 +2,13 @@
 
 use contracts_frontend_rust::RustFrontendError;
 use contracts_schema::SchemaError;
+use contracts_sidecar::SidecarError;
 use std::path::PathBuf;
 use thiserror::Error;
 
 /// Fail-closed errors for C++ compile database loading, dynamic `libclang` FFI,
-/// durable multi-profile storage, sealed `AnnotationSession`, and `#191` IR models.
+/// durable multi-profile storage, sealed `AnnotationSession`, coverage policy,
+/// VFS native replay, scalar IR, and `#191` IR models.
 #[derive(Debug, Error)]
 pub enum CppFrontendError {
     #[error(transparent)]
@@ -14,6 +16,9 @@ pub enum CppFrontendError {
 
     #[error(transparent)]
     SharedIr(#[from] RustFrontendError),
+
+    #[error(transparent)]
+    Sidecar(#[from] SidecarError),
 
     #[error("compile_commands.json error: {0}")]
     CompileDatabase(String),
@@ -39,6 +44,15 @@ pub enum CppFrontendError {
 
     #[error("annotation session error: {0}")]
     Session(String),
+
+    #[error("coverage policy error: {0}")]
+    CoveragePolicy(String),
+
+    #[error("native replay error: {0}")]
+    NativeReplay(String),
+
+    #[error("C++ IR error: {0}")]
+    Ir(String),
 
     #[error("C++ #191 lifetime/IR validation error: {0}")]
     Cpp191(String),

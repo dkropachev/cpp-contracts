@@ -1,31 +1,69 @@
 //! Native Rust orchestrator invoking the pinned `cpp-contracts-rustc-driver` binary.
 //!
 //! Enforces:
+//! - Pinned `nightly-2026-08-20` toolchain and `librustc_driver*.so` sysroot verification.
 //! - Symlink-free SHA-256 pinning of the `cpp-contracts-rustc-driver` binary via `fs_safe`.
 //! - Fresh per-invocation nonce so warm Cargo cache hits skipping `RUSTC_WRAPPER` fail closed.
+//! - Directory receipt collection for `coverage_mode = true` (`<crate>-<metadata>.json`),
+//!   rejecting symlinks, stale nonces, and duplicates.
+//! - Deterministic `native_frontend_identity` SHA-256 over `rust/driver/` and
+//!   `rust/crates/contracts-frontend-rust/`.
 //! - Strongly typed parsing of extracted MIR/contract JSON into `SharedVerificationUnit`.
 //! - Strict separation of `AnnotationStatus` (`pending`/`ready`) from `ProofStatus`
 //!   (always `ProofStatus::Unproved` on extraction) and `progress.discharged_by_safety == false`.
 
 use contracts_schema::{
-    is_valid_sha256_hex, open_regular_no_symlink, read_regular_to_string, reject_symlink_ancestors,
-    sha256_file, SchemaError,
+    atomic_write_text, canonical_json_sha256, is_valid_sha256_hex, open_regular_no_symlink,
+    read_regular_to_string, reject_symlink_ancestors, sha256_bytes, sha256_file, SchemaError,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::error::RustFrontendError;
+
 mod clauses;
 mod lowering;
 mod receipt;
+
 pub use receipt::{
-    parse_driver_output, ContractMetadata, RawDriverExtraction, RawRustFunction, RustDefinition,
-    RustExtractionReport, Translation,
+    parse_driver_output, ContractMetadata, Dependency, Parameter, RawDriverExtraction,
+    RawRustFunction, RustDefinition, RustExtractionReport, Translation,
 };
+
+/// Native Rust frontend implementation version.
+pub const RUST_FRONTEND_VERSION: &str = "1.0.0";
+
+/// Pinned Rust nightly toolchain required by `cpp-contracts-rustc-driver`.
+pub const PINNED_NIGHTLY: &str = "nightly-2026-08-20";
+
+const DRIVER_TOOLCHAIN_STAMP: &str = ".cpp-contracts-driver-toolchain";
+
+/// Verified pinned Rust toolchain metadata and `rustc-dev` sysroot library directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolchainInfo {
+    pub toolchain: String,
+    pub sysroot: PathBuf,
+    pub lib_dir: PathBuf,
+    pub version_info: BTreeMap<String, String>,
+    pub raw_version: String,
+}
+
+/// Deterministic native frontend identity over `rust/driver/` + `rust/crates/contracts-frontend-rust/`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrontendIdentity {
+    pub name: String,
+    pub version: String,
+    pub pinned_nightly: String,
+    pub files: BTreeMap<String, String>,
+    pub fingerprint: String,
+}
 
 /// Resolved and SHA-256 pinned `cpp-contracts-rustc-driver` executable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +127,25 @@ pub struct DriverInvocationPlan {
     pub driver: PinnedDriver,
 }
 
+/// One validated `<crate>-<metadata>.json` receipt file emitted in `coverage_mode`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverageReceiptFile {
+    /// Deterministic unit stem `<crate>-<metadata>`.
+    pub unit_key: String,
+    pub crate_name: String,
+    pub metadata_hash: String,
+    pub path: PathBuf,
+    pub receipt_sha256: String,
+    pub payload: Value,
+}
+
+/// Output of executing a `coverage_mode = true` driver invocation plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoveragePlanExecution {
+    pub stdout: String,
+    pub receipts: Vec<CoverageReceiptFile>,
+}
+
 /// Generate a fresh cryptographic random 128-bit hex nonce from OS entropy
 /// (`/dev/urandom` on Unix) so concurrent or container runs never collide.
 pub fn generate_random_nonce() -> Result<String, RustFrontendError> {
@@ -106,14 +163,328 @@ pub fn generate_random_nonce() -> Result<String, RustFrontendError> {
     Ok(hex::encode(bytes))
 }
 
-fn valid_package(name: &str) -> bool {
+/// Verify the pinned Rust nightly toolchain and its `librustc_driver*.so` sysroot library.
+pub fn verify_toolchain(toolchain: &str) -> Result<ToolchainInfo, RustFrontendError> {
+    if !is_safe_cargo_identifier(toolchain) {
+        return Err(RustFrontendError::Driver(format!(
+            "invalid Rust toolchain specifier `{toolchain}`"
+        )));
+    }
+    let plus = format!("+{toolchain}");
+    let ver = Command::new("rustc")
+        .args([&plus, "--version", "--verbose"])
+        .output()
+        .map_err(|source| RustFrontendError::Io {
+            path: PathBuf::from("rustc"),
+            source,
+        })?;
+    if !ver.status.success() {
+        let stderr = String::from_utf8_lossy(&ver.stderr);
+        let stdout = String::from_utf8_lossy(&ver.stdout);
+        let detail = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        return Err(RustFrontendError::Driver(format!(
+            "pinned Rust toolchain `{toolchain}` is unavailable: {detail}"
+        )));
+    }
+    let raw_version = String::from_utf8_lossy(&ver.stdout).trim().to_string();
+
+    let sysroot_out = Command::new("rustc")
+        .args([&plus, "--print", "sysroot"])
+        .output()
+        .map_err(|source| RustFrontendError::Io {
+            path: PathBuf::from("rustc"),
+            source,
+        })?;
+    if !sysroot_out.status.success() {
+        return Err(RustFrontendError::Driver(format!(
+            "failed to query sysroot for `{toolchain}`: {}",
+            String::from_utf8_lossy(&sysroot_out.stderr).trim()
+        )));
+    }
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot_out.stdout).trim());
+    let lib_dir = sysroot.join("lib");
+    let has_driver_so = fs::read_dir(&lib_dir)
+        .map_err(|_| {
+            RustFrontendError::Driver(format!(
+                "pinned toolchain `{toolchain}` lacks sysroot lib directory `{}`",
+                lib_dir.display()
+            ))
+        })?
+        .filter_map(Result::ok)
+        .any(|entry| {
+            entry.file_name().to_str().is_some_and(|name| {
+                name.starts_with("librustc_driver") && name.ends_with(".so")
+            })
+        });
+    if !has_driver_so {
+        return Err(RustFrontendError::Driver(format!(
+            "pinned toolchain `{toolchain}` lacks `rustc-dev` (librustc_driver*.so not found in {})",
+            lib_dir.display()
+        )));
+    }
+
+    let mut version_info = BTreeMap::new();
+    for line in raw_version.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            version_info.insert(k.trim().to_string(), v.trim().to_string());
+        } else if line.starts_with("rustc ") {
+            version_info.insert("rustc_version_line".to_string(), line.trim().to_string());
+        }
+    }
+
+    Ok(ToolchainInfo {
+        toolchain: toolchain.to_string(),
+        sysroot,
+        lib_dir,
+        version_info,
+        raw_version,
+    })
+}
+
+/// Build or verify the pinned `cpp-contracts-rustc-driver` helper binary under `toolchain`,
+/// verifying `librustc_driver*.so` in the sysroot and recording the toolchain stamp atomically.
+pub fn ensure_driver_built(
+    toolchain: &str,
+    driver_manifest: &Path,
+    target_dir: Option<&Path>,
+) -> Result<(PinnedDriver, ToolchainInfo), RustFrontendError> {
+    let info = verify_toolchain(toolchain)?;
+    let _ = open_regular_no_symlink(driver_manifest)?;
+    let manifest = fs::canonicalize(driver_manifest).map_err(|source| RustFrontendError::Io {
+        path: driver_manifest.to_path_buf(),
+        source,
+    })?;
+
+    let effective_target = if let Some(dir) = target_dir {
+        dir.to_path_buf()
+    } else if let Ok(env_dir) = std::env::var("CPP_CONTRACTS_DRIVER_TARGET_DIR") {
+        if !env_dir.trim().is_empty() {
+            PathBuf::from(env_dir)
+        } else {
+            manifest
+                .parent()
+                .ok_or_else(|| {
+                    RustFrontendError::Driver("driver manifest has no parent directory".into())
+                })?
+                .join("target")
+        }
+    } else {
+        manifest
+            .parent()
+            .ok_or_else(|| {
+                RustFrontendError::Driver("driver manifest has no parent directory".into())
+            })?
+            .join("target")
+    };
+    reject_symlink_ancestors(&effective_target, None)?;
+
+    let plus = format!("+{toolchain}");
+    let out = Command::new("cargo")
+        .args([&plus, "build", "--manifest-path"])
+        .arg(&manifest)
+        .arg("--target-dir")
+        .arg(&effective_target)
+        .output()
+        .map_err(|source| RustFrontendError::Io {
+            path: PathBuf::from("cargo"),
+            source,
+        })?;
+    let binary = effective_target
+        .join("debug")
+        .join("cpp-contracts-rustc-driver");
+    if !out.status.success() || !binary.is_file() {
+        return Err(RustFrontendError::Driver(format!(
+            "failed to build rustc_driver helper under `{toolchain}`:\n{}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+
+    let stamp_path = effective_target.join(DRIVER_TOOLCHAIN_STAMP);
+    atomic_write_text(&stamp_path, &format!("{}\n", info.raw_version))?;
+    let pinned = PinnedDriver::locate_and_pin(&binary, None)?;
+    Ok((pinned, info))
+}
+
+/// Verify that a prebuilt `PinnedDriver` matches `toolchain_info` (both stamp file and live
+/// dynamic linker probe against `toolchain_info.lib_dir`) and return required environment overrides.
+pub fn verify_driver_toolchain_match(
+    driver: &PinnedDriver,
+    toolchain_info: &ToolchainInfo,
+) -> Result<BTreeMap<String, String>, RustFrontendError> {
+    let _ = PinnedDriver::locate_and_pin(&driver.path, Some(&driver.sha256))?;
+    if let Some(target_dir) = driver.path.parent().and_then(Path::parent) {
+        let stamp_path = target_dir.join(DRIVER_TOOLCHAIN_STAMP);
+        if let Ok(meta) = fs::symlink_metadata(&stamp_path) {
+            if meta.file_type().is_symlink() {
+                return Err(RustFrontendError::Schema(SchemaError::SymlinkRejected {
+                    path: stamp_path,
+                }));
+            }
+            if !meta.file_type().is_file() {
+                return Err(RustFrontendError::Driver(
+                    "invalid driver toolchain stamp".into(),
+                ));
+            }
+            let recorded = read_regular_to_string(&stamp_path)?;
+            let expected = format!("{}\n", toolchain_info.raw_version);
+            if recorded != expected {
+                return Err(RustFrontendError::Driver(format!(
+                    "driver/toolchain mismatch: driver was built with `{}` but active toolchain is `{}`",
+                    recorded.trim(),
+                    toolchain_info.raw_version
+                )));
+            }
+        }
+    }
+
+    let lib_dir_str = toolchain_info.lib_dir.to_string_lossy().to_string();
+    let ld_library_path = match std::env::var("LD_LIBRARY_PATH") {
+        Ok(existing) if !existing.is_empty() => format!("{lib_dir_str}:{existing}"),
+        _ => lib_dir_str,
+    };
+
+    let probe = Command::new(&driver.path)
+        .args(["rustc", "-vV"])
+        .env("LD_LIBRARY_PATH", &ld_library_path)
+        .output()
+        .map_err(|source| RustFrontendError::Io {
+            path: driver.path.clone(),
+            source,
+        })?;
+    if !probe.status.success() {
+        return Err(RustFrontendError::Driver(format!(
+            "driver/toolchain mismatch: `{}` failed under `{}`: {}",
+            driver.path.display(),
+            toolchain_info.toolchain,
+            String::from_utf8_lossy(&probe.stderr).trim()
+        )));
+    }
+
+    let mut env = BTreeMap::new();
+    env.insert("LD_LIBRARY_PATH".to_string(), ld_library_path);
+    Ok(env)
+}
+
+fn collect_rs_files_no_symlink(
+    base_root: &Path,
+    dir: &Path,
+    files: &mut BTreeMap<String, String>,
+) -> Result<(), RustFrontendError> {
+    let meta = fs::symlink_metadata(dir).map_err(|source| RustFrontendError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    if meta.file_type().is_symlink() {
+        return Err(RustFrontendError::Schema(SchemaError::SymlinkRejected {
+            path: dir.to_path_buf(),
+        }));
+    }
+    if !meta.file_type().is_dir() {
+        return Err(RustFrontendError::Driver(format!(
+            "expected source directory at `{}`",
+            dir.display()
+        )));
+    }
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|source| RustFrontendError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|source| RustFrontendError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?
+        .into_iter()
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+
+    for path in entries {
+        let entry_meta = fs::symlink_metadata(&path).map_err(|source| RustFrontendError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if entry_meta.file_type().is_symlink() {
+            return Err(RustFrontendError::Schema(SchemaError::SymlinkRejected {
+                path,
+            }));
+        }
+        if entry_meta.file_type().is_dir() {
+            collect_rs_files_no_symlink(base_root, &path, files)?;
+        } else if entry_meta.file_type().is_file()
+            && path.extension().and_then(|s| s.to_str()) == Some("rs")
+        {
+            let rel = path
+                .strip_prefix(base_root)
+                .map_err(|_| {
+                    RustFrontendError::Driver(format!(
+                        "source path `{}` escaped verifier root `{}`",
+                        path.display(),
+                        base_root.display()
+                    ))
+                })?
+                .to_string_lossy()
+                .replace('\\', "/");
+            files.insert(rel, sha256_file(&path)?);
+        }
+    }
+    Ok(())
+}
+
+/// Compute a deterministic SHA-256 identity fingerprint over `rust/driver/` and
+/// `rust/crates/contracts-frontend-rust/` (plus optional pinned `driver_binary`),
+/// replacing the legacy Python frontend file list hash.
+pub fn native_frontend_identity(
+    verifier_root: &Path,
+    driver_binary: Option<&Path>,
+) -> Result<FrontendIdentity, RustFrontendError> {
+    reject_symlink_ancestors(verifier_root, None)?;
+    let driver_dir = verifier_root.join("rust/driver");
+    let frontend_dir = verifier_root.join("rust/crates/contracts-frontend-rust");
+
+    let mut files = BTreeMap::new();
+    for rel in [
+        "rust/driver/Cargo.toml",
+        "rust/driver/Cargo.lock",
+        "rust/driver/rust-toolchain.toml",
+        "rust/crates/contracts-frontend-rust/Cargo.toml",
+    ] {
+        let full = verifier_root.join(rel);
+        let _ = open_regular_no_symlink(&full)?;
+        files.insert(rel.to_string(), sha256_file(&full)?);
+    }
+
+    collect_rs_files_no_symlink(verifier_root, &driver_dir.join("src"), &mut files)?;
+    collect_rs_files_no_symlink(verifier_root, &frontend_dir.join("src"), &mut files)?;
+
+    if let Some(bin) = driver_binary {
+        let _ = open_regular_no_symlink(bin)?;
+        files.insert("driver/binary".to_string(), sha256_file(bin)?);
+    }
+
+    let fingerprint = canonical_json_sha256(&files)?;
+    Ok(FrontendIdentity {
+        name: "rust-rustc-mir".to_string(),
+        version: RUST_FRONTEND_VERSION.to_string(),
+        pinned_nightly: PINNED_NIGHTLY.to_string(),
+        files,
+        fingerprint,
+    })
+}
+
+pub(crate) fn valid_package(name: &str) -> bool {
     is_safe_cargo_identifier(name)
         && name
             .chars()
             .all(|c| c.is_alphanumeric() || matches!(c, '_' | '-'))
 }
 
-fn is_safe_cargo_identifier(s: &str) -> bool {
+pub(crate) fn is_safe_cargo_identifier(s: &str) -> bool {
     !s.is_empty()
         && s.trim() == s
         && !s.starts_with('-')
@@ -123,27 +494,48 @@ fn is_safe_cargo_identifier(s: &str) -> bool {
 }
 
 /// Construct the exact Cargo invocation plan without side effects.
+///
+/// - When `config.coverage_mode == false`: requires exactly one package and a file `output_path`.
+/// - When `config.coverage_mode == true`: requires one or more distinct valid packages and a
+///   directory `output_path` where the driver writes `<crate>-<metadata>.json` receipts.
 pub fn build_driver_plan(
     config: &DriverConfig,
     driver: PinnedDriver,
     output_path: PathBuf,
     nonce: impl Into<String>,
 ) -> Result<DriverInvocationPlan, RustFrontendError> {
-    let [package] = config.packages.as_slice() else {
+    if config.packages.is_empty() {
+        return Err(RustFrontendError::Driver(
+            "driver extraction requires at least one Cargo package".into(),
+        ));
+    }
+    if !config.coverage_mode && config.packages.len() != 1 {
         return Err(RustFrontendError::Driver(
             "ordinary driver extraction requires exactly one Cargo package per output file".into(),
         ));
-    };
-    if config.coverage_mode {
-        return Err(RustFrontendError::Driver(
-            "workspace coverage emits a directory of separate coverage records".into(),
-        ));
     }
-    if !valid_package(package) {
-        return Err(RustFrontendError::Driver(format!(
-            "invalid Cargo package name {package:?}"
-        )));
+
+    let mut seen_packages = BTreeSet::new();
+    let mut seen_crates = BTreeSet::new();
+    for package in &config.packages {
+        if !valid_package(package) {
+            return Err(RustFrontendError::Driver(format!(
+                "invalid Cargo package name {package:?}"
+            )));
+        }
+        if !seen_packages.insert(package.as_str()) {
+            return Err(RustFrontendError::Driver(format!(
+                "duplicate Cargo package {package:?} in driver plan"
+            )));
+        }
+        let crate_name = package.replace('-', "_");
+        if !seen_crates.insert(crate_name.clone()) {
+            return Err(RustFrontendError::Driver(format!(
+                "ambiguous Cargo crate name {crate_name:?} in driver plan"
+            )));
+        }
     }
+
     if !is_safe_cargo_identifier(&config.profile) {
         return Err(RustFrontendError::Driver(format!(
             "invalid Cargo profile name {:?}",
@@ -163,6 +555,7 @@ pub fn build_driver_plan(
             "extraction nonce must be non-empty and contain no NUL bytes".to_string(),
         ));
     }
+
     // Validate manifest_path is a regular non-symlink file, and target_dir / output_path
     // have no symlinked ancestors or symlink targets.
     let _ = open_regular_no_symlink(&config.manifest_path)?;
@@ -174,7 +567,14 @@ pub fn build_driver_plan(
                 path: output_path,
             }));
         }
-        if meta.file_type().is_dir() {
+        if config.coverage_mode {
+            if !meta.file_type().is_dir() {
+                return Err(RustFrontendError::Driver(format!(
+                    "coverage_mode output path `{}` must be a directory, not a file",
+                    output_path.display()
+                )));
+            }
+        } else if meta.file_type().is_dir() {
             return Err(RustFrontendError::Schema(SchemaError::NotRegularFile {
                 path: output_path,
             }));
@@ -183,7 +583,7 @@ pub fn build_driver_plan(
 
     let mut args = Vec::new();
     if let Some(ref tc) = config.toolchain {
-        if tc.trim().is_empty() || tc.starts_with('-') {
+        if !is_safe_cargo_identifier(tc) {
             return Err(RustFrontendError::Driver(format!(
                 "invalid Rust toolchain specifier `{tc}`"
             )));
@@ -202,7 +602,9 @@ pub fn build_driver_plan(
         config.profile.clone(),
         "--message-format=json-render-diagnostics".to_string(),
     ]);
-    args.extend(["-p".to_string(), package.clone()]);
+    for package in &config.packages {
+        args.extend(["-p".to_string(), package.clone()]);
+    }
     if config.no_default_features {
         args.push("--no-default-features".to_string());
     }
@@ -224,10 +626,18 @@ pub fn build_driver_plan(
         "CPP_CONTRACTS_RUST_EXTRACT_NONCE".to_string(),
         nonce.clone(),
     );
+    let target_crates: Vec<String> = config
+        .packages
+        .iter()
+        .map(|p| p.replace('-', "_"))
+        .collect();
     env.insert(
         "CPP_CONTRACTS_RUST_TARGET_CRATE".to_string(),
-        package.replace('-', "_"),
+        target_crates.join(","),
     );
+    if config.coverage_mode {
+        env.insert("CPP_CONTRACTS_RUST_COVERAGE".to_string(), "1".to_string());
+    }
     env.insert("CARGO_INCREMENTAL".to_string(), "0".to_string());
 
     Ok(DriverInvocationPlan {
@@ -238,6 +648,166 @@ pub fn build_driver_plan(
         nonce,
         driver,
     })
+}
+
+fn parse_coverage_receipt_filename(file_name: &str) -> Result<(String, String), RustFrontendError> {
+    let stem = file_name.strip_suffix(".json").ok_or_else(|| {
+        RustFrontendError::Driver(format!(
+            "coverage receipt `{file_name}` must have `.json` suffix"
+        ))
+    })?;
+    let (crate_name, metadata) = stem.rsplit_once('-').ok_or_else(|| {
+        RustFrontendError::Driver(format!(
+            "coverage receipt `{file_name}` must match `<crate>-<metadata>.json`"
+        ))
+    })?;
+    if crate_name.is_empty()
+        || !crate_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    {
+        return Err(RustFrontendError::Driver(format!(
+            "invalid crate name in coverage receipt filename `{file_name}`"
+        )));
+    }
+    if metadata.is_empty()
+        || !metadata
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(RustFrontendError::Driver(format!(
+            "invalid metadata hash in coverage receipt filename `{file_name}`"
+        )));
+    }
+    Ok((crate_name.to_string(), metadata.to_string()))
+}
+
+/// Deterministically read and validate all `<crate>-<metadata>.json` coverage receipts
+/// from `dir`, rejecting symlinks, malformed filenames, stale nonces, crate mismatches,
+/// and duplicate receipts.
+pub fn read_coverage_directory(
+    dir: &Path,
+    expected_nonce: &str,
+) -> Result<Vec<CoverageReceiptFile>, RustFrontendError> {
+    if expected_nonce.trim().is_empty() || expected_nonce.contains('\0') {
+        return Err(RustFrontendError::Driver(
+            "expected coverage nonce must be non-empty and contain no NUL bytes".into(),
+        ));
+    }
+    reject_symlink_ancestors(dir, None)?;
+    let dir_meta = fs::symlink_metadata(dir).map_err(|source| RustFrontendError::Io {
+        path: dir.to_path_buf(),
+        source,
+    })?;
+    if dir_meta.file_type().is_symlink() {
+        return Err(RustFrontendError::Schema(SchemaError::SymlinkRejected {
+            path: dir.to_path_buf(),
+        }));
+    }
+    if !dir_meta.file_type().is_dir() {
+        return Err(RustFrontendError::Driver(format!(
+            "coverage output path `{}` is not a directory",
+            dir.display()
+        )));
+    }
+
+    let mut entries: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|source| RustFrontendError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|source| RustFrontendError::Io {
+            path: dir.to_path_buf(),
+            source,
+        })?
+        .into_iter()
+        .map(|e| e.path())
+        .collect();
+    entries.sort();
+
+    let mut receipts = Vec::new();
+    let mut seen_keys = BTreeSet::new();
+    for path in entries {
+        let meta = fs::symlink_metadata(&path).map_err(|source| RustFrontendError::Io {
+            path: path.clone(),
+            source,
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(RustFrontendError::Schema(SchemaError::SymlinkRejected {
+                path,
+            }));
+        }
+        if meta.file_type().is_dir() {
+            continue;
+        }
+        let Some(file_name) = path.file_name().and_then(|s| s.to_str()) else {
+            return Err(RustFrontendError::Driver(format!(
+                "non-UTF-8 entry in coverage output directory `{}`",
+                dir.display()
+            )));
+        };
+        if !file_name.ends_with(".json") {
+            continue;
+        }
+        if !meta.file_type().is_file() {
+            return Err(RustFrontendError::Schema(SchemaError::NotRegularFile {
+                path,
+            }));
+        }
+
+        let (crate_name, metadata_hash) = parse_coverage_receipt_filename(file_name)?;
+        let unit_key = format!("{crate_name}-{metadata_hash}");
+        if !seen_keys.insert(unit_key.clone()) {
+            return Err(RustFrontendError::Driver(format!(
+                "duplicate coverage receipt `{unit_key}`"
+            )));
+        }
+
+        let raw_json = read_regular_to_string(&path)?;
+        let receipt_sha256 = sha256_bytes(raw_json.as_bytes());
+        let payload: Value = serde_json::from_str(&raw_json)?;
+
+        if payload.get("nonce").and_then(Value::as_str) != Some(expected_nonce) {
+            return Err(RustFrontendError::Driver(format!(
+                "stale or missing nonce in coverage receipt `{file_name}`"
+            )));
+        }
+        if payload.get("schema_version").and_then(Value::as_u64) != Some(1)
+            || payload.get("kind").and_then(Value::as_str) != Some("rust-mir-extraction")
+        {
+            return Err(RustFrontendError::Driver(format!(
+                "unsupported schema or kind in coverage receipt `{file_name}`"
+            )));
+        }
+        if payload.get("crate_name").and_then(Value::as_str) != Some(crate_name.as_str()) {
+            return Err(RustFrontendError::Driver(format!(
+                "coverage receipt `{file_name}` crate_name does not match filename `{crate_name}`"
+            )));
+        }
+        if !payload.get("coverage").is_some_and(Value::is_object) {
+            return Err(RustFrontendError::Driver(format!(
+                "coverage receipt `{file_name}` missing `coverage` payload object"
+            )));
+        }
+
+        receipts.push(CoverageReceiptFile {
+            unit_key,
+            crate_name,
+            metadata_hash,
+            path,
+            receipt_sha256,
+            payload,
+        });
+    }
+
+    if receipts.is_empty() {
+        return Err(RustFrontendError::Driver(format!(
+            "no coverage receipts produced in `{}` (warm Cargo cache may have skipped RUSTC_WRAPPER)",
+            dir.display()
+        )));
+    }
+    Ok(receipts)
 }
 
 // The execution plan crosses a serialization boundary. Check both Cargo's
@@ -281,8 +851,44 @@ fn selected_crate(plan: &DriverInvocationPlan, profile: &str) -> Result<String, 
     Ok(target)
 }
 
-/// Execute a `DriverInvocationPlan`, read the emitted extraction JSON safely via `fs_safe`,
-/// verify the nonce, and return the validated `RustExtractionReport`.
+fn validate_coverage_plan(
+    plan: &DriverInvocationPlan,
+    profile: &str,
+) -> Result<BTreeSet<String>, RustFrontendError> {
+    let mut packages = Vec::new();
+    for pair in plan.args.windows(2) {
+        if pair[0] == "-p" {
+            packages.push(pair[1].as_str());
+        }
+    }
+    let profile_args: Vec<&str> = plan
+        .args
+        .windows(2)
+        .filter(|p| p[0] == "--profile")
+        .map(|p| p[1].as_str())
+        .collect();
+    let env = |key: &str| plan.env.get(key).map(String::as_str);
+    let expected_crates: Vec<String> = packages.iter().map(|p| p.replace('-', "_")).collect();
+    if packages.is_empty()
+        || packages.iter().any(|p| !valid_package(p))
+        || !is_safe_cargo_identifier(profile)
+        || profile_args != [profile]
+        || env("CPP_CONTRACTS_RUST_COVERAGE") != Some("1")
+        || env("CPP_CONTRACTS_RUST_TARGET_CRATE") != Some(expected_crates.join(",").as_str())
+        || env("CPP_CONTRACTS_RUST_EXTRACT_NONCE") != Some(plan.nonce.as_str())
+        || env("CPP_CONTRACTS_RUST_EXTRACT_OUT") != plan.output_path.to_str()
+        || env("RUSTC_WRAPPER") != plan.driver.path.to_str()
+    {
+        return Err(RustFrontendError::Driver(
+            "coverage driver plan disagrees with coverage crate, profile, output or wrapper selection"
+                .into(),
+        ));
+    }
+    Ok(expected_crates.into_iter().collect())
+}
+
+/// Execute an ordinary (non-coverage) `DriverInvocationPlan`, read the emitted extraction JSON
+/// safely via `fs_safe`, verify the nonce, and return the validated `RustExtractionReport`.
 pub fn execute_driver_plan(
     plan: &DriverInvocationPlan,
     profile: &str,
@@ -343,4 +949,96 @@ pub fn execute_driver_plan(
         )));
     }
     Ok(report)
+}
+
+/// Execute a `coverage_mode = true` `DriverInvocationPlan`, clearing any stale `.json` receipts
+/// from the output directory before invocation and validating every emitted `<crate>-<metadata>.json`.
+pub fn execute_coverage_plan(
+    plan: &DriverInvocationPlan,
+    profile: &str,
+) -> Result<CoveragePlanExecution, RustFrontendError> {
+    let expected_crates = validate_coverage_plan(plan, profile)?;
+    let _ = PinnedDriver::locate_and_pin(&plan.driver.path, Some(&plan.driver.sha256))?;
+    reject_symlink_ancestors(&plan.output_path, None)?;
+
+    match fs::symlink_metadata(&plan.output_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(RustFrontendError::Schema(SchemaError::SymlinkRejected {
+                    path: plan.output_path.clone(),
+                }));
+            }
+            if !meta.file_type().is_dir() {
+                return Err(RustFrontendError::Driver(format!(
+                    "coverage output path `{}` must be a directory",
+                    plan.output_path.display()
+                )));
+            }
+            // Clear stale .json receipts to fail closed on warm Cargo cache hits.
+            for entry in fs::read_dir(&plan.output_path).map_err(|source| RustFrontendError::Io {
+                path: plan.output_path.clone(),
+                source,
+            })? {
+                let entry = entry.map_err(|source| RustFrontendError::Io {
+                    path: plan.output_path.clone(),
+                    source,
+                })?;
+                let path = entry.path();
+                let entry_meta = fs::symlink_metadata(&path).map_err(|source| RustFrontendError::Io {
+                    path: path.clone(),
+                    source,
+                })?;
+                if entry_meta.file_type().is_symlink() {
+                    return Err(RustFrontendError::Schema(SchemaError::SymlinkRejected {
+                        path,
+                    }));
+                }
+                if entry_meta.file_type().is_file()
+                    && path.extension().and_then(|s| s.to_str()) == Some("json")
+                {
+                    fs::remove_file(&path).map_err(|source| RustFrontendError::Io {
+                        path,
+                        source,
+                    })?;
+                }
+            }
+        }
+        Err(_) => {
+            fs::create_dir_all(&plan.output_path).map_err(|source| RustFrontendError::Io {
+                path: plan.output_path.clone(),
+                source,
+            })?;
+        }
+    }
+
+    let mut cmd = Command::new(&plan.program);
+    cmd.args(&plan.args);
+    for (k, v) in &plan.env {
+        cmd.env(k, v);
+    }
+    let output = cmd.output().map_err(|source| RustFrontendError::Io {
+        path: PathBuf::from(&plan.program),
+        source,
+    })?;
+    if !output.status.success() {
+        return Err(RustFrontendError::Driver(format!(
+            "cargo coverage driver invocation failed with status {}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim()
+        )));
+    }
+
+    let receipts = read_coverage_directory(&plan.output_path, &plan.nonce)?;
+    let observed_crates: BTreeSet<String> =
+        receipts.iter().map(|r| r.crate_name.clone()).collect();
+    if observed_crates != expected_crates {
+        return Err(RustFrontendError::Driver(format!(
+            "coverage receipts crates {observed_crates:?} do not match expected crates {expected_crates:?}"
+        )));
+    }
+
+    Ok(CoveragePlanExecution {
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        receipts,
+    })
 }

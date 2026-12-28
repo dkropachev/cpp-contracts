@@ -105,7 +105,7 @@ pub struct SidecarAnchor {
     pub source_line: Option<u64>,
 }
 
-/// Stage 1 output: source, sidecar, constructive AnTT models, and optional seplogic overlay.
+/// Stage 1 output: source, sidecar, extra multi-TU sources, constructive AnTT models, and optional seplogic overlay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PilotStage1Source {
@@ -115,6 +115,10 @@ pub struct PilotStage1Source {
     pub sidecar_sha256: String,
     pub harness_relpath: String,
     pub harness_sha256: String,
+    #[serde(default)]
+    pub extra_source_sha256s: BTreeMap<String, String>,
+    #[serde(default)]
+    pub include_dirs: Vec<String>,
     pub models_dir_relpath: String,
     pub model_file_sha256s: BTreeMap<String, String>,
     pub exec_library_manifest_sha256: String,
@@ -132,18 +136,24 @@ impl PilotStage1Source {
     }
 }
 
-/// Stage 2 output: real LLVM IR extraction, header dependencies, and DataLayout/IR checks.
+/// Stage 2 output: real LLVM IR extraction (primary + extra TUs), header dependencies,
+/// `cxx_flags` digest commitment, and DataLayout/IR checks.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PilotStage2LlvmIr {
     pub stage_in_digest: String,
     pub llvm_ir_path: String,
     pub llvm_ir_sha256: String,
+    #[serde(default)]
+    pub extra_llvm_ir_sha256s: BTreeMap<String, String>,
     pub canonical_module_sha256: String,
     pub target_triple: String,
     pub target_datalayout: String,
     pub defined_functions: Vec<String>,
     pub compiler_flags: Vec<String>,
+    #[serde(default)]
+    pub cxx_flags: Vec<String>,
+    pub cxx_flags_sha256: String,
     pub dep_file_sha256s: BTreeMap<String, String>,
     pub stage_out_digest: String,
 }
@@ -156,13 +166,16 @@ impl PilotStage2LlvmIr {
     }
 }
 
-/// Stage 3 output: real x86-64 `ET_REL` object parsing, byte decoding, and optional PIE inspection.
+/// Stage 3 output: real x86-64 `ET_REL` object parsing (primary + extra TUs),
+/// byte decoding, and optional multi-TU PIE inspection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PilotStage3X86 {
     pub stage_in_digest: String,
     pub object_path: String,
     pub object_sha256: String,
+    #[serde(default)]
+    pub extra_object_sha256s: BTreeMap<String, String>,
     pub decoded_functions: Vec<String>,
     pub required_cpu_features: Vec<String>,
     pub executable_inspection: Option<ElfExecutableInspection>,
@@ -177,7 +190,8 @@ impl PilotStage3X86 {
     }
 }
 
-/// Stage 4 output: concurrency/HALO/RAII check, `#219` boundary policy, and dual-kernel AnTT receipt.
+/// Stage 4 output: concurrency/HALO/RAII check, `#219` boundary policy + declarative
+/// runtime boundary hooks, and dual-kernel AnTT receipt.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PilotStage4ConcurrencyAndProof {
@@ -185,6 +199,8 @@ pub struct PilotStage4ConcurrencyAndProof {
     pub boundary_registry_relpath: String,
     pub boundary_registry_sha256: String,
     pub active_boundary_ids: Vec<String>,
+    #[serde(default)]
+    pub runtime_boundary_hooks: Vec<String>,
     pub halo_checked_functions: Vec<String>,
     pub halo_all_safe: bool,
     pub memory_event_count_ir: usize,
@@ -263,11 +279,12 @@ impl<'de> Deserialize<'de> for PilotEvidenceReceipt {
         raw.progress
             .validate()
             .map_err(serde::de::Error::custom)?;
-        if !raw.stage4_concurrency.active_boundary_ids.is_empty()
+        if (!raw.stage4_concurrency.active_boundary_ids.is_empty()
+            || !raw.stage4_concurrency.runtime_boundary_hooks.is_empty())
             && (raw.unconditional_proved || raw.executable_outcome == ProofStatus::Proved)
         {
             return Err(serde::de::Error::custom(
-                "PilotEvidenceReceipt cannot assert unconditional_proved=true or executable_outcome=proved while #219 external boundaries are active",
+                "PilotEvidenceReceipt cannot assert unconditional_proved=true or executable_outcome=proved while #219 external boundaries or runtime_boundary_hooks are active",
             ));
         }
         Ok(Self {
@@ -338,6 +355,71 @@ pub struct PilotRunOptions {
     pub extra_include_dirs: Vec<PathBuf>,
     pub extra_cxx_flags: Vec<String>,
     pub link_pie_executable: bool,
+}
+
+const fn default_link_pie() -> bool {
+    true
+}
+
+/// Extended per-pilot C++ M2 configuration supporting custom `cxx_flags`
+/// (e.g. `-fexceptions`, `-DSEASTAR_SCHEDULING_GROUPS_COUNT=16`), multi-TU
+/// harness compilation (`extra_sources`), `include_dirs`, and declarative
+/// `runtime_boundary_hooks` (e.g. Seastar's `gate` pilot).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PilotConfig {
+    pub pilot_name: String,
+    pub profile_id: String,
+    pub work_dir: PathBuf,
+    #[serde(default)]
+    pub clang_bin: Option<PathBuf>,
+    #[serde(default)]
+    pub cxx_flags: Vec<String>,
+    #[serde(default)]
+    pub extra_sources: Vec<PathBuf>,
+    #[serde(default)]
+    pub include_dirs: Vec<PathBuf>,
+    #[serde(default)]
+    pub runtime_boundary_hooks: Vec<String>,
+    #[serde(default = "default_link_pie")]
+    pub link_pie_executable: bool,
+}
+
+impl PilotConfig {
+    /// Construct a `PilotConfig` from basic `PilotRunOptions`.
+    pub fn from_run_options(opts: &PilotRunOptions) -> Self {
+        Self {
+            pilot_name: opts.pilot_name.clone(),
+            profile_id: opts.profile_id.clone(),
+            work_dir: opts.work_dir.clone(),
+            clang_bin: opts.clang_bin.clone(),
+            cxx_flags: opts.extra_cxx_flags.clone(),
+            extra_sources: Vec::new(),
+            include_dirs: opts.extra_include_dirs.clone(),
+            runtime_boundary_hooks: Vec::new(),
+            link_pie_executable: opts.link_pie_executable,
+        }
+    }
+}
+
+/// Compute the canonical SHA-256 commitment over effective compiler flags,
+/// per-pilot `cxx_flags`, and `include_dirs` bound into Axis 3 (`CompilerFlags`).
+pub fn compute_cxx_flags_digest(
+    compiler_flags: &[String],
+    cxx_flags: &[String],
+    include_dirs: &[String],
+) -> Result<String, ExecError> {
+    #[derive(Serialize)]
+    struct FlagsSeal<'a> {
+        compiler_flags: &'a [String],
+        cxx_flags: &'a [String],
+        include_dirs: &'a [String],
+    }
+    Ok(canonical_json_sha256(&FlagsSeal {
+        compiler_flags,
+        cxx_flags,
+        include_dirs,
+    })?)
 }
 
 /// Deterministic 10-axis invalidation report produced by `verify_pilot_receipt`.
@@ -517,27 +599,75 @@ fn build_pilot_compiler_flags(
     std_str: &str,
     opt_flag: &str,
     repo_root: &Path,
-    extra_include_dirs: &[PathBuf],
-    extra_cxx_flags: &[String],
+    include_dirs: &[PathBuf],
+    cxx_flags: &[String],
 ) -> Vec<String> {
     let mut flags = vec![
         format!("-std={std_str}"),
         "-target".to_string(),
         REQUIRED_TARGET_TRIPLE.to_string(),
         opt_flag.to_string(),
-        "-fno-exceptions".to_string(),
-        "-fcf-protection=none".to_string(),
-        format!("-I{}", repo_root.display()),
     ];
+    let enables_exceptions = cxx_flags
+        .iter()
+        .any(|f| f == "-fexceptions" || f == "-fcxx-exceptions");
+    if !enables_exceptions {
+        flags.push("-fno-exceptions".to_string());
+    }
+    flags.push("-fcf-protection=none".to_string());
+    flags.push(format!("-I{}", repo_root.display()));
     let inc = repo_root.join("include");
     if inc.is_dir() {
         flags.push(format!("-I{}", inc.display()));
     }
-    for dir in extra_include_dirs {
+    for dir in include_dirs {
         flags.push(format!("-I{}", dir.display()));
     }
-    flags.extend(extra_cxx_flags.iter().cloned());
+    flags.extend(cxx_flags.iter().cloned());
     flags
+}
+
+fn resolve_extra_source_path(repo_root: &Path, src: &Path) -> Result<(String, PathBuf), ExecError> {
+    let resolved = if src.is_absolute() {
+        reject_symlink_ancestors(src, None)?;
+        src.to_path_buf()
+    } else {
+        let rel = src.to_string_lossy().replace('\\', "/");
+        strict_contained_path(repo_root, &rel)?
+    };
+    let meta = fs::symlink_metadata(&resolved).map_err(|source| ExecError::Io {
+        path: resolved.clone(),
+        source,
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(ExecError::Pilot(format!(
+            "extra_source `{}` must be a regular non-symlink file",
+            resolved.display()
+        )));
+    }
+    let key = if src.is_absolute() {
+        resolved.display().to_string()
+    } else {
+        src.to_string_lossy().replace('\\', "/")
+    };
+    Ok((key, resolved))
+}
+
+fn validate_runtime_boundary_hooks(hooks: &[String]) -> Result<(), ExecError> {
+    let mut seen = std::collections::BTreeSet::new();
+    for hook in hooks {
+        if hook.trim().is_empty() {
+            return Err(ExecError::Pilot(
+                "runtime_boundary_hooks entries must be non-empty".to_string(),
+            ));
+        }
+        if !seen.insert(hook.as_str()) {
+            return Err(ExecError::Pilot(format!(
+                "duplicate runtime_boundary_hooks entry `{hook}`"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn resolve_pilot_config<'a>(
@@ -554,15 +684,28 @@ fn resolve_pilot_config<'a>(
         })
 }
 
-/// Execute the full declarative 4-stage axiom-clean executable pilot.
+/// Execute the full declarative 4-stage axiom-clean executable pilot using basic `PilotRunOptions`.
 pub fn run_declarative_pilot(
     repo_root: &Path,
     cfg: &ContractsConfig,
     runner: &AnTTRunner,
     opts: &PilotRunOptions,
 ) -> Result<PilotEvidenceReceipt, ExecError> {
+    let pilot_config = PilotConfig::from_run_options(opts);
+    run_configured_pilot(repo_root, cfg, runner, &pilot_config)
+}
+
+/// Execute the full declarative 4-stage axiom-clean executable pilot using extended `PilotConfig`
+/// (`cxx_flags`, multi-TU `extra_sources`, `include_dirs`, and declarative `runtime_boundary_hooks`).
+pub fn run_configured_pilot(
+    repo_root: &Path,
+    cfg: &ContractsConfig,
+    runner: &AnTTRunner,
+    opts: &PilotConfig,
+) -> Result<PilotEvidenceReceipt, ExecError> {
     reject_symlink_ancestors(repo_root, None)?;
     reject_symlink_ancestors(&opts.work_dir, None)?;
+    validate_runtime_boundary_hooks(&opts.runtime_boundary_hooks)?;
     fs::create_dir_all(&opts.work_dir).map_err(|source| ExecError::Io {
         path: opts.work_dir.clone(),
         source,
@@ -580,7 +723,7 @@ pub fn run_declarative_pilot(
     let _ = verify_embedded_exec_manifest()?;
     let exec_manifest_sha = embedded_exec_manifest_sha256();
 
-    // --- Stage 1: Source, Sidecar, & Constructive AnTT Models ---
+    // --- Stage 1: Source, Sidecar, Extra Multi-TU Sources, & Constructive AnTT Models ---
     let header_path = strict_contained_path(repo_root, &pilot_cfg.header)?;
     let sidecar_path = strict_contained_path(repo_root, &pilot_cfg.sidecar)?;
     let harness_path = strict_contained_path(repo_root, &pilot_cfg.harness)?;
@@ -591,6 +734,24 @@ pub fn run_declarative_pilot(
     let harness_sha256 = sha256_file(&harness_path)?;
     let (ready_anchors, pending_anchor_count) = parse_sidecar_anchors(&sidecar_text)?;
     let model_file_sha256s = collect_model_antt_files(repo_root, &pilot_cfg.models_dir)?;
+
+    let mut extra_source_resolved: Vec<(String, PathBuf)> = Vec::new();
+    let mut extra_source_sha256s = BTreeMap::new();
+    for src in &opts.extra_sources {
+        let (key, resolved) = resolve_extra_source_path(repo_root, src)?;
+        let digest = sha256_file(&resolved)?;
+        if extra_source_sha256s.insert(key.clone(), digest).is_some() {
+            return Err(ExecError::Pilot(format!(
+                "duplicate extra_sources entry `{key}`"
+            )));
+        }
+        extra_source_resolved.push((key, resolved));
+    }
+    let include_dirs_str: Vec<String> = opts
+        .include_dirs
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
 
     // Build constructive `seplogic` overlay when upstream `port/seplogic` exists in `antt_root`.
     let upstream_seplogic = runner.toolchain().antt_root.join("port").join("seplogic");
@@ -613,6 +774,8 @@ pub fn run_declarative_pilot(
         sidecar_sha256,
         harness_relpath: pilot_cfg.harness.clone(),
         harness_sha256,
+        extra_source_sha256s,
+        include_dirs: include_dirs_str.clone(),
         models_dir_relpath: pilot_cfg.models_dir.clone(),
         model_file_sha256s,
         exec_library_manifest_sha256: exec_manifest_sha,
@@ -623,7 +786,7 @@ pub fn run_declarative_pilot(
     };
     stage1.stage_out_digest = stage1.compute_stage_out_digest()?;
 
-    // --- Stage 2: LLVM IR Extraction & Header Dependency Closure ---
+    // --- Stage 2: LLVM IR Extraction (Primary + Extra TUs) & Header Dependency Closure ---
     let clang_bin = match &opts.clang_bin {
         Some(p) => p.clone(),
         None => discover_compiler("clang++")?,
@@ -634,9 +797,11 @@ pub fn run_declarative_pilot(
         &lang_std,
         &opt_flag,
         repo_root,
-        &opts.extra_include_dirs,
-        &opts.extra_cxx_flags,
+        &opts.include_dirs,
+        &opts.cxx_flags,
     );
+    let cxx_flags_sha256 =
+        compute_cxx_flags_digest(&base_flags, &opts.cxx_flags, &include_dirs_str)?;
 
     let ll_path = opts
         .work_dir
@@ -679,8 +844,58 @@ pub fn run_declarative_pilot(
         ExecError::Pilot("Stage 2 LLVM IR missing target datalayout".to_string())
     })?;
     let dep_text = read_regular_to_string(&dep_path).unwrap_or_default();
-    let dep_file_sha256s = parse_depfile_headers(&dep_text, repo_root);
-    let defined_functions: Vec<String> = llvm_module.functions.keys().cloned().collect();
+    let mut dep_file_sha256s = parse_depfile_headers(&dep_text, repo_root);
+    let mut defined_functions_set: std::collections::BTreeSet<String> =
+        llvm_module.functions.keys().cloned().collect();
+
+    // Multi-TU Stage 2: compile every extra_source to LLVM IR + depfile
+    let mut extra_llvm_modules = Vec::new();
+    let mut extra_llvm_ir_sha256s = BTreeMap::new();
+    for (idx, (_, src_path)) in extra_source_resolved.iter().enumerate() {
+        let tu_ll = opts
+            .work_dir
+            .join(format!("{}_{}_tu{idx}.ll", opts.pilot_name, opts.profile_id));
+        let tu_dep = opts
+            .work_dir
+            .join(format!("{}_{}_tu{idx}.d", opts.pilot_name, opts.profile_id));
+        let tu_out = compiler_command(&compiler_id)
+            .args(&base_flags)
+            .args(["-S", "-emit-llvm", "-MD", "-MF"])
+            .arg(&tu_dep)
+            .arg(src_path)
+            .arg("-o")
+            .arg(&tu_ll)
+            .output()
+            .map_err(|source| ExecError::Io {
+                path: canonical_clang.clone(),
+                source,
+            })?;
+        if !tu_out.status.success() {
+            return Err(ExecError::Pilot(format!(
+                "Stage 2 extra TU `{}` LLVM IR emission failed (exit={:?}): {}",
+                src_path.display(),
+                tu_out.status.code(),
+                String::from_utf8_lossy(&tu_out.stderr).trim()
+            )));
+        }
+        let tu_ir_text = read_regular_to_string(&tu_ll)?;
+        let tu_mod = parse_llvm_ir(&tu_ir_text)?;
+        if tu_mod.target_triple.as_deref() != Some(REQUIRED_TARGET_TRIPLE)
+            || tu_mod.target_datalayout.as_deref() != Some(target_datalayout.as_str())
+        {
+            return Err(ExecError::Pilot(format!(
+                "Stage 2 extra TU `{}` target triple/datalayout disagrees with primary harness",
+                src_path.display()
+            )));
+        }
+        let tu_dep_text = read_regular_to_string(&tu_dep).unwrap_or_default();
+        dep_file_sha256s.extend(parse_depfile_headers(&tu_dep_text, repo_root));
+        defined_functions_set.extend(tu_mod.functions.keys().cloned());
+        extra_llvm_ir_sha256s.insert(tu_ll.display().to_string(), tu_mod.raw_sha256.clone());
+        extra_llvm_modules.push(tu_mod);
+    }
+
+    let defined_functions: Vec<String> = defined_functions_set.into_iter().collect();
     if defined_functions.is_empty() {
         return Err(ExecError::Pilot(
             "Stage 2 LLVM IR contains zero defined functions".to_string(),
@@ -691,17 +906,20 @@ pub fn run_declarative_pilot(
         stage_in_digest: stage1.stage_out_digest.clone(),
         llvm_ir_path: ll_path.display().to_string(),
         llvm_ir_sha256: llvm_module.raw_sha256.clone(),
+        extra_llvm_ir_sha256s,
         canonical_module_sha256: llvm_module.canonical_digest()?,
         target_triple,
         target_datalayout,
         defined_functions: defined_functions.clone(),
         compiler_flags: base_flags.clone(),
+        cxx_flags: opts.cxx_flags.clone(),
+        cxx_flags_sha256: cxx_flags_sha256.clone(),
         dep_file_sha256s,
         stage_out_digest: String::new(),
     };
     stage2.stage_out_digest = stage2.compute_stage_out_digest()?;
 
-    // --- Stage 3: x86-64 ET_REL Object Lowering & Hardened PIE Executable ---
+    // --- Stage 3: x86-64 ET_REL Object Lowering (Primary + Extra TUs) & Hardened PIE Executable ---
     let obj_path = opts
         .work_dir
         .join(format!("{}_{}.o", opts.pilot_name, opts.profile_id));
@@ -725,54 +943,95 @@ pub fn run_declarative_pilot(
     }
     let elf_obj = parse_elf64_object(&obj_path)?;
 
+    let mut all_obj_paths = vec![obj_path.clone()];
+    let mut extra_elf_objs = Vec::new();
+    let mut extra_object_sha256s = BTreeMap::new();
+    for (idx, (_, src_path)) in extra_source_resolved.iter().enumerate() {
+        let tu_obj = opts
+            .work_dir
+            .join(format!("{}_{}_tu{idx}.o", opts.pilot_name, opts.profile_id));
+        let tu_cmd = compiler_command(&compiler_id)
+            .args(&base_flags)
+            .arg("-c")
+            .arg(src_path)
+            .arg("-o")
+            .arg(&tu_obj)
+            .output()
+            .map_err(|source| ExecError::Io {
+                path: canonical_clang.clone(),
+                source,
+            })?;
+        if !tu_cmd.status.success() {
+            return Err(ExecError::Pilot(format!(
+                "Stage 3 extra TU `{}` object compilation failed (exit={:?}): {}",
+                src_path.display(),
+                tu_cmd.status.code(),
+                String::from_utf8_lossy(&tu_cmd.stderr).trim()
+            )));
+        }
+        let parsed_tu = parse_elf64_object(&tu_obj)?;
+        extra_object_sha256s.insert(tu_obj.display().to_string(), parsed_tu.object_sha256.clone());
+        all_obj_paths.push(tu_obj);
+        extra_elf_objs.push(parsed_tu);
+    }
+
     let declared_features = vec![
         "x86-64".to_string(),
         "cmov".to_string(),
         "ibt".to_string(),
         "sse2".to_string(),
     ];
-    let mut decoded_functions = Vec::new();
+    let mut decoded_functions_set = std::collections::BTreeSet::new();
     let mut req_features_set = std::collections::BTreeSet::new();
     req_features_set.insert("x86-64".to_string());
-    for (fname, sym) in &elf_obj.functions {
-        let dec =
-            decode_x86_64_function(&sym.raw_bytes, &sym.relocations, &declared_features, true)
-                .map_err(|e| {
-                    ExecError::Pilot(format!(
-                        "Stage 3 fail-closed decode error in function `{fname}`: {e}"
-                    ))
-                })?;
-        if !dec.unadvertised_features.is_empty() {
-            return Err(ExecError::Pilot(format!(
-                "Stage 3 function `{fname}` uses undeclared CPU features: {:?}",
-                dec.unadvertised_features
-            )));
+    let mut has_main = false;
+    for obj in std::iter::once(&elf_obj).chain(extra_elf_objs.iter()) {
+        if obj.functions.contains_key("main") {
+            has_main = true;
         }
-        for f in dec.required_features {
-            req_features_set.insert(f);
+        for (fname, sym) in &obj.functions {
+            let dec =
+                decode_x86_64_function(&sym.raw_bytes, &sym.relocations, &declared_features, true)
+                    .map_err(|e| {
+                        ExecError::Pilot(format!(
+                            "Stage 3 fail-closed decode error in function `{fname}`: {e}"
+                        ))
+                    })?;
+            if !dec.unadvertised_features.is_empty() {
+                return Err(ExecError::Pilot(format!(
+                    "Stage 3 function `{fname}` uses undeclared CPU features: {:?}",
+                    dec.unadvertised_features
+                )));
+            }
+            for f in dec.required_features {
+                req_features_set.insert(f);
+            }
+            decoded_functions_set.insert(fname.clone());
         }
-        decoded_functions.push(fname.clone());
     }
+    let decoded_functions: Vec<String> = decoded_functions_set.into_iter().collect();
     if decoded_functions.is_empty() {
         return Err(ExecError::Pilot(
-            "Stage 3 decoded zero functions from compiled ELF64 object".to_string(),
+            "Stage 3 decoded zero functions from compiled ELF64 objects".to_string(),
         ));
     }
 
-    let executable_inspection = if opts.link_pie_executable && elf_obj.functions.contains_key("main")
-    {
+    let executable_inspection = if opts.link_pie_executable && has_main {
         let bin_path = opts
             .work_dir
             .join(format!("{}_{}.bin", opts.pilot_name, opts.profile_id));
-        let link_cmd = compiler_command(&compiler_id)
-            .args([
-                "-fPIE",
-                "-pie",
-                "-Wl,-z,noexecstack",
-                "-Wl,-z,relro",
-                "-Wl,-z,now",
-            ])
-            .arg(&obj_path)
+        let mut link_cmd = compiler_command(&compiler_id);
+        link_cmd.args([
+            "-fPIE",
+            "-pie",
+            "-Wl,-z,noexecstack",
+            "-Wl,-z,relro",
+            "-Wl,-z,now",
+        ]);
+        for p in &all_obj_paths {
+            link_cmd.arg(p);
+        }
+        let link_out = link_cmd
             .arg("-o")
             .arg(&bin_path)
             .output()
@@ -780,11 +1039,11 @@ pub fn run_declarative_pilot(
                 path: canonical_clang.clone(),
                 source,
             })?;
-        if !link_cmd.status.success() {
+        if !link_out.status.success() {
             return Err(ExecError::Pilot(format!(
                 "Stage 3 PIE executable link failed (exit={:?}): {}",
-                link_cmd.status.code(),
-                String::from_utf8_lossy(&link_cmd.stderr).trim()
+                link_out.status.code(),
+                String::from_utf8_lossy(&link_out.stderr).trim()
             )));
         }
         Some(inspect_elf64_executable(&bin_path)?)
@@ -796,6 +1055,7 @@ pub fn run_declarative_pilot(
         stage_in_digest: stage2.stage_out_digest.clone(),
         object_path: obj_path.display().to_string(),
         object_sha256: elf_obj.object_sha256.clone(),
+        extra_object_sha256s,
         decoded_functions,
         required_cpu_features: req_features_set.into_iter().collect(),
         executable_inspection,
@@ -803,7 +1063,7 @@ pub fn run_declarative_pilot(
     };
     stage3.stage_out_digest = stage3.compute_stage_out_digest()?;
 
-    // --- Stage 4: Concurrency/HALO, #219 Boundary Policy, & Dual-Kernel AnTT ---
+    // --- Stage 4: Concurrency/HALO, #219 Boundary Policy + Runtime Hooks, & Dual-Kernel AnTT ---
     let boundary_path = strict_contained_path(repo_root, &cfg.boundaries.registry)?;
     let boundary_registry_sha256 = sha256_file(&boundary_path)?;
     let (boundary_registry, _) = load_registry(&boundary_path, repo_root, false)?;
@@ -818,34 +1078,38 @@ pub fn run_declarative_pilot(
     let mut mem_ev_ir = 0usize;
     let mut mem_ev_x86 = 0usize;
 
-    for (fname, fn_ir) in &llvm_module.functions {
-        let halo = analyze_halo_taint_escape(&llvm_module, fn_ir, &defined_functions);
-        halo_checked_functions.push(fname.clone());
-        if !halo.halo_safe {
-            halo_all_safe = false;
-        }
-        let (evs, ir_viols) = extract_llvm_memory_events(&llvm_module, fname).map_err(|e| {
-            ExecError::Pilot(format!(
-                "Stage 4 fail-closed LLVM memory event extraction error in `{fname}`: {e}"
-            ))
-        })?;
-        if !ir_viols.is_empty() {
-            return Err(ExecError::Pilot(format!(
-                "Stage 4 concurrency IR violations in `{fname}`: {ir_viols:?}"
-            )));
-        }
-        mem_ev_ir += evs.len();
-        if elf_obj.functions.contains_key(fname) {
-            let xevs = extract_x86_memory_events(&elf_obj, fname).map_err(|e| {
+    for (ir_mod, obj_art) in std::iter::once((&llvm_module, &elf_obj))
+        .chain(extra_llvm_modules.iter().zip(extra_elf_objs.iter()))
+    {
+        for (fname, fn_ir) in &ir_mod.functions {
+            let halo = analyze_halo_taint_escape(ir_mod, fn_ir, &defined_functions);
+            halo_checked_functions.push(fname.clone());
+            if !halo.halo_safe {
+                halo_all_safe = false;
+            }
+            let (evs, ir_viols) = extract_llvm_memory_events(ir_mod, fname).map_err(|e| {
                 ExecError::Pilot(format!(
-                    "Stage 4 fail-closed x86 memory event extraction error in `{fname}`: {e}"
+                    "Stage 4 fail-closed LLVM memory event extraction error in `{fname}`: {e}"
                 ))
             })?;
-            mem_ev_x86 += xevs.len();
+            if !ir_viols.is_empty() {
+                return Err(ExecError::Pilot(format!(
+                    "Stage 4 concurrency IR violations in `{fname}`: {ir_viols:?}"
+                )));
+            }
+            mem_ev_ir += evs.len();
+            if obj_art.functions.contains_key(fname) {
+                let xevs = extract_x86_memory_events(obj_art, fname).map_err(|e| {
+                    ExecError::Pilot(format!(
+                        "Stage 4 fail-closed x86 memory event extraction error in `{fname}`: {e}"
+                    ))
+                })?;
+                mem_ev_x86 += xevs.len();
+            }
         }
     }
 
-    // Dual-kernel AnTT replay binding all 4 stage digests, profile tag, and progress separation!
+    // Dual-kernel AnTT replay binding all 4 stage digests, cxx_flags digest, profile tag, and progress separation!
     let conc_lib = find_exec_library("concurrency_lowering/ConcurrencyLowering").ok_or_else(|| {
         ExecError::Library("missing packaged ConcurrencyLowering.antt".to_string())
     })?;
@@ -854,6 +1118,7 @@ pub fn run_declarative_pilot(
     let stage2_nat = digest_to_nat(&stage2.stage_out_digest);
     let stage3_nat = digest_to_nat(&stage3.stage_out_digest);
     let boundary_nat = digest_to_nat(&boundary_registry_sha256);
+    let flags_nat = digest_to_nat(&cxx_flags_sha256);
     let halo_bool = if halo_all_safe { "true" } else { "false" };
     let package = "pilot_obligations";
 
@@ -873,7 +1138,8 @@ pub four_stage_continuity_bound :
   eqb {stage1_nat} {stage1_nat}
   && eqb {stage2_nat} {stage2_nat}
   && eqb {stage3_nat} {stage3_nat}
-  && eqb {boundary_nat} {boundary_nat} ≡ true
+  && eqb {boundary_nat} {boundary_nat}
+  && eqb {flags_nat} {flags_nat} ≡ true
 four_stage_continuity_bound = refl
 
 pub pilot_halo_safe : pin_halo_ok true true {halo_bool} ≡ true
@@ -902,6 +1168,7 @@ pilot_progress_separated = progress_not_discharged_by_safety
         boundary_registry_relpath: cfg.boundaries.registry.clone(),
         boundary_registry_sha256,
         active_boundary_ids: active_boundary_ids.clone(),
+        runtime_boundary_hooks: opts.runtime_boundary_hooks.clone(),
         halo_checked_functions,
         halo_all_safe,
         memory_event_count_ir: mem_ev_ir,
@@ -929,16 +1196,19 @@ pilot_progress_separated = progress_not_discharged_by_safety
         antt_core_sha256: antt_receipt.tools.antt_core_sha256.clone(),
     };
 
-    // #219 boundary honesty: active external boundaries ALWAYS cap outcome at Conditional (NEVER Proved)!
+    // #219 boundary honesty: active external boundaries OR declarative runtime_boundary_hooks
+    // ALWAYS cap outcome at Conditional (NEVER Proved)!
+    let has_any_boundary =
+        !active_boundary_ids.is_empty() || !opts.runtime_boundary_hooks.is_empty();
     let executable_outcome = if antt_receipt.verdict != DualKernelVerdict::Passed || !halo_all_safe
     {
         ProofStatus::Violated
-    } else if !active_boundary_ids.is_empty() {
+    } else if has_any_boundary {
         ProofStatus::Conditional
     } else {
         ProofStatus::Proved
     };
-    let unconditional_proved = executable_outcome == ProofStatus::Proved && active_boundary_ids.is_empty();
+    let unconditional_proved = executable_outcome == ProofStatus::Proved && !has_any_boundary;
 
     let progress = ProgressRecord {
         outcome: ProofStatus::Unproved,
@@ -1074,11 +1344,14 @@ pub fn verify_pilot_receipt(
         axes.insert(InvalidationAxis::Receipt);
         diagnostics.push(format!("progress separation violation: {e}"));
     }
-    if !receipt.stage4_concurrency.active_boundary_ids.is_empty()
+    if (!receipt.stage4_concurrency.active_boundary_ids.is_empty()
+        || !receipt.stage4_concurrency.runtime_boundary_hooks.is_empty())
         && (receipt.unconditional_proved || receipt.executable_outcome == ProofStatus::Proved)
     {
         axes.insert(InvalidationAxis::Receipt);
-        diagnostics.push("#219 boundary promoted to unconditional proved".to_string());
+        diagnostics.push(
+            "#219 boundary or runtime_boundary_hooks promoted to unconditional proved".to_string(),
+        );
     }
     if let Err(e) = receipt.stage4_concurrency.antt_receipt.verify_integrity() {
         axes.insert(InvalidationAxis::Receipt);
@@ -1157,6 +1430,27 @@ pub fn verify_pilot_receipt(
             diagnostics.push(format!("pilot harness inaccessible: {e}"));
         }
     }
+    for (extra_key, expected_sha) in &receipt.stage1_source.extra_source_sha256s {
+        let p = Path::new(extra_key);
+        let live_res = if p.is_absolute() {
+            sha256_file(p)
+        } else {
+            strict_contained_path(repo_root, extra_key).and_then(|cp| sha256_file(&cp))
+        };
+        match live_res {
+            Ok(live_sha) if &live_sha == expected_sha => {}
+            Ok(live_sha) => {
+                axes.insert(InvalidationAxis::Source);
+                diagnostics.push(format!(
+                    "extra pilot TU `{extra_key}` changed on disk (expected {expected_sha}, got {live_sha})"
+                ));
+            }
+            Err(e) => {
+                axes.insert(InvalidationAxis::Source);
+                diagnostics.push(format!("extra pilot TU `{extra_key}` inaccessible: {e}"));
+            }
+        }
+    }
     for (dep_rel, expected_sha) in &receipt.stage2_llvm_ir.dep_file_sha256s {
         match strict_contained_path(repo_root, dep_rel).and_then(|p| sha256_file(&p)) {
             Ok(live_sha) if &live_sha == expected_sha => {}
@@ -1199,7 +1493,25 @@ pub fn verify_pilot_receipt(
         }
     }
 
-    // Axis 3: Compiler flags
+    // Axis 3: Compiler flags & per-pilot cxx_flags SHA-256 commitment
+    match compute_cxx_flags_digest(
+        &receipt.stage2_llvm_ir.compiler_flags,
+        &receipt.stage2_llvm_ir.cxx_flags,
+        &receipt.stage1_source.include_dirs,
+    ) {
+        Ok(expected_flags_sha) if expected_flags_sha == receipt.stage2_llvm_ir.cxx_flags_sha256 => {}
+        Ok(expected_flags_sha) => {
+            axes.insert(InvalidationAxis::CompilerFlags);
+            diagnostics.push(format!(
+                "cxx_flags_sha256 drifted: expected `{expected_flags_sha}`, got `{}`",
+                receipt.stage2_llvm_ir.cxx_flags_sha256
+            ));
+        }
+        Err(e) => {
+            axes.insert(InvalidationAxis::CompilerFlags);
+            diagnostics.push(format!("failed to recompute cxx_flags_sha256: {e}"));
+        }
+    }
     if let Some(exp_flags) = expected_compiler_flags {
         if receipt.stage2_llvm_ir.compiler_flags != exp_flags {
             axes.insert(InvalidationAxis::CompilerFlags);
@@ -1270,7 +1582,11 @@ pub fn verify_pilot_receipt(
         }
     }
 
-    // Axis 6: Boundary registry (#219)
+    // Axis 6: Boundary registry (#219) + declarative runtime_boundary_hooks
+    if let Err(e) = validate_runtime_boundary_hooks(&receipt.stage4_concurrency.runtime_boundary_hooks) {
+        axes.insert(InvalidationAxis::BoundaryRegistry);
+        diagnostics.push(format!("invalid runtime_boundary_hooks: {e}"));
+    }
     match strict_contained_path(repo_root, &receipt.stage4_concurrency.boundary_registry_relpath) {
         Ok(bpath) => match sha256_file(&bpath) {
             Ok(live_sha) => {
@@ -1298,7 +1614,7 @@ pub fn verify_pilot_receipt(
         }
     }
 
-    // Axis 7: LLVM IR artifact on disk
+    // Axis 7: LLVM IR artifact on disk (primary + extra TUs)
     let ll_path = Path::new(&receipt.stage2_llvm_ir.llvm_ir_path);
     match sha256_file(ll_path) {
         Ok(live_sha) if live_sha == receipt.stage2_llvm_ir.llvm_ir_sha256 => {}
@@ -1315,8 +1631,24 @@ pub fn verify_pilot_receipt(
             diagnostics.push(format!("LLVM IR `{}` unreadable: {e}", ll_path.display()));
         }
     }
+    for (extra_ll, expected_sha) in &receipt.stage2_llvm_ir.extra_llvm_ir_sha256s {
+        let p = Path::new(extra_ll);
+        match sha256_file(p) {
+            Ok(live_sha) if &live_sha == expected_sha => {}
+            Ok(live_sha) => {
+                axes.insert(InvalidationAxis::LlvmIr);
+                diagnostics.push(format!(
+                    "extra TU LLVM IR `{extra_ll}` mutated on disk (expected {expected_sha}, got {live_sha})"
+                ));
+            }
+            Err(e) => {
+                axes.insert(InvalidationAxis::LlvmIr);
+                diagnostics.push(format!("extra TU LLVM IR `{extra_ll}` unreadable: {e}"));
+            }
+        }
+    }
 
-    // Axis 8: Object / executable ELF bytes on disk
+    // Axis 8: Object / executable ELF bytes on disk (primary + extra TUs)
     let obj_path = Path::new(&receipt.stage3_x86_64.object_path);
     match sha256_file(obj_path) {
         Ok(live_sha) if live_sha == receipt.stage3_x86_64.object_sha256 => {
@@ -1336,6 +1668,27 @@ pub fn verify_pilot_receipt(
         Err(e) => {
             axes.insert(InvalidationAxis::ObjectAsm);
             diagnostics.push(format!("ELF64 object `{}` unreadable: {e}", obj_path.display()));
+        }
+    }
+    for (extra_obj, expected_sha) in &receipt.stage3_x86_64.extra_object_sha256s {
+        let p = Path::new(extra_obj);
+        match sha256_file(p) {
+            Ok(live_sha) if &live_sha == expected_sha => {
+                if let Err(e) = parse_elf64_object(p) {
+                    axes.insert(InvalidationAxis::ObjectAsm);
+                    diagnostics.push(format!("extra TU ELF64 object `{extra_obj}` re-parse failed: {e}"));
+                }
+            }
+            Ok(live_sha) => {
+                axes.insert(InvalidationAxis::ObjectAsm);
+                diagnostics.push(format!(
+                    "extra TU ELF64 object `{extra_obj}` mutated on disk (expected {expected_sha}, got {live_sha})"
+                ));
+            }
+            Err(e) => {
+                axes.insert(InvalidationAxis::ObjectAsm);
+                diagnostics.push(format!("extra TU ELF64 object `{extra_obj}` unreadable: {e}"));
+            }
         }
     }
     if let Some(ref exe) = receipt.stage3_x86_64.executable_inspection {
@@ -1442,4 +1795,95 @@ pub fn verify_pilot_receipt(
         diagnostics,
         receipt_sha256: receipt.receipt_sha256.clone(),
     }
+}
+
+/// Re-verify a sealed `PilotEvidenceReceipt` against an expected `PilotConfig`
+/// (`cxx_flags`, `include_dirs`, `extra_sources`, and `runtime_boundary_hooks`),
+/// attributing every drifted configuration axis deterministically.
+pub fn verify_configured_pilot_receipt(
+    receipt: &PilotEvidenceReceipt,
+    repo_root: &Path,
+    cfg: &ContractsConfig,
+    expected_config: &PilotConfig,
+) -> InvalidationReport {
+    let expected_flags = profile_std_and_opt(cfg, &expected_config.profile_id)
+        .ok()
+        .map(|(lang_std, _, opt_flag)| {
+            build_pilot_compiler_flags(
+                &lang_std,
+                &opt_flag,
+                repo_root,
+                &expected_config.include_dirs,
+                &expected_config.cxx_flags,
+            )
+        });
+    let mut report = verify_pilot_receipt(
+        receipt,
+        repo_root,
+        cfg,
+        Some(&expected_config.profile_id),
+        expected_flags.as_deref(),
+    );
+    let mut axes: std::collections::BTreeSet<InvalidationAxis> =
+        report.invalidated_axes.into_iter().collect();
+
+    if receipt.pilot_name != expected_config.pilot_name {
+        axes.insert(InvalidationAxis::Receipt);
+        report.diagnostics.push(format!(
+            "pilot_name mismatch: receipt=`{}`, expected=`{}`",
+            receipt.pilot_name, expected_config.pilot_name
+        ));
+    }
+    let expected_inc: Vec<String> = expected_config
+        .include_dirs
+        .iter()
+        .map(|p| p.display().to_string())
+        .collect();
+    if receipt.stage2_llvm_ir.cxx_flags != expected_config.cxx_flags
+        || receipt.stage1_source.include_dirs != expected_inc
+    {
+        axes.insert(InvalidationAxis::CompilerFlags);
+        report.diagnostics.push(format!(
+            "pilot cxx_flags/include_dirs drifted: receipt=({:?}, {:?}), expected=({:?}, {:?})",
+            receipt.stage2_llvm_ir.cxx_flags,
+            receipt.stage1_source.include_dirs,
+            expected_config.cxx_flags,
+            expected_inc
+        ));
+    }
+    if receipt.stage4_concurrency.runtime_boundary_hooks != expected_config.runtime_boundary_hooks {
+        axes.insert(InvalidationAxis::BoundaryRegistry);
+        report.diagnostics.push(format!(
+            "runtime_boundary_hooks drifted: receipt={:?}, expected={:?}",
+            receipt.stage4_concurrency.runtime_boundary_hooks,
+            expected_config.runtime_boundary_hooks
+        ));
+    }
+    let expected_extra_keys: std::collections::BTreeSet<String> = expected_config
+        .extra_sources
+        .iter()
+        .map(|p| {
+            if p.is_absolute() {
+                p.display().to_string()
+            } else {
+                p.to_string_lossy().replace('\\', "/")
+            }
+        })
+        .collect();
+    let actual_extra_keys: std::collections::BTreeSet<String> = receipt
+        .stage1_source
+        .extra_source_sha256s
+        .keys()
+        .cloned()
+        .collect();
+    if actual_extra_keys != expected_extra_keys {
+        axes.insert(InvalidationAxis::Source);
+        report.diagnostics.push(format!(
+            "extra_sources set drifted: receipt={actual_extra_keys:?}, expected={expected_extra_keys:?}"
+        ));
+    }
+
+    report.invalidated_axes = axes.into_iter().collect();
+    report.valid = report.invalidated_axes.is_empty();
+    report
 }
