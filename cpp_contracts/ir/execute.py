@@ -4,7 +4,7 @@ Traces can be compared with the original compiled C++. A normal concrete trace
 does not discharge source correspondence, safety for all inputs, or progress.
 """
 
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
 
 from .schema import IRError, validate
 
@@ -23,7 +23,7 @@ class Completion(Exception):
 
 def _json(value):
     if isinstance(value, Pointer):
-        return asdict(value)
+        return {"object": value.object}
     return value
 
 

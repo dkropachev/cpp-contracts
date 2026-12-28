@@ -395,6 +395,21 @@ class IRTests(unittest.TestCase):
         self.assertIn("bound", bounded["outcome"]["reason"])
         self.assertEqual(self.trace("empty_return")["outcome"]["kind"], "undefined")
 
+    def test_pointer_loads_and_heap_have_independent_values(self):
+        trace = self.trace("pointer_unary_plus")
+        target, local = trace["heap"]
+        first, second = [event for event in trace["trace"] if event["event"] == "load"]
+        for event in (first, second):
+            self.assertEqual(event["object"], local)
+            self.assertEqual(event["value"], {"object": target})
+        first["value"]["object"] = "changed"
+        self.assertEqual(second["value"], {"object": target})
+        self.assertEqual(trace["heap"][local]["value"], {"object": target})
+        self.assertIsNot(second["value"], trace["heap"][local]["value"])
+
+        null = self.trace("null_pointer_unary_plus")
+        self.assertEqual([event["value"] for event in null["trace"] if event["event"] == "load"], [None, None])
+
     def test_invalid_pointer_truth_is_an_explicit_model_boundary(self):
         for profile in self.report["profiles"]:
             for name in ("dangling_pointer_bool", "dangling_pointer_not"):
